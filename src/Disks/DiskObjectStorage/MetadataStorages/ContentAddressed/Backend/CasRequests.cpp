@@ -1072,14 +1072,22 @@ Removal CasOperation::remove(const String & key, const Etag & seen, const Retry 
 
 Removal CasOperation::removeCurrent(const String & key, const Retry & policy)
 {
+    return removeCurrentFound(key, policy).removal;
+}
+
+CasOperation::CurrentRemoval CasOperation::removeCurrentFound(const String & key, const Retry & policy)
+{
+    bool found_at_start = false;
     for (uint32_t attempt = 1;; ++attempt)
     {
         const std::optional<Meta> seen = headUnder(key, policy);
+        if (attempt == 1)
+            found_at_start = seen.has_value();
         if (!seen)
-            return Removal::Gone;
+            return {Removal::Gone, found_at_start};
         const Removal removed = removeUnder(key, owner.valueFor(key, seen->etag), policy);
         if (removed != Removal::Mismatch)
-            return removed;
+            return {removed, found_at_start};
 
         /// A `Mismatch` is a VALUE, so it never reaches the fault check inside the two loops above: this
         /// verb has to honour `once` itself, and its contract is that it never hands a `Mismatch` back.
@@ -1569,9 +1577,10 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
     if (expected)
         expected_value = owner.valueFor(key, *expected);
 
-    /// This inner write's own bytes are what an ambiguity of it could have landed. A previous inner
-    /// write of the same call sent DIFFERENT bytes and ended in a conflict, which proved its attempts
-    /// dead -- carrying its ambiguity forward is how a competitor's identical object gets claimed.
+    /// Reset ambiguity for this inner write. If an earlier inner write returned `Conflict` after an ambiguous
+    /// attempt, its settling read found the original precondition no longer held and found no matching bytes.
+    /// Carrying that ambiguity into a different inner write could make the engine claim a competitor's
+    /// identical bytes.
     state.any_ambiguous = false;
     /// False while an ambiguous attempt awaits its settling read: a connect hint resends before reading.
     bool latest_attempt_settled = true;

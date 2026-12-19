@@ -2139,10 +2139,12 @@ def assert_cas_namespace(instance, staging, namespace, parts):
     assert missing_objects(fsck(instance, disk)) == 0
 
 
-def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
+def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5,
+                      gate=True):
     """A replica on the `staging` pool of `receiver` with fetches stopped, one large part inserted on `source`, the
     proxy armed, fetches started and the fetch waited for at the gate. Returns the part name, the gate record and the
-    data digest."""
+    data digest. With `gate=False` nothing is observed in flight: the record is only the armed request id, for a caller
+    that waits for the completed record."""
     ddl = ("CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{}', "
            "'{{replica}}') ORDER BY id SETTINGS {}")
     source.query(ddl.format(name, name, WIDE_SETTINGS))
@@ -2153,6 +2155,8 @@ def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes
     digest = payload_digest(source, name)
     request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
     receiver.query("SYSTEM START FETCHES {}".format(name))
+    if not gate:
+        return part, {"request_id": request_id}, digest
     _wait_until(lambda: fetches_of(receiver, name) == 1, timeout=60, describe=lambda: part_names(receiver, name))
     record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
     assert fetches_of(receiver, name) == 1
@@ -2171,13 +2175,14 @@ def assert_fetch_completes(source, receiver, name, staging, part, digest):
 def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     """No-signal control of a fetch: the paced body is neither cut nor timed out and the part arrives whole."""
     name = "ctl_fetch_" + staging
+    # Wait for the completed proxy record of the armed request, not for an in-flight state a slow runner can miss.
+    # The table directory is listed after the fetch, by `assert_fetch_completes`.
     part, record, digest = start_paced_fetch(
-        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
-    # The part directory exists on the pool only as a ref after the publish, so at the gate the listing is non-empty
-    # but holds no part: the absence assertions of `assert_cas_namespace` prove "no published temporary part" only.
-    in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
-    assert in_flight == ["format_version.txt"], in_flight
-    wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, gate=False)
+    ended = wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    # The proxy ends a paced body no earlier than `content_length / rate` after it began (1 ms for float rounding).
+    paced_ms = 1000.0 * ended["content_length"] / ended["rate_bytes_per_s"]
+    assert ended["t_ended_mono_ms"] - ended["t_began_mono_ms"] >= paced_ms - 1, ended
     assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
 
 

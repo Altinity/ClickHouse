@@ -179,12 +179,10 @@ ReadyFixture makeReadyFixture()
     /// run, yet the recovered owner view does not name the body. Four blobs also have another source.
     CasOperation seed_op = f.store->openRequests().admit();
     const auto state_got = seed_op.read(f.store->layout().gcStateKey(), Retry::standard());
-    EXPECT_TRUE(state_got.has_value());
-    GcState state = decodeGcState(state_got->bytes);
+    GcState state = decodeGcState(requireValue(state_got, "gc/state").bytes);
     const auto parent_got = seed_op.read(
         f.store->layout().foldSealKey(state.snap_generation, state.snap_attempt), Retry::standard());
-    EXPECT_TRUE(parent_got.has_value());
-    CasFoldSeal seal = decodeFoldSeal(parent_got->bytes);
+    CasFoldSeal seal = decodeFoldSeal(requireValue(parent_got, "fold seal of the adopted generation").bytes);
     const uint64_t new_generation = state.snap_generation + 1;
     const uint64_t new_attempt = state.snap_attempt + 1000;
     std::vector<RunRef> runs;

@@ -7,12 +7,25 @@
 #include <IO/ReadBufferFromMemory.h>
 
 #include "cas_publication_test_support.h"
+#include "cas_scoped_test_directory.h"
 #include "cas_test_helpers.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
@@ -261,4 +274,108 @@ TEST(CASTestSupport, SeedOlderPoolWritesTheFloor)
         EXPECT_EQ(decoded.gc_shards, 2u);
         EXPECT_TRUE((*op).read(layout.refCatalogKey(), Retry::once()).has_value()) << floor;
     }
+}
+
+TEST(CASTestSupport, RequireValueThrowsOnAnEmptyOptionalAndNamesIt)
+{
+    std::optional<String> empty;
+    try
+    {
+        requireValue(empty, "the-name");
+        FAIL() << "expected std::runtime_error";
+    }
+    catch (const std::runtime_error & e)
+    {
+        EXPECT_NE(std::string(e.what()).find("the-name"), std::string::npos) << e.what();
+    }
+
+    std::optional<String> mutable_value("abc");
+    EXPECT_EQ(&requireValue(mutable_value, "mutable"), &*mutable_value);
+
+    const std::optional<String> const_value("abc");
+    EXPECT_EQ(&requireValue(const_value, "const"), &*const_value);
+
+    const std::vector<int> numbers{1, 2, 3};
+    const auto found = requireFound(std::find(numbers.begin(), numbers.end(), 2), numbers.end(), "two");
+    EXPECT_EQ(found, numbers.begin() + 1);
+
+    try
+    {
+        requireFound(std::find(numbers.begin(), numbers.end(), 9), numbers.end(), "nine");
+        FAIL() << "expected std::runtime_error";
+    }
+    catch (const std::runtime_error & e)
+    {
+        EXPECT_NE(std::string(e.what()).find("nine"), std::string::npos) << e.what();
+    }
+}
+
+namespace
+{
+
+/// Removes what a test created under the system temp directory even when an assertion returns early.
+struct RemoveOnExit
+{
+    std::filesystem::path path;
+    ~RemoveOnExit()
+    {
+        try
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+        catch (...) {} // NOLINT(bugprone-empty-catch)
+    }
+};
+
+}
+
+TEST(CASTestSupport, ScopedTestDirectoryReportsAFailedRemoval)
+{
+    const auto temp = std::filesystem::temp_directory_path();
+    const long name_max = ::pathconf(temp.c_str(), _PC_NAME_MAX);
+    ASSERT_GT(name_max, 0);
+
+    /// A name over the filesystem's limit fails with `ENAMETOOLONG` for every user, root included.
+    const std::filesystem::path path = temp / std::string(static_cast<size_t>(name_max) + 1, 'x');
+    struct stat st;
+    const int probe = ::lstat(path.c_str(), &st);
+    const int probe_errno = errno;
+    ASSERT_EQ(probe, -1);
+    ASSERT_EQ(probe_errno, ENAMETOOLONG);
+
+    std::ostringstream diagnostics;
+    {
+        ScopedTestDirectory guard(path, diagnostics);
+    }
+
+    const std::string text = diagnostics.str();
+    EXPECT_NE(text.find("ScopedTestDirectory: cannot remove"), std::string::npos) << text;
+    EXPECT_NE(text.find(path.string()), std::string::npos) << text;
+    EXPECT_NE(text.find(std::make_error_code(std::errc::filename_too_long).message()), std::string::npos) << text;
+}
+
+TEST(CASTestSupport, ScopedTestDirectoryRemovesTheDirectoryAndSaysNothing)
+{
+    std::string pattern = (std::filesystem::temp_directory_path() / "cas_scoped_dir_test_XXXXXX").string();
+    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+    const std::filesystem::path root = pattern;
+    const RemoveOnExit cleanup{root};
+
+    std::filesystem::create_directories(root / "nested");
+    {
+        std::ofstream file(root / "nested" / "file");
+        file << "x";
+        file.close();
+        ASSERT_FALSE(file.fail());
+    }
+    ASSERT_TRUE(std::filesystem::exists(root / "nested" / "file"));
+
+    std::ostringstream diagnostics;
+    {
+        ScopedTestDirectory guard(root, diagnostics);
+    }
+
+    EXPECT_FALSE(std::filesystem::exists(root));
+    EXPECT_TRUE(diagnostics.str().empty()) << diagnostics.str();
 }

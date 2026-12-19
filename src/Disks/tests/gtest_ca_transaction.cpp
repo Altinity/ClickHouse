@@ -30,6 +30,8 @@ extern const int CAS_OWNERSHIP_CONFLICT;
 extern const int NO_REPLICA_HAS_PART;
 extern const int LOGICAL_ERROR;
 extern const int CORRUPTED_DATA;
+extern const int FILE_DOESNT_EXIST;
+extern const int NETWORK_ERROR;
 }
 
 /// [TXN-ONE-PIPELINE] CA publish-at-commit lock-scope tests.
@@ -1590,7 +1592,29 @@ public:
         bool use_external_buffer, bool restrict_seek) const override
     {
         record(Verb::Read, object.remote_path);
+        {
+            std::lock_guard lock(mutex);
+            if (!fail_read_of.empty() && object.remote_path.find(fail_read_of) != std::string::npos)
+            {
+                fail_read_of.clear();
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "test: a read failed with a transient error");
+            }
+        }
         return DB::LocalObjectStorage::readObject(object, read_settings, read_hint, use_external_buffer, restrict_seek);
+    }
+
+    /// The next read of a path containing `needle` fails as a transient store error would.
+    void failTheNextReadOf(const std::string & needle)
+    {
+        std::lock_guard lock(mutex);
+        fail_read_of = needle;
+    }
+
+    /// Whether the read armed by `failTheNextReadOf` has failed.
+    bool armedReadFailed() const
+    {
+        std::lock_guard lock(mutex);
+        return fail_read_of.empty();
     }
 
     DB::ObjectMetadata getObjectMetadata(const std::string & path, bool with_tags) const override
@@ -1609,6 +1633,19 @@ public:
     {
         record(Verb::Remove, object.remote_path);
         DB::LocalObjectStorage::removeObjectIfExists(object);
+        std::lock_guard lock(mutex);
+        if (!lose_remove_answer_of.empty() && object.remote_path.find(lose_remove_answer_of) != std::string::npos)
+        {
+            lose_remove_answer_of.clear();
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "test: the answer of a delete that landed was lost");
+        }
+    }
+
+    /// The next removal of a path containing `needle` is applied and then fails as a lost answer would.
+    void loseTheAnswerOfTheNextRemove(const std::string & needle)
+    {
+        std::lock_guard lock(mutex);
+        lose_remove_answer_of = needle;
     }
 
     void removeObjectsIfExist(const DB::StoredObjects & objects) override
@@ -1687,6 +1724,8 @@ private:
 
     mutable std::mutex mutex;
     mutable std::vector<std::pair<Verb, std::string>> journal;
+    std::string lose_remove_answer_of;
+    mutable std::string fail_read_of;
 };
 
 /// A started storage with GC off over a journaled local object storage in a fresh directory, removed at destruction.
@@ -2005,6 +2044,218 @@ TEST(CASTransactionSourceLiveness, ABorrowFollowsTheRenameOfItsSourceWithItsMani
     }
 }
 
+namespace
+{
+
+void expectUnlinkReportsAbsence(DB::ContentAddressedMetadataStorage & storage, const std::string & path)
+{
+    auto tx = storage.createTransaction();
+    try
+    {
+        tx->unlinkFile(path, /*if_exists=*/false, /*should_remove_objects=*/true);
+        ADD_FAILURE() << "removing missing " << path << " without `if_exists` must fail";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+    }
+    EXPECT_NO_THROW(tx->unlinkFile(path, /*if_exists=*/true, /*should_remove_objects=*/true)) << path;
+}
+
+}
+
+/// Removing a verbatim table file reads no body, and a missing one is still reported.
+TEST(CASTransactionRemove, UnlinkingATableFileReadsNoBody)
+{
+    using Verb = WriteJournalObjectStorage::Verb;
+    JournaledTxStorage env("ca_tx_unlink_table_file");
+    auto & storage = *env.storage;
+    const std::string file = kLivenessTable + "/format_version.txt";
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, file, "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    ASSERT_TRUE(storage.existsFile(file));
+
+    env.object_storage->mark();
+    storage.resetEmptyProofProbeCountForTest();
+    {
+        auto tx = storage.createTransaction();
+        tx->unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true);
+        tx->commit(DB::NoCommitOptions{});
+    }
+    EXPECT_EQ(env.object_storage->count(Verb::Read, "format_version.txt").second, 0u) << joinPaths(env.object_storage->pathsAfterMark());
+    EXPECT_EQ(env.object_storage->count(Verb::Remove, "format_version.txt").second, 1u) << "positive control: the file was deleted";
+    EXPECT_EQ(storage.emptyProofProbeCountForTest(), 0u) << "a file that was there needs no pool identity probe";
+    EXPECT_FALSE(storage.existsFile(file));
+
+    expectUnlinkReportsAbsence(storage, file);
+    EXPECT_EQ(env.object_storage->count(Verb::Read, "format_version.txt").second, 0u) << joinPaths(env.object_storage->pathsAfterMark());
+}
+
+/// A loose mountpoint file is removed the same way: no body read, and a missing one is reported.
+TEST(CASTransactionRemove, UnlinkingALooseFileReadsNoBody)
+{
+    using Verb = WriteJournalObjectStorage::Verb;
+    JournaledTxStorage env("ca_tx_unlink_loose_file");
+    auto & storage = *env.storage;
+    const std::string file = "loose_unlink_probe.txt";
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, file, "ok");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    ASSERT_TRUE(storage.existsFile(file));
+
+    env.object_storage->mark();
+    {
+        auto tx = storage.createTransaction();
+        tx->unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true);
+        tx->commit(DB::NoCommitOptions{});
+    }
+    EXPECT_EQ(env.object_storage->count(Verb::Read, file).second, 0u) << joinPaths(env.object_storage->pathsAfterMark());
+    EXPECT_EQ(env.object_storage->count(Verb::Remove, file).second, 1u) << "positive control: the file was deleted";
+    EXPECT_FALSE(storage.existsFile(file));
+
+    expectUnlinkReportsAbsence(storage, file);
+}
+
+/// A table whose namespace was never created has no files: unlinking one reports it missing and creates nothing.
+TEST(CASTransactionRemove, UnlinkingAFileOfATableWithoutANamespaceReportsItMissing)
+{
+    JournaledTxStorage env("ca_tx_unlink_no_namespace");
+    auto & storage = *env.storage;
+    const std::string table_uuid = "b13b13b1-1313-4131-8131-131313131313";
+    expectUnlinkReportsAbsence(storage, "b13/" + table_uuid + "/format_version.txt");
+    EXPECT_FALSE(storage.store()->namespaceFilesLifeIfReadable(storage.liveNamespace(table_uuid)).has_value());
+}
+
+/// The delete landed but its answer was lost, so the reissued delete finds the file gone. The file was there when the
+/// unlink started, so the unlink succeeds.
+TEST(CASTransactionRemove, AnUnlinkWhoseDeleteAnswerWasLostSucceeds)
+{
+    JournaledTxStorage env("ca_tx_unlink_lost_answer");
+    auto & storage = *env.storage;
+    const std::string table_file = kLivenessTable + "/format_version.txt";
+    const std::string loose_file = "loose_unlink_lost_answer.txt";
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, table_file, "1\n");
+        writeFileTx(*tx, loose_file, "ok");
+        tx->commit(DB::NoCommitOptions{});
+    }
+
+    for (const auto & file : {table_file, loose_file})
+    {
+        ASSERT_TRUE(storage.existsFile(file)) << file;
+        env.object_storage->loseTheAnswerOfTheNextRemove(file.substr(file.rfind('/') + 1));
+        auto tx = storage.createTransaction();
+        EXPECT_NO_THROW(tx->unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true)) << file;
+        EXPECT_FALSE(storage.existsFile(file)) << file;
+    }
+}
+
+/// A bodyless `HEAD` 404 does not tell a missing file from a missing container, so a delete that found no table-level or
+/// loose file reports it missing only after the pool identity is confirmed.
+TEST(CASTransactionRemove, AnUnlinkDoesNotTakeAMissingContainerForAMissingFile)
+{
+    JournaledTxStorage env("ca_tx_unlink_missing_container");
+    auto & storage = *env.storage;
+    {
+        /// The table's namespace exists, so the unlink reaches the delete.
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, kLivenessTable + "/format_version.txt", "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    storage.setEmptyProofProbeOverrideForTest(
+        [] { return DB::Cas::SentinelProbeResult{DB::Cas::ProbeOutcome::ContainerAbsent, std::nullopt}; });
+
+    for (const auto & file : {kLivenessTable + "/mutation_7.txt", std::string("loose_unlink_no_container.txt")})
+    {
+        for (const bool if_exists : {false, true})
+        {
+            auto tx = storage.createTransaction();
+            try
+            {
+                tx->unlinkFile(file, if_exists, /*should_remove_objects=*/true);
+                ADD_FAILURE() << file << " (if_exists=" << if_exists << "): a missing container must fail the unlink";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_NE(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+                EXPECT_NE(e.message().find("pool identity object absent"), std::string::npos) << e.message();
+            }
+        }
+    }
+}
+
+/// The identity probe before a missing file is reported retries as an ordinary read does: one failed read of
+/// `_pool_meta` does not fail the unlink.
+TEST(CASTransactionRemove, AnUnlinkRetriesAFailedIdentityProbe)
+{
+    JournaledTxStorage env("ca_tx_unlink_probe_retry");
+    auto & storage = *env.storage;
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, kLivenessTable + "/format_version.txt", "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+
+    for (const auto & file : {kLivenessTable + "/mutation_7.txt", std::string("loose_unlink_probe_retry.txt")})
+    {
+        for (const bool if_exists : {false, true})
+        {
+            SCOPED_TRACE(file + (if_exists ? " (if_exists)" : ""));
+            env.object_storage->failTheNextReadOf("_pool_meta");
+            auto tx = storage.createTransaction();
+            try
+            {
+                tx->unlinkFile(file, if_exists, /*should_remove_objects=*/true);
+                EXPECT_TRUE(if_exists) << "a strict unlink of a missing file must report it missing";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_FALSE(if_exists) << e.message();
+                EXPECT_EQ(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+            }
+            EXPECT_TRUE(env.object_storage->armedReadFailed()) << "positive control: a read of `_pool_meta` failed";
+        }
+    }
+}
+
+/// A probe that never answers keeps the unlink fail-closed, a tolerant one included: the file is not reported missing.
+TEST(CASTransactionRemove, AnUnlinkFailsWhileThePoolIdentityCannotBeConfirmed)
+{
+    JournaledTxStorage env("ca_tx_unlink_probe_inconclusive");
+    auto & storage = *env.storage;
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, kLivenessTable + "/format_version.txt", "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    storage.setEmptyProofProbeOverrideForTest(
+        [] { return DB::Cas::SentinelProbeResult{DB::Cas::ProbeOutcome::Indeterminate, std::nullopt}; });
+
+    for (const auto & file : {kLivenessTable + "/mutation_7.txt", std::string("loose_unlink_probe_inconclusive.txt")})
+    {
+        for (const bool if_exists : {false, true})
+        {
+            auto tx = storage.createTransaction();
+            try
+            {
+                tx->unlinkFile(file, if_exists, /*should_remove_objects=*/true);
+                ADD_FAILURE() << file << " (if_exists=" << if_exists << "): an unconfirmed pool identity must fail the unlink";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_NE(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+                EXPECT_NE(e.message().find("could not be confirmed"), std::string::npos) << e.message();
+            }
+        }
+    }
+}
+
 /// Both parts that name the staged bytes publish them: the first uploads the body once, the second only reads that it
 /// is present.
 TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoesNotUploadIt)
@@ -2035,7 +2286,9 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
     ASSERT_NE(view, nullptr);
     ASSERT_NE(view->findFile("kept.bin"), nullptr);
     const std::string body_key = storage->store()->layout().blobKey(view->findFile("kept.bin")->ref);
-    const auto [writes_by_p, writes_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Write, body_key);
+    /// A local publication writes the body under `_tmp/` and renames it to `body_key`.
+    const std::string body_upload = "/_tmp/" + body_key.substr(body_key.rfind('/') + 1) + ".publish-";
+    const auto [writes_by_p, writes_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Write, body_upload);
     const auto [checks_by_p, checks_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Exists, body_key);
     EXPECT_EQ(writes_by_p, 1u) << "the first part did not upload the body once";
     EXPECT_GE(checks_by_p, 1u) << "the first part uploaded without checking the body first";

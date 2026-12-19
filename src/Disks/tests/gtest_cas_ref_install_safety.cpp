@@ -259,7 +259,7 @@ TEST(CASRefInstallSafety, PostDurableInstallIsAllocationFree)
     /// handful of tiny transactions, so the tail counter still holds every one of them.
     EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), seen)
         << "every durable transaction that entered the install region must be recorded in the tail";
-    EXPECT_TRUE(store->resolveRef(ns, "part_a", /*allow_stale=*/false).has_value());
+    EXPECT_TRUE(store->resolveRef(ns, "part_a").has_value());
 }
 
 /// Task 4 (spec §A1, site 3). An `Unresolved` PUT must ALWAYS leave the lane wedged with the exact
@@ -363,7 +363,7 @@ TEST(CASRefInstallSafety, PreAttemptRefusalDoesNotWedgeTheLane)
            "claim this table may be missing a durable transaction for the rest of its life";
     EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_after_seed)
         << "nothing was committed, so nothing may be recorded";
-    EXPECT_TRUE(store->resolveRef(ns, "part_a", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "part_a").has_value())
         << "the refused drop must not have taken effect";
 
     /// The availability half of the claim: the lane is usable the moment the lease is healthy again --
@@ -371,7 +371,7 @@ TEST(CASRefInstallSafety, PreAttemptRefusalDoesNotWedgeTheLane)
     /// so it cannot leave a wedge to block this append.
     store->setMountDeadline(FENCE_DEADLINE_HEALTHY_MS);
     store->dropRef(ns, "part_a");
-    EXPECT_FALSE(store->resolveRef(ns, "part_a", /*allow_stale=*/false).has_value())
+    EXPECT_FALSE(store->resolveRef(ns, "part_a").has_value())
         << "the retry on the same lane must commit";
     EXPECT_FALSE(store->refLaneWedgedForTest(ns));
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
@@ -427,15 +427,15 @@ TEST(CASRefInstallSafety, PreAttemptRefusalAfterAWedgeResolutionLeavesTheLaneCle
            "lane must be left clean, not re-wedged over an id that can never resolve";
     EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_after_seed + 1)
         << "the resolved wedge must still have been installed exactly once";
-    EXPECT_FALSE(store->resolveRef(ns, "x", /*allow_stale=*/false).has_value())
+    EXPECT_FALSE(store->resolveRef(ns, "x").has_value())
         << "the wedged drop was proven durable, so its removal must be visible";
-    EXPECT_TRUE(store->resolveRef(ns, "y", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "y").has_value())
         << "the refused chunk must not have taken effect";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
 
     store->setMountDeadline(FENCE_DEADLINE_HEALTHY_MS);
     store->dropRef(ns, "y");
-    EXPECT_FALSE(store->resolveRef(ns, "y", /*allow_stale=*/false).has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
     EXPECT_FALSE(store->refLaneWedgedForTest(ns));
 }
 
@@ -622,9 +622,9 @@ TEST(CASRefInstallSafety, WedgeResolutionInstallsExactlyOnce)
            "resolved it (a double-apply would show as +3)";
     /// Both drops took effect -- the wedged one via the resolution install, which is what proves that
     /// install happened at all rather than the wedge merely being discarded.
-    EXPECT_FALSE(store->resolveRef(ns, "x", /*allow_stale=*/false).has_value())
+    EXPECT_FALSE(store->resolveRef(ns, "x").has_value())
         << "the wedged drop was proven durable, so its removal must be visible in the cached state";
-    EXPECT_FALSE(store->resolveRef(ns, "y", /*allow_stale=*/false).has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
 }
 
 /// Negative control, part 1 of 2: does `DENY_ALLOCATIONS_IN_SCOPE` actually fire on an allocation in
@@ -946,7 +946,7 @@ TEST(CASRefInstallSafety, NeedsRecoveryReplaysBeforeALaterFlush)
 
     /// A perfectly ordinary, fully successful append afterwards.
     store->dropRef(ns, "y");
-    EXPECT_FALSE(store->resolveRef(ns, "y", /*allow_stale=*/false).has_value())
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value())
         << "the later flush must really have committed AND installed -- otherwise the assertion below "
            "would pass for the wrong reason";
 
@@ -958,7 +958,7 @@ TEST(CASRefInstallSafety, NeedsRecoveryReplaysBeforeALaterFlush)
     /// Both halves are asserted, because only together do they mean the repair happened rather than the
     /// state being relabeled: `x` really is gone (the stranded drop is applied at last), and the lane is
     /// `Ready`.
-    EXPECT_FALSE(store->resolveRef(ns, "x", /*allow_stale=*/false).has_value())
+    EXPECT_FALSE(store->resolveRef(ns, "x").has_value())
         << "the stranded drop of 'x' is durable, so the re-derivation must install it before returning "
            "the lane to Ready";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);

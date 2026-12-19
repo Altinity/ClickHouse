@@ -372,8 +372,7 @@ void CasRefLedger::setRefRecoveryRetrySliceSleepForTest(std::function<void(uint6
 }
 
 
-std::optional<Resolved> CasRefLedger::resolveRef(const RootNamespace & ns, const String & ref_name, bool /*allow_stale*/,
-                                                 ResolveAudit audit)
+std::optional<Resolved> CasRefLedger::resolveRef(const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
     auto pinned = resolveRefOnRuntime(ns, ref_name, audit);
     if (!pinned)
@@ -389,11 +388,8 @@ std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefPinned(con
 std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefOnRuntime(
     const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
-    /// The read side of the snapshot+log protocol has one authoritative cached table for this mounted
-    /// writer. The `allow_stale` staleness-tolerance knob no longer selects anything: this mounted writer is the
-    /// ONLY writer of `ns`'s ref state (no external CAS token to go stale against, unlike the old
-    /// per-shard decode cache), so the recovered-and-cached `RefTableState` is always this process's
-    /// authoritative view. Kept as a parameter so existing callers compile unchanged.
+    /// The read side of the snapshot+log protocol has one authoritative cached table; this mounted writer is the
+    /// only writer of `ns`'s ref state.
     const auto rt = acquireReadableRefTableRuntime(ns);
     /// A namespace the catalog does not name resolves nothing and is not born by being asked: a ref that
     /// could exist would have needed a write to put it there, and that write would have birthed the
@@ -2182,7 +2178,7 @@ void CasRefLedger::enforceRefTableCacheBudget(const RootNamespace & keep_ns)
                 std::unique_lock<std::mutex> slock(rt->state_mutex, std::try_to_lock);
                 if (!slock.owns_lock() || rt->lane_state != RefLaneState::Ready)
                     continue;
-                removal_applied = rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value();
+                removal_applied = rt->state.isTerminal();
             }
             if (rt.use_count() != 1 || rt->leader_active || !rt->pending.empty())
                 continue;   /// re-check under the still-held ref_queue_mutex
@@ -5697,7 +5693,7 @@ NamespaceLifeId CasRefLedger::namespaceLife(const RootNamespace & ns)
             if (!recovery_error && !life_removed)
             {
                 std::lock_guard state_lock(rt->state_mutex);
-                terminal = rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value();
+                terminal = rt->state.isTerminal();
             }
             if (!recovery_error && !life_removed && !terminal)
                 return rt->life;
@@ -5765,7 +5761,7 @@ void CasRefLedger::refuseTerminalLife(const RootNamespace & ns, RefTableRuntime 
     /// Bytes written under a removed life are swept by the dead-life janitor, so the caller must not be
     /// handed one to write into. A never-born stream is also `Removed` but has no `remove_txn_id`.
     std::lock_guard lock(rt.state_mutex);
-    if (rt.state.getLifecycle() != RefLifecycle::Live && rt.state.getRemoveTxnId().has_value())
+    if (rt.state.isTerminal())
         throwCasWriteRetryLater(fmt::format(
             "CAS namespace '{}': its resident life {} is already removed; retry after the removal completes",
             ns.string(), renderIncarnation(rt.life.incarnation)));
@@ -5786,7 +5782,7 @@ std::optional<NamespaceLifeId> CasRefLedger::namespaceFilesLifeIfReadable(const 
     std::lock_guard<std::mutex> lock(rt->state_mutex);
     /// A stale already-held runtime may have applied the terminal before catalog invalidation reaches
     /// it. Preserve the stated stale-or-not-found contract by hiding that terminal view.
-    if (rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value())
+    if (rt->state.isTerminal())
         return std::nullopt;
     return rt->life;
 }
@@ -5873,7 +5869,7 @@ bool CasRefLedger::namespaceStillLogicallyPresent(const RootNamespace & ns)
         bool this_incarnation_terminal = false;
         {
             std::lock_guard<std::mutex> lock(rt->state_mutex);
-            this_incarnation_terminal = rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value();
+            this_incarnation_terminal = rt->state.isTerminal();
         }
         if (!this_incarnation_terminal)
             return true;   /// removal admitted but not yet terminal: cleanup work remains
@@ -5996,7 +5992,7 @@ DropNamespaceStats CasRefLedger::dropNamespaceImpl(
         /// already own `_ckpt` or `_files`, so it still needs durable birth+terminal evidence before GC
         /// may delete its catalog row.
         std::lock_guard lock(rt->state_mutex);
-        if (rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value())
+        if (rt->state.isTerminal())
             return {};
     }
 
@@ -6180,7 +6176,7 @@ DropNamespaceStats CasRefLedger::dropNamespaceImpl(
     appendRefOpsOnRuntime(ns, rt, MutationScope::wholeShard(),
         [&](const RefTableState & state) -> std::vector<RefOp>
         {
-            if (state.getLifecycle() != RefLifecycle::Live && state.getRemoveTxnId().has_value())
+            if (state.isTerminal())
                 return {};   /// raced: another caller already removed it since our check above
 
             std::vector<RefOp> ops;

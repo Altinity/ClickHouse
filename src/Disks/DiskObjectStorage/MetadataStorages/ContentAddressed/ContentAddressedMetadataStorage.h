@@ -212,6 +212,7 @@ public:
 
     /// Runs one synchronous GC round for tests and diagnostics. If the scheduler is not running,
     /// this lazily creates one so repeated calls retain the same lease-observation history.
+    /// Applies the same gates as `runGarbageCollectionRoundNow`.
     void runOneGcRoundForTest();
 
     /// Test-only shared-ownership snapshot of the pool, including during teardown tests that must
@@ -230,8 +231,8 @@ public:
         const ObjectStoragePtr & object_storage, uint64_t cas_attempt_timeout_ms);
 
     /// Runs one synchronous GC round on the caller's thread and emits Start and Finish rows to
-    /// `system.cas_gc_log`. Throws `BAD_ARGUMENTS` when GC is disabled
-    /// by read-only mode or configuration.
+    /// `system.cas_gc_log`. Throws `READONLY` on a read-only mount and
+    /// `BAD_ARGUMENTS` when GC is disabled by configuration.
     Cas::RoundReport runGarbageCollectionRoundNow();
 
     /// Coalesce an administrative liveness hint into the existing periodic GC worker. If this disk has
@@ -273,14 +274,14 @@ public:
 
     /// The wedged namespaces, the duration of the last GC round this server led and the last `fsck` of this server as
     /// asynchronous metrics of this disk. An unknown value is left out. A disk that no longer holds its pool
-    /// identity has none and forgets its `fsck` report. Same locking as `gcLiveState`, plus the short
-    /// `last_fsck_mutex`; no store I/O.
-    std::vector<Cas::DiskMetric> statisticsMetrics() const;
+    /// identity has none and forgets its `fsck` report. The wedged count is the one of `snapshot`, and is left out
+    /// without one. Same locking as `gcLiveState`, plus the short `last_fsck_mutex`; no store I/O.
+    std::vector<Cas::DiskMetric> statisticsMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
 
     /// Metrics of the disk's own lifecycle and GC scheduler, not behind the pool-identity gate of `statisticsMetrics`:
-    /// `CASDiskIsLive` exists in every state, the others where they have a value. Same locking as `statisticsMetrics`;
-    /// no store I/O.
-    std::vector<Cas::DiskMetric> stateMetrics() const;
+    /// `CASDiskIsLive` exists in every state, the others where they have a value. The disk state is the one of `snapshot`;
+    /// without one the metrics read from it are left out. Same locking as `statisticsMetrics`; no store I/O.
+    std::vector<Cas::DiskMetric> stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
 
     /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). The `fsck` report
     /// describes one mounted identity and is not shown past it.
@@ -522,6 +523,26 @@ public:
     /// construction rather than by remembering to check something.
     std::optional<Cas::NamespaceLifeId> readableNamespaceFilesLife(const Cas::RootNamespace & ns) const;
 
+    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
+    /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
+    /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
+    /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
+    /// directory creation and the `format_version.txt` write on a read-only disk) -- enumeration is its
+    /// ONLY line of defense against ATTACHing an empty table over an erased pool. So before answering
+    /// empty, this confirms the pool identity object (`_pool_meta`) with an AUTHORITATIVE, UNCACHED
+    /// probe: `Present` authorizes the empty answer (the pool is genuinely there and genuinely empty);
+    /// `KeyAbsent`/`ContainerAbsent` throw `INVALID_STATE` "backing may be erased"; `AccessDenied`/
+    /// `Indeterminate` throw the transient `NETWORK_ERROR` (fail-closed, retryable). NEVER reached on a
+    /// `Vanished` pool -- `checkOpAdmitted`'s `Probe`->`TruthAbsent` short-circuit answers truth-empty
+    /// before any classification runs, so the terminal path never pays the probe. Cost: one uncached read
+    /// of `_pool_meta`, plus the reissues `policy` allows after a failed one, per empty table-root enumeration or unlink
+    /// of a missing verbatim file.
+    /// `unlinkFile` asks the same before it reports a verbatim file missing: its delete's bodyless `HEAD` 404 does
+    /// not tell a missing key from a missing container. `policy` bounds the probe's retries. `action` and `answer` only
+    /// word the refusal.
+    void confirmPoolIdentityBeforeAbsentAnswer(
+        std::string_view action, const std::string & path, std::string_view answer, const Cas::Retry & policy) const;
+
     /// Returns the root prefix for mirrored live-tree objects. The persistent layout identity is
     /// `server_root_id`; `ServerUUID` remains only the mount-owner token.
     std::string serverPrefix() const;
@@ -611,7 +632,8 @@ public:
     /// Test seams for the EMPTY-PROOF RULE (Task 9, spec §1 [B3]). The counter is bumped on every
     /// authoritative pool-identity probe the empty-proof issues, so a test can assert it fires EXACTLY
     /// once per EMPTY `TableDir`/`DetachedContainer` enumeration and NEVER on the non-empty hot path,
-    /// a deeper part-dir, or a terminal (`Vanished`) pool. `setEmptyProofProbeOverrideForTest` replaces
+    /// a deeper part-dir, or a terminal (`Vanished`) pool; an unlink that reports a missing verbatim file issues it
+    /// too. `setEmptyProofProbeOverrideForTest` replaces
     /// the real backend probe so a test can inject a transport/permission fault (`Indeterminate`/
     /// `AccessDenied`) deterministically -- the storage builds its own `ObjectStorageBackend` internally,
     /// so a backend decorator cannot reach it otherwise. Both are inert in production.
@@ -701,6 +723,7 @@ private:
     const std::chrono::seconds gc_interval;
     const uint64_t gc_snapshot_generations_to_keep;  /// Number of GC snapshots retained (the disk setting refuses 0 and loads 1 as 2; `PoolConfig` 0 prunes nothing).
     const uint64_t gc_shards;                    /// Blob-hash-prefix reducer shard count, fixed at pool creation.
+    const bool gc_shards_set_explicitly;         /// The disk configuration sets `cas_gc_shards`.
     const uint64_t manifest_sweep_list_budget_keys;
     const uint64_t intent_sweep_list_budget_keys;
     const uint64_t manifest_sweep_delete_budget_keys;
@@ -817,21 +840,6 @@ private:
     /// as `diskSnapshot()` reports `Constructing`/`Shutdown`. A normal, operator-facing refusal,
     /// never a `LOGICAL_ERROR` (which would abort under debug/ASan builds).
     [[noreturn]] void throwStorageNotStarted() const;
-
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
-    /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
-    /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
-    /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
-    /// directory creation and the `format_version.txt` write on a read-only disk) -- enumeration is its
-    /// ONLY line of defense against ATTACHing an empty table over an erased pool. So before answering
-    /// empty, this confirms the pool identity object (`_pool_meta`) with an AUTHORITATIVE, UNCACHED
-    /// probe: `Present` authorizes the empty answer (the pool is genuinely there and genuinely empty);
-    /// `KeyAbsent`/`ContainerAbsent` throw the typed 668 "backing may be erased"; `AccessDenied`/
-    /// `Indeterminate` throw the typed transient 668 (fail-closed, retryable). NEVER reached on a
-    /// `Vanished` pool -- `checkOpAdmitted`'s `Probe`->`TruthAbsent` short-circuit answers truth-empty
-    /// before any classification runs, so the terminal path never pays the probe. Cost: one extra backend
-    /// HEAD per EMPTY table-root enumeration only (attach/load-time); the non-empty hot path is untouched.
-    void confirmPoolIdentityForEmptyEnumeration(const std::string & path) const;
 
     /// A pool opened as a standalone, UNPUBLISHED view: never touches `cas_store`/`part_access`/
     /// `gc_scheduler` -- the caller owns it entirely and drops it when done.

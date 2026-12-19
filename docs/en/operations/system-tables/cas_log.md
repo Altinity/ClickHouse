@@ -25,14 +25,15 @@ An `INSERT` that gives up at the part-manifest upload or the blob publish writes
 Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
 
 A disk mounts before the server creates its system logs. Rows emitted before the log starts, such as
-`mount_claim`, wait in the log's queue. When the log starts, they enter its normal flush cycle and are written at
+`MountClaim`, wait in the log's queue. When the log starts, they enter its normal flush cycle and are written at
 the next flush: after `flush_interval_milliseconds`, at the size threshold, or on `SYSTEM FLUSH LOGS`. The queue takes
 its settings from the `cas_log` section as read when it is first created, and keeps them until restart. A CAS disk
 mount creates it, or the log itself if no mount did. It holds at most
 `max_size_rows` rows. Rows above that are dropped. The number of dropped rows is written to the server log when
 the queue is next drained, so not at all if the log never starts. A server whose system logs never start keeps
 the rows in memory until it exits and never writes them. `clickhouse-disks` and `clickhouse-local` keep no rows
-emitted before their logs start.
+emitted before their logs start. Rows emitted after the log has shut down, while the server stops, are dropped and
+not counted.
 
 ## Columns {#columns}
 
@@ -198,7 +199,7 @@ writes the same rows again; `gc_round_attempt_id` tells the attempts apart.
 | `PoolStateUnknown` | the pool state could not be established |
 | `PoolUnreachable` | the pool identity could not be read |
 | `PoolVanished` | the pool is gone for good |
-| `PrecommitManifestPending` | an unfinished part's manifest is not uploaded yet |
+| `PrecommitManifestPending` | the manifest of an unfinished part is missing. Despite the name, it is not still being written: it was written and then lost |
 | `RefLogGap` | a ref-log record is missing below a witness |
 | `RefLogInvalid` | a ref-log record cannot be decoded |
 | `RefLogSealUnconsumed` | an older incarnation's records end without a closing record |
@@ -378,7 +379,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `MountRemount` | `Skipped` | `ForgetInProgress` | The server did not remount because the disk is being forgotten. |
 | `MountRemount` | `Skipped` | `PoolVanished` | The server did not try to remount because the pool is gone for good. |
 | `NamespaceFoldHold` | `Deferred` | `HeldManifestMissing` | GC still holds the reference changes of a namespace at a record whose manifest body was missing in an earlier round. |
-| `NamespaceFoldHold` | `Deferred` | `PrecommitManifestPending` | GC stopped reading the reference changes of a namespace until an unfinished part's manifest is uploaded. |
+| `NamespaceFoldHold` | `Deferred` | `PrecommitManifestPending` | GC stopped reading the reference changes of a namespace because the manifest of an unfinished part is missing; see [when the hold ends](/antalya/cas/architecture/garbage-collection#gc-anomalies). |
 | `NamespaceFoldHold` | `Deferred` | `RefLogGap` | GC stopped reading the reference changes of a namespace at a missing record; it deletes nothing of the pool until the record is readable. |
 | `NamespaceFoldHold` | `Deferred` | `RefLogSealUnconsumed` | GC stopped reading the reference changes of a namespace where an older incarnation's records end without a closing record. |
 | `NamespaceFoldHold` | `Failed` | `CheckpointInvalid` | GC stopped reading the reference changes of a namespace because its checkpoint cannot be decoded. |

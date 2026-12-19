@@ -86,6 +86,8 @@ BootstrapResidual probePoolBootstrapResidual(CasOperation & op, const Layout & l
             }
             if (isProbeSubtreeDebris(probe_root, listed.key) || isProbeSubtreeDebris(intent_probe_root, listed.key))
                 return true;   /// crash leftover / concurrent opener's battery — ignore ([D2])
+            if (op.backendDialect() == Dialect::Emulated && listed.key.starts_with(layout.publicationTempPrefix()))
+                return true;   /// an unfinished local publication's temporary file; nothing reads or removes it
             if (listed.key == catalog_key)
             {
                 has_catalog = true;

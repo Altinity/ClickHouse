@@ -419,8 +419,9 @@ FsckReport coveredReport()
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
         .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
-        .legacy_markers_fixed = true};
+        .legacy_markers_fixed = true, .creator_slots_read = true};
     report.stale_edge_measured = true;
+    report.pending_without_intent_measured = true;
     report.intents_verified = true;
     return report;
 }
@@ -592,8 +593,7 @@ TEST(CASFsckOutput, SummaryLineAndSqlRowUseOneNamePerFactInOneOrder)
 TEST(CASFsckOutput, SummaryLineOfAnUnmeasuredCleanReportIsGolden)
 {
     EXPECT_EQ(formatFsckSummary(FsckReport{}),
-        "status=Ok first_failure_reason= is_partial=0 checks_failed=0 is_intents_verified=0 "
-        "namespaces_creating_stalled=0 namespaces_creating_unproven=0");
+        "status=Ok first_failure_reason= is_partial=0 checks_failed=0 is_intents_verified=0");
 }
 
 TEST(CASFsckOutput, SummaryLineOfAFullyMeasuredCleanReportIsGolden)

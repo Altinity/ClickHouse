@@ -1,7 +1,9 @@
 #pragma once
 
 #include <filesystem>
+#include <iostream>
 #include <memory>
+#include <ostream>
 #include <system_error>
 #include <utility>
 
@@ -12,11 +14,14 @@ namespace DB::Cas::tests
 
 /// Owns a test directory and removes it recursively when destroyed, but only in the process that
 /// created it: a death-test child inherits a copy of every guard and must not delete what the parent
-/// still uses. The removal reports no error, so a failed cleanup cannot mask the test's own result.
+/// still uses. A failed removal is written to `diagnostics` and never throws, so it cannot mask the test's own result.
 class ScopedTestDirectory
 {
 public:
-    explicit ScopedTestDirectory(std::filesystem::path path_) : path(std::move(path_)), owner_pid(::getpid()) {}
+    explicit ScopedTestDirectory(std::filesystem::path path_, std::ostream & diagnostics_ = std::cerr)
+        : path(std::move(path_)), diagnostics(&diagnostics_), owner_pid(::getpid())
+    {
+    }
     ScopedTestDirectory(const ScopedTestDirectory &) = delete;
     ScopedTestDirectory & operator=(const ScopedTestDirectory &) = delete;
 
@@ -24,14 +29,28 @@ public:
     {
         if (::getpid() != owner_pid)
             return;
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
+        try
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            if (ec)
+                *diagnostics << "ScopedTestDirectory: cannot remove " << path.string() << ": " << ec.message() << '\n';
+        }
+        catch (...)
+        {
+            try
+            {
+                *diagnostics << "ScopedTestDirectory: cleanup raised an exception: " << path.native() << '\n';
+            }
+            catch (...) {} // NOLINT(bugprone-empty-catch)
+        }
     }
 
     const std::filesystem::path & getPath() const { return path; }
 
 private:
     std::filesystem::path path;
+    std::ostream * diagnostics;
     pid_t owner_pid;
 };
 

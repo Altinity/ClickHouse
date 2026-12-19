@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
 # A packed part with a projection merges on a content-addressed disk: the projection sub-part rides the
-# parent's transaction and must neither open nor commit its own. CHECK TABLE and reads through the
-# projection are not asserted: the packed projection sub-part fails `checkDataPart` with
-# `BAD_SIZE_OF_FILE_IN_DATA_PART` on a content-addressed disk, before and after the merge.
+# parent's transaction and must neither open nor commit its own.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh

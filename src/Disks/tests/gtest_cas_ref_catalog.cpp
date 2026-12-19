@@ -2445,7 +2445,6 @@ TEST(CASGCRefPlan, RoundInputOwnsObservationsAndSuccessorStateCannotChangePlan)
 
 namespace ProfileEvents
 {
-    extern const Event CASRequestReissue;
     extern const Event CASRefCatalogConflictPause;
 }
 

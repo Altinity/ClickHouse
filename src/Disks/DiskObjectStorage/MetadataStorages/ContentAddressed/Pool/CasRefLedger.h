@@ -188,11 +188,9 @@ public:
         std::function<void()> recovery_pre_first_request_hook_for_test_ = {});
 
     /// Recovers `ns` on first access and resolves `ref_name` from the authoritative cached table.
-    /// The optional staleness argument remains for API compatibility; this mounted writer has no
-    /// alternate shard cache, so the recovered table is always the view used for the result.
     /// `audit` defaults to `Emit` so every existing caller reports the resolve unchanged;
     /// `Deferred` skips the report for a caller that reports it conditionally itself.
-    std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale = false,
+    std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name,
                                        ResolveAudit audit = ResolveAudit::Emit);
     /// `resolveRef` that also returns the table runtime it read, for a later `confirmPinnedRef`. Recovery of a cold
     /// table happens here.

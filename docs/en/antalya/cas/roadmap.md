@@ -23,7 +23,7 @@ with raw payload zones for blobs and manifests.
 **Write path.** Conditional writes for mutable metadata/control objects; mandatory blob `HEAD`
 followed by adoption or unconditional, multipart-capable publication; a bounded thread pool
 fanning out multi-blob part materialization in parallel; carry-forward on mutation for `Wide` parts
-(an untouched column is re-referenced, not re-hashed); opt-in `Packed` parts through
+(an untouched column is re-referenced, not re-hashed); experimental `Packed` parts, enabled explicitly through
 `cas_allow_packed_parts`, with each base or projection `data.packed` archive published as one CAS
 blob. `INSERT` and merge select `Packed` from the part-storage thresholds only when the actual
 destination disk allows it. A mutation preserves the source storage type, except that destination
@@ -46,8 +46,8 @@ timestamp); clean decommission of a permanently departed pool member
 (`SYSTEM CAS DROP POOL MEMBER`).
 
 **Backends.** AWS S3 (`ETag`-based conditional dialect) is validated. Google Cloud Storage's
-generation-token implementation and deterministic tests are complete, but its credentialed
-real-GCS release gate has not run. A capability probe runs when a writable disk starts and refuses a backend that does not enforce the
+generation-token implementation and deterministic tests are complete, but its real-GCS release gate is
+open: the regular `gcs_hmac` live tests passed on an earlier build. The `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS. A capability probe runs when a writable disk starts and refuses a backend that does not enforce the
 conditions CAS depends on.
 
 **Operability.** `system.cas_log`, `system.cas_gc_log`, `system.cas_gc`, `system.cas_disks`, and `system.cas_pool_members` for introspection;
@@ -61,7 +61,7 @@ positioning.
 
 ## In progress / planned {#in-progress}
 
-- **GCS and Azure real-store validation.** The new GCS publication groups still require credentials;
+- **GCS and Azure real-store validation.** The `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS. CI does not supply the credentials required by `test_gcs_live`, so its live cases are skipped;
   Azure has no wired CAS conditional dialect. See [known limitations](#known-limitations) below.
 - **WORM deployments.** A read-only disk mode exists today; a fuller write-once story — a pool
   served immutably, with pinned snapshots for read-only replicas — has a draft design and is not

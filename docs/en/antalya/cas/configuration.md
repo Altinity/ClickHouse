@@ -81,6 +81,18 @@ The bare, uncached form — a storage policy pointing directly at the `CAS` disk
 </policies>
 ```
 
+### Local object storage supports one server process {#local-single-process}
+
+A pool on `object_storage_type = local` is for tests and development, not for production. It emulates conditional writes within one server process. Use one local CAS backend instance per physical pool path. Do not open that path through a second disk configuration or process. Sharing the path over NFS or another shared mount can violate `CAS` invariants even when the servers have different `cas_server_root_id` values. Each process keeps independent token state, and the capability probe does not test cross-process sharing. For a shared pool, use an S3-compatible store that meets the [bucket requirements](/antalya/cas/bucket-requirements). Follow the same single-process rule when using [offline tools](/antalya/cas/operations/debugging#offline-tools).
+
+- **One filesystem.** Keep the whole pool directory on one filesystem. A blob is written to `<pool>/_tmp/` and renamed
+  into `blobs/`. A rename cannot cross filesystems, and the server does not copy instead, so with `blobs/` or `_tmp/`
+  on another mount every blob write fails.
+- **`_tmp/` holds files being written.** A file that a stopped process left in `<pool>/_tmp/` is never used again.
+  It costs only disk space; delete it by hand while the server is stopped. Keep `_tmp/` and `blobs/` separate
+  real directories: do not alias one to the other or make either a symbolic link. A write through a symbolic-link
+  `_tmp` is refused and nothing is written.
+
 ## Disk-level settings {#disk-settings}
 
 The disk element is read by several components at once. `CAS` settings carry the `cas_` prefix;
@@ -92,17 +104,17 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | Setting | Default | Description |
 |---|---|---|
 | `cas_server_root_id` | — (required) | Explicit layout subtree identity; macros expand as in the `s3` `endpoint`. Anchored in the pool by a write-once owner claim — a colliding identity is refused at mount. May not contain `/`, also after macro expansion: `SYSTEM CAS DROP POOL MEMBER` selects objects by key prefix, so a member `a/b` would be drained by a decommission of `a`. A disk configured with such an id refuses to open, including one whose id already owns its owner object in the pool; see [recreating a member whose id contains `/`](/antalya/cas/operations/migration#recreate-id-with-slash) |
-| `cas_scratch_path` | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` | Server-local scratch dir for the write-buffer spill; a relative value is anchored to the server data path |
+| `cas_scratch_path` | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` | Server-local scratch dir for the write-buffer spill; a relative value is anchored to the server data path; see [local scratch space](#local-scratch) |
 | `cas_gc_enabled` | `true` | Run the background GC scheduler on this disk. `false` is a debugging aid, not an operating mode: garbage then accumulates indefinitely and silently — watch `system.cas_gc_log` for round activity if you ever toggle it |
 | `cas_gc_interval_sec` | `60` | Seconds between background GC rounds (≥ 1) |
 | `cas_blob_hash` | `cityhash128` | Pool blob content-hash function (`cityhash128` \| `xxh3-128` \| `sha256`). Recorded in the pool at creation. A hash that the pool has not admitted is refused at mount; any admitted hash can be selected |
 | `cas_blob_hash_allow_new` | `false` | Explicit opt-in to admit a new hash algorithm into an existing pool. One-way: once admitted, the pool carries both algorithms permanently |
-| `cas_allow_packed_parts` | `false` | Allow creation of new `Packed` MergeTree parts on this disk. The decision uses the actual destination disk, not every disk in its storage policy. A `type=cache` disk inherits this capability from the wrapped `CAS` disk; set the key in the `metadata_type=cas` disk block. Existing `Packed` parts remain readable when this setting is `false` |
+| `cas_allow_packed_parts` | `false` | Allow creation of new `Packed` MergeTree parts on this disk. `Packed` parts are experimental and must be enabled explicitly. The decision uses the actual destination disk, not every disk in its storage policy. A `type=cache` disk inherits this capability from the wrapped `CAS` disk; set the key in the `metadata_type=cas` disk block. Existing `Packed` parts remain readable when this setting is `false` |
 | `skip_access_check` | `false` | Skip the boot-time capability probe (start now, fix later). Only the preflight probe is skipped — the check that the object storage supports single-attempt conditional writes still runs on every ordinary writable start. **Not available on a writable generation-token (GCS) disk**, which refuses to mount with it: there, the probe battery is the only proof that a token-exact delete carries its generation precondition. Mount such a disk read-only if you need to defer the check |
 | `cas_mount_lease_ttl_ms` | `40000` | The lease length. A server admits a write only while more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with defaults); every other server waits at least the TTL before fencing or reclaiming its slot (≥ 1, at most 600000 — a larger value is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease). Lower values shorten recovery after this server's crash but reduce tolerance for object-storage and scheduling delays. Set `30000` for faster recovery after a crash, at the costs [below](#mount-lease-costs) |
 | `cas_mount_renew_period_ms` | `10000` | Milliseconds between background mount-lease renewals (≥ 1). It must leave enough time for two attempt envelopes (a renewal write and its settlement read) and the lease safety margin before the TTL expires: `period + 2 × envelope + margin < TTL` |
 | `cas_gc_snapshot_generations_to_keep` | `3` | GC snapshot generations retained. `0` is refused: set a large number instead. `1` is loaded as `2` with a warning: with one generation, a round that loses its commit can delete the generation the pool still adopts |
-| `cas_gc_shards` | `1` | Blob-hash-prefix reducer shards (≥ 1). Recorded in the pool at creation. The pool keeps its recorded count, so a changed value is not a tuning knob for an existing pool. Check the persisted count before you assume a change applied |
+| `cas_gc_shards` | `1` | Blob-hash-prefix reducer shards (≥ 1). Recorded in the pool at creation. The pool keeps its recorded count, so a changed value is not a tuning knob for an existing pool. The value stored in the pool wins: a different value has no effect. A mount whose disk sets a different value logs one `WARNING` that names both values; a disk that leaves the setting out logs nothing. To use another count, create a new pool |
 | `gcs_max_conditional_put_bytes` | 1 GiB | Largest conditional non-blob `PUT` on a generation-token store, including create-if-absent metadata/control artifacts and conditional replacements. Blob publication is unconditional, uses ordinary multipart, and is not subject to this cap |
 | `cas_part_folder_cache_bytes` | 64 MiB | Part-folder view cache byte budget (`0` disables retention) |
 | `cas_part_folder_cache_max_entries` | `10000` | Part-folder view cache entry cap |
@@ -112,7 +124,7 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | `cas_attempt_timeout_ms` | `5000` | Budget for one HTTP attempt of a writable Native mount's control-plane requests (read, head, list, remove, conditional write, the mount-time bucket-versioning probe), at least 1. Together with the connect cap it forms the attempt envelope (`cas_attempt_timeout_ms + 2 × cap`; the cap is `cas_attempt_timeout_ms` itself when the disk's `connect_timeout_ms` is `0`, else `min(connect_timeout_ms, cas_attempt_timeout_ms)`) that the lease arithmetic reserves: one TCP connect and one TLS handshake under the cap each, send/receive bounded per socket operation by `cas_attempt_timeout_ms`. With background renewal the cadence check requires `cas_mount_renew_period_ms + 2 × envelope + cas_lease_safety_margin_ms < cas_mount_lease_ttl_ms`, which puts an effective ceiling on the frozen connect cap: under the defaults (TTL 40000, period 10000, margin 2000) the envelope must stay under 14000, so with the default attempt timeout a disk `connect_timeout_ms` of `0` or of 4500 ms or more refuses to open writable — lower the connect timeout or raise the TTL if you hit this. Blob body publication does not use this budget: its object-creating request is sent once under the disk's `request_timeout_ms`, with the connect timeout under the same cap |
 | `cas_request_window_ms` | `120000` | How long one failing request keeps starting attempts, measured from the start of that request. Every request has its own window, so a series of requests is not bounded by it; the deadlines that successive requests share are the mount lease and the `--timeout` of an offline tool. The same value bounds, on its own, the wait in the catalog queue and the time after which a copy-source confirm starts no new poll pass (a pass already started, and its wait for the table's lock, finish). The read that settles an unclear write has its own window. A conditional update is decided at most 100 times, and a catalog update is submitted at most 100 times: see [updates that keep losing races](#contention-bound). A blob publication is tried at most 8 times, and its upload is under no window. Recovery of a table walks at most 8 times. At the limit the request gives up with a retryable `NETWORK_ERROR`, except when the eighth recovery walk fails: the table load then fails with that walk's own error. When a query loads a part's metadata and neither cache holds it, a `MEMORY_LIMIT_EXCEEDED` from the manifest read is not retried: the query fails at once with its own code. Another query waiting for the same part is not failed by that error: it reads the manifest again under its own memory limit. Every other manifest read, including the fresh read a write makes of a part it changes, still retries that error for the whole window. A writable disk refuses to open unless the window is larger than twice the attempt envelope (a write reserves its attempt and the read that settles it); a read-only disk, unless it is larger than the envelope. On a writable disk, the requests that tables make run under this server's mount lease, and each of their attempts also needs room left in it, so while renewals fail such a request stops when the lease runs out, even inside a longer window. Background lease renewal does not need that room. `90000` gives a 90 s window. `SYSTEM CAS GC STOP` prevents the next attempt of the catalog drain that a scheduled `GC` round runs before its fold, server shutdown that of the namespace removal of an `Atomic` table, and a killed or timed-out query prevents the next retry of a failed attempt, so a stopped request can end before its window does; an attempt in flight runs to its end: see [stopping CAS work](/antalya/cas/operations/troubleshooting#stopping-cas-work) |
 | `cas_lease_safety_margin_ms` | `2000` | Startup-only margin validated against the mount lease TTL: the attempt envelope + `cas_lease_safety_margin_ms` must be strictly less than the mount lease TTL, and `cas_mount_renew_period_ms` + 2 × envelope + `cas_lease_safety_margin_ms` too, or the disk refuses to open writable |
-| `cas_unsafe_remount_no_delay` | `0` | Reclaim a mount slot that carries this server's own uuid at once after a hard restart, without observing the slot's token for the lease TTL. Unsafe whenever two processes can hold the same `server_uuid` (a copied uuid file, a stalled predecessor). After such a reclaim the predecessor can still start conditional writes until its own cutoff (`confirmed deadline − cas_lease_safety_margin_ms − 2 × envelope`) or until its next renewal meets the token guard, and a request it already sent may still materialize later. That is not a data hazard: ref-log keys carry `(writer_epoch, sequence)` and creates are conditional, so two writers can never commit different bodies to one key, and recovery's tombstone settles any straggler (recovery fails closed after 64 successive tombstone-create attempts in one epoch displaced by newly materializing old-epoch transactions). The exposure is availability, not data. Intended for test stands and deployments that guarantee one process per uuid |
+| `cas_unsafe_remount_no_delay` | `0` | Reclaim a mount slot that carries this server's own uuid at once after a hard restart, without observing the slot's token for the lease TTL. Unsafe whenever two processes can hold the same `server_uuid` (a copied uuid file, a stalled predecessor). After such a reclaim the predecessor can still start conditional writes until its own cutoff (`confirmed deadline − cas_lease_safety_margin_ms − 2 × envelope`) or until its next renewal meets the token guard, and a request it already sent may still materialize later. Within each namespace life's ref-log stream, an append conditionally creates the slot identified by `(writer_epoch, sequence)`. Recovery uses a tombstone to close an older epoch that may have ended uncleanly. An overlapping predecessor can still overwrite a file in the same namespace life with bytes it already holds, or move a catalog entry it observed from `Live` to `Removing` while that exact entry still matches. This can lose a metadata update or leave the namespace stuck in `Removing`. Enable this setting only when external controls guarantee that at most one live process can use the same `cas_server_root_id` and `server_uuid` for the pool. |
 | `cas_staging_backend` | `local` | Blob staging backend (`local` \| `s3`); `s3` is opt-in and requires native same-store copy on writable mount. A transaction deletes its staging objects on commit and on abort; mount start removes leftovers of the same `server_root_id`. Neither can see a multipart upload that was never completed, so add an `AbortIncompleteMultipartUpload` lifecycle rule on the bucket to reclaim those |
 
 `cas_mount_lease_ttl_ms` and `cas_mount_renew_period_ms` are local to each server. Startup reclaim and GC's fence-out judge liveness by the mount slot's write
@@ -141,6 +153,17 @@ The `expires_at_ms` stamped into the mount object is a writer-stamped diagnostic
 authorizes a reclaim or a GC fence-out. Local fencing is derived instead from the confirmed
 request's pre-I/O `CLOCK_BOOTTIME` anchor plus the TTL.
 
+### Local scratch space {#local-scratch}
+
+With `cas_staging_backend = local` (the default), `CAS` stages column data files (`.bin`), mark files (`.mrk`, `.mrk2`, `.mrk3`, `.cmrk`, `.cmrk2`, `.cmrk3`), `primary.idx` at the part root, `data.packed`, and `data.packed.tmp` in local `.tmp` files in `cas_scratch_path`. It hashes the file as it writes it and can upload a new blob after the file is finalized.
+
+- Budget for the peak sum of files staged concurrently by inserts, merges, and mutations, including finalized files still held by their transactions. Successful commit or transaction destruction attempts to remove those files.
+- The default scratch directory is separate for each disk. Add the budgets of all disks whose scratch paths use the same filesystem.
+- Startup creates the scratch directory and leaves existing files in place. An abrupt stop or failed cleanup can leave `.tmp` files behind.
+- Any other part file is held in memory while it may still be stored inline. It moves to a local `.tmp` file in the same directory, with either staging backend, when it grows past 1 MiB or when the inline candidates of its transaction would exceed 16 MiB in memory. A file moved for the second reason can still be stored inline.
+
+With `cas_staging_backend = s3`, these file kinds stream to `<pool-prefix>/staging/<server_root_id>/<writer_epoch>/<leaf>` while they are hashed. The first publication attempt can copy the staged object within the store when the destination blob is absent. A replacement, or a later attempt, streams from staging with a fresh envelope. Use this mode when local scratch cannot hold the peak staged volume. Inline candidates still spill to local scratch when either limit above is reached, so budget local scratch for those spills too. A writable disk configured for S3 staging fails at startup when the storage configuration does not advertise native-only copy, with `NOT_IMPLEMENTED` and a message containing `cas_staging_backend=s3 requires native-only same-store copy`.
+
 ### Updates that keep losing races {#contention-bound}
 
 An update of a shared object that keeps losing races to other writers is retried at most 100 times, then fails with
@@ -163,6 +186,16 @@ request window.
   default `cas_request_window_ms`.
 - **Earlier exits:** `KILL QUERY` or `max_execution_time` ends the loop at the next failed answer from the store.
   `SYSTEM CAS GC STOP` ends `GC`'s own catalog updates at their next attempt.
+
+### Docker scratch-directory ownership {#docker-scratch-ownership}
+
+**Docker.** When the shell entrypoint starts as root with default ownership handling, it creates configured disk directories and their missing parents. For a `local` disk under `<clickhouse-path>/disks/`, this can create `disks/` as root while changing ownership only within the configured disk directory. If `disks/` is not writable by the server user and ClickHouse must create `disks/<cas-disk>/` under it, disk initialization fails with a permission error. Put the sibling disk outside `disks/`, for example under `/var/lib/clickhouse/local_disks/<name>/`, or set `cas_scratch_path` to a directory the server user can create or write to:
+
+```xml
+<cas_scratch_path>cas-scratch/cas/</cas_scratch_path>
+```
+
+A relative value is anchored to the server data path, so this one becomes `<clickhouse-path>/cas-scratch/cas/`. See [local scratch space](#local-scratch).
 
 ### Lease TTL: 30 s, 40 s and 120 s {#mount-lease-costs}
 
@@ -189,7 +222,7 @@ restart wait.
 
 ### Enabling `Packed` parts {#enabling-packed-parts}
 
-Set `cas_allow_packed_parts` in the block of the `CAS` disk with `metadata_type=cas`. A
+`Packed` parts are experimental and off by default. You enable them explicitly. Set `cas_allow_packed_parts` in the block of the `CAS` disk with `metadata_type=cas`. A
 `type=cache` disk above it inherits the capability from the wrapped `CAS` disk and cannot override
 it. The setting delegates the existing MergeTree part-storage choice to that disk. When it is
 `true`, the usual `min_bytes_for_full_part_storage` and
@@ -228,6 +261,21 @@ Downgrade to a binary without CAS Packed support is not supported in the current
 `cas_allow_packed_parts = false` does not rewrite existing `Packed` parts and is not a safe downgrade
 procedure. Such an older binary also rejects the unknown `cas_allow_packed_parts` key even when its
 value is `false`.
+
+### Tables with another storage policy {#orphaned-parts-search}
+
+With sanity checks enabled and no explicit `disk` setting, a `MergeTree` table using a non-default storage policy checks eligible disks outside its policy when loading parts. With the default [`search_orphaned_parts_disks`](/reference/settings/merge-tree-settings/other#search_orphaned_parts_disks) = `'any'`, this can include an extra `CAS` disk. The check raises `UNKNOWN_DISK` if it finds an entry with a valid part name on an extra disk.
+
+An error from the directory probe can fail the table load. During transient mount unavailability, the extra `CAS` disk can raise `NETWORK_ERROR` with a message containing `mount lease not held`.
+
+`local` skips eligible extra remote disks, which include `CAS` disks backed by remote object storage. A `CAS` disk backed by local object storage counts as a local disk, so `local` still checks it, as it checks every eligible extra local disk; for such a disk use `none`. Parts left on extra remote disks after a policy change no longer trigger `UNKNOWN_DISK` in this check. `none` skips the extra-disk check entirely: it also skips the extra local disks, so a part left on one of them is no longer reported. Both values leave the loading of parts from policy disks in place. Final drop cleanup skips extra remote disks when the `MergeTree` storage object is available and this setting is `local`.
+
+```sql
+CREATE TABLE t (...) ENGINE = MergeTree ORDER BY ...
+SETTINGS storage_policy = '<policy>', search_orphaned_parts_disks = 'local';
+```
+
+If startup loading already failed, restart ClickHouse after the extra disk is available again; see [troubleshooting](/antalya/cas/operations/troubleshooting#troubleshooting).
 
 ## Recommended keep-alive settings {#recommended-keep-alive-settings}
 

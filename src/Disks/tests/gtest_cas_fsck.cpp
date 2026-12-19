@@ -93,8 +93,9 @@ FsckReport coveredReport()
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
         .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
-        .legacy_markers_fixed = true};
+        .legacy_markers_fixed = true, .creator_slots_read = true};
     report.stale_edge_measured = true;
+    report.pending_without_intent_measured = true;
     return report;
 }
 
@@ -671,7 +672,7 @@ TEST(CASFsck, TheCreatingRowNoteNamesTheLeaderAndTheCreatorsOwnCleanup)
     EXPECT_NE(unreadable.find("unreadable (injected)"), String::npos) << unreadable;
     EXPECT_EQ(note(CreatorSlotStatus::Terminal).find(owner_clause), String::npos) << note(CreatorSlotStatus::Terminal);
 
-    FsckReport rep;
+    FsckReport rep = coveredReport();
     rep.pending_gc = 3;
     rep.catalog_has_no_walkable_row = true;
     const String pipeline = formatFsckPipelineNote(rep);
@@ -724,7 +725,7 @@ TEST(CASFsck, AnUnreadableCreatorSlotMarksItsRowAndTheScanGoesOn)
 /// note on the deletion pipeline stop calling the backlog "no action needed".
 TEST(CASFsck, ThePipelineNoteSaysNoActionNeededUnlessNoCatalogRowIsWalkable)
 {
-    FsckReport rep;
+    FsckReport rep = coveredReport();
     rep.pending_gc = 3;
     rep.stalled_creating = 1;
     EXPECT_NE(formatFsckPipelineNote(rep).find("no action needed"), String::npos) << formatFsckPipelineNote(rep);
@@ -732,6 +733,18 @@ TEST(CASFsck, ThePipelineNoteSaysNoActionNeededUnlessNoCatalogRowIsWalkable)
     const String note = formatFsckPipelineNote(rep);
     EXPECT_EQ(note.find("no action needed"), String::npos) << note;
     EXPECT_NE(note.find("Creating"), String::npos) << note;
+}
+
+/// A blob of a namespace the scan did not walk reads as unreferenced, so the pipeline note says nothing about a backlog
+/// the summary line leaves unmeasured.
+TEST(CASFsckCoverage, ThePipelineNoteIsSilentWhereTheBacklogWasNotMeasured)
+{
+    FsckReport rep = coveredReport();
+    rep.pending_gc = 3;
+    ASSERT_FALSE(formatFsckPipelineNote(rep).empty()) << "positive control";
+    rep.unchecked = 1;
+    EXPECT_EQ(formatFsckPipelineNote(rep), "");
+    EXPECT_FALSE(fsckBacklogClassesMeasured(rep));
 }
 
 TEST(CASFsck, ACatalogOfOnlyCreatingRowsHasNoWalkableRow)
@@ -917,6 +930,102 @@ TEST(CASFsck, DuplicateLifeIdIsReportedWhileAnUnrelatedUniqueNamespaceStillProgr
     EXPECT_GE(report.lifeless_keys, 1u);
     EXPECT_GE(report.reachable, 1u) << "the unrelated unique namespace must still be audited";
     EXPECT_EQ(report.dangling(), 0u);
+}
+
+/// Two catalog rows with a duplicate life id are not walked, so both namespaces are unchecked: the report must not read
+/// as covering them, and each row names its namespace.
+TEST(CASFsck, DuplicateLifeIdLeavesBothNamespacesUnchecked)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(op, layout);
+    snapshot.catalog.entries.push_back(CatalogEntry{
+        .ns = RootNamespace{"bad/a"}, .state = NsState::Live, .incarnation = UInt128{777}});
+    snapshot.catalog.entries.push_back(CatalogEntry{
+        .ns = RootNamespace{"bad/b"}, .state = NsState::Removing, .incarnation = UInt128{777}, .removal_started_round = 1});
+    std::sort(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+        [](const CatalogEntry & lhs, const CatalogEntry & rhs) { return lhs.ns.string() < rhs.ns.string(); });
+    const auto catalog_head = op.head(layout.refCatalogKey(), Retry::once());
+    ASSERT_TRUE(catalog_head.has_value());
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+
+    const FsckReport report = runFsck(*store, /*detail=*/false);
+
+    EXPECT_EQ(report.unchecked, 2u) << formatFsckSummary(report);
+    std::vector<String> notes;
+    for (const FsckObject & o : report.objects)
+        if (o.cls == FsckClass::Unchecked)
+            notes.push_back(o.reachable_from.at(0));
+    ASSERT_EQ(notes.size(), 2u);
+    std::sort(notes.begin(), notes.end());
+    EXPECT_NE(notes[0].find("namespace bad/a "), String::npos) << notes[0];
+    EXPECT_NE(notes[1].find("namespace bad/b "), String::npos) << notes[1];
+    EXPECT_TRUE(report.incomplete());
+    EXPECT_TRUE(isNullCell(report, "blobs_unreferenced")) << "an unwalked namespace hides its references";
+}
+
+/// A namespace whose life id another catalog row shares is skipped by the stale-edge listing too, so its present
+/// manifest is missing from the live-source set: its folded edge must not be reported as stale. Its blob is not
+/// labelled as backlog either, and the stale-edge check, already off, reads no manifest of the unique namespace.
+TEST(CASFsck, DuplicateLifeIdDoesNotTurnAFoldedEdgeIntoAStaleReference)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, layout, DB::UInt128(1));
+    writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    const uint64_t sequence = publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r);
+    writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, sequence});
+    const RootNamespace unique_ns{"01/bb@cas@"};
+    const ManifestRef unique_ref = ref(2, 0xB2);
+    writeBlobBody(*backend, layout, DB::UInt128(2));
+    writeManifestRaw(*backend, layout, unique_ns, unique_ref, {blobEntryFor("b", DB::UInt128(2))});
+    const uint64_t unique_sequence = publishCommittedTransition(*backend, layout, unique_ns, "tbl2", std::nullopt, unique_ref);
+    writeFsckCheckpoint(*backend, layout, unique_ns, RefTxnId{1, unique_sequence});
+    Gc gc(store, hexToU128("00000000000000000000000000000001"));
+    gc.runRegularRound();   /// the `+1` of the present manifest is folded
+
+    CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(op, layout);
+    std::optional<UInt128> life;
+    for (const CatalogEntry & entry : snapshot.catalog.entries)
+        if (entry.ns == ns)
+            life = entry.incarnation;
+    ASSERT_TRUE(life.has_value());
+    snapshot.catalog.entries.push_back(CatalogEntry{.ns = RootNamespace{"bad/a"}, .state = NsState::Live, .incarnation = *life});
+    std::sort(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+        [](const CatalogEntry & lhs, const CatalogEntry & rhs) { return lhs.ns.string() < rhs.ns.string(); });
+    const auto catalog_head = op.head(layout.refCatalogKey(), Retry::once());
+    ASSERT_TRUE(catalog_head.has_value());
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+
+    const String unique_manifest = layout.manifestKey(ManifestId{unique_ns, unique_ref});
+    backend->resetCounts();
+    (void)runFsck(*store, /*detail=*/false);
+    const uint64_t reads_without_stale_edge_check = backend->getCount(unique_manifest);
+    backend->resetCounts();
+
+    const FsckReport report = runFsck(*store, /*detail=*/true);
+
+    EXPECT_EQ(report.unchecked, 2u) << formatFsckSummary(report);
+    EXPECT_EQ(report.stale_edge, 0u) << formatFsckSummary(report);
+    for (const FsckObject & o : report.objects)
+    {
+        EXPECT_NE(o.cls, FsckClass::StaleEdge) << o.key;
+        EXPECT_NE(o.cls, FsckClass::AwaitingGc) << o.key << ": a committed manifest of an unwalked namespace may reference it";
+    }
+    EXPECT_TRUE(std::any_of(report.objects.begin(), report.objects.end(), [&](const FsckObject & o)
+        { return o.cls == FsckClass::Unchecked && o.key == layout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(1))}); }))
+        << "the blob of the skipped namespace is reported unchecked";
+    EXPECT_TRUE(isNullCell(report, "blobs_with_stale_references")) << formatFsckSummary(report);
+    EXPECT_EQ(backend->getCount(unique_manifest), reads_without_stale_edge_check)
+        << "the disabled stale-edge check read the unique namespace's manifest";
 }
 
 /// A physical namespace-life key whose life id is ambiguous in the POST-LISTING cut (two catalog rows
@@ -2173,7 +2282,22 @@ public:
             (void)CountingBackend::remove(key, expected_value + "#refused", access);
             throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "injected refusal of the delete of {}", key);
         }
-        return CountingBackend::remove(key, expected_value, access);
+        const RawRemoval removal = CountingBackend::remove(key, expected_value, access);
+        bool lose_answer = false;
+        {
+            std::lock_guard lock(hook_mutex);
+            lose_answer = lost_delete_answers.erase(key) > 0;
+        }
+        if (lose_answer)
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected loss of the answer of the delete of {}", key);
+        return removal;
+    }
+
+    /// The next delete of `key` is applied and its answer is lost, so the retry finds the key gone.
+    void loseTheAnswerOfTheNextDelete(const String & key)
+    {
+        std::lock_guard lock(hook_mutex);
+        lost_delete_answers.insert(key);
     }
 
     /// Runs `hook` before each stream of a key that contains `fragment`, except the streams the hook itself opens.
@@ -2210,6 +2334,7 @@ private:
     std::mutex hook_mutex;
     std::map<String, std::pair<size_t, std::function<void()>>> read_hooks;
     std::map<String, std::function<void()>> head_hooks;
+    std::set<String> lost_delete_answers;
     String stream_fragment;
     std::function<void(const String &)> stream_hook;
     bool in_stream_hook = false;
@@ -2728,6 +2853,26 @@ TEST(CASFsck, FixLoopChecksTheDeadlineBeforeEachRequest)
         EXPECT_EQ(objectPresent(*f.backend, keys[0]), slow == 0);
         EXPECT_TRUE(objectPresent(*f.backend, keys[1]));
     }
+}
+
+/// A delete whose answer was lost landed: its retry finds the marker gone, and the marker counts as deleted.
+TEST(CASFsck, AMarkerDeleteWhoseAnswerWasLostCountsAsDeleted)
+{
+    FsckIntentFixture f;
+    f.marker(1);
+    f.marker(2);
+    const std::vector<String> keys{f.markerKey(1), f.markerKey(2)};
+    f.backend->loseTheAnswerOfTheNextDelete(keys[0]);
+    f.backend->clearJournal();
+
+    const LegacyMarkerRemoval removal = removeLegacyMarkers(*f.store, keys, *makeBoundedPool(1),
+        fsckDeadlineIn(*f.store, std::chrono::hours(1)), {});
+
+    EXPECT_EQ(countKeyRequests(f.backend->journal(), JournalVerb::Remove, keys[0]), 2u) << "positive control: the delete was retried";
+    EXPECT_EQ(removal.deleted, 2u);
+    EXPECT_EQ(removal.absent, 0u);
+    EXPECT_FALSE(objectPresent(*f.backend, keys[0]));
+    EXPECT_FALSE(objectPresent(*f.backend, keys[1]));
 }
 
 namespace
@@ -3612,10 +3757,106 @@ TEST(CASFsckPartial, TimeLeftShorterThanOneAttemptEndsTheRefWalkAsPartial)
     EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'walking refs'"), String::npos) << report.partial_reason;
     EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
     EXPECT_FALSE(anyNoteContains(report, "could not")) << formatFsckSummary(report);
-    EXPECT_TRUE(std::holds_alternative<uint64_t>(fsckCell(report, "ref_records_walked")))
-        << "the walk started, so what it counted stays: " << formatFsckSummary(report);
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(fsckCell(report, "blobs_reachable")))
-        << "the presence check never started: " << formatFsckSummary(report);
+    for (const char * name : {"ref_records_walked", "blobs_referenced", "blob_references", "blob_references_payload_bytes"})
+        EXPECT_TRUE(isNullCell(report, name)) << name << ": the walk did not finish, so its count is unknown: " << formatFsckSummary(report);
+    EXPECT_TRUE(isNullCell(report, "blobs_reachable")) << "the presence check never started: " << formatFsckSummary(report);
+}
+
+/// A deadline during the presence check of the referenced blobs leaves its counts unknown, not a lower bound. A malformed
+/// key the listing already showed stays a finding.
+TEST(CASFsckPartial, ADeadlineInThePresenceCheckLeavesTheReachableCountsNull)
+{
+    FsckGcFixture f(/*create_budget=*/0, {1, 2});
+    removeFsckFixtureKey(*f.backend, f.bodyKey(1));
+    {
+        OperationForTest op(*f.backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).create(f.store->layout().blobsPrefix() + "ch128/aa/aa00.publish-1.tmp", "x", Retry::standard())));
+    }
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    bool headed = false;
+    f.backend->beforeHead(f.bodyKey(1), [clock, &headed]
+    {
+        clock->advance(2000);
+        headed = true;
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(headed) << "positive control: the presence check sent the HEAD of the missing body";
+    ASSERT_TRUE(rep.partial) << formatFsckSummary(rep);
+    for (const char * name : {"blobs_reachable", "blobs_reachable_stored_bytes", "blobs_listed_stored_bytes", "namespaces_unchecked"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+    const ReportCell unparsable = fsckCell(rep, "keys_unparsable");
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(unparsable)) << formatFsckSummary(rep);
+    EXPECT_EQ(std::get<uint64_t>(unparsable), 1u) << formatFsckSummary(rep);
+}
+
+/// Two `Creating` rows sharing a life id are ambiguous although no key of that life exists yet. A deadline before the
+/// namespace listings still counts the duplicate as an unparsable key, once, as a complete scan does.
+TEST(CASFsckPartial, ADeadlineInThePresenceCheckStillCountsADuplicateLifeOfCreatingRows)
+{
+    FsckGcFixture f(/*create_budget=*/0, {1, 2});
+    removeFsckFixtureKey(*f.backend, f.bodyKey(1));
+    {
+        OperationForTest op(*f.backend);
+        const Layout & layout = f.store->layout();
+        CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(*op, layout);
+        for (const char * ns : {"bad/a", "bad/b"})
+            snapshot.catalog.entries.push_back(CatalogEntry{
+                .ns = RootNamespace{ns}, .state = NsState::Creating, .incarnation = UInt128{777},
+                .creator = CreatorFence{.server_root_id = "never-mounted", .writer_epoch = 1, .fence_generation = 1}});
+        std::sort(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+            [](const CatalogEntry & lhs, const CatalogEntry & rhs) { return lhs.ns.string() < rhs.ns.string(); });
+        const auto catalog_head = (*op).head(layout.refCatalogKey(), Retry::once());
+        ASSERT_TRUE(catalog_head.has_value());
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).replace(layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+    }
+    EXPECT_EQ(runFsck(*f.store, /*detail=*/false).lifeless_keys, 1u) << "positive control: a complete scan counts it once";
+
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    bool headed = false;
+    f.backend->beforeHead(f.bodyKey(1), [clock, &headed]
+    {
+        clock->advance(2000);
+        headed = true;
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(headed) << "positive control: the presence check sent the HEAD of the missing body";
+    ASSERT_TRUE(rep.partial) << formatFsckSummary(rep);
+    const ReportCell unparsable = fsckCell(rep, "keys_unparsable");
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(unparsable)) << formatFsckSummary(rep);
+    EXPECT_EQ(std::get<uint64_t>(unparsable), 1u) << formatFsckSummary(rep);
+}
+
+/// A deadline before the catalog read leaves the counts of `Creating` rows unknown.
+TEST(CASFsckPartial, ADeadlineBeforeTheCatalogReadLeavesTheCreatingRowCountsNull)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const auto run = [&](const ToolDeadline & deadline)
+    {
+        return runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true, /*namespace_prefix=*/{},
+                       /*fix_legacy_markers=*/false, /*verify_intents=*/false, /*fix_concurrency=*/1, /*read_creator_slots=*/true);
+    };
+    const FsckReport control = run({});
+    for (const char * name : {"namespaces_creating_stalled", "namespaces_creating_unproven"})
+        EXPECT_FALSE(isNullCell(control, name)) << "positive control: " << name << ": " << formatFsckSummary(control);
+
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(1));
+    clock->advance(2000);
+    const FsckReport rep = run(deadline);
+
+    ASSERT_TRUE(rep.partial) << formatFsckSummary(rep);
+    EXPECT_NE(rep.partial_reason.find("reading the catalog"), String::npos) << rep.partial_reason;
+    for (const char * name : {"namespaces_creating_stalled", "namespaces_creating_unproven"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
 }
 
 namespace
@@ -4867,6 +5108,25 @@ TEST(CASFsck, UnparsableBlobKeyWithNoGcStateIsKeyUnparsable)
         }
 }
 
+/// The temporary file of an emulated publication lives under `_tmp/`, which FSCK does not list; the same file under
+/// `blobs/` is still a foreign key.
+TEST(CASFsck, ALeftoverPublicationTemporaryUnderTmpIsNoFinding)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const String leaf = "ch128/aa/aa00.publish-1.tmp";
+    plantForeignBody(*backend, store->layout().poolPrefix() + "/_tmp/" + leaf);
+
+    const FsckReport scratch_only = runFsck(*store, /*detail=*/true);
+    EXPECT_EQ(scratch_only.lifeless_keys, 0u) << formatFsckSummary(scratch_only);
+    EXPECT_EQ(fsckStatus(scratch_only), DB::Cas::CasEventStatus::Ok) << formatFsckSummary(scratch_only);
+
+    plantForeignBody(*backend, store->layout().blobsPrefix() + leaf);
+    const FsckReport under_blobs = runFsck(*store, /*detail=*/true);
+    EXPECT_EQ(under_blobs.lifeless_keys, 1u) << formatFsckSummary(under_blobs);
+    EXPECT_EQ(fsckReason(under_blobs), FsckReason::KeyUnparsable);
+}
+
 /// A `gc/state` the scan cannot read leaves real bodies `Unchecked`; a key that is no blob key is not one of them.
 TEST(CASFsck, UnparsableBlobKeyUnderAnUnreadSnapshotIsKeyUnparsableNotUnchecked)
 {
@@ -5034,6 +5294,7 @@ TEST(CASFsck, UnreadableIntentOfAPendingRowIsAHardFinding)
     EXPECT_EQ(rep.pending_gc, 0u) << "an intent that was not read is not a read-confirmed one";
     EXPECT_EQ(rep.awaiting_gc + rep.unaccounted + rep.pending_intent_absent + rep.standing_present, 0u) << "the unread row is in no class";
     EXPECT_EQ(formatFsckPipelineNote(rep), "") << "no `expected` note over a row nobody read";
+    EXPECT_TRUE(isNullCell(rep, "blobs_pending_without_intent")) << "the unread row may be one: " << formatFsckSummary(rep);
 }
 
 /// A scan whose deadline is already in the past: partial_on_deadline=false keeps the old
@@ -5111,6 +5372,29 @@ TEST(CASFsckPartial, FindingRecordedBeforeTheCutIsReportedAndNotClean)
     const String line = formatFsckSummary(rep);
     EXPECT_NE(line.find("keys_unparsable=1"), String::npos) << line;
     EXPECT_NE(line.find("is_partial=1"), String::npos) << line;
+}
+
+/// A deadline during the classification of the unreferenced blobs leaves every backlog count unknown, and no
+/// "expected" note is printed over a count that stopped short.
+TEST(CASFsckPartial, ADeadlineInTheBacklogClassificationLeavesItsCountsNull)
+{
+    FsckGcFixture f(/*create_budget=*/0, {1, 2, 3, 4});
+    f.drop();
+    f.round();
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    for (const uint64_t b : {1, 2, 3, 4})
+        f.backend->beforeHead(f.bodyKey(b), [clock] { clock->advance(2000); });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/true, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(rep.partial);
+    ASSERT_NE(rep.partial_reason.find("during 'head-checking retired bodies'"), String::npos) << rep.partial_reason;
+    ASSERT_GT(rep.blobs_unreferenced, 0u) << "positive control: the classification started";
+    for (const char * name : {"blobs_unreferenced", "blobs_unreferenced_scheduled_for_deletion", "blobs_pending_intent_absent",
+                              "blobs_pending_token_rejected", "blobs_standing_present", "blobs_awaiting_fold", "blobs_unaccounted"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+    EXPECT_EQ(formatFsckPipelineNote(rep), "");
 }
 
 /// A deadline that is not reached leaves the report clean: `clean` does not depend on a deadline existing.
@@ -5193,6 +5477,14 @@ const std::set<String> kPoolWideFields = {"keys_unparsable", "blobs_unreferenced
     "legacy_markers", "legacy_markers_deleted", "legacy_markers_changed", "namespace_objects_pending_cleanup",
     "namespace_objects_pending_cleanup_stored_bytes", "namespace_lives_pending_cleanup", "blobs_listed_stored_bytes",
     "intents_stored_bytes"};
+/// Measured only by a scan that reads the creator slots, as `cas-fsck` does; the scans below read none.
+const std::set<String> kCreatorSlotFields = {"namespaces_creating_stalled", "namespaces_creating_unproven"};
+
+std::set<String> withCreatorSlotFields(std::set<String> names)
+{
+    names.insert(kCreatorSlotFields.begin(), kCreatorSlotFields.end());
+    return names;
+}
 }
 
 /// A complete scan of the whole pool measures every field; only what it did not run is `NULL`.
@@ -5203,12 +5495,13 @@ TEST(CASFsckCoverage, AWholePoolScanMeasuresEveryFieldItRan)
     writeOneHealthyNamespace(*backend, store->layout(), RootNamespace{"00/coverage_whole@cas@"}, 1);
 
     const FsckReport plain = runFsck(*store, /*detail=*/false);
-    EXPECT_EQ(nullFields(plain), (std::set<String>{"blobs_with_stale_references", "blobs_with_stale_references_superseded", "intents_current",
-        "intents_replaced", "intents_body_gone", "legacy_markers_deleted", "legacy_markers_changed"})) << formatFsckSummary(plain);
+    EXPECT_EQ(nullFields(plain), withCreatorSlotFields({"blobs_with_stale_references", "blobs_with_stale_references_superseded",
+        "intents_current", "intents_replaced", "intents_body_gone", "legacy_markers_deleted", "legacy_markers_changed"}))
+        << formatFsckSummary(plain);
     EXPECT_TRUE(plain.clean()) << formatFsckSummary(plain);
 
     const FsckReport full = runFsck(*store, /*detail=*/true, {}, {}, false, {}, /*fix_legacy_markers=*/false, /*verify_intents=*/true);
-    EXPECT_EQ(nullFields(full), (std::set<String>{"legacy_markers_deleted", "legacy_markers_changed"})) << formatFsckSummary(full);
+    EXPECT_EQ(nullFields(full), withCreatorSlotFields({"legacy_markers_deleted", "legacy_markers_changed"})) << formatFsckSummary(full);
 }
 
 /// A scan scoped to namespaces lists neither `blobs/` nor the namespace tree nor the intents, so their measurements are
@@ -5222,7 +5515,7 @@ TEST(CASFsckCoverage, AScopedScanLeavesThePoolWideMeasurementsNull)
 
     const FsckReport scoped = runFsck(*store, /*detail=*/false, {}, {}, false, /*namespace_prefix=*/"nsa");
 
-    std::set<String> expected = kPoolWideFields;
+    std::set<String> expected = withCreatorSlotFields(kPoolWideFields);
     expected.erase("manifests_unreferenced");
     EXPECT_EQ(nullFields(scoped), expected) << formatFsckSummary(scoped);
     EXPECT_EQ(std::get<uint64_t>(fsckCell(scoped, "blobs_reachable")), 1u);
@@ -5241,7 +5534,7 @@ TEST(CASFsckCoverage, ADeadlineBeforeTheFirstPhaseLeavesEveryMeasurementNull)
                                       /*partial_on_deadline=*/true);
 
     ASSERT_TRUE(report.partial);
-    std::set<String> expected = kPoolWideFields;
+    std::set<String> expected = withCreatorSlotFields(kPoolWideFields);
     expected.insert({"blobs_reachable", "blobs_missing", "manifests_missing_or_mismatched", "namespaces_chain_broken", "namespaces_unchecked",
         "ref_records_walked", "blobs_reachable_stored_bytes", "blob_references_payload_bytes", "blobs_referenced", "blob_references"});
     EXPECT_EQ(nullFields(report), expected) << formatFsckSummary(report);
@@ -6837,6 +7130,122 @@ TEST(CASFsckInterrupt, NoQueryMeansNoInterruption)
     EXPECT_NO_THROW(makeQueryInterruptCheck(nullptr)());
 }
 
+/// A request that keeps failing is reissued until its retry window closes. An interruption that fires during those
+/// reissues stops them: no read is sent after it.
+TEST(CASFsckInterrupt, ARequestRetryLoopStopsAtTheInterruption)
+{
+    for (const int code : {DB::ErrorCodes::TIMEOUT_EXCEEDED, DB::ErrorCodes::QUERY_WAS_CANCELLED})
+    {
+        SCOPED_TRACE(DB::ErrorCodes::getName(code));
+        auto backend = std::make_shared<FsckFaultBackend>();
+        const PoolPtr store = openPoolForTest(backend);
+        const auto clock = VirtualRetryClock::installOn(store);
+        const String catalog_key = store->layout().refCatalogKey();
+        backend->timed_out_reads.insert(catalog_key);
+        std::optional<uint64_t> reads_at_interruption;
+        const ToolDeadline interruptible = ToolDeadline().withInterrupt([&]
+        {
+            if (clock->pauseCount() == 0)
+                return;
+            if (!reads_at_interruption)
+                reads_at_interruption = backend->getCount(catalog_key);
+            throw DB::Exception(code, "interrupted");
+        });
+
+        expectThrowsCodeWithMessage(code, "interrupted", [&] { runFsck(*store, /*detail=*/false, {}, interruptible); });
+
+        ASSERT_TRUE(reads_at_interruption.has_value());
+        EXPECT_EQ(backend->getCount(catalog_key), *reads_at_interruption) << "a read was reissued after the interruption";
+    }
+}
+
+/// The control of the test above: without an interruption the failing read is reissued after its pause.
+TEST(CASFsckInterrupt, WithoutAnInterruptionAFailingReadIsReissued)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    const PoolPtr store = openPoolForTest(backend);
+    const auto clock = VirtualRetryClock::installOn(store);
+    const String catalog_key = store->layout().refCatalogKey();
+    backend->timed_out_reads.insert(catalog_key);
+    const uint64_t reads_before = backend->getCount(catalog_key);
+
+    EXPECT_ANY_THROW(runFsck(*store, /*detail=*/false));
+
+    EXPECT_GT(clock->pauseCount(), 0u);
+    EXPECT_GT(backend->getCount(catalog_key) - reads_before, 1u);
+}
+
+namespace
+{
+
+/// Records whether the intent prefix was listed.
+class IntentListingBackend final : public InMemoryBackend
+{
+public:
+    String intents_prefix;
+    std::atomic<bool> intents_listed{false};
+
+    RawListPage list(const String & prefix, const String & cursor, size_t limit, TransportAccess & access) override
+    {
+        if (prefix == intents_prefix)
+            intents_listed = true;
+        return InMemoryBackend::list(prefix, cursor, limit, access);
+    }
+};
+
+}
+
+/// A deadline that ends the intent listing leaves the intent cells unknown: the listing did not return.
+TEST(CASFsckCoverage, ADeadlineInTheIntentListingLeavesTheIntentCountsNull)
+{
+    auto backend = std::make_shared<IntentListingBackend>();
+    const PoolPtr store = openPoolForTest(backend);
+    backend->intents_prefix = store->layout().blobIntentsPrefix();
+    const ToolDeadline interruptible = ToolDeadline().withInterrupt([&]
+    {
+        if (backend->intents_listed)
+            throw DB::Exception(DB::ErrorCodes::TIMEOUT_EXCEEDED, "interrupted");
+    });
+
+    const FsckReport report = runFsck(*store, /*detail=*/false, {}, interruptible, /*partial_on_deadline=*/true, "",
+                                      /*fix_legacy_markers=*/false, /*verify_intents=*/true);
+
+    ASSERT_TRUE(backend->intents_listed) << "positive control: the scan reached the intent listing";
+    ASSERT_TRUE(report.partial);
+    EXPECT_FALSE(report.intents_verified);
+    EXPECT_TRUE(isNullCell(report, "intents_listed")) << formatFsckSummary(report);
+    EXPECT_TRUE(isNullCell(report, "intents_stored_bytes")) << formatFsckSummary(report);
+}
+
+/// A deadline inside the verification of the listed intents leaves the intent cells unknown: the scan counted part of
+/// them.
+TEST(CASFsckCoverage, ADeadlineInTheIntentVerificationLeavesTheIntentCountsNull)
+{
+    FsckGcFixture f;
+    f.drop();
+    f.round();
+    std::atomic<bool> verifying{false};
+    const FsckProgress on_progress = [&](FsckProgressStep step, std::string_view phase, std::string_view, uint64_t, double)
+    {
+        if (step == FsckProgressStep::Start && phase == "verifying blob intents")
+            verifying = true;
+    };
+    const ToolDeadline interruptible = ToolDeadline().withInterrupt([&]
+    {
+        if (verifying)
+            throw DB::Exception(DB::ErrorCodes::TIMEOUT_EXCEEDED, "interrupted");
+    });
+
+    const FsckReport report = runFsck(*f.store, /*detail=*/false, on_progress, interruptible, /*partial_on_deadline=*/true, "",
+                                      /*fix_legacy_markers=*/false, /*verify_intents=*/true);
+
+    ASSERT_TRUE(verifying) << "positive control: the scan reached the verification";
+    ASSERT_TRUE(report.partial);
+    EXPECT_FALSE(report.intents_verified);
+    for (const char * name : {"intents_listed", "intents_stored_bytes", "intents_current", "intents_body_gone"})
+        EXPECT_TRUE(isNullCell(report, name)) << name << ": " << formatFsckSummary(report);
+}
+
 namespace
 {
 
@@ -6966,6 +7375,74 @@ TEST(CASFsck, PendingSuspectIsInconclusiveWhenTheRereadWentBackwards)
     EXPECT_EQ(rep.pending_intent_absent, 0u) << "the row was not shown to move on";
     EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
     EXPECT_FALSE(rep.clean());
+}
+
+/// A suspect the second read of `gc/state` could not settle leaves `blobs_pending_without_intent` unknown, not 0.
+TEST(CASFsckCoverage, AnInconclusivePendingSuspectLeavesItsCountNull)
+{
+    FsckGcFixture f;
+    f.drop();
+    f.round();
+    f.removeIntent(1);
+    f.backend->beforeRead(f.store->layout().gcStateKey(), 1, [&]
+    {
+        OperationForTest op(*f.backend);
+        const auto current = (*op).read(f.store->layout().gcStateKey(), Retry::standard());
+        GcState fresh;
+        fresh.gc_shards = decodeGcState(current->bytes).gc_shards;
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).replace(f.store->layout().gcStateKey(), encodeGcState(fresh), current->etag, Retry::once())));
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false);
+
+    ASSERT_EQ(rep.intent_unread, 1u) << "positive control: the suspect stayed open. " << formatFsckSummary(rep);
+    EXPECT_TRUE(isNullCell(rep, "blobs_pending_without_intent")) << formatFsckSummary(rep);
+    for (const char * name : {"blobs_unreferenced_scheduled_for_deletion", "blobs_pending_intent_absent", "blobs_pending_token_rejected"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": the open suspect may belong here: " << formatFsckSummary(rep);
+    EXPECT_FALSE(fsckPendingClassesMeasured(rep));
+}
+
+/// A `pending` row whose intent could not be read may belong to any `pending` class, so their counts are unknown, not 0.
+/// The classes no `pending` row falls into stay measured.
+TEST(CASFsckCoverage, AnUnreadPendingRowLeavesThePendingClassCountsNull)
+{
+    FsckGcFixture f;
+    f.drop();
+    f.round();
+    f.backend->refused_reads.insert(f.intentKey(1));
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false);
+
+    ASSERT_EQ(rep.intent_unread, 1u) << "positive control: the intent read failed. " << formatFsckSummary(rep);
+    for (const char * name : {"blobs_unreferenced_scheduled_for_deletion", "blobs_pending_intent_absent", "blobs_pending_token_rejected"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+    for (const char * name : {"blobs_unreferenced", "blobs_standing_present", "blobs_awaiting_fold", "blobs_unaccounted"})
+        EXPECT_FALSE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+    EXPECT_FALSE(fsckPendingClassesMeasured(rep));
+    EXPECT_TRUE(fsckBacklogClassesMeasured(rep));
+}
+
+/// A deadline during the second read of `gc/state` leaves the suspect unsettled, so its count is unknown, not 0.
+TEST(CASFsckCoverage, ADeadlineInTheSecondSnapshotReadLeavesThePendingCountNull)
+{
+    FsckGcFixture f;
+    f.drop();
+    f.round();
+    f.removeIntent(1);
+    std::atomic<bool> second_read_started{false};
+    f.backend->beforeRead(f.store->layout().gcStateKey(), 1, [&] { second_read_started = true; });
+    const ToolDeadline interruptible = ToolDeadline().withInterrupt([&]
+    {
+        if (second_read_started)
+            throw DB::Exception(DB::ErrorCodes::TIMEOUT_EXCEEDED, "interrupted");
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false, {}, interruptible, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(second_read_started) << "positive control: the scan reached the second read";
+    ASSERT_TRUE(rep.partial);
+    EXPECT_TRUE(isNullCell(rep, "blobs_pending_without_intent")) << formatFsckSummary(rep);
 }
 
 /// A namespace whose chain is broken hides its references like an unchecked one: the backlog and the manifest debris

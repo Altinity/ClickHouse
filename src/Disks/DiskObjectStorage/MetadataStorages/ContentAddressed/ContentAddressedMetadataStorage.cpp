@@ -150,9 +150,9 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///              isDirectoryEmpty, getStorageObjectsIfExist, liveTreeDirHasChildren, listLiveTreeChildren.
 ///              EMPTY-PROOF RULE (Task 9, spec §1 [B3]): on a NON-terminal (Live/read-only) pool, an
 ///              empty `listDirectory` answer at a `TableDir`/`DetachedContainer` root additionally runs
-///              `confirmPoolIdentityForEmptyEnumeration` (one authoritative, UNCACHED `_pool_meta` probe)
-///              -- a `KeyAbsent`/`ContainerAbsent`/transport result throws the typed 668 instead of the
-///              empty answer. `iterateDirectory`/`isDirectoryEmpty` inherit it (both funnel through
+///              `confirmPoolIdentityBeforeAbsentAnswer` (one authoritative, UNCACHED `_pool_meta` probe)
+///              -- a `KeyAbsent`/`ContainerAbsent` result throws `INVALID_STATE`, and an unconfirmed probe
+///              (transport or permission fault) a transient `NETWORK_ERROR`, instead of the empty answer. `iterateDirectory`/`isDirectoryEmpty` inherit it (both funnel through
 ///              `listDirectory`). A `Vanished` pool never reaches it (the gate short-circuits `Probe`).
 /// ContentRead: getFileSize, getLastModified, getStorageObjects, getBlobViewPlan, readBlobPayload,
 ///              prepareInManifestRead, tryGetInManifestBytes, getRelinkOffer, confirmExactRef
@@ -165,7 +165,7 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///   gcStop, gcStart. store()/partAccess()/poolAccess() are the internal accessors, not public op entries.
 ///   readableNamespaceFilesLife, stagingKeyPrefix, detachedRefNames, movingRefNames are post-gate helpers
 ///   (their public callers gate first; they reach store() only in the Live case).
-///   confirmPoolIdentityForEmptyEnumeration is a post-gate helper too (the EMPTY-PROOF RULE, Task 9):
+///   confirmPoolIdentityBeforeAbsentAnswer is a post-gate helper too (the EMPTY-PROOF RULE, Task 9):
 ///   listDirectory calls it only after the gate admitted a Probe and only on an empty table-root answer.
 ///
 /// ---- ContentAddressedTransaction (routes through metadata_storage.checkOpAdmitted) ----
@@ -288,6 +288,7 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , gc_interval(std::chrono::seconds(settings_[ContentAddressedSetting::gc_interval_sec].value))
     , gc_snapshot_generations_to_keep(settings_[ContentAddressedSetting::gc_snapshot_generations_to_keep].value)
     , gc_shards(settings_[ContentAddressedSetting::gc_shards].value)
+    , gc_shards_set_explicitly(settings_[ContentAddressedSetting::gc_shards].changed)
     , manifest_sweep_list_budget_keys(settings_[ContentAddressedSetting::manifest_sweep_list_budget_keys].value)
     , intent_sweep_list_budget_keys(settings_[ContentAddressedSetting::intent_sweep_list_budget_keys].value)
     , manifest_sweep_delete_budget_keys(settings_[ContentAddressedSetting::manifest_sweep_delete_budget_keys].value)
@@ -371,51 +372,7 @@ ContentAddressedMetadataStorage * ContentAddressedMetadataStorage::tryFromOwning
 
 void ContentAddressedMetadataStorage::runOneGcRoundForTest()
 {
-    /// Admin class (rev.7 spec §1): refuse on a transient / IdentityLost / Vanished pool (a terminal disk
-    /// throws the typed Vanished [D5] refusal; an uncertain one throws 668) before touching the scheduler.
-    /// The later `!cas_store` re-check under `gc_scheduler_mutex` still guards the not-mounted race.
-    checkOpAdmitted(CasOpClass::Admin);
-    /// The pacing scheduler must be STABLE across calls: the lease's observation-window steal
-    /// protocol compares consecutive observations of the SAME observer (gc_id), so an ad-hoc
-    /// scheduler per call would acquire the lease on the first call and then back off forever
-    /// ("incumbent alive" - its own previous incarnation). Recreating the scheduler for every call
-    /// would therefore make every round after the first a silent no-op.
-    /// Hold gc_scheduler_mutex for the whole round: a concurrent `shutdown` waits for the round to
-    /// finish because clean GC completion takes priority over fast shutdown. pointer_mutex (a
-    /// separate, briefly-held mutex) only guards the scheduler snapshot/creation below, so
-    /// gcHealth/store/partAccess never block behind this round.
-    /// Test-only seam (inert in production): lets a test interleave a concurrent FORGET into the window
-    /// between the pre-lock admission check above and the lock acquisition below -- the exact I-1 TOCTOU.
-    if (gc_verb_admit_window_hook_for_test)
-        gc_verb_admit_window_hook_for_test();
-    std::lock_guard round_lock(gc_scheduler_mutex);
-    /// Re-run the admission gate UNDER `gc_scheduler_mutex` (mirroring `gcStart`'s lock-then-gate): the
-    /// pre-lock check above is only a fast-fail. A round admitted while `Live` can block on this mutex behind
-    /// a concurrent FORGET (which holds it for its whole teardown); once FORGET settles the pool `Vanished`,
-    /// this re-check throws the typed [D5] refusal instead of resurrecting a scheduler on a decommissioned
-    /// pool. `checkOpAdmitted` takes only the brief `pointer_mutex` -- lock order gc_scheduler -> pointer.
-    checkOpAdmitted(CasOpClass::Admin);
-    if (shutdown_called)
-        throw Exception(ErrorCodes::LOGICAL_ERROR,
-            "Cannot run garbage collection after ContentAddressedMetadataStorage shutdown has begun");
-    std::shared_ptr<Cas::CasGcScheduler> snapshot;
-    {
-        std::lock_guard ptr_lock(pointer_mutex);
-        if (!gc_scheduler)
-        {
-            /// `checkOpAdmitted(Admin)` above already fails loud on a null pool; this is the defensive
-            /// re-check for a concurrent `shutdown` reset between the two `pointer_mutex` acquisitions.
-            /// Surface the same `INVALID_STATE` refusal `poolAccess()` gives, never `LOGICAL_ERROR`
-            /// (which would abort under debug/ASan builds).
-            if (!cas_store)
-                throwStorageNotStarted();
-            gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
-                cas_store, gc_interval, fmt::format("{}::ContentAddressedGC", storage_path_full),
-                disk_name, makeGcRoundLogger(), gcSchedulerGlobalContext(context, storage_path_full));
-        }
-        snapshot = gc_scheduler;
-    }
-    snapshot->runOneRoundNow();
+    static_cast<void>(runGarbageCollectionRoundNow());
 }
 
 void ContentAddressedMetadataStorage::requestGcRoundSoon()
@@ -473,7 +430,7 @@ bool ContentAddressedMetadataStorage::holdsMountedPoolIdentity() const
         && lifecycle != Cas::PoolLifecycle::VanishedForgotten;
 }
 
-std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics() const
+std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(const std::optional<CasDiskSnapshot> & snapshot) const
 {
     if (!holdsMountedPoolIdentity())
     {
@@ -491,7 +448,8 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(
         metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
     };
 
-    append(Cas::namespacesWedgedMetrics(diskSnapshot().namespaces_wedged));
+    if (snapshot)
+        append(Cas::namespacesWedgedMetrics(snapshot->namespaces_wedged));
     if (const auto live = gcLiveState())
         append(Cas::lastSuccessfulRoundDurationMetrics(live->last_led_round_duration_microseconds));
     {
@@ -501,7 +459,7 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(
     return metrics;
 }
 
-std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics() const
+std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const
 {
     std::vector<Cas::DiskMetric> metrics;
     const auto append = [&](std::vector<Cas::DiskMetric> more)
@@ -509,12 +467,14 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics() con
         metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
     };
 
-    const CasDiskSnapshot snapshot = diskSnapshot();
-    const bool has_pause_state = snapshot.state == CasDiskState::Live || snapshot.state == CasDiskState::WritesPaused;
-    append(Cas::writeAdmissionMetrics(
-        snapshot.state == CasDiskState::Live,
-        has_pause_state ? std::optional<bool>(snapshot.state == CasDiskState::WritesPaused) : std::nullopt,
-        snapshot.write_admission_remaining_milliseconds));
+    if (snapshot)
+    {
+        const bool has_pause_state = snapshot->state == CasDiskState::Live || snapshot->state == CasDiskState::WritesPaused;
+        append(Cas::writeAdmissionMetrics(
+            snapshot->state == CasDiskState::Live,
+            has_pause_state ? std::optional<bool>(snapshot->state == CasDiskState::WritesPaused) : std::nullopt,
+            snapshot->write_admission_remaining_milliseconds));
+    }
     if (const auto live = gcLiveState())
         append(Cas::gcSchedulerMetrics(*live, std::chrono::steady_clock::now()));
     return metrics;
@@ -661,8 +621,8 @@ Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
     /// Admin class (rev.7 spec §1): refuse on a transient / IdentityLost / Vanished pool before touching
     /// the scheduler -- `SYSTEM CAS GC RUN` reaches here directly.
     checkOpAdmitted(CasOpClass::Admin);
-    /// Mirror runOneGcRoundForTest: a STABLE scheduler instance across calls (the lease's
-    /// observation-window steal protocol compares consecutive observations of the same gc_id).
+    /// A STABLE scheduler instance across calls: the lease's observation-window steal protocol compares
+    /// consecutive observations of the same gc_id, so a scheduler per call would back off forever.
     /// Hold gc_scheduler_mutex for the whole round: a concurrent `shutdown` waits for the round to
     /// finish because clean GC completion takes priority over fast shutdown. pointer_mutex only
     /// guards the scheduler snapshot/creation below, so gcHealth/store/partAccess never block behind
@@ -686,9 +646,9 @@ Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
         std::lock_guard ptr_lock(pointer_mutex);
         if (!gc_scheduler)
         {
-            /// Same reasoning as `runOneGcRoundForTest` above: `checkOpAdmitted(Admin)` already failed
-            /// loud on a null pool, so this is the defensive re-check for a concurrent `shutdown` reset
-            /// -- a normal `INVALID_STATE` refusal, never a `LOGICAL_ERROR` abort.
+            /// `checkOpAdmitted(Admin)` already failed loud on a null pool, so this is the defensive
+            /// re-check for a concurrent `shutdown` reset -- a normal `INVALID_STATE` refusal, never a
+            /// `LOGICAL_ERROR` abort.
             if (!cas_store)
                 throwStorageNotStarted();
             gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
@@ -847,6 +807,7 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.manifest_decode_cache_bytes = manifest_decode_cache_bytes;
     pool_config.gc_snapshot_generations_to_keep = gc_snapshot_generations_to_keep;
     pool_config.gc_shards = gc_shards;
+    pool_config.gc_shards_set_explicitly = gc_shards_set_explicitly;
     pool_config.manifest_sweep_list_budget_keys = manifest_sweep_list_budget_keys;
     pool_config.intent_sweep_list_budget_keys = intent_sweep_list_budget_keys;
     pool_config.manifest_sweep_delete_budget_keys = manifest_sweep_delete_budget_keys;
@@ -885,7 +846,8 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
         object_storage, mode,
         /*single_attempt_control_plane_=*/!read_only && mode == Cas::ObjectStorageBackend::Mode::Native,
         pool_config.cas_request_budget.attempt_timeout_ms,
-        pool_config.cas_request_budget.connect_timeout_cap_ms.value_or(0));
+        pool_config.cas_request_budget.connect_timeout_cap_ms.value_or(0),
+        Cas::Layout(pool_prefix).publicationTempPrefix());
 
     /// A programmer error, not an input one: the handoff above is code, not configuration. The pool's
     /// lease arithmetic was validated against `pool_config.cas_request_budget` alone (never against the
@@ -1459,10 +1421,11 @@ CasOpAdmission ContentAddressedMetadataStorage::checkOpAdmitted(CasOpClass op) c
         "checkOpAdmitted: unreachable -- non-Live pool did not throw for content-addressed disk '{}'", disk_name);
 }
 
-void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(const std::string & path) const
+void ContentAddressedMetadataStorage::confirmPoolIdentityBeforeAbsentAnswer(
+    std::string_view action, const std::string & path, std::string_view answer, const Cas::Retry & policy) const
 {
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]). Reached ONLY when `listDirectory` computed an EMPTY listing
-    /// at a `TableDir`/`DetachedContainer` root on a NON-terminal pool -- `checkOpAdmitted` already ran
+    /// EMPTY-PROOF RULE. `unlinkFile` also asks it before it reports a verbatim file missing. From `listDirectory`,
+    /// reached when it computed an EMPTY listing at a `TableDir`/`DetachedContainer` root on a NON-terminal pool -- `checkOpAdmitted` already ran
     /// (admitted as `Live`, and NOT a settled `Vanished` state, which would have short-circuited `Probe` to
     /// `TruthAbsent` before any classification). This is the last silent-empty-load killer: an empty table
     /// root is exactly what a silently-erased backing looks like, and a read-only pool (no lease, no
@@ -1476,10 +1439,7 @@ void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(con
     Cas::CasOperation probe_op = pool->openRequests().admit();
     const Cas::SentinelProbeResult probe = empty_proof_probe_override_for_test
         ? empty_proof_probe_override_for_test()
-        /// `once`: this probe is the gate that authorises an empty answer, and an inconclusive one is a
-        /// refusal the caller retries -- reissuing here would stall a directory listing for the whole
-        /// retry window instead.
-        : Cas::probeSentinel(probe_op, pool->layout().poolMetaKey(), Cas::Retry::once());
+        : Cas::probeSentinel(probe_op, pool->layout().poolMetaKey(), policy);
 
     switch (probe.outcome)
     {
@@ -1491,9 +1451,9 @@ void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(con
             /// A clean authoritative miss on `_pool_meta`: the backing is (or is being) erased. Refuse
             /// the empty answer rather than silently attaching an empty table over an erased pool.
             throw Exception(ErrorCodes::INVALID_STATE,
-                "content-addressed disk '{}' -- pool identity object absent while enumerating '{}' -- "
-                "refusing the empty answer; the backing may be erased",
-                disk_name, path);
+                "content-addressed disk '{}' -- pool identity object absent while {} '{}' -- "
+                "refusing {}; the backing may be erased",
+                disk_name, action, path, answer);
         case Cas::ProbeOutcome::AccessDenied:
         case Cas::ProbeOutcome::Indeterminate:
             /// Absence was NEVER established (a transport/permission fault). Fail closed and TRANSIENT --
@@ -1504,8 +1464,8 @@ void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(con
             /// not clear, so "retry" is the only honest guidance for the pair.
             Cas::throwCasTransientUnavailable(
                 fmt::format("content-addressed disk '{}'", disk_name),
-                fmt::format("pool identity object could not be confirmed while enumerating '{}' "
-                            "(transport or permission fault) -- refusing the empty answer; retry", path));
+                fmt::format("pool identity object could not be confirmed while {} '{}' "
+                            "(transport or permission fault) -- refusing {}; retry", action, path, answer));
     }
 }
 
@@ -2070,8 +2030,10 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
             /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): an empty table root is exactly what a
             /// silently-erased backing looks like -- authorize the empty answer only against an
             /// authoritative, uncached `_pool_meta` positive (see the helper).
+            /// `once`: an inconclusive probe is a refusal the caller retries; reissuing here would stall a directory
+            /// listing for the whole retry window.
             if (result.empty())
-                confirmPoolIdentityForEmptyEnumeration(path);
+                confirmPoolIdentityBeforeAbsentAnswer("enumerating", path, "the empty answer", Cas::Retry::once());
             return toVector(std::move(result));
         }
         case DirShape::DetachedContainer:
@@ -2082,7 +2044,7 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
                 result.push_back(ref.substr(Cas::kDetachedRefPrefix.size()));
             /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): same for an empty detached container root.
             if (result.empty())
-                confirmPoolIdentityForEmptyEnumeration(path);
+                confirmPoolIdentityBeforeAbsentAnswer("enumerating", path, "the empty answer", Cas::Retry::once());
             return result;
         }
         case DirShape::MovingContainer:

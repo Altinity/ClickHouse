@@ -14,7 +14,7 @@ exactly the pool prefix. Every persisted object has a one-line JSON envelope hea
 control-plane bodies are JSON Lines — one JSON object per line, sorted where the object is a log
 or a set of entries — some types are zstd-compressed (`.zst`), and blobs and part manifests carry a raw
 payload zone after a text descriptor (`Formats/README.md`; see [Envelope format](#envelope-format) below). An
-uncompressed object can be read with ordinary line-oriented tools while debugging, `cas-inspect` decodes the layouts it recognizes (not `_pool_meta` or `cas/ref_catalog`), and the format evolves without a migration. A new optional field is a plain key,
+uncompressed object can be read with ordinary line-oriented tools while debugging, `cas-inspect` decodes the layouts it recognizes (not `_pool_meta` or `cas/ref_catalog`). Format changes follow the [compatibility position](/antalya/cas#status). A new optional field is a plain key,
 and an old reader skips it. A field that changes a reader's decisions is written with the `!`
 prefix, and an old reader fails with `UNKNOWN_FORMAT_VERSION` instead of half-reading the object.
 
@@ -51,6 +51,7 @@ namespace's shape and never interprets its contents.
 | `staging/<server_root_id>/…` | S3-native upload staging scratch | — | writer, own mount only |
 | `_probe/<u128hex>` | scratch object of the startup capability probe | — | probe, on a writable start |
 | `blob-intents/_probe/…` | scratch object of the same probe under `blob-intents/` | — | probe, on a writable start |
+| `_tmp/<hex>.publish-<uuid>.tmp` | blob body being written on local object storage, renamed into `blobs/` when complete | — | writer, when the write fails; a leftover of a stopped process stays until deleted by hand |
 
 `blob-intents/` holds the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent):
 the first four segments mirror the blob's own key, and `<dialect>/<tag-hex>` is the lowercase hex of the
@@ -64,7 +65,7 @@ shard for request-fan-out, unrelated to the separate `cas_gc_shards` GC-internal
 big-endian). Discovery LISTs use fixed prefixes: `cas/ns/stream/`, `cas/ns/`, `cas/manifests/`,
 `blobs/` (deliberately without the algorithm segment, so one recursive LIST covers every
 algorithm), `blob-intents/`, `roots/`, `gc/server-roots/`. `staging/` is a top-level sibling that no GC LIST ever
-touches — it is reclaimed only by its own server's next mount.
+touches — it is reclaimed only by its own server's next mount. `_tmp/` is outside every discovery LIST too.
 
 ## Envelope format {#envelope-format}
 

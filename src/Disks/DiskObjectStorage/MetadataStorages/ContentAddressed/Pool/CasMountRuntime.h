@@ -422,8 +422,10 @@ public:
     void renewerReset();
     void startBackgroundWorkers(std::chrono::milliseconds period);
     void stopBackgroundWorkers();
-    /// Latch a recovery generation. Persistent remount ownership means this never constructs a thread.
-    void scheduleRemount();
+    /// Latch a recovery generation. Returns true iff this call latched one for started workers: after shutdown
+    /// began or on a terminal mount nothing is latched, and before `startBackgroundWorkers` the result is false.
+    /// Persistent remount ownership means this never constructs a thread.
+    bool scheduleRemount();
     bool scheduleRemountForTest();
     void beginShutdownForTest();
     /// Return how many times `scheduleRemount` was entered, including calls refused by the background

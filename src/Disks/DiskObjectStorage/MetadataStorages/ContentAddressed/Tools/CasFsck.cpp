@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -630,8 +631,6 @@ constexpr uint64_t kProgressKeys = 1000;
 void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool detail, const FsckProgress & on_progress,
                      const ToolDeadline & deadline, FsckReport & report)
 {
-    report.intents_verified = verify;
-    report.coverage.intents_listed = true;
     /// A summary needs only counts, so it counts each key as the listing returns it.
     if (!verify && !detail)
     {
@@ -646,6 +645,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             return true;
         });
         counting.end();
+        report.coverage.intents_listed = true;
         return;
     }
 
@@ -735,6 +735,9 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             report.objects.push_back(FsckObject{.key = key, .kind = ObjectKind::Blob, .size = size, .cls = cls, .reachable_from = {std::move(note)}});
     }
     reading.end();
+    /// Set only here: the loop above counts the intents, so a scan stopped inside it measured part of them.
+    report.intents_verified = verify;
+    report.coverage.intents_listed = true;
 }
 
 /// What the adopted GC snapshot holds about the `wanted` blobs: whether GC knows them at all, the rows it
@@ -1097,6 +1100,22 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     {
         if (!entry.ns.string().starts_with(namespace_prefix))
             continue;
+        /// A `Creating` row is not walked, but its life id can be ambiguous before any key of that life is listed:
+        /// record it here, so a deadline before the namespace listings does not hide it.
+        if (entry.state == NsState::Creating)
+        {
+            try
+            {
+                static_cast<void>(catalog_cut.life_index.resolve(entry.incarnation));
+            }
+            catch (const Exception & e)
+            {
+                if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                    throw;
+                recordLifelessKeys(NamespaceListing{{}, {{
+                    layout.refCatalogKey() + "#" + renderIncarnation(entry.incarnation), e.message()}}});
+            }
+        }
         if (entry.state == NsState::Creating && !read_creator_slots)
             continue;
         if (entry.state == NsState::Creating)
@@ -1137,8 +1156,11 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 throw;
             recordLifelessKeys(NamespaceListing{{}, {{
                 layout.refCatalogKey() + "#" + renderIncarnation(entry.incarnation), e.message()}}});
+            verdicts.recordUnchecked(report, entry.ns, layout.refCatalogKey() + "#" + renderIncarnation(entry.incarnation),
+                "namespace " + entry.ns.string() + " not walked: its life id is ambiguous in the catalog: " + e.message());
         }
     }
+    report.coverage.creator_slots_read = read_creator_slots;
 
     /// Physical life-owned keys carry no logical name. Classify each COMPLETE, canonical key against a
     /// catalog cut taken AFTER this physical listing finishes (observe-then-cut), not the earlier
@@ -1272,7 +1294,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 "fsck findings for this namespace were not confirmed before the deadline");
         }
     };
-    report.coverage.refs_walked = true;
     FsckPhase refs_phase(on_progress, kWalkingRefs, "refs", kRefTickItems);
     try
     {
@@ -1435,6 +1456,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
     }
     report.namespace_janitor_pending_lives = pending_lives.size();
+    report.coverage.refs_walked = true;
 
     /// A late recheck walks a life again, after the confirmation above. Its `Dangling` verdicts and
     /// unchecked notes wait for one more batched catalog read that still names the life.
@@ -1536,16 +1558,20 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             recordLifelessKeys(NamespaceListing{{}, {{key, "a `.meta` key under `blobs/` that is no legacy marker key of this pool"}}});
     }
     std::sort(legacy_markers.begin(), legacy_markers.end());
+    /// A malformed key is recorded with the listing, so a deadline in a later phase does not hide it.
     for (const auto & [key, sz] : present_blobs)
+    {
         if (layout.parseBlobKey(key))
             report.blobs_listed_stored_bytes += sz;
+        else
+            recordLifelessKeys(NamespaceListing{{}, {{key, "a key under `blobs/` that is no blob key of this pool"}}});
+    }
     report.legacy_marker = legacy_markers.size();
     report.coverage.blobs_listed = true;
 
     /// Reachable blobs must be present (HEAD-confirm against LIST lag before declaring loss).
     confirm_late_findings_or_report_on_deadline([&]
     {
-        report.coverage.reachable_checked = true;
         FsckPhase heads_phase(on_progress, "head-checking reachable blobs", "blobs", kDefaultTickItems);
         for (const String & bkey : reachable_blobs)
         {
@@ -1595,6 +1621,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
         heads_phase.end();
     });
+    report.coverage.reachable_checked = true;
 
     /// Present-but-unreferenced blobs: classify through the GC pipeline view instead of one
     /// suspicious "unreachable" lump (the deletion pipeline keeps a nonzero churning
@@ -1648,8 +1675,16 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         deadline.check("listing namespaces");
         const NamespaceListing stale_edge_listing = store.listNamespaces(namespace_prefix);
         recordLifelessKeys(stale_edge_listing);
+        /// A skipped catalog row hides a namespace whose present manifests would be live sources.
+        if (!stale_edge_listing.skipped.empty())
+        {
+            stale_edge_check_available = false;
+            stale_edge_live_set_whole = false;
+        }
         for (const String & ns_str : stale_edge_listing.namespaces)
         {
+            if (!stale_edge_check_available)
+                break;
             const RootNamespace ns{ns_str};
             std::unordered_map<String, uint64_t> manifest_bodies;
             {
@@ -1703,8 +1738,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 }
             }
             reading.end();
-            if (!stale_edge_check_available)
-                break;
         }
     }
 
@@ -1731,23 +1764,21 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     std::vector<StaleCandidate> stale_candidates;
     /// The `pending` rows the scan of present bodies classified.
     std::unordered_set<BlobRef, BlobRefHash> pending_rows_checked;
+    /// A `pending` row whose intent read failed may be one without an intent.
+    bool pending_row_unread = false;
 
     /// Counts retired bodies, each of which costs a `HEAD`; a pending row's check sends more requests that are not counted.
     /// A body the snapshot has not retired costs no request and no tick.
-    report.coverage.unreferenced_classified = true;
     FsckPhase bodies_phase(on_progress, "head-checking retired bodies", "bodies", kBodyTickItems);
     for (const auto & [bkey, sz] : present_blobs)
     {
         if (reachable_blobs.contains(bkey))
             continue;
 
-        /// A key that is no blob key has no GC identity: it is classified before any snapshot lookup or request.
+        /// A key that is no blob key has no GC identity; the listing above already recorded it.
         const std::optional<BlobRef> parsed = layout.parseBlobKey(bkey);
         if (!parsed)
-        {
-            recordLifelessKeys(NamespaceListing{{}, {{bkey, "a key under `blobs/` that is no blob key of this pool"}}});
             continue;
-        }
         ++report.blobs_unreferenced;
         const BlobRef & hash = *parsed;
 
@@ -1801,6 +1832,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 }
                 if (verdict.cls == FsckClass::IntentUnread)
                 {
+                    pending_row_unread = true;
                     if (detail)
                         report.objects.push_back(FsckObject{.key = bkey, .kind = ObjectKind::Blob, .size = sz,
                             .cls = FsckClass::IntentUnread, .reachable_from = {std::move(verdict.note)}});
@@ -1888,6 +1920,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         const bool referenced = reachable_blobs.contains(bkey);
         pending_phase.advance();
         PendingVerdict verdict = checkPendingRow(op, layout, ref, row, deadline, pending_phase.phaseName(), report);
+        pending_row_unread |= verdict.cls == FsckClass::IntentUnread;
         const auto it = present_blobs.find(bkey);
         const uint64_t size = it != present_blobs.end() ? it->second : 0;
         if (verdict.cls == FsckClass::PendingWithoutIntent)
@@ -1971,6 +2004,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     report.stale_edge_measured = detail && stale_edge_live_set_whole && !stale_edge_inconclusive
         && (!have_gc_state || snapshot.complete);
 
+    bool pending_suspect_unsettled = false;
     if (!suspects.empty())
     {
         for (const PendingSuspect & suspect : suspects)
@@ -1984,6 +2018,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 o.cls = FsckClass::IntentUnread;
                 o.reachable_from = {"`pending` row without its deletion intent; inconclusive: the second read of `gc/state` was incomplete or regressed"};
                 report.objects.push_back(std::move(o));
+                pending_suspect_unsettled = true;
                 continue;
             }
             const auto row = reread.retired_by_hash.find(suspect.ref);
@@ -2006,6 +2041,9 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             }
         }
     }
+
+    report.pending_without_intent_measured = !pending_suspect_unsettled && !pending_row_unread;
+    report.coverage.unreferenced_classified = true;
 
     classifyIntents(op, layout, verify_intents, detail, on_progress, deadline, report);
 
@@ -2041,7 +2079,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         /// classification needs the whole pool and is intentionally skipped.
         confirm_late_findings_or_report_on_deadline([&]
         {
-            report.coverage.reachable_checked = true;
             FsckPhase scoped_phase(on_progress, "head-checking scoped blobs", "blobs", kDefaultTickItems);
             for (const String & bkey : reachable_blobs)
             {
@@ -2077,6 +2114,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             }
             scoped_phase.end();
         });
+        report.coverage.reachable_checked = true;
     }
 
     /// Pre-precommit manifest debris: a `cas/manifests/` body with no committed owner. An ELIGIBLE prefix's
@@ -2123,12 +2161,58 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
 
 }
 
+namespace
+{
+
+/// An object a namespace the walk could not read references would read as unreferenced, so the backlog is known only
+/// when every namespace was walked.
+bool everyNamespaceWalked(const FsckReport & report) { return report.unchecked == 0 && report.chain_broken == 0; }
+
+/// The classes that say an object is unreferenced, which only a walk of every namespace can establish.
+bool isUnreferencedClass(FsckClass cls)
+{
+    switch (cls)
+    {
+        case FsckClass::Unreachable:
+        case FsckClass::PendingGc:
+        case FsckClass::PendingIntentAbsent:
+        case FsckClass::PendingTokenRejected:
+        case FsckClass::StandingPresent:
+        case FsckClass::AwaitingGc:
+        case FsckClass::Unaccounted:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// The summary leaves these counts `NULL` when a namespace was not walked; the detail rows must not state them either.
+void markUnreferencedRowsUnchecked(FsckReport & report)
+{
+    if (everyNamespaceWalked(report))
+        return;
+    for (FsckObject & o : report.objects)
+    {
+        if (!isUnreferencedClass(o.cls))
+            continue;
+        o.cls = FsckClass::Unchecked;
+        o.reachable_from = {"not classified: a namespace the scan did not walk may reference this object"};
+    }
+}
+
+}
+
 FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress,
                    const ToolDeadline & deadline,
                    bool partial_on_deadline, const String & namespace_prefix, bool fix_legacy_markers, bool verify_intents,
                    size_t fix_concurrency, bool read_creator_slots)
 {
     FsckReport report;
+    /// The request engine runs a background owner's check before it reissues a failed request, so a failing request
+    /// stops at the interruption, not at the end of its retry window.
+    std::optional<OwnerScope> interruption;
+    if (deadline.interruptible())
+        interruption.emplace(OwnerScope::background([&deadline] { deadline.throwIfInterrupted(); }));
     try
     {
         runFsckImpl(store, detail, on_progress, deadline, namespace_prefix, fix_legacy_markers, verify_intents, fix_concurrency,
@@ -2141,6 +2225,7 @@ FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress,
         report.partial = true;
         report.partial_reason = e.message();
     }
+    markUnreferencedRowsUnchecked(report);
     return report;
 }
 
@@ -2174,9 +2259,12 @@ LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> &
                     return;
                 }
                 const Removal removal = job.remove(key, seen->etag, deadline.bound(job, "removing legacy markers"));
-                deleted += removal == Removal::Removed;
+                /// "Gone" after a failed attempt of this delete counts as that attempt having landed with its answer lost,
+                /// though another remover's delete looks the same; on the first attempt it is another remover's delete.
+                const bool deleted_here = removal == Removal::Removed || (removal == Removal::Gone && job.lastReadAttempts() > 1);
+                deleted += deleted_here;
                 changed += removal == Removal::Mismatch;
-                absent += removal == Removal::Gone;
+                absent += removal == Removal::Gone && !deleted_here;
             });
             if (on_progress)
                 on_progress({deleted.load(), changed.load(), absent.load()});
@@ -2213,6 +2301,9 @@ using FsckMeasured = bool (*)(const FsckReport &);
 bool refsWalked(const FsckReport & report) { return report.coverage.refs_walked; }
 bool reachableChecked(const FsckReport & report) { return report.coverage.reachable_checked; }
 bool blobsListed(const FsckReport & report) { return report.coverage.blobs_listed; }
+/// A `HEAD` of the presence check adds the bytes of a body the listing missed.
+bool blobBytesMeasured(const FsckReport & report) { return report.coverage.blobs_listed && report.coverage.reachable_checked; }
+bool creatorSlotsRead(const FsckReport & report) { return report.coverage.creator_slots_read; }
 bool namespacesListed(const FsckReport & report) { return report.coverage.namespaces_listed; }
 /// The GC snapshot rows were read: only then can a blob be told into a class, or a corrupt run or `pending` row be found.
 bool gcSnapshotRowsRead(const FsckReport & report)
@@ -2221,7 +2312,7 @@ bool gcSnapshotRowsRead(const FsckReport & report)
 }
 bool pendingRowsChecked(const FsckReport & report)
 {
-    return report.coverage.unreferenced_classified && report.coverage.gc_snapshot_rows_read;
+    return report.coverage.unreferenced_classified && report.coverage.gc_snapshot_rows_read && report.pending_without_intent_measured;
 }
 /// `keys_unparsable` is known only when both listings that can show such a key ran.
 bool keyListingsRan(const FsckReport & report) { return report.coverage.namespaces_listed && report.coverage.blobs_listed; }
@@ -2230,11 +2321,10 @@ bool intentsVerified(const FsckReport & report) { return report.coverage.intents
 bool legacyMarkersFixed(const FsckReport & report) { return report.coverage.legacy_markers_fixed; }
 bool staleEdgeMeasured(const FsckReport & report) { return report.stale_edge_measured; }
 
-/// An object a namespace the walk could not read references would read as unreferenced, so the backlog is known only
-/// when every namespace was walked.
-bool everyNamespaceWalked(const FsckReport & report) { return report.unchecked == 0 && report.chain_broken == 0; }
 bool backlogMeasured(const FsckReport & report) { return report.coverage.unreferenced_classified && everyNamespaceWalked(report); }
 bool backlogClassesMeasured(const FsckReport & report) { return backlogMeasured(report) && report.coverage.gc_snapshot_rows_read; }
+/// An unread or unsettled `pending` row may belong to any class a `pending` row falls into.
+bool pendingClassesMeasured(const FsckReport & report) { return backlogClassesMeasured(report) && report.pending_without_intent_measured; }
 bool manifestDebrisMeasured(const FsckReport & report) { return report.coverage.manifests_listed && everyNamespaceWalked(report); }
 
 /// `NULL` where the phase that counts `member` did not run: a zero there would read as "none".
@@ -2283,7 +2373,7 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"blobs_pending_without_intent", Nullable, fsckFindingCount<&R::pending_without_intent, pendingRowsChecked>}, true},
         {{"blobs_with_stale_references", Nullable, fsckFindingCount<&R::stale_edge, staleEdgeMeasured>}, true},
         {{"blobs_with_stale_references_superseded", Nullable, fsckMeasuredCount<&R::stale_edge_superseded, staleEdgeMeasured>}, false},
-        {{"namespaces_unchecked", Nullable, fsckFindingCount<&R::unchecked, refsWalked>}, true},
+        {{"namespaces_unchecked", Nullable, fsckFindingCount<&R::unchecked, reachableChecked>}, true},
         {{"ref_records_walked", Nullable, fsckMeasuredCount<&R::ref_records_walked, refsWalked>}, true},
         {{"intents_listed", Nullable, fsckMeasuredCount<&R::intents_listed, intentsListed>}, true},
         {{"intents_stored_bytes", Nullable, fsckMeasuredCount<&R::intents_stored_bytes, intentsListed>}, true},
@@ -2291,16 +2381,16 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"intents_replaced", Nullable, fsckMeasuredCount<&R::intent_replaced, intentsVerified>}, false},
         {{"intents_body_gone", Nullable, fsckMeasuredCount<&R::intent_body_gone, intentsVerified>}, false},
         {{"is_intents_verified", ReportKind::Flag, reportFlag<R, &R::intents_verified>}, false},
-        {{"blobs_listed_stored_bytes", Nullable, fsckMeasuredCount<&R::blobs_listed_stored_bytes, blobsListed>}, true},
+        {{"blobs_listed_stored_bytes", Nullable, fsckMeasuredCount<&R::blobs_listed_stored_bytes, blobBytesMeasured>}, true},
         {{"blobs_reachable", Nullable, fsckMeasuredCount<&R::reachable, reachableChecked>}, true},
         {{"blobs_reachable_stored_bytes", Nullable, fsckMeasuredCount<&R::reachable_stored_bytes, reachableChecked>}, true},
         {{"blobs_referenced", Nullable, fsckMeasuredCount<&R::distinct_blobs, refsWalked>}, true},
         {{"blob_references", Nullable, fsckMeasuredCount<&R::total_blob_refs, refsWalked>}, true},
         {{"blob_references_payload_bytes", Nullable, fsckMeasuredCount<&R::referenced_logical_bytes, refsWalked>}, true},
         {{"blobs_unreferenced", Nullable, fsckMeasuredCount<&R::blobs_unreferenced, backlogMeasured>}, true},
-        {{"blobs_unreferenced_scheduled_for_deletion", Nullable, fsckMeasuredCount<&R::pending_gc, backlogClassesMeasured>}, true},
-        {{"blobs_pending_intent_absent", Nullable, fsckMeasuredCount<&R::pending_intent_absent, backlogClassesMeasured>}, false},
-        {{"blobs_pending_token_rejected", Nullable, fsckMeasuredCount<&R::pending_token_rejected, backlogClassesMeasured>}, false},
+        {{"blobs_unreferenced_scheduled_for_deletion", Nullable, fsckMeasuredCount<&R::pending_gc, pendingClassesMeasured>}, true},
+        {{"blobs_pending_intent_absent", Nullable, fsckMeasuredCount<&R::pending_intent_absent, pendingClassesMeasured>}, false},
+        {{"blobs_pending_token_rejected", Nullable, fsckMeasuredCount<&R::pending_token_rejected, pendingClassesMeasured>}, false},
         {{"blobs_standing_present", Nullable, fsckMeasuredCount<&R::standing_present, backlogClassesMeasured>}, false},
         {{"blobs_awaiting_fold", Nullable, fsckMeasuredCount<&R::awaiting_gc, backlogClassesMeasured>}, true},
         {{"blobs_unaccounted", Nullable, fsckMeasuredCount<&R::unaccounted, backlogClassesMeasured>}, true},
@@ -2312,8 +2402,8 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"namespace_objects_pending_cleanup_stored_bytes", Nullable,
           fsckMeasuredCount<&R::namespace_janitor_pending_bytes, namespacesListed>}, true},
         {{"namespace_lives_pending_cleanup", Nullable, fsckMeasuredCount<&R::namespace_janitor_pending_lives, namespacesListed>}, true},
-        {{"namespaces_creating_stalled", ReportKind::Count, reportCount<R, &R::stalled_creating>}, false},
-        {{"namespaces_creating_unproven", ReportKind::Count, reportCount<R, &R::creating_unproven>}, false},
+        {{"namespaces_creating_stalled", Nullable, fsckMeasuredCount<&R::stalled_creating, creatorSlotsRead>}, false},
+        {{"namespaces_creating_unproven", Nullable, fsckMeasuredCount<&R::creating_unproven, creatorSlotsRead>}, false},
     };
     return table;
 }
@@ -2384,7 +2474,7 @@ constexpr std::string_view kOwnerCleanupClause
 String formatFsckPipelineNote(const FsckReport & report)
 {
     const uint64_t in_pipeline = report.pending_gc + report.awaiting_gc;
-    if (in_pipeline == 0)
+    if (in_pipeline == 0 || !pendingClassesMeasured(report))
         return {};
     /// GC suppresses every delete while it has no namespace to walk and the catalog is not empty.
     const String verdict = report.catalog_has_no_walkable_row
@@ -2395,6 +2485,16 @@ String formatFsckPipelineNote(const FsckReport & report)
         "note: {} unreferenced object(s) are inside the normal GC deletion pipeline "
         "(condemn and create the intent -> delete the body -> remove the intent takes ~3 rounds) — {}",
         in_pipeline, verdict);
+}
+
+bool fsckBacklogClassesMeasured(const FsckReport & report)
+{
+    return backlogClassesMeasured(report);
+}
+
+bool fsckPendingClassesMeasured(const FsckReport & report)
+{
+    return pendingClassesMeasured(report);
 }
 
 String formatFsckCreatingRow(const FsckCreatingRow & row)

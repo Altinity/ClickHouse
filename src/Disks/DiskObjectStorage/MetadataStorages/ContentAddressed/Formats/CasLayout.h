@@ -446,13 +446,14 @@ public:
     /// component (the hex digest), which stays correct regardless of the algo segment (`CasGc.cpp` /
     /// `CasFsck.cpp` already do this via `rfind('/')`).
     ///
-    /// The S3-staging area lives under `<prefix>/staging/<mount_id>/` — a distinct top-level sibling of
-    /// `blobs/`, `cas/ns/`, and
-    /// `cas/manifests/`, never a sub-path of any of them. Every GC blob-discovery LIST (`CasGc.cpp`,
-    /// `CasFsck.cpp`) enumerates ONLY this `blobsPrefix()`, so a `staging/` object can never be listed,
-    /// HEAD'd, or condemned as an orphan blob — `Cas::sweepOwnMountStaging` (`CasStagingSweeper.h`) is
-    /// the sole reclaimer of `staging/` debris.
+    /// The S3-staging area `<prefix>/staging/<mount_id>/` is a sibling of `blobs/`, never under it, so no
+    /// listing of `blobsPrefix()` shows a staged object; `Cas::sweepOwnMountStaging` reclaims `staging/` debris.
     String blobsPrefix() const { return prefix + "/blobs/"; }
+
+    /// Temporary files of a local (emulated) pool's blob publications, renamed into `blobs/` when complete. Not pool
+    /// data: no listing of a pool family reaches it; the bootstrap residue LIST of the pool root sees it and skips it.
+    static constexpr std::string_view kPublicationTempDir = "_tmp";
+    String publicationTempPrefix() const { return prefix + "/" + String(kPublicationTempDir) + "/"; }
 
     /// One mount's S3 staging area: `<prefix>/staging/<server_root_id>/`.
     String stagingPrefix(const String & server_root_id) const { return prefix + "/staging/" + server_root_id + "/"; }
@@ -527,12 +528,6 @@ public:
     {
         return prefix + "/cas/ref_catalog";
     }
-
-    /// Public validator for a namespace reconstructed from an untrusted listed key (GC ref intake):
-    /// `parseRefObjectKey` returns the namespace without checking its shape, so a
-    /// consumer that will act on it must re-validate. Throws BAD_ARGUMENTS on a malformed namespace,
-    /// exactly as every key-building method does.
-    void validateNamespace(const RootNamespace & ns) const { checkNamespace(ns); }
 
     /// The pool's root key prefix, i.e. the constructor's `prefix_` verbatim. Exposed for diagnostics
     /// only (e.g. scoping a free-function's log line to the pool it operates on when no LoggerPtr is

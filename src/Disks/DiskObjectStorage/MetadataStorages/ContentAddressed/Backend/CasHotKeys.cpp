@@ -84,7 +84,8 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
     }
 
     /// From here the item is in the queue, and this guard is the only thing that removes it: on every
-    /// exit, normal or by unwinding, it runs the leave step, which allocates nothing and cannot throw.
+    /// exit, normal or by unwinding, it runs the leave step. `leave` is `noexcept`: removing the queue item
+    /// allocates nothing. Exceptions from the post-unlock diagnostics go to `tryLogCurrentException`.
     bool entered_hold = false;
     struct Leave
     {

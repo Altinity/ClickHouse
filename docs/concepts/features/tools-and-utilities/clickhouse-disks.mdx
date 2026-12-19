@@ -74,3 +74,24 @@ In these documentation file all mandatory positional arguments are referred as `
   Apply the `sed` `expression` to the file at `path` on the current disk, in place. Requires `sed` to be installed on the host. Only a single `sed` expression with no options is supported (e.g. `'s/foo/bar/g'`, `'/foo/d'`), not multiple expressions (`-e ... -e ...`) or options combined with an address (e.g. `-n` with `4,10p`).
 * `read-checksums <path>`
   Read a `checksums.txt` file of a `MergeTree` data part on a current disk and print it to `stdout` as a tab-separated, human-readable table with the columns `name`, `file_size`, `file_hash`, `uncompressed_size`, and `uncompressed_hash`. The last two columns are present only for compressed files.
+
+## CAS commands {#cas-commands}
+
+In Altinity Antalya builds, these commands work on a `CAS` (content-addressed) disk. Five of them need the disk opened with `<readonly>true</readonly>`: they open the pool without claiming a mount lease, and some perform administrative writes, as the list says. `cas-migrate-pool` does not use that flag. It defers the ordinary pool open. Use a writable disk configuration for conversion on local object storage.
+
+* `cas-fsck`
+  Scan the pool for consistency findings. `--fix legacy-markers` deletes legacy `.meta` markers and requires a whole-pool scan on a backend that permits the deletes. The fix is refused on local object storage. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
+* `cas-inspect`
+  Print JSON for a supported raw object-storage key; for a blob body, only the envelope header is printed. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
+* `cas-gc-dryrun`
+  Preview deletes from the adopted GC state without acquiring a lease or writing. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
+* `cas-gc-rebuild`
+  Rebuild and write a GC baseline from owner state. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
+* `cas-drop-member`
+  Decommission a stopped pool member, remove its table namespaces, and drain its debris. It exits `0` also when the retirement is unverified: require `status=Ok`, read every `warnings=` line, and expect `GC` to delete the namespaces counted in `namespaces_pending_gc`. To finish a `status=RetirementUnverified` run, follow the [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule). See [removing a pool member](/antalya/cas/operations/migration#decommission).
+* `cas-migrate-pool`
+  Convert a pool to generation 4. Run it alone through `--query`, after stopping the pool's servers and tools as described in the migration guide. See [migrating to generation 4](/antalya/cas/operations/migration#migrate-generation-4).
+
+## Exit status {#exit-status}
+
+After startup, `--query` runs commands in order and continues after a command error. Command errors print `Error: <message>` to stderr. In Altinity Antalya builds, if any `cas-*` command throws during execution, the batch exits with `1`. A later success leaves that status set. Errors from other commands leave the batch status unchanged. An unknown command also prints the available commands and leaves the batch status unchanged. A normal interactive exit returns `0`. Startup rejects a `--query` batch that combines `cas-migrate-pool` with another command before executing any command. See the [CAS debugging guide](/antalya/cas/operations/debugging#offline-tools) for the `cas-fsck` failure conditions.

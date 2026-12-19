@@ -147,7 +147,7 @@ TEST(CASEventDispatcher, LedgerEmissionOutsideLocks)
         /// reports nothing, so there is no unbounded recursion). If the outer `resolveRef` still held
         /// `state_mutex` here, this call would self-deadlock.
         if (!reentered->exchange(true))
-            (void)s_ptr->resolveRef(ns, ref, false, ResolveAudit::Deferred);
+            (void)s_ptr->resolveRef(ns, ref, ResolveAudit::Deferred);
     });
 
     auto resolve_done = std::make_shared<std::promise<void>>();

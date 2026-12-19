@@ -2472,7 +2472,7 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
     /// order, exactly as they always did.
     const auto got = reads.takeRead(key, ReadFamily::Manifest);
     if (!got)
-        return false;   /// absent body: caller decides (missing-body precommit OK; committed => fail closed)
+        return false;   /// absent body: caller decides (missing-body precommit: barrier or floor skip; committed => fail closed)
 
     const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
     if (!refMatchesBody(id.ref, body))
@@ -4356,7 +4356,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             /// post-CAS body delete remove a body whose edge is still unfolded behind the clamp, and the
             /// re-fold would then clamp on that missing body forever. A missing manifest body is a per-table
             /// CLAMP (barrier), never a round abort: keep the cursor below THIS log and re-read it next
-            /// round. A removed precommit whose body never existed emitted no edge -- skip, no clamp.
+            /// round. A removed precommit whose body is absent folds nothing: its `+1` was skipped for the same
+            /// absent body, or the body was lost after that `+1` folded, and then the `+1`'s blob edges are
+            /// retained (a leak, never a deletion).
             ///
             /// The decode above named every manifest key this log folds, so they are hinted together
             /// here and taken one at a time in edge order below.
@@ -4385,15 +4387,17 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                     continue;
 
                 if (edge.change < 0 && edge.owner_kind == RefOwnerKind::Precommit)
-                    continue;   /// removed precommit that never activated: no edge to mirror, no clamp
+                    continue;   /// removed precommit with an absent body: nothing to mirror, no clamp (see above)
 
-                /// A `+1` precommit whose body is absent normally holds the fold barrier (the writer may
-                /// still be uploading it). But a precommit naming a build PROVABLY DEAD by the durable
-                /// watermark floor -- the SAME fact the orphan sweep uses to reclaim the body -- can never
-                /// activate, and its body will never return. Skip it (non-activating, advance the log) so
-                /// the barrier is not held forever on a body no writer will complete; otherwise this table
-                /// clamps every round with no terminal resolution. Fail-closed: no durable watermark (the
-                /// build cannot be proven dead) keeps the barrier.
+                /// A `+1` precommit whose body is absent holds the fold barrier. No writer appends a precommit
+                /// before its manifest's PUT returns, so the body was lost after it was written: by the store,
+                /// or, on pools written by early pre-release builds, by writer cleanup under an ambiguous precommit
+                /// append. The barrier keeps the blobs of the lost body from being taken as free. A precommit
+                /// whose build is no longer in flight by the durable watermark floor (promoted, abandoned, or
+                /// its epoch superseded) -- the SAME fact the orphan sweep uses to reclaim the body -- is
+                /// skipped instead (advance the log), or this table would clamp every round with no terminal
+                /// resolution. After a promote, the committed ref then names the lost body, and its removal
+                /// fold reports it. Fail-closed: no durable watermark keeps the barrier.
                 if (edge.change > 0 && edge.owner_kind == RefOwnerKind::Precommit
                     && buildPrefixEligibleUnderFloor(*store, ns,
                            BuildPrefix{.writer_epoch = edge.manifest_id.ref.writer_epoch,
@@ -4413,7 +4417,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
 
                 const char * reason = edge.change > 0
                     ? (edge.owner_kind == RefOwnerKind::Precommit
-                           ? "fold barrier: live precommit body not yet present (non-activating)"
+                           ? "fold barrier: live precommit names a missing manifest body (lost after it was written; "
+                             "held until the build leaves the watermark floor)"
                            : "committed/promoted ref names a missing manifest body")
                     : "owner-removal: edge-bearing committed body missing at removal-fold";
                 report.recordAnomaly(ns, 0, edge.manifest_id, reason);
@@ -4447,10 +4452,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                     });
                 }
                 /// The barrier is a HOLD like any other -- same durable shape, same clearing rule (fold
-                /// through `log_id`), and the same suppression consequence. Its reason is the one whose
-                /// ordinary cause is benign (a writer that appended its record before finishing the
-                /// manifest upload), and naming it durably is what lets an operator tell that apart
-                /// from a namespace that has been stuck for hours. The anomaly and event were already
+                /// through `log_id`), and the same suppression consequence. Its cause is a manifest body
+                /// lost after it was written; naming it durably lets an operator see how
+                /// long the namespace has been held. The anomaly and event were already
                 /// emitted above with the manifest identity, which `hold` cannot carry, so this site
                 /// sets the hold directly instead of calling it.
                 fired = RefHold{.reason = HoldReason::ManifestBodyMissing, .offending_position = log_id,
@@ -6624,7 +6628,7 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         }
 
         /// Live precommits: an owner like a committed ref, so its manifest must be readable. A rebuild
-        /// cannot hold the namespace until the body lands: the precommit's log is below the rebuilt cursor,
+        /// cannot hold the namespace until the precommit is removed: the precommit's log is below the rebuilt cursor,
         /// no round re-reads it, and its promote emits no edge.
         for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
         {
@@ -6634,9 +6638,12 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
             {
                 rep.refusal = "live precommit '" + ns.string() + "/" + ref_name + "' names part manifest "
                     + layout.manifestKey(id) + ", which cannot be read, so the blobs it references cannot be "
-                      "counted. Its writer is still uploading the manifest or stopped before it did; retry after "
-                      "the writer finishes, or after its server mounts the table again and its stale-precommit "
-                      "sweep removes the precommit";
+                      "counted. Writers store the manifest before the precommit, so the manifest was lost after it "
+                      "was written. Retry after the writer abandons the part, or after its server mounts the table "
+                      "again and its stale-precommit sweep removes the precommit. If the writer promotes the part instead, "
+                      "the next rebuild reports the committed ref as data loss. Last resort, only when that server never "
+                      "returns and all of its data is to be discarded: SYSTEM CAS DROP POOL MEMBER, which drops every "
+                      "table of that member; check the decommission preconditions in the CAS migration docs first";
                 return rep;
             }
             ++rep.live_precommits;

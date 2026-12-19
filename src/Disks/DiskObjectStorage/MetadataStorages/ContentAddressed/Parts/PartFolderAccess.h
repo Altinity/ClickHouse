@@ -86,7 +86,7 @@ struct RefRename
 /// resolves fresh and bypasses the retained view.
 enum class Freshness
 {
-    CachedForLoad,   /// repeated load-window reads; stale-tolerant resolve (allow_stale=true)
+    CachedForLoad,   /// repeated load-window reads
     ForceFresh,      /// mutable per-part reads and write-path source reads; resolve fresh
     StrictValidate,  /// fsck/debug: bypass retained views entirely; fresh resolve + validated read
 };
@@ -267,7 +267,7 @@ public:
     std::shared_ptr<const PartFolderView> getView(const PartRefKey & key, Freshness freshness) const;
 
     /// Ref-only resolution (per-part reads, part-dir existence, publish stamps): no
-    /// manifest is read. `CachedForLoad` = stale-tolerant; other modes force-fresh. `audit` defaults to
+    /// manifest is read. `freshness` does not change this call: the ledger answers from its authoritative table. `audit` defaults to
     /// `Emit` so every caller other than `getView` reports the resolve unchanged; `getView` passes
     /// `Deferred` and reports it itself once it knows whether a warm view-cache hit served the call
     /// without doing any real resolve work.

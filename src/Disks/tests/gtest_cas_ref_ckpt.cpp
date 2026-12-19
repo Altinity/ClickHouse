@@ -702,7 +702,7 @@ TEST(CASRefCheckpoint, NeedsRecoveryReplaysBeforeCheckpointAdvance)
 
     /// The publish entry point recovers first, so the snapshot covers the stranded transaction.
     EXPECT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
-    EXPECT_TRUE(store->resolveRef(ns, "ref_2", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_2").has_value())
         << "the stranded transaction is durable; the re-derivation must have applied it";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
     EXPECT_GT(backend->writes(key), writes_before)

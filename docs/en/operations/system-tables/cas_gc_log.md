@@ -28,7 +28,8 @@ on `SYSTEM FLUSH LOGS`. The queue takes its settings from the `cas_gc_log` secti
 and keeps them until restart. The first GC scheduler of a CAS disk creates it, or the log itself if none did. It holds at most `max_size_rows` rows. Rows above that are dropped.
 The number of dropped rows is written to the server log when the queue is next drained, so not at all if the log
 never starts. A server whose system logs never start keeps the rows in memory until it exits and never writes
-them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start.
+them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start. Rows emitted after
+the log has shut down, while the server stops, are dropped and not counted.
 
 ## Columns {#columns}
 

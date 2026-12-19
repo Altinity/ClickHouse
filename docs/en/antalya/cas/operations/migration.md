@@ -542,8 +542,6 @@ listing found no slot, or the listing failed. Now `system.cas_pool_members` has 
 or whose pool is terminal, and an error while listing the slots fails the query. The state of every disk is in
 `system.cas_disks`.
 
-Asynchronous metrics:
-
 ## Asynchronous metrics of a disk {#cas-disk-async-metrics}
 
 | 26.8 | Now |
@@ -552,6 +550,9 @@ Asynchronous metrics:
 | A series per cache disk over a CAS disk | Gone: the series is under the name of the CAS disk only |
 
 ## `system.cas_log` columns {#cas-log-columns}
+
+The profile event `CASEventDroppedContextExpired` is removed, with no replacement. A `system.cas_log` row emitted
+before the system logs exist waits in the log's queue; see [`system.cas_log`](/operations/system-tables/cas_log#description).
 
 `system.cas_log` has a new structure. A server with it renames the 26.8 table to `cas_log_N`.
 

@@ -79,7 +79,7 @@ PutBlobResult publishBlobWithDurablePrecommit(
     return result;
 }
 
-/// The current retired entry for `hash` (dereferenced through gc/state.retired_refs, shard 0), or nullopt.
+/// The condemned entry for `hash`, read from the adopted fold seal's `blob_target_runs` for shard 0 (`currentRetiredSet`), or `std::nullopt`.
 std::optional<RetiredEntry> currentEntryFor(Backend & backend, const Layout & layout, const UInt128 & hash)
 {
     for (const RetiredEntry & e : currentRetiredSet(backend, layout, /*shard*/0))

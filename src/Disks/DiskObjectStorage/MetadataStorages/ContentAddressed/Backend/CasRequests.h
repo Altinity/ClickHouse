@@ -35,14 +35,12 @@ namespace DB::Cas
 
 class CasOperation;
 
-/// TRUE when the store's own answer proves this write never applied: a malformed request, an entity
+/// TRUE when the store's own answer proves this attempt never applied: a malformed request, an entity
 /// too large, an access denial, or a credential failure; for a local store, `READONLY` or an `errno` of
-/// `EACCES`, `EPERM` or `EROFS`. Whether a STALE CREDENTIAL explains it is not
-/// asked here -- the engine asks the backend for fresh credentials first, and refuses only when no
-/// refresh HELPED: the error was outside the credential class, the one refresh this call is allowed
-/// installed nothing, or there is no reissue left to sign with what it did install. A refresh that
-/// helps re-sends the attempt, which is known not to have applied. Any other exception is never a
-/// refusal: an unmodeled error may have landed.
+/// `EACCES`, `EPERM` or `EROFS`. For an eligible credential refusal the engine may try one refresh per
+/// call. If the refresh installs credentials and no earlier attempt is unanswered, admission and stop
+/// checks decide whether to resend. If an earlier attempt is still unanswered, this reply cannot produce
+/// `Refused`. Other exceptions are outside this classifier.
 bool isDefinitelyRefusedWrite(const std::exception & e);
 
 /// TRUE when a transport failure's text says the CONNECTION itself failed: no free local port, a
@@ -401,6 +399,14 @@ public:
     /// absent; never returns `Mismatch` -- under `once`, where there is no reissue to resolve one, a
     /// `Mismatch` is the retry-later throw the read verbs use when their policy is exhausted.
     Removal removeCurrent(const String & key, const Retry & policy);
+    /// `removeCurrent` that also says whether its first `head` found the key. `Gone` after a found key means the key
+    /// went away meanwhile: a delete of this call whose answer was lost and was reissued, or a concurrent remover.
+    struct CurrentRemoval
+    {
+        Removal removal;
+        bool found_at_start;
+    };
+    CurrentRemoval removeCurrentFound(const String & key, const Retry & policy);
     /// Deletes ONE chunk of up to `kBulkDeleteMaxKeys` write-once keys as one request under the
     /// policy: admission, fence, budget, deadline, backoff and reissue exactly as `remove`. A reissue
     /// resends the whole chunk; a key the failed attempt already deleted is absent, and absence is
@@ -466,12 +472,12 @@ private:
     {
         uint32_t attempts_sent = 0;
         bool sent_any = false;
-        /// The one field that belongs to the INNER write instead: did any of ITS attempts end without
-        /// proof of whether it applied? Every attempt of one inner write sends the same bytes, which is
-        /// what makes "the resolve read found our bytes" a statement about an attempt of ours; an inner
-        /// write that ended in `Conflict` saw the precondition move, which proves its ambiguous
-        /// attempts dead. A credential answer never sets it: the store gives one before applying
-        /// anything.
+        /// The one field that belongs to the INNER write instead: `any_ambiguous` tracks whether an attempt
+        /// of this inner write ended without proof of whether it applied. Its attempts send the same bytes.
+        /// Once a settling read shows that the original precondition no longer holds, the engine treats
+        /// matching bytes as evidence of commitment. A `Conflict` after an ambiguous attempt means the
+        /// settling read found the original precondition no longer held and found no matching bytes. A
+        /// credential refusal does not introduce ambiguity for the refused attempt.
         bool any_ambiguous = false;
         Observation last_seen = NotObserved{};
         uint32_t reissues = 0;

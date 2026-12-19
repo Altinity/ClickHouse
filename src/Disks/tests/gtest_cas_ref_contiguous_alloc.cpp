@@ -438,10 +438,10 @@ TEST(CASRefContiguousAlloc, NeedsRecoveryReplaysBeforeAllocatingTheNextId)
     /// The next append first recovers `{epoch, 2}`, then lands at `{epoch, 3}`.
     EXPECT_EQ(publishRef(store, ns, "ref_3", 3), (RefTxnId{epoch, 3}))
         << "the stranded transaction is durable, so the next id must be its successor, not itself";
-    EXPECT_TRUE(store->resolveRef(ns, "ref_3", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_3").has_value())
         << "the append may proceed only after recovery has repaired the cached state";
 
-    EXPECT_TRUE(store->resolveRef(ns, "ref_2", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_2").has_value())
         << "the stranded transaction is back in this cache, which is what repairs the divergence";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
 
@@ -490,7 +490,7 @@ TEST(CASRefContiguousAlloc, NeedsRecoveryReplaysBeforeSnapshotPublication)
 
     /// Publication is safe because recovery installed the stranded transaction first.
     EXPECT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
-    EXPECT_TRUE(store->resolveRef(ns, "ref_2", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_2").has_value())
         << "the stranded transaction is durable and was re-derived -- publishing is safe precisely "
            "because there is nothing left to omit";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
