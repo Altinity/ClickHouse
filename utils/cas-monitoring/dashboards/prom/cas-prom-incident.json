@@ -667,13 +667,13 @@
   },
   {
    "type": "timeseries",
-   "title": "CAS requests per second, by object kind",
-   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "title": "CAS requests per second by object kind (every scraped native endpoint)",
+   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Series that carry `namespace` and `chi` follow those filters and add up per installation. Series of a server's own endpoint carry only `instance`: they add up over every scraped native endpoint, whatever the filters, under `no installation label`. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (object) (rate(ClickHouseDimensionalMetrics_cas_requests_total[$__rate_interval]))",
-     "legendFormat": "{{object}}",
+     "expr": "sum by (installation, object) (label_replace(label_join(rate(ClickHouseDimensionalMetrics_cas_requests_total{namespace=~\"$namespace|\",chi=~\"$chi|\"}[$__rate_interval]), \"installation\", \"/\", \"namespace\", \"chi\"), \"installation\", \"no installation label\", \"installation\", \"/\"))",
+     "legendFormat": "{{object}} ({{installation}})",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -684,8 +684,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum (rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\"}[$__rate_interval]))",
-     "legendFormat": "errors and conflicts",
+     "expr": "sum by (installation) (label_replace(label_join(rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\",namespace=~\"$namespace|\",chi=~\"$chi|\"}[$__rate_interval]), \"installation\", \"/\", \"namespace\", \"chi\"), \"installation\", \"no installation label\", \"installation\", \"/\"))",
+     "legendFormat": "errors and conflicts ({{installation}})",
      "instant": false,
      "range": true,
      "editorMode": "code",
