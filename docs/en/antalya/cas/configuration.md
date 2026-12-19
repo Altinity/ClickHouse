@@ -100,7 +100,7 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | Setting | Default | Description |
 |---|---|---|
 | `cas_server_root_id` | — (required) | Explicit layout subtree identity; macros expand as in the `s3` `endpoint`. Anchored in the pool by a write-once owner claim — a colliding identity is refused at mount. May not contain `/`, also after macro expansion: `SYSTEM CAS DROP POOL MEMBER` selects objects by key prefix, so a member `a/b` would be drained by a decommission of `a`. A disk configured with such an id refuses to open, including one whose id already owns its owner object in the pool; see [recreating a member whose id contains `/`](/antalya/cas/operations/migration#recreate-id-with-slash) |
-| `cas_scratch_path` | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` | Server-local scratch dir for the write-buffer spill; a relative value is anchored to the server data path |
+| `cas_scratch_path` | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` | Server-local scratch dir for the write-buffer spill; a relative value is anchored to the server data path; see [local scratch space](#local-scratch) |
 | `cas_gc_enabled` | `true` | Run the background GC scheduler on this disk. `false` is a debugging aid, not an operating mode: garbage then accumulates indefinitely and silently — watch `system.cas_gc_log` for round activity if you ever toggle it |
 | `cas_gc_interval_sec` | `60` | Seconds between background GC rounds (≥ 1) |
 | `cas_blob_hash` | `cityhash128` | Pool blob content-hash function (`cityhash128` \| `xxh3-128` \| `sha256`). Recorded in the pool at creation. A hash that the pool has not admitted is refused at mount; any admitted hash can be selected |
@@ -149,6 +149,17 @@ The `expires_at_ms` stamped into the mount object is a writer-stamped diagnostic
 authorizes a reclaim or a GC fence-out. Local fencing is derived instead from the confirmed
 request's pre-I/O `CLOCK_BOOTTIME` anchor plus the TTL.
 
+### Local scratch space {#local-scratch}
+
+With `cas_staging_backend = local` (the default), `CAS` stages column data files (`.bin`), mark files (`.mrk`, `.mrk2`, `.mrk3`, `.cmrk`, `.cmrk2`, `.cmrk3`), `primary.idx` at the part root, `data.packed`, and `data.packed.tmp` in local `.tmp` files in `cas_scratch_path`. It hashes the file as it writes it and can upload a new blob after the file is finalized.
+
+- Budget for the peak sum of files staged concurrently by inserts, merges, and mutations, including finalized files still held by their transactions. Successful commit or transaction destruction attempts to remove those files.
+- The default scratch directory is separate for each disk. Add the budgets of all disks whose scratch paths use the same filesystem.
+- Startup creates the scratch directory and leaves existing files in place. An abrupt stop or failed cleanup can leave `.tmp` files behind.
+- Any other part file is held in memory while it may still be stored inline. It moves to a local `.tmp` file in the same directory, with either staging backend, when it grows past 1 MiB or when the inline candidates of its transaction would exceed 16 MiB in memory. A file moved for the second reason can still be stored inline.
+
+With `cas_staging_backend = s3`, these file kinds stream to `<pool-prefix>/staging/<server_root_id>/<writer_epoch>/<leaf>` while they are hashed. The first publication attempt can copy the staged object within the store when the destination blob is absent. A replacement, or a later attempt, streams from staging with a fresh envelope. Use this mode when local scratch cannot hold the peak staged volume. Inline candidates still spill to local scratch when either limit above is reached, so budget local scratch for those spills too. A writable disk configured for S3 staging fails at startup when the storage configuration does not advertise native-only copy, with `NOT_IMPLEMENTED` and a message containing `cas_staging_backend=s3 requires native-only same-store copy`.
+
 ### Updates that keep losing races {#contention-bound}
 
 An update of a shared object that keeps losing races to other writers is retried at most 100 times, then fails with
@@ -171,6 +182,16 @@ request window.
   default `cas_request_window_ms`.
 - **Earlier exits:** `KILL QUERY` or `max_execution_time` ends the loop at the next failed answer from the store.
   `SYSTEM CAS GC STOP` ends `GC`'s own catalog updates at their next attempt.
+
+### Docker scratch-directory ownership {#docker-scratch-ownership}
+
+**Docker.** When the shell entrypoint starts as root with default ownership handling, it creates configured disk directories and their missing parents. For a `local` disk under `<clickhouse-path>/disks/`, this can create `disks/` as root while changing ownership only within the configured disk directory. If `disks/` is not writable by the server user and ClickHouse must create `disks/<cas-disk>/` under it, disk initialization fails with a permission error. Put the sibling disk outside `disks/`, for example under `/var/lib/clickhouse/local_disks/<name>/`, or set `cas_scratch_path` to a directory the server user can create or write to:
+
+```xml
+<cas_scratch_path>cas-scratch/cas/</cas_scratch_path>
+```
+
+A relative value is anchored to the server data path, so this one becomes `<clickhouse-path>/cas-scratch/cas/`. See [local scratch space](#local-scratch).
 
 ### Lease TTL: 30 s, 40 s and 120 s {#mount-lease-costs}
 
