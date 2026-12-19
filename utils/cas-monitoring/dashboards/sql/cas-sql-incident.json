@@ -750,7 +750,7 @@
       "properties": [
        {
         "id": "custom.width",
-        "value": 220
+        "value": 270
        }
       ]
      }
@@ -1208,7 +1208,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "exception code"
+        "value": "code"
        }
       ]
      },
