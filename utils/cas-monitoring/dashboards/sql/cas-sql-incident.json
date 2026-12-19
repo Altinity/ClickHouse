@@ -29,6 +29,16 @@
     "iconColor": "rgba(0, 211, 255, 1)",
     "name": "Annotations & Alerts",
     "type": "dashboard"
+   },
+   {
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "enable": true,
+    "iconColor": "orange",
+    "name": "Server restarts",
+    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev"
    }
   ]
  },
@@ -798,7 +808,7 @@
        "type": "auto"
       }
      },
-     "noValue": "none"
+     "noValue": "none: request-level store faults show under Object-store requests"
     },
     "overrides": [
      {
@@ -841,7 +851,7 @@
    },
    "id": 8,
    "gridPos": {
-    "h": 7,
+    "h": 5,
     "w": 24,
     "x": 0,
     "y": 26

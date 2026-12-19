@@ -32,7 +32,7 @@ Each file has a fixed `uid`, so a second import replaces the first.
 - `prom/` expects the Kubernetes operator exporter's names: `chi_clickhouse_metric_*`, `chi_clickhouse_event_*`, labels `chi`, `namespace`, `hostname`. Set `system_events_show_zero_values = 1` in the profile of the user the exporter connects as. Without it, `system.events` hides events whose count is 0, so the first burst after a server start is invisible to `increase` and `rate`. The `disk` variable is the disk name with every character outside `[a-zA-Z0-9_:]` replaced by `_`.
 - To use the server's own `/metrics` endpoint with `prom/`, rename the series on scrape: see `scrape-config-example.yml`.
 - The operator exporter does not export `system.dimensional_metrics` or histograms. `cas_requests_total` and latency percentiles exist only on the server's own endpoint. The SQL incident dashboard shows the request outcomes from the system tables.
-- The panel `CAS requests per second, by object kind` on the Prometheus incident dashboard reads the server's own endpoint (`ClickHouseDimensionalMetrics_cas_requests_total`). It stays empty with the operator exporter and with `scrape-config-example.yml`, which keeps only the `chi_clickhouse_*` series.
+- The panel `CAS requests per second, by object kind` on the Prometheus incident dashboard reads the server's own endpoint (`ClickHouseDimensionalMetrics_cas_requests_total`). It stays empty with the operator exporter and with `scrape-config-example.yml`, which keeps only the `chi_clickhouse_*` series. It sums every scraped server: the native series carry `instance`, not `namespace`, `chi` and `hostname`, so the dashboard filters do not apply to it.
 
 | Dashboard | Answers |
 |---|---|

@@ -29,6 +29,16 @@
     "iconColor": "rgba(0, 211, 255, 1)",
     "name": "Annotations & Alerts",
     "type": "dashboard"
+   },
+   {
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "enable": true,
+    "iconColor": "orange",
+    "name": "Server restarts",
+    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev"
    }
   ]
  },
@@ -2951,13 +2961,13 @@
   },
   {
    "type": "timeseries",
-   "title": "Lease loss, write pauses, fencing and remounts per second",
+   "title": "Lease loss, write pauses, fencing and remounts per minute",
    "description": "`write pauses` counts pauses seen at a renewal attempt or an asynchronous metrics update. Any non-zero `exclusivity violation`, `identity lost` or `vanished` needs a look at once. Flat zero when healthy.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASMountLeasesLost) / $interval AS mount_leases_lost,\n       sum(ProfileEvent_CASMountWritePauses) / $interval AS write_pauses,\n       sum(ProfileEvent_CASMountRemountsFailed) / $interval AS remounts_failed,\n       sum(ProfileEvent_CASMountRenewalDeadlineExceeded) / $interval AS renewal_deadline_exceeded,\n       sum(ProfileEvent_CASMountsFencedByGC) / $interval AS mounts_fenced_by_gc,\n       sum(ProfileEvent_CASMountExclusivityViolation) / $interval AS exclusivity_violation,\n       sum(ProfileEvent_CASDisksIdentityLost) / $interval AS identity_lost,\n       sum(ProfileEvent_CASDisksVanished) / $interval AS vanished\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASMountLeasesLost) / $interval AS mount_leases_lost,\n       sum(ProfileEvent_CASMountWritePauses) / $interval AS write_pauses,\n       sum(ProfileEvent_CASMountRemountsFailed) / $interval AS remounts_failed,\n       sum(ProfileEvent_CASMountRenewalDeadlineExceeded) / $interval AS renewal_deadline_exceeded,\n       sum(ProfileEvent_CASMountsFencedByGC) / $interval AS mounts_fenced_by_gc,\n       sum(ProfileEvent_CASMountExclusivityViolation) / $interval AS exclusivity_violation,\n       sum(ProfileEvent_CASDisksIdentityLost) / $interval AS identity_lost,\n       sum(ProfileEvent_CASDisksVanished) / $interval AS vanished\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASMountLeasesLost) * 60 / $interval AS mount_leases_lost,\n       sum(ProfileEvent_CASMountWritePauses) * 60 / $interval AS write_pauses,\n       sum(ProfileEvent_CASMountRemountsFailed) * 60 / $interval AS remounts_failed,\n       sum(ProfileEvent_CASMountRenewalDeadlineExceeded) * 60 / $interval AS renewal_deadline_exceeded,\n       sum(ProfileEvent_CASMountsFencedByGC) * 60 / $interval AS mounts_fenced_by_gc,\n       sum(ProfileEvent_CASMountExclusivityViolation) * 60 / $interval AS exclusivity_violation,\n       sum(ProfileEvent_CASDisksIdentityLost) * 60 / $interval AS identity_lost,\n       sum(ProfileEvent_CASDisksVanished) * 60 / $interval AS vanished\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASMountLeasesLost) * 60 / $interval AS mount_leases_lost,\n       sum(ProfileEvent_CASMountWritePauses) * 60 / $interval AS write_pauses,\n       sum(ProfileEvent_CASMountRemountsFailed) * 60 / $interval AS remounts_failed,\n       sum(ProfileEvent_CASMountRenewalDeadlineExceeded) * 60 / $interval AS renewal_deadline_exceeded,\n       sum(ProfileEvent_CASMountsFencedByGC) * 60 / $interval AS mounts_fenced_by_gc,\n       sum(ProfileEvent_CASMountExclusivityViolation) * 60 / $interval AS exclusivity_violation,\n       sum(ProfileEvent_CASDisksIdentityLost) * 60 / $interval AS identity_lost,\n       sum(ProfileEvent_CASDisksVanished) * 60 / $interval AS vanished\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -2981,7 +2991,7 @@
    ],
    "fieldConfig": {
     "defaults": {
-     "unit": "ops",
+     "unit": "opm",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -2993,9 +3003,9 @@
      },
      "min": 0,
      "custom": {
-      "drawStyle": "line",
+      "drawStyle": "bars",
       "lineWidth": 1,
-      "fillOpacity": 0,
+      "fillOpacity": 80,
       "showPoints": "never",
       "spanNulls": false,
       "stacking": {
