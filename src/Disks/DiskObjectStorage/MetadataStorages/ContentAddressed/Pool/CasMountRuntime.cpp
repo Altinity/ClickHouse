@@ -1221,25 +1221,24 @@ void CasMountRuntime::publishVanishedIntent()
     driver_cv.notify_all();
 }
 
-void CasMountRuntime::scheduleRemount()
+bool CasMountRuntime::scheduleRemount()
 {
     schedule_remount_calls_for_test.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(driver_mutex);
     if (workers_stop_requested || remountTerminal())
-        return;
+        return false;
     ++remount_requested_generation;
     if (renewal_driver_state == RenewalDriverState::WorkerCall)
         renewal_driver_state = RenewalDriverState::ParkRequested;
     else if (renewal_driver_state == RenewalDriverState::WorkerIdle)
         renewal_driver_state = RenewalDriverState::Parked;
     driver_cv.notify_all();
+    return workers_started;
 }
 
 bool CasMountRuntime::scheduleRemountForTest()
 {
-    scheduleRemount();
-    std::lock_guard lock(driver_mutex);
-    return workers_started && remount_requested_generation > remount_handled_generation;
+    return scheduleRemount();
 }
 
 void CasMountRuntime::beginShutdownForTest()

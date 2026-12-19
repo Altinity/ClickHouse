@@ -921,9 +921,8 @@ public:
     /// call concurrently (serialized internally); also the synchronous test seam.
     bool tryRemountOnce();
 
-    /// Test seam: latch the private self-remount path directly. In production the runtime terminal
-    /// consumer calls `scheduleRemount`, while external loss paths may latch the same persistent worker.
-    /// Returns true iff an unhandled recovery generation exists after the call.
+    /// Test seam: latch the private self-remount path directly.
+    /// Returns true iff this call latched a recovery generation for started workers.
     bool scheduleRemountForTest();
     /// Test seam: how many times `scheduleRemount` has been ENTERED, counted
     /// unconditionally as its very first statement. This increments even under the default
