@@ -1004,6 +1004,38 @@ std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> openWritersToForceLoca
 
 }
 
+TEST(CASInlineCandidateMemory, InFlightInlineCandidatesExposePathAndSizeInMemoryAndOnDisk)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto dir = table_dir + "all_2_2_0/";
+    const auto spilled_path = dir + "spilled.idx";
+    const auto memory_path = dir + "memory.idx";
+    const auto bytes = payload(600 * kib, 42);
+
+    auto writers = openWritersToForceLocalSpill(ca_tx, bytes);
+    writeFileTx(*tx, spilled_path, bytes);
+    for (auto & writer : writers)
+        writer->cancel();
+    ASSERT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), 0);
+    ASSERT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), 1);
+
+    writeFileTx(*tx, memory_path, bytes);
+    ASSERT_GE(ca_tx.inlineCandidateReservedBytesForTest(), bytes.size());
+
+    for (const auto & path : {spilled_path, memory_path})
+    {
+        SCOPED_TRACE(path);
+        const auto objects = tx->tryGetInFlightStorageObjects(path);
+        ASSERT_TRUE(objects.has_value());
+        ASSERT_EQ(objects->size(), 1u);
+        EXPECT_TRUE(objects->front().remote_path.empty());
+        EXPECT_EQ(objects->front().local_path, path);
+        EXPECT_EQ(objects->front().bytes_size, bytes.size());
+    }
+}
+
 TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainTheirSource)
 {
     auto storage = openStorage();

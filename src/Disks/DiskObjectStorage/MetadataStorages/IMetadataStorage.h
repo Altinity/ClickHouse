@@ -171,15 +171,11 @@ public:
         throwNotImplemented();
     }
 
-    /// In-flight read-your-writes for a part being assembled by THIS transaction. A CA part-build
-    /// transaction stages blobs (uploaded) + mutable bytes before the single commit; these let a reader
-    /// that holds the transaction resolve those staged files before they are committed. Default: no
-    /// in-flight visibility (the committed metadata path is authoritative).
-    /// Contract: the answers are additive only. A positive answer describes a file this transaction
-    /// staged; an empty answer means "not staged here, fall through to committed metadata" and never
-    /// "absent" (no tombstones: a staged removal is invisible to readers). For a staged file the size
-    /// from `tryGetInFlightFileSize` equals the bytes `tryReadFileInFlight` serves. Independent of
-    /// `IMetadataStorage::appliesOperationsEagerly`: an eager storage may offer no in-flight view.
+    /// Read files staged by this transaction before commit. A staged file may have no storage object
+    /// yet. If `tryGetInFlightStorageObjects` returns `std::nullopt`, check `tryGetInFlightFileSize`
+    /// before falling back to committed metadata, which may describe an older file at the same path.
+    /// The reported size matches the bytes served by `tryReadFileInFlight`. Staged removals are
+    /// invisible to readers. This view is optional even if `IMetadataStorage::appliesOperationsEagerly` returns true.
     virtual std::optional<StoredObjects> tryGetInFlightStorageObjects(const std::string & /*path*/) const { return {}; }
     virtual std::unique_ptr<ReadBufferFromFileBase> tryReadFileInFlight(
         const std::string & /*path*/, const ReadSettings & /*settings*/, std::optional<size_t> /*read_hint*/) const { return nullptr; }

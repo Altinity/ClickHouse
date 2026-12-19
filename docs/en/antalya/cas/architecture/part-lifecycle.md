@@ -29,18 +29,19 @@ sequenceDiagram
     participant S3 as Object store
 
     rect rgba(140,190,140,0.12)
-    Note over MT,S3: Phase A -- local build, nothing durable, nothing visible
+    Note over MT,S3: Phase A -- stage files before publishing the part
     MT->>TX: writeFile data.bin
-    TX->>TX: classify: blob class spills and hashes to scratch or S3 staging
+    TX->>TX: hash and stage data.bin on local disk or S3
     MT->>TX: writeFile count.txt, columns.txt, ...
-    TX->>TX: buffer small files in memory as inline candidates
+    TX->>TX: buffer inline candidates in memory or spill to local scratch
     MT->>TX: moveDirectory tmp_insert to final name
-    Note over TX: pure overlay re-key, not a publish
+    Note over TX: No committed source ref, rename affects only the overlay
     end
 
     rect rgba(120,160,255,0.12)
     Note over MT,S3: Phase B -- publish, per part, serially
     MT->>TX: commit
+    TX->>TX: choose inline entries and read back any that spilled
     TX->>PW: stageManifest entries
     PW->>S3: PUT manifest, write-once, no preliminary HEAD
     PW->>S3: append ref-log PRECOMMIT, plus NamespaceBirth if needed
@@ -58,19 +59,44 @@ sequenceDiagram
     end
 ```
 
-**Phase A — staging.** The transaction is an eager overlay, not a queue: `writeFile` immediately
-classifies the path and either spills bytes to a hashing buffer or holds them in memory as an
-inline candidate. Blob-class files stage to local scratch by default. Explicit
-`cas_staging_backend = s3` requires native same-store copy at writable mount and stages a complete
-`[header][payload]` object. Its first publication after a destination miss may copy that object
-verbatim; a condemned or subsequent publication opens the staged payload, retags it, and streams.
-A rename staged before the commit (`tmp_ → final` inside one transaction) is a pure overlay re-key.
-Writers commit the part right after `finalize`, under its temporary name; the rename that follows is
-one ref-log `Move` of the committed ref (see [replication](replication.md)).
+**Phase A — staging.** `writeFile` immediately classifies each file by its path. Column data
+files such as `data.bin` and mark files such as `data.mrk2` always use blob placement.
+CAS stages these files on local disk by default. With
+`cas_staging_backend = s3`, CAS stages each as a complete `[header][payload]` object and requires
+native same-store copy on a writable mount. If the destination blob is absent, the first
+publication can copy the staged object verbatim. To replace a condemned blob or publish the same
+staged file again, CAS streams the payload with a fresh tag.
 
-**Step 1 — `stageManifest`.** Caps (see the
-[manifests-and-refs page](/antalya/cas/architecture/manifests-and-refs#part-manifests)) are
-checked before the write; the id is minted as `{epoch, build_seq, ordinal++}`. The encoder refuses
+Writers for files eligible for inline placement share a 16 MiB memory budget across all parts
+in one disk transaction. The budget counts the capacity of payload buffers, including those
+retained after `finalize`. If a file grows beyond 1 MiB or the writer cannot reserve its next
+buffer, the writer copies the buffered bytes to a temporary file in `cas_scratch_path` and
+continues writing there. This limits memory held in payload buffers at the cost of extra local
+I/O, even with `cas_staging_backend = s3`. To track spills caused by the shared budget, use
+[`CASInlineWriteMemoryBudgetSpills`](/antalya/metrics-and-events#cas-manifest-inline-budget).
+
+For a new part with no committed ref under its temporary name, a rename before
+`commit` (`tmp_ → final` inside one transaction) only changes the name in the
+transaction's overlay.
+
+When renaming a part with staged edits that preserve the base manifest,
+`moveDirectory` renames the committed ref immediately. Other readers can
+already see the original files under the new name. The staged edits become
+visible at `commit`.
+
+Writers commit the part right after `finalize`, under its temporary name.
+The subsequent rename is one ref-log `Move` of the committed ref
+(see [replication](replication.md)).
+
+**Step 1 — `stageManifest`.** At commit, CAS chooses which files to store inline using the
+[manifest limits](/antalya/cas/architecture/manifests-and-refs#part-manifests) of 1 MiB per file
+and 16 MiB per manifest. These limits apply independently of the writer memory budget. For example,
+if `checksums.txt` spilled because other writers held the available memory, CAS can read it back
+from local scratch, verify its hash, and store it inline. Building and encoding the manifest can
+use additional memory.
+
+`stageManifest` checks the limits before writing the manifest and assigns it the
+`ManifestRef` `{epoch, build_seq, ordinal++}`. The encoder refuses
 a bad or duplicate entry path (such as a `..` segment), which no writer builds (`LOGICAL_ERROR`), and
 a line over the line cap, which an oversized legal input can produce (`LIMIT_EXCEEDED`). The sealed body is then decoded
 with the readers' own decoder, so nothing a reader would reject is written; such a body fails with

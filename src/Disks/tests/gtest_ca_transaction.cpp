@@ -290,8 +290,7 @@ TEST(CASTransactionLockScope, PartPublishedWhileStagedStillConflicts)
     EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/checksums.txt"));
 }
 
-/// The staged-source rename applies the same rule as the commit: a scratch at the staged name is dropped,
-/// a part another writer published there after staging began is a conflict, never a silent drop.
+/// A complete staged part can replace temporary segments, but not another writer's complete part.
 TEST(CASTransactionLockScope, RenameOfStagedPartOverACommittedPartConflicts)
 {
     auto storage = openTxStorage();
@@ -306,6 +305,38 @@ TEST(CASTransactionLockScope, RenameOfStagedPartOverACommittedPartConflicts)
         [&] { tx->moveDirectory(scratch_tmp_part, scratch_table + "all_1_1_0"); });
     EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/checksums.txt"));
     EXPECT_FALSE(storage->existsDirectory(scratch_table + "all_1_1_0"));
+}
+
+TEST(CASTransactionLockScope, RenameWithOnlyNestedWritesConflictsWithScratchPublishedAfterStaging)
+{
+    auto storage = openTxStorage();
+    const std::string dst = scratch_table + "all_1_1_0";
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, scratch_tmp_part + "/text_index_tmp/scratch2.bin", "scratch2");
+    commitNestedScratch(*storage);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+        [&] { tx->moveDirectory(scratch_tmp_part, dst); });
+    EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/text_index_tmp/scratch.bin"));
+    EXPECT_FALSE(storage->existsDirectory(dst));
+}
+
+TEST(CASTransactionLockScope, RenameWithOnlyNestedWritesPreservesScratchBase)
+{
+    auto storage = openTxStorage();
+    const std::string dst = scratch_table + "all_1_1_0";
+    commitNestedScratch(*storage);
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, scratch_tmp_part + "/text_index_tmp/scratch2.bin", "scratch2");
+
+    tx->moveDirectory(scratch_tmp_part, dst);
+    EXPECT_FALSE(storage->existsDirectory(scratch_tmp_part));
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch.bin"));
+    EXPECT_FALSE(storage->existsFile(dst + "/text_index_tmp/scratch2.bin"));
+
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch.bin"));
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch2.bin"));
 }
 
 /// A second scratch commit onto a scratch ref stages no top-level file, so it merges as an ordinary
@@ -1930,6 +1961,134 @@ bool sameContent(DB::Cas::ManifestEntry a, const DB::Cas::ManifestEntry & b)
     return a == b;
 }
 
+void expectCommittedBlob(DB::ContentAddressedMetadataStorage & storage, const std::string & part,
+                         const std::string & file, const std::string & expected)
+{
+    const auto path = kLivenessTable + "/" + part + "/" + file;
+    const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), part, file);
+    ASSERT_TRUE(entry) << path;
+    ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob) << path;
+    auto buf = storage.readBlobPayload(storage.store()->locate(*entry), path, {});
+    std::string bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, expected) << path;
+}
+
+const std::string kCollisionSource = kLivenessTable + "/tmp_merge_all_1_2_1";
+const std::string kCollisionDestination = kLivenessTable + "/all_1_2_1";
+
+DB::MetadataTransactionPtr stageMixedCollisions(DB::ContentAddressedMetadataStorage & storage, const std::string & checksums)
+{
+    const std::string donor = kLivenessTable + "/all_1_1_0/";
+    commitPartTx(storage, kLivenessTable + "/", "all_1_1_0", {{"columns.txt", "columns"}, {"checksums.txt", "abcd"}});
+    for (const auto * file : {"columns.txt", "checksums.txt"})
+    {
+        const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), "all_1_1_0", file);
+        EXPECT_TRUE(entry && entry->placement == DB::Cas::EntryPlacement::Inline) << file;
+    }
+
+    auto tx = storage.createTransaction();
+    /// Stage a non-conflicting file first to detect a partial move if a later comparison fails.
+    writeFileTx(*tx, kCollisionSource + "/data.bin", "data");
+
+    /// A hardlink keeps the committed Inline entry. A fresh write is still a Blob until commit.
+    /// Exercise both directions in the same rename.
+    tx->createHardLink(donor + "columns.txt", kCollisionSource + "/columns.txt");
+    writeFileTx(*tx, kCollisionDestination + "/columns.txt", "columns");
+    writeFileTx(*tx, kCollisionSource + "/checksums.txt", checksums);
+    tx->createHardLink(donor + "checksums.txt", kCollisionDestination + "/checksums.txt");
+    return tx;
+}
+
+void expectInFlightBytes(const DB::IMetadataTransaction & tx, const std::string & path, const std::string & expected)
+{
+    auto buf = tx.tryReadFileInFlight(path, {}, std::nullopt);
+    ASSERT_NE(buf, nullptr) << path;
+    std::string bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, expected) << path;
+}
+
+}
+
+TEST(CASTransactionStagedCopies, MoveDirectoryAcceptsMatchingBlobAndInline)
+{
+    auto storage = openTxStorage();
+    auto tx = stageMixedCollisions(*storage, "abcd");
+    tx->moveDirectory(kCollisionSource, kCollisionDestination);
+    EXPECT_FALSE(tx->tryGetInFlightFileSize(kCollisionSource + "/checksums.txt"));
+    expectInFlightBytes(*tx, kCollisionDestination + "/data.bin", "data");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_FALSE(storage->existsDirectory(kCollisionSource));
+    expectCommittedBlob(*storage, "all_1_2_1", "data.bin", "data");
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const auto columns = committedEntry(*storage, ns, "all_1_2_1", "columns.txt");
+    const auto checksums = committedEntry(*storage, ns, "all_1_2_1", "checksums.txt");
+    ASSERT_TRUE(columns);
+    ASSERT_TRUE(checksums);
+    EXPECT_EQ(columns->inline_bytes, "columns");
+    EXPECT_EQ(checksums->inline_bytes, "abcd");
+}
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+TEST(CASTransactionStagedCopies, MoveDirectoryRejectsDifferentBlobAndInline)
+{
+    auto storage = openTxStorage();
+    auto tx = stageMixedCollisions(*storage, "abce");
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "moveDirectory file collision on 'checksums.txt'",
+        [&] { tx->moveDirectory(kCollisionSource, kCollisionDestination); });
+
+    expectInFlightBytes(*tx, kCollisionSource + "/data.bin", "data");
+    expectInFlightBytes(*tx, kCollisionSource + "/columns.txt", "columns");
+    expectInFlightBytes(*tx, kCollisionSource + "/checksums.txt", "abce");
+    EXPECT_FALSE(tx->tryGetInFlightFileSize(kCollisionDestination + "/data.bin"));
+    expectInFlightBytes(*tx, kCollisionDestination + "/columns.txt", "columns");
+    expectInFlightBytes(*tx, kCollisionDestination + "/checksums.txt", "abcd");
+}
+#else
+TEST(CASTransactionStagedCopiesDeathTest, MoveDirectoryRejectsDifferentBlobAndInline)
+{
+    CAS_EXPECT_DEATH({
+        auto storage = openTxStorage();
+        auto tx = stageMixedCollisions(*storage, "abce");
+        tx->moveDirectory(kCollisionSource, kCollisionDestination);
+    }, "moveDirectory file collision on 'checksums.txt'");
+}
+#endif
+
+TEST(CASTransactionStagedCopies, MoveFilePreservesNestedDestinationFiles)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_2_2_0", {{"p.proj/data.bin", "projection"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_1_1_0/keep.bin", "keep");
+    writeFileTx(*tx, table + "all_1_1_0/data.bin", "moved");
+    tx->moveFile(table + "all_1_1_0/data.bin", table + "all_2_2_0/data.bin");
+    tx->commit(DB::NoCommitOptions{});
+
+    expectCommittedBlob(*storage, "all_2_2_0", "p.proj/data.bin", "projection");
+    expectCommittedBlob(*storage, "all_2_2_0", "data.bin", "moved");
+    EXPECT_FALSE(storage->existsFile(table + "all_1_1_0/data.bin"));
+    expectCommittedBlob(*storage, "all_1_1_0", "keep.bin", "keep");
+}
+
+TEST(CASTransactionStagedCopies, CreateHardLinkPreservesNestedDestinationFiles)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_2_2_0", {{"p.proj/data.bin", "projection"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_1_1_0/data.bin", "linked");
+    tx->createHardLink(table + "all_1_1_0/data.bin", table + "all_2_2_0/data.bin");
+    tx->commit(DB::NoCommitOptions{});
+
+    expectCommittedBlob(*storage, "all_2_2_0", "p.proj/data.bin", "projection");
+    expectCommittedBlob(*storage, "all_2_2_0", "data.bin", "linked");
+    expectCommittedBlob(*storage, "all_1_1_0", "data.bin", "linked");
 }
 
 /// A rewrite of a committed file that is then removed removes the committed file too.
@@ -2191,6 +2350,14 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
 namespace
 {
 
+DB::MetadataTransactionPtr commitBlobFile(DB::ContentAddressedMetadataStorage & storage, const std::string & path)
+{
+    auto tx = storage.createTransaction();
+    writeFileTx(*tx, path, "committed bytes");
+    tx->commit(DB::NoCommitOptions{});
+    return tx;
+}
+
 /// Commits a part holding a blob entry with no pending upload and no copy source.
 void commitUnprovenBlobEntry(DB::ContentAddressedMetadataStorage & storage)
 {
@@ -2203,6 +2370,17 @@ void commitUnprovenBlobEntry(DB::ContentAddressedMetadataStorage & storage)
 }
 
 #ifndef DEBUG_OR_SANITIZER_BUILD
+TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)
+{
+    auto storage = openTxStorage();
+    const std::string part = kLivenessTable + "/all_1_1_0/";
+    auto tx = commitBlobFile(*storage, part + "data.bin");
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "no staged payload or borrowed source",
+        [&] { tx->moveFile(part + "data.bin", part + "renamed.bin"); });
+    EXPECT_TRUE(storage->existsFile(part + "data.bin"));
+    EXPECT_FALSE(storage->existsFile(part + "renamed.bin"));
+}
+
 /// A blob entry whose body nothing uploads or confirms is refused before its part precommits.
 TEST(CASTransactionStagedCopies, ABlobEntryWithNoUploadAndNoSourceThrows)
 {
@@ -2220,6 +2398,16 @@ TEST(CASTransactionStagedCopies, ABlobEntryWithNoUploadAndNoSourceThrows)
     EXPECT_TRUE(storage->store()->livePrecommitsForTest(storage->liveNamespace(kLivenessUuid)).empty());
 }
 #else
+TEST(CASTransactionStagedCopiesDeathTest, MoveFileAfterCommitRejectsReleasedBlob)
+{
+    CAS_EXPECT_DEATH({
+        auto storage = openTxStorage();
+        const std::string part = kLivenessTable + "/all_1_1_0/";
+        auto tx = commitBlobFile(*storage, part + "data.bin");
+        tx->moveFile(part + "data.bin", part + "renamed.bin");
+    }, "no staged payload or borrowed source");
+}
+
 /// The storage is built inside the child, so the parent of this death suite constructs none.
 TEST(CASTransactionStagedCopiesDeathTest, ABlobEntryWithNoUploadAndNoSourceAborts)
 {

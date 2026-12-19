@@ -101,6 +101,16 @@ CAS uses conditional batch deletion for blobs on S3 disks.
 | --- | --- | --- |
 | `DiskS3ConditionalDeleteObjects` | `Number` | Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes. |
 
+#### Inline write memory budget {#cas-manifest-inline-budget}
+
+`CASInlineWriteMemoryBudgetSpills` counts files that spill because of the disk transaction's memory
+budget. Crossing the 1 MiB per-file limit alone does not increment it. A spilled file can still
+be stored inline at commit.
+
+| Event | Type | Description |
+| --- | --- | --- |
+| `CASInlineWriteMemoryBudgetSpills` | `Number` | Number of CAS inline-candidate files spilled to local staging because their transaction could not reserve more payload memory. |
+
 #### Garbage collection {#cas-gc}
 
 These counters cover GC rounds and retirement.
@@ -111,7 +121,6 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 | `CASGCFoldsSuppressed` | `Number` | Number of CAS GC folds with blob-body and deletion-intent deletion disabled because of an anomaly, an incomplete reference frontier, a held namespace, an unconfirmed parent, or a stop request seen during intake. In system.cas_gc_log, the RoundFinish row reports is_deletion_suppressed and namespaces_held, and the ReduceBlobReferences phase reports is_frontier_complete and is_parent_unconfirmed when reduction completes; after an intake abort the namespaces_held tally can differ from the holds the seal carries. If the fold seal was written, inspect ref_lives in cas-inspect output for coverage.hold.reason. The suppression log reports when the round was asked to stop. |
 | `CASGCNamespaceCleanupLeaks` | `Number` | Number of dead-life namespace objects whose reclamation the perpetual janitor could not confirm because HEAD, exact-delete or a batch delete failed. Each occurrence is logged with the key, or the first key of the batch, and remains leak-only: it neither suppresses destructive GC nor blocks catalog lifecycle progress. |
 | `CASGCRetiredBodyDeleteFailed` | `Number` | Counts each CAS GC pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
-| `CASInlineWriteMemoryBudgetSpills` | `Number` | Number of CAS inline-candidate files spilled to local staging because their transaction could not reserve more payload memory. |
 | `CASGCStuckRemovals` | `Number` | Number of times GC planning observed a `Removing` namespace that had been removing for at least `gc_stuck_removal_rounds` rounds (default 10) without terminal cleanup evidence. Counted once per namespace per planning pass; diagnostic only, with no effect on folding, suppression, appends, or deletion. |
 | `CASGCReadAheadHits` | `Number` | Number of CAS GC reads whose request was started ahead of the fold reaching it. Counted once per read family per round, over checkpoints, ref logs, manifests, and the `HEAD`s of `pending` and spared rows. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
 | `CASGCReadAheadMisses` | `Number` | Number of CAS GC reads the fold made inline because nothing had started them ahead. All reads at `cas_gc_io_concurrency` 1. Counted once per read family per round. |

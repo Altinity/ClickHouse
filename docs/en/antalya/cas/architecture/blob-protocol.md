@@ -327,8 +327,8 @@ The disk configuration element is shared by several consumers. The `CAS` setting
 |---|---|---|
 | `cas_blob_hash` | Pool blob content-hash function (`cityhash128` \| `xxh3-128` \| `sha256`); fixed at pool creation unless `cas_blob_hash_allow_new` admits another | `cityhash128` |
 | `cas_blob_hash_allow_new` | Explicit opt-in to admit a new hash algorithm into an existing pool's `algos_used` | `false` |
-| `cas_staging_backend` | Blob staging backend (`local` \| `s3`); `s3` is opt-in | `local` |
-| `cas_scratch_path` | Server-local scratch directory for the local-staging write-buffer spill; a relative value is anchored to the server data path | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` |
+| `cas_staging_backend` | Staging backend (`local` \| `s3`) for files that always use blob placement, such as column data and marks | `local` |
+| `cas_scratch_path` | Server-local directory for temporary files. Even with `cas_staging_backend = s3`, CAS spills inline candidates here if a file exceeds 1 MiB or its writer cannot reserve space in the disk transaction's shared 16 MiB payload budget. Relative paths resolve against the server data path. | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` |
 | `gcs_max_conditional_put_bytes` | Largest conditional non-blob `PUT` on a generation-token store, covering create-if-absent artifacts and conditional replacements; unconditional blob publication is not subject to this cap | 1 GiB |
 
 `GC`-round budgets that gate condemnation and reclaim of these same blobs (intent creates, body

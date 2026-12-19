@@ -514,9 +514,11 @@ disk-level and server-level settings surface.
   data path, not the process's current working directory.
 - `cas_staging_backend` — `local` (default) or `s3`. Selects where CAS stages part files that always
   use blob placement, such as column data and marks. A writable disk configured with `s3` requires native
-  same-store copy. Files eligible for inline placement stay in memory up to 1 MiB per file.
-  Crossing that threshold spills the file to local temporary storage with either backend. At commit,
-  CAS can also select smaller files for blob placement to fit the 16 MiB inline budget per manifest.
+  same-store copy. Writers for files eligible for inline placement share a 16 MiB budget for
+  payload buffers per disk transaction. With either backend, CAS spills an inline candidate to
+  `cas_scratch_path` if it grows beyond 1 MiB or its writer cannot reserve the next buffer within that budget.
+  At commit, CAS can read a spilled file back and store it inline if it fits the 1 MiB per-file
+  limit and the separate 16 MiB limit on inline data per manifest.
 - `cas_blob_hash` — `cityhash128` (default), `xxh3-128`, or `sha256`. Selects the pool's blob
   content-hash function. The choice is fixed at pool creation; a reopen whose `cas_blob_hash` disagrees
   with the pool's recorded algorithm fails closed. See

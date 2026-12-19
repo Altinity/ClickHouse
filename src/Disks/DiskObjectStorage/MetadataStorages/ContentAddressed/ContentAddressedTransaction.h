@@ -16,7 +16,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -44,6 +43,9 @@ namespace DB
 /// Inline-eligible files share a transaction-wide memory budget and spill to local staging
 /// when a write exceeds either memory limit. Commit chooses placement per manifest from the
 /// final paths and sizes. Readers and uploads can retain the source after publication.
+///
+/// Each part file updates the same staging state on finalization. Callers must serialize
+/// these finalizations with each other and with all other access to that state, including `commit`.
 class ContentAddressedTransaction : public IMetadataTransaction
 {
 public:
@@ -65,8 +67,9 @@ public:
     /// Returns no removal list: shared CAS objects are reclaimed only by garbage collection.
     StoredObjects getSubmittedForRemovalBlobs() override;
 
-    /// Resolves a staged entry to its committed-style storage description. Pending blobs return no
-    /// object because their bytes still reside in staging and must be read through the overlay path.
+    /// Inline entries and staged inline candidates return a sized placeholder with an empty remote path.
+    /// A borrowed blob has a real key. Other pending uploads and unstaged paths return `std::nullopt`.
+    /// Use `tryGetInFlightFileSize` to distinguish the two and `tryReadFileInFlight` to read staged bytes.
     std::optional<StoredObjects> tryGetInFlightStorageObjects(const std::string & path) const override;
     /// Opens an inline entry, pending local/S3 staging object, or already uploaded blob for a
     /// read-your-writes operation; returns null when the path is outside this transaction's overlay.
@@ -156,7 +159,10 @@ private:
         ThrottlerPtr remote_throttler;  /// The original writer's bandwidth limiter follows the file through hardlinks and moves.
         bool allow_inline_by_name = false;  /// Set from the original write path, before any hardlink or rename.
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.
+        /// Hardlinks share this flag so only the first publication attempt may copy the staged envelope verbatim.
         mutable std::atomic<bool> publication_attempted{false};
+
+        bool isInlineCandidate(uint64_t size) const noexcept { return allow_inline_by_name && size <= Cas::kMaxManifestInlineEntryBytes; }
 
         ~StagedPartFilePayload();
     };
@@ -191,8 +197,6 @@ private:
     };
 
     std::shared_ptr<Cas::InlineWriteMemoryBudget> inline_write_budget;
-    /// Separate writers may finalize concurrently. Commit and other overlay operations follow writer finalization.
-    std::mutex file_registration_mutex;
 
     /// Keyed by (namespace string, ref name) — the routed identity, so live/detached/shadow
     /// stagings never collide.
