@@ -37,10 +37,18 @@ tests:
       - eval_time: 1m
         alertname: CasGcRoundRunningTooLong
         exp_alerts: []
-      # above 900 s from 2m, so pending until 4m: `for: 2m`
-      - eval_time: 3m45s
+      # the first sample above 900 s is at 2m15s: pending at 4m, firing from 4m15s (`for: 2m`)
+      - eval_time: 4m
         alertname: CasGcRoundRunningTooLong
         exp_alerts: []
+      - eval_time: 4m15s
+        alertname: CasGcRoundRunningTooLong
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "A CAS GC round has run over 15 minutes on server-1"
+              description: "The round in flight is stuck in a request or a phase, or the pool is very large. First check: phase and phase_work_done in system.cas_gc, twice a minute apart."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
       - eval_time: 5m
         alertname: CasMountLeaseTrouble
         exp_alerts:
@@ -1559,7 +1567,7 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "A condemned CAS blob has waited over 120 GC rounds"
-              description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (at least 2 hours at the default 60 s interval). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
+              description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (about 2 hours at the default 60 s interval for scheduled rounds; early wakes and manual rounds count sooner). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
   - interval: 15s
     # exactly 120 rounds: silent
@@ -1614,7 +1622,7 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "A condemned CAS blob has waited over 120 GC rounds"
-              description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (at least 2 hours at the default 60 s interval). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
+              description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (about 2 hours at the default 60 s interval for scheduled rounds; early wakes and manual rounds count sooner). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
   - interval: 15s
     # three pauses in 4 minutes, none lasting the 30 s of CasWritesPaused: the repeat rule fires, then clears
