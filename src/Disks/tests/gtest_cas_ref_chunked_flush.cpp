@@ -215,10 +215,10 @@ void armPreCarveBlock(const PoolPtr & store, const RootNamespace & ns, const std
     });
 }
 
-void waitEntered(const std::shared_ptr<CaseSync> & sync)
+bool waitEntered(const std::shared_ptr<CaseSync> & sync)
 {
     std::unique_lock lk(sync->m);
-    sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sync->entered; });
+    return sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sync->entered; });
 }
 
 bool waitPendingAtLeast(const PoolPtr & store, const RootNamespace & ns, size_t n)
@@ -926,6 +926,78 @@ TEST(CASRefWriterChunkedFlush, ChunkFailureThrow)
         if (txn.txn_id == out.chunk1_id)
             saw_chunk1 = true;
     EXPECT_TRUE(saw_chunk1) << "chunk 1 must be durably committed";
+}
+
+/// Two items of one chunk fail together with one exception object. Each caller rethrows its own copy, so a caller
+/// that annotates the exception it caught does not change what the other caller sees.
+TEST(CASRefWriterChunkedFlush, CallersOfOneFailedChunkGetTheirOwnExceptionCopy)
+{
+    auto backend = std::make_shared<ChunkFaultBackend>();
+    auto store = openPoolWith(backend, PoolConfig{});
+    const RootNamespace ns{"srv1/chunk_fail_own_copy"};
+    publishEmptyPart(store, ns, "seed");
+
+    /// Armed after the seed, so the first `_log/` create is the chunk's.
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = ChunkFaultBackend::Mode::ForeignConflict;
+    backend->fault_skip = 0;
+    backend->fault_count = 1;
+    /// Declared before the workers, so it runs after both are joined.
+    SCOPE_EXIT(
+    {
+        store->setRefPreCarveHookForTest(nullptr);
+        backend->mode = ChunkFaultBackend::Mode::None;
+        backend->fault_count = 0;
+    });
+
+    auto sync = std::make_shared<CaseSync>();
+    armPreCarveBlock(store, ns, sync, 2);
+    AppendCaller a = launchAppendOps(store, ns, MutationScope::ref("item_a"),
+        addRemovePrecommitPairs("item_a", 1, 970000001), nullptr);
+    ASSERT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
+    AppendCaller b = launchAppendOps(store, ns, MutationScope::ref("item_b"),
+        addRemovePrecommitPairs("item_b", 1, 970000002), nullptr);
+    ASSERT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the second item was never queued";
+    {
+        std::lock_guard lk(sync->m);
+        sync->cv.notify_all();
+    }
+
+    const AppendResult ra = a.get();
+    const AppendResult rb = b.get();
+    EXPECT_EQ(backend->fault_hits, 1) << "one create of the chunk was faulted";
+    ASSERT_TRUE(ra.err != nullptr);
+    ASSERT_TRUE(rb.err != nullptr);
+
+    const auto message_of = [](const std::exception_ptr & err) -> String
+    {
+        try
+        {
+            std::rethrow_exception(err);
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::CORRUPTED_DATA);
+            return e.message();
+        }
+    };
+    const String message_a = message_of(ra.err);
+    const String message_b = message_of(rb.err);
+    EXPECT_NE(message_a.find("observed a DIFFERENT object already at the id it derived"), String::npos) << message_a;
+    EXPECT_NE(message_a.find(ns.string()), String::npos) << message_a;
+    EXPECT_EQ(message_a, message_b) << "both callers failed on the same foreign slot of one namespace and transaction id";
+
+    EXPECT_TRUE(ra.err != rb.err) << "each caller gets its own exception object";
+    try
+    {
+        std::rethrow_exception(ra.err);
+    }
+    catch (DB::Exception & e)
+    {
+        e.addMessage("annotated by caller a");
+    }
+    EXPECT_NE(message_of(ra.err).find("annotated by caller a"), String::npos) << "the annotation reached caller a's own copy";
+    EXPECT_EQ(message_of(rb.err).find("annotated by caller a"), String::npos) << "caller b's copy must not show it";
 }
 
 /// Test 9 (containment variant 1): the leader's OWN item lands in chunk 1; a throw is injected at the

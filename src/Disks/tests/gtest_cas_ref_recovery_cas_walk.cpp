@@ -17,6 +17,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Disks/tests/cas_test_watchdog.h>
 #include <Common/Exception.h>
 #include <Common/ThreadStatus.h>
 #include <Common/tests/gtest_global_context.h>
@@ -3607,7 +3608,8 @@ namespace
 
 /// Loses the reply of the next `lost_replies` writes of `watched_key` before they apply, after `on_lost`
 /// runs, so the settling read finds the old state, which proves neither way. `refused_writes` refuses
-/// the next writes of the key instead. Counts every write of the key.
+/// the next writes of the key instead. Counts every write of the key. `on_settle` runs once, in the first read of
+/// the key after its second write returned a conflict.
 class LostWriteReplyBackend : public JournalingBackend
 {
 public:
@@ -3615,7 +3617,20 @@ public:
     std::atomic<int> lost_replies{0};
     std::atomic<int> refused_writes{0};
     std::atomic<int> writes_of_watched_key{0};
+    std::atomic<bool> second_write_conflicted{false};
+    std::atomic<int> settle_hooks_run{0};
     std::function<void()> on_lost;
+    std::function<void()> on_settle;
+
+    std::optional<DB::Cas::Backend::Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        if (key == watched_key && second_write_conflicted && on_settle)
+        {
+            ++settle_hooks_run;
+            std::exchange(on_settle, nullptr)();
+        }
+        return JournalingBackend::read(key, access);
+    }
 
     std::expected<String, DB::Cas::Backend::RawConflict> write(
         const String & key, const String & bytes, const std::optional<String> & expected_value,
@@ -3623,7 +3638,7 @@ public:
     {
         if (key == watched_key)
         {
-            ++writes_of_watched_key;
+            const int write_number = ++writes_of_watched_key;
             if (refused_writes.fetch_sub(1) > 0)
                 throw DB::Exception(DB::ErrorCodes::READONLY, "test: the store refuses the write");
             if (lost_replies.fetch_sub(1) > 0)
@@ -3632,6 +3647,10 @@ public:
                     on_lost();
                 throw Poco::TimeoutException("test: the write's reply is lost");
             }
+            auto result = JournalingBackend::write(key, bytes, expected_value, access);
+            if (write_number == 2 && !result)
+                second_write_conflicted = true;
+            return result;
         }
         return JournalingBackend::write(key, bytes, expected_value, access);
     }
@@ -3738,6 +3757,43 @@ TEST(CASRefWriterRecoveryRetry, UnresolvedStampThenStopKeepsUnresolvedExitThroug
 TEST(CASRefWriterRecoveryRetry, UnresolvedTombstoneThenStopKeepsUnresolvedExitThroughNamespaceLife)
 {
     expectStoppedOwnerKeepsUnresolvedRecoveryWrite(/*tombstone=*/true);
+}
+
+/// Walk 1 loses the reply of its stamp, which leaves the stamp unresolved. Walk 2's stamp meets a clean 412 whose
+/// settling read the query's stop cuts short. Recovery ends with the earlier unresolved error, not with the later
+/// refusal's own "the query stopped after its refused generation 3 stamp".
+TEST(CASRefWriterRecoveryRetry, UnresolvedStampThenRefusedStampUnderKillKeepsFirst210)
+{
+    auto fx = openResidentStampRecovery("unresolved_then_refused_stamp");
+    fx.store->setRefRecoveryRetrySliceSleepForTest([](uint64_t) {});
+    const uint64_t installs_before = fx.store->recoveryInstallCountForTest();
+    fx.backend->watched_key = fx.ckpt_key;
+    fx.backend->lost_replies = 1;
+    fx.backend->on_lost = [&] { fx.backend->refuseNextWrite(fx.ckpt_key); };
+
+    DB::Cas::tests::WatchedThread<int> worker("recovery under a killed query", [&]
+    {
+        std::optional<DB::ThreadStatus> thread_status;
+        thread_status.emplace();
+        DB::Cas::tests::CasKillableQuery query(getContext().context);
+        fx.backend->on_settle = [&query]
+        {
+            query.kill();
+            throw Poco::TimeoutException("test: the settling read timed out");
+        };
+        SCOPE_EXIT({ fx.backend->on_settle = nullptr; });
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR,
+            "the generation 3 stamp of its `_ckpt` is unresolved", [&] { (void)fx.store->namespaceLife(fx.ns); });
+        return 0;
+    });
+    worker.get();
+    fx.backend->on_lost = {};
+
+    EXPECT_TRUE(fx.backend->second_write_conflicted) << "walk 2's stamp met a clean refusal";
+    EXPECT_EQ(fx.backend->settle_hooks_run.load(), 1) << "the stop came in the read that settled the refusal";
+    EXPECT_EQ(fx.backend->writes_of_watched_key.load(), 2) << "two stamp writes, one per walk";
+    EXPECT_FALSE(fx.store->refTableRecoveredForTest(fx.ns));
+    EXPECT_EQ(fx.store->recoveryInstallCountForTest(), installs_before) << "nothing was installed";
 }
 
 /// The catalog row is removed and replaced while the stamp's reply is lost: the stopped caller sees the
