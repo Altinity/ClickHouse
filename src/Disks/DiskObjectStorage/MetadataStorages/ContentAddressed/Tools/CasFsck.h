@@ -78,6 +78,8 @@ enum class FsckClass : uint8_t
                    /// the scan did not cover the namespace, so it is not clean. Also an unreferenced blob of a
                    /// GC shard whose snapshot rows were not
                    /// read: the refusal or the unread snapshot is the finding, and the blob is not examined.
+                   /// Also an object that would be unreferenced while a namespace is unchecked or chain-broken:
+                   /// that namespace may reference it.
     LifelessKey,   /// a namespace-tree key the `Layout` parsers refuse (a malformed/non-canonical shape,
                    /// including the un-incarnated layout), a key under `blobs/` that is no blob key of this
                    /// pool, OR a catalog incarnation that is

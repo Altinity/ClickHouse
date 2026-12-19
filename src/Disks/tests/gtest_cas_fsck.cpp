@@ -932,6 +932,102 @@ TEST(CASFsck, DuplicateLifeIdIsReportedWhileAnUnrelatedUniqueNamespaceStillProgr
     EXPECT_EQ(report.dangling(), 0u);
 }
 
+/// Two catalog rows with a duplicate life id are not walked, so both namespaces are unchecked: the report must not read
+/// as covering them, and each row names its namespace.
+TEST(CASFsck, DuplicateLifeIdLeavesBothNamespacesUnchecked)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(op, layout);
+    snapshot.catalog.entries.push_back(CatalogEntry{
+        .ns = RootNamespace{"bad/a"}, .state = NsState::Live, .incarnation = UInt128{777}});
+    snapshot.catalog.entries.push_back(CatalogEntry{
+        .ns = RootNamespace{"bad/b"}, .state = NsState::Removing, .incarnation = UInt128{777}, .removal_started_round = 1});
+    std::sort(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+        [](const CatalogEntry & lhs, const CatalogEntry & rhs) { return lhs.ns.string() < rhs.ns.string(); });
+    const auto catalog_head = op.head(layout.refCatalogKey(), Retry::once());
+    ASSERT_TRUE(catalog_head.has_value());
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+
+    const FsckReport report = runFsck(*store, /*detail=*/false);
+
+    EXPECT_EQ(report.unchecked, 2u) << formatFsckSummary(report);
+    std::vector<String> notes;
+    for (const FsckObject & o : report.objects)
+        if (o.cls == FsckClass::Unchecked)
+            notes.push_back(o.reachable_from.at(0));
+    ASSERT_EQ(notes.size(), 2u);
+    std::sort(notes.begin(), notes.end());
+    EXPECT_NE(notes[0].find("namespace bad/a "), String::npos) << notes[0];
+    EXPECT_NE(notes[1].find("namespace bad/b "), String::npos) << notes[1];
+    EXPECT_TRUE(report.incomplete());
+    EXPECT_TRUE(isNullCell(report, "blobs_unreferenced")) << "an unwalked namespace hides its references";
+}
+
+/// A namespace whose life id another catalog row shares is skipped by the stale-edge listing too, so its present
+/// manifest is missing from the live-source set: its folded edge must not be reported as stale. Its blob is not
+/// labelled as backlog either, and the stale-edge check, already off, reads no manifest of the unique namespace.
+TEST(CASFsck, DuplicateLifeIdDoesNotTurnAFoldedEdgeIntoAStaleReference)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, layout, DB::UInt128(1));
+    writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    const uint64_t sequence = publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r);
+    writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, sequence});
+    const RootNamespace unique_ns{"01/bb@cas@"};
+    const ManifestRef unique_ref = ref(2, 0xB2);
+    writeBlobBody(*backend, layout, DB::UInt128(2));
+    writeManifestRaw(*backend, layout, unique_ns, unique_ref, {blobEntryFor("b", DB::UInt128(2))});
+    const uint64_t unique_sequence = publishCommittedTransition(*backend, layout, unique_ns, "tbl2", std::nullopt, unique_ref);
+    writeFsckCheckpoint(*backend, layout, unique_ns, RefTxnId{1, unique_sequence});
+    Gc gc(store, hexToU128("00000000000000000000000000000001"));
+    gc.runRegularRound();   /// the `+1` of the present manifest is folded
+
+    CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(op, layout);
+    std::optional<UInt128> life;
+    for (const CatalogEntry & entry : snapshot.catalog.entries)
+        if (entry.ns == ns)
+            life = entry.incarnation;
+    ASSERT_TRUE(life.has_value());
+    snapshot.catalog.entries.push_back(CatalogEntry{.ns = RootNamespace{"bad/a"}, .state = NsState::Live, .incarnation = *life});
+    std::sort(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+        [](const CatalogEntry & lhs, const CatalogEntry & rhs) { return lhs.ns.string() < rhs.ns.string(); });
+    const auto catalog_head = op.head(layout.refCatalogKey(), Retry::once());
+    ASSERT_TRUE(catalog_head.has_value());
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+
+    const String unique_manifest = layout.manifestKey(ManifestId{unique_ns, unique_ref});
+    backend->resetCounts();
+    (void)runFsck(*store, /*detail=*/false);
+    const uint64_t reads_without_stale_edge_check = backend->getCount(unique_manifest);
+    backend->resetCounts();
+
+    const FsckReport report = runFsck(*store, /*detail=*/true);
+
+    EXPECT_EQ(report.unchecked, 2u) << formatFsckSummary(report);
+    EXPECT_EQ(report.stale_edge, 0u) << formatFsckSummary(report);
+    for (const FsckObject & o : report.objects)
+    {
+        EXPECT_NE(o.cls, FsckClass::StaleEdge) << o.key;
+        EXPECT_NE(o.cls, FsckClass::AwaitingGc) << o.key << ": a committed manifest of an unwalked namespace may reference it";
+    }
+    EXPECT_TRUE(std::any_of(report.objects.begin(), report.objects.end(), [&](const FsckObject & o)
+        { return o.cls == FsckClass::Unchecked && o.key == layout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(1))}); }))
+        << "the blob of the skipped namespace is reported unchecked";
+    EXPECT_TRUE(isNullCell(report, "blobs_with_stale_references")) << formatFsckSummary(report);
+    EXPECT_EQ(backend->getCount(unique_manifest), reads_without_stale_edge_check)
+        << "the disabled stale-edge check read the unique namespace's manifest";
+}
+
 /// A physical namespace-life key whose life id is ambiguous in the POST-LISTING cut (two catalog rows
 /// share one incarnation) must be recorded as a `lifeless_keys` finding and must NOT abort the scan:
 /// `CatalogLifeIndex::resolve` throws `CORRUPTED_DATA` on a duplicate, and the janitor-pending

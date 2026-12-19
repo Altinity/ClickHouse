@@ -1140,6 +1140,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 throw;
             recordLifelessKeys(NamespaceListing{{}, {{
                 layout.refCatalogKey() + "#" + renderIncarnation(entry.incarnation), e.message()}}});
+            verdicts.recordUnchecked(report, entry.ns, layout.refCatalogKey() + "#" + renderIncarnation(entry.incarnation),
+                "namespace " + entry.ns.string() + " not walked: its life id is ambiguous in the catalog: " + e.message());
         }
     }
 
@@ -1651,8 +1653,16 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         deadline.check("listing namespaces");
         const NamespaceListing stale_edge_listing = store.listNamespaces(namespace_prefix);
         recordLifelessKeys(stale_edge_listing);
+        /// A skipped catalog row hides a namespace whose present manifests would be live sources.
+        if (!stale_edge_listing.skipped.empty())
+        {
+            stale_edge_check_available = false;
+            stale_edge_live_set_whole = false;
+        }
         for (const String & ns_str : stale_edge_listing.namespaces)
         {
+            if (!stale_edge_check_available)
+                break;
             const RootNamespace ns{ns_str};
             std::unordered_map<String, uint64_t> manifest_bodies;
             {
@@ -1706,8 +1716,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 }
             }
             reading.end();
-            if (!stale_edge_check_available)
-                break;
         }
     }
 
@@ -2134,6 +2142,47 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
 
 }
 
+namespace
+{
+
+/// An object a namespace the walk could not read references would read as unreferenced, so the backlog is known only
+/// when every namespace was walked.
+bool everyNamespaceWalked(const FsckReport & report) { return report.unchecked == 0 && report.chain_broken == 0; }
+
+/// The classes that say an object is unreferenced, which only a walk of every namespace can establish.
+bool isUnreferencedClass(FsckClass cls)
+{
+    switch (cls)
+    {
+        case FsckClass::Unreachable:
+        case FsckClass::PendingGc:
+        case FsckClass::PendingIntentAbsent:
+        case FsckClass::PendingTokenRejected:
+        case FsckClass::StandingPresent:
+        case FsckClass::AwaitingGc:
+        case FsckClass::Unaccounted:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// The summary leaves these counts `NULL` when a namespace was not walked; the detail rows must not state them either.
+void markUnreferencedRowsUnchecked(FsckReport & report)
+{
+    if (everyNamespaceWalked(report))
+        return;
+    for (FsckObject & o : report.objects)
+    {
+        if (!isUnreferencedClass(o.cls))
+            continue;
+        o.cls = FsckClass::Unchecked;
+        o.reachable_from = {"not classified: a namespace the scan did not walk may reference this object"};
+    }
+}
+
+}
+
 FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress,
                    const ToolDeadline & deadline,
                    bool partial_on_deadline, const String & namespace_prefix, bool fix_legacy_markers, bool verify_intents,
@@ -2157,6 +2206,7 @@ FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress,
         report.partial = true;
         report.partial_reason = e.message();
     }
+    markUnreferencedRowsUnchecked(report);
     return report;
 }
 
@@ -2246,9 +2296,6 @@ bool intentsVerified(const FsckReport & report) { return report.coverage.intents
 bool legacyMarkersFixed(const FsckReport & report) { return report.coverage.legacy_markers_fixed; }
 bool staleEdgeMeasured(const FsckReport & report) { return report.stale_edge_measured; }
 
-/// An object a namespace the walk could not read references would read as unreferenced, so the backlog is known only
-/// when every namespace was walked.
-bool everyNamespaceWalked(const FsckReport & report) { return report.unchecked == 0 && report.chain_broken == 0; }
 bool backlogMeasured(const FsckReport & report) { return report.coverage.unreferenced_classified && everyNamespaceWalked(report); }
 bool backlogClassesMeasured(const FsckReport & report) { return backlogMeasured(report) && report.coverage.gc_snapshot_rows_read; }
 /// An unread or unsettled `pending` row may belong to any class a `pending` row falls into.

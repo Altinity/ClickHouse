@@ -344,7 +344,7 @@ row: when the seal it names is missing or a run fails its checksum, the scan rep
 `gc/state` names is absent, or when a seal or run is refused and `gc/state` moved since: a newer round may have pruned
 it. Under a `gc/state` that did not move, an absent seal is counted in `checks_failed` and a refused seal or run in
 `gc_runs_corrupted`. A `gc/state` that moved at every read is counted in `checks_failed`. An unreferenced blob whose
-shard's rows were not read is not examined: under `--detail` its row is `unchecked`. A referenced body is not counted in the backlog classes. A default scan does not see an intent whose bytes are not the
+shard's rows were not read is not examined: under `--detail` its row is `unchecked`. While a namespace is unchecked or chain-broken, an object that looks unreferenced is also `unchecked` under `--detail`: that namespace may reference it. A referenced body is not counted in the backlog classes. A default scan does not see an intent whose bytes are not the
 intent record, nor an intent over a replaced or absent body: those need `cas-fsck --verify-intents`, which sends a
 `GET` for every intent and a `HEAD` of the body for each valid record (up to two requests per intent, on top of the reads for `pending` rows, body probes and rereads; raise `--timeout` for a large pool). `GC` does not
 accept an intent with other bytes as a confirmation.

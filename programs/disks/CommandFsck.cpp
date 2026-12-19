@@ -132,8 +132,8 @@ public:
             std::cout << "note: " << report.unchecked
                       << " namespace(s) could NOT be proved either way (an unprovable epoch crossing, an "
                          "unreadable record, or a namespace the scan could not examine) — this run says "
-                         "nothing about them; the per-namespace reason is listed as an `unchecked` row "
-                         "under --detail\n";
+                         "nothing about them; under --detail each is listed as an `unchecked` row with its reason, "
+                         "and so is every object that looks unreferenced, since such a namespace may reference it\n";
         /// A deletion intent outlives its body until GC's later round, so a missing body is the normal state
         /// of a deleted blob. Saying so keeps `intent_body_gone` from reading as damage.
         if (!report.intents_verified && report.coverage.intents_listed && report.intents_listed > 0)
