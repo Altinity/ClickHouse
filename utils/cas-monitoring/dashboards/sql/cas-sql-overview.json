@@ -681,7 +681,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. The worst disk is in the table below. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; who leads is in `≠1 leader`.",
+   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. The worst disk is in the table below. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
    "targets": [
     {
      "datasource": {

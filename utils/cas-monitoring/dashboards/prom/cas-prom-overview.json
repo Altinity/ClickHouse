@@ -680,7 +680,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides. Shows `no recorded success` on blue while no server has led a good round since it started; who leads is in `GC leaders`.",
+   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides. Shows `no recorded success` on blue while no server has led a good round since it started; check `GC leaders` for the leader count.",
    "targets": [
     {
      "refId": "A",
@@ -1860,7 +1860,7 @@
   {
    "type": "stat",
    "title": "Round",
-   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected. Shows `leader duration unavailable` on blue while no server leads GC or the leader has not finished a good round since it started; who leads is in `GC leaders`.",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected. Shows `leader duration unavailable` on blue while no server leads GC or the leader has not finished a good round since it started; check `GC leaders` for the leader count.",
    "targets": [
     {
      "refId": "A",
