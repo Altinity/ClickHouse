@@ -150,9 +150,11 @@ TEST(IcebergViewMetadata, ClickHouseSchema)
 {
     const auto metadata = ViewMetadata::parse(baseMetadata());
     EXPECT_EQ(
-        metadata.getClickHouseSchema(1, /*allow_geo_types=*/ false, "UTC").toString(),
-        "day Nullable(Date32), total Decimal(18, 2), tags Array(String)");
-    EXPECT_EQ(metadata.getClickHouseSchema(0, false, "UTC").toString(), "day Nullable(Date32), total Nullable(Int64)");
+        metadata.getClickHouseSchema(1, /*allow_geo_types=*/ false, "UTC").toNamesAndTypesDescription(),
+        "`day` Nullable(Date32), `total` Decimal(18, 2), `tags` Array(String)");
+    EXPECT_EQ(
+        metadata.getClickHouseSchema(0, false, "UTC").toNamesAndTypesDescription(),
+        "`day` Nullable(Date32), `total` Nullable(Int64)");
 }
 
 TEST(IcebergViewMetadata, OptionalFields)
