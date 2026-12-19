@@ -96,7 +96,8 @@ Primitives → Formats → Backend → Pool → Gc → Tools ≈ Parts → facad
 - **`Backend/`** — the request-contract seam: `CasBackend` (the transport
   primitives, dealing only in the store's own raw incarnation strings:
   `read`/`head`/`list`/`remove`/`write`/`stream`/`publish`),
-  `CasObjectStorageBackend`, `CasInMemoryBackend`, `CasInstrumentedBackend`,
+  `CasObjectStorageBackend`, `CasInMemoryBackend` (header here; the `.cpp` lives in
+  `src/Disks/tests` and is linked into `unit_tests_dbms` only), `CasInstrumentedBackend`,
   `CasRequests` (the retrying, `Etag`-typed layer above it — `create`/
   `replace`/`readModifyWrite`/`read`/`remove`/`probeSentinel`/`stream`/
   `publish`, admitted and budgeted by `Retry` and `CasRequestBudget`),

@@ -3598,7 +3598,7 @@ TEST(CASRequestsConnectHint, ReissueMeetsPreconditionAndAdoptsOwnBytes)
         backend->resetCounts();
         bool thrown = false;
         /// Runs after the write lands and before the caller ever sees a value, with no lock held --
-        /// `InMemoryBackend::applyWrite` (CasInMemoryBackend.cpp) calls it right there.
+        /// `InMemoryBackend::applyWrite` (`src/Disks/tests/gtest_cas_in_memory_backend.cpp`) calls it right there.
         backend->onWriteCommitted("k", [&]
         {
             if (!thrown)

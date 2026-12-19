@@ -11,8 +11,8 @@
 namespace DB::Cas
 {
 
-/// Thread-safe, value-enforcing in-memory `Backend` implementation used by CAS tests. Mints its
-/// values in the `Dialect::Emulated` dialect.
+/// Thread-safe, value-enforcing in-memory `Backend` implementation used by CAS tests, defined in
+/// `src/Disks/tests/gtest_cas_in_memory_backend.cpp`. Mints its values in the `Dialect::Emulated` dialect.
 ///
 /// All successful writes mint a monotonically increasing value. Values NEVER repeat across the
 /// lifetime of a backend instance.
