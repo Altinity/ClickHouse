@@ -2773,7 +2773,80 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_throttled_429_503"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 throttled (429, 503)"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_errors"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 errors"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_gave_up"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS gave up"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_refused"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS refused"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_retry_later"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS retry later"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_reissue"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS reissued"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2812,7 +2885,7 @@
      "rawQuery": "SELECT $timeSeries AS t, hostname AS series, min(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
-     "interval": "",
+     "interval": "15s",
      "round": "0s",
      "extrapolate": true,
      "skip_comments": true,
@@ -2849,10 +2922,11 @@
      },
      "custom": {
       "lineWidth": 1,
-      "fillOpacity": 8,
+      "fillOpacity": 0,
       "showPoints": "never",
       "spanNulls": true
-     }
+     },
+     "min": 0
     },
     "overrides": []
    },
@@ -2878,7 +2952,7 @@
   {
    "type": "timeseries",
    "title": "Lease loss, write pauses, fencing and remounts per second",
-   "description": "`write_pauses` counts pauses seen at a renewal attempt or an asynchronous metrics update. Any non-zero `exclusivity_violation`, `identity_lost` or `vanished` needs a look at once. Flat zero when healthy.",
+   "description": "`write pauses` counts pauses seen at a renewal attempt or an asynchronous metrics update. Any non-zero `exclusivity violation`, `identity lost` or `vanished` needs a look at once. Flat zero when healthy.",
    "targets": [
     {
      "refId": "A",
@@ -2927,10 +3001,96 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
+      },
+      "axisSoftMax": 1
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mount_leases_lost"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "mount leases lost"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "write_pauses"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "write pauses"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "remounts_failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "remounts failed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "renewal_deadline_exceeded"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "renewal deadline exceeded"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mounts_fenced_by_gc"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "mounts fenced by GC"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "exclusivity_violation"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "exclusivity violation"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "identity_lost"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "identity lost"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -3011,7 +3171,32 @@
       "spanNulls": true
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p50_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "p50"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p99_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "p99"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 8,
@@ -3161,7 +3346,44 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_bytes_uploaded"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "uploaded"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_bytes_reused"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reused"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "inline_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "inline"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -4328,7 +4550,8 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
+      },
+      "axisSoftMax": 1
      }
     },
     "overrides": []

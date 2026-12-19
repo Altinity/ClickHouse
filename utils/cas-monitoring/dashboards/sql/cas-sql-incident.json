@@ -452,7 +452,56 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "get_head_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "GET and HEAD"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "write_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "write"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "list_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "LIST"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "head_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "HEAD"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -535,7 +584,80 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_throttled_429_503"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 throttled (429, 503)"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_errors"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 errors"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_gave_up"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS gave up"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_refused"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS refused"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_retry_later"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS retry later"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_reissue"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS reissued"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -1025,7 +1147,116 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "retry_later"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "retry later"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gave_up"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "gave up"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "connect_failure_hint"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "connect failure hint"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_append_wedged"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref append wedged"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_needs_recovery"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref needs recovery"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_recovery_retries"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref recovery retries"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "checkpoint_not_advanced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "checkpoint not advanced"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "digest_mismatch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "digest mismatch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_throttled"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 throttled"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {

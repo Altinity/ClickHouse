@@ -239,8 +239,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
-     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "expr": "sum by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\"))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -321,8 +321,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "{__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
-     "legendFormat": "{{hostname}} {{__name__}}",
+     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_(.*)\")",
+     "legendFormat": "{{hostname}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -400,7 +400,7 @@
     {
      "refId": "A",
      "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1)",
-     "legendFormat": "{{hostname}} {{__name__}}",
+     "legendFormat": "{{hostname}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -503,8 +503,10 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
-     }
+      },
+      "axisSoftMax": 1
+     },
+     "decimals": 0
     },
     "overrides": []
    },
@@ -573,7 +575,9 @@
       "fillOpacity": 8,
       "showPoints": "never",
       "spanNulls": true
-     }
+     },
+     "min": 0,
+     "decimals": 0
     },
     "overrides": []
    },
@@ -635,7 +639,8 @@
       "fillOpacity": 8,
       "showPoints": "never",
       "spanNulls": true
-     }
+     },
+     "min": 0
     },
     "overrides": []
    },
@@ -708,8 +713,11 @@
       "lineWidth": 1,
       "fillOpacity": 8,
       "showPoints": "never",
-      "spanNulls": true
-     }
+      "spanNulls": true,
+      "axisSoftMax": 1
+     },
+     "min": 0,
+     "decimals": 0
     },
     "overrides": []
    },
@@ -770,8 +778,11 @@
       "lineWidth": 1,
       "fillOpacity": 8,
       "showPoints": "never",
-      "spanNulls": true
-     }
+      "spanNulls": true,
+      "axisSoftMax": 1
+     },
+     "min": 0,
+     "decimals": 0
     },
     "overrides": []
    },
@@ -1134,8 +1145,10 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
-     }
+      },
+      "axisSoftMax": 1
+     },
+     "decimals": 0
     },
     "overrides": []
    },
@@ -1735,8 +1748,8 @@
     },
     {
      "refId": "B",
-     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsck(BlobsUnaccounted|BlobsUnreferenced)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
-     "legendFormat": "{{__name__}} {{hostname}}",
+     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASFsck(BlobsUnaccounted|BlobsUnreferenced)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"what\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsck(BlobsUnaccounted|BlobsUnreferenced)_.*\")",
+     "legendFormat": "{{what}} {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1748,7 +1761,7 @@
    ],
    "fieldConfig": {
     "defaults": {
-     "unit": "short",
+     "unit": "bytes",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -1771,7 +1784,24 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/^Blobs(Unaccounted|Unreferenced) /"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "short"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2237,7 +2267,7 @@
    ],
    "fieldConfig": {
     "defaults": {
-     "unit": "short",
+     "unit": "bytes",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -2260,7 +2290,24 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/evictions/"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "ops"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2473,7 +2520,8 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
+      },
+      "axisSoftMax": 1
      }
     },
     "overrides": []
@@ -2533,7 +2581,8 @@
      "datasource": {
       "type": "prometheus",
       "uid": "${datasource}"
-     }
+     },
+     "interval": "1m"
     },
     {
      "refId": "B",
@@ -2545,7 +2594,8 @@
      "datasource": {
       "type": "prometheus",
       "uid": "${datasource}"
-     }
+     },
+     "interval": "1m"
     },
     {
      "refId": "C",
@@ -2557,7 +2607,8 @@
      "datasource": {
       "type": "prometheus",
       "uid": "${datasource}"
-     }
+     },
+     "interval": "1m"
     }
    ],
    "fieldConfig": {
@@ -2578,7 +2629,7 @@
       "lineWidth": 1,
       "fillOpacity": 0,
       "showPoints": "never",
-      "spanNulls": false,
+      "spanNulls": true,
       "stacking": {
        "mode": "none",
        "group": "A"
@@ -2628,7 +2679,8 @@
      "datasource": {
       "type": "prometheus",
       "uid": "${datasource}"
-     }
+     },
+     "interval": "1m"
     }
    ],
    "fieldConfig": {
@@ -2649,7 +2701,7 @@
       "lineWidth": 1,
       "fillOpacity": 0,
       "showPoints": "never",
-      "spanNulls": false,
+      "spanNulls": true,
       "stacking": {
        "mode": "none",
        "group": "A"

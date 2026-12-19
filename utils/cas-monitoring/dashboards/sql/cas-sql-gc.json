@@ -623,7 +623,32 @@
       "spanNulls": true
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "longest_round_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "longest round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gap_between_starts_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "gap between round starts"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 8,
@@ -647,7 +672,7 @@
   {
    "type": "timeseries",
    "title": "Failed or cancelled rounds, anomalies, suppressed deletion",
-   "description": "deletion_suppressed counts rounds that closed the delete gate (anomaly, held namespace, incomplete frontier, unconfirmed parent). Persistent anomalies deserve a look even when rounds are Ok.",
+   "description": "`deletion suppressed` counts rounds that closed the delete gate (anomaly, held namespace, incomplete frontier, unconfirmed parent). Persistent anomalies deserve a look even when rounds are Ok.",
    "targets": [
     {
      "refId": "A",
@@ -696,10 +721,25 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
-     }
+      },
+      "axisSoftMax": 1
+     },
+     "decimals": 0
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "deletion_suppressed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "deletion suppressed"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -869,8 +909,11 @@
       "lineWidth": 1,
       "fillOpacity": 8,
       "showPoints": "never",
-      "spanNulls": true
-     }
+      "spanNulls": true,
+      "axisSoftMax": 1
+     },
+     "min": 0,
+     "decimals": 0
     },
     "overrides": []
    },
@@ -1465,7 +1508,44 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "already_absent"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "already absent"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifests_deleted"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "manifests deleted"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mounts_fenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "mounts fenced"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -1548,7 +1628,68 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_pending_delete"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs pending delete"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_deletes_answered"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob deletes answered"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "suppressed_rounds"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "suppressed rounds"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespaces_held"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "namespaces held"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_delete_failures"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob delete failures"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -1794,10 +1935,120 @@
       "stacking": {
        "mode": "none",
        "group": "A"
-      }
+      },
+      "axisSoftMax": 1
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "folds_suppressed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "folds suppressed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "intent_creates_unconfirmed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "intent creates unconfirmed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "retired_body_delete_failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "retired body delete failed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "intent_standing_anomaly"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "intent standing anomaly"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "undecodable_blob_body"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "undecodable blob body"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "unapplied_folded_txns"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "unapplied folded transactions"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stuck_removals"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "stuck removals"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespace_cleanup_leaks"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "namespace cleanup leaks"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_cleanup_authority_unverified"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref cleanup authority unverified"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2132,8 +2383,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(kv.1, '_', disk) AS series, kv.2 AS v\n  FROM (\n    SELECT t, disk, argMax(tuple(c0, c1, c2, c3), g) AS c\n    FROM (\n      SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk,\n             maxIf(value, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS g,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n      FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n      WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n        AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_') OR startsWith(metric, 'CASPoolStatisticsGeneration_'))\n      GROUP BY hostname, event_time, disk\n      HAVING countIf(startsWith(metric, 'CASPoolStatisticsGeneration_')) > 0\n    )\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('RefLogObjects', c.1), ('NamespacesHeld', c.2), ('NamespacesStuckRemoving', c.3), ('ServerRootsFenced', c.4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(kv.1, '_', disk) AS series, kv.2 AS v\n  FROM (\n    SELECT t, disk, argMax(tuple(c0, c1, c2, c3), g) AS c\n    FROM (\n      SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk,\n             maxIf(value, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS g,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n      FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n      WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n        AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_') OR startsWith(metric, 'CASPoolStatisticsGeneration_'))\n      GROUP BY hostname, event_time, disk\n      HAVING countIf(startsWith(metric, 'CASPoolStatisticsGeneration_')) > 0\n    )\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('RefLogObjects', c.1), ('NamespacesHeld', c.2), ('NamespacesStuckRemoving', c.3), ('ServerRootsFenced', c.4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT t, disk, argMax(tuple(c0, c1, c2, c3), g) AS c\n    FROM (\n      SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk,\n             maxIf(value, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS g,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n      FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n      WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n        AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_') OR startsWith(metric, 'CASPoolStatisticsGeneration_'))\n      GROUP BY hostname, event_time, disk\n      HAVING countIf(startsWith(metric, 'CASPoolStatisticsGeneration_')) > 0\n    )\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('RefLogObjects', c.1), ('NamespacesHeld', c.2), ('NamespacesStuckRemoving', c.3), ('ServerRootsFenced', c.4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT t, disk, argMax(tuple(c0, c1, c2, c3), g) AS c\n    FROM (\n      SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk,\n             maxIf(value, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS g,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n         maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n      FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n      WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n        AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_') OR startsWith(metric, 'CASPoolStatisticsGeneration_'))\n      GROUP BY hostname, event_time, disk\n      HAVING countIf(startsWith(metric, 'CASPoolStatisticsGeneration_')) > 0\n    )\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('RefLogObjects', c.1), ('NamespacesHeld', c.2), ('NamespacesStuckRemoving', c.3), ('ServerRootsFenced', c.4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -2344,7 +2595,32 @@
       "spanNulls": true
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "fold_seal_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "fold seal bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "statistics_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "statistics bytes"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 8,
@@ -2541,7 +2817,7 @@
    ],
    "fieldConfig": {
     "defaults": {
-     "unit": "short",
+     "unit": "bytes",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -2564,7 +2840,24 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/AgeSeconds$/"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2636,7 +2929,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "stored_bytes"
+       "options": "manifest_bytes"
       },
       "properties": [
        {
@@ -2814,7 +3107,56 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_publish_attempt_failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob publish attempt failed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_publish_gave_up"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob publish gave up"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "request_reissue"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "request reissue"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "digest_mismatch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "digest mismatch"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2897,7 +3239,68 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifest_cache_hits"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "manifest cache hits"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifest_cache_misses"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "manifest cache misses"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifest_cache_evictions"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "manifest cache evictions"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "folder_cache_hits"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "folder cache hits"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "folder_cache_misses"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "folder cache misses"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -3078,7 +3481,20 @@
      },
      "max": 1
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "used_share"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "used share"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -3244,7 +3660,20 @@
      "noValue": "no value",
      "min": 0
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reclaimed_bytes_per_second"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reclaimed"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -3328,7 +3757,20 @@
      "noValue": "no value",
      "min": 0
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "garbage_arrival_bytes_per_second"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "garbage arrival (estimate)"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {

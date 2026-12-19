@@ -3393,8 +3393,10 @@
       "lineWidth": 1,
       "fillOpacity": 8,
       "showPoints": "never",
-      "spanNulls": true
-     }
+      "spanNulls": true,
+      "axisSoftMax": 1
+     },
+     "min": 0
     },
     "overrides": []
    },
