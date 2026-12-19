@@ -2079,7 +2079,7 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "none waiting, or unknown"
     },
     "overrides": []
    },
@@ -2168,7 +2168,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last good round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"no value\" when none waits or the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last good round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"none waiting, or unknown\" when none waits or the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
@@ -2199,7 +2199,7 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "none waiting, or unknown"
     },
     "overrides": []
    },
@@ -2267,7 +2267,7 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "none waiting, or unknown"
     },
     "overrides": []
    },
@@ -3039,7 +3039,7 @@
   {
    "type": "stat",
    "title": "Live data growth per day (range of 6 h or more)",
-   "description": "Net change of `Live data` from the start to the end of the dashboard time range, scaled to one day. Not a fitted slope, so you can check it against `Live data` at both ends. Shows \"no value\" when the range is under 6 hours or when the figure is unknown. A pool younger than the range shows its start-up fill, not a daily rate: pick a range that starts after the pool filled. One tile per disk of each pool (`namespace`, `chi`, disk). More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Net change of `Live data` from the start to the end of the dashboard time range, scaled to one day. Not a fitted slope, so you can check it against `Live data` at both ends. Shows \"range under 6 h, or unknown\" when the range is under 6 hours or when the figure is unknown. A pool younger than the range shows its start-up fill, not a daily rate: pick a range that starts after the pool filled. One tile per disk of each pool (`namespace`, `chi`, disk). More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -3070,7 +3070,7 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "range under 6 h, or unknown"
     },
     "overrides": []
    },
