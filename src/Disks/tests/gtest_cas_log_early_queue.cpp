@@ -57,11 +57,12 @@ DB::SystemLogSettings makeLogSettings(const std::string & table)
     return settings;
 }
 
-std::shared_ptr<DB::ContentAddressedMetadataStorage> openStorage(const DB::ContextPtr & context)
+std::shared_ptr<DB::ContentAddressedMetadataStorage> openStorage(const DB::ContextPtr & context, bool gc_enabled = false)
 {
     const auto scratch = std::filesystem::temp_directory_path() / ("cas_log_early_queue_scratch_" + std::to_string(::getpid()));
     auto settings = DB::Cas::tests::makeSettingsForTest("test", scratch);
-    settings[DB::ContentAddressedSetting::gc_enabled] = false;
+    /// A manual round needs GC enabled, as `SYSTEM CAS GC RUN` does.
+    settings[DB::ContentAddressedSetting::gc_enabled] = gc_enabled;
     /// No scheduled round; a round runs only when the test asks for one.
     settings[DB::ContentAddressedSetting::gc_interval_sec] = 3600;
     settings.validate();
@@ -208,7 +209,7 @@ TEST(CASLogEarlyQueueExitTest, GcRoundRowsReachTheQueue)
     EXPECT_EXIT(runChild([](ChildChecks & checks)
     {
         const auto context = makeContext(AppType::SERVER, "<cas_log/><cas_gc_log/>");
-        const auto storage = openStorage(context);
+        const auto storage = openStorage(context, /*gc_enabled=*/true);
         storage->runOneGcRoundForTest();
 
         const auto queue = DB::ContentAddressedGarbageCollectionLog::tryGetLogQueue();
