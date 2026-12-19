@@ -1060,12 +1060,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -1074,7 +1071,7 @@
    },
    "id": 32,
    "gridPos": {
-    "h": 6,
+    "h": 9,
     "w": 24,
     "x": 0,
     "y": 25
@@ -1093,7 +1090,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 31
+    "y": 34
    },
    "id": 11
   },
@@ -1161,7 +1158,7 @@
     "h": 7,
     "w": 8,
     "x": 0,
-    "y": 32
+    "y": 35
    },
    "datasource": {
     "type": "prometheus",
@@ -1232,7 +1229,7 @@
     "h": 7,
     "w": 8,
     "x": 8,
-    "y": 32
+    "y": 35
    },
    "datasource": {
     "type": "prometheus",
@@ -1303,7 +1300,7 @@
     "h": 7,
     "w": 8,
     "x": 16,
-    "y": 32
+    "y": 35
    },
    "datasource": {
     "type": "prometheus",
@@ -1388,7 +1385,7 @@
     "h": 7,
     "w": 8,
     "x": 0,
-    "y": 39
+    "y": 42
    },
    "datasource": {
     "type": "prometheus",
@@ -1471,7 +1468,7 @@
     "h": 7,
     "w": 8,
     "x": 8,
-    "y": 39
+    "y": 42
    },
    "datasource": {
     "type": "prometheus",
@@ -1537,7 +1534,7 @@
     "h": 7,
     "w": 8,
     "x": 16,
-    "y": 39
+    "y": 42
    },
    "options": {
     "legend": {
@@ -1621,7 +1618,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 46
+    "y": 49
    }
   },
   {
@@ -1693,7 +1690,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 46
+    "y": 49
    }
   },
   {
@@ -1705,7 +1702,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 53
+    "y": 56
    },
    "id": 18
   },
@@ -1761,7 +1758,7 @@
     "h": 4,
     "w": 6,
     "x": 0,
-    "y": 54
+    "y": 57
    },
    "datasource": {
     "type": "prometheus",
@@ -1821,7 +1818,7 @@
     "h": 4,
     "w": 6,
     "x": 6,
-    "y": 54
+    "y": 57
    },
    "datasource": {
     "type": "prometheus",
@@ -1881,7 +1878,7 @@
     "h": 4,
     "w": 6,
     "x": 12,
-    "y": 54
+    "y": 57
    },
    "datasource": {
     "type": "prometheus",
@@ -1945,7 +1942,7 @@
     "h": 4,
     "w": 6,
     "x": 18,
-    "y": 54
+    "y": 57
    }
   },
   {
@@ -2021,10 +2018,10 @@
    },
    "id": 19,
    "gridPos": {
-    "h": 7,
+    "h": 8,
     "w": 12,
     "x": 0,
-    "y": 58
+    "y": 61
    },
    "datasource": {
     "type": "prometheus",
@@ -2126,12 +2123,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -2140,10 +2134,10 @@
    },
    "id": 20,
    "gridPos": {
-    "h": 7,
+    "h": 8,
     "w": 12,
     "x": 12,
-    "y": 58
+    "y": 61
    },
    "datasource": {
     "type": "prometheus",
@@ -2226,12 +2220,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -2240,10 +2231,10 @@
    },
    "id": 24,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 12,
     "x": 0,
-    "y": 65
+    "y": 69
    },
    "datasource": {
     "type": "prometheus",
@@ -2322,12 +2313,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -2336,10 +2324,10 @@
    },
    "id": 25,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 12,
     "x": 12,
-    "y": 65
+    "y": 69
    },
    "datasource": {
     "type": "prometheus",
@@ -2439,7 +2427,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 72
+    "y": 79
    }
   },
   {
@@ -2552,7 +2540,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 72
+    "y": 79
    }
   },
   {
@@ -2653,7 +2641,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 79
+    "y": 86
    }
   },
   {
@@ -2754,7 +2742,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 79
+    "y": 86
    }
   },
   {
@@ -2766,7 +2754,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 86
+    "y": 93
    },
    "id": 26
   },
@@ -2858,7 +2846,7 @@
     "h": 10,
     "w": 8,
     "x": 0,
-    "y": 87
+    "y": 94
    },
    "datasource": {
     "type": "prometheus",
@@ -2953,7 +2941,7 @@
     "h": 10,
     "w": 8,
     "x": 8,
-    "y": 87
+    "y": 94
    },
    "datasource": {
     "type": "prometheus",
@@ -3036,7 +3024,7 @@
     "h": 10,
     "w": 8,
     "x": 16,
-    "y": 87
+    "y": 94
    },
    "datasource": {
     "type": "prometheus",
@@ -3148,7 +3136,8 @@
      "calcs": [
       "lastNotNull",
       "max"
-     ]
+     ],
+     "width": 490
     },
     "tooltip": {
      "mode": "multi",
@@ -3160,7 +3149,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 97
+    "y": 104
    },
    "datasource": {
     "type": "prometheus",
@@ -3176,7 +3165,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 104
+    "y": 111
    },
    "id": 33,
    "description": ""
@@ -3272,7 +3261,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 105
+    "y": 112
    },
    "datasource": {
     "type": "prometheus",
@@ -3344,7 +3333,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 105
+    "y": 112
    },
    "datasource": {
     "type": "prometheus",

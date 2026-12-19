@@ -336,12 +336,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -455,12 +452,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -562,12 +556,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -653,12 +644,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -751,7 +739,7 @@
    },
    "id": 13,
    "gridPos": {
-    "h": 6,
+    "h": 8,
     "w": 24,
     "x": 0,
     "y": 17
@@ -770,7 +758,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 23
+    "y": 25
    },
    "id": 1
   },
@@ -881,12 +869,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -895,10 +880,10 @@
    },
    "id": 2,
    "gridPos": {
-    "h": 8,
+    "h": 9,
     "w": 12,
     "x": 0,
-    "y": 24
+    "y": 26
    },
    "datasource": {
     "type": "prometheus",
@@ -1024,12 +1009,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -1038,10 +1020,10 @@
    },
    "id": 3,
    "gridPos": {
-    "h": 8,
+    "h": 9,
     "w": 12,
     "x": 12,
-    "y": 24
+    "y": 26
    },
    "datasource": {
     "type": "prometheus",
@@ -1107,12 +1089,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -1124,7 +1103,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 32
+    "y": 35
    },
    "datasource": {
     "type": "prometheus",
@@ -1178,7 +1157,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 32
+    "y": 35
    },
    "options": {
     "legend": {
@@ -1202,7 +1181,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 40
+    "y": 43
    },
    "id": 10
   },
@@ -1410,7 +1389,7 @@
     "h": 9,
     "w": 24,
     "x": 0,
-    "y": 41
+    "y": 44
    },
    "options": {
     "legend": {

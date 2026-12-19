@@ -1029,12 +1029,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -1755,12 +1752,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -1769,7 +1763,7 @@
    },
    "id": 13,
    "gridPos": {
-    "h": 8,
+    "h": 12,
     "w": 12,
     "x": 0,
     "y": 44
@@ -1889,7 +1883,7 @@
    },
    "id": 14,
    "gridPos": {
-    "h": 8,
+    "h": 12,
     "w": 12,
     "x": 12,
     "y": 44
@@ -2040,7 +2034,7 @@
     "h": 9,
     "w": 24,
     "x": 0,
-    "y": 52
+    "y": 56
    },
    "options": {
     "showHeader": true,
@@ -2138,7 +2132,7 @@
     "h": 5,
     "w": 12,
     "x": 0,
-    "y": 61
+    "y": 65
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2250,7 +2244,7 @@
     "h": 5,
     "w": 12,
     "x": 12,
-    "y": 61
+    "y": 65
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2266,7 +2260,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 66
+    "y": 70
    },
    "id": 18
   },
@@ -2366,12 +2360,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -2383,7 +2374,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 67
+    "y": 71
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2510,12 +2501,9 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "right",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
     },
     "tooltip": {
      "mode": "multi",
@@ -2527,7 +2515,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 67
+    "y": 71
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2610,7 +2598,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 75
+    "y": 79
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2693,7 +2681,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 75
+    "y": 79
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2794,7 +2782,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 83
+    "y": 87
    }
   },
   {
@@ -2891,7 +2879,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 83
+    "y": 87
    }
   },
   {
@@ -2903,7 +2891,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 91
+    "y": 95
    },
    "id": 24
   },
@@ -3321,7 +3309,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 92
+    "y": 96
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3393,7 +3381,7 @@
     "h": 4,
     "w": 8,
     "x": 0,
-    "y": 99
+    "y": 103
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3465,7 +3453,7 @@
     "h": 4,
     "w": 8,
     "x": 8,
-    "y": 99
+    "y": 103
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3541,7 +3529,7 @@
     "h": 4,
     "w": 8,
     "x": 16,
-    "y": 99
+    "y": 103
    }
   },
   {
@@ -3620,7 +3608,7 @@
     "h": 10,
     "w": 8,
     "x": 0,
-    "y": 103
+    "y": 107
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3703,7 +3691,7 @@
     "h": 10,
     "w": 8,
     "x": 8,
-    "y": 103
+    "y": 107
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3786,7 +3774,7 @@
     "h": 10,
     "w": 8,
     "x": 16,
-    "y": 103
+    "y": 107
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3877,7 +3865,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 113
+    "y": 117
    },
    "options": {
     "legend": {
@@ -3985,7 +3973,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 113
+    "y": 117
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4073,7 +4061,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 121
+    "y": 125
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4161,7 +4149,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 128
+    "y": 132
    }
   },
   {
@@ -4262,7 +4250,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 128
+    "y": 132
    }
   },
   {
@@ -4363,7 +4351,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 136
+    "y": 140
    }
   },
   {
@@ -4464,7 +4452,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 136
+    "y": 140
    }
   },
   {
@@ -4476,7 +4464,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 144
+    "y": 148
    },
    "id": 34
   },
@@ -4556,7 +4544,7 @@
     "h": 10,
     "w": 8,
     "x": 0,
-    "y": 145
+    "y": 149
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4688,7 +4676,7 @@
     "h": 10,
     "w": 8,
     "x": 8,
-    "y": 145
+    "y": 149
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4832,7 +4820,7 @@
     "h": 10,
     "w": 8,
     "x": 16,
-    "y": 145
+    "y": 149
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4848,7 +4836,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 155
+    "y": 159
    },
    "id": 38,
    "description": ""
@@ -4929,7 +4917,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 156
+    "y": 160
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -5026,7 +5014,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 156
+    "y": 160
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -5146,7 +5134,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 163
+    "y": 167
    },
    "options": {
     "showHeader": true,
