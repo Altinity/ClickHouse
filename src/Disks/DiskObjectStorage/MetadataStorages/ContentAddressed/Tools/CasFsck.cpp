@@ -1100,6 +1100,22 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     {
         if (!entry.ns.string().starts_with(namespace_prefix))
             continue;
+        /// A `Creating` row is not walked, but its life id can be ambiguous before any key of that life is listed:
+        /// record it here, so a deadline before the namespace listings does not hide it.
+        if (entry.state == NsState::Creating)
+        {
+            try
+            {
+                static_cast<void>(catalog_cut.life_index.resolve(entry.incarnation));
+            }
+            catch (const Exception & e)
+            {
+                if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                    throw;
+                recordLifelessKeys(NamespaceListing{{}, {{
+                    layout.refCatalogKey() + "#" + renderIncarnation(entry.incarnation), e.message()}}});
+            }
+        }
         if (entry.state == NsState::Creating && !read_creator_slots)
             continue;
         if (entry.state == NsState::Creating)
@@ -1144,6 +1160,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 "namespace " + entry.ns.string() + " not walked: its life id is ambiguous in the catalog: " + e.message());
         }
     }
+    report.coverage.creator_slots_read = read_creator_slots;
 
     /// Physical life-owned keys carry no logical name. Classify each COMPLETE, canonical key against a
     /// catalog cut taken AFTER this physical listing finishes (observe-then-cut), not the earlier
@@ -1277,7 +1294,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 "fsck findings for this namespace were not confirmed before the deadline");
         }
     };
-    report.coverage.refs_walked = true;
     FsckPhase refs_phase(on_progress, kWalkingRefs, "refs", kRefTickItems);
     try
     {
@@ -1440,6 +1456,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
     }
     report.namespace_janitor_pending_lives = pending_lives.size();
+    report.coverage.refs_walked = true;
 
     /// A late recheck walks a life again, after the confirmation above. Its `Dangling` verdicts and
     /// unchecked notes wait for one more batched catalog read that still names the life.
@@ -1541,16 +1558,20 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             recordLifelessKeys(NamespaceListing{{}, {{key, "a `.meta` key under `blobs/` that is no legacy marker key of this pool"}}});
     }
     std::sort(legacy_markers.begin(), legacy_markers.end());
+    /// A malformed key is recorded with the listing, so a deadline in a later phase does not hide it.
     for (const auto & [key, sz] : present_blobs)
+    {
         if (layout.parseBlobKey(key))
             report.blobs_listed_stored_bytes += sz;
+        else
+            recordLifelessKeys(NamespaceListing{{}, {{key, "a key under `blobs/` that is no blob key of this pool"}}});
+    }
     report.legacy_marker = legacy_markers.size();
     report.coverage.blobs_listed = true;
 
     /// Reachable blobs must be present (HEAD-confirm against LIST lag before declaring loss).
     confirm_late_findings_or_report_on_deadline([&]
     {
-        report.coverage.reachable_checked = true;
         FsckPhase heads_phase(on_progress, "head-checking reachable blobs", "blobs", kDefaultTickItems);
         for (const String & bkey : reachable_blobs)
         {
@@ -1600,6 +1621,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
         heads_phase.end();
     });
+    report.coverage.reachable_checked = true;
 
     /// Present-but-unreferenced blobs: classify through the GC pipeline view instead of one
     /// suspicious "unreachable" lump (the deletion pipeline keeps a nonzero churning
@@ -1747,20 +1769,16 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
 
     /// Counts retired bodies, each of which costs a `HEAD`; a pending row's check sends more requests that are not counted.
     /// A body the snapshot has not retired costs no request and no tick.
-    report.coverage.unreferenced_classified = true;
     FsckPhase bodies_phase(on_progress, "head-checking retired bodies", "bodies", kBodyTickItems);
     for (const auto & [bkey, sz] : present_blobs)
     {
         if (reachable_blobs.contains(bkey))
             continue;
 
-        /// A key that is no blob key has no GC identity: it is classified before any snapshot lookup or request.
+        /// A key that is no blob key has no GC identity; the listing above already recorded it.
         const std::optional<BlobRef> parsed = layout.parseBlobKey(bkey);
         if (!parsed)
-        {
-            recordLifelessKeys(NamespaceListing{{}, {{bkey, "a key under `blobs/` that is no blob key of this pool"}}});
             continue;
-        }
         ++report.blobs_unreferenced;
         const BlobRef & hash = *parsed;
 
@@ -2025,6 +2043,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     }
 
     report.pending_without_intent_measured = !pending_suspect_unsettled && !pending_row_unread;
+    report.coverage.unreferenced_classified = true;
 
     classifyIntents(op, layout, verify_intents, detail, on_progress, deadline, report);
 
@@ -2060,7 +2079,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         /// classification needs the whole pool and is intentionally skipped.
         confirm_late_findings_or_report_on_deadline([&]
         {
-            report.coverage.reachable_checked = true;
             FsckPhase scoped_phase(on_progress, "head-checking scoped blobs", "blobs", kDefaultTickItems);
             for (const String & bkey : reachable_blobs)
             {
@@ -2096,6 +2114,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             }
             scoped_phase.end();
         });
+        report.coverage.reachable_checked = true;
     }
 
     /// Pre-precommit manifest debris: a `cas/manifests/` body with no committed owner. An ELIGIBLE prefix's
@@ -2279,6 +2298,9 @@ using FsckMeasured = bool (*)(const FsckReport &);
 bool refsWalked(const FsckReport & report) { return report.coverage.refs_walked; }
 bool reachableChecked(const FsckReport & report) { return report.coverage.reachable_checked; }
 bool blobsListed(const FsckReport & report) { return report.coverage.blobs_listed; }
+/// A `HEAD` of the presence check adds the bytes of a body the listing missed.
+bool blobBytesMeasured(const FsckReport & report) { return report.coverage.blobs_listed && report.coverage.reachable_checked; }
+bool creatorSlotsRead(const FsckReport & report) { return report.coverage.creator_slots_read; }
 bool namespacesListed(const FsckReport & report) { return report.coverage.namespaces_listed; }
 /// The GC snapshot rows were read: only then can a blob be told into a class, or a corrupt run or `pending` row be found.
 bool gcSnapshotRowsRead(const FsckReport & report)
@@ -2348,7 +2370,7 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"blobs_pending_without_intent", Nullable, fsckFindingCount<&R::pending_without_intent, pendingRowsChecked>}, true},
         {{"blobs_with_stale_references", Nullable, fsckFindingCount<&R::stale_edge, staleEdgeMeasured>}, true},
         {{"blobs_with_stale_references_superseded", Nullable, fsckMeasuredCount<&R::stale_edge_superseded, staleEdgeMeasured>}, false},
-        {{"namespaces_unchecked", Nullable, fsckFindingCount<&R::unchecked, refsWalked>}, true},
+        {{"namespaces_unchecked", Nullable, fsckFindingCount<&R::unchecked, reachableChecked>}, true},
         {{"ref_records_walked", Nullable, fsckMeasuredCount<&R::ref_records_walked, refsWalked>}, true},
         {{"intents_listed", Nullable, fsckMeasuredCount<&R::intents_listed, intentsListed>}, true},
         {{"intents_stored_bytes", Nullable, fsckMeasuredCount<&R::intents_stored_bytes, intentsListed>}, true},
@@ -2356,7 +2378,7 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"intents_replaced", Nullable, fsckMeasuredCount<&R::intent_replaced, intentsVerified>}, false},
         {{"intents_body_gone", Nullable, fsckMeasuredCount<&R::intent_body_gone, intentsVerified>}, false},
         {{"is_intents_verified", ReportKind::Flag, reportFlag<R, &R::intents_verified>}, false},
-        {{"blobs_listed_stored_bytes", Nullable, fsckMeasuredCount<&R::blobs_listed_stored_bytes, blobsListed>}, true},
+        {{"blobs_listed_stored_bytes", Nullable, fsckMeasuredCount<&R::blobs_listed_stored_bytes, blobBytesMeasured>}, true},
         {{"blobs_reachable", Nullable, fsckMeasuredCount<&R::reachable, reachableChecked>}, true},
         {{"blobs_reachable_stored_bytes", Nullable, fsckMeasuredCount<&R::reachable_stored_bytes, reachableChecked>}, true},
         {{"blobs_referenced", Nullable, fsckMeasuredCount<&R::distinct_blobs, refsWalked>}, true},
@@ -2377,8 +2399,8 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"namespace_objects_pending_cleanup_stored_bytes", Nullable,
           fsckMeasuredCount<&R::namespace_janitor_pending_bytes, namespacesListed>}, true},
         {{"namespace_lives_pending_cleanup", Nullable, fsckMeasuredCount<&R::namespace_janitor_pending_lives, namespacesListed>}, true},
-        {{"namespaces_creating_stalled", ReportKind::Count, reportCount<R, &R::stalled_creating>}, false},
-        {{"namespaces_creating_unproven", ReportKind::Count, reportCount<R, &R::creating_unproven>}, false},
+        {{"namespaces_creating_stalled", Nullable, fsckMeasuredCount<&R::stalled_creating, creatorSlotsRead>}, false},
+        {{"namespaces_creating_unproven", Nullable, fsckMeasuredCount<&R::creating_unproven, creatorSlotsRead>}, false},
     };
     return table;
 }

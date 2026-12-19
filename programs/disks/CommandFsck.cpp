@@ -44,7 +44,9 @@ public:
             "namespace", po::value<String>(), "scope the scan to namespaces with this prefix (skips the pool-wide "
                                                "physical/pipeline classification; still reports the scoped namespaces' "
                                                "missing objects and orphan-manifest debris as unreferenced)")(
-            "partial", "on --timeout, print the counts accumulated so far flagged is_partial=1 instead of aborting empty-handed; "
+            "partial", "on --timeout, print the counts of finished phases flagged is_partial=1 instead of aborting empty-handed; "
+                                                                                                           "counts of unfinished phases are left out, except a nonzero finding, a nonzero namespaces_unchecked and the "
+                                                                                                           "counts of a started --fix; "
                                                                                                            "the command still exits 1 with TIMEOUT_EXCEEDED unless a finding already failed it")(
             "fix", po::value<String>(), "repair: `legacy-markers` deletes the `.meta` markers left from the marker protocol "
                                         "(whole-pool scans only; nothing else is ever deleted; not on a local object "
@@ -285,8 +287,9 @@ public:
         if (report.partial)
             throw Exception(
                 ErrorCodes::TIMEOUT_EXCEEDED,
-                "cas-fsck: the scan was cut short by its deadline and is NOT a clean result: the counts are lower bounds "
-                "over the part scanned: {}", report.partial_reason);
+                "cas-fsck: the scan was cut short by its deadline and is NOT a clean result: the summary line leaves "
+                "out the counts of unfinished phases, except a nonzero finding, a nonzero namespaces_unchecked and the "
+                "counts of a started --fix; nonzero findings are lower bounds: {}", report.partial_reason);
         if (report.unchecked > 0)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,

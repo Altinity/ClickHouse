@@ -93,7 +93,7 @@ FsckReport coveredReport()
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
         .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
-        .legacy_markers_fixed = true};
+        .legacy_markers_fixed = true, .creator_slots_read = true};
     report.stale_edge_measured = true;
     report.pending_without_intent_measured = true;
     return report;
@@ -3721,10 +3721,106 @@ TEST(CASFsckPartial, TimeLeftShorterThanOneAttemptEndsTheRefWalkAsPartial)
     EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'walking refs'"), String::npos) << report.partial_reason;
     EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
     EXPECT_FALSE(anyNoteContains(report, "could not")) << formatFsckSummary(report);
-    EXPECT_TRUE(std::holds_alternative<uint64_t>(fsckCell(report, "ref_records_walked")))
-        << "the walk started, so what it counted stays: " << formatFsckSummary(report);
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(fsckCell(report, "blobs_reachable")))
-        << "the presence check never started: " << formatFsckSummary(report);
+    for (const char * name : {"ref_records_walked", "blobs_referenced", "blob_references", "blob_references_payload_bytes"})
+        EXPECT_TRUE(isNullCell(report, name)) << name << ": the walk did not finish, so its count is unknown: " << formatFsckSummary(report);
+    EXPECT_TRUE(isNullCell(report, "blobs_reachable")) << "the presence check never started: " << formatFsckSummary(report);
+}
+
+/// A deadline during the presence check of the referenced blobs leaves its counts unknown, not a lower bound. A malformed
+/// key the listing already showed stays a finding.
+TEST(CASFsckPartial, ADeadlineInThePresenceCheckLeavesTheReachableCountsNull)
+{
+    FsckGcFixture f(/*create_budget=*/0, {1, 2});
+    removeFsckFixtureKey(*f.backend, f.bodyKey(1));
+    {
+        OperationForTest op(*f.backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).create(f.store->layout().blobsPrefix() + "ch128/aa/aa00.publish-1.tmp", "x", Retry::standard())));
+    }
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    bool headed = false;
+    f.backend->beforeHead(f.bodyKey(1), [clock, &headed]
+    {
+        clock->advance(2000);
+        headed = true;
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(headed) << "positive control: the presence check sent the HEAD of the missing body";
+    ASSERT_TRUE(rep.partial) << formatFsckSummary(rep);
+    for (const char * name : {"blobs_reachable", "blobs_reachable_stored_bytes", "blobs_listed_stored_bytes", "namespaces_unchecked"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+    const ReportCell unparsable = fsckCell(rep, "keys_unparsable");
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(unparsable)) << formatFsckSummary(rep);
+    EXPECT_EQ(std::get<uint64_t>(unparsable), 1u) << formatFsckSummary(rep);
+}
+
+/// Two `Creating` rows sharing a life id are ambiguous although no key of that life exists yet. A deadline before the
+/// namespace listings still counts the duplicate as an unparsable key, once, as a complete scan does.
+TEST(CASFsckPartial, ADeadlineInThePresenceCheckStillCountsADuplicateLifeOfCreatingRows)
+{
+    FsckGcFixture f(/*create_budget=*/0, {1, 2});
+    removeFsckFixtureKey(*f.backend, f.bodyKey(1));
+    {
+        OperationForTest op(*f.backend);
+        const Layout & layout = f.store->layout();
+        CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(*op, layout);
+        for (const char * ns : {"bad/a", "bad/b"})
+            snapshot.catalog.entries.push_back(CatalogEntry{
+                .ns = RootNamespace{ns}, .state = NsState::Creating, .incarnation = UInt128{777},
+                .creator = CreatorFence{.server_root_id = "never-mounted", .writer_epoch = 1, .fence_generation = 1}});
+        std::sort(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+            [](const CatalogEntry & lhs, const CatalogEntry & rhs) { return lhs.ns.string() < rhs.ns.string(); });
+        const auto catalog_head = (*op).head(layout.refCatalogKey(), Retry::once());
+        ASSERT_TRUE(catalog_head.has_value());
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).replace(layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+    }
+    EXPECT_EQ(runFsck(*f.store, /*detail=*/false).lifeless_keys, 1u) << "positive control: a complete scan counts it once";
+
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    bool headed = false;
+    f.backend->beforeHead(f.bodyKey(1), [clock, &headed]
+    {
+        clock->advance(2000);
+        headed = true;
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(headed) << "positive control: the presence check sent the HEAD of the missing body";
+    ASSERT_TRUE(rep.partial) << formatFsckSummary(rep);
+    const ReportCell unparsable = fsckCell(rep, "keys_unparsable");
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(unparsable)) << formatFsckSummary(rep);
+    EXPECT_EQ(std::get<uint64_t>(unparsable), 1u) << formatFsckSummary(rep);
+}
+
+/// A deadline before the catalog read leaves the counts of `Creating` rows unknown.
+TEST(CASFsckPartial, ADeadlineBeforeTheCatalogReadLeavesTheCreatingRowCountsNull)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const auto run = [&](const ToolDeadline & deadline)
+    {
+        return runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true, /*namespace_prefix=*/{},
+                       /*fix_legacy_markers=*/false, /*verify_intents=*/false, /*fix_concurrency=*/1, /*read_creator_slots=*/true);
+    };
+    const FsckReport control = run({});
+    for (const char * name : {"namespaces_creating_stalled", "namespaces_creating_unproven"})
+        EXPECT_FALSE(isNullCell(control, name)) << "positive control: " << name << ": " << formatFsckSummary(control);
+
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(1));
+    clock->advance(2000);
+    const FsckReport rep = run(deadline);
+
+    ASSERT_TRUE(rep.partial) << formatFsckSummary(rep);
+    EXPECT_NE(rep.partial_reason.find("reading the catalog"), String::npos) << rep.partial_reason;
+    for (const char * name : {"namespaces_creating_stalled", "namespaces_creating_unproven"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
 }
 
 namespace
@@ -5223,6 +5319,29 @@ TEST(CASFsckPartial, FindingRecordedBeforeTheCutIsReportedAndNotClean)
     EXPECT_NE(line.find("is_partial=1"), String::npos) << line;
 }
 
+/// A deadline during the classification of the unreferenced blobs leaves every backlog count unknown, and no
+/// "expected" note is printed over a count that stopped short.
+TEST(CASFsckPartial, ADeadlineInTheBacklogClassificationLeavesItsCountsNull)
+{
+    FsckGcFixture f(/*create_budget=*/0, {1, 2, 3, 4});
+    f.drop();
+    f.round();
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    for (const uint64_t b : {1, 2, 3, 4})
+        f.backend->beforeHead(f.bodyKey(b), [clock] { clock->advance(2000); });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/true, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(rep.partial);
+    ASSERT_NE(rep.partial_reason.find("during 'head-checking retired bodies'"), String::npos) << rep.partial_reason;
+    ASSERT_GT(rep.blobs_unreferenced, 0u) << "positive control: the classification started";
+    for (const char * name : {"blobs_unreferenced", "blobs_unreferenced_scheduled_for_deletion", "blobs_pending_intent_absent",
+                              "blobs_pending_token_rejected", "blobs_standing_present", "blobs_awaiting_fold", "blobs_unaccounted"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+    EXPECT_EQ(formatFsckPipelineNote(rep), "");
+}
+
 /// A deadline that is not reached leaves the report clean: `clean` does not depend on a deadline existing.
 TEST(CASFsckPartial, CompleteScanWithADeadlineIsClean)
 {
@@ -5303,6 +5422,14 @@ const std::set<String> kPoolWideFields = {"keys_unparsable", "blobs_unreferenced
     "legacy_markers", "legacy_markers_deleted", "legacy_markers_changed", "namespace_objects_pending_cleanup",
     "namespace_objects_pending_cleanup_stored_bytes", "namespace_lives_pending_cleanup", "blobs_listed_stored_bytes",
     "intents_stored_bytes"};
+/// Measured only by a scan that reads the creator slots, as `cas-fsck` does; the scans below read none.
+const std::set<String> kCreatorSlotFields = {"namespaces_creating_stalled", "namespaces_creating_unproven"};
+
+std::set<String> withCreatorSlotFields(std::set<String> names)
+{
+    names.insert(kCreatorSlotFields.begin(), kCreatorSlotFields.end());
+    return names;
+}
 }
 
 /// A complete scan of the whole pool measures every field; only what it did not run is `NULL`.
@@ -5313,12 +5440,13 @@ TEST(CASFsckCoverage, AWholePoolScanMeasuresEveryFieldItRan)
     writeOneHealthyNamespace(*backend, store->layout(), RootNamespace{"00/coverage_whole@cas@"}, 1);
 
     const FsckReport plain = runFsck(*store, /*detail=*/false);
-    EXPECT_EQ(nullFields(plain), (std::set<String>{"blobs_with_stale_references", "blobs_with_stale_references_superseded", "intents_current",
-        "intents_replaced", "intents_body_gone", "legacy_markers_deleted", "legacy_markers_changed"})) << formatFsckSummary(plain);
+    EXPECT_EQ(nullFields(plain), withCreatorSlotFields({"blobs_with_stale_references", "blobs_with_stale_references_superseded",
+        "intents_current", "intents_replaced", "intents_body_gone", "legacy_markers_deleted", "legacy_markers_changed"}))
+        << formatFsckSummary(plain);
     EXPECT_TRUE(plain.clean()) << formatFsckSummary(plain);
 
     const FsckReport full = runFsck(*store, /*detail=*/true, {}, {}, false, {}, /*fix_legacy_markers=*/false, /*verify_intents=*/true);
-    EXPECT_EQ(nullFields(full), (std::set<String>{"legacy_markers_deleted", "legacy_markers_changed"})) << formatFsckSummary(full);
+    EXPECT_EQ(nullFields(full), withCreatorSlotFields({"legacy_markers_deleted", "legacy_markers_changed"})) << formatFsckSummary(full);
 }
 
 /// A scan scoped to namespaces lists neither `blobs/` nor the namespace tree nor the intents, so their measurements are
@@ -5332,7 +5460,7 @@ TEST(CASFsckCoverage, AScopedScanLeavesThePoolWideMeasurementsNull)
 
     const FsckReport scoped = runFsck(*store, /*detail=*/false, {}, {}, false, /*namespace_prefix=*/"nsa");
 
-    std::set<String> expected = kPoolWideFields;
+    std::set<String> expected = withCreatorSlotFields(kPoolWideFields);
     expected.erase("manifests_unreferenced");
     EXPECT_EQ(nullFields(scoped), expected) << formatFsckSummary(scoped);
     EXPECT_EQ(std::get<uint64_t>(fsckCell(scoped, "blobs_reachable")), 1u);
@@ -5351,7 +5479,7 @@ TEST(CASFsckCoverage, ADeadlineBeforeTheFirstPhaseLeavesEveryMeasurementNull)
                                       /*partial_on_deadline=*/true);
 
     ASSERT_TRUE(report.partial);
-    std::set<String> expected = kPoolWideFields;
+    std::set<String> expected = withCreatorSlotFields(kPoolWideFields);
     expected.insert({"blobs_reachable", "blobs_missing", "manifests_missing_or_mismatched", "namespaces_chain_broken", "namespaces_unchecked",
         "ref_records_walked", "blobs_reachable_stored_bytes", "blob_references_payload_bytes", "blobs_referenced", "blob_references"});
     EXPECT_EQ(nullFields(report), expected) << formatFsckSummary(report);
