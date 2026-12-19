@@ -2671,12 +2671,12 @@
   {
    "type": "table",
    "title": "Logs behind these dashboards: how far back they go",
-   "description": "Oldest row in each log table on every server of the cluster. These dashboards cannot answer about anything older.",
+   "description": "Oldest day in each log table on every server of the cluster, read from the part list, so the query reads no log rows. These dashboards cannot answer about anything older.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostname AS server, 'cas_log' AS log, min(event_time) AS oldest FROM clusterAllReplicas('$cluster', system.cas_log) GROUP BY server\n  UNION ALL SELECT hostname, 'cas_gc_log', min(event_time) FROM clusterAllReplicas('$cluster', system.cas_gc_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'asynchronous_metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'part_log', min(event_time) FROM clusterAllReplicas('$cluster', system.part_log) GROUP BY 1\n) ORDER BY server, log",
-     "rawQuery": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostname AS server, 'cas_log' AS log, min(event_time) AS oldest FROM clusterAllReplicas('$cluster', system.cas_log) GROUP BY server\n  UNION ALL SELECT hostname, 'cas_gc_log', min(event_time) FROM clusterAllReplicas('$cluster', system.cas_gc_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'asynchronous_metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'part_log', min(event_time) FROM clusterAllReplicas('$cluster', system.part_log) GROUP BY 1\n) ORDER BY server, log",
+     "query": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostName() AS server, table AS log, min(min_date) AS oldest\n  FROM clusterAllReplicas('$cluster', system.parts)\n  WHERE active AND database = 'system' AND table IN ('cas_log', 'cas_gc_log', 'metric_log', 'asynchronous_metric_log', 'part_log')\n  GROUP BY server, log\n) ORDER BY server, log",
+     "rawQuery": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostName() AS server, table AS log, min(min_date) AS oldest\n  FROM clusterAllReplicas('$cluster', system.parts)\n  WHERE active AND database = 'system' AND table IN ('cas_log', 'cas_gc_log', 'metric_log', 'asynchronous_metric_log', 'part_log')\n  GROUP BY server, log\n) ORDER BY server, log",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
