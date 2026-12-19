@@ -3557,12 +3557,12 @@
   {
    "type": "stat",
    "title": "Inline share of stored file bytes",
-   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows `unknown` when a sum is unknown or no selected disk shows statistics. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the `stats age` column of `Pool inventory (latest GC statistics)`.",
+   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows `unknown` when a sum is unknown or a selected disk shows no statistics. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the `stats age` column of `Pool inventory (latest GC statistics)`.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT if(countIf(i IS NULL OR r IS NULL) > 0, NULL, sum(i) / nullIf(sum(i) + sum(r), 0)) AS inline_share_of_file_bytes\nFROM (\nSELECT disk_name, argMax(tuple(inline_payload_bytes), statistics_generation).1 AS i,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
-     "rawQuery": "SELECT if(countIf(i IS NULL OR r IS NULL) > 0, NULL, sum(i) / nullIf(sum(i) + sum(r), 0)) AS inline_share_of_file_bytes\nFROM (\nSELECT disk_name, argMax(tuple(inline_payload_bytes), statistics_generation).1 AS i,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "query": "SELECT if(countIf(i IS NULL OR r IS NULL) > 0 OR count() != arrayUniq([$disk]), NULL, sum(i) / nullIf(sum(i) + sum(r), 0)) AS inline_share_of_file_bytes\nFROM (\nSELECT disk_name, argMax(tuple(inline_payload_bytes), statistics_generation).1 AS i,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(i IS NULL OR r IS NULL) > 0 OR count() != arrayUniq([$disk]), NULL, sum(i) / nullIf(sum(i) + sum(r), 0)) AS inline_share_of_file_bytes\nFROM (\nSELECT disk_name, argMax(tuple(inline_payload_bytes), statistics_generation).1 AS i,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
