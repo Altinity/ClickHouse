@@ -2638,7 +2638,7 @@
   {
    "type": "stat",
    "title": "Growth/day",
-   "description": "Live data growth per day. Change of `Live data` between the first and the last known point of the dashboard time range, scaled to one day. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Live data growth per day: net change of `Live data` between the first and the last known point of the dashboard time range, scaled to one day. Not a fitted slope, so you can check it against `Live data` at both ends. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
