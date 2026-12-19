@@ -590,11 +590,11 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`).",
+   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "min by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "min by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})",
      "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
      "instant": true,
      "range": false,
@@ -724,11 +724,11 @@
   {
    "type": "stat",
    "title": "GC leaders",
-   "description": "Exactly 1 expected. The value is what each server last reported, so a hand-over can show 0 or 2 for a few ticks. 0 for several minutes means no GC runs. One tile per pool (`namespace`, `chi`).",
+   "description": "Exactly 1 expected. The value is what each server last reported, so a hand-over can show 0 or 2 for a few ticks. 0 for several minutes means no GC runs. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because leadership is a property of the pool, and a follower filter would show a healthy pool as 0 leaders.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "sum by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})",
      "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
      "instant": true,
      "range": false,
@@ -1590,11 +1590,11 @@
   {
    "type": "stat",
    "title": "Round",
-   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s.",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))",
      "legendFormat": "{{disk}}",
      "instant": true,
      "range": false,
