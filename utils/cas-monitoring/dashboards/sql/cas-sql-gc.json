@@ -521,6 +521,18 @@
     "overrides": [
      {
       "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
        "id": "byName",
        "options": "phase_s"
       },
@@ -1102,6 +1114,18 @@
      "noValue": "none in this range"
     },
     "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
      {
       "matcher": {
        "id": "byName",
@@ -2105,6 +2129,18 @@
     "overrides": [
      {
       "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
        "id": "byName",
        "options": "phase"
       },
@@ -2959,7 +2995,7 @@
       },
       "minWidth": 90
      },
-     "noValue": "no value"
+     "noValue": "unknown"
     },
     "overrides": [
      {

@@ -317,7 +317,20 @@
      },
      "noValue": "none since the servers started"
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "showHeader": true,
@@ -874,6 +887,18 @@
     "overrides": [
      {
       "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
        "id": "byName",
        "options": "status"
       },
@@ -1167,6 +1192,18 @@
     "overrides": [
      {
       "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
        "id": "byName",
        "options": "event_time"
       },
@@ -1317,6 +1354,18 @@
     "overrides": [
      {
       "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
        "id": "byName",
        "options": "event_time"
       },
@@ -1421,6 +1470,18 @@
      }
     },
     "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
      {
       "matcher": {
        "id": "byName",
@@ -2011,6 +2072,18 @@
      "noValue": "none in this range"
     },
     "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
      {
       "matcher": {
        "id": "byName",
@@ -2742,8 +2815,7 @@
      },
      "custom": {
       "minWidth": 90
-     },
-     "noValue": "no rows: none of these logs has a part"
+     }
     },
     "overrides": [
      {
