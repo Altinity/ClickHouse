@@ -1100,6 +1100,12 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
                         final_ref_name, manifestRefDebugString(*policy.expected));
             }
 
+            if (policy.protecting_precommit && !state.getPrecommits().contains({final_ref_name, *policy.protecting_precommit}))
+                throwCasWriteRetryLater(fmt::format(
+                    "promote: the precommit {} that protects the blobs uploaded for ref '{}' was removed before the "
+                    "repoint (e.g. by the stale-precommit sweep after a self-remount) — failing closed; the rewrite must restart",
+                    manifestRefDebugString(*policy.protecting_precommit), final_ref_name));
+
             /// NO writer-side view refresh here:
             /// Gate A): promote-time view freshness is not load-bearing — `Materialized` leaves are
             /// edge-protected (EDGE-BEFORE-OBSERVE), while `TrustedManifest` relies on the live source edge.
