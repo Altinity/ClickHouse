@@ -349,7 +349,7 @@ groups:
           summary: "Over half of the CAS pool is garbage in {{ $labels.namespace }}/{{ $labels.chi }}"
           description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are starting values: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
           runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
-      # 120 rounds is about 2 hours at the default cas_gc_interval_sec of 60 for scheduled rounds (early wakes and manual rounds count sooner), and the red mark of the `Oldest garbage` tiles.
+      # 120 rounds is about 2 hours at the default cas_gc_interval_sec of 60 for scheduled rounds (early wakes and manual rounds count sooner), and the red mark of the `Garbage age` tiles.
       # The age is in rounds, so a longer interval stretches the time.
       - alert: CasOldestGarbageAgeHigh
         expr: max by (namespace, chi) (chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas and on (namespace, chi, hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == on (namespace, chi) group_left () max by (namespace, chi) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas))) > 120

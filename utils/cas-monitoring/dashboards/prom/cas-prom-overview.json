@@ -255,7 +255,7 @@
   {
    "type": "stat",
    "title": "Not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Servers not scraped`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`).",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Not scraped`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -318,7 +318,7 @@
   {
    "type": "stat",
    "title": "Paused",
-   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Counts 0 for a disk that holds no lease: see `Disks not live`. One tile per pool (`namespace`, `chi`).",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Counts 0 for a disk that holds no lease: see `Not live`. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -448,7 +448,7 @@
   {
    "type": "stat",
    "title": "No pool",
-   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Servers not scraped`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. The exact disk state is in `system.cas_disks`. Counts hosts that lack every selected disk. Assumes every selected host has a CAS disk. A server that waits for its old mount lease at start has no mounted pool yet: see docs/en/antalya/cas/operations/health.md#restart-wait. One tile per pool (`namespace`, `chi`).",
+   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Not scraped`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. The exact disk state is in `system.cas_disks`. Counts hosts that lack every selected disk. Assumes every selected host has a CAS disk. A server that waits for its old mount lease at start has no mounted pool yet: see docs/en/antalya/cas/operations/health.md#restart-wait. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -1094,7 +1094,7 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck status` and `Fsck partial`. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
+   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck result` and `Fsck partial`. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -1156,7 +1156,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck age",
+   "title": "Last fsck",
    "description": "Time since the newest fsck scan on any server finished. No data means no scan ran since the servers started. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
@@ -1223,7 +1223,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck",
+   "title": "Fsck result",
    "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
@@ -1632,7 +1632,7 @@
   {
    "type": "stat",
    "title": "Fsck garbage",
-   "description": "Condemned bytes of the newest GC statistics divided by the bytes the newest fsck scan listed. Approximation: the listed bytes are a snapshot of the scan, and the scan counts bodies that are not condemned. No value without a scan. The share from the GC statistics alone, which needs no scan, is the tile Garbage share. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Condemned bytes of the newest GC statistics divided by the bytes the newest fsck scan listed. Approximation: the listed bytes are a snapshot of the scan, and the scan counts bodies that are not condemned. No value without a scan. The share from the GC statistics alone, which needs no scan, is the tile `Garbage %`. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
@@ -2742,7 +2742,7 @@
   {
    "type": "stat",
    "title": "Garbage %",
-   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in Live data (stored), so header_len applies. Approximate, and a lower bound: blobs that no part references but GC has not yet condemned, and blobs GC never accounted for, are not counted as garbage. It rises when a large table is dropped and falls as GC deletes. For the bucket itself run SYSTEM CAS FSCK. Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. Approximate, and a lower bound: blobs that no part references but GC has not yet condemned, and blobs GC never accounted for, are not counted as garbage. It rises when a large table is dropped and falls as GC deletes. For the bucket itself run SYSTEM CAS FSCK. Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
@@ -2999,7 +2999,7 @@
   {
    "type": "stat",
    "title": "Unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (Live data, Garbage share, Deduplication) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
@@ -3090,7 +3090,7 @@
   {
    "type": "stat",
    "title": "Live data growth per day (range of 6 h or more)",
-   "description": "Change of Live data (stored) over the dashboard time range, scaled to one day. Shows \"no value\" when the range is under 6 hours or when the figure is unknown. A pool younger than the range shows its start-up fill, not a daily rate: pick a range that starts after the pool filled. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Change of `Live data` over the dashboard time range, scaled to one day. Shows \"no value\" when the range is under 6 hours or when the figure is unknown. A pool younger than the range shows its start-up fill, not a daily rate: pick a range that starts after the pool filled. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",

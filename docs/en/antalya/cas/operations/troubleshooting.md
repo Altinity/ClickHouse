@@ -82,7 +82,7 @@ Prometheus: `ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_<disk>`, `..._CASP
 
 ### The backlog grows while the age stays small {#dropped-tables-growing}
 
-`namespaces_removing` rises (tile `Dropped tables waiting (count)`, rule `CasNamespaceBacklogGrowing`) while `namespaces_removing_oldest_age_rounds` stays at 1 to 3.
+`namespaces_removing` rises (tile `Drops`, rule `CasNamespaceBacklogGrowing`) while `namespaces_removing_oldest_age_rounds` stays at 1 to 3.
 
 GC erases the catalog row of a dropped table in the round after the one that sealed its cleanup evidence: see [what `GC` does with a `Removing` namespace](/antalya/cas/architecture/namespaces#gc-and-removal). When every round erases what the previous one sealed, the count is about the number of tables dropped during two rounds. It grows with the drop rate and with the round length, and the age does not move. A round is the round length plus `cas_gc_interval_sec`, so an age of 2 can be minutes.
 
@@ -210,7 +210,7 @@ The limits are the table settings `parts_to_delay_insert` and `parts_to_throw_in
 
 ## Stored bytes stay high after merges or mutations {#outdated-parts-hold-bytes}
 
-**What you see:** `Live data (stored)` and the bucket stay several times the active size of the tables for minutes after a merge or a mutation, then drop in steps.
+**What you see:** `Live data` and the bucket stay several times the active size of the tables for minutes after a merge or a mutation, then drop in steps.
 
 **Why.** The figure counts everything a manifest references, including outdated parts that are not removed yet. A merge or a mutation leaves its source parts until `old_parts_lifetime` (default 8 minutes) has passed, and the server removes them in batches. Their blobs become garbage after that, and a `GC` round reclaims them later. A mutation that rewrites the whole table, run often, can keep another copy referenced each time; files whose content does not change reuse their blobs and add no bytes.
 

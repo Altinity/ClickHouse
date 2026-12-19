@@ -141,7 +141,7 @@ FROM system.cas_gc;
 
 Read `statistics_time` first. The other columns are as of that time.
 
-`garbage_share` is the condemned bytes over the condemned bytes plus the stored bytes of the referenced blobs, with a blob header of 256 bytes (`blob_header_len`). It is approximate, and a lower bound: blobs that no part references but GC has not condemned yet are not counted. It is `NULL` while the blob sums are unknown, for example after an upgrade: see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). Run `SYSTEM CAS GC REBUILD FORCE` there, after the candidates are drained. The dashboards show the share as `Garbage share`; see [size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup).
+`garbage_share` is the condemned bytes over the condemned bytes plus the stored bytes of the referenced blobs, with a blob header of 256 bytes (`blob_header_len`). It is approximate, and a lower bound: blobs that no part references but GC has not condemned yet are not counted. It is `NULL` while the blob sums are unknown, for example after an upgrade: see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). Run `SYSTEM CAS GC REBUILD FORCE` there, after the candidates are drained. The dashboards show the share as `Garbage %`; see [size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup).
 
 Healthy:
 
