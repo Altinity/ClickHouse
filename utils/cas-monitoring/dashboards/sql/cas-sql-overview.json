@@ -4795,7 +4795,8 @@
       "fillOpacity": 8,
       "showPoints": "never",
       "spanNulls": true
-     }
+     },
+     "decimals": 0
     },
     "overrides": []
    },
@@ -5186,7 +5187,8 @@
       },
       "axisSoftMax": 20
      },
-     "min": 0
+     "min": 0,
+     "decimals": 0
     },
     "overrides": []
    },

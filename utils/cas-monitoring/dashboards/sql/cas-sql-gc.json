@@ -764,7 +764,8 @@
        "mode": "normal",
        "group": "A"
       }
-     }
+     },
+     "decimals": 0
     },
     "overrides": []
    },
@@ -2371,7 +2372,8 @@
        "mode": "none",
        "group": "A"
       }
-     }
+     },
+     "decimals": 0
     },
     "overrides": [
      {
