@@ -529,12 +529,6 @@ public:
         return prefix + "/cas/ref_catalog";
     }
 
-    /// Public validator for a namespace reconstructed from an untrusted listed key (GC ref intake):
-    /// `parseRefObjectKey` returns the namespace without checking its shape, so a
-    /// consumer that will act on it must re-validate. Throws BAD_ARGUMENTS on a malformed namespace,
-    /// exactly as every key-building method does.
-    void validateNamespace(const RootNamespace & ns) const { checkNamespace(ns); }
-
     /// The pool's root key prefix, i.e. the constructor's `prefix_` verbatim. Exposed for diagnostics
     /// only (e.g. scoping a free-function's log line to the pool it operates on when no LoggerPtr is
     /// threaded that deep) -- no key-building method needs this, they already have `prefix` in scope.
