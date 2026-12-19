@@ -279,6 +279,8 @@ or `NETWORK_ERROR`) and the `error` column of `system.blob_storage_log` for the 
 call failed: the `object` and `request` labels do.
 Some rows of `system.errors` are normal on a healthy pool: see [messages that look like errors but are normal](/antalya/cas/operations/troubleshooting#normal-noise).
 
+`S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer the CAS request expects: a `404` with `<Code>` `NoSuchKey` to a `GET`, or to a write or `DELETE` with its own `If-Match`; a `412` with `<Code>` `PreconditionFailed` to a write or `DELETE` with its own condition. A `412` to a `DELETE` with another or an empty `<Code>`, or to a `DELETE` that sends no condition, counts as an error.
+
 In `system.blob_storage_log`, a `Delete` row written for a `CAS` blob has `data_size = 18446744073709551615` (the largest `UInt64`). It means "size not known": `GC` deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes.
 
 ### Mount renewal and remount counters {#mount-renewal-remount-counters}
