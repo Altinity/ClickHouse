@@ -680,7 +680,7 @@
   {
    "type": "timeseries",
    "title": "CAS requests per second by object kind (every scraped native endpoint)",
-   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Series that carry `namespace` and `chi` follow those filters and add up per installation. Series of a server's own endpoint carry only `instance`: they add up over every scraped native endpoint, whatever the filters, under `no installation label`. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Series with `namespace` and `chi` follow those filters. Series of a server's own endpoint carry only `instance`: they add up over every scraped native endpoint, whatever the filters, under `no installation label`. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",

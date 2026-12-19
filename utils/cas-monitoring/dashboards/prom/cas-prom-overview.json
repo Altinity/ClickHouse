@@ -599,7 +599,7 @@
   {
    "type": "stat",
    "title": "GC off",
-   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
+   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -3605,7 +3605,7 @@
   {
    "type": "stat",
    "title": "Live data growth per day (range of 6 h or more)",
-   "description": "Change of `Live data` per day: end value minus start value, divided by the time between them, times one day. Not a fitted slope, so you can check it against `Live data` at both ends. The start value is the newest known in the first 15 minutes of the range, the end value the newest known in the last 15 minutes. Shows \"range under 6 h, or no data at one end\" when the range is under 6 hours or either value is missing, as in a pool younger than the range. One tile per disk of each pool (`namespace`, `chi`, disk). More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Change of `Live data` per day: end value minus start value, divided by the time between them, times one day. The start value is the newest known in the first 15 minutes of the range, the end value the newest known in the last 15 minutes. Shows \"range under 6 h, or no data at one end\" when the range is under 6 hours or either value is missing. One tile per disk of each pool (`namespace`, `chi`, disk). More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",

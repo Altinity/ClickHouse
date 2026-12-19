@@ -305,7 +305,7 @@
   {
    "type": "stat",
    "title": "Paused",
-   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Short pauses after a store blip are normal. Counts 0 for a disk that holds no lease: use `Not live` for that case. Shows `no value` when no server reports the metric, which exists only while a disk is `Live` or `WritesPaused`.",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Short pauses after a store blip are normal. Counts 0 for a disk that holds no lease: use `Not live` for that case. Shows `no value` when no server reports the metric.",
    "targets": [
     {
      "refId": "A",
@@ -2937,7 +2937,7 @@
   {
    "type": "stat",
    "title": "Growth/day",
-   "description": "Live data growth per day: end value of `Live data` minus start value, divided by the time between them, times one day. Not a fitted slope, so you can check it against `Live data` at both ends. The start value is the newest known in the first 15 minutes of the range, the end value the newest known in the last 15 minutes. Shows \"range under 6 h, or no data at one end\" when the range is under 6 hours or either value is missing, as in a pool younger than the range. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Live data growth per day: end value of `Live data` minus start value, divided by the time between them, times one day. The start value is the newest known in the first 15 minutes of the range, the end value the newest known in the last 15 minutes. Shows \"range under 6 h, or no data at one end\" when the range is under 6 hours or either value is missing. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -3549,7 +3549,7 @@
   {
    "type": "table",
    "title": "Pool members that can hold GC back",
-   "description": "Runs on the server the datasource points to. Each run reads the store, a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Slots in state `Expired` or `Corrupt`: they can hold GC back. `Terminated`, `Fenced` and `Retired` slots are terminal and are not listed. Empty when healthy. Reads the object store, so it fails during an outage. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
+   "description": "Runs on the server the datasource points to. Each run reads the store, a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Slots in state `Expired` or `Corrupt`: they can hold GC back. `Terminated`, `Fenced` and `Retired` slots are terminal and are not listed. Empty when healthy. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
    "targets": [
     {
      "refId": "A",
