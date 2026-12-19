@@ -16,7 +16,6 @@ name 14 manifests_deleted
 name 15 mounts_fenced
 name 16 anomalies
 name 17 blobs_pending_delete
-name 18 blobs_in_pipeline
 type 1 String
 type 2 String
 type 3 Nullable(UInt64)
@@ -34,8 +33,7 @@ type 14 UInt64
 type 15 UInt64
 type 16 UInt64
 type 17 Nullable(UInt64)
-type 18 Nullable(UInt64)
 --- drain
-blobs_in_pipeline 0
+blobs_condemned 0
 --- join key
 1

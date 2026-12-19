@@ -1,0 +1,8 @@
+before a round and a scan: the wedged count only
+0	0	0	1	[1]
+after a round and a scan: pool statistics, fsck, round duration, wedged count
+1	1	1	1	[1]
+after forget: nothing
+0	0	0	0	[0]
+system.cas_gc shows no statistics for the forgotten disk
+1	0

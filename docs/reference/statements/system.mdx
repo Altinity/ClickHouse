@@ -589,13 +589,13 @@ Each round is recorded in [`system.cas_gc_log`](/operations/system-tables/cas_gc
 
 The command returns one row per disk it ran on (multiple rows when `disk_name` is omitted). The columns are listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-run); `gc_round_attempt_id` joins the row to the round's `RoundFinish` row in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log). A round that fails raises its exception and returns no row.
 
-The `blobs_pending_delete` and `blobs_in_pipeline` gauges describe the pipeline after the round, not the round's own work, and are `NULL` unless `status = 'Ok'`: a round that did not fold measured nothing. `blobs_in_pipeline = 0` over several rounds in a row, with `blobs_awaiting_fold = 0` in a complete `cas-fsck --detail` scan, shows that the pipeline is empty. Counts of a round that did no work are `0`. One node leads each pool, and a non-leader returns `NotLeader`, a `NULL` `gc_round_number`, zero counts and no error. These are node-local results. `ON CLUSTER` returns the distributed DDL status instead, not this row.
+The `blobs_pending_delete` gauge describes the pipeline after the round, not the round's own work, and is `NULL` unless `status = 'Ok'`: a round that did not fold measured nothing. A loop that waits for the pipeline to drain therefore waits for an `Ok` round after which `blobs_condemned` in [`system.cas_gc`](/operations/system-tables/cas_gc) is `0`; a `TooFewChanges` round does not end it. Counts of a round that did no work are `0`. One node leads each pool, and a non-leader returns `NotLeader`, a `NULL` `gc_round_number`, zero counts and no error. These are node-local results. `ON CLUSTER` returns the distributed DDL status instead, not this row.
 
 A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-gc-stop-start): `STOP` pauses only the background scheduler on that disk. A manual run never takes a lease another server holds: it returns `NotLeader`. It renews its own lease, claims a free one (owner and sequence `0`) and creates an absent `gc/state` if this scheduler has no earlier observation of it, also on a stopped scheduler. A run that returns `NotLeader` records no such observation. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
 
 ### `SYSTEM CAS GC REBUILD` {#system-cas-gc-rebuild}
 
-Rebuilds the reference accounting of the content-addressed (CAS) `MergeTree` garbage collector on one disk.
+Queues a rebuild of the reference accounting of the content-addressed (CAS) `MergeTree` garbage collector on one disk.
 The rebuild reads the ref logs, ref snapshots and part manifests and writes a new `gc/state` baseline. It deletes
 no blob and no manifest and condemns nothing. It can erase catalog rows of lives whose removal is complete. Use it when regular GC rounds fail on their own bookkeeping, not routinely: it drops
 every condemned row, so the pending deletions of the pool start over.
@@ -606,18 +606,18 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] disk_name
 
 `disk_name` is required; targeting a non-content-addressed disk raises an exception.
 
-The command runs the rebuild on the server that received it and returns one row when it is done; the columns are
-listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-rebuild). The rebuild has no time limit.
-The disk stays in service meanwhile.
+Run it on the server that holds the disk's GC lease (`is_leader = 1` in [`system.cas_gc`](/operations/system-tables/cas_gc)).
+When `gc/state` is absent or does not decode, no server holds the lease and any server runs it. The command returns one
+row with `status = 'Queued'` and does not wait; the columns are listed in
+[CAS command output](/antalya/cas/operations/debugging#output-gc-rebuild). The GC scheduler runs the rebuild as its next
+round, with `trigger = 'Rebuild'` in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log). The disk stays in
+service meanwhile.
 
-The command needs a writable disk with GC enabled. It never takes a GC lease over: it runs when `gc/state` is absent
-or holds a free lease (owner and sequence `0`). Any held lease, also one of a stopped local scheduler, refuses it. `FORCE` does not bypass that check: the error is
-`another GC leader holds the lease`, and without `FORCE` a healthy adopted baseline is refused first. It also refuses when `gc/state` was written by a newer build or is below generation 4.
-Without `FORCE` it refuses a readable `gc/state` with a healthy adopted baseline. `FORCE` skips only that check, and the
-check can confirm that objects exist without validating their contents. A `gc/state` that does not decode fails the
-command with `CORRUPTED_DATA`, with or without `FORCE`: the command does not repair it. With `ON CLUSTER` the command
-returns the distributed DDL status. Run it once, on a pool member you checked. See
-[`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild does and its errors.
+Without `FORCE` the command accepts only an absent or undecodable `gc/state`. It refuses with an exception when GC is
+stopped on this server, when another server holds the lease (the message names it), and when `gc/state` was written by
+a newer build or is below generation 4. With `ON CLUSTER` the command returns the distributed DDL status, so run it once,
+on one server. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild
+does and its errors.
 
 ### `SYSTEM CAS GC STOP` / `SYSTEM CAS GC START` {#system-cas-gc-stop-start}
 

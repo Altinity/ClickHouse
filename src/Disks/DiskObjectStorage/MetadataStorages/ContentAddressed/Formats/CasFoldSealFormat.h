@@ -179,6 +179,21 @@ struct CondemnedSummary
     bool operator==(const CondemnedSummary &) const = default;
 };
 
+/// Pool-wide running sums carried by a fold seal. An absent figure is unknown, never zero: the
+/// decoder maps a missing or malformed value to `nullopt`.
+struct PoolPayloadSums
+{
+    std::optional<uint64_t> blobs_referenced;
+    std::optional<uint64_t> blob_references;
+    std::optional<uint64_t> blobs_referenced_payload_bytes;
+    std::optional<uint64_t> blob_references_payload_bytes;
+    std::optional<uint64_t> manifests_owned;
+    std::optional<uint64_t> manifests_owned_stored_bytes;
+    std::optional<uint64_t> inline_files;
+    std::optional<uint64_t> inline_payload_bytes;
+    bool operator==(const PoolPayloadSums &) const = default;
+};
+
 /// The write-once fold seal for one GC generation at
 /// `<prefix>/gc/gen/<generation>/attempt/<attempt>/fold_seal`. It is the generation's durable coverage
 /// record: it stores cursors and run references, not one record per edge, manifest, or candidate. A retry
@@ -194,6 +209,7 @@ struct CasFoldSeal
     std::map<UInt128, RefLifeFoldState> ref_lives;
     std::vector<RunRef> blob_target_runs;           /// the blob in-degree run segments this gen sealed
     std::map<uint64_t, CondemnedSummary> condemned_summary;   /// gc-shard -> summary; TOTAL over gc_shards
+    PoolPayloadSums payload_sums;
     bool operator==(const CasFoldSeal &) const = default;
 };
 
@@ -230,6 +246,16 @@ void checkFoldSealObjectBytes(uint64_t encoded_bytes);
 /// `LIMIT_EXCEEDED` (a well-formed seal, over budget). Nothing is returned on any refusal, so no PUT
 /// site can issue the write.
 String encodeFoldSeal(const CasFoldSeal & seal);
+
+struct EncodedFoldSeal
+{
+    String bytes;
+    bool is_sums_dropped = false;
+};
+
+/// Encodes `seal`. When the bytes with sums exceed `object_cap`, clears `seal.payload_sums` and encodes once more.
+/// Over the cap without sums is `LIMIT_EXCEEDED`, as in `encodeFoldSeal`.
+EncodedFoldSeal encodeFoldSealFittingSums(CasFoldSeal & seal, uint64_t object_cap);
 
 /// Decodes and validates a fold seal, rejecting unknown fields, malformed records, trailing bytes, a
 /// second record for a key already read, and a trailer count that differs from the records read.

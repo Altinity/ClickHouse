@@ -20,7 +20,6 @@ set (CLICKHOUSE_DISKS_SOURCES
     CommandTouch.cpp
     CommandFsck.cpp
     CommandCaGcDryRun.cpp
-    CommandCaGcRebuild.cpp
     CommandCaInspect.cpp
     CommandCaDropMember.cpp
     CommandCaMigratePool.cpp

@@ -159,6 +159,26 @@ ORDER BY event_time_microseconds DESC
 LIMIT 10;
 ```
 
+**How much data does the pool hold, and how much of it is garbage?** The first column is the bytes of the referenced blobs, with a blob header of 256 bytes. The second is the condemned bytes, blobs GC will delete. Both are `NULL` while the figures are unknown. Details and caveats are in [size, garbage and deduplication](#size-garbage-dedup).
+
+```sql
+SELECT disk_name,
+       blobs_referenced_payload_bytes + blobs_referenced * 256 AS live_stored_bytes,
+       blobs_condemned_stored_bytes AS garbage_stored_bytes
+FROM system.cas_gc
+WHERE disk_name = 'cas' AND statistics_generation IS NOT NULL;
+```
+
+**How well does deduplication work?** The ratio of the payload bytes of all references to the payload bytes of the distinct blobs. Replicas of one table on the pool count as sharing.
+
+```sql
+SELECT disk_name, blob_references_payload_bytes / nullIf(blobs_referenced_payload_bytes, 0) AS deduplication_by_bytes
+FROM system.cas_gc
+WHERE disk_name = 'cas' AND statistics_generation IS NOT NULL;
+```
+
+**Which dropped tables still wait?** See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting): `namespaces_removing` is the count and `namespaces_removing_oldest_age_rounds` the age of the oldest, in GC rounds. A count that grows while the age stays small is [a backlog](/antalya/cas/operations/troubleshooting#dropped-tables-growing).
+
 ## Monitoring recipe {#monitoring-recipe}
 
 - Read `system.cas_disks` for all disks in one query. It does not touch the store, so a poll sees every disk,
@@ -194,7 +214,7 @@ system logs never start keeps the rows in memory until it exits and never writes
 
 Every `CAS`-related profile event carries a `CAS` or `CASGC` prefix. This table is a curated
 subset for a first health pass. The full list of Antalya-only profile events and current metrics is on
-[Antalya profile events and metrics](/antalya/metrics-and-events). Asynchronous metrics (`<metric>_<disk>`) are documented on this page, in the table below and in [disk metrics](#disk-metrics).
+[Antalya profile events and metrics](/antalya/metrics-and-events). Asynchronous metrics (`<metric>_<disk>`) are documented on this page, in the table below and in [pool statistics](#pool-statistics).
 
 | Metric | Healthy range | A spike or nonzero means |
 |---|---|---|
@@ -219,7 +239,7 @@ subset for a first health pass. The full list of Antalya-only profile events and
 | `CASMountWritePauses` | Zero, or rare after a store blip | The mount lease had too little time left for a write and this server paused writes. A pause is seen at a renewal attempt, an asynchronous metrics update or a read of `system.cas_disks`, so one that ends before any of them is not counted. A renewal that commits a deadline still inside the closing window continues the pause under a new deadline and counts again. A pause that ends in a successful renewal is not a lease loss, so `CASMountLeasesLost` stays flat. Alert on `CASDiskIsLive`; this counter shows how often |
 | `CASAdmissionRefusedReads` | Zero, or a short burst at a lease renewal that ran late | Reads of table refs were refused with code 210 because the lease had too little time left, or was lost. Reads fail in the last `cas_lease_safety_margin_ms` before the deadline even when they need no store request. One query can count more than once. A read of a table that is not loaded yet, which the request engine refuses on its own request, is not counted |
 | `CASAdmissionRefusedWrites` | Zero, or a short burst at a lease renewal that ran late | Write-path admissions were refused with code 210 for the same reasons. A refusal met inside a read that recovers a table is counted here. One insert can count more than once. An `INSERT` refused earlier, at the upload of the part manifest (`was not sent: the mount lease has too little time left`), is counted in `CASRequestGaveUp` and `CASRetryLater`, not here |
-| `CASGCRoundsFailed` | Zero or rare | A GC round attempt on this server ended `Failed`. An isolated failure after a store error is retried at a later tick; a steady rate means GC makes no progress, see `last_error` in `system.cas_gc` |
+| `CASGCRoundsFailed` | Zero or rare | A GC round attempt on this server ended `Failed`, except a queued rebuild refused because `gc/state` is readable and the request has no `FORCE`. An isolated failure after a store error is retried at a later tick; a steady rate means GC makes no progress, see `last_error` in `system.cas_gc` |
 | `CASFsckRunsFailed` | Zero | A `SYSTEM CAS FSCK` run on this server ended with an exception, so its result is unknown. A run stopped by `KILL QUERY` or `max_execution_time` is not counted. The `CASFsck*` metrics still show the previous run. A run refused before the scan starts is not counted. First check: run `SYSTEM CAS FSCK` again and read the exception |
 | `CASGCRoundsCancelled` | Follows `SYSTEM CAS GC STOP` and shutdown | A stop that reaches a round before it reads ref-log changes, a killed manual query or a disk teardown cut a GC round short. A stop later in a round lets the round finish and is not counted. A rate without any of these is a finding |
 | `CASGCStoppedSeconds_<disk>` (asynchronous metric) | Absent | Seconds since GC stopped on this server. Absent while it is not stopped, and when the stop time is unknown. `gc_stopped_since` in `system.cas_gc` has the time of day |
@@ -229,7 +249,7 @@ subset for a first health pass. The full list of Antalya-only profile events and
 | `CASWriteAdmissionRemainingSeconds_<disk>` (asynchronous metric) | Well above zero, recovering after each renewal | Seconds of mount lease left before this server stops admitting writes. Absent when the lease clock is unknown, the disk is read-only or it holds no mounted pool |
 | `CASGCIsStopped_<disk>` (asynchronous metric) | Zero | GC is stopped on this server by `SYSTEM CAS GC STOP`, or its scheduler loop exited. A stopped server has `CASGCIsLeader` 0 like a follower, unless a manual round took the lease. Absent when the disk has no GC scheduler |
 | `CASRefCatalogConflictPause` | Follows write contention on the reference catalog (several servers adding or dropping tables); no healthy number is claimed | The catalog update loop lost a race to another writer with no transport fault and paused. Counts pauses of positive length only; the first clean loss of a run incurs no pause if retried and is not counted |
-| `cas_requests_total` (in `system.dimensional_metrics`) | Follows traffic; no healthy number is claimed | A rising rate with `outcome` of `error` or `conflict` means the store or a competing writer is failing CAS calls. Group by `object`, `request` and `outcome` to find which; see [reading `cas_requests_total`](#reading-cas-requests-total) and [requests by object, request and outcome](/antalya/metrics-and-events#cas-requests-total). Conditional batch deletes are not in this family |
+| `cas_requests_total` (in `system.dimensional_metrics`) | Follows traffic; no healthy number is claimed | A rising rate with `outcome` of `error` or `conflict` means the store or a competing writer is failing CAS calls. Group by `object`, `request` and `outcome` to find which; see [reading `cas_requests_total`](#reading-cas-requests-total) and [requests by object, request and outcome](/antalya/metrics-and-events#cas-requests-total). A conditional batch delete of blobs counts as one `delete_batch` request per batch |
 
 `CASRetryLater` counts every invocation of the retry-later helper of CAS, for writes, reads and other requests. Chart it
 with `rate(ClickHouseProfileEvents_CASRetryLater[5m])`. Do not add it to
@@ -250,7 +270,7 @@ Which outcomes are normal:
 
 Do not compare this family with the raw S3 request counters such as `S3GetObject`: they count different things.
 
-- Not counted here: reads of part data, staging uploads, mount probes, and the conditional batch deletes of blobs that `GC` sends (`DeleteObjects` with per-key ETags; see `DiskS3ConditionalDeleteObjects`).
+- Not counted here: reads of part data, staging uploads, capability checks and sentinel reads. A failure while the body of a streamed `get` is read, after the request opened, is not counted either: that attempt stays `ok`. The requests of a mount's capability probe are counted, under objects `other` and `intent`. A conditional batch delete of blobs that `GC` sends (`DeleteObjects` with per-key ETags) counts as one `delete_batch` request; `DiskS3ConditionalDeleteObjects` counts the S3 disk's attempts.
 - Retries inside the storage client are not seen here. The S3 request counters (`S3ReadRequestsCount`, `S3WriteRequestsCount`) count the HTTP calls of the server's S3 client, SDK retries included. A temporary redirect hop is counted separately. `S3GetObject` and the other per-operation S3 counters count calls of the client library, before its retries.
 - None of these equals the provider's billed requests; use the provider's usage report for cost.
 
@@ -279,7 +299,7 @@ or `NETWORK_ERROR`) and the `error` column of `system.blob_storage_log` for the 
 call failed: the `object` and `request` labels do.
 Some rows of `system.errors` are normal on a healthy pool: see [messages that look like errors but are normal](/antalya/cas/operations/troubleshooting#normal-noise).
 
-In `system.blob_storage_log`, a `Delete` row written for a `CAS` blob has `data_size = 18446744073709551615` (the largest `UInt64`). It means "size not known": `GC` deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes.
+In `system.blob_storage_log`, a `Delete` row written for a `CAS` blob has `data_size = 18446744073709551615` (the largest `UInt64`). It means "size not known": `GC` deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes. `blobs_condemned_stored_bytes` in [`system.cas_gc`](/operations/system-tables/cas_gc) shows the bytes waiting for reclaim, not the bytes already reclaimed.
 
 ### Mount renewal and remount counters {#mount-renewal-remount-counters}
 
@@ -328,13 +348,173 @@ shown". A server restart resets `system.events` to zero, so a cumulative `CAS` t
 restart has to be computed from summed per-second deltas in `system.metric_log`, not read directly
 off `system.events`.
 
-## Disk metrics {#disk-metrics}
+## Pool statistics {#pool-statistics}
 
-Asynchronous metrics `<metric>_<disk>` of a CAS disk. `<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+Pool-wide counts as asynchronous metrics `<metric>_<disk>` and as columns of [`system.cas_gc`](/operations/system-tables/cas_gc).
+`<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+The GC leader counts them while it folds (a fold is a GC pass that updates the reference counts) and writes them to one small object next to the fold seal, and shows them
+after it adopts that fold. Another server reads the object and the fold seal at its next GC tick
+(`cas_gc_interval_sec`) and shows the same values once both reads succeed. A failed read is tried again at a later tick.
 
-After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds`, `CASNamespacesWedged` and `CASFsck*` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`; `CASFsck*` return after the next `SYSTEM CAS FSCK`.
+A value that is not known has no metric and is `NULL` in `system.cas_gc`. It is never `0`. A server shows
+nothing in these cases:
 
-### Duration of the last round {#disk-metrics-duration}
+- no fold has run on the pool since this feature was introduced, or this server has not yet read the adopted fold: after a restart the first scheduler tick reads it;
+- a server without this feature led the last fold. The pool shows nothing until a server with it leads a fold. The older server reads and deletes the object's generation like any other and does not fail;
+- the disk no longer holds its pool: after `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool. The pool statistics, `CASGCLastSuccessfulRoundDurationSeconds`, `CASNamespacesWedged` and `CASFsck*` metrics of the disk disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; the pool statistics return once the server adopts a fold, its own or one another leader wrote; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`; `CASFsck*` return after the next `SYSTEM CAS FSCK`;
+- the object could not be written, or does not match the adopted fold: the values are absent until a later fold writes them. A server whose read failed keeps its older values; `CASPoolStatisticsGeneration` and `CASPoolStatisticsAgeSeconds` show how old they are.
+
+A round that defers its fold writes nothing, so the values stay as they were.
+
+### How fresh the statistics are {#pool-statistics-freshness}
+
+- GC rounds refresh the statistics. While GC is stopped on every server, they freeze. `CASPoolBlobsCondemned` can then
+  read `0` with garbage in the bucket: it counts the deletion pipeline of the last fold, not the bytes in the bucket.
+  `SYSTEM CAS FSCK` measures the bucket; see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
+- A server shows the numbers of a fold at its next GC tick after the leader wrote them, and a failed read waits for a later tick.
+  Servers can differ for a while. Equal `CASPoolStatisticsGeneration` means the same fold; compare it before you compare the numbers.
+- The first round after a long stop can run long, because its work grows with the ref-log backlog. A blob whose
+  in-degree reaches zero in a round gets its deletion intent in that round and loses its body in the next round at the
+  earliest, so the blobs freed by the backlog are deleted from the second round on.
+- `CASPoolBlobsCondemnedOldestAgeRounds` has no value while there is no candidate.
+
+### Counts of the pool {#pool-statistics-counts}
+
+All of them describe the last adopted fold and are written by the GC leader.
+
+| Metric | Counts | Absent when |
+|---|---|---|
+| `CASPoolNamespacesLive`, `CASPoolNamespacesCreating`, `CASPoolNamespacesRemoving` | Namespaces in the catalog by state | No statistics |
+| `CASPoolNamespacesStuckRemoving` | Namespaces in `Removing` for at least `gc_stuck_removal_rounds` rounds without cleanup evidence | No statistics |
+| `CASPoolNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest namespace in `Removing` was dropped. See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No statistics, no namespace in `Removing`, or its drop round is unknown |
+| `CASPoolNamespacesHeld` | Namespaces whose reference log the fold did not read to its end | No statistics |
+| `CASPoolServerRootsLive`, `CASPoolServerRootsFenced` | Server roots GC counts as live, and server roots it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | No statistics |
+| `CASPoolRefLogObjects` | Reference log objects the fold listed and had not yet deleted | No statistics |
+| `CASPoolBlobsCondemned` | Blobs in the deletion pipeline: candidates, pending and standing rows. Replaces `CASGCPendingReclaim` | No statistics |
+| `CASPoolBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. Standing rows add nothing: their body is gone | No statistics |
+| `CASPoolBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate, a blob without a confirmed deletion intent, was condemned. A value that keeps growing means the queue is stuck | No statistics, or no candidate |
+| `CASPoolBlobsReferenced` | Blobs with at least one surviving reference. A blob counts once | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolBlobReferences` | Surviving references, one per file entry of a manifest. A blob listed twice in one manifest counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolBlobsReferencedPayloadBytes` | Bytes: payload size of each blob with at least one surviving reference, counted once per blob. Blob header excluded | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolBlobReferencesPayloadBytes` | Bytes: payload size summed over surviving references. A blob referenced twice counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolManifestsOwned` | Part manifests that a committed or an unfinished part owns | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolManifestsOwnedStoredBytes` | Bytes: size of the owned part manifests as stored | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolInlineFiles` | Files stored inline in the owned part manifests instead of as blobs | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolInlinePayloadBytes` | Bytes: summed size of the inline files of the owned part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolStatisticsGeneration` | GC generation of the fold the statistics belong to | No statistics |
+| `CASPoolStatisticsAgeSeconds` | Seconds since the leader wrote them | No statistics |
+
+### Byte figures {#pool-statistics-bytes}
+
+The eight rows from `CASPoolBlobsReferenced` to `CASPoolInlinePayloadBytes` are running sums. The fold seal stores them, so they survive a restart and a change
+of leader. A fold adds the changes it applied to the sums of the previous seal.
+
+- `CASPoolBlobReferences / CASPoolBlobsReferenced` is the deduplication by count.
+  `CASPoolBlobReferencesPayloadBytes / CASPoolBlobsReferencedPayloadBytes` is the deduplication by bytes.
+- The stored bytes of the referenced blobs are `CASPoolBlobsReferencedPayloadBytes + CASPoolBlobsReferenced * blob_header_len`.
+  `blob_header_len` is a pool constant, 256 bytes unless the pool was created with another value. The sum counts a
+  referenced blob whose body is missing. `SYSTEM CAS FSCK` measures the bucket and returns the stored bytes of the
+  reachable blobs that exist as `blobs_reachable_stored_bytes`.
+- A new pool starts every figure at 0. `SYSTEM CAS GC REBUILD FORCE` recounts all eight from the parts and writes
+  them as the starting point.
+
+How ownership changes move the four manifest figures:
+
+| Change the fold applies | Effect |
+|---|---|
+| An unfinished part is registered and its manifest is readable | The manifest is added |
+| An unfinished part is registered, its manifest is missing and its build is provably dead | Nothing. The fold skips the part |
+| An unfinished part becomes committed, or a part moves to another owner | Nothing. The manifest keeps its owner |
+| A part is removed, committed or unfinished, and its manifest is readable | The manifest is subtracted |
+| An unfinished part is removed and its manifest is missing | Nothing. An add that was counted stays counted |
+| A table is dropped and its namespace removed | The manifest of every owner of the table is subtracted |
+| An unfinished part is skipped as dead, its manifest lands later, and its removal then folds | The removal subtracts what was never added: the manifest, its stored length, its inline files and their bytes. These figures read low by that part's share until a rebuild. The blob figures stay right |
+
+Limits:
+
+- Payload bytes exclude the blob header.
+- Whether a file is stored inline or as a blob is fixed when the part is written.
+- Disks that mount one pool show the same figures. Do not add them across disks.
+
+### Unknown sums {#pool-statistics-unknown-sums}
+
+`NULL` in `system.cas_gc`, and no metric, means unknown. It never means 0. A known 0 is shown as 0.
+
+The figures form two groups. A group can be unknown while the other is known.
+
+| Group | Figures |
+|---|---|
+| Blob | `blobs_referenced`, `blob_references`, `blobs_referenced_payload_bytes`, `blob_references_payload_bytes` |
+| Manifest | `manifests_owned`, `manifests_owned_stored_bytes`, `inline_files`, `inline_payload_bytes` |
+
+`is_blob_sums_known` and `is_manifest_sums_known` in `phase_metrics` of the `WritePoolStatistics` row of
+[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#phase-metrics) are `1` when all four figures of the group
+are known. A group with `0` has at least one `NULL` figure.
+
+When a group turns from known to unknown, the GC leader logs one WARNING:
+
+```text
+CAS GC: the blob sums of the pool are unknown from generation 41 on, cause `size_doubt`; `SYSTEM CAS GC REBUILD FORCE` restores them
+```
+
+The text names the group (`blob` or `manifest`) and one cause. A group that is already unknown logs nothing more. A
+new leader over an unknown group logs it once, with the cause `parent_seal_without_sums`. When the group is known again
+the leader logs an information line: `CAS GC: the blob sums of the pool are known again from generation 42 on`.
+
+| Cause | Group | What happened | What you see |
+|---|---|---|---|
+| `parent_seal_without_sums` | Either | The fold seal that the fold continued from has no value for the figure. An older server wrote it, or an earlier fold left the figure unknown | `NULL` from the first fold after an upgrade, or after a leader that did not know the figure |
+| `size_doubt` | Blob | The reducer saw no size for a blob whose references changed, two sizes for one blob, or an overflow | The two byte figures are `NULL`. The two counts stay known, and `is_blob_sums_known` is `0` |
+| `matched_retirement` | Manifest | The orphan-manifest sweep deleted a manifest whose references the fold still counted. Its release cannot be subtracted | The four manifest figures are `NULL`. `retirements_matched` in the `ReduceBlobReferences` row is above `0` |
+| `seal_over_cap` | Both | The seal with the figures was above the size limit of a fold seal (256 MiB), so the fold wrote it without any figure | All eight figures are `NULL` |
+| `step_failed` | Either | A statistics step threw an exception. The fold goes on. An earlier WARNING `CAS GC pool statistics: ... failed, the statistics of this fold are unknown` has the exception. When the blob sums fail, the manifest group is unknown too | Figures of the group are `NULL` |
+| `arithmetic` | Either | A figure overflowed, or fell below 0, or a figure that cannot exceed another did: referenced blobs above references, or the payload bytes of distinct blobs above the payload bytes of references | The affected figures are `NULL`. Both figures of a pair that broke the check are `NULL` |
+
+Action: run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It makes all eight figures known again, except for
+`seal_over_cap`, where the rebuild writes a seal of the same size and drops the figures again.
+
+A figure stays unknown across later folds until a rebuild: a later fold adds to a figure it does not have.
+
+#### What a rebuild does to the figures {#pool-statistics-rebuild}
+
+The rebuild runs as the next GC round, with `trigger = 'Rebuild'`. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
+
+- It recounts the eight figures from the committed and unfinished parts it counts and writes them into its seal. They
+  do not depend on the earlier figures. When `gc/state` names a fold seal, written by a regular round or by an
+  earlier rebuild, it counts each table at its position in that seal, so the figures are those of that seal. The
+  next regular round continues from them.
+- It condemns and deletes nothing. It drops every condemned row, and the orphan-manifest sweep and the intent sweep
+  start from the beginning. Reclaim of garbage waits until later rounds and those sweeps find it again. A part
+  removed after the last regular round is reclaimed by the next rounds, except for a table the rebuild counts at the
+  end of its chain: without a fold seal in `gc/state`, for a held table, when the table's records after that round
+  cannot be read, or when the manifest of a part removed there does not decode or, for a committed part, is absent. A table created after
+  that round is not one of them: the next round folds it from its first record. When the first round after the
+  rebuild ends its ref intake at the time slice, it deletes no manifest body, so a manifest whose removal it folded
+  stays; the blobs are still reclaimed. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
+- A `candidate`, a condemned blob without a deletion intent, is found by neither sweep after the rebuild drops its row.
+  Its body stays until a later part references the blob and its references drop to zero again. Candidates exist when
+  `cas_gc_round_intent_create_budget` caps the creates or an intent create did not confirm. Before a planned rebuild,
+  let regular rounds run until `CASPoolBlobsCondemnedOldestAgeRounds` has no value.
+- The pool stays in service, but no regular round runs until the rebuild ends.
+
+When `gc/state` is readable, the rebuild compares its figures with those of the adopted fold seal. It compares them
+only on an equal cut: the same ref-log lives, each ending at the same last folded reference.
+
+- Equal cut, and a figure that is known in both seals differs: one WARNING per figure, for example
+  ``CAS GC rebuild: `manifests_owned` was 12 in the adopted fold seal and is 11 after the rebuild over the same ref logs``.
+  The running sum had drifted, and the rebuild corrected it. A drift by the share of one part can be the
+  last row of the table above. Report any other drift with both values and the log lines.
+- Different cut, and the adopted seal has a known figure: one information line, ``CAS GC rebuild: the figures of the adopted fold seal were not compared with the rebuilt ones: the pool changed since that seal``.
+  The cut differs when a table was created or drained since that seal, or when the rebuild counted a table at the end
+  of its chain and that end is past the table's position in the seal.
+- A figure that is unknown in the adopted seal is not compared. Without a fold seal in `gc/state` nothing is compared.
+
+#### Upgrade {#pool-statistics-upgrade}
+
+After an upgrade the figures are `NULL` until every server that can lead GC runs this version and one
+`SYSTEM CAS GC REBUILD FORCE` has run; drain the candidates first, as [above](#pool-statistics-rebuild). This includes `CASPoolBlobsReferenced` and `CASPoolBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
+
+### Duration of the last round {#pool-statistics-duration}
 
 | Metric | Counts | Written by | Absent when |
 |---|---|---|---|
@@ -342,13 +522,13 @@ After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the
 
 A pool has no round duration: a follower cannot measure it. Read it on the server with `CASGCIsLeader` = 1.
 
-### Wedged namespaces {#disk-metrics-wedged}
+### Wedged namespaces {#pool-statistics-wedged}
 
 | Metric | Counts | Written by | Absent when |
 |---|---|---|---|
 | `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
 
-### The last `fsck` {#disk-metrics-fsck}
+### The last `fsck` {#pool-statistics-fsck}
 
 The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. Each
 metric is `CASFsck` plus a field of the statement's result in PascalCase, with the word `gc` as `GC`; the fields are
@@ -369,6 +549,64 @@ the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUE
 | `CASFsckBlobsUnaccounted` | `blobs_unaccounted` |
 | `CASFsckBlobsUnreferenced` | `blobs_unreferenced` |
 | `CASFsckBlobsListedStoredBytes` | `blobs_listed_stored_bytes` |
+
+### Reading the statistics {#pool-statistics-queries}
+
+```sql
+SELECT
+    disk_name,
+    statistics_generation,
+    statistics_time,
+    blobs_condemned,
+    blobs_condemned_stored_bytes,
+    blobs_condemned_oldest_age_rounds,
+    blob_references / nullIf(blobs_referenced, 0) AS deduplication_by_count
+FROM system.cas_gc;
+```
+
+`leader_server_root_id` names the leader's server root when the statistics were written by the leader this server
+last read.
+
+### Size, garbage and deduplication {#size-garbage-dedup}
+
+Each question has a panel on the overview and GC dashboards of `utils/cas-monitoring` (SQL and Prometheus sets), a figure in `system.cas_gc` and a metric. The figures are as of the last adopted fold: compare `statistics_time` with `now` before you trust them. Unknown means `NULL` or no metric, and the panels then show "no value", never 0. Select one disk per pool.
+
+| Question | Panel | Figure and metric | What to know |
+|---|---|---|---|
+| How many bytes does the pool hold? | `Live data`, `Pool bytes by class (stacked)` | `blobs_referenced_payload_bytes + blobs_referenced * blob_header_len`; `CASPoolBlobsReferencedPayloadBytes`, `CASPoolBlobsReferenced` | Approximate: the panels assume `blob_header_len` is 256, set by the hidden dashboard variable `header_len`. It counts a referenced blob whose body is missing. It leaves out garbage, manifests, ref logs and GC state. `SYSTEM CAS FSCK` measures the bucket |
+| How much is garbage? | `Garbage %`, `Garbage`, `Garbage age` | `blobs_condemned_stored_bytes / (blobs_condemned_stored_bytes + live bytes)`; `CASPoolBlobsCondemnedStoredBytes` | A lower bound. Blobs that no part references but GC has not condemned yet, and blobs GC never accounted for, are not counted. The share rises when a large table is dropped and falls as GC deletes |
+| How much does deduplication save? | `Refs/byte`, `Deduplication: referenced and stored payload bytes` | `blob_references_payload_bytes / blobs_referenced_payload_bytes`; the saving is their difference | Exact for the fold. It includes sharing between replicas of one table, so it is not the saving of content deduplication alone. Example: three replicas whose parts reference the same blobs give a ratio of 3, although no two parts hold the same content. Replicas whose merges differ, or that lag, share fewer blobs |
+| How much is inline? | `Inline stock: bytes and files`, `Inline share of stored file bytes` | `inline_payload_bytes`, `inline_files`; `CASPoolInlinePayloadBytes`, `CASPoolInlineFiles` | A stock: what is held now. The tiles `Inline share of written bytes (1 h)` (Prometheus) and `Inline share of written bytes (range)` (SQL) are a write rate over a time range |
+| How big are manifests? | `Manifests: count and mean size` | `manifests_owned_stored_bytes / manifests_owned`; `CASPoolManifestsOwnedStoredBytes`, `CASPoolManifestsOwned` | Exact for the fold. It counts the manifests of committed and unfinished parts. See [how ownership changes move the figures](#pool-statistics-bytes) |
+| How fast is garbage reclaimed? | `Reclaimed bytes per second` | profile event `CASBlobsDeletedBytes` | Payload bytes, header not counted. `Garbage arrival (estimate)` adds the growth of the condemned bytes to it: it is an estimate |
+
+All eight sums can be unknown, for example after an upgrade: the tile `Unknown sums` says which group, and [unknown sums](#pool-statistics-unknown-sums) says what to do.
+
+One query for all of them. Replace `256` if the pool was created with another `blob_header_len`.
+
+```sql
+SELECT
+    disk_name,
+    statistics_time,
+    blobs_referenced_payload_bytes + blobs_referenced * 256 AS live_stored_bytes,
+    blobs_condemned_stored_bytes AS garbage_stored_bytes,
+    garbage_stored_bytes / nullIf(garbage_stored_bytes + live_stored_bytes, 0) AS garbage_share,
+    blob_references_payload_bytes / nullIf(blobs_referenced_payload_bytes, 0) AS deduplication_by_bytes,
+    blob_references_payload_bytes - blobs_referenced_payload_bytes AS deduplication_saved_bytes,
+    inline_files,
+    inline_payload_bytes,
+    manifests_owned,
+    manifests_owned_stored_bytes / nullIf(manifests_owned, 0) AS mean_manifest_bytes
+FROM system.cas_gc
+WHERE statistics_generation IS NOT NULL;
+```
+
+The same in Prometheus, for the disk `cas` (use the names of the metrics from the table above, and add `and on (instance)` with the newest `CASPoolStatisticsGeneration` when servers lag, as the dashboards do):
+
+```text
+max(ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas) + 256 * max(ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas)
+max(ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas) / max(ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas)
+```
 
 ## Reading GC health from `cas_gc_log` {#gc-health}
 
@@ -413,7 +651,7 @@ GC round finished: gc_round_number=42 status=Ok trigger=Scheduled duration_micro
 ```
 
 The line is written for every finished round except `NotLeader` and `TooFewChanges`: `Ok`, `Failed` and `Cancelled`,
-scheduled or started by `SYSTEM CAS GC RUN`. `RoundFinish` is the structured source. Every field except `keys_listed` is the column of the same name of
+scheduled, started by `SYSTEM CAS GC RUN`, or a rebuild. `RoundFinish` is the structured source. Every field except `keys_listed` is the column of the same name of
 the `RoundFinish` row. `keys_listed` is the `ref_keys_listed` metric of the `PlanFold` row; `0` when the round ends
 before that phase.
 
@@ -453,8 +691,8 @@ LIMIT 5 BY disk_name;
 
 Run it on the server that led the rounds, and compare several attempts.
 
-A `blobs_pending_delete` that grows over rounds means GC does not keep up with reclaim. No SQL column carries the
-process-local balance of condemned minus deleted blobs; the asynchronous metric `CASGCPendingReclaim_<disk>` does. It changes only when the leader's round returns successfully.
+A `blobs_pending_delete` that grows over rounds means GC does not keep up with reclaim. The backlog of the whole
+pool, in blobs and bytes and with the age of its oldest candidate, is in the [pool statistics](#pool-statistics).
 The scheduler columns of `system.cas_gc` describe this server only, so run it on each server to see the whole pool's view of itself.
 
 `last_success_time` is `NULL`, and the asynchronous metric `CASGCLastSuccessAgeSeconds_<disk>` is
@@ -470,7 +708,9 @@ dimensional metric `ClickHouseDimensionalMetrics_<metric>`. A per-disk asynchron
 suffix: `ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas` for the disk `cas`. Every character outside
 `[a-zA-Z0-9_:]` in the whole name becomes `_`, so the disk `my-disk` gives `..._my_disk`.
 
-Ready-made rule files are in the source repository, in `utils/cas-monitoring/` (path from the repository root; the server packages do not install them). Its `README.md` explains how to install them: one for the server's own Prometheus endpoint, one for the Kubernetes operator's exporter, each with `promtool` tests. The examples below are rules from those files, without the `description` annotations. The files select every series of the metric. If several pools share one Prometheus, add a label that selects exactly one pool (for example `job="cas-pool-a"`) to **every** selector of a rule: the metric names do not name the pool, so a stalled pool hides behind a healthy one.
+Ready-made rule files are in the source repository, in `utils/cas-monitoring/` (path from the repository root; the server packages do not install them). Its `README.md` explains how to install them: one for the server's own Prometheus endpoint, one for the Kubernetes operator's exporter, each with `promtool` tests. The examples below are rules from those files, without the `description` annotations. The file for the built-in endpoint selects every series of the metric. Its `CasServerDown` selects `up{job="clickhouse"}`: set the job name to that of your scrape job. If several pools share one Prometheus, add a label that selects exactly one pool (for example `job="cas-pool-a"`) to **every** selector of its rules: the metric names do not name the pool, so a stalled pool hides behind a healthy one. The operator file groups each pool rule by `namespace` and `chi`, so one copy judges every pool; only `CasGcSchedulerMissing` needs a selector there.
+
+Scrape every 15 s and evaluate the rules every 15 s: the rule groups of the kit set `interval: 15s`, which overrides the global `evaluation_interval` (1m by default). With a 60 s scrape an `increase(...[1m])` window holds one sample, so `CasConnectFailures` cannot fire. With a 1m evaluation, consecutive one-minute windows can miss a burst between them. With a slower scrape the last-minute guard of `CasStoreErrorRatioHigh` can reset its `for`, and one failed sample can fire `CasWritesPaused` and `CasServerDown`, whose `for` is 30 s.
 
 The Kubernetes operator's exporter reads `system.metrics`, `system.asynchronous_metrics`, `system.events` and `system.errors`. It does not export `system.dimensional_metrics` or histograms. `cas_requests_total` and latency percentiles are available only from the server's own Prometheus endpoint. The operator names series `chi_clickhouse_metric_<metric>` and `chi_clickhouse_event_<event>`; the rule file for the operator uses those names. Set `system_events_show_zero_values = 1` in the exporter user's profile: without it a zero event is not exported, and the `increase` rules miss the first burst after each server start.
 
@@ -498,12 +738,33 @@ The expressions are in `utils/cas-monitoring/alerts/cas-alerts-prometheus.yml`.
 - **Scope.** `CasNoGcLeader`, `CasGcStopped` and `CasGcSuccessStale` have no `absent` branch. If every scrape is lost, they stay silent. These rules describe the servers that report: check the expected targets, `up` and the exporter first, because a server that does not report cannot show its own errors. If only the leader's scrape is lost, `CasNoGcLeader` fires after 3 minutes and `CasGcSuccessStale` can fire from a former leader's growing age. Alert on `up` separately and check it first; the files do this with `CasServerDown`.
 - **Restarts.** After a restart of every server the age series is absent until the first good round, so `CasGcSuccessStale` stays silent. `CasGcNoFirstSuccess` covers it after 10 minutes.
 - **Disabled GC.** If GC is disabled on every server (`cas_gc_enabled = false`), no server reports the metrics. An empty `sum`, `max` or `min` returns no series, so `CasNoGcLeader`, `CasGcStopped` and `CasGcSuccessStale` stay silent. For a pool that must run GC, `CasGcSchedulerMissing` fires when no scheduler series exists for 5 minutes, and `CasGcNoFirstSuccess` fires when a leader exists but no server reported a good round for 10 minutes. Scope both to the pool with a label, and remove them for a pool without GC.
-- **`CasGcStoppedEverywhere`.** It takes `min` over the series it sees. A lost scrape of the only server that still runs GC can fire it. A server with GC disabled reports nothing, so the rule means every reporting server. A single-server pool fires both `CasGcStopped` and `CasGcStoppedEverywhere`. With several pools in one Prometheus, `min` spans all pools: it stays silent while any pool runs GC, so scope it with a label. Like `CasGcStopped`, it has no `absent` branch.
-- **Several CAS disks.** The files hard-code one disk suffix, `_cas`. Copy once per disk, and rename the copies, only the rules whose metric name ends in the disk name: `CasWritesPaused`, `CasNoGcLeader`, `CasGcSchedulerMissing`, `CasGcNoFirstSuccess`, `CasGcStopped`, `CasGcStoppedEverywhere`, `CasGcSuccessStale`, `CasGcRoundSlow`, `CasGcRoundRunningTooLong`, `CasFsckProblem`, `CasFsckIncomplete`, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Rules on profile events (`CASMountWritePauses`, `CASGCRoundsFailed`, `CASFsckRunsFailed`, `CASMountLeasesLost`), on `cas_requests_total` (it has no disk label) or on `up` are per server and sum over all disks: keep one copy.
+- **`CasGcStoppedEverywhere`.** It takes `min` over the series it sees. A lost scrape of the only server that still runs GC can fire it. A server with GC disabled reports nothing, so the rule means every reporting server. A single-server pool fires both `CasGcStopped` and `CasGcStoppedEverywhere`. In the built-in endpoint file `min` spans every pool of the Prometheus: it stays silent while any pool runs GC, so scope it with a label. The operator file takes it per pool. Like `CasGcStopped`, it has no `absent` branch.
+- **Several CAS disks.** The files hard-code one disk suffix, `_cas`. Copy once per disk, and rename the copies, only the rules whose metric name ends in the disk name: `CasWritesPaused`, `CasNoGcLeader`, `CasGcSchedulerMissing`, `CasGcNoFirstSuccess`, `CasGcStopped`, `CasGcStoppedEverywhere`, `CasGcSuccessStale`, `CasGcRoundSlow`, `CasGcRoundRunningTooLong`, `CasPoolMemberMissing`, the [pool-statistics rules](#pool-statistics-alerts), `CasFsckProblem`, `CasFsckIncomplete`, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Rules on profile events (`CASMountWritePauses`, `CASGCRoundsFailed`, `CASFsckRunsFailed`, `CASMountLeasesLost`), on `cas_requests_total` (it has no disk label) or on `up` are per server and sum over all disks: keep one copy.
 - **Stopped GC.** `SYSTEM CAS GC STOP` clears `CASGCIsLeader`, so a stop on every server fires `CasNoGcLeader`. A
   stopped server reports `CASGCIsStopped` 1 and a follower reports 0, so `CasGcStopped` tells a stop from a pool whose
   leader is somewhere else. `SYSTEM CAS GC RUN` on a stopped server can still take the lease: `CASGCIsLeader` is then 1
   while `CASGCIsStopped` is 1, except during the manual round, when `CASGCIsStopped` reads 0. The flag stays 1 until the next round attempt on this server finds another leader, or until `STOP`; `START` alone does not refresh it. So a stopped server can hide a leaderless pool from `CasNoGcLeader`; `CasGcStopped` still fires.
+
+### Alerts on pool statistics {#pool-statistics-alerts}
+
+The rule files also have seven rules on the pool statistics. All have severity `ticket`. The thresholds of the garbage and backlog rules are starting values: tune them.
+
+| Rule | Fires when | `for` |
+|---|---|---|
+| `CasPoolStatisticsMissing` | A server leads GC and no server shows pool statistics | 30m |
+| `CasPoolBlobSumsUnknown` | The newest statistics are shown and a blob figure has no value | 1h |
+| `CasPoolManifestSumsUnknown` | The same for a manifest figure | 1h |
+| `CasNamespaceBacklogGrowing` | Over 50 dropped tables wait, and more than 10 minutes earlier | 15m |
+| `CasNamespaceRemovalStuck` | A namespace has stayed `Removing` for at least 10 rounds without cleanup evidence | 15m |
+| `CasGarbageShareHigh` | Garbage is over half of garbage plus live data and over 1 GiB | 6h |
+| `CasOldestGarbageAgeHigh` | The oldest condemned blob without a confirmed deletion intent has waited over 120 rounds | 15m |
+
+- `CasPoolStatisticsMissing` covers statistics absent on every server. A failed statistics step makes the GC leader log `CAS GC pool statistics: ... failed` and show no statistics, while the round still succeeds and the GC rules stay silent. A follower that keeps an older generation keeps the rule silent, so it does not prove that the leader publishes: compare `statistics_generation` across servers.
+- `CasNamespaceBacklogGrowing` needs a count above its value 10 minutes earlier for 15 minutes, longer than the comparison. A bulk drop that GC works off stops growing within 10 minutes, so it stays silent. A count that stays high without growing does not fire it; a stuck row fires `CasNamespaceRemovalStuck`. See [the backlog grows](/antalya/cas/operations/troubleshooting#dropped-tables-growing).
+- The unknown-sums rules wait an hour because the figures stay unknown after an upgrade until one `SYSTEM CAS GC REBUILD FORCE` has run. See [unknown sums](#pool-statistics-unknown-sums).
+- `CasGarbageShareHigh` takes the blob header as `256`. Change it in the rule if the pool uses another `blob_header_len`.
+- `CasOldestGarbageAgeHigh` counts rounds, so a longer `cas_gc_interval_sec` stretches the time. With the default `cas_gc_round_intent_create_budget` a blob gets its deletion intent in the round that condemns it. An intent create that GC cannot confirm (`CASGCIntentCreatesUnconfirmed`) leaves the blob a candidate, and a suppressed fold (`CASGCFoldsSuppressed`) holds the intent creates of older candidates. The dashboard tiles turn red at 120; the rule needs over 120 for 15 minutes.
+- None of the rules fires on the age of the statistics alone: a quiet pool does not publish new ones. A stopped GC is covered by `CasGcStopped` and `CasGcStoppedEverywhere`.
 
 ### Alert on paused writes {#writes-paused-alert}
 
@@ -525,7 +786,17 @@ tolerate. In a 100 s store outage the pause began 24 to 30 s after the outage an
 alert on `up` separately. It also misses a live read-only disk and a disk that is absent. For servers that must write, also check that
 `ClickHouseAsyncMetrics_CASWriteAdmissionRemainingSeconds_cas` exists and is above 0 on every expected target, and confirm `is_read_only` in SQL.
 
-A pause shorter than `for:` never fires this rule. Repeated short pauses show up as `CASMountWritePauses`, which the incident dashboards chart, and can fire `CasRequestGaveUp` or `CasServerRootCasErrors`.
+A pause shorter than `for:` never fires this rule, yet `INSERT` queries fail with code 210 during it. Lowering `for:` would page on every store blip, so a second rule counts the pauses:
+
+```yaml
+- alert: CasWritesPausedRepeatedly
+  expr: sum by (instance) (increase(ClickHouseProfileEvents_CASMountWritePauses[10m])) >= 3
+  for: 0m
+  labels:
+    severity: warning
+```
+
+It fires when `CASMountWritePauses` grows by 3 in 10 minutes, and clears once fewer than 3 counts remain in the window. The counter grows once per lease deadline that writes were seen paused under, so one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts. Repeated short pauses can also fire `CasRequestGaveUp` or `CasServerRootCasErrors`.
 
 GC rows in `system.cas_log` carry the candidate `gc_round_number`. A round attempt can write rows and then fail
 to commit, and a later successful attempt can use the same number. Filtering by `gc_round_number` admits rows of both

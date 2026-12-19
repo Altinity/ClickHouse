@@ -149,7 +149,7 @@ TEST(CASGCShardIncarnation, DuplicateLifeIdStopsDestructiveRoundAndRebuild)
     Gc gc(store, hexToU128("0000000000000000000000000000000a"));
     EXPECT_THROW(gc.runRegularRound({}, /*allow_steal=*/true, UniversePolicy::Authoritative), DB::Exception);
     EXPECT_EQ(backend->deleteTotal(), 0u);
-    EXPECT_THROW(gc.rebuildBaseline(/*force=*/true), DB::Exception);
+    EXPECT_THROW(gc.runRebuildRound(/*force=*/true, {}, nullptr, {}), DB::Exception);
 }
 
 /// A physical life id carries no reversible logical namespace component. Once the catalog moves a

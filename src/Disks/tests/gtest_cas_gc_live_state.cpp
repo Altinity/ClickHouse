@@ -232,7 +232,8 @@ public:
     std::atomic<bool> arm{false};
 };
 
-std::map<String, DB::Field> tableRow(const String & disk_name, const std::optional<GcLiveState> & state);
+std::map<String, DB::Field> tableRow(const String & disk_name, const std::optional<GcLiveState> & state,
+    const std::optional<DB::Cas::FoldStatsHead> & statistics = std::nullopt);
 
 }
 
@@ -544,13 +545,14 @@ std::shared_ptr<DB::ContentAddressedMetadataStorage> openStorage(bool start)
 }
 
 /// The table's row for one disk, as `system.cas_gc` writes it.
-std::map<String, DB::Field> tableRow(const String & disk_name, const std::optional<GcLiveState> & state)
+std::map<String, DB::Field> tableRow(const String & disk_name, const std::optional<GcLiveState> & state,
+    const std::optional<DB::Cas::FoldStatsHead> & statistics)
 {
     const DB::ColumnsDescription description = DB::StorageSystemCasGc::getColumnsDescription();
     DB::MutableColumns columns;
     for (const auto & column : description)
         columns.push_back(column.type->createColumn());
-    DB::StorageSystemCasGc::appendRow(columns, disk_name, state);
+    DB::StorageSystemCasGc::appendRow(columns, disk_name, state, statistics);
 
     std::map<String, DB::Field> row;
     size_t i = 0;
@@ -780,7 +782,7 @@ struct RecordingPublisher : GcLivePublisher
 {
     std::vector<String> events;
 
-    void phaseStarted(GcPhase phase) override { events.push_back(String("start ") + gcPhaseName(phase)); }
+    void phaseStarted(GcPhase phase, GcRoundKind) override { events.push_back(String("start ") + gcPhaseName(phase)); }
     void phaseEnded() noexcept override { events.emplace_back("end"); }
     void roundNumberKnown(UInt64 round) noexcept override { events.push_back(fmt::format("round {}", round)); }
     void phaseProgress(std::optional<UInt64>, std::optional<UInt64>,
@@ -849,7 +851,7 @@ struct ProgressRecorder : GcLivePublisher
 
     explicit ProgressRecorder(const DB::Cas::tests::CountingBackend & backend_) : backend(backend_) {}
 
-    void phaseStarted(GcPhase phase) override
+    void phaseStarted(GcPhase phase, GcRoundKind) override
     {
         current = gcPhaseName(phase);
         ++phase_runs;
@@ -1325,18 +1327,20 @@ namespace
 
 GcPhase phaseNamed(const String & name)
 {
-    for (const GcPhase phase : kRoundPhases)
-        if (name == gcPhaseName(phase))
-            return phase;
+    for (const GcRoundKind kind : {GcRoundKind::Folding, GcRoundKind::Rebuild})
+        for (const GcPhase phase : gcRoundPhases(kind))
+            if (name == gcPhaseName(phase))
+                return phase;
     ADD_FAILURE() << "no phase is named " << name;
     return GcPhase::AcquireLease;
 }
 
 }
 
-/// `phase_number` is the place of the phase in `kRoundPhases` and `phases_in_round` the length of that list. Between
-/// phases `phase_number` is 0 and `phases_in_round` stays: it belongs to the round.
-TEST(CASGCLiveState, PhaseNumberCountsInTheListOfRoundPhases)
+/// `phase_number` is the place of the phase in the list of its round kind and `phases_in_round` the length of that
+/// list, so a folding round and a rebuild number the same phase differently. Between phases `phase_number` is 0 and
+/// `phases_in_round` stays: it belongs to the round.
+TEST(CASGCLiveState, PhaseNumberCountsInTheListOfTheRoundKind)
 {
     auto backend = std::make_shared<ProbeBackend>();
     auto store = openProgressPool(backend, 2);
@@ -1348,10 +1352,14 @@ TEST(CASGCLiveState, PhaseNumberCountsInTheListOfRoundPhases)
     backend->setProbe([&] { samples.take(sched); });
     SCOPE_EXIT({ backend->setProbe({}); });
     ASSERT_FALSE(sched.runOneRoundNow(Rec::Trigger::Manual).deferred);
+    sched.start();
+    (void)sched.queueRebuild(/*force*/ true);
+    ASSERT_TRUE(sink.waitForFinishRows(2));
+    sched.stop();
     backend->setProbe({});
 
-    std::set<std::tuple<String, UInt64, UInt64>> seen;
-    bool seen_between_phases = false;
+    std::set<std::tuple<GcRoundKind, String, UInt64, UInt64>> seen;
+    std::set<GcRoundKind> seen_between_phases;
     for (const GcLiveState & s : samples.samples)
     {
         if (!s.attempt_in_flight)
@@ -1359,20 +1367,24 @@ TEST(CASGCLiveState, PhaseNumberCountsInTheListOfRoundPhases)
         const auto row = tableRow("ca", s);
         const UInt64 number = row.at("phase_number").safeGet<UInt64>();
         const UInt64 phases = row.at("phases_in_round").safeGet<UInt64>();
+        const GcRoundKind kind = s.trigger == Rec::Trigger::Rebuild ? GcRoundKind::Rebuild : GcRoundKind::Folding;
         if (s.phase.name.empty())
         {
             EXPECT_EQ(number, 0u);
-            EXPECT_EQ(phases, std::size(kRoundPhases)) << "between phases";
-            seen_between_phases = true;
+            EXPECT_EQ(phases, gcRoundPhases(kind).size()) << "between phases";
+            seen_between_phases.insert(kind);
             continue;
         }
-        EXPECT_EQ(number, gcPhaseNumber(phaseNamed(s.phase.name))) << s.phase.name;
-        EXPECT_EQ(phases, std::size(kRoundPhases)) << s.phase.name;
-        seen.emplace(s.phase.name, number, phases);
+        EXPECT_EQ(number, gcPhaseNumber(phaseNamed(s.phase.name), kind)) << s.phase.name;
+        EXPECT_EQ(phases, gcRoundPhases(kind).size()) << s.phase.name;
+        seen.emplace(kind, s.phase.name, number, phases);
     }
-    EXPECT_TRUE(seen.contains({"ReduceBlobReferences", 10, 18}));
-    EXPECT_TRUE(seen.contains({"WriteFoldSeal", 11, 18}));
-    EXPECT_TRUE(seen_between_phases) << "no request of the round came between two of its phases";
+    EXPECT_TRUE(seen.contains({GcRoundKind::Folding, "ReduceBlobReferences", 10, 19}));
+    EXPECT_TRUE(seen.contains({GcRoundKind::Folding, "WriteFoldSeal", 11, 19}));
+    EXPECT_TRUE(seen.contains({GcRoundKind::Rebuild, "ReplayOwners", 3, 7}));
+    EXPECT_TRUE(seen.contains({GcRoundKind::Rebuild, "WriteFoldSeal", 5, 7}));
+    EXPECT_EQ(seen_between_phases, (std::set<GcRoundKind>{GcRoundKind::Folding, GcRoundKind::Rebuild}))
+        << "no request of a round came between two of its phases";
 }
 
 /// A reader never sees one phase's progress under another phase's name: whenever a total is known `done` is
@@ -1459,7 +1471,7 @@ struct LeaderRecorder : GcLivePublisher
         std::optional<std::chrono::system_clock::time_point> last_progress;
     };
 
-    void phaseStarted(GcPhase) override {}
+    void phaseStarted(GcPhase, GcRoundKind) override {}
     void phaseEnded() noexcept override {}
     void roundNumberKnown(UInt64) noexcept override {}
     void phaseProgress(std::optional<UInt64>, std::optional<UInt64>,
@@ -1668,6 +1680,112 @@ TEST(CASGCLiveState, NoNextTickTimeWhileRunning)
     sched.stop();
 }
 
+namespace
+{
+
+const std::vector<String> kStatisticsCountColumns = {
+    "namespaces_live", "namespaces_creating", "namespaces_removing", "namespaces_stuck_removing", "namespaces_removing_oldest_age_rounds", "namespaces_held",
+    "server_roots_live", "server_roots_fenced", "ref_log_objects", "blobs_condemned", "blobs_condemned_stored_bytes",
+    "blobs_condemned_oldest_age_rounds", "blobs_referenced", "blob_references",
+    "blobs_referenced_payload_bytes", "blob_references_payload_bytes", "manifests_owned", "manifests_owned_stored_bytes",
+    "inline_files", "inline_payload_bytes"};
+
+DB::Cas::FoldStatsHead statisticsHead()
+{
+    DB::Cas::FoldStatsHead head;
+    head.generation = 9;
+    head.round = 20;
+    head.written_at_ms = 1'700'000'123'456;
+    head.gc_id = DB::Cas::hexToU128("00000000000000000000000000000abc");
+    head.server_root_id = "root-of-the-leader";
+    head.namespaces_live = 5;
+    head.blobs_condemned = 0;
+    head.blobs_condemned_stored_bytes = 4096;
+    return head;
+}
+
+}
+
+TEST(CASGCLiveState, StatisticsColumnsAreNullWithoutAHead)
+{
+    const auto row = tableRow("ca", GcLiveState{});
+    EXPECT_TRUE(row.at("statistics_generation").isNull());
+    EXPECT_TRUE(row.at("statistics_time").isNull());
+    EXPECT_EQ(row.at("leader_server_root_id"), DB::Field(""));
+    for (const String & name : kStatisticsCountColumns)
+        EXPECT_TRUE(row.at(name).isNull()) << name;
+}
+
+/// An unknown count is `NULL`, never 0; a known 0 stays 0.
+TEST(CASGCLiveState, StatisticsColumnsFollowTheHead)
+{
+    const DB::Cas::FoldStatsHead head = statisticsHead();
+    GcLiveState state;
+    state.leader_gc_id = DB::Cas::u128ToHex(head.gc_id);
+    const auto row = tableRow("ca", state, head);
+
+    EXPECT_EQ(row.at("statistics_generation"), DB::Field(UInt64{9}));
+    EXPECT_EQ(row.at("statistics_time"), DB::Field(UInt64{1'700'000'123}));
+    EXPECT_EQ(row.at("leader_server_root_id"), DB::Field("root-of-the-leader"));
+    EXPECT_EQ(row.at("namespaces_live"), DB::Field(UInt64{5}));
+    EXPECT_EQ(row.at("blobs_condemned"), DB::Field(UInt64{0}));
+    EXPECT_EQ(row.at("blobs_condemned_stored_bytes"), DB::Field(UInt64{4096}));
+    EXPECT_TRUE(row.at("namespaces_creating").isNull());
+    EXPECT_TRUE(row.at("blobs_referenced").isNull());
+    EXPECT_TRUE(row.at("blobs_condemned_oldest_age_rounds").isNull()) << "no candidate row";
+}
+
+/// The eight pool sums are `Nullable(UInt64)` columns: an unset figure is `NULL`, a known zero is 0.
+TEST(CASGCLiveState, PayloadSumColumnsKeepUnknownApartFromZero)
+{
+    const DB::ColumnsDescription description = DB::StorageSystemCasGc::getColumnsDescription();
+    DB::Cas::FoldStatsHead head = statisticsHead();
+    head.blobs_referenced = 3;
+    head.inline_files = 0;
+    head.manifests_owned_stored_bytes = 77;
+    const auto row = tableRow("ca", GcLiveState{}, head);
+    for (const char * name : {"blobs_referenced", "blob_references", "blobs_referenced_payload_bytes", "blob_references_payload_bytes",
+                              "manifests_owned", "manifests_owned_stored_bytes", "inline_files", "inline_payload_bytes"})
+        EXPECT_EQ(description.get(name).type->getName(), "Nullable(UInt64)") << name;
+    EXPECT_EQ(row.at("blobs_referenced"), DB::Field(UInt64{3}));
+    EXPECT_EQ(row.at("inline_files"), DB::Field(UInt64{0})) << "a known zero";
+    EXPECT_EQ(row.at("manifests_owned_stored_bytes"), DB::Field(UInt64{77}));
+    for (const char * unknown : {"blob_references", "blobs_referenced_payload_bytes", "blob_references_payload_bytes",
+                                 "manifests_owned", "inline_payload_bytes"})
+        EXPECT_TRUE(row.at(unknown).isNull()) << unknown;
+}
+
+/// The oldest condemned blob shows as its age in rounds at the round of the statistics, not as its condemn round.
+TEST(CASGCLiveState, OldestCondemnedBlobShowsItsAgeInRounds)
+{
+    DB::Cas::FoldStatsHead head = statisticsHead();
+    head.oldest_candidate_condemn_round = 17;
+    EXPECT_EQ(tableRow("ca", GcLiveState{}, head).at("blobs_condemned_oldest_age_rounds"), DB::Field(UInt64{3}));
+    head.oldest_candidate_condemn_round = head.round;
+    EXPECT_EQ(tableRow("ca", GcLiveState{}, head).at("blobs_condemned_oldest_age_rounds"), DB::Field(UInt64{0}));
+}
+
+/// The oldest `Removing` namespace shows as its age in rounds at the round of the statistics; unknown stays `NULL`.
+TEST(CASGCLiveState, OldestRemovingNamespaceShowsItsAgeInRounds)
+{
+    DB::Cas::FoldStatsHead head = statisticsHead();
+    EXPECT_TRUE(tableRow("ca", GcLiveState{}, head).at("namespaces_removing_oldest_age_rounds").isNull());
+    head.oldest_removing_round = 14;
+    EXPECT_EQ(tableRow("ca", GcLiveState{}, head).at("namespaces_removing_oldest_age_rounds"), DB::Field(UInt64{6}));
+    head.oldest_removing_round = head.round;
+    EXPECT_EQ(tableRow("ca", GcLiveState{}, head).at("namespaces_removing_oldest_age_rounds"), DB::Field(UInt64{0}));
+}
+
+/// The server root of the leader is shown only when the statistics were written by the leader this server read.
+TEST(CASGCLiveState, LeaderServerRootNeedsTheWriterToBeTheLeader)
+{
+    const DB::Cas::FoldStatsHead head = statisticsHead();
+    GcLiveState other_leader;
+    other_leader.leader_gc_id = DB::Cas::u128ToHex(DB::Cas::hexToU128("00000000000000000000000000000def"));
+    EXPECT_EQ(tableRow("ca", other_leader, head).at("leader_server_root_id"), DB::Field(""));
+    EXPECT_EQ(tableRow("ca", GcLiveState{}, head).at("leader_server_root_id"), DB::Field(""));
+}
+
 /// The column order, and the types the values do not pin.
 TEST(CASGCLiveState, ColumnOrderAndTypes)
 {
@@ -1675,18 +1793,21 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     std::vector<String> names;
     for (const auto & column : description)
         names.push_back(column.name);
-    const std::vector<String> expected = {
+    std::vector<String> expected = {
         "disk_name", "server_root_id", "gc_id", "state", "gc_stopped_since", "is_leader",
-        "last_tick_time", "next_tick_time", "leader_gc_id", "leader_last_progress_time",
+        "last_tick_time", "next_tick_time", "leader_gc_id", "leader_server_root_id", "leader_last_progress_time",
         "gc_round_attempt_id", "gc_round_number", "trigger", "query_id", "round_start_time", "round_elapsed_microseconds",
         "phase_number", "phases_in_round", "phase", "phase_elapsed_microseconds", "phase_work_done", "phase_work_total",
         "phase_metrics", "ProfileEvents",
         "last_round_status", "last_round_end_time", "last_round_duration_microseconds", "last_error_code", "last_error",
-        "last_success_time", "too_few_changes_rounds"};
+        "last_success_time", "too_few_changes_rounds",
+        "statistics_generation", "statistics_time"};
+    expected.insert(expected.end(), kStatisticsCountColumns.begin(), kStatisticsCountColumns.end());
     EXPECT_EQ(names, expected);
 
     EXPECT_EQ(description.get("gc_stopped_since").type->getName(), "Nullable(DateTime)");
     EXPECT_EQ(description.get("server_root_id").type->getName(), "LowCardinality(String)");
+    EXPECT_EQ(description.get("leader_server_root_id").type->getName(), "LowCardinality(String)");
     EXPECT_EQ(description.get("phase_number").type->getName(), "UInt8");
     EXPECT_EQ(description.get("phases_in_round").type->getName(), "UInt8");
     EXPECT_EQ(description.get("last_round_status").type->getName(), "LowCardinality(Nullable(String))");

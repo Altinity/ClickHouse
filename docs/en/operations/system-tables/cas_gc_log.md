@@ -13,8 +13,9 @@ The `system.cas_gc_log` table has the garbage-collection rounds of content-addre
 attempt writes a `RoundStart` row, one `PhaseFinish` row per phase it reached, and a `RoundFinish` row. All rows of
 one attempt share a `gc_round_attempt_id`.
 
-Rounds come from the background GC scheduler (`trigger = 'Scheduled'`) and from
-[`SYSTEM CAS GC RUN`](/sql-reference/statements/system#system-cas-gc-run) (`trigger = 'Manual'`). The round in
+Rounds come from the background GC scheduler (`trigger = 'Scheduled'`), from
+[`SYSTEM CAS GC RUN`](/sql-reference/statements/system#system-cas-gc-run) (`trigger = 'Manual'`), and from the
+baseline rebuild that `SYSTEM CAS GC REBUILD` queues (`trigger = 'Rebuild'`). The round in
 flight is in [`system.cas_gc`](/operations/system-tables/cas_gc).
 
 The table exists when the `cas_gc_log` server setting is set; the shipped `config.xml` sets it. A server whose table
@@ -40,19 +41,19 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 - `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
 - `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
 - `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`.
-- `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of a round, from `1`; see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
+- `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of the round kind, from `1`: the folding round or the rebuild, see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
 - `phase` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The phase a `PhaseFinish` row describes; empty on round rows. See [Phases](#phases).
 - `status` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. See [Statuses](#statuses).
-- `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` or `Cancelled` round; `0` on other rows and on phase rows. Monitor this column rather than `error`.
-- `error` ([String](/sql-reference/data-types/string)) — Why the round failed: the exception message. Empty on phase rows.
+- `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` or `Cancelled` round; `0` on other rows, on phase rows, and on a refusal that did not throw. Monitor this column rather than `error`.
+- `error` ([String](/sql-reference/data-types/string)) — Why the round failed or was refused: the exception message, or the refusal of a rebuild. A rebuild `NotLeader` row says that another GC leader holds the lease. Empty on phase rows.
 - `duration_microseconds` ([UInt64](/sql-reference/data-types/int-uint)) — Duration of the phase or of the round. Phase durations do not sum to the round: the round also does untimed work between phases.
 - `disk_name` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Content-addressed disk the round ran on.
 - `server_root_id` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Server root of the server whose GC scheduler ran the round. Two pools can use the same root id: join with [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) on `disk_name` and `server_root_id`.
 - `gc_id` ([String](/sql-reference/data-types/string)) — Id of the GC scheduler that ran the round.
 - `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — Id of the round attempt. Every row of one attempt carries it, and so do its rows in [`system.cas_log`](/operations/system-tables/cas_log). It exists also for an attempt that never led and for one that never committed.
-- `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — The GC round the attempt works toward; `0` until the attempt holds the GC lease. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed.
+- `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — The GC round the attempt works toward; `0` until the attempt knows it. A folding round knows it once it holds the GC lease; a rebuild, during its `ReplayOwners` phase, after reading the owners. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed.
 - `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read [`system.cas_gc`](/operations/system-tables/cas_gc) or run another round. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
-- `trigger` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `Scheduled` (background tick) or `Manual` (`SYSTEM CAS GC RUN`).
+- `trigger` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`).
 - `blobs_newly_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
 - `blobs_scheduled_for_deletion` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies.
 - `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts.
@@ -79,13 +80,15 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 | `RoundStart` | `Ok` | The attempt started. |
 | `PhaseFinish` | `Ok` | The phase returned. It may have done nothing. |
 | `PhaseFinish` | `Failed` | An exception left the phase. The `RoundFinish` row has the error. |
-| `RoundFinish` | `Ok` | The round led, folded and committed. |
+| `RoundFinish` | `Ok` | The round led, folded and committed, or a rebuild rebuilt `gc/state`. |
 | `RoundFinish` | `NotLeader` | Another server holds the GC lease. |
 | `RoundFinish` | `TooFewChanges` | The round led but did not fold: too few namespaces changed and no row decision was due. |
-| `RoundFinish` | `Failed` | An exception ended the round. `error` says why. The next scheduled round retries a failed fold. These codes clear without intervention: `S3_ERROR`, `NETWORK_ERROR`, `TIMEOUT_EXCEEDED` and `SOCKET_TIMEOUT` (the object storage refused or timed out), `ABORTED` (another GC leader moved the GC state) and `MEMORY_LIMIT_EXCEEDED` (a manual round hit the query's memory limit). Any other code needs a look. |
+| `RoundFinish` | `Failed` | An exception ended the round, or a rebuild refused. `error` always says why. A refusal that throws, such as one over an unreadable fold seal, has its code in `error_code`; any other refusal has `0`. The next scheduled round retries a failed fold. A refused rebuild is not retried: its request is consumed. These codes clear without intervention: `S3_ERROR`, `NETWORK_ERROR`, `TIMEOUT_EXCEEDED` and `SOCKET_TIMEOUT` (the object storage refused or timed out), `ABORTED` (another GC leader moved the GC state) and `MEMORY_LIMIT_EXCEEDED` (a manual round hit the query's memory limit). Any other code needs a look. |
 | `RoundFinish` | `Cancelled` | A stop ended the round: `SYSTEM CAS GC STOP`, a killed or timed-out manual query, or the disk's shutdown. |
 
-A round with deletion suppressed is still `Ok`; see `is_deletion_suppressed`.
+A round with deletion suppressed is still `Ok`; see `is_deletion_suppressed`. A rebuild round that found another
+server holding the GC lease is `NotLeader`. A rebuild round that refused for any other reason, for example because
+`gc/state` was readable again without `FORCE` or changed under the rebuild, is `Failed` with the refusal in `error`.
 
 A round that failed before its commit adopted nothing, and the next round redoes its work. A round that failed after
 its commit has `gc_generation` set. Later rounds redo most of the cleanup it skipped, but not a generation
@@ -117,6 +120,7 @@ round stops after `PlanFold` and `DeleteRemovedNamespaceObjects`, and a round th
 | `ListDeletionIntents` | List one page of `blob-intents/` to find deletion intents without a row. Absent from a round whose deletion is suppressed. | one `LIST` page |
 | `ReduceBlobReferences` | Merge the reference changes per GC shard: condemn blobs, create deletion intents, spare blobs, decide deletes. | run `GET`s and `PUT`s, one `HEAD` per blob to decide, one `PUT` per intent created |
 | `WriteFoldSeal` | Write the new fold seal. | one `PUT` |
+| `WritePoolStatistics` | Write the pool statistics object next to the new fold seal. A failure leaves the statistics unknown and does not fail the round. | one `PUT` |
 | `DeleteScheduledBlobs` | Delete the bodies of blobs whose rows were `pending` in the parent state, then their deletion intents, and write the outcome log. | one `DELETE` per body, batch deletes of intents, one outcome-log `PUT` per shard |
 | `CommitRound` | Prune old generations and replace `gc/state`: the round's commit. | prune `LIST`s and deletes, one compare-and-swap |
 | `ReclaimUnusedGenerations` | Delete generations a moved run left below the retention cursor. | prefix `LIST`s and deletes |
@@ -125,10 +129,20 @@ round stops after `PlanFold` and `DeleteRemovedNamespaceObjects`, and a round th
 | `DeleteRemovedNamespaceObjects` | Delete the objects of removed namespaces, under a 20-second budget. | per page: one `LIST`, a catalog read, batch and exact-token deletes |
 | `DeleteFoldedRefObjects` | Delete ref logs that a durable fold cursor and a snapshot both cover, and superseded snapshots. | validation `GET`s per namespace; per chunk, one batch `DELETE` |
 
+A rebuild round runs `AcquireLease`, `ReconcileNamespaceCatalog`, `ReplayOwners`, `CheckMountLeases`,
+`WriteFoldSeal`, `WritePoolStatistics` and `CommitRound`, in this order. It deletes nothing. A rebuild of an absent
+or undecodable `gc/state` that holds no lease skips `AcquireLease`.
+
+| `phase` | What it does | Main requests |
+|---|---|---|
+| `ReplayOwners` | Read the refs, snapshots and manifests of every namespace and count their blob references into a new baseline. | one `LIST` of the ref prefix; `GET`s of snapshots, ref logs and manifests; run `PUT`s |
+
 ## Phase metrics {#phase-metrics}
 
-A phase row carries every key of its phase in the table below. A phase that throws lacks the keys it had not recorded
-yet. Keys ending in `_microseconds` are durations; keys starting with `is_` are `0` or `1`.
+A phase row carries every key of its phase in the table below, with these exceptions. A phase that throws lacks the
+keys it had not recorded yet. `adopted_seal_generation` is absent when the rebuild adopted no fold seal. A rebuild
+that refuses or throws inside `ReplayOwners` writes only `is_forced`, `is_baseline_absent` and
+`adopted_seal_generation`. Keys ending in `_microseconds` are durations; keys starting with `is_` are `0` or `1`.
 Request counts are in the `ProfileEvents` column of the same row.
 
 `AcquireLease`, `LoadParentRuns`, `GroupRefObjects`, `LoadFoldState` and `CommitRound` have no keys.
@@ -176,7 +190,13 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `ReduceBlobReferences` | `spare_head_reads_inline` | `HEAD`s of spared rows the fold made itself because none was started. All of them at `cas_gc_io_concurrency` 1. |
 | `ReduceBlobReferences` | `spare_head_hinted_at_settle` | Spared rows whose `HEAD` was started only when the fold reached the row, because the look-ahead had not offered it. 0 at `cas_gc_io_concurrency` 1. |
 | `ReduceBlobReferences` | `reduce_wait_microseconds` | Microseconds the GC thread spent waiting for answers from the GC I/O pool: for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure. |
+| `ReduceBlobReferences` | `retirements_matched` | Edges the orphan-manifest sweep retired that were still present. A nonzero value makes the manifest figures of the pool statistics unknown until `SYSTEM CAS GC REBUILD FORCE`. |
 | `WriteFoldSeal` | `seal_bytes` | Size of the new fold seal. |
+| `WritePoolStatistics` | `statistics_bytes` | Size of the statistics object. 0 when it could not be built. |
+| `WritePoolStatistics` | `is_statistics_written` | 1 when the object is at its key after this phase. |
+| `WritePoolStatistics` | `gc_shards_without_counts` | GC shards whose referenced-blob counts are unknown. |
+| `WritePoolStatistics` | `is_blob_sums_known` | 1 when the four blob figures of the fold seal are known. |
+| `WritePoolStatistics` | `is_manifest_sums_known` | 1 when the four manifest figures of the fold seal are known. |
 | `DeleteScheduledBlobs` | `blob_delete_jobs_scheduled` | Blob-delete workers enqueued on the I/O pool. One more worker runs on the round thread, so a shard that needs one worker enqueues none. |
 | `DeleteScheduledBlobs` | `blob_delete_errors` | Rows whose body delete failed in this phase: the rows a request that failed for good left unanswered, and the rows not sent because a delete marker, an internal error, a stop or a refused admission ended the shard's deletes, a worker failed, or the pool refused every worker. A request that got no reply counts all its rows, even those the store deleted. |
 | `DeleteScheduledBlobs` | `delete_chunks` | Conditional blob-delete requests GC sent in this phase, including those that failed and those whose unanswered keys went back to the queue. A retry of a one-key request belongs to the same request. |
@@ -207,6 +227,14 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `DeleteFoldedRefObjects` | `namespaces_skipped` | Namespaces skipped because their catalog row or ref life changed. |
 | `DeleteFoldedRefObjects` | `is_stopped_by_lease_move` | 1 when the GC lease moved and the phase stopped. |
 | `DeleteFoldedRefObjects` | `is_stopped_by_unverified_authority` | 1 when the phase could not confirm it still leads, and stopped. |
+| `ReplayOwners` | `namespaces_read` | Tables whose ref chain the rebuild replayed. |
+| `ReplayOwners` | `gc_shards` | GC shards of the pool. |
+| `ReplayOwners` | `refs_committed` | Committed parts counted. |
+| `ReplayOwners` | `precommits_live` | Unfinished parts counted. |
+| `ReplayOwners` | `blob_references` | References from those parts to blobs. |
+| `ReplayOwners` | `adopted_seal_generation` | Generation of the fold seal the rebuild read holds from. Absent when it read none. |
+| `ReplayOwners` | `is_forced` | 1 when `SYSTEM CAS GC REBUILD` ran with `FORCE`. |
+| `ReplayOwners` | `is_baseline_absent` | 1 when the rebuild found no earlier fold seal and carried no hold forward. |
 
 The `*_reads_ahead`, `*_reads_inline` and `*_wait_microseconds` keys depend on `cas_gc_io_concurrency`: at `1` the
 fold reads ahead nothing. The `*_reads_ahead_used` and `*_reads_inline` keys of one family sum to the reads the fold

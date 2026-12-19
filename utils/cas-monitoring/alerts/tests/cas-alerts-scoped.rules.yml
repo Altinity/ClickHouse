@@ -10,7 +10,7 @@ groups:
           severity: warning
           endpoint: builtin
       - alert: CasGcNoFirstSuccess
-        expr: max(chi_clickhouse_metric_CASGCIsLeader_cas{chi="pool-a"}) == 1 and on() absent(chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{chi="pool-a"})
+        expr: max by (namespace, chi) (chi_clickhouse_metric_CASGCIsLeader_cas{chi="pool-a"}) == 1 unless on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{chi="pool-a"})
         for: 10m
         labels:
           severity: warning

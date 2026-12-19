@@ -171,8 +171,9 @@ not to multipart-capable blob publication.
 - `clickhouse-disks` verbs (all require the disk opened read-only): `fsck`
   (independent reachability audit of refs → manifests → blobs), `cas-inspect`
   (decode one pool object by its raw key to JSON), `cas-gc-dryrun` (preview the
-  next GC round's deletes), `cas-gc-rebuild` (disaster-recovery rebuild of the
-  `gc/state` baseline), `cas-drop-member` (decommission a dead pool member).
+  next GC round's deletes), `cas-drop-member` (decommission a dead pool member).
+- `SYSTEM CAS GC REBUILD [FORCE] <disk>` queues a rebuild of the `gc/state` baseline,
+  which the GC lease holder runs as its next round.
 - `system.cas_log` — one row per CAS protocol event
   (uploads, adopts, promotes, condemns, deletes, mount-slot writes, ...);
   the primary audit trail when investigating pool state.

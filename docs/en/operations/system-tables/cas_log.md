@@ -124,7 +124,6 @@ emitted before their logs start.
 | `NamespaceFoldHold` | GC stopped reading the reference changes of a namespace at one record. |
 | `PrecommitSkip` | GC ignored the record of an unfinished part whose writer is proven gone. |
 | `MountFence` | The GC leader fenced a mount whose lease expired. |
-| `GCStateRebuild` | `SYSTEM CAS GC REBUILD` rebuilt the GC state, or refused or failed to. |
 | `MountClaim` | A server took, or failed to take, its mount slot. |
 | `MountLeaseRenew` | A lease renewal that needed a retry, or ended without the lease. |
 | `MountRemount` | A server tried to take its mount again after losing the lease. |
@@ -167,9 +166,6 @@ writes the same rows again; `gc_round_attempt_id` tells the attempts apart.
 | `ErrorPermanent` | a retry cannot fix the error |
 | `FenceLost` | the mount fence was already lost |
 | `ForgetInProgress` | the disk is being forgotten |
-| `GcLeaseHeld` | another GC leader holds the GC lease |
-| `GcStateHealthy` | the GC state is healthy and `FORCE` was not given |
-| `GcStateInvalid` | the GC state cannot be decoded |
 | `HeldManifestMissing` | a carried hold names a manifest body missing in an earlier round |
 | `HolderEpochDiffers` | the slot holds another writer epoch of this server |
 | `HolderEpochNewer` | the slot holds a newer writer epoch of this server |
@@ -316,12 +312,6 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BuildAbort` | `Ok` |  | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `BuildStart` | `Ok` |  | A part write began. |
 | `ForeignInterferenceDetect` | `Conflict` |  | The server found an object that only another writer in its slot could have made; it fences itself and remounts. |
-| `GCStateRebuild` | `Conflict` | `GcLeaseHeld` | The GC state was not rebuilt because another GC leader holds the lease. |
-| `GCStateRebuild` | `Conflict` |  | The GC state was not rebuilt because another writer changed it during the rebuild. |
-| `GCStateRebuild` | `Failed` | `GcStateInvalid` | The GC state rebuild stopped with an error; the GC state it found cannot be decoded. |
-| `GCStateRebuild` | `Failed` |  | The GC state rebuild stopped with an error or a refusal; no installed state was confirmed. After an `unresolved` error, read [`system.cas_gc`](/operations/system-tables/cas_gc) to see what is installed. |
-| `GCStateRebuild` | `Ok` |  | The GC state was rebuilt from the refs. |
-| `GCStateRebuild` | `Skipped` | `GcStateHealthy` | The GC state was not rebuilt because it is healthy and `FORCE` was not given. |
 | `ManifestActivate` | `Ok` |  | GC accepted, in this attempt, a record that makes a part use the manifest. |
 | `ManifestDelete` | `Failed` |  | A manifest body changed after it was written; manifests are written once, so this is corruption. |
 | `ManifestDelete` | `Ok` |  | GC deleted a manifest body whose part is gone. |

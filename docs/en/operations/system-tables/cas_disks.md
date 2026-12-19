@@ -15,7 +15,7 @@ knows about the disk in memory. Reading the table sends no request to the store 
 that is running, so it answers during a store outage. It can wait while a configuration reload creates a new disk.
 A cache disk over a CAS disk has no row of its own: its pool shows under the CAS disk's name.
 
-In `system.disks` a CAS disk has no capacity of its own. `free_space`, `total_space` and `unreserved_space` read `18446744073709551615` (the largest `UInt64`), which means "unknown", not a size. Do not alert on free space of a CAS disk. Use the bucket's own size.
+In `system.disks` a CAS disk has no capacity of its own. `free_space`, `total_space` and `unreserved_space` read `18446744073709551615` (the largest `UInt64`), which means "unknown", not a size. Do not alert on free space of a CAS disk. Use the pool statistics in [monitoring](/antalya/cas/operations/monitoring#pool-statistics) and the bucket's own size.
 
 The mount slots of the pool, including those of other servers, are in
 [`system.cas_pool_members`](/operations/system-tables/cas_pool_members). What the garbage collector does is in

@@ -37,6 +37,18 @@ tests:
       - eval_time: 1m
         alertname: CasGcRoundRunningTooLong
         exp_alerts: []
+      # the first sample above 900 s is at 2m15s: pending at 4m, firing from 4m15s (`for: 2m`)
+      - eval_time: 4m
+        alertname: CasGcRoundRunningTooLong
+        exp_alerts: []
+      - eval_time: 4m15s
+        alertname: CasGcRoundRunningTooLong
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "A CAS GC round has run over 15 minutes on server-1"
+              description: "The round in flight is stuck in a request or a phase, or the pool is very large. First check: phase and phase_work_done in system.cas_gc, twice a minute apart."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
       - eval_time: 5m
         alertname: CasMountLeaseTrouble
         exp_alerts:
@@ -191,8 +203,43 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: "The last CAS GC round of the leader took over 60 s"
-              description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the GC dashboard."
+              description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the SQL GC dashboard."
               runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
+  - interval: 15s
+    # a stale reporter shows 2 live roots, the newest statistics show 3. Does not fire
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-1"}'
+        values: '2x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-2"}'
+        values: '3x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '6x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasPoolMemberMissing
+        exp_alerts: []
+  - interval: 15s
+    # the newest statistics show 2 live roots while a stale reporter shows 3: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-1"}'
+        values: '3x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-2"}'
+        values: '2x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '6x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasPoolMemberMissing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Fewer than 3 live CAS pool members"
+              description: "The newest GC statistics count fewer than 3 live server roots: a server of the pool lost its lease or stopped. Change 3 to your pool size, writable members only. It stays on after SYSTEM CAS DROP POOL MEMBER, until the pool size or this rule changes. First check: SELECT * FROM system.cas_pool_members."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - interval: 15s
     # an old scan on server 1 found 2 missing blobs, a newer scan on server 2 is clean. Does not fire
     input_series:
@@ -859,7 +906,7 @@ tests:
           - exp_labels: {severity: page, instance: server-1}
             exp_annotations:
               summary: "CAS compare-and-swap on server roots fails on server-1"
-              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
   - interval: 15s
     # two errors 3 minutes apart: does not fire
@@ -889,7 +936,7 @@ tests:
           - exp_labels: {severity: page, instance: server-1}
             exp_annotations:
               summary: "CAS compare-and-swap on server roots fails on server-1"
-              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
       - eval_time: 6m
         alertname: CasServerRootCasErrors
@@ -919,7 +966,7 @@ tests:
           - exp_labels: {severity: page, instance: server-1}
             exp_annotations:
               summary: "CAS compare-and-swap on server roots fails on server-1"
-              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
   - interval: 15s
     # the target was down for 3 min and returns with an old positive value: does not fire
@@ -952,7 +999,7 @@ tests:
           - exp_labels: {severity: ticket, instance: a1}
             exp_annotations:
               summary: "CAS GC is stopped on this server"
-              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC: measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASPoolBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
               runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # GC stopped on one server only (1 to 5 min): CasGcStoppedEverywhere stays silent. The other two stop at 5 min; it is pending at 6 min and fires after 1 min.
@@ -979,7 +1026,7 @@ tests:
           - exp_labels: {severity: page}
             exp_annotations:
               summary: "CAS GC is stopped on every server"
-              description: "Every server reports GC stopped, so no garbage is collected anywhere. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
+              description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
               runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # a failed FSCK run (the counter grows once): CasFsckRunFailed fires, then clears after 10 minutes
@@ -1088,7 +1135,7 @@ tests:
           - exp_labels: {severity: ticket, instance: server-1}
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on server-1"
-              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. Tune the 5% for your store. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
       - eval_time: 12m
         alertname: CasStoreErrorRatioHigh
@@ -1110,7 +1157,7 @@ tests:
           - exp_labels: {severity: ticket, instance: server-1}
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on server-1"
-              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. Tune the 5% for your store. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # healthy traffic with 2 % errors: CasStoreErrorRatioHigh stays silent
@@ -1157,3 +1204,1069 @@ tests:
       - eval_time: 10m
         alertname: CasStoreErrorRatioHigh
         exp_alerts: []
+  - interval: 15s
+    # write-only workload: only the write request and write error series exist (no read or CAS series). 20 % of writes fail: fires
+    input_series:
+      - series: 'ClickHouseProfileEvents_S3WriteRequestsCount{instance="server-1"}'
+        values: '0+100x120'
+      - series: 'ClickHouseProfileEvents_S3WriteRequestsErrors{instance="server-1"}'
+        values: '0+20x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: server-1}
+            exp_annotations:
+              summary: "More than 5% of object-store requests fail or are throttled on server-1"
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. Tune the 5% for your store. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
+  - interval: 15s
+    # write-only workload with 2 % of writes failing: silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_S3WriteRequestsCount{instance="server-1"}'
+        values: '0+100x120'
+      - series: 'ClickHouseProfileEvents_S3WriteRequestsErrors{instance="server-1"}'
+        values: '0+2x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts: []
+  - interval: 15s
+    # blob HEAD misses in cas_requests_total do not lower the ratio: 20 % of reads fail and all of them are HEAD misses: fires
+    input_series:
+      - series: 'ClickHouseProfileEvents_S3ReadRequestsCount{instance="server-1"}'
+        values: '0+100x120'
+      - series: 'ClickHouseProfileEvents_S3ReadRequestsErrors{instance="server-1"}'
+        values: '0+20x120'
+      - series: 'ClickHouseDimensionalMetrics_cas_requests_total{instance="server-1",object="blob",request="head",outcome="miss"}'
+        values: '0+20x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: server-1}
+            exp_annotations:
+              summary: "More than 5% of object-store requests fail or are throttled on server-1"
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. Tune the 5% for your store. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
+  - interval: 15s
+    # statistics are shown, one blob figure has no series for over an hour: fires; before the hour it is pending
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # statistics are shown and all four blob figures have series: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # no statistics at all, so no figure either: silent (an absent pool is the GC rules' business)
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{instance="server-1"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server shows older statistics without the blob figures while the newest generation has them: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation lacks the blob figures while a lagging server still shows them: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-2"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-2"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-2"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas{instance="server-2"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # statistics are shown, one manifest figure has no series for over an hour: fires; before the hour it is pending
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # statistics are shown and all four manifest figures have series: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # no statistics at all, so no figure either: silent (an absent pool is the GC rules' business)
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{instance="server-1"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server shows older statistics without the manifest figures while the newest generation has them: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas{instance="server-1"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation lacks the manifest figures while a lagging server still shows them: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-2"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-2"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-2"}'
+        values: '7x300'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas{instance="server-2"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # garbage 3 GiB against 1 GiB payload and 1000 blobs (share 0.75): pending at 5 hours, fires after 6
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '3221225472x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '1073741824x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Over half of the CAS pool is garbage"
+              description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are starting values: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # garbage 1.5 GiB against 4.5 GiB payload (share 0.25): silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '1610612736x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '4831838208x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # share 0.9 but garbage only 900 MiB, under the 1 GiB floor: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '943718400x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '104857600x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '10x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server at an older generation shows share 0.75 while the newest generation shows 0.25: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '1610612736x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '4831838208x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1000x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-2"}'
+        values: '3221225472x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-2"}'
+        values: '1073741824x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-2"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation shows share 0.75 and a lagging server 0.25: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '3221225472x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '1073741824x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1000x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-2"}'
+        values: '1610612736x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-2"}'
+        values: '4831838208x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-2"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Over half of the CAS pool is garbage"
+              description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are starting values: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # one figure of the share has no series: no value, silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '3221225472x1500'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # oldest candidate waited 121 rounds: pending at 10 minutes, fires after 15
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-1"}'
+        values: '121x120'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "A condemned CAS blob has waited over 120 GC rounds"
+              description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (about 2 hours at the default 60 s interval for scheduled rounds; early wakes and manual rounds count sooner). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # exactly 120 rounds: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-1"}'
+        values: '120x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # no candidate, so the age has no series: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server at an older generation shows age 500 while the newest generation shows 5: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-1"}'
+        values: '5x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-2"}'
+        values: '500x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation shows age 500: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '6x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-1"}'
+        values: '500x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '5x120'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-2"}'
+        values: '5x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "A condemned CAS blob has waited over 120 GC rounds"
+              description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (about 2 hours at the default 60 s interval for scheduled rounds; early wakes and manual rounds count sooner). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # three pauses in 4 minutes, none lasting the 30 s of CasWritesPaused: the repeat rule fires, then clears
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASMountWritePauses{instance="h1"}'
+        values: '0x8 1x8 2x8 3x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasWritesPausedRepeatedly
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: h1}
+            exp_annotations:
+              summary: "CAS writes paused repeatedly on h1"
+              description: "The count of write pauses grew by 3 or more in 10 minutes. A pause is a time when the mount lease has too little time left, and INSERTs into CAS tables fail with code 210 while it lasts. The count grows once per lease deadline that writes were seen paused under: one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts; CasWritesPaused fires on one of 30 s or more. The usual cause is a slow or failing lease renewal. The alert clears once fewer than 3 counts remain in the last 10 minutes. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks. Then the error cells of cas_requests_total for object server_root, request compare_and_swap."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      - eval_time: 25m
+        alertname: CasWritesPausedRepeatedly
+        exp_alerts: []
+  - interval: 15s
+    # two pauses in 10 minutes: silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASMountWritePauses{instance="h1"}'
+        values: '0x8 1x8 2x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasWritesPausedRepeatedly
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: 60 dropped tables, +1 per 15 s: no history before 10 min, pending until 25 min, then fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s1"}'
+        values: '10x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s1"}'
+        values: '60+1x400'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Dropped CAS tables wait faster than GC erases them"
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: a high count that does not grow stays silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s1"}'
+        values: '10x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s1"}'
+        values: '100x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: a bulk drop that GC works off (above 50, falling) stays silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s1"}'
+        values: '10x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s1"}'
+        values: '300-1x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: growing below 50 stays silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s1"}'
+        values: '10x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s1"}'
+        values: '20+0.1x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: only the newest statistics generation counts. A stale reporter shows a growing count, the newest shows 5: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s1"}'
+        values: '10x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s1"}'
+        values: '5x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s2"}'
+        values: '9x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s2"}'
+        values: '60+1x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: the newest generation shows the growth, a stale reporter shows 0: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s1"}'
+        values: '10x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s1"}'
+        values: '60+1x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="s2"}'
+        values: '9x400'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="s2"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Dropped CAS tables wait faster than GC erases them"
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
+  - interval: 15s
+    # CasInsertsRejected: rejected INSERTs fire the rule, which clears 10 minutes after the last one
+    input_series:
+      - series: 'ClickHouseProfileEvents_RejectedInserts{instance="s1"}'
+        values: '0x8 1+1x20 21x100'
+      - series: 'ClickHouseProfileEvents_RejectedInserts{instance="s2"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasInsertsRejected
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: s1}
+            exp_annotations:
+              summary: "INSERTs rejected with TOO_MANY_PARTS on s1"
+              description: "A MergeTree table rejected an INSERT with TOO_MANY_PARTS (code 252), so a client got an error. The counter covers every MergeTree table of the server and five limits: active parts in a partition, parts in all partitions, inactive parts, dead blobs waiting for cleanup, and partitions in one INSERT block. The message names the limit. Many very small INSERTs that merges cannot keep up with are a common cause. The alert stays true for 10 minutes after the last event. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code = 252 AND event_time > now() - INTERVAL 1 HOUR ORDER BY event_time DESC LIMIT 10, then the limit that the message names."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
+      - eval_time: 20m
+        alertname: CasInsertsRejected
+        exp_alerts: []
+  - interval: 15s
+    # CasInsertsRejected: no rejected INSERT, no alert
+    input_series:
+      - series: 'ClickHouseProfileEvents_RejectedInserts{instance="s1"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasInsertsRejected
+        exp_alerts: []
+  - interval: 1m
+    # CasPoolBlobSumsUnknown: only CASPoolBlobsReferenced has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolBlobSumsUnknown: only CASPoolBlobReferences has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolBlobSumsUnknown: only CASPoolBlobsReferencedPayloadBytes has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolBlobSumsUnknown: only CASPoolBlobReferencesPayloadBytes has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobReferences_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolManifestSumsUnknown: only CASPoolManifestsOwned has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolManifestSumsUnknown: only CASPoolManifestsOwnedStoredBytes has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolManifestSumsUnknown: only CASPoolInlineFiles has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 1m
+    # CasPoolManifestSumsUnknown: only CASPoolInlinePayloadBytes has no series: fires after an hour
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '7x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas{instance="server-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolInlineFiles_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: 0 dropped tables for 35 minutes, a bulk drop to 300, then GC works it off (300 to 100 in 10 minutes, then to 0). The count is above 50 and above its value 30 minutes earlier until 50 min, but above its value 10 minutes earlier only until 45 min: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '10x320'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas{instance="server-1"}'
+        values: '0x139 300-5x40 100-2.5x40 0x80'
+    alert_rule_test:
+      - eval_time: 46m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 5m
+    # CasGarbageShareHigh: garbage 2 GiB, payload 1.5 GiB and 4194304 blobs, whose 256-byte headers add 1 GiB: share 0.44, silent. Without the headers the share would be 0.57
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '10x90'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas{instance="server-1"}'
+        values: '2147483648x90'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas{instance="server-1"}'
+        values: '1610612736x90'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas{instance="server-1"}'
+        values: '4194304x90'
+    alert_rule_test:
+      - eval_time: 6h30m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # CasOldestGarbageAgeHigh: two servers at the newest generation show 70 rounds each: silent, the newest figure is not a sum
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '10x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-1"}'
+        values: '70x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '10x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas{instance="server-2"}'
+        values: '70x80'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # CasPoolStatisticsMissing: a leader and no statistics on any server: pending at 20 min, fires after 30
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{instance="server-1"}'
+        values: '1x160'
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{instance="server-2"}'
+        values: '0x160'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasPoolStatisticsMissing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: CasPoolStatisticsMissing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "No server shows CAS pool statistics"
+              description: "A server holds the GC lease, but no server shows pool statistics for 30 minutes, so the other pool-statistics rules and the pool size, garbage and deduplication panels have no data. It sees only statistics absent on every server: a server that keeps an older generation keeps it silent, so also compare statistics_generation across servers. A GC round whose statistics step fails still succeeds, so the GC rules stay silent. First check: statistics_generation and statistics_time in system.cas_gc on the GC leader, then WARNING lines that start with `CAS GC pool statistics:` in its log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-alerts"
+  - interval: 15s
+    # CasPoolStatisticsMissing: a leader and statistics on another server: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{instance="server-1"}'
+        values: '1x160'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '7x160'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: CasPoolStatisticsMissing
+        exp_alerts: []
+  - interval: 15s
+    # CasPoolStatisticsMissing: no leader: silent (the GC rules cover it)
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{instance="server-1"}'
+        values: '0x160'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: CasPoolStatisticsMissing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceRemovalStuck: the newest generation shows 1 stuck namespace: pending at 10 min, fires after 15
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '10x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesStuckRemoving_cas{instance="server-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CasNamespaceRemovalStuck
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: CasNamespaceRemovalStuck
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "A CAS namespace has waited at least 10 rounds without cleanup evidence"
+              description: "The newest pool statistics count a namespace that has stayed Removing for 10 GC rounds or more without its cleanup evidence. Its objects are not reclaimed, and writes to the table are refused. The GC leader logs `CAS GC namespace removal is stuck` every round, starting one planning pass after the count includes it. The remedy depends on the operation that removed it: DROP TABLE, a table rename that moved the data, SYSTEM UNFREEZE or SYSTEM CAS DROP POOL MEMBER. First check: SELECT disk_name, namespaces_stuck_removing, namespaces_removing_oldest_age_rounds FROM system.cas_gc, then that log line on the GC leader."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-waiting"
+  - interval: 15s
+    # CasNamespaceRemovalStuck: a lagging server shows 2, the newest generation shows 0: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '10x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesStuckRemoving_cas{instance="server-1"}'
+        values: '0x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '9x80'
+      - series: 'ClickHouseAsyncMetrics_CASPoolNamespacesStuckRemoving_cas{instance="server-2"}'
+        values: '2x80'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: CasNamespaceRemovalStuck
+        exp_alerts: []
+  - interval: 15s
+    # CasInsertsRejected: one rejected INSERT after a long zero: fires
+    input_series:
+      - series: 'ClickHouseProfileEvents_RejectedInserts{instance="server-1"}'
+        values: '0x40 1x40'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: CasInsertsRejected
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: server-1}
+            exp_annotations:
+              summary: "INSERTs rejected with TOO_MANY_PARTS on server-1"
+              description: "A MergeTree table rejected an INSERT with TOO_MANY_PARTS (code 252), so a client got an error. The counter covers every MergeTree table of the server and five limits: active parts in a partition, parts in all partitions, inactive parts, dead blobs waiting for cleanup, and partitions in one INSERT block. The message names the limit. Many very small INSERTs that merges cannot keep up with are a common cause. The alert stays true for 10 minutes after the last event. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code = 252 AND event_time > now() - INTERVAL 1 HOUR ORDER BY event_time DESC LIMIT 10, then the limit that the message names."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
+  - interval: 15s
+    # CasWritesPaused: the disk is not Live for 45 s on server-1: pending at 2m15s, fires at 2m30s. server-2 pauses writes for 15 s: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASDiskIsLive_cas{instance="server-1"}'
+        values: '1x7 0x3 1x20'
+      - series: 'ClickHouseAsyncMetrics_CASDiskWritesPaused_cas{instance="server-1"}'
+        values: '0x30'
+      - series: 'ClickHouseAsyncMetrics_CASDiskIsLive_cas{instance="server-2"}'
+        values: '1x30'
+      - series: 'ClickHouseAsyncMetrics_CASDiskWritesPaused_cas{instance="server-2"}'
+        values: '0x7 1 0x22'
+    alert_rule_test:
+      - eval_time: 2m15s
+        alertname: CasWritesPaused
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: CasWritesPaused
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "CAS disk cas refuses writes on server-1"
+              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      - eval_time: 4m
+        alertname: CasWritesPaused
+        exp_alerts: []
+  - interval: 15s
+    # CasWritesPaused: writes paused for 45 s while the disk stays Live: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASDiskIsLive_cas{instance="server-1"}'
+        values: '1x30'
+      - series: 'ClickHouseAsyncMetrics_CASDiskWritesPaused_cas{instance="server-1"}'
+        values: '0x7 1x3 0x20'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: CasWritesPaused
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "CAS disk cas refuses writes on server-1"
+              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+  - interval: 15s
+    # CasConnectFailures: 8 failed connects a minute on server-1 fires; 1 a minute on server-2 stays silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASRequestConnectFailureHint{instance="server-1"}'
+        values: '0x8 0+2x20'
+      - series: 'ClickHouseProfileEvents_CASRequestConnectFailureHint{instance="server-2"}'
+        values: '0+0.25x30'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CasConnectFailures
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: CasConnectFailures
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "server-1 cannot connect to the object store"
+              description: "An estimated more than 2 failed connection attempts in a minute: `increase` extrapolates over the window, so 2 observed failures can fire it. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
+  - interval: 15s
+    # CasConnectFailures threshold is an estimate: two failures 15 s apart inside the window extrapolate to 2.67 and fire;
+    # one failure extrapolates to 1.33 and stays silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASRequestConnectFailureHint{instance="server-3"}'
+        values: '10x3 11 12x20'
+      - series: 'ClickHouseProfileEvents_CASRequestConnectFailureHint{instance="server-4"}'
+        values: '10x3 11x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CasConnectFailures
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: CasConnectFailures
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-3}
+            exp_annotations:
+              summary: "server-3 cannot connect to the object store"
+              description: "An estimated more than 2 failed connection attempts in a minute: `increase` extrapolates over the window, so 2 observed failures can fire it. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
+  - interval: 15s
+    # CasRequestGaveUp: one give-up at 5 min on server-1: pending at 5m30s, fires at 6m30s, clears 5 minutes after; a counter that stays at 3 on server-2 is silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASRequestGaveUp{instance="server-1"}'
+        values: '0x19 1x60'
+      - series: 'ClickHouseProfileEvents_CASRequestGaveUp{instance="server-2"}'
+        values: '3x80'
+    alert_rule_test:
+      - eval_time: 5m30s
+        alertname: CasRequestGaveUp
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: CasRequestGaveUp
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "A CAS write gave up without a proven outcome on server-1"
+              description: "A write to the object store ended without a proven outcome: its deadline passed, the mount fence was lost, the attempt limit was reached, or it was refused before sending because the mount lease or the request window had too little time left. Callers are asked to retry later, so a query or background task can fail. The usual cause is a store outage or lease trouble; a heavy insert burst can also trigger it. The alert stays true for 5 minutes after the last event. First check: SELECT event_time, query_id, exception_code, exception FROM system.query_log WHERE exception_code = 210 AND event_time > now() - INTERVAL 10 MINUTE ORDER BY event_time DESC, and SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20. A give-up at a manifest or blob upload writes no cas_log row, and renewal retries are Ok rows with reason AttemptRetried: filter on event_type, not on status. Then the mount lease columns of system.cas_disks (state, last_lease_renewal_error, lease_renewal_attempts) and the error cells of cas_requests_total by object and request."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
+      - eval_time: 11m
+        alertname: CasRequestGaveUp
+        exp_alerts: []
+  - interval: 15s
+    # CasMountsFencedByGC: GC fences a member at 5 min: fires, and clears 5 minutes after the last fence
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASMountsFencedByGC{instance="server-1"}'
+        values: '0x20 1x40'
+      - series: 'ClickHouseProfileEvents_CASMountsFencedByGC{instance="server-2"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasMountsFencedByGC
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CasMountsFencedByGC
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "GC fenced a pool member whose lease expired"
+              description: "GC found a member that missed its lease and fenced it. If the member is one of your servers, it cannot write until it remounts. A member that is not a current server (an autoscaled or throw-away replica, a renamed server) needs no repair, but a pool that collects such members slows GC: see docs/en/antalya/cas/operations/troubleshooting.md#many-departed-members. For a pool of throw-away replicas, lower the severity of this rule. First check: MountFence rows in system.cas_log (server_root_id is the fenced member, reason is HolderObservedDead) and the state of that server. The alert stays true for 5 minutes after the last event."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
+      - eval_time: 11m
+        alertname: CasMountsFencedByGC
+        exp_alerts: []
+  - interval: 15s
+    # CasRefAppendStuck: a wedged namespace on server-1, a needs-recovery event on server-2: both fire; server-3 has neither: silent
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASNamespacesWedged_cas{instance="server-1"}'
+        values: '0x8 1x30'
+      - series: 'ClickHouseProfileEvents_CASRefNeedsRecovery{instance="server-2"}'
+        values: '0x8 1x30'
+      - series: 'ClickHouseProfileEvents_CASRefAppendWedged{instance="server-3"}'
+        values: '0x40'
+      - series: 'ClickHouseAsyncMetrics_CASNamespacesWedged_cas{instance="server-3"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CasRefAppendStuck
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CasRefAppendStuck
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "Ref-log append wedged or needs recovery on server-1"
+              description: "A table's ref log cannot be appended or needs recovery. Writes to that table are blocked. First check: namespaces_wedged in system.cas_disks, and NEEDS RECOVERY in the server log: a table that needs recovery refuses writes while namespaces_wedged is 0. The two counter conditions stay true for 10 minutes after the last event, so the alert can clear while a table still needs recovery."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#cas-commit-errors"
+          - exp_labels: {severity: page, instance: server-2}
+            exp_annotations:
+              summary: "Ref-log append wedged or needs recovery on server-2"
+              description: "A table's ref log cannot be appended or needs recovery. Writes to that table are blocked. First check: namespaces_wedged in system.cas_disks, and NEEDS RECOVERY in the server log: a table that needs recovery refuses writes while namespaces_wedged is 0. The two counter conditions stay true for 10 minutes after the last event, so the alert can clear while a table still needs recovery."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#cas-commit-errors"
+  - interval: 15s
+    # CasRefAppendStuck: a wedged append counted on server-1: fires
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASRefAppendWedged{instance="server-1"}'
+        values: '0x8 1x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasRefAppendStuck
+        exp_alerts:
+          - exp_labels: {severity: page, instance: server-1}
+            exp_annotations:
+              summary: "Ref-log append wedged or needs recovery on server-1"
+              description: "A table's ref log cannot be appended or needs recovery. Writes to that table are blocked. First check: namespaces_wedged in system.cas_disks, and NEEDS RECOVERY in the server log: a table that needs recovery refuses writes while namespaces_wedged is 0. The two counter conditions stay true for 10 minutes after the last event, so the alert can clear while a table still needs recovery."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#cas-commit-errors"
+  - interval: 15s
+    # CasServerDown: a target of job clickhouse is down for 45 s: pending at 15 s, fires at 30 s. A down target of another job is ignored
+    input_series:
+      - series: 'up{job="clickhouse",instance="server-1"}'
+        values: '0x3 1x10'
+      - series: 'up{job="node",instance="server-1"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: CasServerDown
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: CasServerDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: clickhouse, instance: server-1}
+            exp_annotations:
+              summary: "server-1 is not scraped"
+              description: "Prometheus cannot scrape this server: it is down, restarting or unreachable. First check: is the process or pod running. A server that runs but waits for its old mount lease after a hard kill is not scraped until the wait ends: its log says `Attempting to mount content-addressed server root`, and after it returns `system.cas_log` has `MountClaim` rows with status `Deferred` and reason `HolderMaybeAlive`. The wait is described under bad state C."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
+      - eval_time: 2m
+        alertname: CasServerDown
+        exp_alerts: []
+  - interval: 15s
+    # CasGcSuccessStale: the leader succeeded 10 s ago, a former leader shows 500 s: silent. Then every age is over 120 s: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas{instance="server-1"}'
+        values: '10x8 130x8'
+      - series: 'ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas{instance="server-2"}'
+        values: '500x16'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CasGcSuccessStale
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CasGcSuccessStale
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "No good CAS GC round for over 2 minutes"
+              description: "No server finished a good GC round recently. The age is the freshest over all servers: aggregate with `min`, because a former leader's own age keeps growing. A good round that takes over 60 s also fires it for a while, because the age counts from the end of the previous good round. First check: state in system.cas_gc (Stopped: SYSTEM CAS GC STOP, found in system.query_log, or an exited scheduler), then last_error for failed rounds and the Failed and cancelled rounds table on the SQL GC dashboard. Garbage counters do not advance while GC is stopped: measure with SYSTEM CAS FSCK. A missing scrape of the leader can fire it from a former leader's age: check CasServerDown first."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"

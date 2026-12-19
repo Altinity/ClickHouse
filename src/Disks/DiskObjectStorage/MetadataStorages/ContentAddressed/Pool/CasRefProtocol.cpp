@@ -962,8 +962,14 @@ RefChainWalk walkRefChain(CasOperation & op, const Layout & layout, const Namesp
             if (!hinted_from)
                 hinted_from = from;
         }
+        if (origin.fixed_end && *origin.fixed_end < id)
+            return fail("the chain passed " + render(*origin.fixed_end) + ", the key read absent before the walk, at "
+                + render(id));
+        const bool at_fixed_end = origin.fixed_end && id == *origin.fixed_end;
         const String key = layout.refLogKey(life, id);
-        const std::optional<Object> got = reader ? reader->take(key) : op.read(key, Retry::standard());
+        std::optional<Object> got;
+        if (!at_fixed_end)
+            got = reader ? reader->take(key) : op.read(key, Retry::standard());
         if (hinted_from && !(id < *hinted_from))
             hinted_from = RefTxnId{id.writer_epoch, id.ref_sequence + 1};
 
@@ -973,6 +979,9 @@ RefChainWalk walkRefChain(CasOperation & op, const Layout & layout, const Namesp
             if (origin.old_frontier && !(*origin.old_frontier < id))
                 return fail("log " + render(id) + " is absent at or below the checkpoint frontier "
                     + render(*origin.old_frontier));
+            if (origin.fixed_end && !at_fixed_end)
+                return fail("log " + render(id) + " is absent below " + render(*origin.fixed_end)
+                    + ", the key read absent before the walk");
             return confirm_end(RefChainEnd::AbsentKey);
         }
 
@@ -1222,7 +1231,8 @@ std::optional<RecoveredRefTable> recoverRefTableDetailedFromAuthority(
 
 BoundedRefRecovery recoverRefTableDetailedFromAuthorityBounded(
     CasOperation & op, const Layout & layout, const std::optional<CatalogEntry> & catalog_entry,
-    const std::optional<CkptSample> & ckpt, KeyReader * reader, const std::function<bool()> & may_read_next)
+    const std::optional<CkptSample> & ckpt, KeyReader * reader, const std::function<bool()> & may_read_next,
+    const std::optional<RefTxnId> & fixed_end)
 {
     /// The frozen catalog row and `_ckpt` sample supplied by the caller ground the walk; this function
     /// must not re-read the catalog, or enumerate the stream, because that would splice unrelated
@@ -1279,7 +1289,8 @@ BoundedRefRecovery recoverRefTableDetailedFromAuthorityBounded(
             .open_transition = std::nullopt,
             .ckpt_token = ckpt->etag,
             .confirm_base_after_end = true,
-            .old_frontier = grounding.committed_through}, apply, reader);
+            .old_frontier = grounding.committed_through,
+            .fixed_end = fixed_end}, apply, reader);
     }
     catch (const Exception & e)
     {
