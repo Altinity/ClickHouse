@@ -227,7 +227,7 @@
  "panels": [
   {
    "type": "row",
-   "title": "Right now: is the pool healthy? (red or orange = look at the dashboards below)",
+   "title": "Right now: is the pool healthy? (red or orange = look below)",
    "collapsed": false,
    "panels": [],
    "gridPos": {

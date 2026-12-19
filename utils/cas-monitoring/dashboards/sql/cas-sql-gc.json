@@ -63,15 +63,15 @@
    },
    {
     "name": "cluster",
-    "label": "Cluster",
+    "label": "Cluster (all CAS servers)",
     "type": "query",
     "datasource": {
      "type": "vertamedia-clickhouse-datasource",
      "uid": "${ds}"
     },
-    "query": "SELECT DISTINCT cluster FROM system.clusters ORDER BY cluster",
+    "query": "SELECT cluster FROM system.clusters GROUP BY cluster ORDER BY count() DESC, cluster",
     "refresh": 2,
-    "sort": 1,
+    "sort": 0,
     "includeAll": false,
     "multi": false,
     "current": {},
