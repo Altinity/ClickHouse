@@ -391,6 +391,9 @@ void Session::authenticate(const Credentials & credentials_, const Poco::Net::So
         user_id = auth_result.user_id;
         user_authenticated_with = auth_result.authentication_data;
         settings_from_auth_server = auth_result.settings;
+        session_roles_and_profiles = auth_result.session_roles_and_profiles.empty()
+            ? nullptr
+            : std::make_shared<const SessionRolesAndProfiles>(std::move(auth_result.session_roles_and_profiles));
 
         LOG_DEBUG(log, "{} Authenticated with global context as user {}",
                 toString(auth_id), toString(*user_id));
@@ -603,7 +606,7 @@ ContextMutablePtr Session::makeSessionContext()
     prepared_client_info.reset();
 
     /// Set user information for the new context: current profiles, roles, access rights.
-    new_session_context->setUser(*user_id, external_roles);
+    new_session_context->setUser(*user_id, external_roles, session_roles_and_profiles);
 
     /// Session context is ready.
     session_context = new_session_context;
@@ -651,6 +654,22 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
     });
 
     auto new_session_context = new_named_session->context;
+
+    /// A reused session keeps the roles and profiles given to the session that created it,
+    /// so it must not be reused with other ones, e.g. by a token of the same user with other groups.
+    if (!new_named_session_created && new_session_context->getUserID() == user_id)
+    {
+        auto created_with = new_session_context->getSessionRolesAndProfiles();
+        bool same = created_with && session_roles_and_profiles ? (*created_with == *session_roles_and_profiles)
+                                                                : (created_with == session_roles_and_profiles);
+        if (!same)
+        {
+            new_named_session->release();
+            throw Exception(ErrorCodes::ACCESS_DENIED,
+                "Session {} was created with other roles or settings profiles given by the authentication", session_name_);
+        }
+    }
+
     new_session_context->makeSessionContext();
 
     /// Copy prepared client info to the session context, no matter it's been just created or not.
@@ -666,8 +685,11 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
     if (!access->tryGetUser())
     {
         const UUID session_user_id = new_session_context->getUserID().value_or(*user_id);
-        /// External roles belong to the credential, so the user switched to by `EXECUTE AS` does not get them.
-        new_session_context->setUser(session_user_id, session_user_id == *user_id ? external_roles : std::vector<UUID>{});
+        /// External roles, session roles and profiles belong to the credential, so the user switched to by `EXECUTE AS` does not get them.
+        if (session_user_id == *user_id)
+            new_session_context->setUser(session_user_id, external_roles, session_roles_and_profiles);
+        else
+            new_session_context->setUser(session_user_id);
         max_sessions_for_user = new_session_context->getSettingsRef()[Setting::max_sessions_for_user];
     }
     else
@@ -824,8 +846,11 @@ ContextMutablePtr Session::makeQueryContextImpl(const ClientInfo * client_info_t
     if (user_id && !query_context->getAccess()->tryGetUser())
     {
         const UUID context_user_id = session_context ? session_context->getUserID().value_or(*user_id) : *user_id;
-        /// External roles belong to the credential, so the user switched to by `EXECUTE AS` does not get them.
-        query_context->setUser(context_user_id, context_user_id == *user_id ? effective_external_roles : std::vector<UUID>{});
+        /// External roles, session roles and profiles belong to the credential, so the user switched to by `EXECUTE AS` does not get them.
+        if (context_user_id == *user_id)
+            query_context->setUser(context_user_id, effective_external_roles, session_roles_and_profiles);
+        else
+            query_context->setUser(context_user_id);
     }
 
     if (apply_initiator_roles && user_id)
