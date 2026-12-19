@@ -386,7 +386,7 @@ All of them describe the last adopted fold and are written by the GC leader.
 | Metric | Counts | Absent when |
 |---|---|---|
 | `CASPoolNamespacesLive`, `CASPoolNamespacesCreating`, `CASPoolNamespacesRemoving` | Namespaces in the catalog by state | No statistics |
-| `CASPoolNamespacesStuckRemoving` | Namespaces in `Removing` for at least `gc_stuck_removal_rounds` rounds | No statistics |
+| `CASPoolNamespacesStuckRemoving` | Namespaces in `Removing` for at least `gc_stuck_removal_rounds` rounds without cleanup evidence | No statistics |
 | `CASPoolNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest namespace in `Removing` was dropped. See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No statistics, no namespace in `Removing`, or its drop round is unknown |
 | `CASPoolNamespacesHeld` | Namespaces whose reference log the fold did not read to its end | No statistics |
 | `CASPoolServerRootsLive`, `CASPoolServerRootsFenced` | Server roots GC counts as live, and server roots it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | No statistics |

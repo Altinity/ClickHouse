@@ -23,7 +23,7 @@ Each completed scenario appends one line to `results/<id>.jsonl`. The table show
 
 ## What the runner checks
 
-Three servers share Keeper and a CAS disk backed by RustFS through an HTTP proxy. Prometheus scrapes and evaluates every 5 seconds. The shipped file is mounted read-only and all `for` durations apply. The test disk uses a 20-second `cas_request_window_ms` to bound retries. The GC interval and mount lease keep their defaults.
+Three servers share Keeper and a CAS disk backed by RustFS through an HTTP proxy. Prometheus scrapes every 5 seconds and evaluates the rule groups every 15 seconds (their own `interval`). The shipped file is mounted read-only and all `for` durations apply. Timings of earlier runs were measured before the groups set `interval: 15s`, when evaluation ran every 5 seconds. The test disk uses a 20-second `cas_request_window_ms` to bound retries. The GC interval and mount lease keep their defaults.
 
 Each scenario gets new data volumes and a new Prometheus database. This keeps errors in a 10-minute window from affecting the next test. The runner waits for three scrape targets, three live disks and no firing alerts. A small insert gives GC data to process. The runner waits for one leader and two minutes of scrape history for the `offset` expressions. Only `CasGcNoFirstSuccess` starts before the first round, while the disks are healthy and an election is due.
 
