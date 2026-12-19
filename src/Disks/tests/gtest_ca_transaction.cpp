@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <set>
 
 
 namespace DB::ContentAddressedSetting
@@ -30,6 +31,7 @@ extern const int CAS_OWNERSHIP_CONFLICT;
 extern const int NO_REPLICA_HAS_PART;
 extern const int LOGICAL_ERROR;
 extern const int CORRUPTED_DATA;
+extern const int NETWORK_ERROR;
 }
 
 /// [TXN-ONE-PIPELINE] CA publish-at-commit lock-scope tests.
@@ -2085,3 +2087,158 @@ TEST(CASTransactionStagedCopiesDeathTest, ABlobEntryWithNoUploadAndNoSourceAbort
     }, "has neither a pending upload nor a copy source");
 }
 #endif
+
+/// ---- Removing a nested directory of a part drops what this transaction staged under it ----
+
+namespace
+{
+
+/// The paths the committed part `ref` of the liveness table lists; empty when the part is absent.
+std::set<std::string> committedPaths(DB::ContentAddressedMetadataStorage & storage, const std::string & ref)
+{
+    std::set<std::string> paths;
+    const auto view = storage.partAccess()->getView({storage.liveNamespace(kLivenessUuid), ref}, DB::Cas::Freshness::ForceFresh);
+    if (view)
+        for (const auto & entry : view->manifest()->entries)
+            paths.insert(entry.path);
+    return paths;
+}
+
+}
+
+/// Merged temporary projection parts are discarded inside the parent part's transaction, with or without a trailing slash.
+TEST(CASTransactionNestedRemove, DropsStagedEntriesOfTemporaryProjections)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_120_120_0_2/";
+
+    auto tx = storage->createTransaction();
+    for (const std::string name : {"a.bin", "p_1.tmp_proj/x.bin", "p_2.tmp_proj/x.bin", "p.proj/x.bin"})
+        writeFileTx(*tx, part + name, "bytes of " + name);
+    tx->removeRecursive(part + "p_1.tmp_proj/", {});
+    tx->removeRecursive(part + "p_2.tmp_proj", {});
+    tx->moveDirectory(table + "tmp_mut_all_120_120_0_2", table + "all_120_120_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_120_120_0_2"), (std::set<std::string>{"a.bin", "p.proj/x.bin"}));
+}
+
+/// A discarded entry borrowed from another part no longer needs that part: the commit confirms nothing and succeeds
+/// after the source is dropped.
+TEST(CASTransactionNestedRemove, DropsBorrowedEntry)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_122_122_0_2/";
+    commitPartTx(*storage, table, "all_121_121_0", {{"p.proj/x.bin", "a projection column of the source"}});
+    ConfirmCounter counter(storage->store());
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "the part's own file");
+    tx->createHardLink(table + "all_121_121_0/p.proj/x.bin", part + "p_1.tmp_proj/x.bin");
+    tx->removeRecursive(part + "p_1.tmp_proj", {});
+    dropPartTx(*storage, table + "all_121_121_0");
+    tx->moveDirectory(table + "tmp_mut_all_122_122_0_2", table + "all_122_122_0_2");
+    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+
+    EXPECT_EQ(counter.calls, 0u);
+    EXPECT_EQ(committedPaths(*storage, "all_122_122_0_2"), (std::set<std::string>{"a.bin"}));
+}
+
+/// Entries of the committed base under the removed directory stay: only staged entries are this transaction's to drop.
+TEST(CASTransactionNestedRemove, KeepsCommittedBaseEntries)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_123_123_0", {{"a.bin", "a"}, {"p.proj/x.bin", "x"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_123_123_0/b.bin", "b");
+    tx->removeRecursive(table + "all_123_123_0/p.proj/", {});
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_123_123_0"), (std::set<std::string>{"a.bin", "b.bin", "p.proj/x.bin"}));
+}
+
+/// A directory holding both base and staged entries loses only the staged ones.
+TEST(CASTransactionNestedRemove, StagedOverBase)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_124_124_0", {{"a.bin", "a"}, {"d/x.bin", "x"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_124_124_0/d/y.bin", "y");
+    writeFileTx(*tx, table + "all_124_124_0/b.bin", "b");
+    tx->removeRecursive(table + "all_124_124_0/d/", {});
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_124_124_0"), (std::set<std::string>{"a.bin", "b.bin", "d/x.bin"}));
+}
+
+/// The discard needs no store access, so it proceeds while the mount refuses every operation that does.
+TEST(CASTransactionNestedRemove, WorksWhileAdmissionRefuses)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_125_125_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "p_1.tmp_proj/x.bin", "x");
+    storage->store()->setLifecycleForTest(DB::Cas::PoolLifecycle::TransientNotLive);
+    EXPECT_NO_THROW(tx->removeRecursive(part + "p_1.tmp_proj", {}));
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR,
+        [&] { tx->removeRecursive(table + "all_999_999_0", {}); });
+    storage->store()->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    tx->moveDirectory(table + "tmp_mut_all_125_125_0_2", table + "all_125_125_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_125_125_0_2"), (std::set<std::string>{"a.bin"}));
+}
+
+/// A committed or failed transaction has no staging left to discard; the call neither throws nor changes a part.
+TEST(CASTransactionNestedRemove, NoOpOnFinishedTransaction)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    {
+        auto tx = storage->createTransaction();
+        writeFileTx(*tx, table + "tmp_insert_all_126_126_0/a.bin", "a");
+        writeFileTx(*tx, table + "tmp_insert_all_126_126_0/p_1.tmp_proj/x.bin", "x");
+        tx->moveDirectory(table + "tmp_insert_all_126_126_0", table + "all_126_126_0");
+        tx->commit(DB::NoCommitOptions{});
+        EXPECT_NO_THROW(tx->removeRecursive(table + "all_126_126_0/p_1.tmp_proj", {}));
+        EXPECT_EQ(committedPaths(*storage, "all_126_126_0"), (std::set<std::string>{"a.bin", "p_1.tmp_proj/x.bin"}));
+    }
+    {
+        commitPartTx(*storage, table, "all_127_127_0", {{"data.bin", "a source dropped before the commit"}});
+        auto tx = storage->createTransaction();
+        tx->createHardLink(table + "all_127_127_0/data.bin", table + "tmp_clone_all_128_128_0/data.bin");
+        writeFileTx(*tx, table + "tmp_clone_all_128_128_0/p_1.tmp_proj/x.bin", "x");
+        dropPartTx(*storage, table + "all_127_127_0");
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { tx->commit(DB::NoCommitOptions{}); });
+        EXPECT_NO_THROW(tx->removeRecursive(table + "tmp_clone_all_128_128_0/p_1.tmp_proj", {}));
+        EXPECT_FALSE(storage->existsDirectory(table + "tmp_clone_all_128_128_0"));
+    }
+}
+
+/// Staging is private to its transaction: removing the same directory through another transaction leaves it published.
+TEST(CASTransactionNestedRemove, OtherTransactionDoesNotSeeStaging)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_129_129_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "p_1.tmp_proj/x.bin", "x");
+    auto other = storage->createTransaction();
+    other->removeRecursive(part + "p_1.tmp_proj", {});
+    other->commit(DB::NoCommitOptions{});
+    tx->moveDirectory(table + "tmp_mut_all_129_129_0_2", table + "all_129_129_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_129_129_0_2"), (std::set<std::string>{"a.bin", "p_1.tmp_proj/x.bin"}));
+}

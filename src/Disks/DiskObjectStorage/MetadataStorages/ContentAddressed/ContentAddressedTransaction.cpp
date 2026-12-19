@@ -359,6 +359,16 @@ void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string
     st.staged_payloads_by_path.erase(path);
 }
 
+void ContentAddressedTransaction::eraseStagedEntriesUnder(PartStaging & st, const std::string & dir_prefix)
+{
+    std::vector<std::string> paths;
+    for (const auto & entry : st.entries)
+        if (entry.path.starts_with(dir_prefix))
+            paths.push_back(entry.path);
+    for (const auto & path : paths)
+        eraseEntry(st, path);
+}
+
 void ContentAddressedTransaction::rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path)
 {
     auto staged_payload = findStagedPayload(st, entry.path);
@@ -1411,6 +1421,26 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     /// Removal = pointer-unlink + deferred GC: only refs and verbatim files go; the shared
     /// blobs/trees are reclaimed by Cas::Gc once unreachable. The predicate gates backing-object
     /// deletion, which CA always defers, so it is intentionally ignored here.
+
+    /// Dropping this transaction's staged entries under a part's subdirectory touches no store, so it runs before the
+    /// admission gate. The part's `has_finalized_file_write` stays set: the transaction did finalize a write for it.
+    if (!committed && !failed)
+    {
+        if (auto r = routeOf(path); r && !r->ref.empty() && !r->file.empty())
+        {
+            if (auto * st = findStaging(*r))
+            {
+                std::string dir_prefix = r->file;
+                while (!dir_prefix.empty() && dir_prefix.back() == '/')
+                    dir_prefix.pop_back();
+                if (!dir_prefix.empty())
+                {
+                    eraseStagedEntriesUnder(*st, dir_prefix + "/");
+                    return;
+                }
+            }
+        }
+    }
 
     /// Remove gate (rev.7 §1): a Vanished disk answers no-op success (nothing to remove), so a
     /// vanished-disk table's DROP -- which reaches here via `removeSharedRecursive` -- completes; a
