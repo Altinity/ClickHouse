@@ -986,7 +986,7 @@
      "intervalFactor": 1,
      "interval": "",
      "round": "0s",
-     "extrapolate": true,
+     "extrapolate": false,
      "skip_comments": true,
      "add_metadata": false,
      "contextWindowSize": "10",
