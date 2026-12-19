@@ -181,7 +181,7 @@ OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
     "azure": " --azure-blob-storage --no-random-settings --no-random-merge-tree-settings",  # azurite is slow, with randomization it can be super slow
     "parallel": "--no-sequential",
     "sequential": "--no-parallel",
-    "amd_tsan": " --timeout 1200",  # NOTE (strtgbb): tsan is slow, increase the timeout to avoid timeout errors
+    "amd_tsan": " --timeout 1200 --skip 06069_backup_async_partition_subquery_after_http_request",  # NOTE (strtgbb): tsan is slow, increase the timeout to avoid timeout errors. NOTE (carlosfelipeor): 06069 triggers a TSan data race (STID 4084-33cb) that aborts the server; remove the skip once ClickHouse#140567 is backported
     "amd_debug": " --timeout 1200", # NOTE (carlosfelipeor): debug jobs hit network-latency tails on Altinity infra
     "arm_binary": " --timeout 1200", # NOTE (carlosfelipeor): binary jobs hit network-latency tails on Altinity infra
     "amd_binary": " --timeout 1200", # NOTE (carlosfelipeor): binary jobs hit network-latency tails on Altinity infra
