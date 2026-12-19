@@ -1183,12 +1183,14 @@ inline bool runRoundsUntilAbsent(
     return blobAbsent(backend, layout, hash);
 }
 
-/// The CURRENT condemned entries for `shard`, read from the adopted fold seal's `blob_target_runs`
-///: the round no longer writes a separate retired-list object — condemned
-/// entries RIDE the source-edge run as `RunMarker::Condemned` sentinel rows at the zero-sentinel key. This reads
-/// the seal at (snap_generation, snap_attempt), opens every run for `shard`, and reconstructs the
-/// `RetiredEntry` shape (hash from the run key, the rest from the decoded `CondemnedRow`). Empty when
-/// gc/state / the seal / the runs are absent. Used by ack-floor tests to assert pending/condemn state.
+/// Returns the condemned blob entries for `shard` from the runs referenced by the fold seal selected by `<pool-prefix>/gc/state`.
+/// Condemned entries ride the source-edge run as `RunMarker::Condemned` rows at the zero-sentinel key
+/// (`source_id = 0`). The helper reads the seal at (snap_generation, snap_attempt), opens each of its
+/// `blob_target_runs` for `shard`, and builds a `RetiredEntry` with kind `Blob` from each `Condemned`
+/// record (ref, token, size, condemn_round, delete_pending, standing). The result is empty when
+/// `<pool-prefix>/gc/state` is absent, `snap_generation` is `0`, the seal is absent, or no run for `shard`
+/// contains a `Condemned` row. The helper throws `CORRUPTED_DATA` if a matching run named by the seal is
+/// absent. GC tests use the entries to assert pending and condemned state.
 inline std::vector<DB::Cas::RetiredEntry> currentRetiredSet(
     DB::Cas::Backend & backend, const DB::Cas::Layout & layout, uint64_t shard)
 {

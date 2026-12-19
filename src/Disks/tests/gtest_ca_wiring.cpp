@@ -2269,14 +2269,10 @@ public:
     }
 };
 
-/// True for a per-part manifest BODY object (<...>/cas/manifests/<namespace...>/<epoch-seq>/<NNNNNN>.zst)
-/// — the FIRST durable object `publishStaging` writes for a part (via `PartWriteTxn::stageManifest`). Since Task B
-/// (chaos-tolerance-report) that write rides the CAS request controller: a transient fault is retried
-/// (budgeted attempts + resolve-before-reissue), so an injected fault must be PERSISTENT to fail the
-/// publish — the controller exhausts its budget and `stageManifest` throws ABORTED out of `publishStaging`.
-/// Exactly one body per part (retries re-PUT the same per-part key), so counting FIRST attempts isolates
-/// part publishes one-for-one. Ref-log txns (`cas/ns/stream/.../_log/...`), tree blobs (`blobs/`), GC state
-/// (`gc/`) and verbatim files are excluded.
+/// True for a per-part manifest BODY object (<...>/cas/manifests/<namespace...>/<epoch-seq>/<NNNNNN>.zst).
+/// The fixture uses this predicate to recognize the per-part manifest bodies written through
+/// `PartWriteTxn::stageManifest`. A path matches if it contains `/cas/manifests/` and ends with the
+/// registered `PartManifest` suffix. Each matching `writeObject` call matches again on reissue.
 ///
 /// The suffix is taken from `storedSuffix(FormatId::PartManifest)` (the registered v3 stored suffix, now
 /// `.zst`) rather than hard-coded: codecs-v3 phase-3 made the part manifest an Always-compressed text
@@ -2314,10 +2310,9 @@ TEST(CASWiringWrite, PartialCommitRollsBackPublishedParts)
     auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
         faulty, "pool", "srv1", "", nullptr, settings);
     storage->startup();
-    /// The manifest-body PUT rides the CAS request controller, whose inter-attempt backoff would
-    /// otherwise serve the REAL capped-exponential sleeps (~56s at the default budget) while the
-    /// persistent injected fault exhausts the whole attempt budget. Neutralize only the sleeps — the
-    /// retry/exhaustion/rollback semantics under test are unchanged.
+    /// The manifest-body PUT rides the CAS request engine. `CORRUPTED_DATA` is a deterministic local
+    /// failure (`isDeterministicLocalFailure`), so the engine rethrows it on the failing attempt, before any
+    /// retry pause. The no-op sleep keeps the test fast if a retry ever happens.
     storage->store()->setCasRetrySleepForTest([](uint64_t) {});
 
     /// Two parts in ONE transaction, published sequentially at commit (the staging map orders all_1_1_0
@@ -2327,17 +2322,12 @@ TEST(CASWiringWrite, PartialCommitRollsBackPublishedParts)
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "content-A");
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_2_2_0/data.bin", "content-B");
 
-    /// Fail the SECOND part's manifest-body write (all_2_2_0's stageManifest) — by then all_1_1_0 has
-    /// fully published (its manifest body + blob + promoted ref). A pre-B122 commit() would leave
-    /// all_1_1_0 durably visible: a partial commit. PERSISTENT (`>= 2`, not one-shot): the manifest
-    /// body PUT rides the CAS request controller (Task B), which absorbs a transient fault by design —
-    /// only a fault that outlasts the whole attempt budget fails the publish (as ABORTED).
-    /// CORRUPTED_DATA (not LOGICAL_ERROR): `handle_error_code` (Exception.cpp) aborts the whole
-    /// process for LOGICAL_ERROR under debug/sanitizer builds, since that code means "an internal
-    /// invariant broke" there -- but this is a simulated BACKEND write failure, not an invariant
-    /// violation, so it must stay a catchable exception. CORRUPTED_DATA keeps the exact same
-    /// `isDeterministicLocalFailure` classification LOGICAL_ERROR had (CasRequestControl.cpp), so the
-    /// controller's retry/exhaustion behavior under test is unchanged.
+    /// The fixture stages two parts in publish order. The hook throws before opening the buffer on the second
+    /// and every later matching write, including reissues. If the second publish fails after the first succeeds,
+    /// `commit` compensates by dropping the first part's newly published ref if it still matches.
+    /// `Exception::handleErrorCode` aborts on `LOGICAL_ERROR` in debug and sanitizer builds. The injected
+    /// backend exception uses `CORRUPTED_DATA` so it remains catchable. The request engine classifies it as a
+    /// deterministic local failure and rethrows it before a retry pause.
     int manifest_writes = 0;
     faulty->on_write = [&](const std::string & path)
     {

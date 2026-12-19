@@ -849,10 +849,8 @@ TEST(CASGCHoldGrammar, AbortedRefFoldingStillReportsTheHeldNamespaces)
     EXPECT_EQ(aborted.namespaces_proven, 0u);
 }
 
-/// The fold barrier is a hold too, and it is the ONE hold whose ordinary cause is benign: a writer that
-/// has appended its precommit record but not yet finished uploading the manifest body. It gets the same
-/// durable treatment as the corruption shapes because it stops the namespace the same way — and because
-/// a barrier that is durably named is one an operator can distinguish from a wedge.
+/// A committed ref whose manifest body is gone stops the namespace like the corruption shapes, so it gets the same
+/// durable hold: a barrier that is durably named is one an operator can distinguish from a wedge.
 TEST(CASGCHoldGrammar, MissingManifestBodyBarrierIsADurableHold)
 {
     auto backend = std::make_shared<InMemoryBackend>();
