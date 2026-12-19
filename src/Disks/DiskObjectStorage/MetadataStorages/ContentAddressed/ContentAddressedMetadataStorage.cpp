@@ -890,7 +890,8 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
         object_storage, mode,
         /*single_attempt_control_plane_=*/!read_only && mode == Cas::ObjectStorageBackend::Mode::Native,
         pool_config.cas_request_budget.attempt_timeout_ms,
-        pool_config.cas_request_budget.connect_timeout_cap_ms.value_or(0));
+        pool_config.cas_request_budget.connect_timeout_cap_ms.value_or(0),
+        Cas::Layout(pool_prefix).publicationTempPrefix());
 
     /// A programmer error, not an input one: the handoff above is code, not configuration. The pool's
     /// lease arithmetic was validated against `pool_config.cas_request_budget` alone (never against the

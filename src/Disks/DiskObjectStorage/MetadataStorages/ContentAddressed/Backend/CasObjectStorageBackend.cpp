@@ -22,6 +22,7 @@
 #include <IO/WriteSettings.h>
 
 #include <Common/Exception.h>
+#include <Common/filesystemHelpers.h>
 #include <Common/logger_useful.h>
 
 #include "config.h"
@@ -42,6 +43,7 @@ namespace ErrorCodes
     extern const int FILE_DOESNT_EXIST;
     extern const int NOT_IMPLEMENTED;
     extern const int LOGICAL_ERROR;
+    extern const int PATH_ACCESS_DENIED;
     extern const int CAS_WRITE_UNATTRIBUTED;
 }
 }
@@ -71,13 +73,14 @@ Backend::RawRemoval toRawRemoval(const ConditionalRemoveResult & result)
 
 ObjectStorageBackend::ObjectStorageBackend(ObjectStoragePtr object_storage_, Mode mode_,
                                            bool single_attempt_control_plane_, uint64_t attempt_timeout_ms_,
-                                           uint64_t connect_timeout_cap_ms_)
+                                           uint64_t connect_timeout_cap_ms_, String emu_publication_temp_prefix_)
     : object_storage(std::move(object_storage_))
     , mode(mode_)
     , single_attempt_control_plane(single_attempt_control_plane_)
     , attempt_timeout_ms(attempt_timeout_ms_)
     , connect_timeout_cap_ms(connect_timeout_cap_ms_)
     , emu_root(object_storage->getCommonKeyPrefix())
+    , emu_publication_temp_prefix(std::move(emu_publication_temp_prefix_))
 {
     if (mode == Mode::Native && object_storage->conditionalOpsUseGenerationTokens())
         native_token_type = Dialect::Generation;
@@ -451,18 +454,24 @@ void ObjectStorageBackend::emuPublishBlobAtomically(const String & key, const St
             ErrorCodes::NOT_IMPLEMENTED,
             "ObjectStorageBackend::publish: atomic emulated publication requires local object storage");
 
+    /// The temporary lives outside `blobs/`, so a listing of `blobs/` never shows a half-written body. The rename
+    /// needs the pool directory on one filesystem; there is no copy fallback. The leaf names the blob for diagnostics.
     const String destination_object = emuPath(key);
-    const String temporary_object = destination_object + ".publish-" + toString(UUIDHelpers::generateV4()) + ".tmp";
+    const String leaf = key.substr(key.rfind('/') + 1);
+    const String temporary_object = emuPath(emu_publication_temp_prefix + leaf + ".publish-" + toString(UUIDHelpers::generateV4()) + ".tmp");
     const String root = object_storage->getCommonKeyPrefix();
     const String destination_path = resolvePathRelativelyToBase(destination_object, root);
     const String temporary_path = resolvePathRelativelyToBase(temporary_object, root);
+    /// Through a link the temporary would land wherever it points, `blobs/` included, where a listing sees it.
+    const std::filesystem::path temporary_dir = std::filesystem::path(temporary_path).parent_path();
+    if (FS::isSymlink(temporary_dir))
+        throw Exception(ErrorCodes::PATH_ACCESS_DENIED,
+            "The publication temporary directory '{}' of a local content-addressed pool is a symbolic link; replace it with a "
+            "plain directory", temporary_dir.string());
 
     /// The body is STREAMED into the temporary file -- envelope, then a bounded copy of the payload --
-    /// never materialized in memory. (An earlier revision accumulated envelope+payload in one String,
-    /// whose growth doubling made the peak allocation up to 2x the payload, and serialized every
-    /// publication behind a dedicated mutex just to bound that peak to one body at a time; streaming
-    /// removes both.) The destination stays untouched until the byte count has been validated: a short
-    /// or long source aborts on the temporary file, which is then removed.
+    /// never materialized in memory. The destination stays untouched until the byte count has been
+    /// validated: a short or long source aborts on the temporary file, which is then removed.
     try
     {
         auto out = object_storage->writeObject(
@@ -492,6 +501,7 @@ void ObjectStorageBackend::emuPublishBlobAtomically(const String & key, const St
     const auto existing_token_state = emu_token_state.find(key);
     try
     {
+        std::filesystem::create_directories(std::filesystem::path(destination_path).parent_path());
         std::filesystem::rename(temporary_path, destination_path);
     }
     catch (...)

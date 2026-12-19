@@ -28,7 +28,10 @@
 #include <Poco/Util/MapConfiguration.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Common/Exception.h>
+#include <base/scope_guard.h>
 #include <algorithm>
+#include <fstream>
+#include <mutex>
 #include <set>
 
 namespace DB::ErrorCodes
@@ -2402,6 +2405,268 @@ TEST(CASWiringReadOnly, ObserveOnlyOpenReadsButRejectsWrites)
         });
 }
 
+namespace
+{
+
+String freshPoolRoot(const String & name)
+{
+    const auto root = (std::filesystem::temp_directory_path() / (name + "_" + std::to_string(::getpid()))).string();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    return root;
+}
+
+void plantFile(const std::filesystem::path & path)
+{
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path) << "leftover";
+    ASSERT_TRUE(std::filesystem::exists(path));
+}
+
+std::shared_ptr<DB::ContentAddressedMetadataStorage> startLocalPool(const String & root, bool read_only, const String & scratch)
+{
+    auto settings = DB::Cas::tests::makeSettingsForTest("test", std::filesystem::temp_directory_path() / scratch);
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
+        std::make_shared<DB::LocalObjectStorage>(DB::LocalObjectStorageSettings("test", root, read_only)),
+        "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    return storage;
+}
+
+}
+
+/// A leftover under `_tmp/` does not make an empty pool directory look like a damaged pool.
+TEST(CASWiringPublicationTemp, ALeftoverInThePrefixDoesNotBlockTheFirstStart)
+{
+    const String root = freshPoolRoot("ca_publication_temp_bootstrap");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    const std::filesystem::path leftover = std::filesystem::path(root) / "pool/_tmp/aa00.publish-1.tmp";
+    plantFile(leftover);
+
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+    ASSERT_NO_THROW(storage = startLocalPool(root, /*read_only=*/false, "ca_scratch_bootstrap_scratch"));
+    EXPECT_TRUE(std::filesystem::exists(leftover)) << "the start removes nothing under `_tmp/`";
+    storage->shutdown();
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int PATH_ACCESS_DENIED;
+}
+
+namespace
+{
+
+/// The regular files under `dir`, without following a symbolic link.
+std::vector<std::filesystem::path> regularFilesUnder(const std::filesystem::path & dir)
+{
+    std::vector<std::filesystem::path> files;
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(dir))
+        if (entry.is_regular_file() && !entry.is_symlink())
+            files.push_back(entry.path());
+    return files;
+}
+
+/// Records the physical path of every object written.
+class WritePathRecordingLocalObjectStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+
+    std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
+        const DB::StoredObject & object,
+        DB::WriteMode mode,
+        std::optional<DB::ObjectAttributes> attributes,
+        size_t buf_size,
+        const DB::WriteSettings & write_settings) override
+    {
+        {
+            std::lock_guard lock(mutex);
+            written.push_back(object.remote_path);
+        }
+        return DB::LocalObjectStorage::writeObject(object, mode, attributes, buf_size, write_settings);
+    }
+
+    std::vector<String> writtenPaths() const
+    {
+        std::lock_guard lock(mutex);
+        return written;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::vector<String> written;
+};
+
+}
+
+/// A mount writes the temporary of a blob publication under its own pool's `_tmp/`, not under the backend's default.
+TEST(CASWiringPublicationTemp, APublicationWritesItsTemporaryUnderThePoolsOwnPrefix)
+{
+    const String root = freshPoolRoot("ca_publication_temp_wiring");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    auto object_storage = std::make_shared<WritePathRecordingLocalObjectStorage>(
+        DB::LocalObjectStorageSettings("test", root, /*read_only=*/false));
+    auto settings = DB::Cas::tests::makeSettingsForTest(
+        "test", std::filesystem::temp_directory_path() / "ca_publication_temp_wiring_scratch");
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(object_storage, "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    auto tx = storage->createTransaction();
+    writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "publication-temp-wiring");
+    tx->commit(DB::NoCommitOptions{});
+    storage->shutdown();
+
+    size_t temporaries = 0;
+    for (const String & path : object_storage->writtenPaths())
+    {
+        if (path.find(".publish-") == String::npos)
+            continue;
+        ++temporaries;
+        EXPECT_EQ(std::filesystem::path(path).lexically_normal().parent_path(), std::filesystem::path(root) / "pool" / "_tmp") << path;
+    }
+    EXPECT_GE(temporaries, 1u) << "positive control: the commit published a blob";
+}
+
+/// A process that dies during a local publication leaves its temporary file under `<pool>/_tmp/`. Nothing removes it: it
+/// survives a restart, and a later publication of the same blob writes a temporary of its own and succeeds.
+TEST(CASWiringPublicationTemp, ALeftoverSurvivesARestartAndTheSameBlobStillPublishes)
+{
+    const String reference_root = freshPoolRoot("ca_publication_temp_reference");
+    const String root = freshPoolRoot("ca_publication_temp_leftover");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(reference_root, ec);
+        std::filesystem::remove_all(root, ec);
+    });
+    const String file = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin";
+    const String content = "leftover-then-publish";
+    const auto publish = [&](const String & pool_root, const String & scratch)
+    {
+        auto storage = startLocalPool(pool_root, /*read_only=*/false, scratch);
+        auto tx = storage->createTransaction();
+        writeThroughTransaction(*tx, file, content);
+        tx->commit(DB::NoCommitOptions{});
+        storage->shutdown();
+    };
+
+    /// A pool that published the same content names the blob files the second pool must end up with.
+    publish(reference_root, "ca_publication_temp_reference_scratch");
+    const std::filesystem::path reference_pool = std::filesystem::path(reference_root) / "pool";
+    const std::vector<std::filesystem::path> reference_blobs = regularFilesUnder(reference_pool / "blobs");
+    ASSERT_FALSE(reference_blobs.empty()) << "positive control: the commit published a blob";
+
+    startLocalPool(root, /*read_only=*/false, "ca_publication_temp_leftover_scratch")->shutdown();
+    const std::filesystem::path pool = std::filesystem::path(root) / "pool";
+    std::vector<std::filesystem::path> leftovers;
+    for (const auto & blob : reference_blobs)
+    {
+        leftovers.push_back(pool / "_tmp" / (blob.filename().string() + ".publish-00000000-0000-4000-8000-000000000000.tmp"));
+        plantFile(leftovers.back());
+    }
+
+    publish(root, "ca_publication_temp_leftover_scratch");
+
+    for (const auto & blob : reference_blobs)
+        EXPECT_TRUE(std::filesystem::exists(pool / std::filesystem::relative(blob, reference_pool))) << blob;
+    std::vector<std::filesystem::path> in_temp_dir = regularFilesUnder(pool / "_tmp");
+    std::sort(in_temp_dir.begin(), in_temp_dir.end());
+    std::sort(leftovers.begin(), leftovers.end());
+    EXPECT_EQ(in_temp_dir, leftovers) << "the leftovers survive the restart and the publication removes only its own temporary";
+}
+
+/// No start removes anything under `_tmp`. A publication refuses a `_tmp` that is a symbolic link: its temporary would land wherever
+/// the link points, `blobs/` included, where a listing would show a half-written body.
+TEST(CASWiringPublicationTemp, APublicationRefusesASymlinkedTempDirectoryAndWritesNothingThroughIt)
+{
+    const String root = freshPoolRoot("ca_publication_temp_symlink");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    startLocalPool(root, /*read_only=*/false, "ca_publication_temp_symlink_scratch")->shutdown();
+    const std::filesystem::path pool = std::filesystem::path(root) / "pool";
+    const std::filesystem::path target = std::filesystem::path(root) / "elsewhere";
+    std::filesystem::create_directories(target);
+    std::filesystem::remove_all(pool / "_tmp");
+    std::filesystem::create_directory_symlink(target, pool / "_tmp");
+
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+    ASSERT_NO_THROW(storage = startLocalPool(root, /*read_only=*/false, "ca_publication_temp_symlink_scratch"));
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::PATH_ACCESS_DENIED, "symbolic link",
+        [&]
+        {
+            auto tx = storage->createTransaction();
+            writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "symlinked-temp-dir");
+            tx->commit(DB::NoCommitOptions{});
+        });
+    storage->shutdown();
+
+    EXPECT_TRUE(regularFilesUnder(target).empty()) << "a temporary was written through the link";
+    EXPECT_TRUE(std::filesystem::is_symlink(pool / "_tmp")) << "the link is left as it was";
+}
+
+/// Only `_tmp` itself is judged: a pool reached through a symbolic link to its root publishes into the real directory.
+TEST(CASWiringPublicationTemp, APoolReachedThroughASymlinkedAncestorStillPublishes)
+{
+    const String root = freshPoolRoot("ca_publication_temp_ancestor_link");
+    const std::filesystem::path link = root + "_link";
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove(link, ec);
+        std::filesystem::remove_all(root, ec);
+    });
+    std::filesystem::create_directory_symlink(root, link);
+
+    auto storage = startLocalPool(link.string(), /*read_only=*/false, "ca_publication_temp_ancestor_link_scratch");
+    auto tx = storage->createTransaction();
+    writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "through-an-ancestor-link");
+    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+    storage->shutdown();
+
+    EXPECT_FALSE(regularFilesUnder(std::filesystem::path(root) / "pool" / "blobs").empty()) << "the blob is under the real directory";
+}
+
+/// A regular file named `_tmp` passes every start; a publication then fails to create the directory and leaves the file.
+TEST(CASWiringPublicationTemp, ARegularFileNamedTmpFailsThePublicationAndStaysAsItWas)
+{
+    const String root = freshPoolRoot("ca_publication_temp_file");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    startLocalPool(root, /*read_only=*/false, "ca_publication_temp_file_scratch")->shutdown();
+    const std::filesystem::path temp_file = std::filesystem::path(root) / "pool" / "_tmp";
+    std::filesystem::remove_all(temp_file);
+    plantFile(temp_file);
+
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+    ASSERT_NO_THROW(storage = startLocalPool(root, /*read_only=*/false, "ca_publication_temp_file_scratch"));
+    String error;
+    try
+    {
+        auto tx = storage->createTransaction();
+        writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "file-named-tmp");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    catch (...)
+    {
+        error = DB::getCurrentExceptionMessage(/*with_stacktrace=*/false);
+    }
+    storage->shutdown();
+    EXPECT_NE(error.find(temp_file.string()), String::npos) << "the error names the path it could not create: " << error;
+
+    ASSERT_TRUE(std::filesystem::is_regular_file(temp_file));
+    std::ifstream in(temp_file);
+    EXPECT_EQ(String(std::istreambuf_iterator<char>(in), {}), "leftover");
+}
+
 TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)
 {
     /// A ref published without a stamp (published_at_ms == 0, the default) must return the epoch
@@ -2474,6 +2739,23 @@ public:
         return logical;
     }
 
+    /// An emulated publication writes `<pool>/_tmp/<hex>.publish-<uuid>.tmp` and renames it to its blob key, which the
+    /// recorder cannot observe. Record the blob key: it is what the order checks compare with later reads. The tests
+    /// using this recorder open the pool `pool` with the default hash algorithm.
+    static std::string publishedBlobKey(const std::string & logical)
+    {
+        static const DB::Cas::Layout layout("pool");
+        const String temp_prefix = layout.publicationTempPrefix();
+        const size_t suffix = logical.find(".publish-");
+        if (!logical.starts_with(temp_prefix) || suffix == std::string::npos)
+            return logical;
+        const String hex = logical.substr(temp_prefix.size(), suffix - temp_prefix.size());
+        const String key = layout.blobsPrefix() + String(DB::Cas::blobHashAlgoName(DB::Cas::BlobHashAlgo::CityHash128)) + "/"
+            + hex.substr(0, 2) + "/" + hex;
+        EXPECT_TRUE(layout.parseBlobKey(key).has_value()) << key;
+        return key;
+    }
+
     std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
         const DB::StoredObject & object,
         DB::WriteMode mode,
@@ -2481,7 +2763,7 @@ public:
         size_t buf_size,
         const DB::WriteSettings & write_settings) override
     {
-        ops.push_back({"writeObject", toLogical(object.remote_path)});
+        ops.push_back({"writeObject", publishedBlobKey(toLogical(object.remote_path))});
         return DB::LocalObjectStorage::writeObject(object, mode, attributes, buf_size, write_settings);
     }
 

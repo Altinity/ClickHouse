@@ -525,7 +525,7 @@ TEST(CASInlineCapGaps, UploadReadersShareBytesAndOwnIndependentPositions)
 namespace
 {
 
-/// The emulated backend writes a blob into a unique temporary object before renaming it.
+/// The emulated backend writes a blob into a unique temporary object under the pool's `_tmp/` before renaming it.
 class FailBlobWriteStorage : public DB::LocalObjectStorage
 {
 public:
@@ -537,7 +537,8 @@ public:
         const DB::StoredObject & object, DB::WriteMode mode, std::optional<DB::ObjectAttributes> attributes,
         size_t buffer_size, const DB::WriteSettings & settings) override
     {
-        if (!fail_key.empty() && object.remote_path.find(fail_key + ".publish-") != std::string::npos)
+        if (!fail_key.empty()
+            && object.remote_path.find("/_tmp/" + fail_key.substr(fail_key.rfind('/') + 1) + ".publish-") != std::string::npos)
         {
             ++failures;
             throw DB::Exception(DB::ErrorCodes::INCORRECT_DATA, "Fault while publishing the selected spill");

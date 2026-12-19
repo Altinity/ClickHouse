@@ -5108,6 +5108,25 @@ TEST(CASFsck, UnparsableBlobKeyWithNoGcStateIsKeyUnparsable)
         }
 }
 
+/// The temporary file of an emulated publication lives under `_tmp/`, which FSCK does not list; the same file under
+/// `blobs/` is still a foreign key.
+TEST(CASFsck, ALeftoverPublicationTemporaryUnderTmpIsNoFinding)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const String leaf = "ch128/aa/aa00.publish-1.tmp";
+    plantForeignBody(*backend, store->layout().poolPrefix() + "/_tmp/" + leaf);
+
+    const FsckReport scratch_only = runFsck(*store, /*detail=*/true);
+    EXPECT_EQ(scratch_only.lifeless_keys, 0u) << formatFsckSummary(scratch_only);
+    EXPECT_EQ(fsckStatus(scratch_only), DB::Cas::CasEventStatus::Ok) << formatFsckSummary(scratch_only);
+
+    plantForeignBody(*backend, store->layout().blobsPrefix() + leaf);
+    const FsckReport under_blobs = runFsck(*store, /*detail=*/true);
+    EXPECT_EQ(under_blobs.lifeless_keys, 1u) << formatFsckSummary(under_blobs);
+    EXPECT_EQ(fsckReason(under_blobs), FsckReason::KeyUnparsable);
+}
+
 /// A `gc/state` the scan cannot read leaves real bodies `Unchecked`; a key that is no blob key is not one of them.
 TEST(CASFsck, UnparsableBlobKeyUnderAnUnreadSnapshotIsKeyUnparsableNotUnchecked)
 {

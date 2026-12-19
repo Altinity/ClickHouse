@@ -81,6 +81,14 @@ The bare, uncached form — a storage policy pointing directly at the `CAS` disk
 </policies>
 ```
 
+- **One filesystem.** Keep the whole pool directory on one filesystem. A blob is written to `<pool>/_tmp/` and renamed
+  into `blobs/`. A rename cannot cross filesystems, and the server does not copy instead, so with `blobs/` or `_tmp/`
+  on another mount every blob write fails.
+- **`_tmp/` holds files being written.** A file that a stopped process left in `<pool>/_tmp/` is never used again.
+  It costs only disk space; delete it by hand while the server is stopped. Keep `_tmp/` and `blobs/` separate
+  real directories: do not alias one to the other or make either a symbolic link. A write through a symbolic-link
+  `_tmp` is refused and nothing is written.
+
 ## Disk-level settings {#disk-settings}
 
 The disk element is read by several components at once. `CAS` settings carry the `cas_` prefix;

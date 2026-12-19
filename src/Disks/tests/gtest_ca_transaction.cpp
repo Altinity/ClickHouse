@@ -2286,7 +2286,9 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
     ASSERT_NE(view, nullptr);
     ASSERT_NE(view->findFile("kept.bin"), nullptr);
     const std::string body_key = storage->store()->layout().blobKey(view->findFile("kept.bin")->ref);
-    const auto [writes_by_p, writes_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Write, body_key);
+    /// A local publication writes the body under `_tmp/` and renames it to `body_key`.
+    const std::string body_upload = "/_tmp/" + body_key.substr(body_key.rfind('/') + 1) + ".publish-";
+    const auto [writes_by_p, writes_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Write, body_upload);
     const auto [checks_by_p, checks_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Exists, body_key);
     EXPECT_EQ(writes_by_p, 1u) << "the first part did not upload the body once";
     EXPECT_GE(checks_by_p, 1u) << "the first part uploaded without checking the body first";

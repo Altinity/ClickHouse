@@ -137,7 +137,7 @@ Provisioning rules:
 - Let only the pool's servers and the `clickhouse-disks` commands in this documentation write or delete under the prefix.
 - Exclude completed pool objects from expiration, from Object Lock and other WORM retention and legal holds, from storage-class transitions that make an object unreadable without a restore, and from replication or sync into the prefix.
 
-The only exclusivity check runs when a pool is created. A writable start refuses to create a pool at a prefix that already holds other objects (`missing _pool_meta over a non-empty pool prefix`), except probe scratch and the empty catalog. The check is skipped when `_pool_meta` is readable. It lists only keys below the configured prefix. Creating `p` after `p/x` is refused. Creating `p/x` after `p` is not checked.
+The only exclusivity check runs when a pool is created. A writable start refuses to create a pool at a prefix that already holds other objects (`missing _pool_meta over a non-empty pool prefix`), except probe scratch, the empty catalog and, on local object storage only, files under `_tmp/`. The check is skipped when `_pool_meta` is readable. It lists only keys below the configured prefix. Creating `p` after `p/x` is refused. Creating `p/x` after `p` is not checked.
 
 What breaks:
 

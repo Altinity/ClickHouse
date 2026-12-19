@@ -51,6 +51,7 @@ namespace's shape and never interprets its contents.
 | `staging/<server_root_id>/…` | S3-native upload staging scratch | — | writer, own mount only |
 | `_probe/<u128hex>` | scratch object of the startup capability probe | — | probe, on a writable start |
 | `blob-intents/_probe/…` | scratch object of the same probe under `blob-intents/` | — | probe, on a writable start |
+| `_tmp/<hex>.publish-<uuid>.tmp` | blob body being written on local object storage, renamed into `blobs/` when complete | — | writer, when the write fails; a leftover of a stopped process stays until deleted by hand |
 
 `blob-intents/` holds the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent):
 the first four segments mirror the blob's own key, and `<dialect>/<tag-hex>` is the lowercase hex of the
@@ -64,7 +65,7 @@ shard for request-fan-out, unrelated to the separate `cas_gc_shards` GC-internal
 big-endian). Discovery LISTs use fixed prefixes: `cas/ns/stream/`, `cas/ns/`, `cas/manifests/`,
 `blobs/` (deliberately without the algorithm segment, so one recursive LIST covers every
 algorithm), `blob-intents/`, `roots/`, `gc/server-roots/`. `staging/` is a top-level sibling that no GC LIST ever
-touches — it is reclaimed only by its own server's next mount.
+touches — it is reclaimed only by its own server's next mount. `_tmp/` is outside every discovery LIST too.
 
 ## Envelope format {#envelope-format}
 
