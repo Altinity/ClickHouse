@@ -115,7 +115,7 @@ A pool written by a release before 26.8 needs the documented migration: see [Mig
 |---|---|
 | [Quick start](/antalya/cas/quick-start) | Install `CAS` and create the first table in copy-paste steps |
 | [What is in the bucket](/antalya/cas/bucket-layout) | Know which objects `CAS` writes, who deletes them, and what you must not touch |
-| [Tuning](/antalya/cas/tuning) | Choose the hash, pack small parts into one object, set lease and `GC` timing, size caches |
+| [Tuning](/antalya/cas/tuning) | Choose the hash, keep small parts at one object, set lease and `GC` timing, size caches |
 | [Health in five minutes](/antalya/cas/operations/health) | Check that a running pool is healthy, and act on the three common bad states |
 | [Bucket requirements](/antalya/cas/bucket-requirements) | Check that your store and bucket qualify |
 | [Configuration](/antalya/cas/configuration) | Look up every setting |
