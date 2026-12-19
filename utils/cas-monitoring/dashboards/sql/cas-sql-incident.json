@@ -968,6 +968,10 @@
           }
          }
         ]
+       },
+       {
+        "id": "custom.width",
+        "value": 90
        }
       ]
      },
@@ -980,6 +984,10 @@
        {
         "id": "displayName",
         "value": "event type"
+       },
+       {
+        "id": "custom.width",
+        "value": 150
        }
       ]
      },
@@ -992,6 +1000,10 @@
        {
         "id": "displayName",
         "value": "error code"
+       },
+       {
+        "id": "custom.width",
+        "value": 100
        }
       ]
      },
@@ -1020,6 +1032,42 @@
        {
         "id": "displayName",
         "value": "last error"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reason"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 250
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "n"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 70
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "servers"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 90
        }
       ]
      }
@@ -1148,8 +1196,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT event_time, hostName() AS server, user, exception_code, substring(exception, 1, 300) AS exception, query_id, substring(query, 1, 120) AS query\nFROM clusterAllReplicas('$cluster', system.query_log)\nWHERE $timeFilter AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')\n  AND (exception_code IN (1037, 1038, 1039) OR positionCaseInsensitive(exception, 'CAS ') > 0 OR positionCaseInsensitive(exception, 'content-addressed') > 0)\nORDER BY event_time DESC\nLIMIT 100",
-     "rawQuery": "SELECT event_time, hostName() AS server, user, exception_code, substring(exception, 1, 300) AS exception, query_id, substring(query, 1, 120) AS query\nFROM clusterAllReplicas('$cluster', system.query_log)\nWHERE $timeFilter AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')\n  AND (exception_code IN (1037, 1038, 1039) OR positionCaseInsensitive(exception, 'CAS ') > 0 OR positionCaseInsensitive(exception, 'content-addressed') > 0)\nORDER BY event_time DESC\nLIMIT 100",
+     "query": "SELECT event_time, hostName() AS server, user, exception_code, substring(replaceRegexpOne(exception, '^Code: \\\\d+\\\\. DB::Exception: ', ''), 1, 300) AS exception, query_id, substring(query, 1, 120) AS query\nFROM clusterAllReplicas('$cluster', system.query_log)\nWHERE $timeFilter AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')\n  AND (exception_code IN (1037, 1038, 1039) OR positionCaseInsensitive(exception, 'CAS ') > 0 OR positionCaseInsensitive(exception, 'content-addressed') > 0)\nORDER BY event_time DESC\nLIMIT 100",
+     "rawQuery": "SELECT event_time, hostName() AS server, user, exception_code, substring(replaceRegexpOne(exception, '^Code: \\\\d+\\\\. DB::Exception: ', ''), 1, 300) AS exception, query_id, substring(query, 1, 120) AS query\nFROM clusterAllReplicas('$cluster', system.query_log)\nWHERE $timeFilter AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')\n  AND (exception_code IN (1037, 1038, 1039) OR positionCaseInsensitive(exception, 'CAS ') > 0 OR positionCaseInsensitive(exception, 'content-addressed') > 0)\nORDER BY event_time DESC\nLIMIT 100",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1196,7 +1244,7 @@
        },
        {
         "id": "custom.width",
-        "value": 190
+        "value": 160
        }
       ]
      },
@@ -1209,6 +1257,10 @@
        {
         "id": "displayName",
         "value": "code"
+       },
+       {
+        "id": "custom.width",
+        "value": 55
        }
       ]
      },
@@ -1232,7 +1284,31 @@
       "properties": [
        {
         "id": "custom.width",
-        "value": 360
+        "value": 260
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "server"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 60
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "user"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 70
        }
       ]
      }
@@ -1533,8 +1609,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASRetryLater) / $interval AS retry_later,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS refused,\n       sum(ProfileEvent_CASRequestConnectFailureHint) / $interval AS connect_failure_hint,\n       sum(ProfileEvent_CASRefAppendWedged) / $interval AS ref_append_wedged,\n       sum(ProfileEvent_CASRefNeedsRecovery) / $interval AS ref_needs_recovery,\n       sum(ProfileEvent_CASRefRecoveryRetries) / $interval AS ref_recovery_retries,\n       sum(ProfileEvent_CASRefCheckpointNotAdvanced) / $interval AS checkpoint_not_advanced,\n       sum(ProfileEvent_CASBlobPublishDigestMismatch) / $interval AS digest_mismatch,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASRetryLater) / $interval AS retry_later,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS refused,\n       sum(ProfileEvent_CASRequestConnectFailureHint) / $interval AS connect_failure_hint,\n       sum(ProfileEvent_CASRefAppendWedged) / $interval AS ref_append_wedged,\n       sum(ProfileEvent_CASRefNeedsRecovery) / $interval AS ref_needs_recovery,\n       sum(ProfileEvent_CASRefRecoveryRetries) / $interval AS ref_recovery_retries,\n       sum(ProfileEvent_CASRefCheckpointNotAdvanced) / $interval AS checkpoint_not_advanced,\n       sum(ProfileEvent_CASBlobPublishDigestMismatch) / $interval AS digest_mismatch,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled,\n       sum(ProfileEvent_CASRetryLater) / $interval AS retry_later,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS refused,\n       sum(ProfileEvent_CASRequestConnectFailureHint) / $interval AS connect_failure_hint,\n       sum(ProfileEvent_CASRefAppendWedged) / $interval AS ref_append_wedged,\n       sum(ProfileEvent_CASRefNeedsRecovery) / $interval AS ref_needs_recovery,\n       sum(ProfileEvent_CASRefRecoveryRetries) / $interval AS ref_recovery_retries,\n       sum(ProfileEvent_CASRefCheckpointNotAdvanced) / $interval AS checkpoint_not_advanced,\n       sum(ProfileEvent_CASBlobPublishDigestMismatch) / $interval AS digest_mismatch\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled,\n       sum(ProfileEvent_CASRetryLater) / $interval AS retry_later,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS refused,\n       sum(ProfileEvent_CASRequestConnectFailureHint) / $interval AS connect_failure_hint,\n       sum(ProfileEvent_CASRefAppendWedged) / $interval AS ref_append_wedged,\n       sum(ProfileEvent_CASRefNeedsRecovery) / $interval AS ref_needs_recovery,\n       sum(ProfileEvent_CASRefRecoveryRetries) / $interval AS ref_recovery_retries,\n       sum(ProfileEvent_CASRefCheckpointNotAdvanced) / $interval AS checkpoint_not_advanced,\n       sum(ProfileEvent_CASBlobPublishDigestMismatch) / $interval AS digest_mismatch\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -1687,6 +1763,21 @@
        {
         "id": "displayName",
         "value": "S3 throttled"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "S3 throttled"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "text"
+        }
        }
       ]
      }
