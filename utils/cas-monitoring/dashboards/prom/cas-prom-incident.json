@@ -38,12 +38,12 @@
     "enable": true,
     "iconColor": "orange",
     "name": "Server restarts",
-    "expr": "chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} < 120",
-    "step": "30s",
+    "expr": "1000 * (time() - (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} < 120))",
+    "step": "15s",
     "titleFormat": "Server restart",
-    "textFormat": "{{hostname}} started less than 2 minutes earlier",
+    "textFormat": "{{hostname}} started",
     "tagKeys": "hostname",
-    "useValueForTime": false,
+    "useValueForTime": true,
     "hide": true
    }
   ]

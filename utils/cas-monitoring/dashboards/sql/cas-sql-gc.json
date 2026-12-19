@@ -1226,8 +1226,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t",
+     "query": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t, series",
+     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t, series",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -1303,8 +1303,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t",
+     "query": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t, series",
+     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t, series",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
