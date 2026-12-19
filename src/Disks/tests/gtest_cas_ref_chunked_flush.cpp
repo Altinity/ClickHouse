@@ -199,6 +199,8 @@ struct CaseSync
     std::mutex m;
     std::condition_variable cv;
     bool entered = false;
+    /// The hook saw the expected number of pending items before it let the first carve go.
+    bool batched = false;
 };
 
 void armPreCarveBlock(const PoolPtr & store, const RootNamespace & ns, const std::shared_ptr<CaseSync> & sync, size_t expected_pending)
@@ -211,8 +213,15 @@ void armPreCarveBlock(const PoolPtr & store, const RootNamespace & ns, const std
         sync->entered = true;
         sync->cv.notify_all();
         /// Bounded (10s) so a staging bug bounds the wait instead of blocking the whole suite.
-        sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return store->refQueuePendingForTest(ns) >= expected_pending; });
+        sync->batched = sync->cv.wait_for(
+            lk, std::chrono::seconds(10), [&] { return store->refQueuePendingForTest(ns) >= expected_pending; });
     });
+}
+
+bool carvedTogether(const std::shared_ptr<CaseSync> & sync)
+{
+    std::lock_guard lk(sync->m);
+    return sync->batched;
 }
 
 bool waitEntered(const std::shared_ptr<CaseSync> & sync)
@@ -265,15 +274,16 @@ TEST(CASRefWriterChunkedFlush, OversizedItemFailsAlone)
     /// this item even with the op-count cap removed -- the cap is what's under test here, not the scope.
     Caller oversized = launchAppend(store, ns, MutationScope::ref("oversized"),
         [](const RefTableState &) -> std::vector<RefOp> { return fillerOps(ref_txn_max_ops + 1); });
-    waitEntered(sync);
+    EXPECT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
     Caller neighbor = launchDrop(store, ns, "neighbor");
-    waitPendingAtLeast(store, ns, 2);
+    EXPECT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the neighbor was never queued";
     sync->cv.notify_all();   /// release the pre-carve hook now its (>=2 pending) predicate holds
 
     const std::exception_ptr oversized_err = oversized.get();
     const std::exception_ptr neighbor_err = neighbor.get();
     store->setRefPreCarveHookForTest(nullptr);
 
+    EXPECT_TRUE(carvedTogether(sync)) << "the two items were not carved into one batch";
     expectFailedWithCode(oversized_err, DB::ErrorCodes::LIMIT_EXCEEDED, "oversized item (op count)");
     EXPECT_TRUE(neighbor_err == nullptr) << "the co-batched neighbor must commit despite the oversized item";
     EXPECT_FALSE(store->resolveRef(ns, "neighbor").has_value()) << "neighbor's drop must have committed";
@@ -298,15 +308,16 @@ TEST(CASRefWriterChunkedFlush, OversizedOpFailsItsItemAlone)
 
     Caller oversized = launchAppend(store, ns, MutationScope::ref(oversized_op.ref_name),
         [oversized_op](const RefTableState &) -> std::vector<RefOp> { return {oversized_op}; });
-    waitEntered(sync);
+    EXPECT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
     Caller neighbor = launchDrop(store, ns, "neighbor");
-    waitPendingAtLeast(store, ns, 2);
+    EXPECT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the neighbor was never queued";
     sync->cv.notify_all();
 
     const std::exception_ptr oversized_err = oversized.get();
     const std::exception_ptr neighbor_err = neighbor.get();
     store->setRefPreCarveHookForTest(nullptr);
 
+    EXPECT_TRUE(carvedTogether(sync)) << "the two items were not carved into one batch";
     expectFailedWithCode(oversized_err, DB::ErrorCodes::LIMIT_EXCEEDED, "oversized op");
     EXPECT_TRUE(neighbor_err == nullptr) << "the co-batched neighbor must commit despite the oversized op";
     EXPECT_FALSE(store->resolveRef(ns, "neighbor").has_value()) << "neighbor's drop must have committed";
@@ -336,15 +347,16 @@ TEST(CASRefWriterChunkedFlush, MisScopedItemFailsAloneNeighborCommits)
 
     Caller misscoped = launchAppend(store, ns, MutationScope::ref("x"),
         [add](const RefTableState &) -> std::vector<RefOp> { return {add}; });
-    waitEntered(sync);
+    EXPECT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
     Caller neighbor = launchDrop(store, ns, "neighbor");
-    waitPendingAtLeast(store, ns, 2);
+    EXPECT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the neighbor was never queued";
     sync->cv.notify_all();
 
     const std::exception_ptr misscoped_err = misscoped.get();
     const std::exception_ptr neighbor_err = neighbor.get();
     store->setRefPreCarveHookForTest(nullptr);
 
+    EXPECT_TRUE(carvedTogether(sync)) << "the two items were not carved into one batch";
     expectFailedWithCode(misscoped_err, DB::ErrorCodes::LOGICAL_ERROR, "mis-scoped item");
     EXPECT_TRUE(neighbor_err == nullptr) << "the co-batched neighbor must commit despite the mis-scoped item";
     EXPECT_FALSE(store->resolveRef(ns, "neighbor").has_value()) << "neighbor's drop must have committed";
