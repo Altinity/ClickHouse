@@ -765,12 +765,12 @@
   {
    "type": "timeseries",
    "title": "Lease, write pause and remount events per minute",
-   "description": "`MountWritePauses`: the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `MountLeasesLost` stays flat. All lines are flat zero when healthy. Lines appear only while a counter moves.",
+   "description": "`write paused` (`CASMountWritePauses`): the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `lease lost` stays flat. All lines are flat zero when healthy. Lines appear only while a counter moves.",
    "targets": [
     {
      "refId": "A",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "MountLeasesLost {{hostname}}",
+     "legendFormat": "lease lost {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -782,7 +782,7 @@
     {
      "refId": "B",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "MountRemountsFailed {{hostname}}",
+     "legendFormat": "remount failed {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -794,7 +794,7 @@
     {
      "refId": "C",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountRenewalDeadlineExceeded{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "MountRenewalDeadlineExceeded {{hostname}}",
+     "legendFormat": "renewal deadline missed {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -806,7 +806,7 @@
     {
      "refId": "D",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRemountHeldTransient{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "RemountHeldTransient {{hostname}}",
+     "legendFormat": "remount held (transient) {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -818,7 +818,7 @@
     {
      "refId": "E",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "MountExclusivityViolation {{hostname}}",
+     "legendFormat": "exclusivity violation {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -830,7 +830,7 @@
     {
      "refId": "F",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "MountWritePauses {{hostname}}",
+     "legendFormat": "write paused {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -894,12 +894,12 @@
   {
    "type": "timeseries",
    "title": "Ref-log fault events per minute",
-   "description": "Ref-log append and recovery faults. Flat or empty when healthy; lines appear only while a counter moves. `AppendWedged`: an append lane exhausted its retries after an uncertain PUT, so ref-log progress may stall. `AppendUnwedged`: the lane recovered when that PUT was later seen durable.",
+   "description": "Ref-log append and recovery faults. Flat or empty when healthy; lines appear only while a counter moves. `append wedged` (`CASRefAppendWedged`): an append lane exhausted its retries after an uncertain PUT, so ref-log progress may stall. `append unwedged`: the lane recovered when that PUT was later seen durable.",
    "targets": [
     {
      "refId": "A",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "AppendWedged {{hostname}}",
+     "legendFormat": "append wedged {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -911,7 +911,7 @@
     {
      "refId": "B",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendUnwedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "AppendUnwedged {{hostname}}",
+     "legendFormat": "append unwedged {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -923,7 +923,7 @@
     {
      "refId": "C",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "NeedsRecovery {{hostname}}",
+     "legendFormat": "needs recovery {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -935,7 +935,7 @@
     {
      "refId": "D",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendOccupantUnreadable{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "AppendOccupantUnreadable {{hostname}}",
+     "legendFormat": "append occupant unreadable {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -947,7 +947,7 @@
     {
      "refId": "E",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefCheckpointNotAdvanced{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "CheckpointNotAdvanced {{hostname}}",
+     "legendFormat": "checkpoint not advanced {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -959,7 +959,7 @@
     {
      "refId": "F",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefRecoveryRetries{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "RecoveryRetries {{hostname}}",
+     "legendFormat": "recovery retries {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -971,7 +971,7 @@
     {
      "refId": "G",
      "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefRollbackBestEffortDropFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
-     "legendFormat": "RollbackBestEffortDropFailed {{hostname}}",
+     "legendFormat": "rollback drop failed {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1195,7 +1195,7 @@
     {
      "refId": "A",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASMountLeasesLost {{hostname}}",
+     "legendFormat": "lease lost {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1207,7 +1207,7 @@
     {
      "refId": "B",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASMountRemountsFailed {{hostname}}",
+     "legendFormat": "remount failed {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1219,7 +1219,7 @@
     {
      "refId": "C",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountsFencedByGC{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASMountsFencedByGC {{hostname}}",
+     "legendFormat": "fenced by GC {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1231,7 +1231,7 @@
     {
      "refId": "D",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASMountExclusivityViolation {{hostname}}",
+     "legendFormat": "exclusivity violation {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1243,7 +1243,7 @@
     {
      "refId": "E",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRequestGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASRequestGaveUp {{hostname}}",
+     "legendFormat": "gave up {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1255,7 +1255,7 @@
     {
      "refId": "F",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRequestRefused{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASRequestRefused {{hostname}}",
+     "legendFormat": "refused {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1267,7 +1267,7 @@
     {
      "refId": "G",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRetryLater{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASRetryLater {{hostname}}",
+     "legendFormat": "retry later {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1279,7 +1279,7 @@
     {
      "refId": "H",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASRefAppendWedged {{hostname}}",
+     "legendFormat": "append wedged {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1291,7 +1291,7 @@
     {
      "refId": "I",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASRefNeedsRecovery {{hostname}}",
+     "legendFormat": "needs recovery {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1303,7 +1303,7 @@
     {
      "refId": "J",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASBlobPublishDigestMismatch {{hostname}}",
+     "legendFormat": "digest mismatch {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1315,7 +1315,7 @@
     {
      "refId": "K",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASBlobPublishGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASBlobPublishGaveUp {{hostname}}",
+     "legendFormat": "blob publish gave up {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1327,7 +1327,7 @@
     {
      "refId": "L",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASGCStuckRemovals{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASGCStuckRemovals {{hostname}}",
+     "legendFormat": "stuck removals {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1339,7 +1339,7 @@
     {
      "refId": "N",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASMountWritePauses {{hostname}}",
+     "legendFormat": "write paused {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1351,7 +1351,7 @@
     {
      "refId": "O",
      "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASGCRoundsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
-     "legendFormat": "CASGCRoundsFailed {{hostname}}",
+     "legendFormat": "GC rounds failed {{hostname}}",
      "instant": true,
      "range": false,
      "editorMode": "code",

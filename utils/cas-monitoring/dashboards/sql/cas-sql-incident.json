@@ -741,7 +741,20 @@
       "minWidth": 90
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "component"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 220
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 8,
@@ -1094,7 +1107,19 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "last error message"
+        "value": "last error"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "name"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 200
        }
       ]
      }
@@ -1196,6 +1221,18 @@
        {
         "id": "displayName",
         "value": "query id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "exception"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 360
        }
       ]
      }
@@ -1797,6 +1834,10 @@
        {
         "id": "displayName",
         "value": "event type"
+       },
+       {
+        "id": "custom.width",
+        "value": 150
        }
       ]
      },
@@ -1869,6 +1910,18 @@
        {
         "id": "displayName",
         "value": "duration, ms"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reason"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 200
        }
       ]
      }

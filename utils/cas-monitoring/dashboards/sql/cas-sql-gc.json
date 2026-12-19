@@ -2000,7 +2000,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "requests per item"
+        "value": "req per item"
        }
       ]
      },
@@ -2012,7 +2012,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "store ms summed"
+        "value": "store ms"
        }
       ]
      },
@@ -2024,7 +2024,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "CPU ms summed"
+        "value": "CPU ms"
        }
       ]
      }
@@ -2193,7 +2193,7 @@
        },
        {
         "id": "custom.width",
-        "value": 190
+        "value": 160
        }
       ]
      },
@@ -2229,7 +2229,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "already fenced"
+        "value": "fenced"
        }
       ]
      }
@@ -2529,8 +2529,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', transform(substring(metric, 8, position(metric, '_') - 8), ['BlobsCondemnedStoredBytes'], ['garbage (stored)'], substring(metric, 8, position(metric, '_') - 8))) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', transform(substring(metric, 8, position(metric, '_') - 8), ['BlobsCondemnedStoredBytes'], ['garbage (stored)'], substring(metric, 8, position(metric, '_') - 8))) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -2612,8 +2612,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemned_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemned_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', transform(substring(metric, 8, position(metric, '_') - 8), ['BlobsReferenced', 'BlobsCondemned'], ['referenced blobs', 'condemned blobs'], substring(metric, 8, position(metric, '_') - 8))) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemned_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', transform(substring(metric, 8, position(metric, '_') - 8), ['BlobsReferenced', 'BlobsCondemned'], ['referenced blobs', 'condemned blobs'], substring(metric, 8, position(metric, '_') - 8))) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemned_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) GLOBAL IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -3535,12 +3535,12 @@
   {
    "type": "timeseries",
    "title": "Tables by state over time",
-   "description": "Tables of the pool by catalog state. Each point is the highest count any server reported in that minute, so a state that lasts less than a minute still shows. `Removing` is dropped tables that GC has not erased yet: a count that keeps growing is `CasNamespaceBacklogGrowing`, see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. A gap means the figure is unknown in that sample.",
+   "description": "Tables of the pool by catalog state. Each point is the highest count any server reported in that minute, so a state that lasts less than a minute still shows. `removing` is dropped tables that GC has not erased yet: a count that keeps growing is `CasNamespaceBacklogGrowing`, see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. A gap means the figure is unknown in that sample.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesLive_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesCreating_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c3,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c4\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolNamespacesLive_') OR startsWith(metric, 'CASPoolNamespacesCreating_') OR startsWith(metric, 'CASPoolNamespacesRemoving_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolNamespacesHeld_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('NamespacesLive', c0), ('NamespacesCreating', c1), ('NamespacesRemoving', c2), ('NamespacesStuckRemoving', c3), ('NamespacesHeld', c4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesLive_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesCreating_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c3,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c4\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolNamespacesLive_') OR startsWith(metric, 'CASPoolNamespacesCreating_') OR startsWith(metric, 'CASPoolNamespacesRemoving_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolNamespacesHeld_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('NamespacesLive', c0), ('NamespacesCreating', c1), ('NamespacesRemoving', c2), ('NamespacesStuckRemoving', c3), ('NamespacesHeld', c4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesLive_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesCreating_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c3,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c4\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolNamespacesLive_') OR startsWith(metric, 'CASPoolNamespacesCreating_') OR startsWith(metric, 'CASPoolNamespacesRemoving_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolNamespacesHeld_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('live', c0), ('creating', c1), ('removing', c2), ('stuck removing', c3), ('held', c4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesLive_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesCreating_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c3,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c4\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolNamespacesLive_') OR startsWith(metric, 'CASPoolNamespacesCreating_') OR startsWith(metric, 'CASPoolNamespacesRemoving_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolNamespacesHeld_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('live', c0), ('creating', c1), ('removing', c2), ('stuck removing', c3), ('held', c4)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -3618,12 +3618,12 @@
   {
    "type": "timeseries",
    "title": "Ref-log objects, held and stuck tables, fenced roots",
-   "description": "Metric names carry the disk suffix. CASPoolRefLogObjects growing without bound means the ref log is not being cleaned (checkpoint or fold stuck). Each point is the highest figure any server reported in that minute. The statistics carry no `Terminated` members: see the panel `Pool members by state` on the overview. A gap means the figure is unknown in that sample.",
+   "description": "Each line starts with the disk. `ref-log objects` growing without bound means the ref log is not being cleaned (checkpoint or fold stuck). Each point is the highest figure any server reported in that minute. The statistics carry no `Terminated` members: see the panel `Pool members by state` on the overview. A gap means the figure is unknown in that sample.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('RefLogObjects', c0), ('NamespacesHeld', c1), ('NamespacesStuckRemoving', c2), ('ServerRootsFenced', c3)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('RefLogObjects', c0), ('NamespacesHeld', c1), ('NamespacesStuckRemoving', c2), ('ServerRootsFenced', c3)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('ref-log objects', c0), ('held tables', c1), ('tables stuck removing', c2), ('fenced server roots', c3)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT t, series, any(v) AS v\nFROM (\n  SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolRefLogObjects_')) AS c0,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesHeld_')) AS c1,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolNamespacesStuckRemoving_')) AS c2,\n           maxOrNullIf(value, startsWith(metric, 'CASPoolServerRootsFenced_')) AS c3\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND disk IN ($disk)\n      AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_'))\n    GROUP BY t, disk\n  )\n  ARRAY JOIN [('ref-log objects', c0), ('held tables', c1), ('tables stuck removing', c2), ('fenced server roots', c3)] AS kv\n)\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -3883,12 +3883,12 @@
   {
    "type": "timeseries",
    "title": "Statistics age and fsck listed bytes",
-   "description": "CASFsckBlobsListedStoredBytes (bytes) exists only on the server that ran fsck. With CASPoolBlobsCondemnedStoredBytes it gives an approximate garbage share.",
+   "description": "`fsck listed bytes` (`CASFsckBlobsListedStoredBytes`) exists only on the server that ran fsck. With the condemned stored bytes it gives an approximate garbage share.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 4, position(metric, '_') - 4)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolStatisticsAgeSeconds_') OR startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 4, position(metric, '_') - 4)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolStatisticsAgeSeconds_') OR startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', transform(substring(metric, 4, position(metric, '_') - 4), ['PoolStatisticsAgeSeconds', 'FsckBlobsListedStoredBytes'], ['statistics age', 'fsck listed bytes'], substring(metric, 4, position(metric, '_') - 4))) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolStatisticsAgeSeconds_') OR startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', transform(substring(metric, 4, position(metric, '_') - 4), ['PoolStatisticsAgeSeconds', 'FsckBlobsListedStoredBytes'], ['statistics age', 'fsck listed bytes'], substring(metric, 4, position(metric, '_') - 4))) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolStatisticsAgeSeconds_') OR startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -3939,7 +3939,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/AgeSeconds$/"
+       "options": "/statistics age$/"
       },
       "properties": [
        {

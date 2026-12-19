@@ -271,7 +271,7 @@
   {
    "type": "stat",
    "title": "Not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Not scraped`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`).",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Down`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -464,7 +464,7 @@
   {
    "type": "stat",
    "title": "No pool",
-   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Not scraped`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Down`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -526,7 +526,7 @@
   },
   {
    "type": "stat",
-   "title": "GC stopped",
+   "title": "GC off",
    "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
@@ -1240,7 +1240,7 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
+   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -1315,7 +1315,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck partial",
+   "title": "Fsck scan",
    "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
@@ -1521,7 +1521,7 @@
   },
   {
    "type": "stat",
-   "title": "Round time",
+   "title": "Round",
    "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s.",
    "targets": [
     {
@@ -1647,7 +1647,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck garbage",
+   "title": "Fsck %",
    "description": "Condemned bytes of the newest GC statistics divided by the bytes the newest fsck scan listed. Approximation: the listed bytes are a snapshot of the scan, and the scan counts bodies that are not condemned. No value without a scan. The share from the GC statistics alone, which needs no scan, is the tile `Garbage %`. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
@@ -1782,7 +1782,7 @@
   },
   {
    "type": "stat",
-   "title": "Not scraped",
+   "title": "Down",
    "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {

@@ -2147,7 +2147,7 @@
   {
    "type": "timeseries",
    "title": "Last fsck: listed bytes, unreferenced and unaccounted blobs",
-   "description": "Blobs that are listed in the store but unknown to GC state and to every manifest (`BlobsUnaccounted`). Shows nothing until a fsck has run.",
+   "description": "Blobs that are listed in the store but unknown to GC state and to every manifest (`unaccounted blobs`). Shows nothing until a fsck has run.",
    "targets": [
     {
      "refId": "A",
@@ -2163,8 +2163,20 @@
     },
     {
      "refId": "B",
-     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASFsck(BlobsUnaccounted|BlobsUnreferenced)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"what\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsck(BlobsUnaccounted|BlobsUnreferenced)_.*\")",
-     "legendFormat": "{{what}} {{hostname}}",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckBlobsUnreferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "unreferenced blobs {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckBlobsUnaccounted_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "unaccounted blobs {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2203,7 +2215,7 @@
      {
       "matcher": {
        "id": "byRegexp",
-       "options": "/^Blobs(Unaccounted|Unreferenced) /"
+       "options": "/^(unaccounted|unreferenced) blobs /"
       },
       "properties": [
        {

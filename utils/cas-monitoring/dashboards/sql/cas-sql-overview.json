@@ -440,7 +440,7 @@
   },
   {
    "type": "stat",
-   "title": "Not 1 leader",
+   "title": "≠1 leader",
    "description": "Disks that do not have exactly one GC leader. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min.",
    "targets": [
     {
@@ -515,7 +515,7 @@
   },
   {
    "type": "stat",
-   "title": "GC stopped",
+   "title": "GC off",
    "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP` or whose GC scheduler exited (`CASGCIsStopped` is 1). Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0.",
    "targets": [
     {
@@ -971,7 +971,7 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan per disk: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck result` and `Fsck partial`, not here.",
+   "description": "Hard findings of the newest fsck scan per disk: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck result` and `Fsck scan`, not here.",
    "targets": [
     {
      "refId": "A",
@@ -1125,7 +1125,7 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran.",
+   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran.",
    "targets": [
     {
      "refId": "A",
@@ -1212,7 +1212,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck partial",
+   "title": "Fsck scan",
    "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. No data means no scan ran.",
    "targets": [
     {
@@ -1379,7 +1379,7 @@
   },
   {
    "type": "stat",
-   "title": "Back to back",
+   "title": "Nonstop",
    "description": "Leader rounds in the last hour after which the next round started at once: the round took at least 90 percent of the time to the next round start. A growing count means GC does not keep up with its period. Needs at least two rounds in the last hour.",
    "targets": [
     {
@@ -1533,7 +1533,7 @@
   },
   {
    "type": "stat",
-   "title": "Mount faults",
+   "title": "Mount err",
    "description": "Fences and failed remounts in the last hour: `MountFence` rows and failed `MountRemount` rows.",
    "targets": [
     {
@@ -1687,7 +1687,7 @@
   },
   {
    "type": "stat",
-   "title": "Store errors",
+   "title": "Store err",
    "description": "Share of object-store requests that failed in the last hour, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %.",
    "targets": [
     {
@@ -1846,7 +1846,7 @@
   },
   {
    "type": "stat",
-   "title": "Failed parts",
+   "title": "Bad parts",
    "description": "`NewPart` rows of `system.part_log` with an error other than deduplication (error 389), on the selected disks, in the last hour. A non-replicated `INSERT` that fails to commit leaves no row, so 0 does not rule out a failed commit: check `system.query_log` for exceptions. With a cache disk over the CAS disk, rows name the cache disk and are not counted.",
    "targets": [
     {
@@ -2852,7 +2852,7 @@
        },
        {
         "id": "displayName",
-        "value": "write admission"
+        "value": "write left"
        }
       ]
      },
@@ -2886,7 +2886,7 @@
        },
        {
         "id": "displayName",
-        "value": "namespaces wedged"
+        "value": "wedged"
        }
       ]
      },
@@ -2910,7 +2910,11 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "state detail"
+        "value": "detail"
+       },
+       {
+        "id": "custom.width",
+        "value": 160
        }
       ]
      },
@@ -2938,7 +2942,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "is read only"
+        "value": "read only"
        }
       ]
      },
@@ -2950,7 +2954,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "writer epoch"
+        "value": "epoch"
        }
       ]
      },
@@ -2962,7 +2966,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "lease renewal state"
+        "value": "renewal"
        }
       ]
      },
@@ -2974,7 +2978,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "lease renewal attempts"
+        "value": "renew tries"
        }
       ]
      },
@@ -2986,7 +2990,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "last lease renewal error"
+        "value": "renew error"
        }
       ]
      }
@@ -3122,7 +3126,7 @@
        },
        {
         "id": "displayName",
-        "value": "last success age"
+        "value": "last ok"
        }
       ]
      },
@@ -3160,7 +3164,7 @@
        },
        {
         "id": "displayName",
-        "value": "too few changes rounds"
+        "value": "too few"
        }
       ]
      },
@@ -3184,7 +3188,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "running now"
+        "value": "running"
        }
       ]
      },
@@ -3196,7 +3200,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "leader host"
+        "value": "leader"
        }
       ]
      },
@@ -3208,7 +3212,7 @@
       "properties": [
        {
         "id": "displayName",
-        "value": "leader last status"
+        "value": "last status"
        }
       ]
      }
