@@ -377,7 +377,9 @@ Iceberg::ManifestIteratorPtr IcebergIterator::createManifestIterator(
         manifest_list_entry.first_row_id,
         local_context,
         manifest_filter_dag,
-        table_state_snapshot->schema_id);
+        table_state_snapshot->schema_id,
+        /* parquet_files_read_by_name_mapping */ data_snapshot && data_snapshot->name_mapping
+            && data_snapshot->name_mapping_schema_id == table_schema_id);
 }
 
 Iceberg::ProcessedManifestFileEntryPtr IcebergIterator::nextDataFileEntry()
@@ -484,6 +486,12 @@ ObjectInfoPtr IcebergIterator::next(size_t)
             resolved_key);
 
         object_info->info.requires_external_storage = (storage_to_use != object_storage);
+        /// A data file is listed only from a snapshot.
+        chassert(data_snapshot);
+        /// A read of an older schema (time travel) resolves the columns of a file without field ids by their names in the
+        /// schema the file was written with, then evolves them by field ids like any other file.
+        object_info->name_mapping
+            = data_snapshot->name_mapping_schema_id == table_schema_id ? data_snapshot->name_mapping : nullptr;
 
         const auto & data_file_path = object_info->info.data_object_file_path_key;
         bool has_deletion_vector = false;
@@ -632,13 +640,21 @@ ObjectInfoPtr IcebergIterator::next(size_t)
                 object_info->info.data_object_file_path_key);
         }
 
-        object_info->relative_path_with_metadata.setFileMetaInfo(std::make_shared<DataFileMetaInfo>(
-                                    *persistent_components.schema_processor,
-                                    table_schema_id, /// current schema id to use current column names
-                                    manifest_file_entry->resolved_schema_id, /// file's schema id to interpret value_bounds bytes
-                                    manifest_file_entry->parsed_entry->columns_infos,
-                                    manifest_file_entry->parsed_entry->value_bounds,
-                                    data_file_path.serialize()));
+        /// A Parquet file of a table with a name mapping is read with the current schema (`IcebergMetadata::getReadSchemaId`).
+        /// Its statistics are keyed by the field ids of the schema it was written with, which do not tell the columns of the
+        /// current schema it has (a column dropped and added again has a new field id, but a file without field ids has it by
+        /// name), so the read optimization must not take a column without statistics for absent and read it as NULL.
+        const bool read_with_current_schema = manifest_file_entry->resolved_schema_id != table_schema_id
+            && Poco::toLower(manifest_file_entry->parsed_entry->file_format) == "parquet"
+            && *object_info->name_mapping;
+        if (!read_with_current_schema)
+            object_info->relative_path_with_metadata.setFileMetaInfo(std::make_shared<DataFileMetaInfo>(
+                                        *persistent_components.schema_processor,
+                                        table_schema_id, /// current schema id to use current column names
+                                        manifest_file_entry->resolved_schema_id, /// file's schema id to interpret value_bounds bytes
+                                        manifest_file_entry->parsed_entry->columns_infos,
+                                        manifest_file_entry->parsed_entry->value_bounds,
+                                        data_file_path.serialize()));
 
         /// Only distributed tasks need compatibility checks, which parse every delete-file URI.
         if (tasks_go_to_other_replicas && !object_info->info.requires_external_storage)

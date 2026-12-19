@@ -19,6 +19,7 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Compaction.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/FileNamesGenerator.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergWrites.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/MetadataGenerator.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/MultipleFileWriter.h>
@@ -787,10 +788,17 @@ RewriteResult rewriteBins(
             SharedHeader read_header = sample_block;
             ColumnMapperPtr column_mapper = is_parquet ? current_schema_column_mapper : nullptr;
             std::shared_ptr<ExpressionActions> schema_transform;
-            if (file_entry.schema_id != current_schema_id_int)
+            if (file_entry.schema_id != current_schema_id_int && is_parquet && current_schema_column_mapper->getNameMapping())
+            {
+                /// As in `IcebergMetadata::getReadSchemaId`: the field ids of the name mapping are those of the current schema.
+                column_mapper = schema_processor.getColumnMapperById(current_schema_id_int, current_schema_column_mapper->getNameMappingPtr());
+                if (auto write_schema_mapper = schema_processor.getColumnMapperById(file_entry.schema_id, /* name_mapping */ nullptr))
+                    column_mapper->setWriteSchemaEncoding(write_schema_mapper->getStorageColumnEncoding());
+            }
+            else if (file_entry.schema_id != current_schema_id_int)
             {
                 read_header = makeHeaderFromSchema(schema_processor, file_entry.schema_id);
-                column_mapper = is_parquet ? schema_processor.getColumnMapperById(file_entry.schema_id) : nullptr;
+                column_mapper = is_parquet ? schema_processor.getColumnMapperById(file_entry.schema_id, /* name_mapping */ nullptr) : nullptr;
                 auto dag = schema_processor.getSchemaTransformationDagByIds(context, file_entry.schema_id, current_schema_id_int);
                 schema_transform = std::make_shared<ExpressionActions>(dag->clone());
             }
@@ -1404,7 +1412,13 @@ BinPackCommitResult executeBinPackCompaction(
         /// The rewrite reads and writes the schema of the metadata it commits against, not the
         /// storage's in-memory columns, which may be older than that metadata.
         const SharedHeader sample_block = makeHeaderFromSchema(schema_processor, current_schema_id_int);
-        const ColumnMapperPtr current_schema_column_mapper = createColumnMapper(current_schema);
+        /// With the name mapping of that metadata, which resolves the columns of files without field ids (e.g. registered
+        /// by `add_files`).
+        const auto name_mapping = getMetadataNameMapping(metadata_object);
+        const ColumnMapperPtr current_schema_column_mapper
+            = schema_processor.getColumnMapperById(current_schema_id_int, name_mapping ? name_mapping->get() : nullptr);
+        if (!current_schema_column_mapper)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "No column mapper for current-schema-id {}", current_schema_id);
 
         /// Phase 1: Read small files and write merged data files.
         auto rewrite = rewriteBins(

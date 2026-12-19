@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
@@ -1596,12 +1597,13 @@ bool IcebergSchemaProcessor::clickHouseTypeAnnotationsUnchanged(Int32 schema_id,
     return it != clickhouse_type_annotations_by_schema_ids.end() && it->second == schema_annotations;
 }
 
-ColumnMapperPtr IcebergSchemaProcessor::getColumnMapperById(Int32 id) const
+ColumnMapperPtr IcebergSchemaProcessor::getColumnMapperById(Int32 id, NameMappingPtr name_mapping) const
 {
     auto schema = getIcebergTableSchemaById(id);
     if (!schema)
         return nullptr;
     auto column_mapper = createColumnMapper(schema);
+    column_mapper->setNameMapping(std::move(name_mapping));
     if (Int64 known_last_column_id = last_column_id.load(); known_last_column_id >= 0)
         column_mapper->setLastAssignedFieldId(known_last_column_id);
     return column_mapper;

@@ -58,6 +58,7 @@ private:
 #if USE_AVRO
 
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 #include <Storages/ObjectStorage/Utils.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ExternalPathResolver.h>
 #include <base/defines.h>
@@ -129,6 +130,12 @@ struct IcebergDataObjectInfo : public ObjectInfo, std::enable_shared_from_this<I
     std::shared_ptr<ObjectInfo> clone() const override { return std::make_shared<IcebergDataObjectInfo>(*this); }
 
     Iceberg::IcebergObjectSerializableInfo info;
+
+    /// The name mapping of the metadata version the file was listed from, null if that metadata has none. It decides
+    /// the schema a Parquet file is read with (`IcebergMetadata::getReadSchemaId`), and the iterator decides from it
+    /// too whether the file statistics can be used. Set by `IcebergIterator`, or from the read task on a replica of a
+    /// cluster function (`ClusterFunctionReadTaskResponse`). Unset in object infos that are not read.
+    std::optional<Iceberg::MetadataNameMappingPtr> name_mapping;
 
 private:
     ObjectStoragePtr resolved_storage;

@@ -172,7 +172,9 @@ public:
     Int32 getSchemaIdForSnapshot(Int64 snapshot_id) const;
     std::optional<Int32> tryGetSchemaIdForSnapshot(Int64 snapshot_id) const;
 
-    ColumnMapperPtr getColumnMapperById(Int32 id) const;
+    /// `name_mapping` resolves the columns of data files without field ids. It must be the one of the metadata version
+    /// the caller reads (see `MetadataNameMapping`). May be null.
+    ColumnMapperPtr getColumnMapperById(Int32 id, NameMappingPtr name_mapping) const;
 
     void updateLastColumnId(Int32 last_column_id_);
 

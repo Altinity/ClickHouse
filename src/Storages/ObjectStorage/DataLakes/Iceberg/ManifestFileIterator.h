@@ -95,7 +95,8 @@ public:
         std::optional<UInt64> inherited_first_row_id,
         DB::ContextPtr context,
         std::shared_ptr<const ActionsDAG> filter_dag_,
-        Int32 table_snapshot_schema_id_);
+        Int32 table_snapshot_schema_id_,
+        bool parquet_files_read_by_name_mapping_ = false);
 
     ManifestFileEntriesHandle getFilesWithoutDeletedHandle() const;
 
@@ -142,7 +143,8 @@ private:
         size_t partition_spec_fields_count,
         size_t total_rows,
         std::shared_ptr<const ActionsDAG> filter_dag,
-        Int32 table_snapshot_schema_id);
+        Int32 table_snapshot_schema_id,
+        bool parquet_files_read_by_name_mapping);
 
     ProcessedManifestFileEntryPtr processRow(size_t row_index);
 
@@ -164,6 +166,12 @@ private:
     /// Total number of fields in the partition spec, including ones skipped from the partition key.
     const size_t partition_spec_fields_count;
     const Int32 table_snapshot_schema_id;
+    /// The table has a name mapping, so a Parquet file written under an older schema is read with the current schema
+    /// (`IcebergMetadata::getReadSchemaId`). The column statistics of such a file are keyed by the field ids of the schema
+    /// it was written with, and do not describe the columns of the current schema that the filter is made of: a column
+    /// renamed, or dropped and added again, takes the name of a column of the file under a new field id.
+    /// So the statistics of such a file are not used for pruning; its partition values are still.
+    const bool parquet_files_read_by_name_mapping;
 
     /// Iteration state
     const size_t total_rows;

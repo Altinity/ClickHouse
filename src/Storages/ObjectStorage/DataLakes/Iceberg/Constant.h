@@ -89,6 +89,10 @@ DEFINE_ICEBERG_FIELD(file_sequence_number);
 DEFINE_ICEBERG_FIELD(snapshot_id);
 DEFINE_ICEBERG_FIELD(statistics);
 DEFINE_ICEBERG_FIELD(properties);
+
+/// Table property that holds the Iceberg name mapping: names of the columns of data files without field ids -> field ids.
+constexpr const char * name_mapping_property = "schema.name-mapping.default";
+
 DEFINE_ICEBERG_FIELD(owner);
 DEFINE_ICEBERG_FIELD(column_sizes);
 DEFINE_ICEBERG_FIELD(value_counts);
