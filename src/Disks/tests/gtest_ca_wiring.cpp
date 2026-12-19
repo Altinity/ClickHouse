@@ -28,12 +28,14 @@
 #include <Poco/Util/MapConfiguration.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Common/Exception.h>
+#include <Storages/MergeTree/MergeTreeData.h>
 #include <base/scope_guard.h>
 #include <algorithm>
 #include <fstream>
 #include <atomic>
 #include <mutex>
 #include <set>
+#include <string_view>
 
 namespace DB::ErrorCodes
 {
@@ -218,6 +220,11 @@ TEST(CASPartPathParser, MovingPathsReportTheSharedMovingComponent)
     EXPECT_EQ(d->part_name, std::string(kMovingDirName));
     EXPECT_EQ(d->file, "all_1_1_0/data.bin");
 }
+
+static_assert(std::string_view(DB::MergeTreeData::DETACHED_DIR_NAME) == DB::Cas::kDetachedDirName,
+    "The CAS part path parser and MergeTreeData must agree on the detached directory name");
+static_assert(std::string_view(DB::MergeTreeData::MOVING_DIR_NAME) == DB::Cas::kMovingDirName,
+    "The CAS part path parser and MergeTreeData must agree on the moving directory name");
 
 TEST(CASPartPathParser, MovingPathsNonAtomicFoldIntoTheTableNamespace)
 {
