@@ -23,7 +23,7 @@ with raw payload zones for blobs and manifests.
 **Write path.** Conditional writes for mutable metadata/control objects; mandatory blob `HEAD`
 followed by adoption or unconditional, multipart-capable publication; a bounded thread pool
 fanning out multi-blob part materialization in parallel; carry-forward on mutation for `Wide` parts
-(an untouched column is re-referenced, not re-hashed); opt-in `Packed` parts through
+(an untouched column is re-referenced, not re-hashed); experimental `Packed` parts, enabled explicitly through
 `cas_allow_packed_parts`, with each base or projection `data.packed` archive published as one CAS
 blob. `INSERT` and merge select `Packed` from the part-storage thresholds only when the actual
 destination disk allows it. A mutation preserves the source storage type, except that destination
