@@ -529,7 +529,7 @@
    },
    "id": 4,
    "gridPos": {
-    "h": 7,
+    "h": 8,
     "w": 12,
     "x": 0,
     "y": 9
@@ -757,6 +757,121 @@
    "id": 6
   },
   {
+   "type": "timeseries",
+   "title": "Failed or throttled share of S3 requests, read and write (5 min)",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    },
+    {
+     "refId": "B",
+     "query": "SELECT t, groupArray((concat('write ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((concat('write ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 0.05
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "thresholdsStyle": {
+       "mode": "line"
+      },
+      "axisSoftMax": 0.1
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 22,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 17
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
    "type": "row",
    "title": "Errors and failures",
    "collapsed": false,
@@ -912,7 +1027,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 33
+    "y": 31
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -971,7 +1086,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 33
+    "y": 31
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1029,10 +1144,10 @@
     "overrides": []
    },
    "gridPos": {
-    "h": 6,
+    "h": 5,
     "w": 12,
     "x": 0,
-    "y": 41
+    "y": 39
    },
    "options": {
     "showHeader": true,
@@ -1091,10 +1206,10 @@
     "overrides": []
    },
    "gridPos": {
-    "h": 6,
+    "h": 5,
     "w": 12,
     "x": 12,
-    "y": 41
+    "y": 39
    },
    "options": {
     "showHeader": true,
@@ -1287,7 +1402,7 @@
     "h": 8,
     "w": 24,
     "x": 0,
-    "y": 47
+    "y": 44
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1303,7 +1418,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 55
+    "y": 52
    },
    "id": 14
   },
@@ -1399,7 +1514,7 @@
     "h": 8,
     "w": 16,
     "x": 0,
-    "y": 56
+    "y": 53
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1458,7 +1573,7 @@
     "h": 8,
     "w": 8,
     "x": 16,
-    "y": 56
+    "y": 53
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1474,7 +1589,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 64
+    "y": 61
    },
    "id": 17
   },
@@ -1554,7 +1669,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 65
+    "y": 62
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1657,7 +1772,7 @@
     "h": 10,
     "w": 24,
     "x": 0,
-    "y": 72
+    "y": 69
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1756,7 +1871,7 @@
     "h": 8,
     "w": 24,
     "x": 0,
-    "y": 82
+    "y": 79
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1816,128 +1931,13 @@
     "h": 6,
     "w": 24,
     "x": 0,
-    "y": 90
+    "y": 87
    },
    "options": {
     "showHeader": true,
     "cellHeight": "sm"
    },
    "id": 21
-  },
-  {
-   "type": "timeseries",
-   "title": "Failed or throttled share of S3 requests, read and write (5 min)",
-   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
-   "targets": [
-    {
-     "refId": "A",
-     "query": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
-     "format": "time_series",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
-     "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
-    },
-    {
-     "refId": "B",
-     "query": "SELECT t, groupArray((concat('write ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT t, groupArray((concat('write ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
-     "format": "time_series",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
-     "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
-    }
-   ],
-   "fieldConfig": {
-    "defaults": {
-     "unit": "percentunit",
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "green",
-        "value": null
-       },
-       {
-        "color": "red",
-        "value": 0.05
-       }
-      ]
-     },
-     "min": 0,
-     "custom": {
-      "drawStyle": "line",
-      "lineWidth": 1,
-      "fillOpacity": 0,
-      "showPoints": "never",
-      "spanNulls": false,
-      "stacking": {
-       "mode": "none",
-       "group": "A"
-      },
-      "thresholdsStyle": {
-       "mode": "line"
-      },
-      "axisSoftMax": 0.1
-     }
-    },
-    "overrides": []
-   },
-   "options": {
-    "legend": {
-     "displayMode": "table",
-     "placement": "bottom",
-     "calcs": [
-      "lastNotNull",
-      "max"
-     ]
-    },
-    "tooltip": {
-     "mode": "multi",
-     "sort": "desc"
-    }
-   },
-   "id": 22,
-   "gridPos": {
-    "h": 8,
-    "w": 12,
-    "x": 12,
-    "y": 17
-   },
-   "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
-   }
   }
  ]
 }
