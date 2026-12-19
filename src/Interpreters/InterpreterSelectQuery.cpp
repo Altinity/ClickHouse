@@ -1390,7 +1390,8 @@ Block InterpreterSelectQuery::getSampleBlockImpl()
         /// A row-level filter refused for push-down is applied as a FilterStep right above
         /// the read, which only the first processing stage adds. A storage processing further
         /// (e.g. Distributed or a wrapper over it) would silently skip the policy, so fail closed instead.
-        if (row_policy_info && from_stage > QueryProcessingStage::FetchColumns && !shouldPushRowLevelFilterToStorage())
+        if (row_policy_info && from_stage > QueryProcessingStage::FetchColumns && !shouldPushRowLevelFilterToStorage()
+            && !storage->forwardsRowPolicyInRemoteRead(context))
             throw Exception(ErrorCodes::ILLEGAL_PREWHERE,
                 "Row policy filter for {} cannot be pushed into the storage read, and the storage processes "
                 "the query remotely, so the filter cannot be applied. Define the policy on the underlying tables "

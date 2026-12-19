@@ -186,6 +186,10 @@ public:
     /// per query, hence the context.
     virtual bool appliesRowLevelFilterInRead(ContextPtr) const { return !isRemote(); }
 
+    /// Returns true if read() itself forwards the row policy of this table to the servers that
+    /// process the query remotely, so the initiator must not refuse the query as unfilterable.
+    virtual bool forwardsRowPolicyInRemoteRead(ContextPtr) const { return false; }
+
     /// Returns true if the storage replicates SELECT, INSERT and ALTER commands among replicas.
     virtual bool supportsReplication() const { return false; }
 
