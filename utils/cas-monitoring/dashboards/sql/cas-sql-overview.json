@@ -38,7 +38,8 @@
     "enable": true,
     "iconColor": "orange",
     "name": "Server restarts",
-    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev"
+    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev",
+    "hide": true
    }
   ]
  },
@@ -274,7 +275,7 @@
    "id": 2,
    "gridPos": {
     "h": 4,
-    "w": 3,
+    "w": 4,
     "x": 0,
     "y": 1
    },
@@ -338,8 +339,8 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
+    "w": 4,
+    "x": 4,
     "y": 1
    },
    "options": {
@@ -428,8 +429,8 @@
    "id": 4,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
+    "w": 4,
+    "x": 8,
     "y": 1
    },
    "datasource": {
@@ -503,8 +504,8 @@
    "id": 5,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
+    "w": 4,
+    "x": 12,
     "y": 1
    },
    "datasource": {
@@ -567,8 +568,8 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 12,
+    "w": 4,
+    "x": 16,
     "y": 1
    },
    "options": {
@@ -658,8 +659,8 @@
    "id": 7,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 15,
+    "w": 4,
+    "x": 20,
     "y": 1
    },
    "datasource": {
@@ -726,9 +727,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 18,
-    "y": 1
+    "w": 4,
+    "x": 0,
+    "y": 5
    },
    "options": {
     "colorMode": "background",
@@ -812,9 +813,9 @@
    "id": 9,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 21,
-    "y": 1
+    "w": 4,
+    "x": 4,
+    "y": 5
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -883,8 +884,8 @@
    "id": 10,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 0,
+    "w": 4,
+    "x": 8,
     "y": 5
    },
    "datasource": {
@@ -958,8 +959,8 @@
    "id": 11,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
+    "w": 4,
+    "x": 12,
     "y": 5
    },
    "datasource": {
@@ -1022,8 +1023,8 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
+    "w": 4,
+    "x": 16,
     "y": 5
    },
    "options": {
@@ -1101,8 +1102,8 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
+    "w": 4,
+    "x": 20,
     "y": 5
    },
    "options": {
@@ -1189,9 +1190,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 12,
-    "y": 5
+    "w": 4,
+    "x": 0,
+    "y": 9
    },
    "options": {
     "colorMode": "background",
@@ -1277,9 +1278,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 15,
-    "y": 5
+    "w": 4,
+    "x": 4,
+    "y": 9
    },
    "options": {
     "colorMode": "background",
@@ -1367,9 +1368,9 @@
    "id": 16,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 18,
-    "y": 5
+    "w": 4,
+    "x": 8,
+    "y": 9
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1435,9 +1436,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 21,
-    "y": 5
+    "w": 4,
+    "x": 12,
+    "y": 9
    },
    "options": {
     "colorMode": "background",
@@ -1521,8 +1522,8 @@
    "id": 18,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 0,
+    "w": 4,
+    "x": 16,
     "y": 9
    },
    "datasource": {
@@ -1600,8 +1601,8 @@
    "id": 19,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
+    "w": 4,
+    "x": 20,
     "y": 9
    },
    "datasource": {
@@ -1675,9 +1676,9 @@
    "id": 20,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
-    "y": 9
+    "w": 4,
+    "x": 0,
+    "y": 13
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1744,9 +1745,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
-    "y": 9
+    "w": 4,
+    "x": 4,
+    "y": 13
    },
    "options": {
     "colorMode": "background",
@@ -1823,9 +1824,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 12,
-    "y": 9
+    "w": 4,
+    "x": 8,
+    "y": 13
    },
    "options": {
     "colorMode": "background",
@@ -1902,9 +1903,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 15,
-    "y": 9
+    "w": 4,
+    "x": 12,
+    "y": 13
    },
    "options": {
     "colorMode": "background",
@@ -1982,9 +1983,9 @@
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 18,
-    "y": 9
+    "w": 4,
+    "x": 16,
+    "y": 13
    },
    "options": {
     "colorMode": "background",
@@ -2068,9 +2069,9 @@
    "id": 51,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 21,
-    "y": 9
+    "w": 4,
+    "x": 20,
+    "y": 13
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2086,7 +2087,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 13
+    "y": 17
    },
    "id": 42
   },
@@ -2157,9 +2158,9 @@
    "id": 43,
    "gridPos": {
     "h": 4,
-    "w": 3,
+    "w": 6,
     "x": 0,
-    "y": 14
+    "y": 18
    }
   },
   {
@@ -2237,9 +2238,9 @@
    "id": 44,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
-    "y": 14
+    "w": 6,
+    "x": 6,
+    "y": 18
    }
   },
   {
@@ -2310,9 +2311,9 @@
    "id": 45,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
-    "y": 14
+    "w": 6,
+    "x": 12,
+    "y": 18
    }
   },
   {
@@ -2382,9 +2383,9 @@
    "id": 46,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
-    "y": 14
+    "w": 6,
+    "x": 18,
+    "y": 18
    }
   },
   {
@@ -2454,9 +2455,9 @@
    "id": 49,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 12,
-    "y": 14
+    "w": 6,
+    "x": 0,
+    "y": 22
    }
   },
   {
@@ -2526,9 +2527,9 @@
    "id": 50,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 15,
-    "y": 14
+    "w": 6,
+    "x": 6,
+    "y": 22
    }
   },
   {
@@ -2629,9 +2630,9 @@
    "id": 47,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 18,
-    "y": 14
+    "w": 6,
+    "x": 12,
+    "y": 22
    }
   },
   {
@@ -2701,9 +2702,9 @@
    "id": 48,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 21,
-    "y": 14
+    "w": 6,
+    "x": 18,
+    "y": 22
    }
   },
   {
@@ -2715,7 +2716,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 18
+    "y": 26
    },
    "id": 25
   },
@@ -3000,7 +3001,7 @@
     "h": 8,
     "w": 14,
     "x": 0,
-    "y": 19
+    "y": 27
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3222,7 +3223,7 @@
     "h": 8,
     "w": 10,
     "x": 14,
-    "y": 19
+    "y": 27
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3403,7 +3404,7 @@
     "h": 6,
     "w": 12,
     "x": 0,
-    "y": 27
+    "y": 35
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3491,7 +3492,7 @@
     "h": 6,
     "w": 12,
     "x": 12,
-    "y": 27
+    "y": 35
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3725,7 +3726,7 @@
     "h": 5,
     "w": 16,
     "x": 0,
-    "y": 33
+    "y": 41
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3878,7 +3879,7 @@
     "h": 5,
     "w": 8,
     "x": 16,
-    "y": 33
+    "y": 41
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3894,7 +3895,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 38
+    "y": 46
    },
    "id": 31
   },
@@ -4047,7 +4048,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 39
+    "y": 47
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4114,7 +4115,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 39
+    "y": 47
    },
    "options": {
     "legend": {
@@ -4291,7 +4292,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 47
+    "y": 55
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4382,7 +4383,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 47
+    "y": 55
    },
    "options": {
     "legend": {
@@ -4456,7 +4457,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 55
+    "y": 63
    },
    "options": {
     "legend": {
@@ -4584,7 +4585,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 55
+    "y": 63
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4600,7 +4601,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 63
+    "y": 71
    },
    "id": 38
   },
@@ -4672,7 +4673,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 64
+    "y": 72
    },
    "options": {
     "legend": {
@@ -4755,7 +4756,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 64
+    "y": 72
    },
    "options": {
     "legend": {
@@ -4838,7 +4839,7 @@
     "h": 8,
     "w": 24,
     "x": 0,
-    "y": 72
+    "y": 80
    },
    "options": {
     "legend": {
@@ -4862,7 +4863,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 80
+    "y": 88
    },
    "id": 53
   },
@@ -4943,7 +4944,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 81
+    "y": 89
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -5026,7 +5027,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 81
+    "y": 89
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",

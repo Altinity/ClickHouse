@@ -43,7 +43,8 @@
     "titleFormat": "Server restart",
     "textFormat": "{{hostname}} started less than 2 minutes earlier",
     "tagKeys": "hostname",
-    "useValueForTime": false
+    "useValueForTime": false,
+    "hide": true
    }
   ]
  },

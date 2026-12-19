@@ -38,7 +38,8 @@
     "enable": true,
     "iconColor": "orange",
     "name": "Server restarts",
-    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev"
+    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev",
+    "hide": true
    }
   ]
  },
