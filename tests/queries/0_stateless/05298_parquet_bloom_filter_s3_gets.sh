@@ -6,6 +6,9 @@
 # remote_filesystem_read_prefetch = 0 keeps that prefetch off. remote_read_min_bytes_for_seek is what the
 # Parquet reader uses as the gap it will still merge, so 1 byte leaves merging to bloom-filter coalescing.
 # Dictionary-filter pushdown is off: each dictionary page is its own GET and is not part of the bloom-filter read.
+# The footer read is pinned to the 8-byte minimum, so the reader fetches exactly the footer and retains no tail.
+# The default tail (at least 128 KiB) would cover this small file's bloom filters, which sit right before the footer,
+# and serve them from memory, hiding the GETs this test counts.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -46,6 +49,7 @@ s3_gets()
             input_format_parquet_page_filter_push_down = 0,
             input_format_parquet_use_offset_index = 0,
             input_format_parquet_dictionary_filter_push_down = 0,
+            input_format_parquet_footer_read_size = 8,
             input_format_parquet_bloom_filter_coalesce_max_bytes = ${coalesce_max}
     " 2>&1 | awk '
         $0 ~ /S3GetObject:/ { gets += $(NF-1) }
