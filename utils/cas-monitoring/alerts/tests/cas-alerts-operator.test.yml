@@ -1993,7 +1993,7 @@ tests:
           - exp_labels: {severity: ticket, namespace: ns2, chi: a}
             exp_annotations:
               summary: "No server shows CAS pool statistics in ns2/a"
-              description: "A server holds the GC lease, but no server shows pool statistics for 30 minutes, so the other pool-statistics rules and the pool size, garbage and deduplication panels have no data. It sees only statistics absent on every server: a server that keeps an older generation keeps it silent, so also compare statistics_generation across servers. A GC round whose statistics step fails still succeeds, so the GC rules stay silent. A server without pull request 3144 never shows statistics: remove this rule there. First check: statistics_generation and statistics_time in system.cas_gc on the GC leader, then WARNING lines that start with `CAS GC pool statistics:` in its log."
+              description: "A server holds the GC lease, but no server shows pool statistics for 30 minutes, so the other pool-statistics rules and the pool size, garbage and deduplication panels have no data. It sees only statistics absent on every server: a server that keeps an older generation keeps it silent, so also compare statistics_generation across servers. A GC round whose statistics step fails still succeeds, so the GC rules stay silent. First check: statistics_generation and statistics_time in system.cas_gc on the GC leader, then WARNING lines that start with `CAS GC pool statistics:` in its log."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-alerts"
   - interval: 15s
     # CasPoolStatisticsMissing: no GC series at all: silent (CasGcSchedulerMissing covers it)
