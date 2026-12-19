@@ -87,8 +87,9 @@ ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_packed MATERIALIZE PROJECTION p SETTINGS 
 ${CLICKHOUSE_CLIENT} -q "SELECT 't_packed storage', groupUniqArray(part_storage_type) FROM system.parts WHERE database = currentDatabase() AND table = 't_packed' AND active"
 report t_packed "${AGGREGATING_QUERY//__TABLE__/t_packed}"
 
-# More than ten temporary parts need a second merge level. The rebuild block is `min_insert_block_size_rows` rows (1048449 by
-# default, which the tags keep), so 16 million rows are 1.5 times the ten blocks that already force it.
+# One merge takes at most ten temporary parts, so an eleventh needs a second level. The rebuild block is about
+# `min_insert_block_size_rows` rows (1048449 by default, which the tags keep), so 16 million rows give about fifteen parts.
+# The printed level shows that the second level ran.
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE IF EXISTS t_levels SYNC"
 ${CLICKHOUSE_CLIENT} -q "CREATE TABLE t_levels (a UInt32, b UInt8) ENGINE = MergeTree ORDER BY a
     SETTINGS disk = $(disk_of t_levels 0), min_bytes_for_wide_part = 0"
@@ -97,4 +98,3 @@ ${CLICKHOUSE_CLIENT} -q "INSERT INTO t_levels SELECT number, number % 16 FROM nu
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_levels ADD PROJECTION p (SELECT a, b ORDER BY b)"
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_levels MATERIALIZE PROJECTION p SETTINGS mutations_sync = 2"
 report t_levels "SELECT sum(a), count() FROM t_levels WHERE b = 3"
-

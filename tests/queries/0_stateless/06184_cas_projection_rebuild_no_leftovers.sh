@@ -8,9 +8,10 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# Each key `b` holds two rows, so the aggregating projection is half the table and a query prefers it. The rebuild writes one
-# temporary projection part per block of `min_insert_block_size_rows` rows (1048449 unless a setting changes it, which the tags
-# rule out), so ROWS is more than twice that block and each projection gets at least two temporary parts.
+# Each key `b` holds two rows, so the aggregating projection is half the table and a query prefers it. The rebuild squashes
+# its input into blocks of about `min_insert_block_size_rows` rows (1048449 unless a setting changes it, which the tags rule
+# out) and writes a temporary projection part per block. ROWS is more than twice that; each case prints whether several
+# temporary parts were merged.
 ROWS=2400000
 
 disk_of()
@@ -85,4 +86,3 @@ materialize_case t_replicated "ReplicatedMergeTree('/clickhouse/tables/{database
 create_table t_update "MergeTree" 1 ", PROJECTION p (${SORTING})"
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_update UPDATE b = b + 1 WHERE 1 SETTINGS mutations_sync = 2"
 report t_update "${SORTING_QUERY//__TABLE__/t_update}"
-

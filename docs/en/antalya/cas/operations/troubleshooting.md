@@ -255,24 +255,25 @@ There is no bound on how long the call takes to return after a stop.
 ## Attach a detached part whose name has a prefix {#attach-prefixed-detached-part}
 
 The server detaches a part it does not trust under a prefixed name such as `broken_all_0_0_0_2` or `covered-by-broken_all_0_0_0`.
-A CAS disk holds no directories to rename, so attach the part from its prefixed directory with `ATTACH PART ... FROM`. The server keeps running and no tool is needed:
+`ALTER TABLE ... ATTACH PART ... FROM` attaches a part from such a directory while the server runs:
 
 ```sql
-SELECT name, reason FROM system.detached_parts WHERE database = 'db' AND table = 't';
-
-ALTER TABLE db.t ATTACH PART 'all_0_0_0' FROM 'covered-by-broken_all_0_0_0';
+ALTER TABLE db.t ATTACH PART '<part name>' FROM '<directory in detached>';
 ```
 
-The first argument is the part name without the prefix, the second is the directory under `detached/`. The part gets a new block number, and its directory leaves `detached/`.
+The first argument is the part name without the prefix, the second is the directory under `detached/`.
 
-Choose the part before you attach:
+This section covers one cause: `CHECK TABLE` reported `file <projection>_<n>.tmp_proj not in manifest` (code 107) for a part whose projection was rebuilt, and on a `ReplicatedMergeTree` table detached it. The rows of such a part are intact. For any other reason a `broken_` part may hold damaged data: do not attach it by this recipe.
 
-- A `covered-by-broken_` part holds the rows of its own block range only, which the name shows (`all_<min block>_<max block>_<level>`). Compare it with `system.parts` (active parts) and with the other detached parts first.
-- Attach one part per block range. Attaching parts whose ranges overlap, or overlap an active part, duplicates their rows.
-- A `broken_` part is the one whose check failed. It can fail `CHECK TABLE` again and be detached again.
+Before you attach:
 
-`CHECK TABLE` can report missing `*.tmp_proj` files on a part that an earlier `MATERIALIZE PROJECTION` produced. Such a part keeps those manifest entries after you attach it. Loading or attaching does not remove them. A rewrite of the part does: `OPTIMIZE TABLE db.t FINAL`, `ALTER TABLE db.t MATERIALIZE PROJECTION <name>`, or a mutation.
+- With several replicas, wait: the replica fetches the part again by itself. Check `system.replication_queue`. Attaching by hand next to a pending fetch duplicates rows.
+- List the candidates: `SELECT name, reason FROM system.detached_parts WHERE database = 'db' AND table = 't'`, and the active parts in `system.parts`.
+- Attach the `broken_` part. It is the newest version of its block range. A `covered-by-broken_` part is an older version of the same range, or of a part of it: it lacks later mutations, so rows deleted or updated since then come back.
+- Do not attach two parts whose block ranges overlap, or a part whose range overlaps an active part: the rows are duplicated.
 
-`CHECK TABLE` on a `ReplicatedMergeTree` table detaches a part it finds broken and queues a fetch. With a single replica there is nothing to fetch, so the table is left with an empty part and no rows. Do not run `CHECK TABLE` on such a table until a rewrite has replaced the attached part. On a `MergeTree` table `CHECK TABLE` only reports the error and leaves the part in place.
+Then, in this order:
 
-A part attached from before a projection was added has no projection. Run `ALTER TABLE db.t MATERIALIZE PROJECTION <name>` to build it.
+1. Attach the part and check that it is active in `system.parts` and gone from `system.detached_parts`. On a `ReplicatedMergeTree` table a part that duplicates existing data is not attached and stays in `detached/`.
+2. Rewrite the part: `OPTIMIZE TABLE db.t FINAL SETTINGS alter_sync = 2`. Attaching does not change the part's manifest, so the attached part still fails the check. Check that the active part has a new name.
+3. Only now run `CHECK TABLE`. On a `ReplicatedMergeTree` table an earlier `CHECK TABLE` detaches the part again; with a single replica the lost range is then replaced by an empty part. On a `MergeTree` table `CHECK TABLE` only reports the error.
