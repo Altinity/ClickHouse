@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -2129,6 +2130,11 @@ FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress,
                    size_t fix_concurrency, bool read_creator_slots)
 {
     FsckReport report;
+    /// The request engine runs a background owner's check before it reissues a failed request, so a failing request
+    /// stops at the interruption, not at the end of its retry window.
+    std::optional<OwnerScope> interruption;
+    if (deadline.interruptible())
+        interruption.emplace(OwnerScope::background([&deadline] { deadline.throwIfInterrupted(); }));
     try
     {
         runFsckImpl(store, detail, on_progress, deadline, namespace_prefix, fix_legacy_markers, verify_intents, fix_concurrency,

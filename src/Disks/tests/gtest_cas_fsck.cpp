@@ -6837,6 +6837,51 @@ TEST(CASFsckInterrupt, NoQueryMeansNoInterruption)
     EXPECT_NO_THROW(makeQueryInterruptCheck(nullptr)());
 }
 
+/// A request that keeps failing is reissued until its retry window closes. An interruption that fires during those
+/// reissues stops them: no read is sent after it.
+TEST(CASFsckInterrupt, ARequestRetryLoopStopsAtTheInterruption)
+{
+    for (const int code : {DB::ErrorCodes::TIMEOUT_EXCEEDED, DB::ErrorCodes::QUERY_WAS_CANCELLED})
+    {
+        SCOPED_TRACE(DB::ErrorCodes::getName(code));
+        auto backend = std::make_shared<FsckFaultBackend>();
+        const PoolPtr store = openPoolForTest(backend);
+        const auto clock = VirtualRetryClock::installOn(store);
+        const String catalog_key = store->layout().refCatalogKey();
+        backend->timed_out_reads.insert(catalog_key);
+        std::optional<uint64_t> reads_at_interruption;
+        const ToolDeadline interruptible = ToolDeadline().withInterrupt([&]
+        {
+            if (clock->pauseCount() == 0)
+                return;
+            if (!reads_at_interruption)
+                reads_at_interruption = backend->getCount(catalog_key);
+            throw DB::Exception(code, "interrupted");
+        });
+
+        expectThrowsCodeWithMessage(code, "interrupted", [&] { runFsck(*store, /*detail=*/false, {}, interruptible); });
+
+        ASSERT_TRUE(reads_at_interruption.has_value());
+        EXPECT_EQ(backend->getCount(catalog_key), *reads_at_interruption) << "a read was reissued after the interruption";
+    }
+}
+
+/// The control of the test above: without an interruption the failing read is reissued after its pause.
+TEST(CASFsckInterrupt, WithoutAnInterruptionAFailingReadIsReissued)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    const PoolPtr store = openPoolForTest(backend);
+    const auto clock = VirtualRetryClock::installOn(store);
+    const String catalog_key = store->layout().refCatalogKey();
+    backend->timed_out_reads.insert(catalog_key);
+    const uint64_t reads_before = backend->getCount(catalog_key);
+
+    EXPECT_ANY_THROW(runFsck(*store, /*detail=*/false));
+
+    EXPECT_GT(clock->pauseCount(), 0u);
+    EXPECT_GT(backend->getCount(catalog_key) - reads_before, 1u);
+}
+
 namespace
 {
 
