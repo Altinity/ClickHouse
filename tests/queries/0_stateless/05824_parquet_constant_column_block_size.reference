@@ -1,0 +1,6 @@
+-- the constant column is read in as many blocks as when it is not read at all
+1
+-- the same column decoded needs more, smaller blocks
+1
+-- the values are correct
+100000	4999950000	1	100
