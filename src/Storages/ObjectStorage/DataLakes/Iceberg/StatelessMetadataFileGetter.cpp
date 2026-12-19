@@ -151,6 +151,8 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
             persistent_table_components.path_resolver);
 
         RelativePathWithMetadata manifest_object_info(resolved_key_in_storage);
+        /// `manifest_length` is not always exact, so the manifest is read to the end without a size.
+        manifest_object_info.metadata = ObjectMetadata::fromTableRecords(std::nullopt);
 
         auto read_settings = local_context->getReadSettings();
         /// Do not utilize filesystem cache if more precise cache enabled
