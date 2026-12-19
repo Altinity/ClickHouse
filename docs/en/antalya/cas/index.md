@@ -49,7 +49,7 @@ So space comes back some time after `DROP`, not at once.
 | Lower storage bill | Partly | Duplicate files cost nothing. But `GC`, leases and logs send extra requests. Space returns only after `GC` rounds. |
 | Hot data with many small inserts | Partly | It works. But `GC` work grows with the change rate and the number of parts. A cold tier is the better fit. |
 | Backup | Partly | `BACKUP` and `RESTORE` work. A backup stores identical files once within itself, not blobs across the pool, so its size follows the logical files. `FREEZE` is not a backup. |
-| Any S3-compatible store | Partly | The store must enforce conditional writes. AWS S3 works. Google Cloud Storage support is implemented, and its release gate is pending. Azure Blob Storage has no `CAS` conditional-write dialect yet. |
+| Any S3-compatible store | Partly | The store must enforce conditional writes. AWS S3 works. Google Cloud Storage support is implemented, and its release gate is pending: the regular `gcs_hmac` live tests passed on an earlier build, the `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS, and CI does not supply the credentials required by `test_gcs_live`, so its live cases are skipped. Azure Blob Storage has no `CAS` conditional-write dialect yet. |
 | Encryption | No | `CAS` does not encrypt. An `encrypted` disk cannot wrap a `CAS` disk. Use encryption in the bucket. |
 | Protection from people with write rights on the bucket | No | Anyone who can write or delete under the path can damage the pool. Guard the bucket credential like an admin password. |
 | Replacement for zero-copy replication | No | Both stay available. You turn on `CAS` per disk. |

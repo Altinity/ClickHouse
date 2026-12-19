@@ -248,15 +248,16 @@ deployment where the bucket is not local to the server.
 
 ## Platform support {#platform-support}
 
-The deterministic request-construction coverage is green, but the
-real-GCS release gate remains blocked
-until its credentialed OAuth and HMAC groups run against Google Cloud Storage. A fake service cannot
-establish acceptance of Google's multipart, native-copy, and exact-delete wire behavior.
+The deterministic request-construction coverage is green. The regular `gcs_hmac` live tests passed against real
+Google Cloud Storage in September 2026, on an earlier build. The release gate remains open: the `gcp_oauth`
+live tests and the held-delete and response-loss scenarios have not run against real Google Cloud Storage. CI does
+not supply the credentials required by `test_gcs_live`, so its live cases are skipped. A fake service cannot establish acceptance of Google's
+multipart, native-copy, and exact-delete wire behavior.
 
 | Platform | Status | Notes |
 |---|---|---|
 | AWS S3 | ✓ | Native `ETag`-based conditional dialect for mutable objects and exact deletion; blob publication is unconditional |
-| Google Cloud Storage | implementation complete; release gate pending | Generation-token dialect for mutable objects/native-token `HEAD`/exact deletion, opted into via `http_client = gcs_hmac` or `gcp_oauth`; blob publication uses ordinary copy/multipart. Real credentialed GCS groups have not run yet |
+| Google Cloud Storage | implementation complete; release gate pending | Generation-token dialect for mutable objects/native-token `HEAD`/exact deletion, opted into via `http_client = gcs_hmac` or `gcp_oauth`; blob publication uses ordinary copy/multipart. The regular `gcs_hmac` live tests passed on an earlier build. The `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS |
 | Azure Blob Storage | unsupported | A writable mount is refused with `NOT_IMPLEMENTED`: the Azure object storage does not provide the single-attempt request profile that conditional writes need |
 | Other S3-compatible stores | only with enforced conditional operations | A store that silently ignores required `If-None-Match` or `If-Match` conditions fails the mount probe. RustFS 1.0.6 passes both the required single-key checks and the optional per-object `ETag` check for `DeleteObjects`. Garage was evaluated and rejected because it silently ignores conditional operations. |
 
