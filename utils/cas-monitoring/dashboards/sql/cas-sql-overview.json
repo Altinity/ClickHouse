@@ -975,8 +975,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT sumOrNull(f.value) AS v FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS f INNER JOIN (SELECT d, argMin(h, value) AS h FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE startsWith(metric, 'CASFsckAgeSeconds_') GROUP BY d) AS fr ON f.h = fr.h AND f.d = fr.d WHERE match(f.metric, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')",
-     "rawQuery": "SELECT sumOrNull(f.value) AS v FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS f INNER JOIN (SELECT d, argMin(h, value) AS h FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE startsWith(metric, 'CASFsckAgeSeconds_') GROUP BY d) AS fr ON f.h = fr.h AND f.d = fr.d WHERE match(f.metric, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')",
+     "query": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk))\n  GROUP BY d\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
+     "rawQuery": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk))\n  GROUP BY d\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1037,7 +1037,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^finds$/",
      "values": false
     }
    },
@@ -1049,33 +1049,18 @@
    "description": "Time since the newest fsck scan on any server finished. No data means no scan ran since the servers started.",
    "targets": [
     {
-     "refId": "A",
-     "query": "SELECT minOrNull(value) AS age_s FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsckAgeSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "rawQuery": "SELECT minOrNull(value) AS age_s FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsckAgeSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
      "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 12,
+     "refId": "A",
+     "withTransforms": false
     }
    ],
    "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
+    "type": "datasource",
+    "uid": "-- Dashboard --"
    },
    "fieldConfig": {
     "defaults": {
@@ -1116,7 +1101,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^age_s$/",
      "values": false
     }
    },
@@ -1128,33 +1113,18 @@
    "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran.",
    "targets": [
     {
-     "refId": "A",
-     "query": "SELECT maxOrNull(f.value) AS v FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS f INNER JOIN (SELECT d, argMin(h, value) AS h FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE startsWith(metric, 'CASFsckAgeSeconds_') GROUP BY d) AS fr ON f.h = fr.h AND f.d = fr.d WHERE match(f.metric, '^CASFsck(Status)_')",
-     "rawQuery": "SELECT maxOrNull(f.value) AS v FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS f INNER JOIN (SELECT d, argMin(h, value) AS h FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE startsWith(metric, 'CASFsckAgeSeconds_') GROUP BY d) AS fr ON f.h = fr.h AND f.d = fr.d WHERE match(f.metric, '^CASFsck(Status)_')",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
      "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 12,
+     "refId": "A",
+     "withTransforms": false
     }
    ],
    "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
+    "type": "datasource",
+    "uid": "-- Dashboard --"
    },
    "fieldConfig": {
     "defaults": {
@@ -1204,7 +1174,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^result$/",
      "values": false
     }
    },
@@ -1216,33 +1186,18 @@
    "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. No data means no scan ran.",
    "targets": [
     {
-     "refId": "A",
-     "query": "SELECT maxOrNull(f.value) AS v FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS f INNER JOIN (SELECT d, argMin(h, value) AS h FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE startsWith(metric, 'CASFsckAgeSeconds_') GROUP BY d) AS fr ON f.h = fr.h AND f.d = fr.d WHERE match(f.metric, '^CASFsck(IsPartial)_')",
-     "rawQuery": "SELECT maxOrNull(f.value) AS v FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS f INNER JOIN (SELECT d, argMin(h, value) AS h FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE startsWith(metric, 'CASFsckAgeSeconds_') GROUP BY d) AS fr ON f.h = fr.h AND f.d = fr.d WHERE match(f.metric, '^CASFsck(IsPartial)_')",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
      "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 12,
+     "refId": "A",
+     "withTransforms": false
     }
    ],
    "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
+    "type": "datasource",
+    "uid": "-- Dashboard --"
    },
    "fieldConfig": {
     "defaults": {
@@ -1292,7 +1247,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^partial$/",
      "values": false
     }
    },
