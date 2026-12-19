@@ -590,7 +590,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides.",
+   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides. While no server leads GC, for example right after the leader restarts, the tile says `no leader now` on blue.",
    "targets": [
     {
      "refId": "A",
@@ -612,8 +612,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -624,7 +628,21 @@
         "value": 600
        }
       ]
-     }
+     },
+     "noValue": "no leader now",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no leader now",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1590,7 +1608,7 @@
   {
    "type": "stat",
    "title": "Round",
-   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected.",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected. While no server leads GC, for example right after the leader restarts, the tile says `no leader now` on blue.",
    "targets": [
     {
      "refId": "A",
@@ -1612,8 +1630,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1624,7 +1646,21 @@
         "value": 900
        }
       ]
-     }
+     },
+     "noValue": "no leader now",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no leader now",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },

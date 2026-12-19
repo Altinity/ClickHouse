@@ -591,7 +591,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. Shows \"no value\" until a server of the disk has led a good round since start. The worst disk is in the table below.",
+   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. The worst disk is in the table below. While no server leads GC, for example right after the leader restarts, the tile says `no leader now` on blue.",
    "targets": [
     {
      "datasource": {
@@ -610,8 +610,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -623,7 +627,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "no leader now",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no leader now",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
