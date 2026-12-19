@@ -107,12 +107,34 @@ namespace ExportPartitionUtils
         bool write_full_path_in_iceberg_metadata,
         const std::optional<String> & iceberg_partition_timezone,
         const std::vector<std::string> & exported_paths,
-        const std::vector<String> & exported_part_names,
+        const Block & iceberg_partition_source_block,
         const StoragePtr & destination_storage,
+        const ContextPtr & context);
+
+    /// The source partition key column values, one row, from which an Iceberg destination derives the partition tuple of the
+    /// committed data files (the first value of the min/max of the columns of the partition key of `parts`). It is computed
+    /// when the export is scheduled and stored in the task, so that the commit does not depend on the source parts, which may
+    /// have been merged and removed by then (for instance across a restart). Throws if `parts` have no min/max statistics.
+    Block getPartitionSourceBlock(MergeTreeData & storage, const MergeTreeData::DataPartsVector & parts, const String & partition_id);
+
+    /// A JSON text of the columns of `block` (a single row) that `deserializePartitionSourceBlock` reads back exactly.
+    /// An empty block (source without a partition key) gives an empty array.
+    String serializePartitionSourceBlock(const Block & block);
+    Block deserializePartitionSourceBlock(const String & serialized);
+
+    /// The partition source block to pass to `commitExportOnDestination` for a task. `serialized_partition_source` is the one
+    /// stored in the task, absent for tasks scheduled by a version that did not store it. Only for those it falls back to
+    /// `getPartitionSourceBlockForIcebergCommit`. Empty for a non-Iceberg destination or a source without a partition key.
+    Block getIcebergPartitionSourceBlockForCommit(
+        const std::optional<String> & serialized_partition_source,
+        const String & iceberg_metadata_json,
+        const String & partition_id,
+        const std::vector<String> & exported_part_names,
         MergeTreeData & source_storage,
         const ContextPtr & context);
 
-    /// Get the min/max values from the partition expression columns
+    /// Reads the partition source block back from the exported parts, which must still be on this replica, as the Active or
+    /// Outdated parts of `exported_part_names`. Only for tasks that did not store it, see `getIcebergPartitionSourceBlockForCommit`.
     Block getPartitionSourceBlockForIcebergCommit(
         MergeTreeData & storage, const String & partition_id, const std::vector<String> & exported_part_names);
 

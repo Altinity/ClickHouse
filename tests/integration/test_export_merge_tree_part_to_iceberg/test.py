@@ -17,6 +17,7 @@ Coverage:
     test_export_part_partition_key_mismatch_variants_are_rejected (parametrized) – partition key column reordering,
         cardinality mismatches, and transform-expression reordering between src/dst are all rejected synchronously
     test_export_part_aggregate_function_states       – AggregateFunction / SimpleAggregateFunction states survive the export
+    test_export_part_writes_full_data_file_paths     – manifest and part_log list full `s3://` data file paths, as INSERT writes them
 """
 
 import logging
@@ -679,6 +680,64 @@ def test_export_part_writes_column_statistics(cluster):
 
     entries = fetch_manifest_entries(node, query_id)
     assert_exported_stats(entries)
+
+    node.query(f"DROP TABLE IF EXISTS {mt} SYNC")
+    node.query(f"DROP TABLE IF EXISTS {iceberg}")
+
+
+def test_export_part_writes_full_data_file_paths(cluster):
+    """
+    A single part is committed inline by the export task. The data file path it registers in the manifest must be
+    the metadata path a regular INSERT writes (`s3://<bucket>/...` for a table whose location has a scheme), not
+    the bare object key: other engines (e.g. Athena) reject the latter with "No scheme for file system location".
+    The same full paths are what `system.part_log` lists for the export.
+    """
+    node = cluster.instances["node1"]
+    sfx = unique_suffix()
+    mt = f"mt_full_path_{sfx}"
+    iceberg = f"iceberg_full_path_{sfx}"
+
+    make_mt(node, mt, "id Int64, year Int32", "year", order_by="id")
+    make_iceberg_s3(
+        node, iceberg, "id Int64, year Int32", "year", settings={"write_full_path_in_iceberg_metadata": 1}
+    )
+
+    node.query(f"INSERT INTO {mt} VALUES (1, 2020), (2, 2020), (3, 2020)")
+
+    part_2020 = get_part(node, mt, "2020")
+    export_part(node, mt, part_2020, iceberg)
+    wait_for_export_part(node, mt, part_2020)
+
+    count = int(node.query(f"SELECT count() FROM {iceberg}").strip())
+    assert count == 3, f"Expected 3 rows after export, got {count}"
+
+    expected_prefix = f"s3://root/data/{iceberg}/data/"
+
+    query_id = f"full_path_part_{sfx}"
+    node.query(
+        f"SELECT * FROM {iceberg}",
+        query_id=query_id,
+        settings={"iceberg_metadata_log_level": "manifest_file_entry"},
+    )
+    entries = fetch_manifest_entries(node, query_id)
+    manifest_paths = [
+        entry["data_file"]["file_path"]
+        for entry in entries
+        if (entry.get("data_file") or {}).get("content", 0) in (0, None)
+    ]
+    assert manifest_paths, "No data-file manifest entry found in system.iceberg_metadata_log"
+    assert all(path.startswith(expected_prefix) for path in manifest_paths), (
+        f"Expected every manifest data file path to start with {expected_prefix!r}, got {manifest_paths!r}"
+    )
+
+    logged_paths = node.query(
+        f"SELECT arrayJoin(remote_file_paths) FROM system.part_log "
+        f"WHERE event_type = 'ExportPart' AND database = currentDatabase() "
+        f"AND table = '{mt}' AND part_name = '{part_2020}'"
+    ).split()
+    assert logged_paths and all(path.startswith(expected_prefix) for path in logged_paths), (
+        f"Expected system.part_log remote_file_paths to start with {expected_prefix!r}, got {logged_paths!r}"
+    )
 
     node.query(f"DROP TABLE IF EXISTS {mt} SYNC")
     node.query(f"DROP TABLE IF EXISTS {iceberg}")

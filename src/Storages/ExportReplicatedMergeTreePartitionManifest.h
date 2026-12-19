@@ -192,6 +192,12 @@ struct ExportReplicatedMergeTreePartitionManifest
     /// At the same time, we don't allow transforms with timezones, so this is very weird.
     std::optional<String> iceberg_partition_timezone;
 
+    /// Iceberg destinations only: the source partition key column values the commit derives the Iceberg partition tuple from
+    /// (see `ExportPartitionUtils::serializePartitionSourceBlock`). They are taken from the exported parts when the export is
+    /// scheduled, because the parts may be merged away and removed before the commit, for instance across a restart. An empty
+    /// JSON array means a source without a partition key. Absent for a task scheduled by a version that did not store it.
+    std::optional<String> iceberg_partition_source;
+
     std::string toJsonString() const
     {
         Poco::JSON::Object json;
@@ -236,6 +242,8 @@ struct ExportReplicatedMergeTreePartitionManifest
             json.set("parquet_row_group_size_bytes", *parquet_row_group_size_bytes);
         if (iceberg_partition_timezone)
             json.set("iceberg_partition_timezone", *iceberg_partition_timezone);
+        if (iceberg_partition_source)
+            json.set("iceberg_partition_source", *iceberg_partition_source);
         if (schema_match_mode)
             json.set("schema_match_mode", String(magic_enum::enum_name(*schema_match_mode)));
         if (ignore_extra_source_columns)
@@ -355,6 +363,11 @@ struct ExportReplicatedMergeTreePartitionManifest
         if (json->has("iceberg_partition_timezone"))
         {
             manifest.iceberg_partition_timezone = json->getValue<String>("iceberg_partition_timezone");
+        }
+
+        if (json->has("iceberg_partition_source"))
+        {
+            manifest.iceberg_partition_source = json->getValue<String>("iceberg_partition_source");
         }
 
         if (json->has("min_bytes_to_use_direct_io"))

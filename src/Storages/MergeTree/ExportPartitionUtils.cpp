@@ -23,8 +23,16 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <Common/Base64.h>
+#include <Common/FieldBinaryEncoding.h>
 #include <Core/Block.h>
 #include <Core/Settings.h>
+#include <DataTypes/DataTypeFactory.h>
+#include <IO/ReadBufferFromString.h>
+#include <IO/WriteBufferFromString.h>
+#include <Poco/JSON/Array.h>
+#include <Poco/JSON/Object.h>
+#include <Poco/JSON/Parser.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
@@ -221,20 +229,11 @@ namespace ExportPartitionUtils
         return static_cast<UInt64>(now) - static_cast<UInt64>(create_time) > timeout_seconds;
     }
 
-    Block getPartitionSourceBlockForIcebergCommit(
-        MergeTreeData & storage, const String & partition_id, const std::vector<String> & exported_part_names)
+    Block getPartitionSourceBlock(MergeTreeData & storage, const MergeTreeData::DataPartsVector & parts, const String & partition_id)
     {
-        auto lock = storage.readLockParts();
-        const auto parts = storage.getDataPartsVectorInPartitionForInternalUsage(
-            {MergeTreeDataPartState::Active, MergeTreeDataPartState::Outdated}, partition_id, lock);
-
-        /// Only look at the parts being exported. These parts are guaranteed to map to a single partition.
-        /// Parts that were later inserted shall be ignored
-        const std::unordered_set<String> exported(exported_part_names.begin(), exported_part_names.end());
         IMergeTreeDataPart::MinMaxIndex minmax;
         for (const auto & part : parts)
-            if (exported.contains(part->name))
-                minmax.merge(*part->getMinMaxIndex());
+            minmax.merge(*part->getMinMaxIndex());
 
         if (!minmax.initialized)
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART,
@@ -266,6 +265,83 @@ namespace ExportPartitionUtils
         }
 
         return block;
+    }
+
+    String serializePartitionSourceBlock(const Block & block)
+    {
+        Poco::JSON::Array::Ptr columns = new Poco::JSON::Array();
+        for (const auto & column : block)
+        {
+            if (column.column->size() != 1)
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "The Iceberg partition source block must hold exactly one row, but column '{}' has {}",
+                    column.name, column.column->size());
+
+            const Field value = (*column.column)[0];
+
+            WriteBufferFromOwnString value_buf;
+            encodeField(value, value_buf);
+
+            Poco::JSON::Object::Ptr entry = new Poco::JSON::Object();
+            entry->set("name", column.name);
+            entry->set("type", column.type->getName());
+            entry->set("value", base64Encode(value_buf.str()));
+            /// Informational only, to make the manifest readable. `value` is the source of truth.
+            entry->set("display", value.dump());
+            columns->add(entry);
+        }
+
+        std::ostringstream oss;     // STYLE_CHECK_ALLOW_STD_STRING_STREAM
+        oss.exceptions(std::ios::failbit);
+        columns->stringify(oss);
+        return oss.str();
+    }
+
+    Block deserializePartitionSourceBlock(const String & serialized)
+    {
+        Poco::JSON::Parser parser;
+        const auto columns = parser.parse(serialized).extract<Poco::JSON::Array::Ptr>();
+        if (!columns)
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "The serialized Iceberg partition source of an export is not a JSON array: {}", serialized);
+
+        Block block;
+        for (size_t i = 0; i < columns->size(); ++i)
+        {
+            const auto entry = columns->getObject(static_cast<unsigned>(i));
+            const auto name = entry->getValue<String>("name");
+            const auto type = DataTypeFactory::instance().get(entry->getValue<String>("type"));
+
+            ReadBufferFromOwnString value_buf(base64Decode(entry->getValue<String>("value")));
+            const Field value = decodeField(value_buf);
+            if (!value_buf.eof())
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "Trailing bytes after the value of Iceberg partition source column '{}'", name);
+
+            auto column = type->createColumn();
+            column->insert(value);
+            block.insert(ColumnWithTypeAndName(column->getPtr(), type, name));
+        }
+
+        return block;
+    }
+
+    Block getPartitionSourceBlockForIcebergCommit(
+        MergeTreeData & storage, const String & partition_id, const std::vector<String> & exported_part_names)
+    {
+        auto lock = storage.readLockParts();
+        const auto parts = storage.getDataPartsVectorInPartitionForInternalUsage(
+            {MergeTreeDataPartState::Active, MergeTreeDataPartState::Outdated}, partition_id, lock);
+
+        /// Only look at the parts being exported. These parts are guaranteed to map to a single partition.
+        /// Parts that were later inserted shall be ignored
+        const std::unordered_set<String> exported(exported_part_names.begin(), exported_part_names.end());
+        MergeTreeData::DataPartsVector exported_parts;
+        for (const auto & part : parts)
+            if (exported.contains(part->name))
+                exported_parts.push_back(part);
+
+        return getPartitionSourceBlock(storage, exported_parts, partition_id);
     }
 
     template <typename ManifestT>
@@ -460,9 +536,8 @@ namespace ExportPartitionUtils
         bool write_full_path_in_iceberg_metadata,
         const std::optional<String> & iceberg_partition_timezone,
         const std::vector<std::string> & exported_paths,
-        const std::vector<String> & exported_part_names,
+        const Block & iceberg_partition_source_block,
         const StoragePtr & destination_storage,
-        MergeTreeData & source_storage,
         const ContextPtr & context_in)
     {
         auto context = Context::createCopy(context_in);
@@ -476,14 +551,35 @@ namespace ExportPartitionUtils
         if (!iceberg_metadata_json.empty())
         {
             iceberg_args.metadata_json_string = iceberg_metadata_json;
-            const auto source_metadata = source_storage.getInMemoryMetadataPtr(context, false);
-            if (source_metadata->hasPartitionKey())
-                iceberg_args.partition_source_block =
-                    getPartitionSourceBlockForIcebergCommit(source_storage, partition_id, exported_part_names);
+            iceberg_args.partition_source_block = iceberg_partition_source_block;
         }
 
         return destination_storage->commitExportPartitionTransaction(
             transaction_id, partition_id, exported_paths, iceberg_args, context);
+    }
+
+    Block getIcebergPartitionSourceBlockForCommit(
+        const std::optional<String> & serialized_partition_source,
+        const String & iceberg_metadata_json,
+        const String & partition_id,
+        const std::vector<String> & exported_part_names,
+        MergeTreeData & source_storage,
+        const ContextPtr & context)
+    {
+        if (iceberg_metadata_json.empty())
+            return {};
+
+        /// The normal case: the values were derived from the exported parts when the export was scheduled.
+        if (serialized_partition_source)
+            return deserializePartitionSourceBlock(*serialized_partition_source);
+
+        /// A task scheduled by a version that did not store them: the values can only be read back from the exported
+        /// parts, which have to still be on this replica. It is kept only so that such tasks still in flight survive an upgrade.
+        const auto source_metadata = source_storage.getInMemoryMetadataPtr(context, false);
+        if (source_metadata->hasPartitionKey())
+            return getPartitionSourceBlockForIcebergCommit(source_storage, partition_id, exported_part_names);
+
+        return {};
     }
 
     /// Collect all the exported paths from the processed parts
@@ -595,6 +691,14 @@ namespace ExportPartitionUtils
         }
         else
         {
+            const auto iceberg_partition_source_block = getIcebergPartitionSourceBlockForCommit(
+                manifest.iceberg_partition_source,
+                manifest.iceberg_metadata_json,
+                manifest.partition_id,
+                manifest.parts,
+                source_storage,
+                context_in);
+
             destination_commit_info = commitExportOnDestination(
                 manifest.transaction_id,
                 manifest.partition_id,
@@ -602,9 +706,8 @@ namespace ExportPartitionUtils
                 manifest.write_full_path_in_iceberg_metadata,
                 manifest.iceberg_partition_timezone,
                 exported.paths,
-                manifest.parts,
+                iceberg_partition_source_block,
                 destination_storage,
-                source_storage,
                 context_in);
         }
 
