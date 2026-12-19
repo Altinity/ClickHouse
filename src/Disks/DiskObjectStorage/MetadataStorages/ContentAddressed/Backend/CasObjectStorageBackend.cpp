@@ -172,7 +172,10 @@ bool ObjectStorageBackend::isValidTokenValue(Dialect type, const String & value)
 
 std::optional<Backend::RawMeta> ObjectStorageBackend::nativeHead(const String & key, const ObjectStorageControlRequest & request)
 {
-    auto metadata = object_storage->tryGetObjectMetadataWithNativeToken(key, /*with_tags=*/false, request);
+    /// A missing key is an answer for the caller, which decides whether it is a fault; it is not a store error.
+    ObjectStorageControlRequest head_request = request;
+    head_request.missing_object_is_expected = true;
+    auto metadata = object_storage->tryGetObjectMetadataWithNativeToken(key, /*with_tags=*/false, head_request);
     if (!metadata)
         return std::nullopt;
 

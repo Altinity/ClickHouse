@@ -1090,7 +1090,7 @@ bool hasHeader(const Aws::Http::HeaderValueCollection & headers, const std::stri
 }
 
 /// A 412 only to a write that sends its own condition, a missing key only to a GET or to a write or delete that sends
-/// its own `If-Match`.
+/// its own `If-Match`, and any 404 to a HEAD, whose answer has no `<Code>`.
 ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method)
 {
     const auto * wrapper = dynamic_cast<const RequestWithNativeConditionalMode *>(&request);
@@ -1103,7 +1103,9 @@ ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest
     const bool is_write = method == Aws::Http::HttpMethod::HTTP_PUT || method == Aws::Http::HttpMethod::HTTP_POST
         || method == Aws::Http::HttpMethod::HTTP_DELETE;
     if (!is_write)
-        return {.missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET};
+        return {
+            .missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET,
+            .missing_key_by_status = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_HEAD};
 
     const auto own_headers = request.GetHeaders();
     const auto sends_own = [&](const std::string & name)
