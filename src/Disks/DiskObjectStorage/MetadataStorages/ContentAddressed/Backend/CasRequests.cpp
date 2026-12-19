@@ -1072,14 +1072,22 @@ Removal CasOperation::remove(const String & key, const Etag & seen, const Retry 
 
 Removal CasOperation::removeCurrent(const String & key, const Retry & policy)
 {
+    return removeCurrentFound(key, policy).removal;
+}
+
+CasOperation::CurrentRemoval CasOperation::removeCurrentFound(const String & key, const Retry & policy)
+{
+    bool found_at_start = false;
     for (uint32_t attempt = 1;; ++attempt)
     {
         const std::optional<Meta> seen = headUnder(key, policy);
+        if (attempt == 1)
+            found_at_start = seen.has_value();
         if (!seen)
-            return Removal::Gone;
+            return {Removal::Gone, found_at_start};
         const Removal removed = removeUnder(key, owner.valueFor(key, seen->etag), policy);
         if (removed != Removal::Mismatch)
-            return removed;
+            return {removed, found_at_start};
 
         /// A `Mismatch` is a VALUE, so it never reaches the fault check inside the two loops above: this
         /// verb has to honour `once` itself, and its contract is that it never hands a `Mismatch` back.

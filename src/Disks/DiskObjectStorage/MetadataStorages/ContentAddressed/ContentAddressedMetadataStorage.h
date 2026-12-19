@@ -522,6 +522,26 @@ public:
     /// construction rather than by remembering to check something.
     std::optional<Cas::NamespaceLifeId> readableNamespaceFilesLife(const Cas::RootNamespace & ns) const;
 
+    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
+    /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
+    /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
+    /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
+    /// directory creation and the `format_version.txt` write on a read-only disk) -- enumeration is its
+    /// ONLY line of defense against ATTACHing an empty table over an erased pool. So before answering
+    /// empty, this confirms the pool identity object (`_pool_meta`) with an AUTHORITATIVE, UNCACHED
+    /// probe: `Present` authorizes the empty answer (the pool is genuinely there and genuinely empty);
+    /// `KeyAbsent`/`ContainerAbsent` throw `INVALID_STATE` "backing may be erased"; `AccessDenied`/
+    /// `Indeterminate` throw the transient `NETWORK_ERROR` (fail-closed, retryable). NEVER reached on a
+    /// `Vanished` pool -- `checkOpAdmitted`'s `Probe`->`TruthAbsent` short-circuit answers truth-empty
+    /// before any classification runs, so the terminal path never pays the probe. Cost: one uncached read
+    /// of `_pool_meta`, plus the reissues `policy` allows after a failed one, per empty table-root enumeration or unlink
+    /// of a missing verbatim file.
+    /// `unlinkFile` asks the same before it reports a verbatim file missing: its delete's bodyless `HEAD` 404 does
+    /// not tell a missing key from a missing container. `policy` bounds the probe's retries. `action` and `answer` only
+    /// word the refusal.
+    void confirmPoolIdentityBeforeAbsentAnswer(
+        std::string_view action, const std::string & path, std::string_view answer, const Cas::Retry & policy) const;
+
     /// Returns the root prefix for mirrored live-tree objects. The persistent layout identity is
     /// `server_root_id`; `ServerUUID` remains only the mount-owner token.
     std::string serverPrefix() const;
@@ -611,7 +631,8 @@ public:
     /// Test seams for the EMPTY-PROOF RULE (Task 9, spec §1 [B3]). The counter is bumped on every
     /// authoritative pool-identity probe the empty-proof issues, so a test can assert it fires EXACTLY
     /// once per EMPTY `TableDir`/`DetachedContainer` enumeration and NEVER on the non-empty hot path,
-    /// a deeper part-dir, or a terminal (`Vanished`) pool. `setEmptyProofProbeOverrideForTest` replaces
+    /// a deeper part-dir, or a terminal (`Vanished`) pool; an unlink that reports a missing verbatim file issues it
+    /// too. `setEmptyProofProbeOverrideForTest` replaces
     /// the real backend probe so a test can inject a transport/permission fault (`Indeterminate`/
     /// `AccessDenied`) deterministically -- the storage builds its own `ObjectStorageBackend` internally,
     /// so a backend decorator cannot reach it otherwise. Both are inert in production.
@@ -817,21 +838,6 @@ private:
     /// as `diskSnapshot()` reports `Constructing`/`Shutdown`. A normal, operator-facing refusal,
     /// never a `LOGICAL_ERROR` (which would abort under debug/ASan builds).
     [[noreturn]] void throwStorageNotStarted() const;
-
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
-    /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
-    /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
-    /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
-    /// directory creation and the `format_version.txt` write on a read-only disk) -- enumeration is its
-    /// ONLY line of defense against ATTACHing an empty table over an erased pool. So before answering
-    /// empty, this confirms the pool identity object (`_pool_meta`) with an AUTHORITATIVE, UNCACHED
-    /// probe: `Present` authorizes the empty answer (the pool is genuinely there and genuinely empty);
-    /// `KeyAbsent`/`ContainerAbsent` throw the typed 668 "backing may be erased"; `AccessDenied`/
-    /// `Indeterminate` throw the typed transient 668 (fail-closed, retryable). NEVER reached on a
-    /// `Vanished` pool -- `checkOpAdmitted`'s `Probe`->`TruthAbsent` short-circuit answers truth-empty
-    /// before any classification runs, so the terminal path never pays the probe. Cost: one extra backend
-    /// HEAD per EMPTY table-root enumeration only (attach/load-time); the non-empty hot path is untouched.
-    void confirmPoolIdentityForEmptyEnumeration(const std::string & path) const;
 
     /// A pool opened as a standalone, UNPUBLISHED view: never touches `cas_store`/`part_access`/
     /// `gc_scheduler` -- the caller owns it entirely and drops it when done.

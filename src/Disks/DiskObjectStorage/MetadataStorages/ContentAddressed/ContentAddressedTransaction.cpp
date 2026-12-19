@@ -143,6 +143,21 @@ bool hasTopLevelFile(const std::vector<Cas::ManifestEntry> & entries)
         [](const Cas::ManifestEntry & e) { return e.path.find('/') == std::string::npos; });
 }
 
+void throwUnlessIfExists(const std::string & path, bool if_exists)
+{
+    if (!if_exists)
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "ContentAddressed: unlinkFile target does not exist: {}", path);
+}
+
+/// The delete of a verbatim file found nothing. A bodyless `HEAD` 404 does not tell a missing key from a missing
+/// container, so the file is reported missing only under a present pool identity. The probe retries as an ordinary read:
+/// one transient failure must not fail a cleanup that tolerates a missing file.
+void reportDeletedFileMissing(const ContentAddressedMetadataStorage & metadata_storage, const std::string & path, bool if_exists)
+{
+    metadata_storage.confirmPoolIdentityBeforeAbsentAnswer("unlinking", path, "to report the file missing", Cas::Retry::standard());
+    throwUnlessIfExists(path, if_exists);
+}
+
 }
 
 ContentAddressedTransaction::ContentAddressedTransaction(ContentAddressedMetadataStorage & metadata_storage_)
@@ -2042,35 +2057,24 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
     /// a pruned mutation entry would otherwise leak until DROP.
     if (auto tf = Cas::parseTableFilePath(path))
     {
-        /// Readable resolution, i.e. the non-creating one: an unlink must not birth a namespace -- and
-        /// `unlinkFile(..., if_exists = true)` is called from cleanup paths whose whole contract is to be
-        /// a no-op. No life means no such file, exactly the absent case the branch below already handles.
+        /// Readable resolution, i.e. the non-creating one: an unlink must not birth a namespace. No life means no
+        /// such file. A cold resolution reads the catalog, which a missing container fails rather than answers empty.
         const auto life = metadata_storage.readableNamespaceFilesLife(
             metadata_storage.liveNamespace(tf->table_uuid));
-        if (!life || !metadata_storage.store()->getNamespaceFile(*life, tf->tail))
+        if (!life)
         {
-            if (if_exists)
-                return;
-            throw Exception(
-                ErrorCodes::FILE_DOESNT_EXIST,
-                "ContentAddressed: unlinkFile target does not exist: {}",
-                path);
+            throwUnlessIfExists(path, if_exists);
+            return;
         }
-        metadata_storage.store()->removeNamespaceFile(*life, tf->tail);
+        /// Absence comes from the delete itself; no body read.
+        if (!metadata_storage.store()->removeNamespaceFile(*life, tf->tail))
+            reportDeletedFileMissing(metadata_storage, path, if_exists);
         return;
     }
     /// Loose mountpoint file: exact-token delete of the plain object.
     const String key = metadata_storage.serverRootId() + "/" + path;
-    if (!metadata_storage.store()->getMountpointObject(key))
-    {
-        if (if_exists)
-            return;
-        throw Exception(
-            ErrorCodes::FILE_DOESNT_EXIST,
-            "ContentAddressed: unlinkFile target does not exist: {}",
-            path);
-    }
-    metadata_storage.store()->removeMountpointObject(key);
+    if (!metadata_storage.store()->removeMountpointObject(key))
+        reportDeletedFileMissing(metadata_storage, path, if_exists);
 }
 
 void ContentAddressedTransaction::truncateFile(const std::string &, size_t)

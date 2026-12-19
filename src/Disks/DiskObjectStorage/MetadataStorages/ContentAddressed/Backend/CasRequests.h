@@ -401,6 +401,14 @@ public:
     /// absent; never returns `Mismatch` -- under `once`, where there is no reissue to resolve one, a
     /// `Mismatch` is the retry-later throw the read verbs use when their policy is exhausted.
     Removal removeCurrent(const String & key, const Retry & policy);
+    /// `removeCurrent` that also says whether its first `head` found the key. `Gone` after a found key means the key
+    /// went away meanwhile: a delete of this call whose answer was lost and was reissued, or a concurrent remover.
+    struct CurrentRemoval
+    {
+        Removal removal;
+        bool found_at_start;
+    };
+    CurrentRemoval removeCurrentFound(const String & key, const Retry & policy);
     /// Deletes ONE chunk of up to `kBulkDeleteMaxKeys` write-once keys as one request under the
     /// policy: admission, fence, budget, deadline, backoff and reissue exactly as `remove`. A reissue
     /// resends the whole chunk; a key the failed attempt already deleted is absent, and absence is

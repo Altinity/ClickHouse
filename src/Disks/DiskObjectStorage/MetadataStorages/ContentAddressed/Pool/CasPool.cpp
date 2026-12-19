@@ -2193,9 +2193,9 @@ uint64_t Pool::currentGcRound() const
     return decodeGcState(state_bytes->bytes).round;
 }
 
-void Pool::removeNamespaceFile(const NamespaceLifeId & life, const String & name)
+bool Pool::removeNamespaceFile(const NamespaceLifeId & life, const String & name)
 {
-    plain_objects.removeNamespaceFile(life, name);
+    return plain_objects.removeNamespaceFile(life, name);
 }
 
 void Pool::putMountpointObject(const String & key, const String & bytes)
@@ -2213,9 +2213,9 @@ bool Pool::mountpointObjectExists(const String & key)
     return plain_objects.mountpointObjectExists(key);
 }
 
-void Pool::removeMountpointObject(const String & key)
+bool Pool::removeMountpointObject(const String & key)
 {
-    plain_objects.removeMountpointObject(key);
+    return plain_objects.removeMountpointObject(key);
 }
 
 NamespaceListing Pool::listNamespaces(const String & prefix)

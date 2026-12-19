@@ -818,10 +818,10 @@ public:
     void putNamespaceFile(const NamespaceLifeId & life, const String & name, const String & bytes);
     std::optional<String> getNamespaceFile(const NamespaceLifeId & life, const String & name);
     std::vector<String> listNamespaceFiles(const NamespaceLifeId & life);
-    /// Exact-token delete of one verbatim file (no-op when absent). Verbatim files are never
+    /// Exact-token delete of one verbatim file; false when it was absent when the call started. Verbatim files are never
     /// content-addressed, so a mid-life delete (a pruned mutation entry, a stale tmp) must reclaim
     /// the object NOW - the reachability GC never scans them.
-    void removeNamespaceFile(const NamespaceLifeId & life, const String & name);
+    bool removeNamespaceFile(const NamespaceLifeId & life, const String & name);
 
     /// ---- plain mountpoint objects ----
     /// A loose disk file (the startup write probe; anything written outside a `@cas@` archive) is a
@@ -835,7 +835,8 @@ public:
     /// a directory-shaped pool path (e.g. `store`, system.remote_data_paths traversal) returns false
     /// instead of a body read that would throw "Is a directory" (EISDIR).
     bool mountpointObjectExists(const String & key);
-    void removeMountpointObject(const String & key);
+    /// False when the object was absent when the call started.
+    bool removeMountpointObject(const String & key);
 
     /// Internal surface for PartWriteTxn (same TU family; not for the wiring):
     const PoolConfig & poolConfig() const { return config; }

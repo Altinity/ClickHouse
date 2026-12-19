@@ -150,7 +150,7 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///              isDirectoryEmpty, getStorageObjectsIfExist, liveTreeDirHasChildren, listLiveTreeChildren.
 ///              EMPTY-PROOF RULE (Task 9, spec §1 [B3]): on a NON-terminal (Live/read-only) pool, an
 ///              empty `listDirectory` answer at a `TableDir`/`DetachedContainer` root additionally runs
-///              `confirmPoolIdentityForEmptyEnumeration` (one authoritative, UNCACHED `_pool_meta` probe)
+///              `confirmPoolIdentityBeforeAbsentAnswer` (one authoritative, UNCACHED `_pool_meta` probe)
 ///              -- a `KeyAbsent`/`ContainerAbsent`/transport result throws the typed 668 instead of the
 ///              empty answer. `iterateDirectory`/`isDirectoryEmpty` inherit it (both funnel through
 ///              `listDirectory`). A `Vanished` pool never reaches it (the gate short-circuits `Probe`).
@@ -165,7 +165,7 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///   gcStop, gcStart. store()/partAccess()/poolAccess() are the internal accessors, not public op entries.
 ///   readableNamespaceFilesLife, stagingKeyPrefix, detachedRefNames, movingRefNames are post-gate helpers
 ///   (their public callers gate first; they reach store() only in the Live case).
-///   confirmPoolIdentityForEmptyEnumeration is a post-gate helper too (the EMPTY-PROOF RULE, Task 9):
+///   confirmPoolIdentityBeforeAbsentAnswer is a post-gate helper too (the EMPTY-PROOF RULE, Task 9):
 ///   listDirectory calls it only after the gate admitted a Probe and only on an empty table-root answer.
 ///
 /// ---- ContentAddressedTransaction (routes through metadata_storage.checkOpAdmitted) ----
@@ -1459,10 +1459,11 @@ CasOpAdmission ContentAddressedMetadataStorage::checkOpAdmitted(CasOpClass op) c
         "checkOpAdmitted: unreachable -- non-Live pool did not throw for content-addressed disk '{}'", disk_name);
 }
 
-void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(const std::string & path) const
+void ContentAddressedMetadataStorage::confirmPoolIdentityBeforeAbsentAnswer(
+    std::string_view action, const std::string & path, std::string_view answer, const Cas::Retry & policy) const
 {
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]). Reached ONLY when `listDirectory` computed an EMPTY listing
-    /// at a `TableDir`/`DetachedContainer` root on a NON-terminal pool -- `checkOpAdmitted` already ran
+    /// EMPTY-PROOF RULE. `unlinkFile` also asks it before it reports a verbatim file missing. From `listDirectory`,
+    /// reached when it computed an EMPTY listing at a `TableDir`/`DetachedContainer` root on a NON-terminal pool -- `checkOpAdmitted` already ran
     /// (admitted as `Live`, and NOT a settled `Vanished` state, which would have short-circuited `Probe` to
     /// `TruthAbsent` before any classification). This is the last silent-empty-load killer: an empty table
     /// root is exactly what a silently-erased backing looks like, and a read-only pool (no lease, no
@@ -1476,10 +1477,7 @@ void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(con
     Cas::CasOperation probe_op = pool->openRequests().admit();
     const Cas::SentinelProbeResult probe = empty_proof_probe_override_for_test
         ? empty_proof_probe_override_for_test()
-        /// `once`: this probe is the gate that authorises an empty answer, and an inconclusive one is a
-        /// refusal the caller retries -- reissuing here would stall a directory listing for the whole
-        /// retry window instead.
-        : Cas::probeSentinel(probe_op, pool->layout().poolMetaKey(), Cas::Retry::once());
+        : Cas::probeSentinel(probe_op, pool->layout().poolMetaKey(), policy);
 
     switch (probe.outcome)
     {
@@ -1491,9 +1489,9 @@ void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(con
             /// A clean authoritative miss on `_pool_meta`: the backing is (or is being) erased. Refuse
             /// the empty answer rather than silently attaching an empty table over an erased pool.
             throw Exception(ErrorCodes::INVALID_STATE,
-                "content-addressed disk '{}' -- pool identity object absent while enumerating '{}' -- "
-                "refusing the empty answer; the backing may be erased",
-                disk_name, path);
+                "content-addressed disk '{}' -- pool identity object absent while {} '{}' -- "
+                "refusing {}; the backing may be erased",
+                disk_name, action, path, answer);
         case Cas::ProbeOutcome::AccessDenied:
         case Cas::ProbeOutcome::Indeterminate:
             /// Absence was NEVER established (a transport/permission fault). Fail closed and TRANSIENT --
@@ -1504,8 +1502,8 @@ void ContentAddressedMetadataStorage::confirmPoolIdentityForEmptyEnumeration(con
             /// not clear, so "retry" is the only honest guidance for the pair.
             Cas::throwCasTransientUnavailable(
                 fmt::format("content-addressed disk '{}'", disk_name),
-                fmt::format("pool identity object could not be confirmed while enumerating '{}' "
-                            "(transport or permission fault) -- refusing the empty answer; retry", path));
+                fmt::format("pool identity object could not be confirmed while {} '{}' "
+                            "(transport or permission fault) -- refusing {}; retry", action, path, answer));
     }
 }
 
@@ -2070,8 +2068,10 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
             /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): an empty table root is exactly what a
             /// silently-erased backing looks like -- authorize the empty answer only against an
             /// authoritative, uncached `_pool_meta` positive (see the helper).
+            /// `once`: an inconclusive probe is a refusal the caller retries; reissuing here would stall a directory
+            /// listing for the whole retry window.
             if (result.empty())
-                confirmPoolIdentityForEmptyEnumeration(path);
+                confirmPoolIdentityBeforeAbsentAnswer("enumerating", path, "the empty answer", Cas::Retry::once());
             return toVector(std::move(result));
         }
         case DirShape::DetachedContainer:
@@ -2082,7 +2082,7 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
                 result.push_back(ref.substr(Cas::kDetachedRefPrefix.size()));
             /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): same for an empty detached container root.
             if (result.empty())
-                confirmPoolIdentityForEmptyEnumeration(path);
+                confirmPoolIdentityBeforeAbsentAnswer("enumerating", path, "the empty answer", Cas::Retry::once());
             return result;
         }
         case DirShape::MovingContainer:
