@@ -554,7 +554,7 @@ namespace
 
 bool hasStatisticsMetric(const ContentAddressedMetadataStorage & storage, const String & name)
 {
-    const auto metrics = storage.statisticsMetrics();
+    const auto metrics = storage.statisticsMetrics(storage.diskSnapshot());
     return std::any_of(metrics.begin(), metrics.end(), [&](const Cas::DiskMetric & metric) { return metric.name == name; });
 }
 
@@ -564,10 +564,31 @@ bool hasStatisticsMetric(const ContentAddressedMetadataStorage & storage, const 
 TEST(CASDiskStatisticsMetrics, OnlyTheWedgedCountIsKnownOnAFreshDisk)
 {
     const auto storage = openStorage();
-    const auto metrics = storage->statisticsMetrics();
+    const auto metrics = storage->statisticsMetrics(storage->diskSnapshot());
     ASSERT_EQ(metrics.size(), 1u);
     EXPECT_EQ(metrics.front().name, "CASNamespacesWedged");
     EXPECT_EQ(metrics.front().value, 0);
+}
+
+/// Both metric sets read the snapshot they are given, not one of their own.
+TEST(CASDiskStatisticsMetrics, BothMetricSetsReadTheSnapshotTheyAreGiven)
+{
+    const auto storage = openStorage();
+    CasDiskSnapshot snapshot = storage->diskSnapshot();
+    ASSERT_EQ(snapshot.namespaces_wedged, 0u);
+    ASSERT_EQ(snapshot.state, CasDiskState::Live);
+    snapshot.namespaces_wedged = 3;
+    snapshot.state = CasDiskState::WritesPaused;
+
+    const auto statistics = storage->statisticsMetrics(snapshot);
+    const auto wedged = std::find_if(statistics.begin(), statistics.end(), [](const Cas::DiskMetric & metric) { return metric.name == "CASNamespacesWedged"; });
+    ASSERT_NE(wedged, statistics.end());
+    EXPECT_EQ(wedged->value, 3);
+
+    const auto state = storage->stateMetrics(snapshot);
+    const auto is_live = std::find_if(state.begin(), state.end(), [](const Cas::DiskMetric & metric) { return metric.name == "CASDiskIsLive"; });
+    ASSERT_NE(is_live, state.end());
+    EXPECT_EQ(is_live->value, 0);
 }
 
 TEST(CASDiskStatisticsMetrics, FsckMetricsAppearAfterTheFirstScanAndSurviveAFailedOne)
@@ -604,7 +625,7 @@ TEST(CASDiskStatisticsMetrics, FailedFsckRunIsCountedAndKeepsThePreviousReport)
     const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
 
     storage->runFsckNow(/*detail=*/false);
-    const auto previous = storage->statisticsMetrics();
+    const auto previous = storage->statisticsMetrics(storage->diskSnapshot());
     const uint64_t before = failed();
 
     refusing->refuse_listings = true;
@@ -612,7 +633,7 @@ TEST(CASDiskStatisticsMetrics, FailedFsckRunIsCountedAndKeepsThePreviousReport)
     refusing->refuse_listings = false;
     EXPECT_EQ(failed() - before, 1u);
 
-    const auto after = storage->statisticsMetrics();
+    const auto after = storage->statisticsMetrics(storage->diskSnapshot());
     ASSERT_EQ(after.size(), previous.size());
     for (size_t i = 0; i < previous.size(); ++i)
     {
@@ -648,7 +669,7 @@ TEST(CASDiskStatisticsMetrics, InterruptedFsckRunIsNotCountedAndKeepsThePrevious
     const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
 
     storage->runFsckNow(/*detail=*/false);
-    const auto previous = storage->statisticsMetrics();
+    const auto previous = storage->statisticsMetrics(storage->diskSnapshot());
     const uint64_t before = failed();
 
     for (const int code : {ErrorCodes::QUERY_WAS_CANCELLED, ErrorCodes::TIMEOUT_EXCEEDED})
@@ -674,7 +695,7 @@ TEST(CASDiskStatisticsMetrics, InterruptedFsckRunIsNotCountedAndKeepsThePrevious
         EXPECT_EQ(failed() - before, 0u) << "an interrupted scan is not a failed run";
     }
 
-    const auto after = storage->statisticsMetrics();
+    const auto after = storage->statisticsMetrics(storage->diskSnapshot());
     ASSERT_EQ(after.size(), previous.size());
     for (size_t i = 0; i < previous.size(); ++i)
         if (previous[i].name != "CASFsckAgeSeconds")
@@ -844,7 +865,7 @@ void expectFsckMetricsPresent(const ContentAddressedMetadataStorage & storage)
 void expectNoMetrics(const ContentAddressedMetadataStorage & storage)
 {
     EXPECT_FALSE(hasStatisticsMetric(storage, "CASFsckStatus"));
-    EXPECT_TRUE(storage.statisticsMetrics().empty());
+    EXPECT_TRUE(storage.statisticsMetrics(storage.diskSnapshot()).empty());
 }
 
 void produceFsck(ContentAddressedMetadataStorage & storage)
@@ -917,7 +938,7 @@ TEST(CASDiskStatisticsMetrics, RemountedPoolStartsWithoutTheOldFsckReportAndScan
     }
     const auto second = makeStorage(object_storage);
     second->startup();
-    const auto metrics = second->statisticsMetrics();
+    const auto metrics = second->statisticsMetrics(second->diskSnapshot());
     ASSERT_EQ(metrics.size(), 1u);
     EXPECT_EQ(metrics.front().name, "CASNamespacesWedged");
     second->runFsckNow(/*detail=*/false);
@@ -929,7 +950,7 @@ namespace
 
 std::optional<double> stateMetricValue(const ContentAddressedMetadataStorage & storage, const String & name)
 {
-    for (const auto & metric : storage.stateMetrics())
+    for (const auto & metric : storage.stateMetrics(storage.diskSnapshot()))
         if (metric.name == name)
             return metric.value;
     return std::nullopt;
@@ -953,7 +974,7 @@ TEST(CASDiskStateMetrics, IsLiveReadsZeroInEveryStateThatRefusesWrites)
     for (const auto lifecycle : {PoolLifecycle::IdentityLost, PoolLifecycle::VanishedReplaced, PoolLifecycle::VanishedForgotten})
     {
         pool->setLifecycleForTest(lifecycle);
-        EXPECT_TRUE(storage->statisticsMetrics().empty());
+        EXPECT_TRUE(storage->statisticsMetrics(storage->diskSnapshot()).empty());
         EXPECT_EQ(stateMetricValue(*storage, "CASDiskIsLive"), 0.0);
         EXPECT_FALSE(stateMetricValue(*storage, "CASDiskWritesPaused").has_value());
     }
@@ -1041,4 +1062,30 @@ TEST(CASDiskStateMetrics, GcIsStoppedSeparatesAStoppedSchedulerFromAFollower)
 
     storage->gcStart();
     EXPECT_EQ(stateMetricValue(*storage, "CASGCIsStopped"), 0.0);
+}
+
+/// Without a disk snapshot only the metrics read from it are left out: the GC scheduler and `fsck` metrics stay.
+TEST(CASDiskStateMetrics, AMissingSnapshotDropsOnlyTheMetricsThatReadIt)
+{
+    const auto storage = openStorage();
+    storage->gcStart();
+    SCOPE_EXIT({ storage->shutdown(); });
+    storage->runFsckNow(/*detail=*/false);
+    const auto names = [](const std::vector<Cas::DiskMetric> & metrics)
+    {
+        std::set<String> out;
+        for (const auto & metric : metrics)
+            out.insert(metric.name);
+        return out;
+    };
+
+    const std::set<String> state = names(storage->stateMetrics(std::nullopt));
+    EXPECT_TRUE(state.contains("CASGCIsStopped"));
+    EXPECT_FALSE(state.contains("CASDiskIsLive"));
+    const std::set<String> statistics = names(storage->statisticsMetrics(std::nullopt));
+    EXPECT_TRUE(statistics.contains("CASFsckStatus"));
+    EXPECT_FALSE(statistics.contains("CASNamespacesWedged"));
+
+    const std::set<String> with_snapshot = names(storage->stateMetrics(storage->diskSnapshot()));
+    EXPECT_TRUE(with_snapshot.contains("CASDiskIsLive")) << "positive control";
 }

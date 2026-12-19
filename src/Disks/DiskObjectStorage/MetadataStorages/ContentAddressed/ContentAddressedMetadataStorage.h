@@ -273,14 +273,14 @@ public:
 
     /// The wedged namespaces, the duration of the last GC round this server led and the last `fsck` of this server as
     /// asynchronous metrics of this disk. An unknown value is left out. A disk that no longer holds its pool
-    /// identity has none and forgets its `fsck` report. Same locking as `gcLiveState`, plus the short
-    /// `last_fsck_mutex`; no store I/O.
-    std::vector<Cas::DiskMetric> statisticsMetrics() const;
+    /// identity has none and forgets its `fsck` report. The wedged count is the one of `snapshot`, and is left out
+    /// without one. Same locking as `gcLiveState`, plus the short `last_fsck_mutex`; no store I/O.
+    std::vector<Cas::DiskMetric> statisticsMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
 
     /// Metrics of the disk's own lifecycle and GC scheduler, not behind the pool-identity gate of `statisticsMetrics`:
-    /// `CASDiskIsLive` exists in every state, the others where they have a value. Same locking as `statisticsMetrics`;
-    /// no store I/O.
-    std::vector<Cas::DiskMetric> stateMetrics() const;
+    /// `CASDiskIsLive` exists in every state, the others where they have a value. The disk state is the one of `snapshot`;
+    /// without one the metrics read from it are left out. Same locking as `statisticsMetrics`; no store I/O.
+    std::vector<Cas::DiskMetric> stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
 
     /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). The `fsck` report
     /// describes one mounted identity and is not shown past it.

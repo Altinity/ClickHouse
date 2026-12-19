@@ -401,6 +401,19 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
             /// silently, same as the DiskUsed_/DiskTotal_ metrics above skip disks that don't report
             /// space. This runs on every asynchronous-metrics tick for every configured disk and must
             /// never throw.
+            /// Built once for both metric sets that read it: building it visits every resident ref lane of the pool.
+            /// Own `try`: a failure to build it leaves out only the metrics read from it.
+            std::optional<CasDiskSnapshot> snapshot;
+            try
+            {
+                if (auto * ca_storage = ContentAddressedMetadataStorage::tryFromOwningDisk(disk))
+                    snapshot = ca_storage->diskSnapshot();
+            }
+            catch (...) // NOLINT(bugprone-empty-catch)
+            {
+                /// Same contract as below: never break the rest of asynchronous-metrics collection.
+            }
+
             try
             {
                 if (auto * ca_storage = ContentAddressedMetadataStorage::tryFromOwningDisk(disk))
@@ -418,7 +431,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                     }
                     /// An unknown value has no entry: the values of the previous tick are replaced as a whole, so
                     /// a metric that is no longer known disappears instead of keeping its last value.
-                    for (auto & metric : ca_storage->statisticsMetrics())
+                    for (auto & metric : ca_storage->statisticsMetrics(snapshot))
                         new_values[fmt::format("{}_{}", metric.name, name)] = { metric.value, std::move(metric.description) };
                 }
             }
@@ -433,7 +446,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
             try
             {
                 if (auto * ca_storage = ContentAddressedMetadataStorage::tryFromOwningDisk(disk))
-                    for (auto & metric : ca_storage->stateMetrics())
+                    for (auto & metric : ca_storage->stateMetrics(snapshot))
                         new_values[fmt::format("{}_{}", metric.name, name)] = { metric.value, std::move(metric.description) };
             }
             catch (...) // NOLINT(bugprone-empty-catch)

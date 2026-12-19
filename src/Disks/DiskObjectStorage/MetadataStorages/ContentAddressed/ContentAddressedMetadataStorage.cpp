@@ -473,7 +473,7 @@ bool ContentAddressedMetadataStorage::holdsMountedPoolIdentity() const
         && lifecycle != Cas::PoolLifecycle::VanishedForgotten;
 }
 
-std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics() const
+std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(const std::optional<CasDiskSnapshot> & snapshot) const
 {
     if (!holdsMountedPoolIdentity())
     {
@@ -491,7 +491,8 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(
         metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
     };
 
-    append(Cas::namespacesWedgedMetrics(diskSnapshot().namespaces_wedged));
+    if (snapshot)
+        append(Cas::namespacesWedgedMetrics(snapshot->namespaces_wedged));
     if (const auto live = gcLiveState())
         append(Cas::lastSuccessfulRoundDurationMetrics(live->last_led_round_duration_microseconds));
     {
@@ -501,7 +502,7 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(
     return metrics;
 }
 
-std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics() const
+std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const
 {
     std::vector<Cas::DiskMetric> metrics;
     const auto append = [&](std::vector<Cas::DiskMetric> more)
@@ -509,12 +510,14 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics() con
         metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
     };
 
-    const CasDiskSnapshot snapshot = diskSnapshot();
-    const bool has_pause_state = snapshot.state == CasDiskState::Live || snapshot.state == CasDiskState::WritesPaused;
-    append(Cas::writeAdmissionMetrics(
-        snapshot.state == CasDiskState::Live,
-        has_pause_state ? std::optional<bool>(snapshot.state == CasDiskState::WritesPaused) : std::nullopt,
-        snapshot.write_admission_remaining_milliseconds));
+    if (snapshot)
+    {
+        const bool has_pause_state = snapshot->state == CasDiskState::Live || snapshot->state == CasDiskState::WritesPaused;
+        append(Cas::writeAdmissionMetrics(
+            snapshot->state == CasDiskState::Live,
+            has_pause_state ? std::optional<bool>(snapshot->state == CasDiskState::WritesPaused) : std::nullopt,
+            snapshot->write_admission_remaining_milliseconds));
+    }
     if (const auto live = gcLiveState())
         append(Cas::gcSchedulerMetrics(*live, std::chrono::steady_clock::now()));
     return metrics;
