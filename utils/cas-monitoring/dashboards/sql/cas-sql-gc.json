@@ -3379,7 +3379,7 @@
   {
    "type": "stat",
    "title": "Reused share (range)",
-   "description": "Share of blob bytes that were already in the store and not uploaded. Write-side dedup over the time range. Shows \"no inserts in the window\" when no rows were written in the range.",
+   "description": "Share of blob bytes that were already in the store and not uploaded. Write-side dedup over the time range. Shows \"no blob writes or no data\" when no blob was uploaded or reused, for example when every write was inline, or when the log has no data for the selected servers.",
    "targets": [
     {
      "refId": "A",
@@ -3422,14 +3422,14 @@
        }
       ]
      },
-     "noValue": "no inserts in the window",
+     "noValue": "no blob writes or no data",
      "mappings": [
       {
        "type": "special",
        "options": {
         "match": "null+nan",
         "result": {
-         "text": "no inserts in the window",
+         "text": "no blob writes or no data",
          "color": "blue",
          "index": 0
         }
@@ -3468,7 +3468,7 @@
   {
    "type": "stat",
    "title": "Inline share of written bytes (range)",
-   "description": "Share of written bytes stored inline in the manifest: bytes written into manifests rather than blobs, over the selected range. A write rate, not a stock: the share of bytes held inline now is the tile Inline share of stored file bytes. Shows \"no inserts in the window\" when no rows were written in the range.",
+   "description": "Share of written bytes stored inline in the manifest: bytes written into manifests rather than blobs, over the selected range. A write rate, not a stock: the share of bytes held inline now is the tile Inline share of stored file bytes. Shows \"no writes or no data\" when nothing was written, or when the log has no data for the selected servers.",
    "targets": [
     {
      "refId": "A",
@@ -3511,14 +3511,14 @@
        }
       ]
      },
-     "noValue": "no inserts in the window",
+     "noValue": "no writes or no data",
      "mappings": [
       {
        "type": "special",
        "options": {
         "match": "null+nan",
         "result": {
-         "text": "no inserts in the window",
+         "text": "no writes or no data",
          "color": "blue",
          "index": 0
         }

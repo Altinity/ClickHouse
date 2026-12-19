@@ -680,7 +680,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides. While no server leads GC, for example right after the leader restarts, the tile says `no leader now` on blue.",
+   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides. Shows `no recorded success` on blue while no server has led a good round since it started; who leads is in `GC leaders`.",
    "targets": [
     {
      "refId": "A",
@@ -719,14 +719,14 @@
        }
       ]
      },
-     "noValue": "no leader now",
+     "noValue": "no recorded success",
      "mappings": [
       {
        "type": "special",
        "options": {
         "match": "null+nan",
         "result": {
-         "text": "no leader now",
+         "text": "no recorded success",
          "color": "blue",
          "index": 0
         }
@@ -1344,11 +1344,11 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. More in `utils/cas-monitoring/README.md`, section Panel notes. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
+   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so per disk the server with the newest scan decides; the tile adds the disks up. More in `utils/cas-monitoring/README.md`, section Panel notes. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"} == on (namespace, chi) group_left () min by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})))",
+     "expr": "sum by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$2\", \"__name__\", \"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\"))))",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
@@ -1510,11 +1510,11 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
+   "description": "Result of the newest fsck scan of each selected disk, the worst shown: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsckStatus_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"} == on (namespace, chi) group_left () min by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})))",
+     "expr": "max by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckStatus_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckStatus_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\"))))",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
@@ -1602,11 +1602,11 @@
   {
    "type": "stat",
    "title": "Fsck scan",
-   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
+   "description": "`Partial` when the newest stored fsck scan of a selected disk did not cover the pool: it left namespaces unchecked. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsckIsPartial_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"} == on (namespace, chi) group_left () min by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})))",
+     "expr": "max by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckIsPartial_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckIsPartial_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\"))))",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
@@ -1860,7 +1860,7 @@
   {
    "type": "stat",
    "title": "Round",
-   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected. While no server leads GC, for example right after the leader restarts, the tile says `no leader now` on blue.",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected. Shows `leader duration unavailable` on blue while no server leads GC or the leader has not finished a good round since it started; who leads is in `GC leaders`.",
    "targets": [
     {
      "refId": "A",
@@ -1899,14 +1899,14 @@
        }
       ]
      },
-     "noValue": "no leader now",
+     "noValue": "leader duration unavailable",
      "mappings": [
       {
        "type": "special",
        "options": {
         "match": "null+nan",
         "result": {
-         "text": "no leader now",
+         "text": "leader duration unavailable",
          "color": "blue",
          "index": 0
         }

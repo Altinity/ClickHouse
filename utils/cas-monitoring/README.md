@@ -59,8 +59,11 @@ A stat tile never shows a missing or unknown figure as a green 0 or a blank gree
 | `no rows in the last hour` | A one-hour SQL tile found no row of the selection in its log in that hour: the log is off or was truncated, or the selected servers wrote nothing. |
 | `unknown` | The figure is unknown: no statistics, unknown sums, a selected disk without statistics, or a missing input of a ratio. |
 | `no fsck result yet` | No server holds an fsck result. A restart clears the result. |
-| `no leader now` | No server leads GC, for example right after the leader restarts. |
-| `no inserts in the window` | Nothing was written in the window of a write share. |
+| `no recorded success` | `Last GC`: no server has led a good GC round since it started, or (SQL) GC is disabled. Leadership is in `GC leaders` (Prometheus) or `≠1 leader` (SQL). |
+| `leader duration unavailable` | `Round` (Prometheus): no server leads GC, or the leader has not finished a good round since it started. |
+| `no blob writes or no data` | `Reused share (1 h)`, `Reused share (range)`: no blob was uploaded or reused in the window, for example when every write was inline, or no data for the selected servers. |
+| `no writes or no data` | `Inline share of written bytes (1 h)`, `Inline share of written bytes (range)`: nothing was written in the window, or no data for the selected servers. |
+| `no requests or no data` | SQL `Store err`: no S3 request in the last hour, or no `system.metric_log` row of the selected servers. |
 | `range under 6 h, or no data at one end` | Growth per day needs a range of 6 hours or more and a known value in the first and in the last 15 minutes. |
 | `none waiting, or unknown` | `Garbage age`: no candidate waits, or the statistics are missing. The server reports both the same way. |
 | `none waiting` | A value, not a gap, on `Drop rounds` and `Drop age`: `Drops` is 0. |

@@ -1808,7 +1808,7 @@
   {
    "type": "stat",
    "title": "Reused share (1 h)",
-   "description": "Share of blob bytes reused instead of uploaded, last hour. Shows \"no inserts in the window\" when nothing was uploaded or reused in that hour. One tile per pool (`namespace`, `chi`).",
+   "description": "Share of blob bytes reused instead of uploaded, last hour. Shows \"no blob writes or no data\" when no blob was uploaded or reused, for example when every write was inline, or when the scrape has no data for the selected servers. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -1839,14 +1839,14 @@
        }
       ]
      },
-     "noValue": "no inserts in the window",
+     "noValue": "no blob writes or no data",
      "mappings": [
       {
        "type": "special",
        "options": {
         "match": "null+nan",
         "result": {
-         "text": "no inserts in the window",
+         "text": "no blob writes or no data",
          "color": "blue",
          "index": 0
         }
@@ -1885,7 +1885,7 @@
   {
    "type": "stat",
    "title": "Inline share of written bytes (1 h)",
-   "description": "Share of written bytes stored inline, last hour. A write rate, not a stock: the share of bytes held inline now is the tile Inline share of stored file bytes. Shows \"no inserts in the window\" when nothing was written in that hour. One tile per pool (`namespace`, `chi`).",
+   "description": "Share of written bytes stored inline, last hour. A write rate, not a stock: the share of bytes held inline now is the tile Inline share of stored file bytes. Shows \"no writes or no data\" when nothing was written, or when the scrape has no data for the selected servers. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -1916,14 +1916,14 @@
        }
       ]
      },
-     "noValue": "no inserts in the window",
+     "noValue": "no writes or no data",
      "mappings": [
       {
        "type": "special",
        "options": {
         "match": "null+nan",
         "result": {
-         "text": "no inserts in the window",
+         "text": "no writes or no data",
          "color": "blue",
          "index": 0
         }
