@@ -1885,9 +1885,10 @@ TEST(CASGCFrontierGate, ANamespaceBornAfterTheEmptyCutResurrectsTheCondemnedBlob
     CasRefCatalog::casUpdate(op, layout, [&](const RefCatalog & current) -> RefCatalog
     {
         RefCatalog next = current;
-        const auto it = std::find_if(next.entries.begin(), next.entries.end(),
-            [&](const CatalogEntry & e) { return e.ns == doomed; });
-        EXPECT_NE(it, next.entries.end());
+        const auto it = requireFound(
+            std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & e) { return e.ns == doomed; }),
+            next.entries.end(),
+            "catalog entry of " + doomed.string());
         it->state = NsState::Removing;
         it->removal_started_round = 1;
         return next;
@@ -1938,7 +1939,7 @@ TEST(CASGCFrontierGate, ANamespaceBornAfterTheEmptyCutResurrectsTheCondemnedBlob
     EXPECT_FALSE(verdict.suppress_destructive);
 
     const auto surviving_head = op.head(key, Retry::once());
-    EXPECT_TRUE(surviving_head.has_value())
+    ASSERT_TRUE(surviving_head.has_value())
         << "the resurrected incarnation must survive round R's delete";
     ASSERT_TRUE(fresh_token.has_value());
     EXPECT_EQ(tokenText(surviving_head->etag), tokenText(*fresh_token)) << "and it is still the writer's incarnation";
@@ -2982,11 +2983,10 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     CasRefCatalog::casUpdate(op, layout, [&](const RefCatalog & current)
     {
         RefCatalog next = current;
-        const auto it = std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & entry)
-        {
-            return entry.ns == removed;
-        });
-        EXPECT_NE(it, next.entries.end());
+        const auto it = requireFound(
+            std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & entry) { return entry.ns == removed; }),
+            next.entries.end(),
+            "catalog entry of " + removed.string());
         it->state = NsState::Removing;
         it->removal_started_round = 1;
         return next;

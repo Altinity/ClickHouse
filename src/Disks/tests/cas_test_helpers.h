@@ -3514,6 +3514,40 @@ void expectThrowsCodeWithMessage(int expected_code, const String & expected_subs
     }
 }
 
+/// The value of `value`, or a `std::runtime_error` naming `what`. Unlike `*value` it cannot abort the binary,
+/// and unlike `ASSERT_TRUE` it works in functions that return a value and in lambdas.
+template <typename T>
+T & requireValue(std::optional<T> & value, std::string_view what)
+{
+    if (!value)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return *value;
+}
+
+template <typename T>
+const T & requireValue(const std::optional<T> & value, std::string_view what)
+{
+    if (!value)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return *value;
+}
+
+/// A reference into a temporary would dangle.
+template <typename T>
+T & requireValue(std::optional<T> &&, std::string_view) = delete;
+
+template <typename T>
+const T & requireValue(const std::optional<T> &&, std::string_view) = delete;
+
+/// `it`, or a `std::runtime_error` naming `what` when `it == end`.
+template <typename Iterator>
+Iterator requireFound(Iterator it, Iterator end, std::string_view what)
+{
+    if (it == end)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return it;
+}
+
 /// The message of the DB::Exception `fn` throws, after expecting EXACTLY `code`; empty if it throws none.
 /// For checking several substrings of one exception without running `fn` again.
 inline String messageOf(int code, const std::function<void()> & fn)

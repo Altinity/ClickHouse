@@ -12,7 +12,11 @@
 #include <algorithm>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
@@ -260,5 +264,39 @@ TEST(CASTestSupport, SeedOlderPoolWritesTheFloor)
         EXPECT_EQ(decoded.min_reader_generation, floor);
         EXPECT_EQ(decoded.gc_shards, 2u);
         EXPECT_TRUE((*op).read(layout.refCatalogKey(), Retry::once()).has_value()) << floor;
+    }
+}
+
+TEST(CASTestSupport, RequireValueThrowsOnAnEmptyOptionalAndNamesIt)
+{
+    std::optional<String> empty;
+    try
+    {
+        requireValue(empty, "the-name");
+        FAIL() << "expected std::runtime_error";
+    }
+    catch (const std::runtime_error & e)
+    {
+        EXPECT_NE(std::string(e.what()).find("the-name"), std::string::npos) << e.what();
+    }
+
+    std::optional<String> mutable_value("abc");
+    EXPECT_EQ(&requireValue(mutable_value, "mutable"), &*mutable_value);
+
+    const std::optional<String> const_value("abc");
+    EXPECT_EQ(&requireValue(const_value, "const"), &*const_value);
+
+    const std::vector<int> numbers{1, 2, 3};
+    const auto found = requireFound(std::find(numbers.begin(), numbers.end(), 2), numbers.end(), "two");
+    EXPECT_EQ(found, numbers.begin() + 1);
+
+    try
+    {
+        requireFound(std::find(numbers.begin(), numbers.end(), 9), numbers.end(), "nine");
+        FAIL() << "expected std::runtime_error";
+    }
+    catch (const std::runtime_error & e)
+    {
+        EXPECT_NE(std::string(e.what()).find("nine"), std::string::npos) << e.what();
     }
 }
