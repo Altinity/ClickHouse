@@ -2800,7 +2800,7 @@
   {
    "type": "timeseries",
    "title": "Garbage arrival (estimate), bytes per second",
-   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. The statistics change once per fold, so the line is steppy. Each point uses the servers that show the newest statistics generation of the disk in that interval. `CASBlobsDeletedBytes` counts deletions of every CAS disk of the selected servers, so with several CAS disks the estimate includes deletions on disks that are not selected.",
+   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2910,7 +2910,7 @@
   {
    "type": "table",
    "title": "Pool inventory (latest GC statistics)",
-   "description": "NULL is unknown, never zero: the payload and manifest sums are unknown until a rebuild after an upgrade. dedup_by_count = references per referenced blob; dedup_by_bytes = reference payload bytes over distinct payload bytes. live_stored = referenced payload bytes + blobs_referenced x header_len (approximate); garbage_share = condemned_bytes / (condemned_bytes + live_stored). manifests and manifest_bytes: owned part manifests and their stored size; inline_files, inline_bytes: files stored inside them. oldest_removing_age_rounds: GC rounds since the oldest dropped table was dropped. Tables by state, server roots, ref-log objects and the other counts are as of the freshest adopted fold.",
+   "description": "NULL is unknown, never zero: the payload and manifest sums are unknown until a rebuild after an upgrade. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -4698,7 +4698,7 @@
   {
    "type": "timeseries",
    "title": "Cache hits and misses per second",
-   "description": "",
+   "description": "Hits, misses and evictions of the manifest decode cache, and hits and misses of the part-folder cache, per second.",
    "targets": [
     {
      "refId": "A",

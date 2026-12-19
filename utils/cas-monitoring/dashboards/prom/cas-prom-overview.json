@@ -463,7 +463,7 @@
   {
    "type": "stat",
    "title": "No pool",
-   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Not scraped`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. The exact disk state is in `system.cas_disks`. Counts hosts that lack every selected disk. Assumes every selected host has a CAS disk. A server that waits for its old mount lease at start has no mounted pool yet: see docs/en/antalya/cas/operations/health.md#restart-wait. One tile per pool (`namespace`, `chi`).",
+   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Not scraped`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -1109,7 +1109,7 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck result` and `Fsck partial`. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
+   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -1610,7 +1610,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -1619,7 +1619,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -1782,7 +1782,7 @@
   {
    "type": "stat",
    "title": "Not scraped",
-   "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. Red above 0. The `up` term counts only targets that carry the `namespace`, `chi` and `hostname` labels, as in `scrape-config-example.yml`; with the operator exporter the `fetch_errors` term covers each server. See docs/en/antalya/cas/operations/health.md#member-gone. One tile per pool (`namespace`, `chi`).",
+   "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -1858,7 +1858,7 @@
   {
    "type": "stat",
    "title": "Live data",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size until they are removed: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -1884,7 +1884,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -1894,7 +1894,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -1918,7 +1918,7 @@
   {
    "type": "stat",
    "title": "Garbage %",
-   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. Approximate, and a lower bound: blobs that no part references but GC has not yet condemned, and blobs GC never accounted for, are not counted as garbage. It rises when a large table is dropped and falls as GC deletes. For the bucket itself run SYSTEM CAS FSCK. Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -1986,7 +1986,7 @@
   {
    "type": "stat",
    "title": "Refs/byte",
-   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so it is not the saving of content deduplication alone. Example: three replicas whose parts reference the same blobs read 3, although no two parts hold the same content. Replicas whose merges differ, or that lag, share fewer blobs. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2012,7 +2012,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -2023,7 +2023,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -2047,7 +2047,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. A small age with a growing count means drops arrive faster or rounds got longer, not that GC stalled: see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2073,7 +2073,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -2083,7 +2083,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -2107,7 +2107,7 @@
   {
    "type": "stat",
    "title": "Drops",
-   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. A count that keeps growing while the age tile stays small is the signal: ticket rule `CasNamespaceBacklogGrowing`, docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2133,7 +2133,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -2143,7 +2143,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -2193,7 +2193,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -2203,7 +2203,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -2227,7 +2227,7 @@
   {
    "type": "stat",
    "title": "Garbage age",
-   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a confirmed deletion intent: a blob whose intent GC confirmed, or whose body is already deleted, does not count. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. Shows \"no value\" when no such blob exists or the pool shows no statistics. Rounds are not seconds: rounds x cas_gc_interval_sec (60 s by default) estimates the wait for scheduled rounds and leaves out the round length. One tile per disk of each pool (`namespace`, `chi`, disk). Orange at 5 rounds, red at 120 rounds. The rule `CasOldestGarbageAgeHigh` fires above 120 for 15 minutes.",
+   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a confirmed deletion intent: a blob whose intent GC confirmed, or whose body is already deleted, does not count. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2295,7 +2295,7 @@
   {
    "type": "stat",
    "title": "Unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2848,7 +2848,7 @@
   {
    "type": "timeseries",
    "title": "Blob bytes uploaded, reused and inline per second",
-   "description": "",
+   "description": "Blob payload bytes uploaded, bytes reused by deduplication, and inline file bytes written, per second (`CASBlobsWrittenBytes`, `CASBlobsReusedBytes`, `CASInlineFilesWrittenBytes`).",
    "targets": [
     {
      "refId": "A",
@@ -2943,7 +2943,7 @@
   {
    "type": "timeseries",
    "title": "Manifests and ref mutations per second",
-   "description": "",
+   "description": "Manifests written, batched ref mutations and blobs uploaded, per second (`CASManifestsWritten`, `CASRefBatchedMutations`, `CASBlobsWritten`).",
    "targets": [
     {
      "refId": "A",
@@ -3064,7 +3064,7 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        }
       ]
@@ -3074,7 +3074,7 @@
     "overrides": []
    },
    "options": {
-    "colorMode": "value",
+    "colorMode": "background",
     "graphMode": "none",
     "justifyMode": "auto",
     "textMode": "auto",
@@ -3111,7 +3111,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. A server without pull request 3165 counts the 404 answers to blob HEAD requests as read errors, so a healthy pool that writes reads a few percent here. Check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -3361,7 +3361,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Server-wide, all MergeTree tables. Many very small INSERTs on a CAS disk can make one part and one manifest per partition touched: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -3437,7 +3437,7 @@
   {
    "type": "timeseries",
    "title": "Most parts in one partition",
-   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). INSERTs into a table are delayed when its largest partition reaches the table setting `parts_to_delay_insert` and rejected at `parts_to_throw_insert`, unless the average part size there is above a nonzero `max_avg_part_size_for_too_many_parts` (zero disables that exemption). A non-zero query or profile setting of the same name overrides the table value. Read the table values from `system.tables.engine_full` or the table definition, not from `system.merge_tree_settings`, which shows the server default. See docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",

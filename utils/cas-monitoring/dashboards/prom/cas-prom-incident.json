@@ -679,7 +679,7 @@
   {
    "type": "timeseries",
    "title": "CAS requests per second, by object kind",
-   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Line 'errors and conflicts' adds the calls that ended in error or conflict, all kinds. Reads the server's own endpoint (`ClickHouseDimensionalMetrics_cas_requests_total`): empty with the operator exporter and with `scrape-config-example.yml`, which drop it. Sums all scraped servers: the native series carry `instance`, not `namespace`, `chi` and `hostname`, so the dashboard filters do not apply. Rates can miss the first burst of each label combination: check the cumulative counts in `system.dimensional_metrics`.",
+   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",

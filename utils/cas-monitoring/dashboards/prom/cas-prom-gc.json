@@ -235,7 +235,7 @@
   {
    "type": "timeseries",
    "title": "GC leaders per disk (should be 1)",
-   "description": "",
+   "description": "Servers that lead GC, per disk. Exactly 1 expected.",
    "targets": [
     {
      "refId": "A",
@@ -395,7 +395,7 @@
   {
    "type": "timeseries",
    "title": "Length of last good round (leader)",
-   "description": "",
+   "description": "Length of the last good GC round in seconds (`CASGCLastSuccessfulRoundDurationSeconds`), per server and disk.",
    "targets": [
     {
      "refId": "A",
@@ -2773,7 +2773,7 @@
   {
    "type": "timeseries",
    "title": "Blob upload pool",
-   "description": "",
+   "description": "Threads of the blob upload pool: active, scheduled and total (`CASBlobUploadPoolThreadsActive`, `CASBlobUploadPoolThreadsScheduled`, `CASBlobUploadPoolThreads`), highest server per pool.",
    "targets": [
     {
      "refId": "A",
@@ -2868,7 +2868,7 @@
   {
    "type": "timeseries",
    "title": "Upload retries and give-ups per second",
-   "description": "",
+   "description": "Failed blob publish attempts, blob publishes that gave up, and reissued CAS requests per second (`CASBlobPublishAttemptFailed`, `CASBlobPublishGaveUp`, `CASRequestReissue`).",
    "targets": [
     {
      "refId": "A",
@@ -3046,7 +3046,7 @@
   {
    "type": "timeseries",
    "title": "Cache bytes and evictions",
-   "description": "",
+   "description": "Bytes held by the manifest decode, part-folder and hot-key caches, summed over servers. Manifest cache evictions per second on the right axis.",
    "targets": [
     {
      "refId": "A",

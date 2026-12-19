@@ -1497,7 +1497,7 @@
   {
    "type": "timeseries",
    "title": "CAS safety and retry counters per second",
-   "description": "",
+   "description": "CAS retry, give-up, ref-log and digest counters and S3 throttling per second, summed over the selected servers.",
    "targets": [
     {
      "refId": "A",
@@ -1996,7 +1996,7 @@
   {
    "type": "timeseries",
    "title": "CAS events by type (filters apply)",
-   "description": "",
+   "description": "Rows of `system.cas_log` per event type and time bucket, with the filters at the top applied.",
    "targets": [
     {
      "refId": "A",
