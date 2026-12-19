@@ -324,9 +324,9 @@ void CachedPartFolderAccess::eraseView(const PartRefKey & key)
 }
 
 std::optional<Cas::Resolved>
-CachedPartFolderAccess::resolve(const PartRefKey & key, Freshness freshness, Cas::ResolveAudit audit) const
+CachedPartFolderAccess::resolve(const PartRefKey & key, Freshness /*freshness*/, Cas::ResolveAudit audit) const
 {
-    return store->resolveRef(key.ns, key.ref, /*allow_stale=*/freshness == Freshness::CachedForLoad, audit);
+    return store->resolveRef(key.ns, key.ref, audit);
 }
 
 bool CachedPartFolderAccess::existsRef(const PartRefKey & key, Freshness freshness) const
@@ -793,7 +793,7 @@ void CachedPartFolderAccess::dropRefIfPresent(const PartRefKey & key)
     /// the window between our resolve and that re-read — surfacing as FILE_DOESNT_EXIST. Removal is
     /// replay-safe, so an already-gone ref is success; any other exception still propagates. The view
     /// is also erased on the early-return absent path.
-    if (!store->resolveRef(key.ns, key.ref, /*allow_stale=*/true))
+    if (!store->resolveRef(key.ns, key.ref))
     {
         eraseView(key);
         return;

@@ -655,7 +655,7 @@ public:
     /// ---- read side ----
     /// `audit` defaults to `Emit` so every existing caller reports the resolve unchanged; see
     /// `ResolveAudit`'s doc comment (`CasRefLedger.h`) for the one `Deferred` call site.
-    std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale = false,
+    std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name,
                                        ResolveAudit audit = ResolveAudit::Emit);
     /// `resolveRef` that also returns the table runtime it read (`CasRefLedger::resolveRefPinned`).
     std::optional<CasRefLedger::PinnedResolution> resolveRefPinned(const RootNamespace & ns, const String & ref_name);

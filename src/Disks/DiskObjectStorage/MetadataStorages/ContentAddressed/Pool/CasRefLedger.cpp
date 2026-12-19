@@ -372,8 +372,7 @@ void CasRefLedger::setRefRecoveryRetrySliceSleepForTest(std::function<void(uint6
 }
 
 
-std::optional<Resolved> CasRefLedger::resolveRef(const RootNamespace & ns, const String & ref_name, bool /*allow_stale*/,
-                                                 ResolveAudit audit)
+std::optional<Resolved> CasRefLedger::resolveRef(const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
     auto pinned = resolveRefOnRuntime(ns, ref_name, audit);
     if (!pinned)
@@ -389,11 +388,8 @@ std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefPinned(con
 std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefOnRuntime(
     const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
-    /// The read side of the snapshot+log protocol has one authoritative cached table for this mounted
-    /// writer. The `allow_stale` staleness-tolerance knob no longer selects anything: this mounted writer is the
-    /// ONLY writer of `ns`'s ref state (no external CAS token to go stale against, unlike the old
-    /// per-shard decode cache), so the recovered-and-cached `RefTableState` is always this process's
-    /// authoritative view. Kept as a parameter so existing callers compile unchanged.
+    /// The read side of the snapshot+log protocol has one authoritative cached table; this mounted writer is the
+    /// only writer of `ns`'s ref state.
     const auto rt = acquireReadableRefTableRuntime(ns);
     /// A namespace the catalog does not name resolves nothing and is not born by being asked: a ref that
     /// could exist would have needed a write to put it there, and that write would have birthed the
