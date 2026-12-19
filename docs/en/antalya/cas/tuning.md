@@ -29,7 +29,7 @@ Most pools need only two decisions: the hash and the part size. Make both before
 | `cas_gc_interval_sec` | disk | `60` | Rarely | Too long: space comes back later |
 | `cas_gc_enabled` | disk | `true` | Never in production | `false`: garbage grows without limit, with no warning |
 | `cas_gc_io_concurrency` | disk | `48` | Set `16` when the store answers `SlowDown` | Too high: throttling. Too low: slow `GC` on a big backlog |
-| `cas_gc_shards` | disk | `1` | Only before the pool exists | The pool keeps the count it was created with. Do not rely on a changed value. Zero is refused |
+| `cas_gc_shards` | disk | `1` | Only before the pool exists | The pool keeps the count it was created with. A different value has no effect. A mount whose disk sets a different value logs one `WARNING` with both values; a disk that leaves it out logs nothing. Zero is refused |
 | `cas_staging_backend` | disk | `local` | Keep `local` unless you need `s3` | `s3` needs an `AbortIncompleteMultipartUpload` lifecycle rule, and still needs local scratch space. Check the old staging prefix before you change the backend or retire a server root |
 | `http_keep_alive_timeout` | disk | `5` | Set `30` | Short-lived connections, port exhaustion under load |
 | `http_keep_alive_max_requests` | disk | `100` | Set `10000` | Same as above |

@@ -91,6 +91,9 @@ struct PoolConfig
     /// Blob target shards for GC. Default 1 (a single shard, i.e. no fan-out). Creation-time only;
     /// the pool is authoritative on reopen. This is the BLOB-HASH-prefix reducer axis.
     uint64_t gc_shards = 1;
+    /// The disk configuration sets `cas_gc_shards`. Only then does a count that differs from the stored one log a
+    /// warning: a server that keeps the default must not warn on every open of a pool created with more shards.
+    bool gc_shards_set_explicitly = false;
     /// Cursor-paced orphan part-manifest sweep. The LIST budget bounds cold-prefix enumeration
     /// per completed GC round; the delete budget separately bounds exact-token destructive work.
     uint64_t manifest_sweep_list_budget_keys = 1000;

@@ -688,6 +688,10 @@ PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
     requireGeneration4Pool(meta, meta_op.backendDialect(), config.read_only ? PoolOpenPurpose::Read : PoolOpenPurpose::Write);
     LOG_INFO(getLogger("CasPool"), "CAS pool `{}`: reader generation {}, token dialect {}",
         layout.poolPrefix(), meta.min_reader_generation, dialectWord(*meta.token_dialect));
+    if (config.gc_shards_set_explicitly && config.gc_shards != meta.gc_shards)
+        LOG_WARNING(getLogger("CasPool"),
+            "CAS pool `{}`: cas_gc_shards is configured {} but the pool was created with stored {}; the stored value is used",
+            layout.poolPrefix(), config.gc_shards, meta.gc_shards);
     config.gc_shards = meta.gc_shards;
     const BlobHashAlgo write_algo = config.blob_hash_algo;   /// `config` is moved-from just below
 

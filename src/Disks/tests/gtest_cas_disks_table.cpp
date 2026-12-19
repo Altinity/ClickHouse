@@ -53,6 +53,7 @@ extern const int TIMEOUT_EXCEEDED;
 namespace DB::ContentAddressedSetting
 {
 extern const ContentAddressedSettingsString staging_backend;
+extern const ContentAddressedSettingsUInt64 gc_shards;
 }
 
 using namespace DB;
@@ -1088,4 +1089,31 @@ TEST(CASDiskStateMetrics, AMissingSnapshotDropsOnlyTheMetricsThatReadIt)
 
     const std::set<String> with_snapshot = names(storage->stateMetrics(storage->diskSnapshot()));
     EXPECT_TRUE(with_snapshot.contains("CASDiskIsLive")) << "positive control";
+}
+
+/// The disk tells the pool whether `cas_gc_shards` is set in its configuration: a count left at its default is not
+/// warned about on a pool created with more shards.
+TEST(CASDiskGcShards, OnlyAnExplicitCountThatDiffersFromThePoolIsWarnedAbout)
+{
+    const auto object_storage = Cas::tests::makeLocalObjectStorageForTest();
+    const auto warnings_on_open = [&](std::optional<uint64_t> shards)
+    {
+        static std::atomic<uint64_t> counter{0};
+        const auto scratch = std::filesystem::temp_directory_path()
+            / ("cas_disk_gc_shards_scratch_" + std::to_string(::getpid()) + "_" + std::to_string(counter.fetch_add(1)));
+        auto settings = Cas::tests::makeSettingsForTest(kSrid, scratch);
+        if (shards)
+            settings[ContentAddressedSetting::gc_shards] = *shards;
+        Cas::tests::ScopedLogCapture capture("CasPool", "warning");
+        const auto storage = Cas::tests::ownedByDirectory(
+            std::make_shared<ContentAddressedMetadataStorage>(object_storage, "pool", "srv1", "", nullptr, settings), scratch);
+        storage->startup();
+        storage->shutdown();
+        return capture.count("cas_gc_shards");
+    };
+
+    EXPECT_EQ(warnings_on_open(4), 0u) << "the open that creates the pool";
+    EXPECT_EQ(warnings_on_open(std::nullopt), 0u) << "the default count of a disk that does not set it";
+    EXPECT_EQ(warnings_on_open(4), 0u) << "an explicit count equal to the stored one";
+    EXPECT_EQ(warnings_on_open(2), 1u) << "an explicit count that differs";
 }

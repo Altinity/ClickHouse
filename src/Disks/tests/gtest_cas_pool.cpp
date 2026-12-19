@@ -291,6 +291,50 @@ private:
 };
 }
 
+/// The stored shard count wins. Only a count that the disk configuration sets explicitly and that differs from the
+/// stored one is warned about.
+TEST(CASPool, ReopenWithDifferentGcShardsWarnsOnlyWhenTheCountIsSetExplicitly)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+
+    DB::Cas::PoolConfig cfg;
+    cfg.pool_prefix = "pool";
+    cfg.server_id = DB::UInt128(1);
+    cfg.server_root_id = "test";
+    cfg.gc_shards = 4;
+    cfg.gc_shards_set_explicitly = true;
+    {
+        DB::Cas::tests::ScopedLogCapture capture("CasPool", "warning");
+        auto created = DB::Cas::Pool::open(backend, cfg);
+        EXPECT_EQ(created->poolConfig().gc_shards, 4u);
+        EXPECT_EQ(capture.count("cas_gc_shards"), 0u) << "creating a pool with the configured count must not warn";
+    }
+    {
+        DB::Cas::tests::ScopedLogCapture capture("CasPool", "warning");
+        auto same = DB::Cas::Pool::open(backend, cfg);
+        EXPECT_EQ(capture.count("cas_gc_shards"), 0u) << "an explicit matching count must not warn";
+    }
+    {
+        DB::Cas::PoolConfig by_default = cfg;
+        by_default.gc_shards = 1;
+        by_default.gc_shards_set_explicitly = false;
+        DB::Cas::tests::ScopedLogCapture capture("CasPool", "warning");
+        auto reopened = DB::Cas::Pool::open(backend, by_default);
+        EXPECT_EQ(reopened->poolConfig().gc_shards, 4u) << "the stored count wins";
+        EXPECT_EQ(capture.count("cas_gc_shards"), 0u) << "a count left at its default must not warn: " << capture.captured();
+    }
+
+    cfg.gc_shards = 2;
+    DB::Cas::tests::ScopedLogCapture capture("CasPool", "warning");
+    auto reopened = DB::Cas::Pool::open(backend, cfg);
+    EXPECT_EQ(reopened->poolConfig().gc_shards, 4u) << "the stored count wins";
+    EXPECT_EQ(capture.count("cas_gc_shards"), 1u);
+    EXPECT_EQ(capture.prioritiesOf("cas_gc_shards"), std::vector<Poco::Message::Priority>{Poco::Message::PRIO_WARNING});
+    const String logged = capture.captured();
+    EXPECT_NE(logged.find("configured 2"), String::npos) << logged;
+    EXPECT_NE(logged.find("stored 4"), String::npos) << logged;
+}
+
 TEST(CASPool, SkipAccessCheckOpenSkipsProbeButStaysWritable)
 {
     auto shared = std::make_shared<DB::Cas::InMemoryBackend>();
