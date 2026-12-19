@@ -275,7 +275,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi) (label_replace(sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == bool 0), \"src\", \"disk\", \"\", \"\") or label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\"))",
+     "expr": "sum by (namespace, chi) (label_replace(sum by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASDiskIsLive_(.*)\") == bool 0), \"src\", \"disk\", \"\", \"\") or label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\"))",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,

@@ -543,7 +543,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi, hostname) (resets({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "expr": "sum by (namespace, chi, hostname) (resets(label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_(.*)\")[1h:15s]))",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
