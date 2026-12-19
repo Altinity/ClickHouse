@@ -212,12 +212,12 @@
   {
    "type": "stat",
    "title": "Not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (asynchronous metric `CASDiskIsLive`, 0 means not live). `state` in `system.cas_disks` tells which. Red above 0. A server that is down drops out of this count: see `No answer`.",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (asynchronous metric `CASDiskIsLive`, 0 means not live). `state` in `system.cas_disks` tells which. Red above 0. A server that is down drops out of this count: see `No answer`. Shows `no value` when no server reports the disk.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(value = 0) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskIsLive_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "rawQuery": "SELECT countIf(value = 0) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskIsLive_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "query": "SELECT if(count() = 0, NULL, countIf(value = 0)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskIsLive_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(value = 0)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskIsLive_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -246,15 +246,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -287,12 +305,12 @@
   {
    "type": "stat",
    "title": "Paused",
-   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Short pauses after a store blip are normal. Counts 0 for a disk that holds no lease: use `Not live` for that case.",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Short pauses after a store blip are normal. Counts 0 for a disk that holds no lease: use `Not live` for that case. Shows `no value` when no server reports the metric, which exists only while a disk is `Live` or `WritesPaused`.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(value = 1) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskWritesPaused_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "rawQuery": "SELECT countIf(value = 1) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskWritesPaused_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "query": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskWritesPaused_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskWritesPaused_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -325,15 +343,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -362,7 +398,7 @@
   {
    "type": "stat",
    "title": "Write left",
-   "description": "Lowest number of seconds any server can still admit writes without a successful lease renewal. The value falls and jumps back after each renewal. Stays low or reaches 0 when renewals fail (store outage, slow store). Empty when no server holds a lease.",
+   "description": "Lowest number of seconds any server can still admit writes without a successful lease renewal. The value falls and jumps back after each renewal. Stays low or reaches 0 when renewals fail (store outage, slow store). Shows `no value` when no server holds a lease.",
    "targets": [
     {
      "refId": "A",
@@ -396,8 +432,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "red",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "red",
+        "value": 0
        },
        {
         "color": "orange",
@@ -408,7 +448,21 @@
         "value": 10
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -441,12 +495,12 @@
   {
    "type": "stat",
    "title": "≠1 leader",
-   "description": "Disks that do not have exactly one GC leader. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min.",
+   "description": "Disks that do not have exactly one GC leader. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min. Shows `no value` when no server reports GC for the selected disks.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(enabled > 0 AND leaders != 1) AS not_one_leader,\n       min(last_ok_age_s) AS last_gc_age_s,\n       sum(failed) AS gc_failed,\n       countIf(has_stats) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND s.6 IS NULL) = countIf(has_stats), NULL, maxIf(s.6, has_stats)) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(has_stats AND s.8 IS NULL) = countIf(has_stats), NULL, maxIf(s.8, has_stats)) AS drops,\n       if(NOT stats_complete OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))) AS drop_age_s\nFROM (\n  SELECT disk_name,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name\n)",
-     "rawQuery": "SELECT countIf(enabled > 0 AND leaders != 1) AS not_one_leader,\n       min(last_ok_age_s) AS last_gc_age_s,\n       sum(failed) AS gc_failed,\n       countIf(has_stats) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND s.6 IS NULL) = countIf(has_stats), NULL, maxIf(s.6, has_stats)) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(has_stats AND s.8 IS NULL) = countIf(has_stats), NULL, maxIf(s.8, has_stats)) AS drops,\n       if(NOT stats_complete OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))) AS drop_age_s\nFROM (\n  SELECT disk_name,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name\n)",
+     "query": "SELECT if(count() = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       min(last_ok_age_s) AS last_gc_age_s,\n       if(count() = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.6 IS NULL) = count(), NULL, max(s.6)))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(has_stats AND s.8 IS NULL) = countIf(has_stats), NULL, maxIf(s.8, has_stats)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       min(last_ok_age_s) AS last_gc_age_s,\n       if(count() = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.6 IS NULL) = count(), NULL, max(s.6)))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(has_stats AND s.8 IS NULL) = countIf(has_stats), NULL, maxIf(s.8, has_stats)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name\n)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -475,15 +529,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -516,12 +588,12 @@
   {
    "type": "stat",
    "title": "GC off",
-   "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP` or whose GC scheduler exited (`CASGCIsStopped` is 1). Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0.",
+   "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP` or whose GC scheduler exited (`CASGCIsStopped` is 1). Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0. Shows `no value` when no server reports the disk.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(value = 1) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "rawQuery": "SELECT countIf(value = 1) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "query": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -554,15 +626,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -673,12 +763,12 @@
   {
    "type": "stat",
    "title": "GC running",
-   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a round stuck in a request or phase: open the GC dashboard.",
+   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a round stuck in a request or phase: open the GC dashboard. Shows `no value` when no server reports the disk.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "rawQuery": "SELECT max(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "query": "SELECT maxOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT maxOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -711,8 +801,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -723,7 +817,21 @@
         "value": 900
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -752,12 +860,12 @@
   {
    "type": "stat",
    "title": "Wedged",
-   "description": "Ref appends stopped until an uncertain write resolves.",
+   "description": "Ref appends stopped until an uncertain write resolves. Shows `no value` when no server reports the disk.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT sum(namespaces_wedged) AS wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
-     "rawQuery": "SELECT sum(namespaces_wedged) AS wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
+     "query": "SELECT if(count() = 0, NULL, sum(namespaces_wedged)) AS wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, sum(namespaces_wedged)) AS wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -786,15 +894,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -865,7 +991,21 @@
         "value": null
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -898,12 +1038,12 @@
   {
    "type": "stat",
    "title": "Missing",
-   "description": "Manifest reads that found the object absent or invalid, and GC folds held because a manifest is missing, in the last hour. A held fold (`HeldManifestMissing`) can clear by itself. The rows are in the `Manifest read failures and missing-manifest holds` table of the incident dashboard.",
+   "description": "Manifest reads that found the object absent or invalid, and GC folds held because a manifest is missing, in the last hour. A held fold (`HeldManifestMissing`) can clear by itself. The rows are in the `Manifest read failures and missing-manifest holds` table of the incident dashboard. Shows `no rows in the last hour` when `system.cas_log` has no row of the selected disks in that hour.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT count() AS findings FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND ((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))",
-     "rawQuery": "SELECT count() AS findings FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND ((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))",
+     "query": "SELECT if(count() = 0, NULL, countIf((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))) AS findings FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))) AS findings FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -932,15 +1072,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1345,8 +1503,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1357,7 +1519,21 @@
         "value": 2
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1390,12 +1566,12 @@
   {
    "type": "stat",
    "title": "Nonstop",
-   "description": "Rounds in the last hour that held the GC lease (`gc_round_number` is set; an attempt refused before it got the lease is left out) after which the next round started at once: the round took at least 90 percent of the time to the next round start. A growing count means GC does not keep up with its period. Needs at least two rounds in the last hour.",
+   "description": "Rounds in the last hour that held the GC lease (`gc_round_number` is set; an attempt refused before it got the lease is left out) after which the next round started at once: the round took at least 90 percent of the time to the next round start. A growing count means GC does not keep up with its period. Needs at least two rounds in the last hour. Shows `no rows in the last hour` when no such round finished in that hour, for example while GC is stopped.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND gc_round_number != 0 AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR)",
-     "rawQuery": "SELECT countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND gc_round_number != 0 AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR)",
+     "query": "SELECT if(count() = 0, NULL, countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400)) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND gc_round_number != 0 AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400)) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND gc_round_number != 0 AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1428,8 +1604,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1440,7 +1620,21 @@
         "value": 5
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1469,12 +1663,12 @@
   {
    "type": "stat",
    "title": "Safety",
-   "description": "GC safety counter events in the last hour. Standing-row anomaly, unapplied folded transactions, undecodable body, digest mismatch. Not proof of a wrongly deleted object: run SYSTEM CAS FSCK.",
+   "description": "GC safety counter events in the last hour. Standing-row anomaly, unapplied folded transactions, undecodable body, digest mismatch. Not proof of a wrongly deleted object: run SYSTEM CAS FSCK. Shows `no rows in the last hour` when `system.metric_log` has no row of the selected servers in that hour; `Refused` and `Throttled` read the same query.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch) AS safety,\n       sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "rawQuery": "SELECT sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch) AS safety,\n       sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
+     "query": "SELECT if(count() = 0, NULL, sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch)) AS safety,\n       if(count() = 0, NULL, sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused)) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       if(count() = 0, NULL, sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling)) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
+     "rawQuery": "SELECT if(count() = 0, NULL, sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch)) AS safety,\n       if(count() = 0, NULL, sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused)) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       if(count() = 0, NULL, sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling)) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1503,15 +1697,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1544,12 +1756,12 @@
   {
    "type": "stat",
    "title": "Mount err",
-   "description": "Fences and failed remounts in the last hour: `MountFence` rows and failed `MountRemount` rows.",
+   "description": "Fences and failed remounts in the last hour: `MountFence` rows and failed `MountRemount` rows. Shows `no rows in the last hour` when `system.cas_log` has no row of the selection in that hour.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(event_type = 'MountFence') + countIf(event_type = 'MountRemount' AND status = 'Failed') AS n\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host)",
-     "rawQuery": "SELECT countIf(event_type = 'MountFence') + countIf(event_type = 'MountRemount' AND status = 'Failed') AS n\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host)",
+     "query": "SELECT if(count() = 0, NULL, countIf(event_type = 'MountFence') + countIf(event_type = 'MountRemount' AND status = 'Failed')) AS n\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(event_type = 'MountFence') + countIf(event_type = 'MountRemount' AND status = 'Failed')) AS n\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1578,8 +1790,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1590,7 +1806,21 @@
         "value": 3
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1642,15 +1872,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1683,7 +1931,7 @@
   {
    "type": "stat",
    "title": "Store err",
-   "description": "Share of object-store requests that failed in the last hour, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %.",
+   "description": "Share of object-store requests that failed in the last hour, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %. Shows `no rows in the last hour` also when no S3 request was made in that hour.",
    "targets": [
     {
      "datasource": {
@@ -1706,8 +1954,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1719,7 +1971,21 @@
        }
       ]
      },
-     "decimals": 2
+     "decimals": 2,
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1771,8 +2037,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1783,7 +2053,21 @@
         "value": 100
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1812,12 +2096,12 @@
   {
    "type": "stat",
    "title": "Bad parts",
-   "description": "`NewPart` rows of `system.part_log` with an error other than deduplication (error 389), on the selected disks, in the last hour. A non-replicated `INSERT` that fails to commit leaves no row, so 0 does not rule out a failed commit: check `system.query_log` for exceptions. With a cache disk over the CAS disk, rows name the cache disk and are not counted.",
+   "description": "`NewPart` rows of `system.part_log` with an error other than deduplication (error 389), on the selected disks, in the last hour. A non-replicated `INSERT` that fails to commit leaves no row, so 0 does not rule out a failed commit: check `system.query_log` for exceptions. With a cache disk over the CAS disk, rows name the cache disk and are not counted. Shows `no rows in the last hour` when no part was written to the selected disks in that hour.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(error NOT IN (0, 389)) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
-     "rawQuery": "SELECT countIf(error NOT IN (0, 389)) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
+     "query": "SELECT if(count() = 0, NULL, countIf(error NOT IN (0, 389))) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(error NOT IN (0, 389))) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1850,8 +2134,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1862,7 +2150,21 @@
         "value": 10
        }
       ]
-     }
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1914,8 +2216,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1927,7 +2233,20 @@
        }
       ]
      },
-     "noValue": "none waiting, or unknown"
+     "noValue": "none waiting, or unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "none waiting, or unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1990,15 +2309,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2072,7 +2409,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2124,8 +2474,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -2137,7 +2491,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2194,8 +2561,21 @@
        }
       ]
      },
-     "noValue": "no value",
-     "decimals": 2
+     "noValue": "unknown",
+     "decimals": 2,
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2224,7 +2604,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
    "targets": [
     {
      "datasource": {
@@ -2252,7 +2632,30 @@
        }
       ]
      },
-     "noValue": "none waiting, or unknown"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2309,7 +2712,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2338,7 +2754,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated per disk as rounds x (length of the leader's last finished round of that disk, when it was good, + `gc_interval_sec`); the tile shows the oldest disk. The rounds are exact and the length is the last one, so the figure is approximate. Shows \"none waiting, or unknown\" when none waits, the pool shows no statistics, or the last round of the leader failed.",
+   "description": "Oldest dropped table age in seconds, estimated per disk as rounds x (length of the leader's last finished round of that disk, when it was good, + `gc_interval_sec`); the tile shows the oldest disk. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or the last round of its leader failed.",
    "targets": [
     {
      "datasource": {
@@ -2366,7 +2782,30 @@
        }
       ]
      },
-     "noValue": "none waiting, or unknown"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2395,7 +2834,7 @@
   {
    "type": "stat",
    "title": "Unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2418,8 +2857,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -2427,30 +2870,41 @@
        }
       ]
      },
-     "noValue": "no value",
+     "noValue": "unknown",
      "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
       {
        "type": "value",
        "options": {
         "0": {
          "text": "all known",
          "color": "green",
-         "index": 0
+         "index": 1
         },
         "1": {
          "text": "blob sums unknown",
          "color": "orange",
-         "index": 1
+         "index": 2
         },
         "2": {
          "text": "manifest sums unknown",
          "color": "orange",
-         "index": 2
+         "index": 3
         },
         "3": {
          "text": "blob and manifest sums unknown",
          "color": "orange",
-         "index": 3
+         "index": 4
         }
        }
       }
@@ -2526,7 +2980,20 @@
        }
       ]
      },
-     "noValue": "range under 6 h, or no data at one end"
+     "noValue": "range under 6 h, or no data at one end",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "range under 6 h, or no data at one end",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },

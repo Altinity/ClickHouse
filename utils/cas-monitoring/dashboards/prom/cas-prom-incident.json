@@ -765,7 +765,7 @@
   {
    "type": "timeseries",
    "title": "Lease, write pause and remount events per minute",
-   "description": "`write paused` (`CASMountWritePauses`): the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `lease lost` stays flat. All lines are flat zero when healthy. Lines appear only while a counter moves.",
+   "description": "`write paused` (`CASMountWritePauses`): the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `lease lost` stays flat. All lines are flat zero when healthy. Lines appear only while a counter moves. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
    "targets": [
     {
      "refId": "A",
@@ -894,7 +894,7 @@
   {
    "type": "timeseries",
    "title": "Ref-log fault events per minute",
-   "description": "Ref-log append and recovery faults. Flat or empty when healthy; lines appear only while a counter moves. `append wedged` (`CASRefAppendWedged`): an append lane exhausted its retries after an uncertain PUT, so ref-log progress may stall. `append unwedged`: the lane recovered when that PUT was later seen durable.",
+   "description": "Ref-log append and recovery faults. Flat or empty when healthy; lines appear only while a counter moves. `append wedged` (`CASRefAppendWedged`): an append lane exhausted its retries after an uncertain PUT, so ref-log progress may stall. `append unwedged`: the lane recovered when that PUT was later seen durable. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
    "targets": [
     {
      "refId": "A",
@@ -1190,7 +1190,7 @@
   {
    "type": "bargauge",
    "title": "Safety counters that moved in the range",
-   "description": "Increase over the dashboard range of the main CAS safety counters, per host. One bar per counter that moved.",
+   "description": "Increase over the dashboard range of the main CAS safety counters, per host. One bar per counter that moved. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
    "targets": [
     {
      "refId": "A",

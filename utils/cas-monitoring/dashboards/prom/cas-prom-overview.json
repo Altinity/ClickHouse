@@ -271,7 +271,7 @@
   {
    "type": "stat",
    "title": "Not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Down`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`).",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Down`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -297,15 +297,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -334,7 +352,7 @@
   {
    "type": "stat",
    "title": "Paused",
-   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Counts 0 for a disk that holds no lease: see `Not live`. One tile per pool (`namespace`, `chi`).",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Counts 0 for a disk that holds no lease: see `Not live`. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -360,15 +378,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -397,7 +433,7 @@
   {
    "type": "stat",
    "title": "Write left",
-   "description": "Lowest number of seconds any server can still admit writes without a lease renewal. Falls and jumps back at each renewal; stays low when renewals fail. Empty when no server holds a lease. One tile per pool (`namespace`, `chi`).",
+   "description": "Lowest number of seconds any server can still admit writes without a lease renewal. Falls and jumps back at each renewal; stays low when renewals fail. Shows `no value` when no server holds a lease or none is scraped. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -423,8 +459,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "red",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "red",
+        "value": 0
        },
        {
         "color": "orange",
@@ -435,7 +475,21 @@
         "value": 10
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -464,7 +518,7 @@
   {
    "type": "stat",
    "title": "No pool",
-   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Down`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Down`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -486,15 +540,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -527,7 +599,7 @@
   {
    "type": "stat",
    "title": "GC off",
-   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0. One tile per pool (`namespace`, `chi`).",
+   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -553,15 +625,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -675,7 +765,7 @@
   {
    "type": "stat",
    "title": "GC running",
-   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a stuck round: see the GC dashboard. One tile per pool (`namespace`, `chi`).",
+   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a stuck round: see the GC dashboard. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -701,8 +791,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -713,7 +807,21 @@
         "value": 900
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -742,7 +850,7 @@
   {
    "type": "stat",
    "title": "GC leaders",
-   "description": "Exactly 1 expected. The value is what each server last reported, so a hand-over can show 0 or 2 for a few ticks. 0 for several minutes means no GC runs. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because leadership is a property of the pool, and a follower filter would show a healthy pool as 0 leaders.",
+   "description": "Exactly 1 expected. The value is what each server last reported, so a hand-over can show 0 or 2 for a few ticks. 0 for several minutes means no GC runs. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because leadership is a property of the pool, and a follower filter would show a healthy pool as 0 leaders. Shows `no value` when no server reports a GC scheduler for the disk.",
    "targets": [
     {
      "refId": "A",
@@ -764,8 +872,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "red",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "red",
+        "value": 0
        },
        {
         "color": "green",
@@ -776,7 +888,21 @@
         "value": 2
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -809,7 +935,7 @@
   {
    "type": "stat",
    "title": "Lease lost",
-   "description": "Mount leases lost in the last hour. Mount lease Live-to-not-Live generations. Several per hour on one host is flapping. One tile per pool (`namespace`, `chi`).",
+   "description": "Mount leases lost in the last hour. Mount lease Live-to-not-Live generations. Several per hour on one host is flapping. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
@@ -831,8 +957,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -843,7 +973,21 @@
         "value": 3
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -876,7 +1020,7 @@
   {
    "type": "stat",
    "title": "Remount fail",
-   "description": "Failed remounts in the last hour. One tile per pool (`namespace`, `chi`).",
+   "description": "Failed remounts in the last hour. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
@@ -898,15 +1042,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -939,7 +1101,7 @@
   {
    "type": "stat",
    "title": "Wedged",
-   "description": "Ref appends stopped until an uncertain write resolves. One tile per pool (`namespace`, `chi`).",
+   "description": "Ref appends stopped until an uncertain write resolves. One tile per pool (`namespace`, `chi`). Shows `no value` when no server reports a mounted pool.",
    "targets": [
     {
      "refId": "A",
@@ -961,15 +1123,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1002,7 +1182,7 @@
   {
    "type": "stat",
    "title": "Disks lost",
-   "description": "Disks lost or vanished in the last hour. Pool identity lost or replaced/forgotten in the last hour. One tile per pool (`namespace`, `chi`).",
+   "description": "Disks lost or vanished in the last hour. Pool identity lost or replaced/forgotten in the last hour. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
@@ -1024,15 +1204,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1065,7 +1263,7 @@
   {
    "type": "stat",
    "title": "Exclusive",
-   "description": "Exclusivity violations in the last hour. Single-writer guarantee breached. Page at once. One tile per pool (`namespace`, `chi`).",
+   "description": "Exclusivity violations in the last hour. Single-writer guarantee breached. Page at once. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
@@ -1087,15 +1285,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1478,7 +1694,7 @@
   {
    "type": "stat",
    "title": "Safety",
-   "description": "Digest mismatches and GC safety events in the last hour. Corrupted source, standing-row anomaly, unapplied folded transactions, undecodable body. One tile per pool (`namespace`, `chi`).",
+   "description": "Digest mismatches and GC safety events in the last hour. Corrupted source, standing-row anomaly, unapplied folded transactions, undecodable body. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
@@ -1500,15 +1716,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1541,7 +1775,7 @@
   {
    "type": "stat",
    "title": "GC busy",
-   "description": "Share of the last hour in which any server was running a GC round, sampled every 15 s from `CASGCRoundRunningSeconds`. Near 1 means rounds run back to back and GC falls behind. A round shorter than the sampling step can be missed. One tile per pool (`namespace`, `chi`).",
+   "description": "Share of the last hour in which any server was running a GC round, sampled every 15 s from `CASGCRoundRunningSeconds`. Near 1 means rounds run back to back and GC falls behind. A round shorter than the sampling step can be missed. One tile per pool (`namespace`, `chi`). Shows `no value` when no server reports a GC scheduler for the disk.",
    "targets": [
     {
      "refId": "A",
@@ -1567,8 +1801,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1579,7 +1817,21 @@
         "value": 0.9
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1693,7 +1945,7 @@
   {
    "type": "stat",
    "title": "Garbage",
-   "description": "Bytes of garbage waiting for deletion (condemned) in the newest GC statistics of the pool. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Bytes of garbage waiting for deletion (condemned) in the newest GC statistics of the pool. One tile per disk of each pool (`namespace`, `chi`, disk). Shows `unknown` when the pool shows no statistics.",
    "targets": [
     {
      "refId": "A",
@@ -1719,7 +1971,21 @@
         "value": null
        }
       ]
-     }
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1837,7 +2103,7 @@
   {
    "type": "stat",
    "title": "Stats age",
-   "description": "Age of the GC statistics on the server whose figures are the oldest. One server that stopped adopting folds shows here even when the others are fresh. The age also grows on a quiet pool, where GC has nothing to fold. The newest age over all servers is the `statistics_age_s` column of the SQL overview. One tile per pool (`namespace`, `chi`).",
+   "description": "Age of the GC statistics on the server whose figures are the oldest. One server that stopped adopting folds shows here even when the others are fresh. The age also grows on a quiet pool, where GC has nothing to fold. The newest age over all servers is the `statistics_age_s` column of the SQL overview. One tile per pool (`namespace`, `chi`). Shows `unknown` when no server shows statistics.",
    "targets": [
     {
      "refId": "A",
@@ -1859,8 +2125,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1871,7 +2141,21 @@
         "value": 3600
        }
       ]
-     }
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1904,7 +2188,7 @@
   {
    "type": "stat",
    "title": "Down",
-   "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
@@ -1930,15 +2214,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2011,7 +2313,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2066,8 +2381,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -2079,7 +2398,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2139,8 +2471,21 @@
        }
       ]
      },
-     "noValue": "no value",
-     "decimals": 2
+     "noValue": "unknown",
+     "decimals": 2,
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2169,11 +2514,11 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or the pool shows no statistics.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "expr": "(max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) or on (namespace, chi, disk) ((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) == 0) - 1",
      "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": true,
      "range": false,
@@ -2200,7 +2545,30 @@
        }
       ]
      },
-     "noValue": "none waiting, or unknown"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2260,7 +2628,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2289,11 +2670,11 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last good round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"none waiting, or unknown\" when none waits or the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last good round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round or the leader's round length is unknown, or the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
-     "expr": "(max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) * (max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))) + $gc_interval_sec)",
+     "expr": "((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) * (max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))) + $gc_interval_sec)) or on (namespace, chi, disk) ((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) == 0) - 1",
      "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": true,
      "range": false,
@@ -2320,7 +2701,30 @@
        }
       ]
      },
-     "noValue": "none waiting, or unknown"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2375,8 +2779,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -2388,7 +2796,20 @@
        }
       ]
      },
-     "noValue": "none waiting, or unknown"
+     "noValue": "none waiting, or unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "none waiting, or unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -2417,7 +2838,7 @@
   {
    "type": "stat",
    "title": "Unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2443,8 +2864,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -2452,30 +2877,41 @@
        }
       ]
      },
-     "noValue": "no value",
+     "noValue": "unknown",
      "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
       {
        "type": "value",
        "options": {
         "0": {
          "text": "all known",
          "color": "green",
-         "index": 0
+         "index": 1
         },
         "1": {
          "text": "blob sums unknown",
          "color": "orange",
-         "index": 1
+         "index": 2
         },
         "2": {
          "text": "manifest sums unknown",
          "color": "orange",
-         "index": 2
+         "index": 3
         },
         "3": {
          "text": "blob and manifest sums unknown",
          "color": "orange",
-         "index": 3
+         "index": 4
         }
        }
       }
@@ -3191,7 +3627,20 @@
        }
       ]
      },
-     "noValue": "range under 6 h, or no data at one end"
+     "noValue": "range under 6 h, or no data at one end",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "range under 6 h, or no data at one end",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },

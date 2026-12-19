@@ -1053,7 +1053,7 @@
   {
    "type": "table",
    "title": "Failed and cancelled rounds",
-   "description": "Rounds that ended Failed or Cancelled. A stop with `SYSTEM CAS GC STOP` cancels the round in flight. Join `gc_round_attempt_id` with `system.cas_log` for the rows of the attempt. Empty when healthy: no round failed or was cancelled in the range.",
+   "description": "Rounds that ended Failed or Cancelled. A stop with `SYSTEM CAS GC STOP` cancels the round in flight. Join `gc_round_attempt_id` with `system.cas_log` for the rows of the attempt. Empty when healthy: no round failed or was cancelled in the range. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -2045,7 +2045,7 @@
   {
    "type": "table",
    "title": "Failed phases",
-   "description": "Phases that ended Failed. A phase row has no error text: `last_error` is the message of the `RoundFinish` row of the latest failed attempt. Empty when healthy: no phase failed in the range.",
+   "description": "Phases that ended Failed. A phase row has no error text: `last_error` is the message of the `RoundFinish` row of the latest failed attempt. Empty when healthy: no phase failed in the range. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -3353,12 +3353,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
-     "noValue": "no inserts in the window"
+     "noValue": "no inserts in the window",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no inserts in the window",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -3425,12 +3442,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
-     "noValue": "no inserts in the window"
+     "noValue": "no inserts in the window",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no inserts in the window",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -3463,7 +3497,7 @@
   {
    "type": "stat",
    "title": "Inline share of stored file bytes",
-   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows \"no value\" when a sum is unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see stats_age_s in the Pool inventory table.",
+   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows `unknown` when a sum is unknown or no selected disk shows statistics. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see stats_age_s in the Pool inventory table.",
    "targets": [
     {
      "refId": "A",
@@ -3501,12 +3535,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },

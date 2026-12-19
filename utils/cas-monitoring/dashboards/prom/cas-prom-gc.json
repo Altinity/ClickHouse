@@ -1709,7 +1709,7 @@
   {
    "type": "stat",
    "title": "Refs per blob",
-   "description": "Deduplication by count: references per blob. Dedup by bytes is in the panel Deduplication: referenced and stored payload bytes. Shows the newest statistics generation, not the highest value over servers. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Deduplication by count: references per blob. Dedup by bytes is in the panel Deduplication: referenced and stored payload bytes. Shows the newest statistics generation, not the highest value over servers. One tile per disk of each pool (`namespace`, `chi`, disk). Shows `unknown` when the pool shows no statistics or a count is unknown.",
    "targets": [
     {
      "refId": "A",
@@ -1731,11 +1731,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
-     }
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1790,12 +1808,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
-     "noValue": "no inserts in the window"
+     "noValue": "no inserts in the window",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no inserts in the window",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1850,12 +1885,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
-     "noValue": "no inserts in the window"
+     "noValue": "no inserts in the window",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no inserts in the window",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1888,7 +1940,7 @@
   {
    "type": "stat",
    "title": "Inline share of stored file bytes",
-   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows \"no value\" when a sum is unknown. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows `unknown` when a sum is unknown or the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
@@ -1914,12 +1966,29 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },

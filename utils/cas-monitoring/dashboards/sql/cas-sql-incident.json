@@ -822,7 +822,7 @@
   {
    "type": "table",
    "title": "Failed or conflicting CAS operations, grouped",
-   "description": "Reasons are the stable vocabulary of cas_log (see the reasons table in the system table doc). ManifestMissing / ReleasedManifestMissing / HeldManifestMissing are missing-object findings. Empty when healthy. Conflicts of conditional writes are normal protocol answers when rare.",
+   "description": "Reasons are the stable vocabulary of cas_log (see the reasons table in the system table doc). ManifestMissing / ReleasedManifestMissing / HeldManifestMissing are missing-object findings. Empty when healthy. Conflicts of conditional writes are normal protocol answers when rare. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -1115,7 +1115,7 @@
   {
    "type": "table",
    "title": "Failed queries that name a CAS error",
-   "description": "Heuristic text match on the exception: a missing blob or manifest has no dedicated code. Pair with the failures table (ManifestMissing reasons) and the fsck metrics. Empty when no query failed with a CAS error.",
+   "description": "Heuristic text match on the exception: a missing blob or manifest has no dedicated code. Pair with the failures table (ManifestMissing reasons) and the fsck metrics. Empty when no query failed with a CAS error. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -1256,7 +1256,7 @@
   {
    "type": "table",
    "title": "Access denied and credential errors",
-   "description": "cas_log rows whose error text mentions 403, AccessDenied, Forbidden, ExpiredToken or InvalidAccessKeyId. Any row means the pool prefix is not accessible or credentials failed. Empty when healthy: no such row in the range.",
+   "description": "cas_log rows whose error text mentions 403, AccessDenied, Forbidden, ExpiredToken or InvalidAccessKeyId. Any row means the pool prefix is not accessible or credentials failed. Empty when healthy: no such row in the range. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -1362,7 +1362,7 @@
   {
    "type": "table",
    "title": "Manifest read failures and missing-manifest holds",
-   "description": "`cas_log` rows that report a missing or invalid manifest, with the part and object, and folds held because a manifest is missing (`HeldManifestMissing`; those can clear by themselves). Any row on a live part is serious. Blob body failures are `BlobHeaderValidate` rows, not shown here. Empty when healthy: no such row in the range.",
+   "description": "`cas_log` rows that report a missing or invalid manifest, with the part and object, and folds held because a manifest is missing (`HeldManifestMissing`; those can clear by themselves). Any row on a live part is serious. Blob body failures are `BlobHeaderValidate` rows, not shown here. Empty when healthy: no such row in the range. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -1960,7 +1960,7 @@
   {
    "type": "table",
    "title": "Remounts and fences per server and hour",
-   "description": "Flapping shows as several remounts per hour on one server. Claims count mount starts, which is also how long each server has been mounted. Empty when healthy: no remount or fence in the range.",
+   "description": "Flapping shows as several remounts per hour on one server. Claims count mount starts, which is also how long each server has been mounted. Empty when healthy: no remount or fence in the range. Also empty when the range reaches past the log's retention: see `Logs behind these dashboards: how far back they go` on the SQL incident dashboard.",
    "targets": [
     {
      "refId": "A",
