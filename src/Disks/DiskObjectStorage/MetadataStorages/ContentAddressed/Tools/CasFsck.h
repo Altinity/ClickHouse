@@ -154,7 +154,7 @@ struct FsckCoverage
     bool gc_snapshot_read = false;          /// the read of the GC snapshot runs started
     bool gc_snapshot_rows_read = false;     /// every snapshot row was read (no shard unread), or no snapshot exists: the classes below it can be told
     bool unreferenced_classified = false;   /// the classification of the unreferenced blobs started
-    bool intents_listed = false;            /// the intent classification started
+    bool intents_listed = false;            /// the intents were all counted
     bool manifests_listed = false;          /// the manifest bodies of every namespace in scope were listed
     bool legacy_markers_fixed = false;      /// `--fix legacy-markers` started
 };
@@ -207,6 +207,9 @@ struct FsckReport
     /// `pending` rows whose present body is the row's incarnation (see the `Pending*` classes of `FsckClass`).
     /// `pending_without_intent` is a hard finding.
     uint64_t pending_without_intent = 0;
+    /// Every `pending` suspect was settled by the second read of `gc/state`. Without it `pending_without_intent` is a
+    /// lower bound.
+    bool pending_without_intent_measured = false;
     uint64_t pending_intent_absent = 0;
     uint64_t pending_token_rejected = 0;
     /// `standing` rows over a body that is present with the row's token. Counted apart from `pending_gc`:
@@ -446,8 +449,17 @@ FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress = {},
 /// `stale_edge_verdict`) fail closed on absence by design.
 String formatFsckSummary(const FsckReport & report);
 
-/// The note on blobs inside the normal GC deletion pipeline, or empty when there are none. No trailing newline.
+/// The note on blobs inside the normal GC deletion pipeline, or empty when there are none or the scan did not measure
+/// them. No trailing newline.
 String formatFsckPipelineNote(const FsckReport & report);
+
+/// Whether the scan measured the GC backlog classes: every namespace walked and the GC snapshot rows read. Their cells
+/// are `NULL` otherwise, and a blob of an unwalked namespace would read as unreferenced.
+bool fsckBacklogClassesMeasured(const FsckReport & report);
+
+/// Whether the scan also settled every `pending` row: the classes a `pending` row can fall into (`pending_gc`,
+/// `pending_intent_absent`, `pending_token_rejected`) are `NULL` otherwise.
+bool fsckPendingClassesMeasured(const FsckReport & report);
 
 /// The note on one `Creating` row: its creator, the slot status and what GC does about it. No trailing newline.
 String formatFsckCreatingRow(const FsckCreatingRow & row);

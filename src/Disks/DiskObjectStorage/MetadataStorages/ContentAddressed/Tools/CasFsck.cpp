@@ -631,8 +631,6 @@ constexpr uint64_t kProgressKeys = 1000;
 void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool detail, const FsckProgress & on_progress,
                      const ToolDeadline & deadline, FsckReport & report)
 {
-    report.intents_verified = verify;
-    report.coverage.intents_listed = true;
     /// A summary needs only counts, so it counts each key as the listing returns it.
     if (!verify && !detail)
     {
@@ -647,6 +645,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             return true;
         });
         counting.end();
+        report.coverage.intents_listed = true;
         return;
     }
 
@@ -736,6 +735,9 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             report.objects.push_back(FsckObject{.key = key, .kind = ObjectKind::Blob, .size = size, .cls = cls, .reachable_from = {std::move(note)}});
     }
     reading.end();
+    /// Set only here: the loop above counts the intents, so a scan stopped inside it measured part of them.
+    report.intents_verified = verify;
+    report.coverage.intents_listed = true;
 }
 
 /// What the adopted GC snapshot holds about the `wanted` blobs: whether GC knows them at all, the rows it
@@ -1732,6 +1734,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     std::vector<StaleCandidate> stale_candidates;
     /// The `pending` rows the scan of present bodies classified.
     std::unordered_set<BlobRef, BlobRefHash> pending_rows_checked;
+    /// A `pending` row whose intent read failed may be one without an intent.
+    bool pending_row_unread = false;
 
     /// Counts retired bodies, each of which costs a `HEAD`; a pending row's check sends more requests that are not counted.
     /// A body the snapshot has not retired costs no request and no tick.
@@ -1802,6 +1806,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 }
                 if (verdict.cls == FsckClass::IntentUnread)
                 {
+                    pending_row_unread = true;
                     if (detail)
                         report.objects.push_back(FsckObject{.key = bkey, .kind = ObjectKind::Blob, .size = sz,
                             .cls = FsckClass::IntentUnread, .reachable_from = {std::move(verdict.note)}});
@@ -1889,6 +1894,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         const bool referenced = reachable_blobs.contains(bkey);
         pending_phase.advance();
         PendingVerdict verdict = checkPendingRow(op, layout, ref, row, deadline, pending_phase.phaseName(), report);
+        pending_row_unread |= verdict.cls == FsckClass::IntentUnread;
         const auto it = present_blobs.find(bkey);
         const uint64_t size = it != present_blobs.end() ? it->second : 0;
         if (verdict.cls == FsckClass::PendingWithoutIntent)
@@ -1972,6 +1978,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     report.stale_edge_measured = detail && stale_edge_live_set_whole && !stale_edge_inconclusive
         && (!have_gc_state || snapshot.complete);
 
+    bool pending_suspect_unsettled = false;
     if (!suspects.empty())
     {
         for (const PendingSuspect & suspect : suspects)
@@ -1985,6 +1992,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 o.cls = FsckClass::IntentUnread;
                 o.reachable_from = {"`pending` row without its deletion intent; inconclusive: the second read of `gc/state` was incomplete or regressed"};
                 report.objects.push_back(std::move(o));
+                pending_suspect_unsettled = true;
                 continue;
             }
             const auto row = reread.retired_by_hash.find(suspect.ref);
@@ -2007,6 +2015,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             }
         }
     }
+
+    report.pending_without_intent_measured = !pending_suspect_unsettled && !pending_row_unread;
 
     classifyIntents(op, layout, verify_intents, detail, on_progress, deadline, report);
 
@@ -2227,7 +2237,7 @@ bool gcSnapshotRowsRead(const FsckReport & report)
 }
 bool pendingRowsChecked(const FsckReport & report)
 {
-    return report.coverage.unreferenced_classified && report.coverage.gc_snapshot_rows_read;
+    return report.coverage.unreferenced_classified && report.coverage.gc_snapshot_rows_read && report.pending_without_intent_measured;
 }
 /// `keys_unparsable` is known only when both listings that can show such a key ran.
 bool keyListingsRan(const FsckReport & report) { return report.coverage.namespaces_listed && report.coverage.blobs_listed; }
@@ -2241,6 +2251,8 @@ bool staleEdgeMeasured(const FsckReport & report) { return report.stale_edge_mea
 bool everyNamespaceWalked(const FsckReport & report) { return report.unchecked == 0 && report.chain_broken == 0; }
 bool backlogMeasured(const FsckReport & report) { return report.coverage.unreferenced_classified && everyNamespaceWalked(report); }
 bool backlogClassesMeasured(const FsckReport & report) { return backlogMeasured(report) && report.coverage.gc_snapshot_rows_read; }
+/// An unread or unsettled `pending` row may belong to any class a `pending` row falls into.
+bool pendingClassesMeasured(const FsckReport & report) { return backlogClassesMeasured(report) && report.pending_without_intent_measured; }
 bool manifestDebrisMeasured(const FsckReport & report) { return report.coverage.manifests_listed && everyNamespaceWalked(report); }
 
 /// `NULL` where the phase that counts `member` did not run: a zero there would read as "none".
@@ -2304,9 +2316,9 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
         {{"blob_references", Nullable, fsckMeasuredCount<&R::total_blob_refs, refsWalked>}, true},
         {{"blob_references_payload_bytes", Nullable, fsckMeasuredCount<&R::referenced_logical_bytes, refsWalked>}, true},
         {{"blobs_unreferenced", Nullable, fsckMeasuredCount<&R::blobs_unreferenced, backlogMeasured>}, true},
-        {{"blobs_unreferenced_scheduled_for_deletion", Nullable, fsckMeasuredCount<&R::pending_gc, backlogClassesMeasured>}, true},
-        {{"blobs_pending_intent_absent", Nullable, fsckMeasuredCount<&R::pending_intent_absent, backlogClassesMeasured>}, false},
-        {{"blobs_pending_token_rejected", Nullable, fsckMeasuredCount<&R::pending_token_rejected, backlogClassesMeasured>}, false},
+        {{"blobs_unreferenced_scheduled_for_deletion", Nullable, fsckMeasuredCount<&R::pending_gc, pendingClassesMeasured>}, true},
+        {{"blobs_pending_intent_absent", Nullable, fsckMeasuredCount<&R::pending_intent_absent, pendingClassesMeasured>}, false},
+        {{"blobs_pending_token_rejected", Nullable, fsckMeasuredCount<&R::pending_token_rejected, pendingClassesMeasured>}, false},
         {{"blobs_standing_present", Nullable, fsckMeasuredCount<&R::standing_present, backlogClassesMeasured>}, false},
         {{"blobs_awaiting_fold", Nullable, fsckMeasuredCount<&R::awaiting_gc, backlogClassesMeasured>}, true},
         {{"blobs_unaccounted", Nullable, fsckMeasuredCount<&R::unaccounted, backlogClassesMeasured>}, true},
@@ -2390,7 +2402,7 @@ constexpr std::string_view kOwnerCleanupClause
 String formatFsckPipelineNote(const FsckReport & report)
 {
     const uint64_t in_pipeline = report.pending_gc + report.awaiting_gc;
-    if (in_pipeline == 0)
+    if (in_pipeline == 0 || !pendingClassesMeasured(report))
         return {};
     /// GC suppresses every delete while it has no namespace to walk and the catalog is not empty.
     const String verdict = report.catalog_has_no_walkable_row
@@ -2401,6 +2413,16 @@ String formatFsckPipelineNote(const FsckReport & report)
         "note: {} unreferenced object(s) are inside the normal GC deletion pipeline "
         "(condemn and create the intent -> delete the body -> remove the intent takes ~3 rounds) — {}",
         in_pipeline, verdict);
+}
+
+bool fsckBacklogClassesMeasured(const FsckReport & report)
+{
+    return backlogClassesMeasured(report);
+}
+
+bool fsckPendingClassesMeasured(const FsckReport & report)
+{
+    return pendingClassesMeasured(report);
 }
 
 String formatFsckCreatingRow(const FsckCreatingRow & row)

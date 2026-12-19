@@ -25,6 +25,7 @@ FsckReport coveredFsckReport()
         .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
         .legacy_markers_fixed = true};
     report.stale_edge_measured = true;
+    report.pending_without_intent_measured = true;
     return report;
 }
 

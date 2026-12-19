@@ -111,6 +111,10 @@ public:
         /// Built by `Cas::formatFsckSummary` rather than here, so the line is reachable from a unit test.
         std::cout << Cas::formatFsckSummary(report) << "\n";
 
+        /// A note on a class the scan did not measure would explain a number the summary line omits.
+        const bool backlog_measured = Cas::fsckBacklogClassesMeasured(report);
+        const bool pending_measured = Cas::fsckPendingClassesMeasured(report);
+
         /// De-alarm the pipeline classes for humans: on an active pool a nonzero pending/awaiting
         /// count is the ack-floor deletion pipeline working as designed, not a leak. `stale_edge` is
         /// deliberately NOT part of this sentence: those blobs look exactly like an `AwaitingGc`
@@ -132,26 +136,27 @@ public:
                          "under --detail\n";
         /// A deletion intent outlives its body until GC's later round, so a missing body is the normal state
         /// of a deleted blob. Saying so keeps `intent_body_gone` from reading as damage.
-        if (!report.intents_verified && report.intents_listed > 0)
+        if (!report.intents_verified && report.coverage.intents_listed && report.intents_listed > 0)
             std::cout << "note: " << report.intents_listed
                       << " deletion intent(s) were counted from the listing; the bytes of an intent and the body behind it "
                          "are read only with --verify-intents (two requests per intent)\n";
-        if (report.intent_body_gone > 0)
+        const bool intents_verified = report.intents_verified && report.coverage.intents_listed;
+        if (intents_verified && report.intent_body_gone > 0)
             std::cout << "note: " << report.intent_body_gone
                       << " deletion intent(s) have no body — normal: GC removes an intent in a later round than "
                          "the body, no action needed\n";
-        if (report.intent_replaced > 0)
+        if (intents_verified && report.intent_replaced > 0)
             std::cout << "note: " << report.intent_replaced
                       << " deletion intent(s) name an incarnation that is no longer the body — GC removes each once "
                          "no part references its blob, no action needed\n";
-        if (report.pending_intent_absent > 0)
+        if (pending_measured && report.pending_intent_absent > 0)
             std::cout << "note: " << report.pending_intent_absent
                       << " `pending` GC row(s) have no deletion intent, but their body is gone or replaced — the row is "
                          "about to become `standing` or to move, nothing is at risk\n";
-        if (report.pending_token_rejected > 0)
+        if (pending_measured && report.pending_token_rejected > 0)
             std::cout << "note: " << report.pending_token_rejected
                       << " `pending` GC row(s) carry a token with no canonical identity, so no intent key exists for them\n";
-        if (report.standing_present > 0)
+        if (backlog_measured && report.standing_present > 0)
             std::cout << "note: " << report.standing_present
                       << " `standing` GC row(s) have their body present again with the same token — GC records it and "
                          "deletes nothing; investigate if it persists\n";
@@ -166,7 +171,7 @@ public:
                       << " legacy `.meta` marker(s) changed between their `HEAD` and the delete and were left; run the fix again\n";
         for (const Cas::FsckCreatingRow & row : report.creating_rows)
             std::cout << Cas::formatFsckCreatingRow(row) << "\n";
-        if (report.unaccounted > 0)
+        if (backlog_measured && report.unaccounted > 0)
             std::cout << "note: " << report.unaccounted
                       << " object(s) are outside the current GC view — normal only as a transient "
                          "(created+dropped between GC rounds); re-run cas-fsck after the next round and "

@@ -637,7 +637,7 @@ Hard findings: `blobs_missing`, `manifests_missing_or_mismatched`, `namespaces_c
 
 All counters are lower bounds on a partial scan. Counters come from different moments of the scan, so under writes they are not one snapshot.
 
-A count is `NULL` where the scan did not run the phase that measures it. A scan scoped with `--namespace` lists neither `blobs/` nor the namespace tree nor the intents, so their counts are `NULL`. A scan stopped by its deadline leaves the phases it did not reach `NULL`; a phase it started keeps its lower bound. A nonzero hard finding is shown even from a phase that did not finish. When the GC snapshot rows could not be read, `gc_runs_corrupted`, `blobs_pending_without_intent` and the counts of the GC classes are `NULL` too, unless nonzero.
+A count is `NULL` where the scan did not run the phase that measures it. A scan scoped with `--namespace` lists neither `blobs/` nor the namespace tree nor the intents, so their counts are `NULL`. A scan stopped by its deadline leaves the phases it did not reach `NULL`; a phase it started keeps its lower bound, except that the intent counts stay `NULL` until the scan finished counting the intents. A nonzero hard finding is shown even from a phase that did not finish. When the GC snapshot rows could not be read, `gc_runs_corrupted`, `blobs_pending_without_intent` and the counts of the GC classes are `NULL` too, unless nonzero. `blobs_pending_without_intent` is also `NULL`, unless nonzero, when the intent of a `pending` row could not be read, or when the second read of `gc/state` did not settle every suspect row. When that read returned an inconclusive snapshot, `checks_failed` counts each such row; when the deadline stopped it, the scan is partial and `checks_failed` can stay 0.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -652,17 +652,17 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | `keys_unparsable` | `Nullable(UInt64)` | Hard finding. Keys no `Layout` parser accepts, keys under `blobs/` included, `.meta` keys that are no legacy marker among them, plus ambiguous catalog lives. `NULL` when the scan did not list both the namespace tree and `blobs/` and found no such key. |
 | `intents_malformed` | `Nullable(UInt64)` | Hard finding. Keys under `blob-intents/` that are no intent key; with `--verify-intents` also intents whose bytes are not the intent record. |
 | `checks_failed` | `UInt64` | Hard finding. Reads of an intent or its body that failed, manifest bodies that did not decode for the stale-edge check, re-reads of the GC snapshot that gave no answer, GC snapshots the scan could not read, and creator mount slots `cas-fsck` could not read. |
-| `blobs_pending_without_intent` | `Nullable(UInt64)` | Hard finding. Condemned `pending` rows whose intent is absent while the body is present: GC would delete a body no writer is warned about. |
+| `blobs_pending_without_intent` | `Nullable(UInt64)` | Hard finding. Condemned `pending` rows whose intent is absent while the body is present: GC would delete a body no writer is warned about. `NULL` when the second read of `gc/state` did not settle a suspect row; a nonzero count is then a lower bound. |
 | `blobs_with_stale_references` | `Nullable(UInt64)` | Hard finding. Blobs whose every remaining source edge names a manifest that no longer exists, so no round can reclaim them. `NULL` where the cross-check did not finish: it needs `--detail` over the whole pool, a GC snapshot read in full, every manifest body decoded, and a conclusive second snapshot read. |
 | `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates for `blobs_with_stale_references` that a later read of the GC snapshot no longer shows. Not a finding. `NULL` where the cross-check did not finish. |
 | `namespaces_unchecked` | `Nullable(UInt64)` | Namespaces the walk could prove neither way. Not a finding, but the scan is partial: `status` is `Failed` and `first_failure_reason` is `ScanPartial` unless a hard finding comes first. Rerun and treat a repeat as a finding. |
 | `ref_records_walked` | `Nullable(UInt64)` | Ref-log records above the checkpoints that the walk read, including records of a walk that then failed. The count does not show that the records validated. A namespace a checkpoint covers adds none. |
-| `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse. |
+| `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse. `NULL` when the scan did not finish counting them. |
 | `intents_stored_bytes` | `Nullable(UInt64)` | Stored bytes of every listed deletion intent. |
 | `intents_current` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents whose blob body is the incarnation they name. |
 | `intents_replaced` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents whose blob body is another incarnation. |
 | `intents_body_gone` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents with no blob body. The normal state of a deleted blob. |
-| `is_intents_verified` | `UInt8` | Tool line only. `1` when the scan ran `--verify-intents`. |
+| `is_intents_verified` | `UInt8` | Tool line only. `1` when the scan ran `--verify-intents` to its end. |
 | `blobs_listed_stored_bytes` | `Nullable(UInt64)` | Stored bytes of the blob bodies the scan found, by listing or by `HEAD`. Includes unreferenced bodies. |
 | `blobs_reachable` | `Nullable(UInt64)` | Distinct blobs a live ref names and the pool holds. |
 | `blobs_reachable_stored_bytes` | `Nullable(UInt64)` | Stored bytes of the reachable blobs that exist, each once however many refs name it. A missing blob adds nothing. |
