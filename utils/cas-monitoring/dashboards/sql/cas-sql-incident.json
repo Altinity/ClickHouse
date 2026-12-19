@@ -692,83 +692,6 @@
    }
   },
   {
-   "type": "table",
-   "title": "Object-store requests by component",
-   "description": "Where object-store requests come from. GC rows come from GC phase profile events; the other rows come from part operations (new part, merge, mutation, fetch). Read path and lease calls are not split out.",
-   "targets": [
-    {
-     "refId": "A",
-     "query": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['DiskS3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['DiskS3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
-     "rawQuery": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['DiskS3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['DiskS3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
-     "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
-    }
-   ],
-   "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "short",
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "green",
-        "value": null
-       }
-      ]
-     },
-     "custom": {
-      "minWidth": 90
-     }
-    },
-    "overrides": [
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "component"
-      },
-      "properties": [
-       {
-        "id": "custom.width",
-        "value": 270
-       }
-      ]
-     }
-    ]
-   },
-   "gridPos": {
-    "h": 8,
-    "w": 12,
-    "x": 0,
-    "y": 17
-   },
-   "options": {
-    "showHeader": true,
-    "cellHeight": "sm"
-   },
-   "id": 6
-  },
-  {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests, read and write (5 min)",
    "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
@@ -874,8 +797,8 @@
    "id": 22,
    "gridPos": {
     "h": 8,
-    "w": 12,
-    "x": 12,
+    "w": 24,
+    "x": 0,
     "y": 17
    },
    "datasource": {
@@ -2876,6 +2799,97 @@
     "cellHeight": "sm"
    },
    "id": 21
+  },
+  {
+   "type": "row",
+   "title": "Expensive, open on demand: object-store requests by component",
+   "collapsed": true,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 93
+   },
+   "id": 23,
+   "panels": [
+    {
+     "type": "table",
+     "title": "Object-store requests by component",
+     "description": "Where object-store requests come from. GC rows come from GC phase profile events; the other rows come from part operations (new part, merge, mutation, fetch). Read path and lease calls are not split out. Expensive: it reads the `ProfileEvents` map of every `part_log` row in the range, so its cost grows with the range and with the parts written. It sits in a collapsed row, which Grafana does not query until you open it.",
+     "targets": [
+      {
+       "refId": "A",
+       "query": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['DiskS3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['DiskS3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
+       "rawQuery": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['DiskS3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['DiskS3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
+       "format": "table",
+       "intervalFactor": 1,
+       "interval": "",
+       "round": "0s",
+       "extrapolate": true,
+       "skip_comments": true,
+       "add_metadata": false,
+       "contextWindowSize": "10",
+       "editorMode": "sql",
+       "database": "system",
+       "table": "",
+       "dateTimeColDataType": "event_time",
+       "dateColDataType": "event_date",
+       "dateTimeType": "DATETIME",
+       "useWindowFuncForTimeSeries": false,
+       "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${ds}"
+       }
+      }
+     ],
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     },
+     "fieldConfig": {
+      "defaults": {
+       "unit": "short",
+       "thresholds": {
+        "mode": "absolute",
+        "steps": [
+         {
+          "color": "green",
+          "value": null
+         }
+        ]
+       },
+       "custom": {
+        "minWidth": 90
+       }
+      },
+      "overrides": [
+       {
+        "matcher": {
+         "id": "byName",
+         "options": "component"
+        },
+        "properties": [
+         {
+          "id": "custom.width",
+          "value": 270
+         }
+        ]
+       }
+      ]
+     },
+     "gridPos": {
+      "h": 8,
+      "w": 24,
+      "x": 0,
+      "y": 94
+     },
+     "options": {
+      "showHeader": true,
+      "cellHeight": "sm"
+     },
+     "id": 6
+    }
+   ]
   }
  ]
 }
