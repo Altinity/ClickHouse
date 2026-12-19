@@ -151,8 +151,8 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///              EMPTY-PROOF RULE (Task 9, spec §1 [B3]): on a NON-terminal (Live/read-only) pool, an
 ///              empty `listDirectory` answer at a `TableDir`/`DetachedContainer` root additionally runs
 ///              `confirmPoolIdentityBeforeAbsentAnswer` (one authoritative, UNCACHED `_pool_meta` probe)
-///              -- a `KeyAbsent`/`ContainerAbsent`/transport result throws the typed 668 instead of the
-///              empty answer. `iterateDirectory`/`isDirectoryEmpty` inherit it (both funnel through
+///              -- a `KeyAbsent`/`ContainerAbsent` result throws `INVALID_STATE`, and an unconfirmed probe
+///              (transport or permission fault) a transient `NETWORK_ERROR`, instead of the empty answer. `iterateDirectory`/`isDirectoryEmpty` inherit it (both funnel through
 ///              `listDirectory`). A `Vanished` pool never reaches it (the gate short-circuits `Probe`).
 /// ContentRead: getFileSize, getLastModified, getStorageObjects, getBlobViewPlan, readBlobPayload,
 ///              prepareInManifestRead, tryGetInManifestBytes, getRelinkOffer, confirmExactRef

@@ -1577,9 +1577,10 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
     if (expected)
         expected_value = owner.valueFor(key, *expected);
 
-    /// This inner write's own bytes are what an ambiguity of it could have landed. A previous inner
-    /// write of the same call sent DIFFERENT bytes and ended in a conflict, which proved its attempts
-    /// dead -- carrying its ambiguity forward is how a competitor's identical object gets claimed.
+    /// Reset ambiguity for this inner write. If an earlier inner write returned `Conflict` after an ambiguous
+    /// attempt, its settling read found the original precondition no longer held and found no matching bytes.
+    /// Carrying that ambiguity into a different inner write could make the engine claim a competitor's
+    /// identical bytes.
     state.any_ambiguous = false;
     /// False while an ambiguous attempt awaits its settling read: a connect hint resends before reading.
     bool latest_attempt_settled = true;
