@@ -42,6 +42,8 @@ Each file has a fixed `uid`, so a second import replaces the first.
 | GC and garbage | Does GC run, how long are rounds, did rounds fail, how much garbage waits, how fast it is reclaimed and arrives, pool bytes by class, deduplication by bytes, inline stock, manifest size, cache rates. |
 | Incident and requests | Object-store errors and latency, lease losses, write pauses, fences, remounts. SQL set also finds one part, table, blob or query. |
 
+Legends follow the panel width, the same on both sets: a panel up to half the width has a list under the plot with the last value of each series; a full-width panel with four or more series has a table on the right with the last and the largest value. The tooltip shows every series at the pointer.
+
 A panel that is empty when healthy says so in its description.
 
 ### Empty and unknown values
