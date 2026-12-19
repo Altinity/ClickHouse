@@ -1110,7 +1110,7 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. More in `utils/cas-monitoring/README.md`, section Panel notes. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
@@ -1132,15 +1132,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1173,7 +1191,7 @@
   {
    "type": "stat",
    "title": "Last fsck",
-   "description": "Time since the newest fsck scan on any server finished. No data means no scan ran since the servers started. One tile per pool (`namespace`, `chi`).",
+   "description": "Time since the newest fsck scan on any server finished. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
@@ -1199,8 +1217,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1211,7 +1233,21 @@
         "value": 2592000
        }
       ]
-     }
+     },
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1240,7 +1276,7 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
+   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
@@ -1266,28 +1302,44 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
      "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
       {
        "type": "value",
        "options": {
         "1": {
          "text": "Ok",
          "color": "green",
-         "index": 0
+         "index": 1
         },
         "5": {
          "text": "Failed",
          "color": "red",
-         "index": 1
+         "index": 2
         }
        }
       }
-     ]
+     ],
+     "noValue": "no fsck result yet"
     },
     "overrides": []
    },
@@ -1316,7 +1368,7 @@
   {
    "type": "stat",
    "title": "Fsck scan",
-   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
+   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
@@ -1342,28 +1394,44 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
      "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
       {
        "type": "value",
        "options": {
         "0": {
          "text": "Complete",
          "color": "green",
-         "index": 0
+         "index": 1
         },
         "1": {
          "text": "Partial",
          "color": "orange",
-         "index": 1
+         "index": 2
         }
        }
       }
-     ]
+     ],
+     "noValue": "no fsck result yet"
     },
     "overrides": []
    },
@@ -1648,7 +1716,7 @@
   {
    "type": "stat",
    "title": "Fsck %",
-   "description": "Condemned bytes of the newest GC statistics divided by the bytes the newest fsck scan listed. Approximation: the listed bytes are a snapshot of the scan, and the scan counts bodies that are not condemned. No value without a scan. The share from the GC statistics alone, which needs no scan, is the tile `Garbage %`. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Condemned bytes of the newest GC statistics divided by the bytes the newest fsck scan listed. Approximation: the listed bytes are a snapshot of the scan, and the scan counts bodies that are not condemned. The share from the GC statistics alone, which needs no scan, is the tile `Garbage %`. One tile per disk of each pool (`namespace`, `chi`, disk). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
@@ -1670,8 +1738,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1683,7 +1755,20 @@
        }
       ]
      },
-     "noValue": "no value"
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
