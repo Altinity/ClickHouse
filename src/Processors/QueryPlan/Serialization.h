@@ -80,6 +80,10 @@ struct IQueryPlanStep::Deserialization
     /// Steps that are expensive or need execution-only context (index analysis, parallel-replicas
     /// callbacks) may read their bytes but build a lightweight placeholder instead of a real step.
     bool skipping = false;
+    /// True when the plan was received from a client over TCP (TCPHandler::receiveQueryPlan)
+    /// rather than an internal trusted distributed-plan coordinator. Steps must not bypass
+    /// source-access or table-function authorization when this flag is set.
+    bool from_untrusted_client = false;
 };
 
 }

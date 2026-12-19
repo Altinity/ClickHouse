@@ -68,6 +68,7 @@ namespace ErrorCodes
 namespace Setting
 {
     extern const SettingsBool allow_delta_kernel_rs;
+    extern const SettingsBool delta_lake_reload_schema_for_consistency;
     extern const SettingsInt64 delta_lake_snapshot_version;
     extern const SettingsInt64 delta_lake_snapshot_start_version;
     extern const SettingsInt64 delta_lake_snapshot_end_version;
@@ -709,6 +710,14 @@ DeltaLakeMetadata::DeltaLakeMetadata(ObjectStoragePtr object_storage_, StorageOb
              data_files.size(), partition_columns.size(), schema.toString());
 }
 
+DeltaLakeMetadata::DeltaLakeMetadata(ObjectStoragePtr object_storage_, const DeltaLakeNativeTableStateSnapshot & state)
+    : data_files(state.data_files)
+    , schema(state.schema)
+    , partition_columns(state.partition_columns)
+    , object_storage(object_storage_)
+{
+}
+
 static bool isDeltaKernelEnabled(ContextPtr context, ObjectStorageType storage_type)
 {
     const bool supports_delta_kernel = storage_type == ObjectStorageType::S3 || storage_type == ObjectStorageType::Azure || storage_type == ObjectStorageType::Local;
@@ -867,13 +876,70 @@ Field DeltaLakeMetadata::getFieldValue(const String & value, DataTypePtr data_ty
     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported DeltaLake type for {}", check_type->getColumnType());
 }
 
+DataLakeMetadataPtr DeltaLakeMetadata::createFromTableStateSnapshot(
+    ObjectStoragePtr object_storage,
+    StorageObjectStorageConfigurationWeakPtr configuration,
+    ContextPtr local_context,
+    const DataLakeTableStateSnapshot & state)
+{
+    if (const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state))
+        return std::make_unique<DeltaLakeMetadata>(object_storage, *native_state);
+
+#if USE_DELTA_KERNEL_RS
+    if (std::holds_alternative<DeltaLake::TableStateSnapshot>(state))
+    {
+        if (!isDeltaKernelEnabled(local_context, configuration.lock()->getType()))
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Pinned DeltaKernel table state cannot be used when DeltaKernel is disabled");
+        return nullptr;
+    }
+#else
+    UNUSED(configuration, local_context);
+#endif
+
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected DataLake table state snapshot type for DeltaLake");
+}
+
+std::optional<DataLakeTableStateSnapshot> DeltaLakeMetadata::getTableStateSnapshot(ContextPtr) const
+{
+    DeltaLakeNativeTableStateSnapshot state;
+    state.data_files = data_files;
+    state.schema = schema;
+    state.partition_columns = partition_columns;
+    return DataLakeTableStateSnapshot{std::move(state)};
+}
+
+std::unique_ptr<StorageInMemoryMetadata> DeltaLakeMetadata::buildStorageMetadataFromState(
+    const DataLakeTableStateSnapshot & state, ContextPtr) const
+{
+    const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state);
+    if (!native_state)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected native DeltaLake table state snapshot");
+
+    auto result = std::make_unique<StorageInMemoryMetadata>();
+    result->setColumns(ColumnsDescription{native_state->schema});
+    result->setDataLakeTableState(state);
+    return result;
+}
+
+bool DeltaLakeMetadata::shouldReloadSchemaForConsistency(ContextPtr context) const
+{
+    return context->getSettingsRef()[Setting::delta_lake_reload_schema_for_consistency];
+}
+
 ObjectIterator DeltaLakeMetadata::iterate(
     const ActionsDAG * filter_dag,
     FileProgressCallback callback,
     size_t /* list_batch_size */,
-    StorageMetadataPtr /*storage_metadata_snapshot*/,
+    StorageMetadataPtr storage_metadata_snapshot,
     ContextPtr /*context*/) const
 {
+    if (storage_metadata_snapshot && storage_metadata_snapshot->datalake_table_state.has_value())
+    {
+        if (const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&*storage_metadata_snapshot->datalake_table_state))
+            return createKeysIterator(Strings(native_state->data_files), object_storage, callback);
+    }
     return createKeysIterator(getDataFiles(filter_dag), object_storage, callback);
 }
 

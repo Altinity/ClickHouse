@@ -28,7 +28,6 @@ from pyspark.sql.window import Window
 # Imported for its fork-safe gateway launch: pyspark's own preexec_fn runs
 # Python in the forked child, which can deadlock in a threaded worker.
 from helpers import spark_tools  # noqa: F401
-from helpers.client import QueryRuntimeException
 from helpers.cluster import ClickHouseCluster
 from helpers.config_cluster import minio_access_key, minio_secret_key
 from helpers.s3_tools import (
@@ -214,7 +213,8 @@ def create_delta_table(
                     CREATE TABLE {table_name}
                     ENGINE=DeltaLake(s3, filename = '{table_name}/', format={format}, url = 'http://minio1:9001/{bucket}/')
                     SETTINGS allow_experimental_delta_kernel_rs={use_delta_kernel}"""
-                    + allow_dynamic_metadata_for_datalakes_suffix
+                    + allow_dynamic_metadata_for_datalakes_suffix,
+                    settings={"allow_delta_kernel_rs": int(use_delta_kernel)},
                 )
     else:
         raise Exception(f"Unknown delta lake storage type: {storage_type}")
@@ -292,35 +292,33 @@ def test_single_log_file(started_cluster, use_delta_kernel, storage_type):
         use_delta_kernel=use_delta_kernel,
     )
 
-    # A bare `count()` is answered by the trivial-count optimization from
-    # `DeltaLake` metadata without reading any data, so it does not exercise
-    # the `Stateless Worker` exchange at all - it would stay green even if
-    # that path regressed. Disabling the optimization does force a real
-    # `AggregatingStep` on top of the read, but `ReadFromObjectStorageStep`
-    # only implements `isSerializable` under `CLICKHOUSE_CLOUD` (see
-    # src/Processors/QueryPlan/ReadFromObjectStorageStep.h), so shipping a
-    # fragment containing it to a `Stateless Worker` is unsupported in this
-    # (OSS) build and fails outright rather than silently falling back to a
-    # single local stage. Pin that today's behaviour is a clean error, not a
-    # silent no-op, so implementing distributed `DeltaLake` reads in OSS is a
-    # deliberate, visible change to this test. Which gate fires first depends
-    # on the plan shape, so match the failure class, not one message.
-    with pytest.raises(
-        QueryRuntimeException,
-        match="is not serializable for remote execution|make_distributed_plan",
-    ):
-        instance.query(
-            f"SELECT count() FROM {TABLE_NAME}",
-            settings={
-                "make_distributed_plan": 1,
-                "distributed_plan_max_rows_to_broadcast": 0,
-                "optimize_trivial_count_query": 0,
-            },
-        )
+    # A bare `count()` is answered by the trivial-count optimization from `DeltaLake` metadata
+    # without reading any data, so disable it to force a real read through the distributed plan.
+    # Pass `allow_delta_kernel_rs` as a query setting as well (`CREATE TABLE ... SETTINGS
+    # allow_experimental_delta_kernel_rs` is an obsolete storage setting), so `[0-s3]` actually
+    # exercises native `DeltaLakeMetadata` and `DeltaLakeNativeTableStateSnapshot`.
+    distributed_settings = {
+        "allow_delta_kernel_rs": int(use_delta_kernel),
+        "make_distributed_plan": 1,
+        "distributed_plan_max_rows_to_broadcast": 0,
+        "optimize_trivial_count_query": 0,
+    }
 
-    assert instance.query(f"SELECT * FROM {TABLE_NAME}", settings={"make_distributed_plan": 1, "distributed_plan_max_rows_to_broadcast" : 0}) == instance.query(
-        inserted_data
-    )
+    # A value-only check is not enough: when the plan is not distributed the read silently runs
+    # locally and returns the same rows. Check that the plan really contains the exchange.
+    plan = instance.query(f"EXPLAIN SELECT count() FROM {TABLE_NAME}", settings=distributed_settings)
+    assert "GatherExchange" in plan, f"Expected a distributed plan, got:\n{plan}"
+
+    assert int(instance.query(f"SELECT count() FROM {TABLE_NAME}", settings=distributed_settings)) == 100
+
+    assert instance.query(
+        f"SELECT * FROM {TABLE_NAME}",
+        settings={
+            "allow_delta_kernel_rs": int(use_delta_kernel),
+            "make_distributed_plan": 1,
+            "distributed_plan_max_rows_to_broadcast": 0,
+        },
+    ) == instance.query(inserted_data)
 
 @pytest.mark.parametrize(
     "use_delta_kernel",
