@@ -54,7 +54,7 @@ What each `CAS` key does:
 |---|---|
 | `metadata_type` = `cas` | Makes this object-storage disk a `CAS` disk. |
 | `cas_server_root_id` | The name of this server inside the pool. Required. Use a literal, stable value here. It must be different on every server that shares the pool. It must be 1 to 255 bytes, must not contain `/`, and must not be `.`, `..`, `_files` or `_manifests`. |
-| `path` | The pool folder for a local disk. Use an absolute path with a trailing slash. A relative path is relative to the working directory of the server, not to the data path. The pool objects are under `<path>ca/`. |
+| `path` | The pool folder for a local disk. Use an absolute path with a trailing slash. A relative path is relative to the working directory of the server, not to the data path. The pool objects are under `<path>ca/`. Only one server process may use a local pool folder; see [local object storage](/antalya/cas/configuration#local-single-process). |
 
 Keep the server UUID file (`/var/lib/clickhouse/uuid`) across restarts. A server that loses it starts as a different server, and the pool refuses it under the old `cas_server_root_id`. Never copy the UUID file to a second live server.
 
