@@ -84,11 +84,20 @@ Because that check is part of the mount battery, `skip_access_check = true` is r
 generation-token disk. Mount the disk read-only if you need to start before the access check can
 pass.
 
-**Incomplete multipart uploads.** With `cas_staging_backend = s3`, a process killed during a
-multipart upload leaves an incomplete upload under `staging/<server_root_id>/`. Object `LIST` does
-not show it, so neither the transaction's own delete nor the mount-start sweep can remove it, and its
-parts stay billed. Add an `AbortIncompleteMultipartUpload` lifecycle rule on the bucket (one day is
-enough: a staging upload completes within its own transaction or never).
+**Incomplete multipart uploads.** A server that stops during a multipart upload can leave unfinished parts under `<pool-prefix>/staging/<server_root_id>/<writer_epoch>/` when S3 staging is enabled, or under `<pool-prefix>/blobs/` when publishing through a multipart upload or multipart server-side copy. S3 object listings omit unfinished uploads, and S3 charges for their uploaded parts. Add an `AbortIncompleteMultipartUpload` lifecycle rule scoped to the pool's physical key prefix. The XML example is for Amazon S3 and uses one day. Choose a period longer than the longest upload or copy you expect to complete.
+
+```xml
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>cas-abort-incomplete-multipart</ID>
+    <Filter><Prefix>cas/</Prefix></Filter>
+    <Status>Enabled</Status>
+    <AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+  </Rule>
+</LifecycleConfiguration>
+```
+
+Set the filter prefix to the pool's effective key prefix followed by one `/`. That is the endpoint key including any `endpoint_subpath`, or the expanded `key_compatibility_prefix` when the disk sets it. For `https://bucket.s3.amazonaws.com/cas/`, it is `cas/`.
 
 ## Deletion intents {#deletion-intents}
 
