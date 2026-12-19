@@ -2161,20 +2161,39 @@ TEST(CASTransactionNestedRemove, KeepsCommittedBaseEntries)
     EXPECT_EQ(committedPaths(*storage, "all_123_123_0"), (std::set<std::string>{"a.bin", "b.bin", "p.proj/x.bin"}));
 }
 
-/// A directory holding both base and staged entries loses only the staged ones.
+/// A temporary projection directory holding both base and staged entries loses only the staged ones.
 TEST(CASTransactionNestedRemove, StagedOverBase)
 {
     auto storage = openTxStorage();
     const std::string table = kLivenessTable + "/";
-    commitPartTx(*storage, table, "all_124_124_0", {{"a.bin", "a"}, {"d/x.bin", "x"}});
+    commitPartTx(*storage, table, "all_124_124_0", {{"a.bin", "a"}, {"p_1.tmp_proj/x.bin", "x"}});
 
     auto tx = storage->createTransaction();
-    writeFileTx(*tx, table + "all_124_124_0/d/y.bin", "y");
+    writeFileTx(*tx, table + "all_124_124_0/p_1.tmp_proj/y.bin", "y");
     writeFileTx(*tx, table + "all_124_124_0/b.bin", "b");
-    tx->removeRecursive(table + "all_124_124_0/d/", {});
+    tx->removeRecursive(table + "all_124_124_0/p_1.tmp_proj/", {});
     tx->commit(DB::NoCommitOptions{});
 
-    EXPECT_EQ(committedPaths(*storage, "all_124_124_0"), (std::set<std::string>{"a.bin", "b.bin", "d/x.bin"}));
+    EXPECT_EQ(committedPaths(*storage, "all_124_124_0"), (std::set<std::string>{"a.bin", "b.bin", "p_1.tmp_proj/x.bin"}));
+}
+
+/// Only temporary projection directories are discarded: any other nested directory keeps its staged entries.
+TEST(CASTransactionNestedRemove, LeavesOtherNestedDirectories)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_130_130_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "d/y.bin", "y");
+    writeFileTx(*tx, part + "p.proj/x.bin", "x");
+    tx->removeRecursive(part + "d/", {});
+    tx->removeRecursive(part + "p.proj/", {});
+    tx->moveDirectory(table + "tmp_mut_all_130_130_0_2", table + "all_130_130_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_130_130_0_2"), (std::set<std::string>{"a.bin", "d/y.bin", "p.proj/x.bin"}));
 }
 
 /// The discard needs no store access, so it proceeds while the mount refuses every operation that does.
@@ -2198,7 +2217,7 @@ TEST(CASTransactionNestedRemove, WorksWhileAdmissionRefuses)
     EXPECT_EQ(committedPaths(*storage, "all_125_125_0_2"), (std::set<std::string>{"a.bin"}));
 }
 
-/// A committed or failed transaction has no staging left to discard; the call neither throws nor changes a part.
+/// On a committed and on a failed transaction the call does not change what was or will be published.
 TEST(CASTransactionNestedRemove, NoOpOnFinishedTransaction)
 {
     auto storage = openTxStorage();

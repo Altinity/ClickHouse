@@ -8,6 +8,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# Fresh pools: no earlier run may leave manifests for the scan below to read.
+rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_DATABASE:?}_"*_pool
+
 # Each key `b` holds two rows, so the aggregating projection is half the table and a query prefers it. Both projections
 # still get more rows than one block of the rebuild, so it writes at least two temporary projection parts.
 ROWS=2400000
@@ -30,14 +33,15 @@ create_table()
         SETTINGS min_insert_block_size_rows = ${ROWS}, max_insert_block_size = ${ROWS}, min_insert_block_size_bytes = 0"
 }
 
-# Prints, for the table `name`: the `.tmp_proj` entries in every manifest of its own pool, whether a query through the
+# Prints, for the table `name`: the `.tmp_proj` entries in every manifest of its own pool, and whether the same scan saw
+# a `p.proj/` entry (an empty read would otherwise print 0 leftovers), whether a query through the
 # projection matches the same query without projections, `CHECK TABLE`, and whether the rebuild merged more than one
 # temporary part. A background task logs under the query id `<table uuid>::<part>`.
 report()
 {
     local name=$1 query=$2
     local pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_${name}_pool"
-    echo "${name} leftovers $(${CLICKHOUSE_LOCAL} -q "SELECT countIf(position(line, '.tmp_proj/') > 0) FROM file('${pool}/ca/cas/manifests/**/*.zst', 'LineAsString')")"
+    echo "${name} $(${CLICKHOUSE_LOCAL} -q "SELECT 'leftovers', countIf(position(line, '.tmp_proj/') > 0), 'final_projection_entries', countIf(position(line, 'p.proj/') > 0) > 0 FROM file('${pool}/ca/cas/manifests/**/*.zst', 'LineAsString')" --format TSV | tr '\t' ' ')"
     local through_projection without_projection
     through_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS force_optimize_projection = 1")
     without_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS optimize_use_projections = 0")
@@ -75,3 +79,4 @@ materialize_case t_replicated "ReplicatedMergeTree('/clickhouse/tables/{database
 create_table t_update "MergeTree" 1 ", PROJECTION p (${SORTING})"
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_update UPDATE b = b + 1 WHERE 1 SETTINGS mutations_sync = 2"
 report t_update "${SORTING_QUERY//__TABLE__/t_update}"
+

@@ -225,6 +225,8 @@ ContentAddressedTransaction::PartStaging * ContentAddressedTransaction::findStag
 
 namespace
 {
+constexpr std::string_view kTemporaryProjectionSuffix = ".tmp_proj";
+
 void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & staging_object_key) noexcept
 {
     try
@@ -361,12 +363,14 @@ void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string
 
 void ContentAddressedTransaction::eraseStagedEntriesUnder(PartStaging & st, const std::string & dir_prefix)
 {
-    std::vector<std::string> paths;
-    for (const auto & entry : st.entries)
-        if (entry.path.starts_with(dir_prefix))
-            paths.push_back(entry.path);
-    for (const auto & path : paths)
-        eraseEntry(st, path);
+    std::erase_if(st.entries, [&](const Cas::ManifestEntry & e)
+    {
+        if (!e.path.starts_with(dir_prefix))
+            return false;
+        st.borrowed_blob_sources_by_path.erase(e.path);
+        st.staged_payloads_by_path.erase(e.path);
+        return true;
+    });
 }
 
 void ContentAddressedTransaction::rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path)
@@ -1422,8 +1426,10 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     /// blobs/trees are reclaimed by Cas::Gc once unreachable. The predicate gates backing-object
     /// deletion, which CA always defers, so it is intentionally ignored here.
 
-    /// Dropping this transaction's staged entries under a part's subdirectory touches no store, so it runs before the
-    /// admission gate. The part's `has_finalized_file_write` stays set: the transaction did finalize a write for it.
+    /// Only temporary projection parts are staged and then removed inside one transaction; a part never consists of them alone.
+    /// The step needs no admission: it changes only this transaction's staging. Releasing the last owner of a staged payload
+    /// removes its private staging file or object, best effort, as the destructor of the transaction does.
+    /// The part's `has_finalized_file_write` stays set: the transaction did finalize a write for it.
     if (!committed && !failed)
     {
         if (auto r = routeOf(path); r && !r->ref.empty() && !r->file.empty())
@@ -1433,7 +1439,7 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
                 std::string dir_prefix = r->file;
                 while (!dir_prefix.empty() && dir_prefix.back() == '/')
                     dir_prefix.pop_back();
-                if (!dir_prefix.empty())
+                if (dir_prefix.ends_with(kTemporaryProjectionSuffix))
                 {
                     eraseStagedEntriesUnder(*st, dir_prefix + "/");
                     return;

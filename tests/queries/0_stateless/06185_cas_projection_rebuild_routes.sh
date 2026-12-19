@@ -9,6 +9,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# Fresh pools: no earlier run may leave manifests for the scan below to read.
+rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_DATABASE:?}_"*_pool
+
 disk_of()
 {
     local name=$1 packed=$2
@@ -35,13 +38,14 @@ insert()
         SETTINGS min_insert_block_size_rows = $3, max_insert_block_size = $3, min_insert_block_size_bytes = 0"
 }
 
-# Prints the leftover count, whether the projection query matches the one without projections, `CHECK TABLE`, and the
+# Prints the leftover count, whether the same scan of the pool's manifests saw a `p.proj/` entry (an empty read would
+# print 0 leftovers), whether the projection query matches the one without projections, `CHECK TABLE`, and the
 # longest rebuild seen in `text_log` (`Merged N parts in level L`): the most parts merged at once and the deepest level.
 report()
 {
     local name=$1 query=$2
     local pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_${name}_pool"
-    echo "${name} leftovers $(${CLICKHOUSE_LOCAL} -q "SELECT countIf(position(line, '.tmp_proj/') > 0) FROM file('${pool}/ca/cas/manifests/**/*.zst', 'LineAsString')")"
+    echo "${name} $(${CLICKHOUSE_LOCAL} -q "SELECT 'leftovers', countIf(position(line, '.tmp_proj/') > 0), 'final_projection_entries', countIf(position(line, 'p.proj/') > 0) > 0 FROM file('${pool}/ca/cas/manifests/**/*.zst', 'LineAsString')" --format TSV | tr '\t' ' ')"
     local through_projection without_projection
     through_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS force_optimize_projection = 1")
     without_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS optimize_use_projections = 0")
@@ -87,3 +91,4 @@ ${CLICKHOUSE_CLIENT} -q "INSERT INTO t_levels SELECT number, number % 16 FROM nu
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_levels ADD PROJECTION p (SELECT a, b ORDER BY b)"
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_levels MATERIALIZE PROJECTION p SETTINGS mutations_sync = 2"
 report t_levels "SELECT sum(a), count() FROM t_levels WHERE b = 3"
+
