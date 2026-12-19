@@ -4265,7 +4265,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Summed over the selected servers, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest per partition touched: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Summed over the selected servers, all MergeTree tables. Many very small INSERTs on a CAS disk can make one part and one manifest per partition touched: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
    "targets": [
     {
      "refId": "A",
