@@ -278,14 +278,17 @@ static Plan getPlan(
                 manifest_files[manifest_file.manifest_file_path]->path = manifest_file.manifest_file_path;
             }
             manifest_files[manifest_file.manifest_file_path]->manifest_lists_path.push_back(snapshot.manifest_list_path);
+            /// Compaction reads the data and delete files, so it must reject encrypted ones before any work, as a scan does.
             for (const auto & pos_delete_file : files_handle.getFilesWithoutDeleted(FileContentType::POSITION_DELETE))
             {
+                pos_delete_file->parsed_entry->checkNotEncrypted();
                 all_positional_delete_files.push_back(pos_delete_file);
                 referenced_file_paths.insert(pos_delete_file->parsed_entry->file_path_key);
             }
 
             for (const auto & data_file : files_handle.getFilesWithoutDeleted(FileContentType::DATA))
             {
+                data_file->parsed_entry->checkNotEncrypted();
                 referenced_file_paths.insert(data_file->parsed_entry->file_path_key);
                 auto partition_index = plan.partition_encoder.encodePartition(data_file->parsed_entry->partition_key_value);
                 if (plan.partitions.size() <= partition_index)

@@ -71,6 +71,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Storages/ColumnsDescription.h>
 #include <Storages/ObjectStorage/DataLakes/Common/AvroForIcebergDeserializer.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/Encryption.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/BinPackRewrite.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
@@ -466,7 +467,8 @@ void IcebergMetadata::backgroundMetadataPrefetcherThread()
                 auto manifest_file_ptr = Iceberg::getManifestFile(
                     object_storage, persistent_components, ctx, log,
                     entry.manifest_file_path,
-                    *external_storages);
+                    *external_storages,
+                    entry.key_metadata);
             }
         }
 
@@ -615,7 +617,9 @@ IcebergDataSnapshotPtr IcebergMetadata::createIcebergDataSnapshotFromSnapshotJSO
     Int32 schema_id = snapshot_object->getValue<Int32>(f_schema_id);
 
     return std::make_shared<IcebergDataSnapshot>(
-        getManifestList(object_storage, persistent_components, local_context, manifest_list_file_path, log, *external_storages),
+        getManifestList(
+            object_storage, persistent_components, local_context, manifest_list_file_path, log, *external_storages,
+            getManifestListKeyMetadata(metadata_object, snapshot_object, local_context->getConfigRef())),
         snapshot_id,
         schema_id,
         total_rows,
