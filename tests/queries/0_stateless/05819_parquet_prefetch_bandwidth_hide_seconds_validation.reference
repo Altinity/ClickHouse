@@ -1,0 +1,5 @@
+-- valid values
+499500	1000
+499500	1000
+-- negative value is rejected
+input_format_parquet_prefetch_bandwidth_hide_seconds must be non-negative
