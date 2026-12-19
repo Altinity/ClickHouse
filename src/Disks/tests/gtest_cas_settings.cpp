@@ -221,6 +221,15 @@ TEST(CASContentAddressedSettings, IntentSweepPageOutsideOneListResponseIsRefused
             "content_addressed disk: cas_intent_sweep_list_budget_keys must be between 1 and 999 (got " + value + ")");
 }
 
+/// The rebuild has no time limit; a configuration that still sets the removed key does not load.
+TEST(CASContentAddressedSettings, RemovedRebuildTimeBudgetIsUnknown)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_rebuild_time_budget_sec>7</cas_gc_rebuild_time_budget_sec>",
+        ErrorCodes::UNKNOWN_SETTING,
+        "Unknown setting 'cas_gc_rebuild_time_budget_sec'");
+}
+
 TEST(CASContentAddressedSettings, SnapshotGenerationsToKeepZeroIsRefused)
 {
     expectLoadFailureWithExactMessage(

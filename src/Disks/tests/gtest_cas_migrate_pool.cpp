@@ -1372,8 +1372,8 @@ TEST(CASMigratePool, LostGcStateIsRefusedUntilItIsRecovered)
 }
 
 /// A `gc/state` at generation 0 beside a fold seal it does not name stops the run and its dry run at M3, before any
-/// marker read or write of M4 onward. An interrupted `cas-gc-rebuild` leaves the state holding its lease, which an
-/// older `cas-gc-rebuild` refuses, so the advice is a backup on every store.
+/// marker read or write of M4 onward. An interrupted rebuild of the older build leaves the state holding its lease,
+/// which that build's `cas-gc-rebuild` refuses, so the advice is a backup on every store.
 TEST(CASMigratePool, InterruptedRebuildIsRefusedBeforeAnyIntent)
 {
     for (const bool lease_held : {true, false})
@@ -2977,7 +2977,7 @@ TEST(CASGcIntents, RebuildOnAMigratedPoolKeepsHeader4AndAdoptsEveryIntent)
     Gc gc(server, hexToU128("000000000000000000000000000000c4"));
     /// The rebuild needs the lease; the round that takes it also settles the inherited rows.
     ASSERT_TRUE(roundAfterMigration(server, gc).acquired_lease);
-    const RebuildReport rebuilt = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
     ASSERT_EQ(f.gcState()->header_generation, G_BLOB_INTENTS);
     EXPECT_TRUE(f.gcState()->intent_sweep_cursor.empty());
@@ -3197,6 +3197,42 @@ TEST(CASMigratePool, InheritedRunReadLeavesTheStoredQueryExceptionUnchanged)
     ASSERT_TRUE(fired) << "the run never refilled the inherited run";
     EXPECT_EQ(code, DB::ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(storedMessageAfter(cause), stored_text) << "M3 annotated the query's stored exception";
+}
+
+/// A pool statistics object under a generation prefix is history like any other key there: beside a state that names
+/// no fold seal it stops the run at M3, and beside the adopted seal it changes nothing.
+TEST(CASMigratePool, FoldStatsUnderAGenerationIsHistoryLikeAnyKey)
+{
+    {
+        Fixture f(3);
+        f.body(1);
+        f.condemnedMarker(1);
+        f.editGcState([](GcState & state) { state.header_generation = G_REF_CHAIN; });
+        ASSERT_EQ(f.gcState()->snap_generation, 0u);
+        {
+            OperationForTest op(*f.backend);
+            ASSERT_TRUE(std::holds_alternative<Committed>(
+                (*op).create(f.layout.foldStatsKey(1, 1), "statistics", Retry::standard())));
+        }
+        const String message = messageOf(DB::ErrorCodes::INVALID_STATE, [&] { f.run(); });
+        EXPECT_NE(message.find("M3: gc/state names no fold seal, but `p/gc/gen/"), String::npos) << message;
+        EXPECT_TRUE(f.intents().empty());
+    }
+    {
+        Fixture f(3);
+        f.body(1);
+        f.condemnedMarker(1);
+        f.rows({f.row(1, /*pending*/ false)});
+        const GcState adopted = *f.gcState();
+        ASSERT_NE(adopted.snap_generation, 0u);
+        {
+            OperationForTest op(*f.backend);
+            ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(
+                f.layout.foldStatsKey(adopted.snap_generation, adopted.snap_attempt), "statistics", Retry::standard())));
+        }
+        ASSERT_TRUE(f.run().completed);
+        EXPECT_TRUE(f.hasIntent(1, f.identity(1)));
+    }
 }
 
 namespace

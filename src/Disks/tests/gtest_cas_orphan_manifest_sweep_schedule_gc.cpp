@@ -553,7 +553,7 @@ TEST(CASOrphanManifestSweepScheduleGc, RebuildMakesNextSweepDue)
     ScheduleFixture f;
     ASSERT_TRUE(f.run().acquired_lease);
     ASSERT_NE(f.state().orphan_manifest_sweep_completed_at_ms, 0);
-    ASSERT_TRUE(f.gc->rebuildBaseline(true).performed);
+    ASSERT_TRUE(f.gc->runRebuildRound(true, {}, nullptr, {}).performed);
     const auto state = f.state();
     EXPECT_TRUE(state.manifest_sweep_cursor.empty());
     EXPECT_EQ(state.orphan_manifest_sweep_completed_at_ms, 0);

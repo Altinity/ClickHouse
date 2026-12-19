@@ -4145,7 +4145,7 @@ TEST(CASGCFrontierGate, HealthyRebuildUsesTheCatalogLifecycleReconciler)
     const uint64_t retirements_before = store->refNameRetirementsForTest(fixture.ns);
 
     Gc gc(store, kGc);
-    const RebuildReport result = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport result = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
 
     EXPECT_TRUE(result.performed);
     EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, fixture.ns));
@@ -4180,7 +4180,7 @@ TEST(CASGCFrontierGate, DamagedStateRebuildDoesNotDeleteCompletedRemovingRows)
     const uint64_t catalog_cas_before = backend->putOverwriteCount(layout.refCatalogKey());
 
     Gc gc(store, kGc);
-    const RebuildReport result = gc.rebuildBaseline(/*force=*/false);
+    const RebuildReport result = gc.runRebuildRound(/*force=*/false, {}, nullptr, {});
 
     EXPECT_TRUE(result.performed);
     EXPECT_TRUE(CasRefCatalog::lifeIfCataloged(op, layout, ns));

@@ -18,7 +18,7 @@ class CasOperation;
 /// involved.
 ///
 /// Dispatch is by KEY SHAPE, most-specific first (`cas/manifests/.../NNNNNN.zst` before the
-/// `cas/ns/stream/` and `cas/ns/state/` roots, `/mount` and `/fold_seal` suffixes, the
+/// `cas/ns/stream/` and `cas/ns/state/` roots, `/mount`, `/fold_seal` and `/fold_stats.zst` suffixes, the
 /// `gc/gen/*/attempt/*/blob_target/*/*` source-edge run segments, then the pool-wide `gc/state`,
 /// the `blob-intents/` keys and the `blobs/` prefix). u128 and hash fields render as lowercase hex strings (matching
 /// `u128ToHex`), while a recorded incarnation's backend-native value renders as an escaped string

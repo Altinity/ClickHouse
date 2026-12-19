@@ -1,4 +1,5 @@
 #pragma once
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcLiveState.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 
@@ -6,6 +7,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -24,8 +26,23 @@ struct DiskMetric
     const char * description = "";
 };
 
+/// The description of one pool statistic, by its `forEachPoolStatistic` name; empty for an unknown name.
+const char * poolMetricDescription(std::string_view key);
+
 /// `blobs_reachable` to `BlobsReachable`; the word `gc` becomes `GC`, as in the other `CASGC` names.
 String pascalCase(std::string_view snake_case);
+
+/// Calls `f(name, value)` for every count of the head, set or not, in wire order, under its name in `system.cas_gc`
+/// and the pool metrics. Two names differ from the wire key: `oldest_candidate_condemn_round` is
+/// `blobs_condemned_oldest_age_rounds` and `oldest_removing_round` is `namespaces_removing_oldest_age_rounds`, each an
+/// age in rounds at `head.round`.
+void forEachPoolStatistic(
+    const FoldStatsHead & head, const std::function<void(std::string_view, const std::optional<uint64_t> &)> & f);
+
+/// The pool-wide metrics of the statistics head this server shows: `CASPool` plus the name in PascalCase of each count of
+/// `forEachPoolStatistic` that is set, `CASPoolStatisticsGeneration` and `CASPoolStatisticsAgeSeconds`. No head, no
+/// metrics.
+std::vector<DiskMetric> poolStatisticsMetrics(const std::optional<FoldStatsHead> & head, uint64_t now_ms);
 
 /// `CASGCLastSuccessfulRoundDurationSeconds`; none until this server led a round that ended `Ok` or `TooFewChanges`.
 std::vector<DiskMetric> lastSuccessfulRoundDurationMetrics(const std::optional<uint64_t> & duration_microseconds);

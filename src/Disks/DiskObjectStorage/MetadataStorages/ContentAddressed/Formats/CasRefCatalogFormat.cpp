@@ -309,6 +309,8 @@ uint64_t foldSealFixedBytes()
         CasFoldSeal seal;
         seal.generation = std::numeric_limits<uint64_t>::max();
         seal.parent_generation = std::numeric_limits<uint64_t>::max();
+        constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+        seal.payload_sums = PoolPayloadSums{max, max, max, max, max, max, max, max};
         const uint64_t empty_bytes = encodeFoldSeal(seal).size();
         /// The empty trailer is `{"n":0}`. A real seal may carry a 20-digit record count.
         return addByteBudget(empty_bytes, std::numeric_limits<uint64_t>::digits10);

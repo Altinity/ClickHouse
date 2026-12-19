@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcLiveState.h>
 #include <Storages/System/IStorageSystemOneBlock.h>
 
@@ -19,8 +20,10 @@ public:
 
     static ColumnsDescription getColumnsDescription();
 
-    /// Appends the row of one disk; a `Disabled` row when `state` is empty. Durations are computed now.
-    static void appendRow(MutableColumns & res_columns, const String & disk_name, const std::optional<Cas::GcLiveState> & state);
+    /// Appends the row of one disk; a `Disabled` row when `state` is empty. Durations are computed now. `statistics`
+    /// is the pool statistics head this server shows: without it the statistics columns are `NULL`.
+    static void appendRow(MutableColumns & res_columns, const String & disk_name, const std::optional<Cas::GcLiveState> & state,
+        const std::optional<Cas::FoldStatsHead> & statistics = std::nullopt);
 
 protected:
     using IStorageSystemOneBlock::IStorageSystemOneBlock;

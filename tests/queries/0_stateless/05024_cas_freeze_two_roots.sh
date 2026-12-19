@@ -59,8 +59,11 @@ drain_gc() {
     for _ in $(seq 1 60); do
         pending=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${DISK_B}'" --format TSVWithNames \
             | awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                           { print $col["blobs_in_pipeline"] }')
-        [ "$pending" = "0" ] && return
+                           { print $col["status"] }')
+        if [ "$pending" = "Ok" ]; then
+            pending=$(${CLICKHOUSE_CLIENT} --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${DISK_B}'")
+            [ "$pending" = "0" ] && return
+        fi
         sleep 0.5
     done
     echo "FAIL: GC did not drain within the bounded loop (pending=${pending})" >&2

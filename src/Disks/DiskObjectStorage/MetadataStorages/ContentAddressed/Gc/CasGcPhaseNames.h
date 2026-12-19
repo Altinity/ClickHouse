@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <iterator>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -13,7 +12,7 @@
 namespace DB::Cas
 {
 
-/// In the order a folding round runs them.
+/// In the order a folding round runs them, then the phase only the baseline rebuild runs.
 enum class GcPhase : uint8_t
 {
     AcquireLease,
@@ -27,6 +26,7 @@ enum class GcPhase : uint8_t
     ListDeletionIntents,
     ReduceBlobReferences,
     WriteFoldSeal,
+    WritePoolStatistics,
     DeleteScheduledBlobs,
     CommitRound,
     ReclaimUnusedGenerations,
@@ -34,6 +34,8 @@ enum class GcPhase : uint8_t
     DeleteOrphanManifests,
     DeleteRemovedNamespaceObjects,
     DeleteFoldedRefObjects,
+    /// The baseline rebuild's replay of every life's owners, in place of the fold's intake and reduce.
+    ReplayOwners,
 };
 
 constexpr const char * gcPhaseName(GcPhase phase)
@@ -51,6 +53,7 @@ constexpr const char * gcPhaseName(GcPhase phase)
         case GcPhase::ListDeletionIntents: return "ListDeletionIntents";
         case GcPhase::ReduceBlobReferences: return "ReduceBlobReferences";
         case GcPhase::WriteFoldSeal: return "WriteFoldSeal";
+        case GcPhase::WritePoolStatistics: return "WritePoolStatistics";
         case GcPhase::DeleteScheduledBlobs: return "DeleteScheduledBlobs";
         case GcPhase::CommitRound: return "CommitRound";
         case GcPhase::ReclaimUnusedGenerations: return "ReclaimUnusedGenerations";
@@ -58,24 +61,41 @@ constexpr const char * gcPhaseName(GcPhase phase)
         case GcPhase::DeleteOrphanManifests: return "DeleteOrphanManifests";
         case GcPhase::DeleteRemovedNamespaceObjects: return "DeleteRemovedNamespaceObjects";
         case GcPhase::DeleteFoldedRefObjects: return "DeleteFoldedRefObjects";
+        case GcPhase::ReplayOwners: return "ReplayOwners";
     }
     return "";
 }
 
-/// The phases of a round in the order they run. A round can end before the last one.
-inline constexpr GcPhase kRoundPhases[] = {
+enum class GcRoundKind : uint8_t
+{
+    Folding,
+    Rebuild,
+};
+
+/// The phases of each round kind in the order they run. A round can end before the last one.
+inline constexpr GcPhase kFoldingRoundPhases[] = {
     GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::CheckMountLeases, GcPhase::PlanFold,
     GcPhase::LoadParentRuns, GcPhase::GroupRefObjects, GcPhase::LoadFoldState, GcPhase::ReadRefChanges,
-    GcPhase::ListDeletionIntents, GcPhase::ReduceBlobReferences, GcPhase::WriteFoldSeal, GcPhase::DeleteScheduledBlobs,
-    GcPhase::CommitRound, GcPhase::ReclaimUnusedGenerations,
+    GcPhase::ListDeletionIntents, GcPhase::ReduceBlobReferences, GcPhase::WriteFoldSeal, GcPhase::WritePoolStatistics,
+    GcPhase::DeleteScheduledBlobs, GcPhase::CommitRound, GcPhase::ReclaimUnusedGenerations,
     GcPhase::DeleteRemovedPartManifests, GcPhase::DeleteOrphanManifests, GcPhase::DeleteRemovedNamespaceObjects,
     GcPhase::DeleteFoldedRefObjects};
+inline constexpr GcPhase kRebuildRoundPhases[] = {
+    GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::ReplayOwners, GcPhase::CheckMountLeases,
+    GcPhase::WriteFoldSeal, GcPhase::WritePoolStatistics, GcPhase::CommitRound};
 
-/// Position of `phase` in `kRoundPhases`, from 1.
-constexpr uint8_t gcPhaseNumber(GcPhase phase)
+constexpr std::span<const GcPhase> gcRoundPhases(GcRoundKind kind)
 {
-    for (size_t i = 0; i < std::size(kRoundPhases); ++i)
-        if (kRoundPhases[i] == phase)
+    return kind == GcRoundKind::Rebuild ? std::span<const GcPhase>(kRebuildRoundPhases)
+                                        : std::span<const GcPhase>(kFoldingRoundPhases);
+}
+
+/// Position of `phase` in the phase list of `kind`, from 1; 0 when that kind does not run it.
+constexpr uint8_t gcPhaseNumber(GcPhase phase, GcRoundKind kind)
+{
+    const std::span<const GcPhase> phases = gcRoundPhases(kind);
+    for (size_t i = 0; i < phases.size(); ++i)
+        if (phases[i] == phase)
             return static_cast<uint8_t>(i + 1);
     return 0;
 }
@@ -130,8 +150,15 @@ inline constexpr const char * spare_head_reads_ahead_used = "spare_head_reads_ah
 inline constexpr const char * spare_head_reads_inline = "spare_head_reads_inline";
 inline constexpr const char * spare_head_hinted_at_settle = "spare_head_hinted_at_settle";
 inline constexpr const char * reduce_wait_microseconds = "reduce_wait_microseconds";
+inline constexpr const char * retirements_matched = "retirements_matched";
 
 inline constexpr const char * seal_bytes = "seal_bytes";
+
+inline constexpr const char * statistics_bytes = "statistics_bytes";
+inline constexpr const char * is_statistics_written = "is_statistics_written";
+inline constexpr const char * gc_shards_without_counts = "gc_shards_without_counts";
+inline constexpr const char * is_blob_sums_known = "is_blob_sums_known";
+inline constexpr const char * is_manifest_sums_known = "is_manifest_sums_known";
 
 inline constexpr const char * blob_delete_jobs_scheduled = "blob_delete_jobs_scheduled";
 inline constexpr const char * blob_delete_errors = "blob_delete_errors";
@@ -167,6 +194,15 @@ inline constexpr const char * ref_objects_deleted = "ref_objects_deleted";
 inline constexpr const char * namespaces_skipped = "namespaces_skipped";
 inline constexpr const char * is_stopped_by_lease_move = "is_stopped_by_lease_move";
 inline constexpr const char * is_stopped_by_unverified_authority = "is_stopped_by_unverified_authority";
+
+inline constexpr const char * namespaces_read = "namespaces_read";
+inline constexpr const char * gc_shards = "gc_shards";
+inline constexpr const char * refs_committed = "refs_committed";
+inline constexpr const char * precommits_live = "precommits_live";
+inline constexpr const char * blob_references = "blob_references";
+inline constexpr const char * adopted_seal_generation = "adopted_seal_generation";
+inline constexpr const char * is_forced = "is_forced";
+inline constexpr const char * is_baseline_absent = "is_baseline_absent";
 
 /// Recorded for tests and never published.
 inline constexpr const char * is_row_decision_due = "is_row_decision_due";
@@ -216,6 +252,8 @@ inline constexpr const char * seal_blobs_condemned = "seal_blobs_condemned";
 
 inline constexpr const char * seal_runs = "seal_runs";
 inline constexpr const char * seal_namespaces = "seal_namespaces";
+
+inline constexpr const char * is_parent_statistics_loaded = "is_parent_statistics_loaded";
 
 inline constexpr const char * generations_visited = "generations_visited";
 inline constexpr const char * retention_cursor_generation = "retention_cursor_generation";
@@ -275,8 +313,10 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         blob_deletes_decided, intents_adopted, blobs_spared_by_merge, is_frontier_complete, is_parent_unconfirmed,
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
         spare_head_reads_ahead, spare_head_reads_ahead_used, spare_head_reads_inline, spare_head_hinted_at_settle,
-        reduce_wait_microseconds};
+        reduce_wait_microseconds, retirements_matched};
     static constexpr const char * seal[] = {seal_bytes};
+    static constexpr const char * statistics[] = {
+        statistics_bytes, is_statistics_written, gc_shards_without_counts, is_blob_sums_known, is_manifest_sums_known};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
@@ -292,6 +332,9 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
     static constexpr const char * ref_objects[] = {
         ref_objects_planned, ref_objects_deleted, namespaces_skipped, is_stopped_by_lease_move,
         is_stopped_by_unverified_authority};
+    static constexpr const char * replay[] = {
+        namespaces_read, gc_shards, refs_committed, precommits_live, blob_references, adopted_seal_generation,
+        is_forced, is_baseline_absent};
 
     switch (phase)
     {
@@ -306,6 +349,7 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         case GcPhase::ListDeletionIntents: return intents;
         case GcPhase::ReduceBlobReferences: return reduce;
         case GcPhase::WriteFoldSeal: return seal;
+        case GcPhase::WritePoolStatistics: return statistics;
         case GcPhase::DeleteScheduledBlobs: return blob_deletes;
         case GcPhase::CommitRound: return {};
         case GcPhase::ReclaimUnusedGenerations: return reclaim;
@@ -313,6 +357,7 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         case GcPhase::DeleteOrphanManifests: return orphans;
         case GcPhase::DeleteRemovedNamespaceObjects: return namespaces;
         case GcPhase::DeleteFoldedRefObjects: return ref_objects;
+        case GcPhase::ReplayOwners: return replay;
     }
     return {};
 }
@@ -348,8 +393,12 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         blob_deletes_decided, intents_adopted, blobs_spared_by_merge, is_frontier_complete, is_parent_unconfirmed,
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
         spare_head_reads_ahead, spare_head_reads_ahead_used, spare_head_reads_inline, spare_head_hinted_at_settle,
-        reduce_wait_microseconds, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs, seal_blobs_condemned};
+        reduce_wait_microseconds, retirements_matched, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs,
+        seal_blobs_condemned};
     static constexpr const char * seal[] = {seal_bytes, seal_runs, seal_namespaces};
+    static constexpr const char * statistics[] = {
+        statistics_bytes, is_statistics_written, gc_shards_without_counts, is_blob_sums_known, is_manifest_sums_known,
+        is_parent_statistics_loaded};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
@@ -371,6 +420,9 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
     static constexpr const char * ref_objects[] = {
         ref_objects_planned, ref_objects_deleted, namespaces_skipped, is_stopped_by_lease_move,
         is_stopped_by_unverified_authority, is_deletion_suppressed};
+    static constexpr const char * replay[] = {
+        namespaces_read, gc_shards, refs_committed, precommits_live, blob_references, adopted_seal_generation,
+        is_forced, is_baseline_absent};
 
     switch (phase)
     {
@@ -385,6 +437,7 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         case GcPhase::ListDeletionIntents: return intents;
         case GcPhase::ReduceBlobReferences: return reduce;
         case GcPhase::WriteFoldSeal: return seal;
+        case GcPhase::WritePoolStatistics: return statistics;
         case GcPhase::DeleteScheduledBlobs: return blob_deletes;
         case GcPhase::CommitRound: return commit;
         case GcPhase::ReclaimUnusedGenerations: return reclaim;
@@ -392,6 +445,7 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         case GcPhase::DeleteOrphanManifests: return orphans;
         case GcPhase::DeleteRemovedNamespaceObjects: return namespaces;
         case GcPhase::DeleteFoldedRefObjects: return ref_objects;
+        case GcPhase::ReplayOwners: return replay;
     }
     return {};
 }

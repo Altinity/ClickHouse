@@ -260,6 +260,9 @@ public:
     UInt128 readHex128();
     /// Reads a quoted decimal u64 string and rejects empty, trailing, or non-decimal text.
     uint64_t readU64String();
+    /// Reads a decimal u64 string. Any other JSON value, or bad digits, is consumed and gives `nullopt`.
+    /// Broken JSON is `CORRUPTED_DATA`.
+    std::optional<uint64_t> readU64StringOrUnknown();
     /// Reads an unquoted JSON number into a u64; low-level parse failures become `CORRUPTED_DATA`.
     uint64_t readU64Number();
     /// Reads an unquoted JSON number into a u32; rejects a value that would silently narrow.

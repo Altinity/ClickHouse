@@ -2744,6 +2744,7 @@ inline const char * roundInterleavePointName(RoundInterleavePoint point)
         /// The name the generated test parameters and their gtest filters use.
         case RoundInterleavePoint::AfterNamespaceWalk: return "BetweenNamespaces";
         case RoundInterleavePoint::AfterIntake: return "AfterIntake";
+        case RoundInterleavePoint::AfterFoldSeal: return "AfterFoldSeal";
         case RoundInterleavePoint::AfterRequestsBeforeCommit: return "AfterRequestsBeforeCommit";
     }
     return "?";

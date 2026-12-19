@@ -2559,18 +2559,16 @@ BlockIO InterpreterSystemQuery::runContentAddressedGcRebuild(const String & disk
     if (!ca)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk '{}' is not a content-addressed disk", disk_name);
 
-    Cas::RebuildReport rep = ca->runGcRebuildNow(force);   /// synchronous, one rebuild
-    if (!rep.performed)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "CAS GC rebuild refused: {}", rep.refusal);
-    const auto fields = Cas::rebuildReportFields();
-    LOG_INFO(log, "CAS GC rebuild on disk '{}' completed: {}", disk_name, formatReportKeyValues<Cas::RebuildReport>(fields, rep));
+    const Cas::RebuildRequestReport rep = ca->queueGcRebuild(force);
+    const auto fields = Cas::rebuildRequestReportFields();
+    LOG_INFO(log, "CAS GC rebuild on disk '{}' queued: {}", disk_name, formatReportKeyValues<Cas::RebuildRequestReport>(fields, rep));
 
-    ColumnsDescription columns = casReportColumns<Cas::RebuildReport>(fields);
+    ColumnsDescription columns = casReportColumns<Cas::RebuildRequestReport>(fields);
     Block sample_block;
     for (const auto & column : columns)
         sample_block.insert({column.type->createColumn(), column.type, column.name});
     MutableColumns res_columns = sample_block.cloneEmptyColumns();
-    appendCasReportRow<Cas::RebuildReport>(res_columns, disk_name, fields, rep);
+    appendCasReportRow<Cas::RebuildRequestReport>(res_columns, disk_name, fields, rep);
 
     size_t num_rows = res_columns[0]->size();
     auto source = std::make_shared<SourceFromSingleChunk>(std::make_shared<const Block>(std::move(sample_block)), Chunk(std::move(res_columns), num_rows));

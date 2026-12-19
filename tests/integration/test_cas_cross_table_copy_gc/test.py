@@ -19,9 +19,10 @@ That retry path was never taken in any recorded run, so it is not exercised.
 
 `test_fetch_paused_before_confirm_then_source_dropped` is the only test that places an event at a chosen
 point: it parks the receiver of a fetch before the confirm, drops the source and runs GC rounds on the source.
+
+`test_gc_rebuild_round_on_two_servers` runs `SYSTEM CAS GC REBUILD FORCE` on the shared pool while one server inserts.
 """
 
-import base64
 import json
 import re
 import shlex
@@ -57,8 +58,12 @@ GC_WORK_FIELDS = (
     "blobs_newly_condemned",
     "blobs_scheduled_for_deletion",
     "blob_deletes_answered",
-    "blobs_in_pipeline",
 )
+
+
+def _pool_blobs_condemned(node):
+    # Condemned blobs of the pool at the last fold this node adopted; after its own `Ok` round, that round's fold.
+    return int(node.query("SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '{}'".format(DISK)).strip())
 
 BAD_LOG_PATTERN = r"LOGICAL_ERROR|Logical error|CORRUPTED_DATA|[Bb]lob.* is missing|is missing.*[Bb]lob"
 
@@ -88,12 +93,6 @@ def start_cluster():
         macros={"replica": "node2"},
         with_rustfs=True,
         with_zookeeper=True,
-        stay_alive=True,
-    )
-    cluster.add_instance(
-        "node3",
-        main_configs=["configs/storage_conf_rebuild.xml"],
-        with_rustfs=True,
         stay_alive=True,
     )
     try:
@@ -179,7 +178,7 @@ def drain_gc(nodes):
                 row = gc_round(node)
                 if row["status"] != "Ok":
                     continue
-                if sum(int(row[f]) for f in GC_WORK_FIELDS) == 0:
+                if sum(int(row[f]) for f in GC_WORK_FIELDS) + _pool_blobs_condemned(node) == 0:
                     quiet += 1
                 else:
                     quiet = 0
@@ -580,75 +579,189 @@ def test_fetch_by_relink_then_drop_on_the_first_replica():
     run_workload("fetch by relink + DROP on the first replica", iteration)
 
 
-RO_WINDOW_CONFIG = """<clickhouse>
-    <storage_configuration>
-        <disks>
-            <disk_cas_rebuild_ro>
-                <type>object_storage</type>
-                <object_storage_type>s3</object_storage_type>
-                <metadata_type>cas</metadata_type>
-                <cas_server_root_id>node3</cas_server_root_id>
-                <endpoint>http://rustfs1:11121/test/xcopy_rebuild_pool/</endpoint>
-                <access_key_id>clickhouse</access_key_id>
-                <secret_access_key>clickhouse</secret_access_key>
-                <readonly>true</readonly>
-                <cas_gc_enabled>0</cas_gc_enabled>
-            </disk_cas_rebuild_ro>
-        </disks>
-    </storage_configuration>
-</clickhouse>
-"""
+def gc_rows(node):
+    """`(is_leader, gc_id, leader_gc_id)` of `node` in `system.cas_gc` for the shared disk."""
+    out = node.query(
+        "SELECT is_leader, gc_id, leader_gc_id FROM system.cas_gc WHERE disk_name = '{}'".format(DISK)
+    ).rstrip("\n")
+    is_leader, gc_id, leader_gc_id = out.split("\t")
+    return int(is_leader), gc_id, leader_gc_id
 
 
-def test_gc_rebuild_force_on_a_pool_with_gc_history():
-    node = cluster.instances["node3"]
-    rebuild_disk = "disk_cas_rebuild"
-    rebuild_ro_disk = "disk_cas_rebuild_ro"
+def leader_and_follower(nodes):
+    """The server that holds the GC lease and the other one, once both name the same owner."""
+    found = []
 
-    node.query(
-        "CREATE TABLE h (id UInt64, s String) ENGINE = MergeTree ORDER BY id "
-        "SETTINGS storage_policy = 'cas_rebuild'"
+    def settled():
+        rows = [gc_rows(node) for node in nodes]
+        leaders = [i for i, row in enumerate(rows) if row[0] == 1 and row[1] == rows[1 - i][2]]
+        if len(leaders) != 1:
+            return False
+        found[:] = [nodes[leaders[0]], nodes[1 - leaders[0]], rows[leaders[0]][1]]
+        return True
+
+    poll_until(settled, "one server holds the GC lease and the other names it", timeout=20)
+    return found
+
+
+PART_LOG_MARGIN_MS = 20
+OVERLAP_SEARCH_SEC = 18
+ROUND_WAIT_SEC = 8
+
+
+class InsertLoop(threading.Thread):
+    """Inserts one batch of known content after another into `table` until stopped."""
+
+    def __init__(self, node, table, first_seed, pause=0.1):
+        super().__init__(daemon=True)
+        self.node = node
+        self.table = table
+        self.pause = pause
+        self.next_seed = first_seed
+        self.seeds = []
+        self.errors = []
+        self.stopping = threading.Event()
+
+    def run(self):
+        while not self.stopping.is_set():
+            seed = self.next_seed
+            self.next_seed += 1
+            try:
+                self.node.query("INSERT INTO {} {}".format(self.table, content(seed)))
+                self.seeds.append(seed)
+            except Exception as e:
+                self.errors.append(str(e)[:300])
+            self.stopping.wait(self.pause)
+
+    def finish(self):
+        self.stopping.set()
+        self.join(60)
+        assert not self.is_alive(), "the insert loop did not stop"
+
+
+def oracle(seeds):
+    """`(count, sum(cityHash64(*)))` of the content of `seeds`; the sum wraps as `UInt64` does."""
+    count = total = 0
+    for seed in seeds:
+        c, t = expected_digest(seed)
+        count += c
+        total = (total + t) % (1 << 64)
+    return count, total
+
+
+def rebuild_replay_interval(leader, since):
+    """`(status, error, started, finished)` of the first `Rebuild` round the leader logged after `since`, or `None`.
+
+    `started` and `finished` bound the `ReplayOwners` phase of that round: its `PhaseFinish` row minus its duration, and
+    the row. The phase reads the refs and the manifests of every table. A round without that row has no interval.
+    """
+    leader.query("SYSTEM FLUSH LOGS")
+    out = leader.query(
+        "SELECT toString(f.status), f.error, "
+        "toString(p.event_time_microseconds - toIntervalMicrosecond(p.duration_microseconds)), "
+        "toString(p.event_time_microseconds) "
+        "FROM system.cas_gc_log AS s INNER JOIN system.cas_gc_log AS f USING (gc_round_attempt_id) "
+        "INNER JOIN system.cas_gc_log AS p USING (gc_round_attempt_id) "
+        "WHERE s.disk_name = '{0}' AND f.disk_name = '{0}' AND p.disk_name = '{0}' AND s.trigger = 'Rebuild' "
+        "AND s.event_type = 'RoundStart' AND f.event_type = 'RoundFinish' AND p.event_type = 'PhaseFinish' "
+        "AND p.phase = 'ReplayOwners' AND s.event_time_microseconds >= '{1}' "
+        "ORDER BY s.event_time_microseconds LIMIT 1".format(DISK, since)
+    ).strip()
+    return out.split("\t") if out else None
+
+
+def parts_published_inside(node, table, started, finished, margin_ms=PART_LOG_MARGIN_MS):
+    """Parts of `table` that `node` published strictly inside `(started + margin, finished - margin)`, by `system.part_log`.
+
+    The margin keeps out a part committed just before `started`, whose log time is taken after its commit.
+    """
+    node.query("SYSTEM FLUSH LOGS")
+    return int(
+        node.query(
+            "SELECT count() FROM system.part_log WHERE table = '{0}' AND event_type = 'NewPart' "
+            "AND event_time_microseconds > toDateTime64('{1}', 6) + toIntervalMillisecond({3}) "
+            "AND event_time_microseconds < toDateTime64('{2}', 6) - toIntervalMillisecond({3})".format(
+                table, started, finished, margin_ms
+            )
+        ).strip()
     )
-    node.query("INSERT INTO h SELECT number, toString(number) FROM numbers(20000)")
-    before = node.query("SELECT count(), sum(cityHash64(*)) FROM h").strip()
 
-    # GC history: at least one round of the background loop has finished on this pool.
-    deadline = time.time() + 60
-    while True:
-        node.query("SYSTEM FLUSH LOGS")
-        finished = int(
-            node.query(
-                "SELECT count() FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Ok'"
-            ).strip()
-        )
-        if finished > 0:
-            break
-        assert time.time() < deadline, "no GC round finished on the rebuild pool"
-        time.sleep(1)
 
-    # Observed behaviour, not a goal: the command takes a new GC identity and never takes over a lease.
-    sql_error = node.query_and_get_error("SYSTEM CAS GC REBUILD FORCE {}".format(rebuild_disk))
-    print("SYSTEM CAS GC REBUILD FORCE, server running, observed: {!r}".format(sql_error))
-    assert "another GC leader holds the lease" in sql_error, sql_error
+def test_gc_rebuild_round_on_two_servers():
+    """The rebuild runs as a round of the lease holder while the other server inserts.
 
-    node.stop_clickhouse()
-    # The read-only window lives in a config of its own: declared in the server config it would be loaded
-    # by the server as a second disk holding the table's parts.
-    encoded = base64.b64encode(RO_WINDOW_CONFIG.encode()).decode()
-    node.exec_in_container(["bash", "-c", "echo {} | base64 -d > /etc/clickhouse-server/ro_window.xml".format(encoded)])
-    offline = node.exec_in_container(
-        [
-            "bash",
-            "-c",
-            "/usr/bin/clickhouse disks -C /etc/clickhouse-server/ro_window.xml --disk {} --save-logs "
-            "--query {} 2>&1; echo EXIT=$?".format(rebuild_ro_disk, shlex.quote("cas-gc-rebuild --force")),
-        ],
-        nothrow=True,
-    )
-    print("clickhouse-disks cas-gc-rebuild --force, server stopped, observed: {!r}".format(offline))
-    assert "another GC leader holds the lease" in offline, offline
-    assert "EXIT=0" not in offline, offline
+    The follower refuses the command and names the leader. The leader answers `Queued` and logs a `Rebuild` round with
+    status `Ok`. The rebuild is repeated until the follower published a part strictly inside the `ReplayOwners` phase
+    of a round, by `system.cas_gc_log` and `system.part_log`. Afterwards every table reads back its oracle, a regular
+    round reclaims the blobs of a dropped table, and fsck through SQL and through the read-only disk is `Ok`.
 
-    node.start_clickhouse(start_wait_sec=150)
-    assert node.query("SELECT count(), sum(cityHash64(*)) FROM h").strip() == before
-    node.query("DROP TABLE h SYNC")
+    The repeat loop starts no round after `OVERLAP_SEARCH_SEC`, and a round is awaited for at most `ROUND_WAIT_SEC`, so
+    the loop takes at most `OVERLAP_SEARCH_SEC + ROUND_WAIT_SEC` plus the queries of one iteration: under 30 s.
+    """
+    started = time.time()
+    nodes = [cluster.instances["node1"], cluster.instances["node2"]]
+    offsets = log_offsets(nodes)
+    seed = next_seed() * 1000
+    for node in nodes:
+        node.query("CREATE TABLE rb_kept {}".format(SCHEMA))
+        node.query("INSERT INTO rb_kept {}".format(content(seed)))
+    leader, follower, leader_gc_id = leader_and_follower(nodes)
+    leader.query("CREATE TABLE rb_dropped {}".format(SCHEMA))
+    leader.query("INSERT INTO rb_dropped {}".format(content(seed + 1)))
+
+    error = follower.query_and_get_error("SYSTEM CAS GC REBUILD FORCE {}".format(DISK))
+    assert "the GC lease is held by {}".format(leader_gc_id) in error, error
+
+    inserts = InsertLoop(follower, "rb_kept", seed + 2, pause=0)
+    inserts.start()
+    overlaps = []
+    search_until = time.time() + OVERLAP_SEARCH_SEC
+    try:
+        while not overlaps and time.time() < search_until:
+            since = leader.query("SELECT now64(6)").strip()
+            queued = leader.query("SYSTEM CAS GC REBUILD FORCE {}".format(DISK)).strip().split("\t")
+            assert queued == [DISK, leader_gc_id, "Queued", "1"], queued
+            rounds = []
+
+            def rebuild_finished():
+                round_row = rebuild_replay_interval(leader, since)
+                rounds[:] = [round_row] if round_row else []
+                return bool(rounds)
+
+            poll_until(rebuild_finished, "the queued rebuild round finishes", timeout=ROUND_WAIT_SEC)
+            status, round_error, replay_started, replay_finished = rounds[0]
+            assert (status, round_error) == ("Ok", ""), rounds[0]
+            if parts_published_inside(follower, "rb_kept", replay_started, replay_finished):
+                overlaps.append((replay_started, replay_finished))
+    finally:
+        inserts.finish()
+    assert not inserts.errors, inserts.errors[:3]
+    assert overlaps, "no insert of the follower published a part while a rebuild round replayed the tables"
+
+    assert digest(leader, "rb_kept") == oracle([seed])
+    assert digest(follower, "rb_kept") == oracle([seed] + inserts.seeds)
+
+    for node in nodes:
+        node.query("SYSTEM CAS GC STOP {}".format(DISK))
+    try:
+        leader.query("DROP TABLE rb_dropped SYNC")
+        reclaimed = []
+
+        def a_round_deleted_blobs():
+            for node in nodes:
+                row = gc_round(node)
+                if row["status"] == "Ok" and int(row["blobs_deleted"]) > 0:
+                    reclaimed.append(row)
+            return bool(reclaimed)
+
+        poll_until(a_round_deleted_blobs, "a regular round deletes the blobs of the dropped table", timeout=20)
+    finally:
+        for node in nodes:
+            node.query("SYSTEM CAS GC START {}".format(DISK))
+
+    assert digest(leader, "rb_kept") == oracle([seed])
+    assert digest(follower, "rb_kept") == oracle([seed] + inserts.seeds)
+    pool_check(nodes, offsets)
+    for node in nodes:
+        node.query("DROP TABLE rb_kept SYNC")
+    print("rebuild test took {:.1f} s".format(time.time() - started))

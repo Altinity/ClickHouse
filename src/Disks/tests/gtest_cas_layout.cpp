@@ -163,6 +163,17 @@ TEST(CASLayout, AttemptScopedGenKeys)
     EXPECT_EQ(layout.gcGenAttemptPrefix(4, 42), "p/gc/gen/4/attempt/42/");
 }
 
+TEST(CASLayout, FoldStatsKeyIsAnAttemptScopedObjectOfItsOwn)
+{
+    DB::Cas::Layout layout("p");
+    const String key = layout.foldStatsKey(4, 42);
+    EXPECT_EQ(key, "p/gc/gen/4/attempt/42/fold_stats.zst");
+    EXPECT_TRUE(key.starts_with(layout.gcGenAttemptPrefix(4, 42)));
+    EXPECT_TRUE(key.starts_with(layout.gcGenPrefix(4)));
+    EXPECT_NE(key, layout.foldSealKey(4, 42));
+    EXPECT_FALSE(layout.parseBlobTargetRunKey(key).has_value());
+}
+
 TEST(CASLayout, RegistryDeletedGcDiscoveryViaList)
 {
     /// Task 4: the namespace registry (`gc/registry`) is deleted; discovery authority moved to LIST.

@@ -835,30 +835,47 @@ TEST(CASDiskStatisticsMetrics, AStopThrownByTheFinalCheckIsNotAskedAgainOrCounte
 namespace
 {
 
-void expectFsckMetricsPresent(const ContentAddressedMetadataStorage & storage)
+void expectPoolMetricsPresent(const ContentAddressedMetadataStorage & storage)
 {
+    EXPECT_TRUE(hasStatisticsMetric(storage, "CASPoolStatisticsGeneration"));
     EXPECT_TRUE(hasStatisticsMetric(storage, "CASFsckStatus"));
     EXPECT_TRUE(hasStatisticsMetric(storage, "CASNamespacesWedged")) << "the wedged count is not part of the scan's report";
 }
 
 void expectNoMetrics(const ContentAddressedMetadataStorage & storage)
 {
+    EXPECT_FALSE(hasStatisticsMetric(storage, "CASPoolStatisticsGeneration"));
     EXPECT_FALSE(hasStatisticsMetric(storage, "CASFsckStatus"));
     EXPECT_TRUE(storage.statisticsMetrics().empty());
 }
 
-void produceFsck(ContentAddressedMetadataStorage & storage)
+/// A round folds only a pool with a ref to count, so the pool gets one.
+void publishOneRef(ContentAddressedMetadataStorage & storage, uint64_t blob_seed = 1)
 {
+    const auto pool = storage.store();
+    const Cas::Layout & layout = pool->layout();
+    const UInt128 blob = static_cast<UInt128>(blob_seed) + 100;
+    const Cas::ManifestRef manifest{.writer_epoch = 1, .build_sequence = blob_seed, .manifest_ordinal = 1};
+    const Cas::RootNamespace ns{blob_seed == 1 ? "00/aa@cas@" : "00/bb@cas@"};
+    Cas::tests::writeBlobBody(*pool->poolBackendPtr(), layout, blob);
+    Cas::tests::writeManifestRaw(*pool->poolBackendPtr(), layout, ns, manifest, {Cas::tests::blobEntryFor("a", blob)});
+    Cas::tests::publishCommittedTransition(*pool->poolBackendPtr(), layout, ns, "t" + std::to_string(blob_seed), std::nullopt, manifest);
+}
+
+void produceStatisticsAndFsck(ContentAddressedMetadataStorage & storage)
+{
+    storage.runGarbageCollectionRoundNow();
     storage.runFsckNow(/*detail=*/false);
-    expectFsckMetricsPresent(storage);
+    expectPoolMetricsPresent(storage);
 }
 
 }
 
-TEST(CASDiskStatisticsMetrics, ForgetDropsTheFsckReport)
+TEST(CASDiskStatisticsMetrics, ForgetDropsStatisticsAndTheFsckReport)
 {
     const auto storage = openStorage();
-    produceFsck(*storage);
+    publishOneRef(*storage);
+    produceStatisticsAndFsck(*storage);
     storage->forgetDisk();
     expectNoMetrics(*storage);
 }
@@ -868,27 +885,30 @@ TEST(CASDiskStatisticsMetrics, ForgetDropsTheFsckReport)
 TEST(CASDiskStatisticsMetrics, ForgetClearsTheStoredFsckSample)
 {
     const auto storage = openStorage();
-    produceFsck(*storage);
+    publishOneRef(*storage);
+    produceStatisticsAndFsck(*storage);
     const auto pool = storage->store();
     storage->forgetDisk();
     pool->setLifecycleForTest(PoolLifecycle::Live);
     EXPECT_FALSE(hasStatisticsMetric(*storage, "CASFsckStatus"));
 }
 
-TEST(CASDiskStatisticsMetrics, ShutdownDropsTheFsckReport)
+TEST(CASDiskStatisticsMetrics, ShutdownDropsStatisticsAndTheFsckReport)
 {
     const auto storage = openStorage();
-    produceFsck(*storage);
+    publishOneRef(*storage);
+    produceStatisticsAndFsck(*storage);
     storage->shutdown();
     expectNoMetrics(*storage);
 }
 
-TEST(CASDiskStatisticsMetrics, TerminalLifecycleDropsTheFsckReport)
+TEST(CASDiskStatisticsMetrics, TerminalLifecycleDropsStatisticsAndTheFsckReport)
 {
     for (const auto lifecycle : {PoolLifecycle::IdentityLost, PoolLifecycle::VanishedReplaced, PoolLifecycle::VanishedForgotten})
     {
         const auto storage = openStorage();
-        produceFsck(*storage);
+        publishOneRef(*storage);
+        produceStatisticsAndFsck(*storage);
         const auto pool = storage->store();
         pool->setLifecycleForTest(lifecycle);
         expectNoMetrics(*storage);
@@ -896,22 +916,26 @@ TEST(CASDiskStatisticsMetrics, TerminalLifecycleDropsTheFsckReport)
     }
 }
 
-TEST(CASDiskStatisticsMetrics, TransientLifecycleKeepsTheFsckReport)
+TEST(CASDiskStatisticsMetrics, TransientLifecycleKeepsStatisticsAndTheFsckReport)
 {
     const auto storage = openStorage();
-    produceFsck(*storage);
+    publishOneRef(*storage);
+    produceStatisticsAndFsck(*storage);
     storage->store()->setLifecycleForTest(PoolLifecycle::TransientNotLive);
-    expectFsckMetricsPresent(*storage);
+    expectPoolMetricsPresent(*storage);
     storage->store()->setLifecycleForTest(PoolLifecycle::Live);
 }
 
-TEST(CASDiskStatisticsMetrics, RemountedPoolStartsWithoutTheOldFsckReportAndScansAgain)
+/// A new leader waits out the lease observation window of the old one before it folds, so the head of a remounted
+/// pool comes back only through that normal path (`CASGCPoolStatistics.LeaderChangeAndRestartContinueFromTheAdoptedObject`).
+TEST(CASDiskStatisticsMetrics, RemountedPoolStartsWithoutTheOldStatisticsAndScansAgain)
 {
     auto object_storage = Cas::tests::makeLocalObjectStorageForTest();
     {
         const auto first = makeStorage(object_storage);
         first->startup();
-        produceFsck(*first);
+        publishOneRef(*first);
+        produceStatisticsAndFsck(*first);
         first->shutdown();
         expectNoMetrics(*first);
     }

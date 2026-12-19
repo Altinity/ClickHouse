@@ -1334,7 +1334,7 @@ TEST(CASGCHoldGrammar, RebuildCarriesMatchingHoldAndDropsAbsentLife)
         seal.ref_lives[absent_life_id].coverage = gone;
     });
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     const auto rebuilt = newestSeal(*backend, layout);
@@ -1399,7 +1399,7 @@ TEST(CASGCHoldGrammar, RebuildStepsDownPastACrashedNewestGenerationToTheSealBelo
     headThenRemove(*backend, layout.gcStateKey());
 
     Gc gc2(store, hexToU128("0000000000000000000000000000000c"));
-    const RebuildReport rep = gc2.rebuildBaseline(/*force=*/false);
+    const RebuildReport rep = gc2.runRebuildRound(/*force=*/false, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_FALSE(rep.virgin_by_enumeration) << "a pool with a readable seal is not virgin";
     EXPECT_EQ(rep.adopted_seal_generation, older_generation)
@@ -1439,7 +1439,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWithAMissingPriorSeal)
     for (const bool force : {false, true})
     {
         SCOPED_TRACE(force ? "force" : "plain");
-        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.rebuildBaseline(force); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.runRebuildRound(force, {}, nullptr, {}); });
     }
 
     const GcState after = decodeGcState(readAt(*backend, layout.gcStateKey())->bytes);
@@ -1461,7 +1461,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWithAnUndecodablePriorSeal)
     const String seal_key = layout.foldSealKey(st.snap_generation, st.snap_attempt);
     headThenReplace(*backend, seal_key, "{\"type\":\"cas_fold_seal\",\"v\":1}\nthis is not a seal body\n");
 
-    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.rebuildBaseline(/*force=*/true); });
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.runRebuildRound(/*force=*/true, {}, nullptr, {}); });
 }
 
 /// LOSING THE POINTER IS NOT WEAKER THAN LOSING THE SEAL. `gc/state` names the adopted seal, and it is
@@ -1501,7 +1501,7 @@ TEST(CASGCHoldGrammar, RebuildWithLostStateStillCarriesHoldsFromTheNewestSeal)
     headThenRemove(*backend, layout.gcStateKey());
 
     Gc gc2(store, hexToU128("00000000000000000000000000000009"));
-    const RebuildReport rep = gc2.rebuildBaseline(/*force=*/false);
+    const RebuildReport rep = gc2.runRebuildRound(/*force=*/false, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     const auto rebuilt = newestSeal(*backend, layout);
@@ -1535,7 +1535,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWhenTheNewestSealIsUnreadableAndTheStateIsL
     for (const bool force : {false, true})
     {
         SCOPED_TRACE(force ? "force" : "plain");
-        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.rebuildBaseline(force); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.runRebuildRound(force, {}, nullptr, {}); });
     }
 }
 
@@ -1611,7 +1611,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWhenANarrowProbeFindsASealAboveTheListingMa
     for (const bool force : {false, true})
     {
         SCOPED_TRACE(force ? "force" : "plain");
-        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.rebuildBaseline(force); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.runRebuildRound(force, {}, nullptr, {}); });
     }
     ASSERT_GT(backend->holes_served, 0u) << "the broad listing never actually lied";
 
@@ -1638,7 +1638,7 @@ TEST(CASGCHoldGrammar, RebuildProceedsOnAPoolThatNeverSealedABaselineAndReportsT
     ASSERT_FALSE(existsAt(*backend, layout.gcStateKey()));
 
     Gc gc(store, kGc);
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/false);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/false, {}, nullptr, {});
     EXPECT_TRUE(rep.performed) << rep.refusal;
     EXPECT_TRUE(rep.virgin_by_enumeration)
         << "a clean slate granted from enumeration alone must be visible to whoever reads the run";

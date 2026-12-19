@@ -283,6 +283,24 @@ uint64_t JsonObjectReader::readU64String()
     });
 }
 
+std::optional<uint64_t> JsonObjectReader::readU64StringOrUnknown()
+{
+    return guarded([&]() -> std::optional<uint64_t>
+    {
+        if (in->eof() || *in->position() != '"')
+        {
+            skipJSONField(*in, "value", jsonReadSettings());
+            return std::nullopt;
+        }
+        const std::string_view s = readStringIntoScratch();
+        ReadBufferFromMemory buf(s);
+        uint64_t v = 0;
+        if (s.starts_with('+') || !tryReadIntText<ReadIntTextCheckOverflow::CHECK_OVERFLOW>(v, buf) || !buf.eof())
+            return std::nullopt;
+        return v;
+    });
+}
+
 uint64_t JsonObjectReader::readU64Number()
 {
     return guarded([&]

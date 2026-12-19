@@ -11,6 +11,7 @@
 #   * Disk name: every per-disk metric ends in `_cas`. Replace `_cas` with your CAS disk name; characters outside
 #     [a-zA-Z0-9_:] become `_` (disk `my-disk` gives `_my_disk`). With several CAS disks, copy once per disk only the rules whose
 #     metric name ends in the disk name, and rename the copies. Rules on events or `up` are per server: keep one copy.
+#   * Pool size: `CasPoolMemberMissing` uses 3. Set it to the number of writable servers in the pool.
 #   * Selectors: add `chi="..."` or `namespace="..."` to the selectors if several installations share one Prometheus.
 #   * `runbook_url`: docs paths from the repository root. Replace them with your docs URL.
 #   * Thresholds assume a 15 s scrape interval, the default 60 s GC interval (`cas_gc_interval_sec`)
@@ -122,7 +123,7 @@ groups:
           severity: ticket
         annotations:
           summary: "CAS GC is stopped on this server"
-          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC: measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASPoolBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
           runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
       - alert: CasGcStoppedEverywhere
         expr: min(chi_clickhouse_metric_CASGCIsStopped_cas) == 1
@@ -131,7 +132,7 @@ groups:
           severity: page
         annotations:
           summary: "CAS GC is stopped on every server"
-          description: "Every server reports GC stopped, so no garbage is collected anywhere. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
+          description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
           runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
       - alert: CasGcSuccessStale
         expr: min(chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas) > 120
@@ -179,6 +180,15 @@ groups:
         annotations:
           summary: "The exporter cannot read metrics from {{ $labels.hostname }}"
           description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
+      - alert: CasPoolMemberMissing
+        expr: min(chi_clickhouse_metric_CASPoolServerRootsLive_cas and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas)))) < 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fewer than 3 live CAS pool members"
+          description: "The newest GC statistics count fewer than 3 live server roots: a server of the pool lost its lease or stopped. Change 3 to your pool size, writable members only. It stays on after SYSTEM CAS DROP POOL MEMBER, until the pool size or this rule changes. First check: SELECT * FROM system.cas_pool_members."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
       - alert: CasMountsFencedByGC
         expr: sum(increase(chi_clickhouse_event_CASMountsFencedByGC[5m])) > 0

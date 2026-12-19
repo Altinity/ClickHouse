@@ -935,7 +935,7 @@ void runSlowWalkSightingScenario(SightingCall sighting_call)
     }
     else
     {
-        const RebuildReport rebuilt = gc.rebuildBaseline(/*force*/ true);
+        const RebuildReport rebuilt = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
         ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
     }
     ASSERT_EQ(backend->watched_reads.load(), 1u);
@@ -991,7 +991,7 @@ void runLongerDeclaredLeaseScenario(SightingCall early_call)
     if (early_call == SightingCall::Round)
         EXPECT_EQ(gc.runRegularRound().fence_outs, 0u);
     else
-        ASSERT_TRUE(gc.rebuildBaseline(/*force*/ true).performed);
+        ASSERT_TRUE(gc.runRebuildRound(/*force*/ true, {}, nullptr, {}).performed);
     EXPECT_FALSE(holder_fenced()) << "fenced after the observer's own lease while the declared lease still ran";
 
     store->renewWatermarkOnce();

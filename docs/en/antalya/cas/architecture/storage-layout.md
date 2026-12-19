@@ -42,6 +42,7 @@ namespace's shape and never interprets its contents.
 | `gc/hb` | GC leader heartbeat | `cas_gc_hb` | GC |
 | `gc/maintenance_state` | leak-only namespace-janitor cursor | `cas_gc_maintenance_state` | future janitor |
 | `gc/gen/<gen>/attempt/<att>/fold_seal` | fold seal (deterministic) | `cas_fold_seal` | GC |
+| `gc/gen/<gen>/attempt/<att>/fold_stats.zst` | advisory pool statistics of the fold | `cas_fold_stats` | GC |
 | `gc/gen/<gen>/attempt/<att>/blob_target/<shard>/<seq>` | GC source-edge run segment | `cas_run` | GC |
 | `gc/gen/<gen>/attempt/<att>/outcomes/<round>/<shard>.zst` | GC outcome log | `cas_gc_outcomes` | GC |
 | `gc/server-roots/<server_root_id>/owner` | server-root owner singleton | `cas_owner` | mount |
@@ -111,6 +112,7 @@ Condensed from the authoritative traits table in `CasFormat.cpp` (`TRAITS`, asse
 | `cas_gc_state` | `Control` | never |
 | `cas_gc_hb` | `Control` | never |
 | `cas_gc_outcomes` | `Control` | always (`.zst`) |
+| `cas_fold_stats` | `Control` | always (`.zst`) |
 | `cas_gc_maintenance_state` | `Control` | never |
 | `cas_blob_intent` | `Control` | pinned raw |
 | `cas_owner` | `Control` | never |

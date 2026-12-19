@@ -154,8 +154,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       too_few_changes_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
-     "rawQuery": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       too_few_changes_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
+     "query": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time, leader_server_root_id,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       too_few_changes_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
+     "rawQuery": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time, leader_server_root_id,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       too_few_changes_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -467,7 +467,7 @@
   {
    "type": "timeseries",
    "title": "Round length by kind and outcome (s)",
-   "description": "Longest leader round per interval, split by trigger (Scheduled, Manual) and outcome. Followers that are not leader (NotLeader) are left out.",
+   "description": "Longest leader round per interval, split by trigger (Scheduled, Manual, Rebuild) and outcome. Followers that are not leader (NotLeader) are left out.",
    "targets": [
     {
      "refId": "A",
@@ -1193,8 +1193,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT phase, count() AS runs, multiIf(\n    phase = 'CheckMountLeases', 'mounts', phase = 'PlanFold', 'listed keys', phase = 'ReadRefChanges', 'ref logs',\n    phase = 'ListDeletionIntents', 'intent keys', phase = 'ReduceBlobReferences', 'delete decisions',\n    phase = 'DeleteScheduledBlobs', 'delete jobs', phase = 'DeleteRemovedPartManifests', 'manifests', phase = 'DeleteOrphanManifests', 'listed manifests',\n    phase = 'DeleteRemovedNamespaceObjects', 'listed objects', phase = 'DeleteFoldedRefObjects', 'ref objects', phase = 'WriteFoldSeal', 'seal', '') AS unit, sum(multiIf(\n    phase = 'CheckMountLeases', phase_metrics['mounts_live'] + phase_metrics['mounts_released'] + phase_metrics['mounts_already_fenced'],\n    phase = 'PlanFold', phase_metrics['ref_keys_listed'],\n    phase = 'ReadRefChanges', phase_metrics['ref_logs_applied'],\n    phase = 'ListDeletionIntents', phase_metrics['intent_keys_listed'],\n    phase = 'ReduceBlobReferences', phase_metrics['blob_deletes_decided'],\n    phase = 'DeleteScheduledBlobs', phase_metrics['blob_delete_jobs_scheduled'],\n    phase = 'DeleteRemovedPartManifests', phase_metrics['manifest_deletes_attempted'],\n    phase = 'DeleteOrphanManifests', phase_metrics['manifest_keys_listed'],\n    phase = 'DeleteRemovedNamespaceObjects', phase_metrics['removed_namespace_objects_listed'],\n    phase = 'DeleteFoldedRefObjects', phase_metrics['ref_objects_planned'],\n    phase = 'WriteFoldSeal', 1,\n    0)) AS items,\n       round(sum(duration_microseconds) / 1e3) AS total_ms,\n       round(total_ms / nullIf(items, 0), 3) AS ms_per_item,\n       sum(ProfileEvents['S3ReadRequestsCount'] + ProfileEvents['S3WriteRequestsCount']) AS s3_requests,\n       round(s3_requests / nullIf(items, 0), 3) AS requests_per_item,\n       round(sum(ProfileEvents['S3ReadMicroseconds'] + ProfileEvents['S3WriteMicroseconds']) / 1e3) AS store_ms_summed,\n       round(sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']) / 1e3) AS cpu_ms_summed\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND status = 'Ok' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase ORDER BY total_ms DESC",
-     "rawQuery": "SELECT phase, count() AS runs, multiIf(\n    phase = 'CheckMountLeases', 'mounts', phase = 'PlanFold', 'listed keys', phase = 'ReadRefChanges', 'ref logs',\n    phase = 'ListDeletionIntents', 'intent keys', phase = 'ReduceBlobReferences', 'delete decisions',\n    phase = 'DeleteScheduledBlobs', 'delete jobs', phase = 'DeleteRemovedPartManifests', 'manifests', phase = 'DeleteOrphanManifests', 'listed manifests',\n    phase = 'DeleteRemovedNamespaceObjects', 'listed objects', phase = 'DeleteFoldedRefObjects', 'ref objects', phase = 'WriteFoldSeal', 'seal', '') AS unit, sum(multiIf(\n    phase = 'CheckMountLeases', phase_metrics['mounts_live'] + phase_metrics['mounts_released'] + phase_metrics['mounts_already_fenced'],\n    phase = 'PlanFold', phase_metrics['ref_keys_listed'],\n    phase = 'ReadRefChanges', phase_metrics['ref_logs_applied'],\n    phase = 'ListDeletionIntents', phase_metrics['intent_keys_listed'],\n    phase = 'ReduceBlobReferences', phase_metrics['blob_deletes_decided'],\n    phase = 'DeleteScheduledBlobs', phase_metrics['blob_delete_jobs_scheduled'],\n    phase = 'DeleteRemovedPartManifests', phase_metrics['manifest_deletes_attempted'],\n    phase = 'DeleteOrphanManifests', phase_metrics['manifest_keys_listed'],\n    phase = 'DeleteRemovedNamespaceObjects', phase_metrics['removed_namespace_objects_listed'],\n    phase = 'DeleteFoldedRefObjects', phase_metrics['ref_objects_planned'],\n    phase = 'WriteFoldSeal', 1,\n    0)) AS items,\n       round(sum(duration_microseconds) / 1e3) AS total_ms,\n       round(total_ms / nullIf(items, 0), 3) AS ms_per_item,\n       sum(ProfileEvents['S3ReadRequestsCount'] + ProfileEvents['S3WriteRequestsCount']) AS s3_requests,\n       round(s3_requests / nullIf(items, 0), 3) AS requests_per_item,\n       round(sum(ProfileEvents['S3ReadMicroseconds'] + ProfileEvents['S3WriteMicroseconds']) / 1e3) AS store_ms_summed,\n       round(sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']) / 1e3) AS cpu_ms_summed\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND status = 'Ok' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase ORDER BY total_ms DESC",
+     "query": "SELECT phase, count() AS runs, multiIf(\n    phase = 'CheckMountLeases', 'mounts', phase = 'PlanFold', 'listed keys', phase = 'ReadRefChanges', 'ref logs',\n    phase = 'ListDeletionIntents', 'intent keys', phase = 'ReduceBlobReferences', 'delete decisions',\n    phase = 'DeleteScheduledBlobs', 'delete jobs', phase = 'DeleteRemovedPartManifests', 'manifests', phase = 'DeleteOrphanManifests', 'listed manifests',\n    phase = 'DeleteRemovedNamespaceObjects', 'listed objects', phase = 'DeleteFoldedRefObjects', 'ref objects', phase = 'WriteFoldSeal', 'seal', phase = 'WritePoolStatistics', 'statistics', '') AS unit, sum(multiIf(\n    phase = 'CheckMountLeases', phase_metrics['mounts_live'] + phase_metrics['mounts_released'] + phase_metrics['mounts_already_fenced'],\n    phase = 'PlanFold', phase_metrics['ref_keys_listed'],\n    phase = 'ReadRefChanges', phase_metrics['ref_logs_applied'],\n    phase = 'ListDeletionIntents', phase_metrics['intent_keys_listed'],\n    phase = 'ReduceBlobReferences', phase_metrics['blob_deletes_decided'],\n    phase = 'DeleteScheduledBlobs', phase_metrics['blob_delete_jobs_scheduled'],\n    phase = 'DeleteRemovedPartManifests', phase_metrics['manifest_deletes_attempted'],\n    phase = 'DeleteOrphanManifests', phase_metrics['manifest_keys_listed'],\n    phase = 'DeleteRemovedNamespaceObjects', phase_metrics['removed_namespace_objects_listed'],\n    phase = 'DeleteFoldedRefObjects', phase_metrics['ref_objects_planned'],\n    phase = 'WriteFoldSeal', 1,\n    phase = 'WritePoolStatistics', 1,\n    0)) AS items,\n       round(sum(duration_microseconds) / 1e3) AS total_ms,\n       round(total_ms / nullIf(items, 0), 3) AS ms_per_item,\n       sum(ProfileEvents['S3ReadRequestsCount'] + ProfileEvents['S3WriteRequestsCount']) AS s3_requests,\n       round(s3_requests / nullIf(items, 0), 3) AS requests_per_item,\n       round(sum(ProfileEvents['S3ReadMicroseconds'] + ProfileEvents['S3WriteMicroseconds']) / 1e3) AS store_ms_summed,\n       round(sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']) / 1e3) AS cpu_ms_summed\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND status = 'Ok' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase ORDER BY total_ms DESC",
+     "rawQuery": "SELECT phase, count() AS runs, multiIf(\n    phase = 'CheckMountLeases', 'mounts', phase = 'PlanFold', 'listed keys', phase = 'ReadRefChanges', 'ref logs',\n    phase = 'ListDeletionIntents', 'intent keys', phase = 'ReduceBlobReferences', 'delete decisions',\n    phase = 'DeleteScheduledBlobs', 'delete jobs', phase = 'DeleteRemovedPartManifests', 'manifests', phase = 'DeleteOrphanManifests', 'listed manifests',\n    phase = 'DeleteRemovedNamespaceObjects', 'listed objects', phase = 'DeleteFoldedRefObjects', 'ref objects', phase = 'WriteFoldSeal', 'seal', phase = 'WritePoolStatistics', 'statistics', '') AS unit, sum(multiIf(\n    phase = 'CheckMountLeases', phase_metrics['mounts_live'] + phase_metrics['mounts_released'] + phase_metrics['mounts_already_fenced'],\n    phase = 'PlanFold', phase_metrics['ref_keys_listed'],\n    phase = 'ReadRefChanges', phase_metrics['ref_logs_applied'],\n    phase = 'ListDeletionIntents', phase_metrics['intent_keys_listed'],\n    phase = 'ReduceBlobReferences', phase_metrics['blob_deletes_decided'],\n    phase = 'DeleteScheduledBlobs', phase_metrics['blob_delete_jobs_scheduled'],\n    phase = 'DeleteRemovedPartManifests', phase_metrics['manifest_deletes_attempted'],\n    phase = 'DeleteOrphanManifests', phase_metrics['manifest_keys_listed'],\n    phase = 'DeleteRemovedNamespaceObjects', phase_metrics['removed_namespace_objects_listed'],\n    phase = 'DeleteFoldedRefObjects', phase_metrics['ref_objects_planned'],\n    phase = 'WriteFoldSeal', 1,\n    phase = 'WritePoolStatistics', 1,\n    0)) AS items,\n       round(sum(duration_microseconds) / 1e3) AS total_ms,\n       round(total_ms / nullIf(items, 0), 3) AS ms_per_item,\n       sum(ProfileEvents['S3ReadRequestsCount'] + ProfileEvents['S3WriteRequestsCount']) AS s3_requests,\n       round(s3_requests / nullIf(items, 0), 3) AS requests_per_item,\n       round(sum(ProfileEvents['S3ReadMicroseconds'] + ProfileEvents['S3WriteMicroseconds']) / 1e3) AS store_ms_summed,\n       round(sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']) / 1e3) AS cpu_ms_summed\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND status = 'Ok' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase ORDER BY total_ms DESC",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1544,6 +1544,172 @@
   },
   {
    "type": "timeseries",
+   "title": "Garbage bytes (condemned, stored)",
+   "description": "Stored bytes (header included) of blobs in the deletion pipeline.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 21,
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 76
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Blobs: referenced and condemned",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemned_'))\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemned_'))\nGROUP BY t, series\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 22,
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 76
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
    "title": "GC safety counters per second (all zero when healthy)",
    "description": "All should be zero on a healthy pool (see monitoring: Key metrics).",
    "targets": [
@@ -1639,14 +1805,406 @@
    "id": 24
   },
   {
-   "type": "timeseries",
-   "title": "Fold seal bytes written per interval",
-   "description": "Bytes of the fold seals GC wrote in each interval: the size of GC's own state.",
+   "type": "table",
+   "title": "Pool inventory (latest GC statistics)",
+   "description": "NULL/absent counts are unknown, never zero (the payload and manifest sums stay unknown until a rebuild after an upgrade). dedup_by_count = references per referenced blob. Tables by state, server roots live and fenced, ref-log objects, blobs referenced, references, condemned blobs and bytes. Absent counts mean unknown, not zero.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, sumIf(phase_metrics['seal_bytes'], phase = 'WriteFoldSeal') AS fold_seal_bytes\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND $timeFilter\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, sumIf(phase_metrics['seal_bytes'], phase = 'WriteFoldSeal') AS fold_seal_bytes\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND $timeFilter\nGROUP BY t ORDER BY t",
+     "query": "SELECT disk_name,\n       argMax(namespaces_live, statistics_generation) AS ns_live,\n       argMax(namespaces_creating, statistics_generation) AS ns_creating,\n       argMax(namespaces_removing, statistics_generation) AS ns_removing,\n       argMax(namespaces_stuck_removing, statistics_generation) AS ns_stuck_removing,\n       argMax(namespaces_held, statistics_generation) AS ns_held,\n       argMax(server_roots_live, statistics_generation) AS roots_live,\n       argMax(server_roots_fenced, statistics_generation) AS roots_fenced,\n       argMax(ref_log_objects, statistics_generation) AS ref_log_objects,\n       argMax(blobs_referenced, statistics_generation) AS blobs_referenced,\n       argMax(blob_references, statistics_generation) AS blob_references,\n       round(blob_references / nullIf(blobs_referenced, 0), 3) AS dedup_by_count,\n       argMax(blobs_condemned, statistics_generation) AS blobs_condemned,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS condemned_bytes,\n       max(statistics_generation) AS generation,\n       dateDiff('second', max(statistics_time), now()) AS stats_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
+     "rawQuery": "SELECT disk_name,\n       argMax(namespaces_live, statistics_generation) AS ns_live,\n       argMax(namespaces_creating, statistics_generation) AS ns_creating,\n       argMax(namespaces_removing, statistics_generation) AS ns_removing,\n       argMax(namespaces_stuck_removing, statistics_generation) AS ns_stuck_removing,\n       argMax(namespaces_held, statistics_generation) AS ns_held,\n       argMax(server_roots_live, statistics_generation) AS roots_live,\n       argMax(server_roots_fenced, statistics_generation) AS roots_fenced,\n       argMax(ref_log_objects, statistics_generation) AS ref_log_objects,\n       argMax(blobs_referenced, statistics_generation) AS blobs_referenced,\n       argMax(blob_references, statistics_generation) AS blob_references,\n       round(blob_references / nullIf(blobs_referenced, 0), 3) AS dedup_by_count,\n       argMax(blobs_condemned, statistics_generation) AS blobs_condemned,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS condemned_bytes,\n       max(statistics_generation) AS generation,\n       dateDiff('second', max(statistics_time), now()) AS stats_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "condemned_bytes"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stats_age_s"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "s"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ns_stuck_removing"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "green",
+           "value": null
+          },
+          {
+           "color": "red",
+           "value": 1
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ns_held"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "green",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 1
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 25,
+   "gridPos": {
+    "h": 5,
+    "w": 24,
+    "x": 0,
+    "y": 85
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Tables by state over time",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolNamespacesLive_') OR startsWith(metric, 'CASPoolNamespacesCreating_') OR startsWith(metric, 'CASPoolNamespacesRemoving_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolNamespacesHeld_'))\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 8, position(metric, '_') - 8)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolNamespacesLive_') OR startsWith(metric, 'CASPoolNamespacesCreating_') OR startsWith(metric, 'CASPoolNamespacesRemoving_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolNamespacesHeld_'))\nGROUP BY t, series\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 26,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 90
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Ref-log objects, held and stuck tables, fenced roots",
+   "description": "Metric names carry the disk suffix. CASPoolRefLogObjects growing without bound means the ref log is not being cleaned (checkpoint or fold stuck).",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, replaceOne(metric, 'CASPool', '') AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host)\n  AND substring(metric, position(metric, '_') + 1) IN ($disk)\n  AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_'))\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, replaceOne(metric, 'CASPool', '') AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host)\n  AND substring(metric, position(metric, '_') + 1) IN ($disk)\n  AND (startsWith(metric, 'CASPoolRefLogObjects_') OR startsWith(metric, 'CASPoolNamespacesHeld_') OR startsWith(metric, 'CASPoolNamespacesStuckRemoving_') OR startsWith(metric, 'CASPoolServerRootsFenced_'))\nGROUP BY t, series\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 27,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 90
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Dedup: references per blob",
+   "description": "By count, not bytes. Bytes after dedup come from SYSTEM CAS FSCK (blobs_reachable_stored_bytes, blob_references_payload_bytes).",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n       maxIf(value, startsWith(metric, 'CASPoolBlobReferences_')) / nullIf(maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_')), 0) AS dedup_by_count\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobReferences_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\nGROUP BY t, disk\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n       maxIf(value, startsWith(metric, 'CASPoolBlobReferences_')) / nullIf(maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_')), 0) AS dedup_by_count\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobReferences_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\nGROUP BY t, disk\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 28,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 90
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "GC state written per round (bytes)",
+   "description": "Size of the fold seal and of the pool statistics that GC wrote, per interval. This is the size of GC's own state written each round.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, sumIf(phase_metrics['seal_bytes'], phase = 'WriteFoldSeal') AS fold_seal_bytes,\n       sumIf(phase_metrics['statistics_bytes'], phase = 'WritePoolStatistics') AS statistics_bytes\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND $timeFilter\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, sumIf(phase_metrics['seal_bytes'], phase = 'WriteFoldSeal') AS fold_seal_bytes,\n       sumIf(phase_metrics['statistics_bytes'], phase = 'WritePoolStatistics') AS statistics_bytes\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND $timeFilter\nGROUP BY t ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -1858,13 +2416,13 @@
   },
   {
    "type": "timeseries",
-   "title": "Fsck listed bytes",
-   "description": "CASFsckBlobsListedStoredBytes (bytes) exists only on the server that ran fsck.",
+   "title": "Statistics age and fsck listed bytes",
+   "description": "CASFsckBlobsListedStoredBytes (bytes) exists only on the server that ran fsck. With CASPoolBlobsCondemnedStoredBytes it gives an approximate garbage share.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 4, position(metric, '_') - 4)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 4, position(metric, '_') - 4)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
+     "query": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 4, position(metric, '_') - 4)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolStatisticsAgeSeconds_') OR startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, concat(substring(metric, position(metric, '_') + 1), ' ', substring(metric, 4, position(metric, '_') - 4)) AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolStatisticsAgeSeconds_') OR startsWith(metric, 'CASFsckBlobsListedStoredBytes_'))\nGROUP BY t, series\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
