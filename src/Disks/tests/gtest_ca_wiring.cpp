@@ -31,6 +31,7 @@
 #include <base/scope_guard.h>
 #include <algorithm>
 #include <fstream>
+#include <atomic>
 #include <mutex>
 #include <set>
 
@@ -366,6 +367,7 @@ namespace DB::ContentAddressedSetting
 {
     extern const ContentAddressedSettingsString staging_backend;
     extern const ContentAddressedSettingsUInt64 mount_lease_ttl_ms;
+    extern const ContentAddressedSettingsBool gc_enabled;
 }
 
 namespace
@@ -2381,6 +2383,12 @@ TEST(CASWiringReadOnly, ObserveOnlyOpenReadsButRejectsWrites)
     ro->startup();   /// must NOT throw: read-only mounts cannot enter staged publication
 
     EXPECT_TRUE(ro->isReadOnly());
+    /// The manual GC seam refuses at the same gate as `SYSTEM CAS GC RUN`, before any round row.
+    std::atomic<size_t> ro_gc_rows{0};
+    ro->setGcRoundRowHookForTest([&](const DB::Cas::GcRoundLogRecord &) { ++ro_gc_rows; });
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, "GC round is rejected",
+        [&] { ro->runOneGcRoundForTest(); });
+    EXPECT_EQ(ro_gc_rows.load(), 0u);
     /// Reads work:
     EXPECT_TRUE(ro->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin"));
     EXPECT_EQ(ro->getFileSize("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin"), 8u);
@@ -2655,6 +2663,40 @@ TEST(CASWiringPublicationTemp, ARegularFileNamedTmpFailsThePublicationAndStaysAs
     ASSERT_TRUE(std::filesystem::is_regular_file(temp_file));
     std::ifstream in(temp_file);
     EXPECT_EQ(String(std::istreambuf_iterator<char>(in), {}), "leftover");
+}
+
+TEST(CASWiringGc, ManualRoundRefusesWhenDisabled)
+{
+    std::atomic<size_t> rows{0};
+    auto settings = DB::Cas::tests::makeSettingsForTest(
+        "test", std::filesystem::temp_directory_path() / "ca_wiring_gc_disabled_scratch");
+    settings[DB::ContentAddressedSetting::gc_enabled] = false;
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
+        DB::Cas::tests::makeLocalObjectStorageForTest(), "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    storage->setGcRoundRowHookForTest([&](const DB::Cas::GcRoundLogRecord &) { ++rows; });
+
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::BAD_ARGUMENTS, "not enabled",
+        [&] { storage->runOneGcRoundForTest(); });
+    EXPECT_EQ(rows.load(), 0u);
+}
+
+TEST(CASWiringGc, ManualRoundRunsWhenEnabled)
+{
+    std::atomic<size_t> led_manual_finishes{0};
+    auto storage = openWiringStorage();
+    storage->setGcRoundRowHookForTest([&](const DB::Cas::GcRoundLogRecord & row)
+    {
+        using Rec = DB::Cas::GcRoundLogRecord;
+        if (row.event_type == Rec::EventType::RoundFinish && row.trigger == Rec::Trigger::Manual
+            && (row.status == Rec::Status::Ok || row.status == Rec::Status::TooFewChanges))
+            ++led_manual_finishes;
+    });
+
+    storage->runOneGcRoundForTest();
+    /// A `RoundStart` row is emitted before the lease is tried, so only a `RoundFinish` row that is neither
+    /// `NotLeader` nor a failure shows the round ran.
+    EXPECT_EQ(led_manual_finishes.load(), 1u);
 }
 
 TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)

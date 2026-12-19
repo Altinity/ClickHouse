@@ -212,6 +212,7 @@ public:
 
     /// Runs one synchronous GC round for tests and diagnostics. If the scheduler is not running,
     /// this lazily creates one so repeated calls retain the same lease-observation history.
+    /// Applies the same gates as `runGarbageCollectionRoundNow`.
     void runOneGcRoundForTest();
 
     /// Test-only shared-ownership snapshot of the pool, including during teardown tests that must
@@ -230,8 +231,8 @@ public:
         const ObjectStoragePtr & object_storage, uint64_t cas_attempt_timeout_ms);
 
     /// Runs one synchronous GC round on the caller's thread and emits Start and Finish rows to
-    /// `system.cas_gc_log`. Throws `BAD_ARGUMENTS` when GC is disabled
-    /// by read-only mode or configuration.
+    /// `system.cas_gc_log`. Throws `READONLY` on a read-only mount and
+    /// `BAD_ARGUMENTS` when GC is disabled by configuration.
     Cas::RoundReport runGarbageCollectionRoundNow();
 
     /// Coalesce an administrative liveness hint into the existing periodic GC worker. If this disk has

@@ -372,51 +372,7 @@ ContentAddressedMetadataStorage * ContentAddressedMetadataStorage::tryFromOwning
 
 void ContentAddressedMetadataStorage::runOneGcRoundForTest()
 {
-    /// Admin class (rev.7 spec §1): refuse on a transient / IdentityLost / Vanished pool (a terminal disk
-    /// throws the typed Vanished [D5] refusal; an uncertain one throws 668) before touching the scheduler.
-    /// The later `!cas_store` re-check under `gc_scheduler_mutex` still guards the not-mounted race.
-    checkOpAdmitted(CasOpClass::Admin);
-    /// The pacing scheduler must be STABLE across calls: the lease's observation-window steal
-    /// protocol compares consecutive observations of the SAME observer (gc_id), so an ad-hoc
-    /// scheduler per call would acquire the lease on the first call and then back off forever
-    /// ("incumbent alive" - its own previous incarnation). Recreating the scheduler for every call
-    /// would therefore make every round after the first a silent no-op.
-    /// Hold gc_scheduler_mutex for the whole round: a concurrent `shutdown` waits for the round to
-    /// finish because clean GC completion takes priority over fast shutdown. pointer_mutex (a
-    /// separate, briefly-held mutex) only guards the scheduler snapshot/creation below, so
-    /// gcHealth/store/partAccess never block behind this round.
-    /// Test-only seam (inert in production): lets a test interleave a concurrent FORGET into the window
-    /// between the pre-lock admission check above and the lock acquisition below -- the exact I-1 TOCTOU.
-    if (gc_verb_admit_window_hook_for_test)
-        gc_verb_admit_window_hook_for_test();
-    std::lock_guard round_lock(gc_scheduler_mutex);
-    /// Re-run the admission gate UNDER `gc_scheduler_mutex` (mirroring `gcStart`'s lock-then-gate): the
-    /// pre-lock check above is only a fast-fail. A round admitted while `Live` can block on this mutex behind
-    /// a concurrent FORGET (which holds it for its whole teardown); once FORGET settles the pool `Vanished`,
-    /// this re-check throws the typed [D5] refusal instead of resurrecting a scheduler on a decommissioned
-    /// pool. `checkOpAdmitted` takes only the brief `pointer_mutex` -- lock order gc_scheduler -> pointer.
-    checkOpAdmitted(CasOpClass::Admin);
-    if (shutdown_called)
-        throw Exception(ErrorCodes::LOGICAL_ERROR,
-            "Cannot run garbage collection after ContentAddressedMetadataStorage shutdown has begun");
-    std::shared_ptr<Cas::CasGcScheduler> snapshot;
-    {
-        std::lock_guard ptr_lock(pointer_mutex);
-        if (!gc_scheduler)
-        {
-            /// `checkOpAdmitted(Admin)` above already fails loud on a null pool; this is the defensive
-            /// re-check for a concurrent `shutdown` reset between the two `pointer_mutex` acquisitions.
-            /// Surface the same `INVALID_STATE` refusal `poolAccess()` gives, never `LOGICAL_ERROR`
-            /// (which would abort under debug/ASan builds).
-            if (!cas_store)
-                throwStorageNotStarted();
-            gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
-                cas_store, gc_interval, fmt::format("{}::ContentAddressedGC", storage_path_full),
-                disk_name, makeGcRoundLogger(), gcSchedulerGlobalContext(context, storage_path_full));
-        }
-        snapshot = gc_scheduler;
-    }
-    snapshot->runOneRoundNow();
+    static_cast<void>(runGarbageCollectionRoundNow());
 }
 
 void ContentAddressedMetadataStorage::requestGcRoundSoon()
@@ -665,8 +621,8 @@ Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
     /// Admin class (rev.7 spec §1): refuse on a transient / IdentityLost / Vanished pool before touching
     /// the scheduler -- `SYSTEM CAS GC RUN` reaches here directly.
     checkOpAdmitted(CasOpClass::Admin);
-    /// Mirror runOneGcRoundForTest: a STABLE scheduler instance across calls (the lease's
-    /// observation-window steal protocol compares consecutive observations of the same gc_id).
+    /// A STABLE scheduler instance across calls: the lease's observation-window steal protocol compares
+    /// consecutive observations of the same gc_id, so a scheduler per call would back off forever.
     /// Hold gc_scheduler_mutex for the whole round: a concurrent `shutdown` waits for the round to
     /// finish because clean GC completion takes priority over fast shutdown. pointer_mutex only
     /// guards the scheduler snapshot/creation below, so gcHealth/store/partAccess never block behind
@@ -690,9 +646,9 @@ Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
         std::lock_guard ptr_lock(pointer_mutex);
         if (!gc_scheduler)
         {
-            /// Same reasoning as `runOneGcRoundForTest` above: `checkOpAdmitted(Admin)` already failed
-            /// loud on a null pool, so this is the defensive re-check for a concurrent `shutdown` reset
-            /// -- a normal `INVALID_STATE` refusal, never a `LOGICAL_ERROR` abort.
+            /// `checkOpAdmitted(Admin)` already failed loud on a null pool, so this is the defensive
+            /// re-check for a concurrent `shutdown` reset -- a normal `INVALID_STATE` refusal, never a
+            /// `LOGICAL_ERROR` abort.
             if (!cas_store)
                 throwStorageNotStarted();
             gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
