@@ -22,6 +22,9 @@ struct ExpectedAnswers
     bool missing_key = false;
     /// A 412 `PreconditionFailed` to a write, for the condition the write itself sends.
     bool precondition_failed = false;
+    /// A 409 `ConditionalRequestConflict` to a write, for the condition the write itself sends: another write to the
+    /// same key was in flight.
+    bool conflict = false;
 };
 
 /// True when the parsed `error` is one of the `expected` answers: the status and the parsed `<Code>` name must both
@@ -35,6 +38,8 @@ bool isExpectedAnswer(const ExpectedAnswers & expected, const Aws::Client::AWSEr
             return expected.missing_key && error.GetExceptionName() == "NoSuchKey";
         case Aws::Http::HttpResponseCode::PRECONDITION_FAILED:
             return expected.precondition_failed && error.GetExceptionName() == "PreconditionFailed";
+        case Aws::Http::HttpResponseCode::CONFLICT:
+            return expected.conflict && error.GetExceptionName() == "ConditionalRequestConflict";
         default:
             return false;
     }

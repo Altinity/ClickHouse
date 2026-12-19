@@ -22,6 +22,7 @@
 
 #include <Poco/Exception.h>
 #include <Poco/NullStream.h>
+#include <Poco/StreamChannel.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/Timespan.h>
 #include <Poco/Net/HTTPRequestHandler.h>
@@ -68,6 +69,11 @@ namespace CurrentMetrics
     extern const Metric LocalThread;
     extern const Metric LocalThreadActive;
     extern const Metric LocalThreadScheduled;
+}
+
+namespace CurrentMetrics
+{
+    extern const Metric DiskS3NoSuchKeyErrors;
 }
 
 namespace ProfileEvents
@@ -2838,5 +2844,152 @@ TEST(S3ExpectedAnswers, ConstructNotCountedCountsAnExceptionFromTheFactory)
     EXPECT_EQ(errorCount(DB::ErrorCodes::BAD_ARGUMENTS) - bad_arguments_before, 1u);
     EXPECT_EQ(errorCount(DB::ErrorCodes::S3_ERROR) - s3_error_before, 0u);
 }
+
+namespace
+{
+
+class ScopedAwsClientErrorLogCapture
+{
+public:
+    ScopedAwsClientErrorLogCapture()
+        : logger(getLogger("AWSClient"))
+        , channel(new Poco::StreamChannel(stream))
+        , old_channel(logger->getChannel(), /*shared=*/true)
+        , old_level(logger->getLevel())
+    {
+        logger->setChannel(channel.get());
+        logger->setLevel("error");
+    }
+
+    ~ScopedAwsClientErrorLogCapture()
+    {
+        logger->setChannel(old_channel);
+        logger->setLevel(old_level);
+    }
+
+    std::string captured() const { return stream.str(); }
+
+private:
+    LoggerPtr logger;
+    std::ostringstream stream;
+    Poco::AutoPtr<Poco::StreamChannel> channel;
+    Poco::AutoPtr<Poco::Channel> old_channel;
+    int old_level;
+};
+
+const std::string conflict_body
+    = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ConditionalRequestConflict</Code>"
+      "<Message>A conflicting operation occurred. If using PutObject you can retry the request.</Message></Error>";
+
+DB::S3::PutObjectRequest makeConditionalPut(DB::S3::ExpectedAnswers expected)
+{
+    auto request = makePut();
+    request.SetIfNoneMatch("*");
+    request.setExpectedAnswers(expected);
+    return request;
+}
+
+struct LoggedAnswer
+{
+    std::string log;
+    UInt64 request_write = 0;
+    UInt64 s3_error = 0;
+    Int64 no_such_key_gauge = 0;
+};
+
+LoggedAnswer sendConditionalPut(const ScriptedAnswer & answer, DB::S3::ExpectedAnswers expected, bool for_disk_s3)
+{
+    ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{answer});
+    auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0);
+
+    LoggedAnswer result;
+    const auto before = snapshotS3ErrorCounters();
+    ScopedAwsClientErrorLogCapture capture;
+    auto request = makeConditionalPut(expected);
+    const auto outcome = client->PutObject(request);
+    EXPECT_FALSE(outcome.IsSuccess());
+    const auto after = snapshotS3ErrorCounters();
+    result.log = capture.captured();
+    result.request_write = after.request_write - before.request_write;
+    result.s3_error = after.s3_error - before.s3_error;
+    return result;
+}
+
+LoggedAnswer sendGet(const ScriptedAnswer & answer, DB::S3::ExpectedAnswers expected, bool for_disk_s3)
+{
+    ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{answer});
+    auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0);
+
+    LoggedAnswer result;
+    const auto before = snapshotS3ErrorCounters();
+    const auto gauge_before = CurrentMetrics::get(CurrentMetrics::DiskS3NoSuchKeyErrors);
+    ScopedAwsClientErrorLogCapture capture;
+    auto request = makeGet(expected);
+    const auto outcome = client->GetObject(request);
+    EXPECT_FALSE(outcome.IsSuccess());
+    const auto after = snapshotS3ErrorCounters();
+    result.log = capture.captured();
+    result.request_write = after.request_write - before.request_write;
+    result.s3_error = after.s3_error - before.s3_error;
+    result.no_such_key_gauge = CurrentMetrics::get(CurrentMetrics::DiskS3NoSuchKeyErrors) - gauge_before;
+    return result;
+}
+
+}
+
+TEST(S3ExpectedAnswers, DeclaredConflictAnswered409IsNotARequestErrorAndWritesNoErrorLine)
+{
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        const auto result = sendConditionalPut({409, conflict_body, {}}, {.conflict = true}, for_disk_s3);
+        EXPECT_EQ(result.request_write, 0u);
+        EXPECT_EQ(result.s3_error, 0u);
+        EXPECT_EQ(result.log, "");
+    }
+}
+
+TEST(S3ExpectedAnswers, UndeclaredConflictAnswered409IsARequestErrorAndWritesAnErrorLine)
+{
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        const auto result = sendConditionalPut({409, conflict_body, {}}, {}, for_disk_s3);
+        EXPECT_EQ(result.request_write, 1u);
+        EXPECT_NE(result.log.find("Response status: 409"), std::string::npos) << result.log;
+    }
+}
+
+TEST(S3ExpectedAnswers, DeclaredConflictOnAnUnconditionalPutIsARequestErrorAndWritesAnErrorLine)
+{
+    ExpectedAnswersScriptServer server({{409, conflict_body, {}}});
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
+
+    const auto before = snapshotS3ErrorCounters();
+    ScopedAwsClientErrorLogCapture capture;
+    auto request = makePut();
+    request.setExpectedAnswers({.conflict = true});
+    EXPECT_FALSE(client->PutObject(request).IsSuccess());
+    const auto after = snapshotS3ErrorCounters();
+
+    EXPECT_EQ(after.request_write - before.request_write, 1u);
+    EXPECT_NE(capture.captured().find("Response status: 409"), std::string::npos) << capture.captured();
+}
+
+TEST(S3ExpectedAnswers, DeclaredMissingKeyAnswered404WritesNoErrorLineAndNoDiskGauge)
+{
+    const auto result = sendGet({404, no_such_key_document, {}}, {.missing_key = true}, /*for_disk_s3=*/true);
+    EXPECT_EQ(result.s3_error, 0u);
+    EXPECT_EQ(result.log, "");
+    EXPECT_EQ(result.no_such_key_gauge, 0);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredMissingKeyAnswered404WritesAnErrorLineAndCountsInTheDiskGauge)
+{
+    const auto result = sendGet({404, no_such_key_document, {}}, {}, /*for_disk_s3=*/true);
+    EXPECT_NE(result.log.find("Response status: 404"), std::string::npos) << result.log;
+    EXPECT_EQ(result.no_such_key_gauge, 1);
+}
+
 
 #endif

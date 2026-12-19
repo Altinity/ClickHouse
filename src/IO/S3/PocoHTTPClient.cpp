@@ -308,6 +308,12 @@ namespace
         return false;
     }
 
+    ExpectedAnswers getDeclaredAnswers(const Aws::Http::HttpRequest & request)
+    {
+        const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
+        return extended_request ? extended_request->getExpectedAnswers() : ExpectedAnswers{};
+    }
+
     bool isErrorCountedAfterParsing(const Aws::Http::HttpRequest & request)
     {
         const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
@@ -747,6 +753,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
             addMetric(request, S3MetricType::Microseconds, watch.elapsedMicroseconds());
 
             int status_code = static_cast<int>(poco_response.getStatus());
+            const auto declared_answers = getDeclaredAnswers(request);
 
             if (status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX)
             {
@@ -759,6 +766,10 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 /// (e.g. If-None-Match: *), not a genuine error.
                 LOG_INFO(log, "Response status: {}, {}", status_code, poco_response.getReason());
             }
+            else if (Poco::Net::HTTPResponse::HTTP_CONFLICT == status_code && declared_answers.conflict)
+            {
+                LOG_INFO(log, "Response status: {}, {}", status_code, poco_response.getReason());
+            }
             else if (isS3WrongSigningRegionBadRequest(status_code, poco_response))
             {
                 /// Wrong signing region: S3 returns 400 and `x-amz-bucket-region`; `getRegionForBucket` recovers.
@@ -768,7 +779,8 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     status_code,
                     poco_response.getReason());
             }
-            else if (Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code || !Expect404ResponseScope::is404Expected())
+            else if (Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code
+                     || !(Expect404ResponseScope::is404Expected() || declared_answers.missing_key))
             {
                 /// Error statuses are more important so we show them even if `enable_s3_requests_logging == false`.
                 LOG_ERROR(log, "Response status: {}, {}", status_code, poco_response.getReason());
