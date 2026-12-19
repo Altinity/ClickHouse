@@ -1,0 +1,12 @@
+-- annotation added to a partition source field
+2026-01-01 00:00:00.123	SimpleAggregateFunction(max, DateTime64(3, \'UTC\'))
+1
+0
+-- current schema rolled back to a lower schema
+k	Int32
+x	Int64
+y	Nullable(Int32)
+w	Nullable(Int32)
+-- annotated Tuple made optional
+t	Tuple(\n    x AggregateFunction(uniq, UInt64))
+5

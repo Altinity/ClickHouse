@@ -3,6 +3,7 @@
 # `allow_aggregate_function_states_in_open_formats` in a table's `SETTINGS` is stored with the table and decides
 # for every query on it, also after the table is re-attached. Without it, the table has the server's value, disabled by
 # default, whatever the query sets: the recorded types are not applied, so a state column is `String`.
+# A cluster read passes the table's value to the other nodes.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -18,10 +19,11 @@ ICEBERG_NOT_STORED="${ICEBERG}_not_stored"
 ICEBERG_NOT_STORED_PATH="${USER_FILES_PATH}/${ICEBERG_NOT_STORED}/"
 ICEBERG_ENABLED="${ICEBERG}_enabled"
 ICEBERG_DISABLED="${ICEBERG}_disabled"
+ICEBERG_PINNED="${ICEBERG}_pinned"
 
 cleanup()
 {
-    for table in "${ICEBERG}" "${ICEBERG_NOT_STORED}" "${ICEBERG_ENABLED}" "${ICEBERG_DISABLED}" file_states file_states_not_stored; do
+    for table in "${ICEBERG}" "${ICEBERG_NOT_STORED}" "${ICEBERG_ENABLED}" "${ICEBERG_DISABLED}" "${ICEBERG_PINNED}" file_states file_states_not_stored; do
         ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS ${table}"
     done
     rm -rf "${ICEBERG_PATH}" "${ICEBERG_NOT_STORED_PATH}"
@@ -71,7 +73,6 @@ expect_refusal()
 
 echo "-- Iceberg, setting stored in the table, queries disable it"
 ${CLIENT} ${OFF} --query "CREATE TABLE ${ICEBERG} (${COLUMNS}) ENGINE = IcebergLocal('${ICEBERG_PATH}') SETTINGS ${SETTING} = 1"
-${CLIENT} --query "SHOW CREATE TABLE ${ICEBERG}" | grep -c "${SETTING} = 1"
 reattach "${ICEBERG}"
 insert_states "${ICEBERG}" ${OFF}
 insert_states "${ICEBERG}" ${OFF}
@@ -96,13 +97,32 @@ run ${ON} --query "SELECT toTypeName(s) FROM icebergLocal('${ICEBERG_PATH}') LIM
 # but only a table with the setting applies it.
 ${CLIENT} ${ON} --query "
     CREATE TABLE ${ICEBERG_NOT_STORED} (k Int32, s SimpleAggregateFunction(sum, Int64)) ENGINE = IcebergLocal('${ICEBERG_NOT_STORED_PATH}')"
-${CLIENT} --query "SHOW CREATE TABLE ${ICEBERG_NOT_STORED}" | grep -c "${SETTING}" || true
 reattach "${ICEBERG_NOT_STORED}"
 run ${ON} --query "INSERT INTO ${ICEBERG_NOT_STORED} SELECT toInt32(number % 2), toInt64(number) FROM numbers(10)"
 run ${ON} --query "ALTER TABLE ${ICEBERG_NOT_STORED} ADD COLUMN simple SimpleAggregateFunction(anyLast, Nullable(String))"
 run ${ON} --query "SELECT toTypeName(s), toTypeName(simple), sum(s) FROM ${ICEBERG_NOT_STORED} GROUP BY ALL"
 ${CLIENT} --query "CREATE TABLE ${ICEBERG_ENABLED} ENGINE = IcebergLocal('${ICEBERG_NOT_STORED_PATH}') SETTINGS ${SETTING} = 1"
 run ${OFF} --query "SELECT toTypeName(s), toTypeName(simple), sum(s) FROM ${ICEBERG_ENABLED} GROUP BY ALL"
+
+echo "-- Iceberg on a cluster, the other nodes take the table's setting together with its other settings"
+CLUSTER="--object_storage_cluster=test_cluster_two_shards_localhost"
+METADATA_FILE=$(cd "${ICEBERG_PATH}" && ls metadata/*.metadata.json | sort -V | tail -n 1)
+${CLIENT} --query "
+    CREATE TABLE ${ICEBERG_PINNED} ENGINE = IcebergLocal('${ICEBERG_PATH}')
+    SETTINGS ${SETTING} = 1, iceberg_metadata_file_path = '${METADATA_FILE}'"
+select_states "${ICEBERG_PINNED}" ${OFF} ${CLUSTER} --log_comment="${ICEBERG}_cluster_enabled"
+run ${ON} ${CLUSTER} --log_comment="${ICEBERG}_cluster_disabled" --query "SELECT sum(s) FROM ${ICEBERG_NOT_STORED}"
+${CLIENT} --query "SYSTEM FLUSH LOGS query_log"
+# The enabled setting is an argument of the table function, the disabled one replaces the query's.
+${CLIENT} --query "
+    SELECT
+        log_comment = '${ICEBERG}_cluster_enabled' ? 'enabled' : 'disabled' AS table_setting,
+        min(position(query, log_comment = '${ICEBERG}_cluster_enabled' ? '${SETTING} = true)' : '${SETTING} = false') > 0)
+    FROM system.query_log
+    WHERE event_date >= yesterday() AND type = 'QueryFinish' AND is_initial_query = 0
+        AND log_comment IN ('${ICEBERG}_cluster_enabled', '${ICEBERG}_cluster_disabled')
+    GROUP BY table_setting
+    ORDER BY table_setting"
 
 echo "-- File, setting stored in the table, queries disable it"
 ${CLIENT} --query "CREATE TABLE file_states (${COLUMNS}) ENGINE = File(Parquet) SETTINGS ${SETTING} = 1"

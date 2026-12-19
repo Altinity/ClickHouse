@@ -77,12 +77,15 @@ ${CLICKHOUSE_CLIENT} ${STATES} --query "
 echo '-- a state pinned to a non-default version keeps that version'
 ${CLICKHOUSE_CLIENT} ${STATES} --query "
     INSERT INTO FUNCTION file('${VERSIONED}', Parquet)
-    SELECT CAST(sumMapState([number % 3], [toUInt32(number)]) AS AggregateFunction(0, sumMap, Array(UInt8), Array(UInt32))) AS m
+    SELECT
+        CAST(sumMapState([number % 3], [toUInt32(number)]) AS AggregateFunction(0, sumMap, Array(UInt8), Array(UInt32))) AS m,
+        [m] AS ma
     FROM numbers(100)
 "
 grep -ao 'AggregateFunction([0-9, ]*sumMap[^"]*' "${USER_FILES_PATH}/${VERSIONED}"
 ${CLICKHOUSE_CLIENT} ${STATES} --query "
-    SELECT sumMapMerge(m) = (SELECT sumMap([number % 3], [toUInt32(number)]) FROM numbers(100)) AS matches
+    WITH (SELECT sumMap([number % 3], [toUInt32(number)]) FROM numbers(100)) AS expected
+    SELECT sumMapMerge(m) = expected, sumMapMerge(ma[1]) = expected
     FROM file('${VERSIONED}', Parquet)
 "
 

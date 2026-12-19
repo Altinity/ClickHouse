@@ -791,7 +791,7 @@ RewriteResult rewriteBins(
             {
                 read_header = makeHeaderFromSchema(schema_processor, file_entry.schema_id);
                 column_mapper = is_parquet ? schema_processor.getColumnMapperById(file_entry.schema_id) : nullptr;
-                auto dag = schema_processor.getSchemaTransformationDagByIds(context, file_entry.schema_id, current_schema_id_int);
+                auto dag = schema_processor.getSchemaTransformationDagByIds(file_entry.schema_id, current_schema_id_int);
                 schema_transform = std::make_shared<ExpressionActions>(dag->clone());
             }
 

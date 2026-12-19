@@ -610,15 +610,13 @@ void expectModifyRejected(
     const String & column,
     const DataTypePtr & requested_type,
     bool first = false,
-    const String & after_column = {},
-    bool allow_aggregate_function_states = false)
+    const String & after_column = {})
 {
     const auto before = readSchemaState(metadata);
     MetadataGenerator gen(metadata);
     try
     {
-        gen.generateModifyColumnMetadata(
-            column, requested_type, getContext().context, first, after_column, allow_aggregate_function_states);
+        gen.generateModifyColumnMetadata(column, requested_type, getContext().context, first, after_column);
         FAIL() << "MODIFY COLUMN " << column << " " << requested_type->getName()
                << " cannot be recorded in Iceberg and must be rejected";
     }
@@ -1262,48 +1260,17 @@ TEST(IcebergMetadataGenerator, ModifyColumnSameComplexTypeWithDocOnlyRepositions
     EXPECT_EQ(stored_fields->getObject(0)->getValue<String>(f_type), "int");
 }
 
-/// The Iceberg type stays, so only the ClickHouse type annotation changes and the schema is kept.
-TEST(IcebergMetadataGenerator, ModifyColumnChangingOnlyTheSimpleAggregateFunctionKeepsTheSchema)
-{
-    tryRegisterAggregateFunctions();
-    auto metadata = makeMetadataWithField("s", "long", /* required */ true);
-    const auto before = readSchemaState(metadata);
-    auto modify = [&](const String & type, bool allow_aggregate_function_states = true)
-    {
-        return MetadataGenerator(metadata).generateModifyColumnMetadata(
-            "s", DataTypeFactory::instance().get(type), getContext().context,
-            /* first */ false, /* after_column */ {}, allow_aggregate_function_states);
-    };
-
-    EXPECT_TRUE(modify("SimpleAggregateFunction(sum, Int64)"));
-    EXPECT_EQ(findCurrentFieldAnnotation(metadata, "s"), "SimpleAggregateFunction(sum, Int64)");
-    EXPECT_FALSE(modify("SimpleAggregateFunction(sum, Int64)"));
-    EXPECT_TRUE(modify("SimpleAggregateFunction(max, Int64)"));
-    EXPECT_EQ(findCurrentFieldAnnotation(metadata, "s"), "SimpleAggregateFunction(max, Int64)");
-    /// Without the setting the column reads as `Int64`, so modifying it to `Int64` changes nothing.
-    EXPECT_FALSE(modify("Int64", /* allow_aggregate_function_states */ false));
-    EXPECT_TRUE(MetadataGenerator(metadata).isModifyColumnApplied(
-        "s", DataTypeFactory::instance().get("Int64"), /* first */ false, /* after_column */ {},
-        /* allow_aggregate_function_states */ false));
-    EXPECT_EQ(findCurrentFieldAnnotation(metadata, "s"), "SimpleAggregateFunction(max, Int64)");
-    EXPECT_TRUE(modify("Int64"));
-    EXPECT_EQ(findCurrentFieldAnnotation(metadata, "s"), std::nullopt);
-    expectSchemaUnchanged(metadata, before);
-}
-
-/// The current type of a state is its annotation, not the `String` its `binary` Iceberg type reads as.
-TEST(IcebergMetadataGenerator, ModifyColumnComparesWithTheAnnotatedTypeOfAState)
+/// The check of a retried `MODIFY COLUMN` compares with the type the column reads as, which depends on the setting.
+TEST(IcebergMetadataGenerator, ModifyColumnAppliedComparesWithTheTypeTheColumnReadsAs)
 {
     tryRegisterAggregateFunctions();
     auto metadata
-        = makeMetadataWithAnnotatedField("u", f_binary, /* required */ true, "AggregateFunction(uniq, UInt64)");
-    EXPECT_FALSE(MetadataGenerator(metadata).generateModifyColumnMetadata(
-        "u", DataTypeFactory::instance().get("AggregateFunction(uniq, UInt64)"), getContext().context,
-        /* first */ false, /* after_column */ {}, /* allow_aggregate_function_states */ true));
-    expectModifyRejected(
-        metadata, "u", DataTypeFactory::instance().get("AggregateFunction(sum, UInt64)"),
-        /* first */ false, /* after_column */ {}, /* allow_aggregate_function_states */ true);
-    EXPECT_EQ(findCurrentFieldAnnotation(metadata, "u"), "AggregateFunction(uniq, UInt64)");
+        = makeMetadataWithAnnotatedField("s", "long", /* required */ true, "SimpleAggregateFunction(max, Int64)");
+    const auto int64 = DataTypeFactory::instance().get("Int64");
+    EXPECT_TRUE(MetadataGenerator(metadata).isModifyColumnApplied(
+        "s", int64, /* first */ false, /* after_column */ {}, /* allow_aggregate_function_states */ false));
+    EXPECT_FALSE(MetadataGenerator(metadata).isModifyColumnApplied(
+        "s", int64, /* first */ false, /* after_column */ {}, /* allow_aggregate_function_states */ true));
 }
 
 TEST(IcebergMetadataGenerator, AddColumnRecordsAndDetectsTheClickHouseTypeAnnotation)

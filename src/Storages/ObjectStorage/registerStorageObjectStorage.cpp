@@ -1,5 +1,6 @@
 #include <Core/FormatFactorySettings.h>
 #include <Core/Settings.h>
+#include <Core/SettingsFields.h>
 #include <Databases/DataLake/ICatalog.h>
 #include <Databases/LoadingStrictnessLevel.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -43,6 +44,18 @@ namespace DataLakeStorageSetting
     extern const DataLakeStorageSettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
+/// A table has `allow_aggregate_function_states_in_open_formats` from its own `SETTINGS`, or the server's without one,
+/// and never the query's.
+[[maybe_unused]] static bool resolveTableAllowAggregateFunctionStates(const ASTStorage & storage_def)
+{
+    if (storage_def.settings)
+    {
+        if (const auto * value = storage_def.settings->changes.tryGet("allow_aggregate_function_states_in_open_formats"))
+            return SettingFieldBool(*value).value;
+    }
+    return Context::getGlobalContextInstance()->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats];
+}
+
 namespace
 {
 
@@ -82,8 +95,7 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
         format_settings = getFormatSettings(context);
     }
 
-    setTableAllowAggregateFunctionStates(
-        *format_settings, args.storage_def->settings ? &args.storage_def->settings->changes : nullptr, args.getContext());
+    format_settings->parquet.allow_aggregate_function_states = resolveTableAllowAggregateFunctionStates(*args.storage_def);
 
     ASTPtr partition_by;
     if (args.storage_def->partition_by)
@@ -1100,11 +1112,8 @@ void registerStorageObjectStorage(StorageFactory & factory)
     auto storage_settings = std::make_shared<DataLakeStorageSettings>();
     if (storage_def.settings)
         storage_settings->loadFromQuery(*storage_def.settings);
-    /// A table has the value from its own `SETTINGS`, or the server's without one, and never the query's.
-    auto & allow_aggregate_function_states = (*storage_settings)[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats];
-    if (!allow_aggregate_function_states.changed)
-        allow_aggregate_function_states
-            = Context::getGlobalContextInstance()->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats].value;
+    (*storage_settings)[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats]
+        = resolveTableAllowAggregateFunctionStates(storage_def);
     return storage_settings;
 }
 
