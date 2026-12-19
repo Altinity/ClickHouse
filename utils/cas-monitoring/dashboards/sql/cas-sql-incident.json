@@ -213,7 +213,7 @@
      "type": "vertamedia-clickhouse-datasource",
      "uid": "${ds}"
     },
-    "query": "SELECT DISTINCT event_type FROM clusterAllReplicas('$cluster', system.cas_log) ORDER BY 1",
+    "query": "SELECT DISTINCT event_type FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate($from) AND event_date <= toDate($to) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) ORDER BY 1",
     "refresh": 2,
     "sort": 1,
     "includeAll": true,
@@ -230,7 +230,7 @@
     "options": [],
     "regex": "",
     "hide": 0,
-    "description": "`event_type` of `system.cas_log`."
+    "description": "`event_type` of `system.cas_log` in the dashboard time range."
    },
    {
     "name": "cstatus",
