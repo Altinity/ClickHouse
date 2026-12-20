@@ -65,6 +65,7 @@ namespace FailPoints
 {
     extern const char cas_fail_before_part_promote[];
     extern const char cas_fail_after_part_promote[];
+    extern const char cas_fail_after_part_staging_move[];
 }
 }
 
@@ -1850,6 +1851,11 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                 src_st.build->abandon();
             }
             parts.erase(src_it);
+
+            fiu_do_on(FailPoints::cas_fail_after_part_staging_move,
+            {
+                Cas::throwCasOwnershipConflict("cas_fail_after_part_staging_move: {} -> {}", path_from, path_to);
+            });
 
             const auto current = metadata_storage.partAccess()->getView(src->refKey(), Cas::Freshness::ForceFresh);
             switch (decideBaseAction(src_base, current.get(), can_replace_scratch))
