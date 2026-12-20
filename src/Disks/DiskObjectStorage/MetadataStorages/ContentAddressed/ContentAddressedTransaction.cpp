@@ -845,9 +845,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
 
 void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &)
 {
-    if (failed)
-        throw Exception(ErrorCodes::LOGICAL_ERROR,
-            "retrying a failed content-addressed transaction is not supported");
+    throwIfFailed("commit");
 
     /// Operation gate (rev.7 §1). A commit with staged parts to publish is a `Write` (throws the typed
     /// Vanished [D5] refusal on a Vanished disk); a commit with nothing to publish is the DROP/rename path -- its ref mutations
@@ -909,7 +907,7 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
     {
         /// Publication may already have moved inline bytes out of staged entries into blob upload requests.
         /// Retrying requires a new transaction with fresh entries.
-        failed = true;
+        failure = Failure::Publication;
         /// Compensating rollback. Best-effort: a ref we cannot unpublish becomes unreferenced debris
         /// (GC-reclaimed); never mask the original failure with a rollback failure. Only a slot whose
         /// outcome `created` is true names a ref THIS commit made durable for the first time; a
@@ -1568,14 +1566,24 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     }
 }
 
+void ContentAddressedTransaction::throwIfFailed(std::string_view operation) const
+{
+    /// The original error went to the caller. Reusing this transaction is a separate caller error,
+    /// even when the failed rename preceded the first call to commit.
+    if (failure != Failure::None)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "ContentAddressed: cannot {} after {} failed (committed={}, failed=true). Use a new transaction",
+            operation, failure == Failure::MoveDirectory ? "moveDirectory" : "publishStaging", committed);
+}
+
 void ContentAddressedTransaction::throwIfFinished(std::string_view operation) const
 {
     /// Published entries can outlive their payloads. A failed publication or part rename can
     /// leave entries partially moved. Reject transfers before touching staging or durable refs.
-    if (committed || failed)
+    throwIfFailed(operation);
+    if (committed)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
-            "ContentAddressed: {} on a finished transaction (committed={}, failed={})",
-            operation, committed, failed);
+            "ContentAddressed: {} on a finished transaction (committed=true, failed=false)", operation);
 }
 
 void ContentAddressedTransaction::createHardLink(const std::string & path_from, const std::string & path_to)
@@ -1812,7 +1820,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
             const int exceptions_at_entry = std::uncaught_exceptions();
             SCOPE_EXIT({
                 if (std::uncaught_exceptions() > exceptions_at_entry)
-                    failed = true;
+                    failure = Failure::MoveDirectory;
             });
 
             for (auto & entry : src_st.entries)

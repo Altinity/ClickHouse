@@ -2043,7 +2043,7 @@ TEST(CASTransactionLockScope, RenameCannotRebaseDestinationEditsOntoSource)
             [&] { tx->moveDirectory(table + src, table + dst); });
         ASSERT_FALSE(::testing::Test::HasFailure());
 #ifndef DEBUG_OR_SANITIZER_BUILD
-        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "retrying a failed content-addressed transaction",
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "cannot commit after moveDirectory failed",
             [&] { tx->commit(DB::NoCommitOptions{}); });
 #endif
         const auto current_src = view(src);
@@ -2537,7 +2537,7 @@ void expectCommitBlockedAfterRename(
         const auto dst = version(kCollisionDestination);
         env.object_storage->clear();
         env.object_storage->mark();
-        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "retrying a failed content-addressed transaction", commit);
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "cannot commit after moveDirectory failed", commit);
         const auto requests = env.object_storage->pathsAfterMark();
         EXPECT_TRUE(requests.empty()) << joinPaths(requests);
         EXPECT_EQ(version(source_path), src);
@@ -2550,7 +2550,7 @@ void expectCommitBlockedAfterRename(
     CAS_EXPECT_DEATH({
         prepareTransferDeathTest();
         run();
-    }, "retrying a failed content-addressed transaction");
+    }, "cannot commit after moveDirectory failed");
 #else
     run();
 #endif
@@ -2834,7 +2834,9 @@ void expectFinishedTransfer(
     const std::string & operation, TransferScenario scenario, auto prepare, auto check, auto transfer)
 {
     const bool failed = scenario == TransferScenario::Failed || scenario == TransferScenario::FailedRename;
-    const std::string reason = operation + " on a finished transaction";
+    const std::string reason = failed
+        ? "cannot " + operation + " after " + (scenario == TransferScenario::FailedRename ? "moveDirectory" : "publishStaging") + " failed"
+        : operation + " on a finished transaction";
     const std::string flags = failed ? "committed=false, failed=true" : "committed=true, failed=false";
     auto finish = [&](DB::ContentAddressedMetadataStorage & storage, DB::IMetadataTransaction & tx)
     {
@@ -3006,6 +3008,18 @@ void checkVerbatimTransfer(TransferScenario scenario, bool replace)
 TEST_P(CASTransactionFinished, ReplaceFile)
 {
     checkVerbatimTransfer(GetParam(), /*replace=*/true);
+}
+
+TEST(CASTransactionStagedCopies, CommitAfterPublicationFailure)
+{
+    expectFinishedTransfer("commit", TransferScenario::Failed,
+        [](auto &, auto &) {},
+        [](auto & storage, auto & tx)
+        {
+            EXPECT_FALSE(storage.existsFile(kTransferPart + "/data.bin"));
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
+        },
+        [](auto & tx) { tx.commit(DB::NoCommitOptions{}); });
 }
 
 TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)

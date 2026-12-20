@@ -13,6 +13,7 @@
 #include <IO/WriteBufferFromFile.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteSettings.h>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -204,7 +205,14 @@ private:
     /// A later borrow of the same manifest shares it, so one confirmation covers every borrower.
     std::unordered_map<String, std::shared_ptr<Cas::CopySource>> copy_sources_by_part;
     bool committed = false;
-    bool failed = false;  /// Publication or a whole-part rename may have consumed staged entries.
+    /// Remember which operation may have consumed staged entries, even during exception unwinding.
+    enum class Failure : uint8_t
+    {
+        None,
+        MoveDirectory,
+        Publication,
+    };
+    Failure failure = Failure::None;
     bool fail_next_file_registration = false;
 
     /// Memoizes, per (this transaction, ref), whether `unlinkFile` has already resolved a committed
@@ -214,6 +222,7 @@ private:
     /// Cleared in `commit()`'s epilogue.
     std::unordered_set<String> force_fresh_validated_refs;
 
+    void throwIfFailed(std::string_view operation) const;
     void throwIfFinished(std::string_view operation) const;
 
     void registerFinalizedPartFile(const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size,
