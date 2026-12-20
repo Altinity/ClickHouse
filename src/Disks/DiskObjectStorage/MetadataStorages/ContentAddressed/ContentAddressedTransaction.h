@@ -317,8 +317,8 @@ private:
     /// Publishes one staged part, either by promoting a newly staged manifest or by repointing an
     /// existing ref after carrying its unchanged entries forward. It is idempotent within the commit
     /// loop and marks the staging as published. Writes the exact `Cas::CommitOutcome` into `out_slot`
-    /// the INSTANT `promoteBuild`/`repointRef` confirms -- before any further throwable work (the
-    /// scratch-build abandon, or a test hook) -- so `commit` can roll back precisely with
+    /// the INSTANT `promoteBuild`/`repointRef` confirms -- before any further throwable work (a test
+    /// hook) -- so `commit` can roll back precisely with
     /// `dropRefIfMatches` even when this call later throws. `out_slot` is left `std::nullopt` when this
     /// staging had nothing to publish or was already published earlier in this commit loop; `commit`
     /// preallocates one slot per part so this write is a no-throw, index-addressed slot write that never

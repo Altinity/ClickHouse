@@ -9,8 +9,9 @@ doc_type: 'reference'
 
 # CAS architecture — replication {#replication}
 
-When two `ReplicatedMergeTree` replicas share a `CAS` pool, a fetch should move **no bytes** — the
-receiver already has access to the same blobs the sender does. The mechanism is a three-phase
+When two `ReplicatedMergeTree` replicas share a `CAS` pool, a fetch by relink moves **no blob payloads**: the
+receiver already has access to the same blobs the sender does. A fetch that does not relink transfers them. The sender still sends the part manifest, which
+includes the small inline files, and the receiver sends a confirm request before it promotes. The mechanism is a three-phase
 handshake, fetch by relink, layered directly on the ordinary interserver part-fetch protocol. This
 page covers the handshake, the gates that decide whether it fires, what actually makes it safe
 against a concurrent `GC` round, and how detach/attach/drop reduce to the same primitives. The
@@ -31,7 +32,7 @@ sequenceDiagram
     participant Snd as Sender
     participant S3 as Shared pool
 
-    R->>Snd: GET part, cas_pool_uuid = every pool of R's policy, cas_capabilities = relink_confirm
+    R->>Snd: POST part, cas_pool_uuid = the advertised pools, cas_capabilities = relink_confirm
     Note over R: the capability is a promise to confirm before promoting
     Snd->>Snd: same disk pool uuid? identity, never endpoint plus prefix
     Snd->>S3: resolve the offer once -- manifest bytes and confirm token from the SAME view
@@ -63,7 +64,7 @@ sequenceDiagram
 
 | # | Gate | What it enforces |
 |---|---|---|
-| 1 | Pool identity | The receiver advertises `cas_pool_uuid` — the pool uuids of every content-addressed disk of its storage policy that is not read-only, as one list — and the sender offers relink only if its own disk's pool uuid is **in** it, naming that uuid in a `cas_pool_uuid` response cookie. Matching by endpoint and prefix was tried and rejected — a minted pool uuid is the identity |
+| 1 | Pool identity | The receiver advertises `cas_pool_uuid` — the pool uuid of the target disk when the fetch has one, otherwise the distinct pool uuids of the content-addressed disks of its storage policy that are not read-only, as one list — and the sender offers relink only if its own disk's pool uuid is **in** it, naming that uuid in a `cas_pool_uuid` response cookie. Matching by endpoint and prefix was tried and rejected — a minted pool uuid is the identity |
 | 2 | The `relink_confirm` capability | The receiver sends `cas_capabilities=relink_confirm` with the fetch; the sender offers a relink only to a receiver that promised to run the confirm round trip before promoting. The replication protocol version stays upstream's and never selects a relink |
 | 3 | One resolution for two outputs | The manifest bytes and the confirm token come from the **same** view. Two separate calls would allow a repoint in between and hand the receiver a token naming a manifest whose entries it never adopted |
 | 4 | The receiver trusts nothing from the wire but the entry list | The sender's manifest id, namespace and payload digest are ignored; the target namespace and ref come from the receiver's own router, and manifest path hygiene is validated at decode |
@@ -77,7 +78,7 @@ The slot check in gate 5 works like this:
 - A successor's claim, a GC fence-out or a release rewrites the slot first, so the read catches a takeover that the local fence has not seen yet.
 - The answer is `Yes` only if the slot still holds a body this mount's own renewer wrote.
 - A renewal that commits between the read and the check gives `Unknown` (`CASRelinkConfirmRefusedSlotMoved`), as does an absent slot or a pool with no renewer. A renewal that commits before the read gives `Yes`.
-- A failed read counts `CASRelinkConfirmRefusedSlotUnreadable` and answers `Unknown`: `ContentAddressedMetadataStorage::confirmExactRef` turns the failure into `Unknown`, so a confirm never throws at its caller.
+- A failed read counts `CASRelinkConfirmRefusedSlotUnreadable` and answers `Unknown`: the failure becomes `Unknown`, so a confirm never throws at its caller.
 
 The byte-fetch fallback is bounded: it re-invokes the fetch with relink disabled, which stops the
 receiver advertising its pool uuid, which stops the sender offering relink — so the relink path
@@ -107,13 +108,12 @@ A pool disk that is not live — its mount lease lost, its identity lost, or the
 still the target. The relink's own write gate refuses it and the fetch fails; a replication-queue fetch
 is retried by the queue, while a manual `FETCH PART` or `FETCH PARTITION` reports the error to the user.
 The part is never quietly placed on another disk instead. This is the behaviour a single-disk
-content-addressed policy always had, and a mixed policy now shares it.
+content-addressed policy always had, and a mixed policy shares it.
 
 The byte-fetch fallback after a relink that failed for a mechanism reason (for example a corrupted
 manifest) re-requests the bytes on the same pool disk, where they
 content-address and deduplicate against the pool — the placement outlives the relink. A manifest of a
-newer format generation is not degraded to bytes today (a tracked gap, `[relink-fallback-unknown-format-version]`
-in the backlog).
+newer format generation is not degraded to bytes today.
 
 During a rolling upgrade a sender that predates the pool-set advertise compares the whole `cas_pool_uuid`
 value with its own pool id, so a receiver whose policy holds several pools gets bytes from such a sender
@@ -125,11 +125,7 @@ The receiver's `+1` — its precommit binding — is durable **before** the send
 and any removal of the sender's own binding is appended strictly after that `+1` is in the ref
 log. That ordering, steps T1 then T2 then T3, is the whole seal.
 
-This does **not** establish that every subsequent `GC` fold *sees* that `+1` under every listing
-behavior: a configuration with one incomplete listing page can, in principle, let a fold miss a
-freshly published edge. A confirmed relink therefore proves only "the source still holds exactly
-this manifest right now", not "no future fold can ever miss this edge" — `cas-fsck`'s
-reachable-but-absent scan is the backstop for that gap, not the relink protocol itself. Relink
+A confirmed relink proves only "the source still holds exactly this manifest right now". Relink
 also races `GC` in the ordinary sense any writer does: between the sender encoding its offer and
 the receiver's promote, `GC` on the shared pool may condemn a blob that was live only through the
 sender's own ref. The [writer-versus-GC race](/antalya/cas/architecture/blob-protocol#writer-gc-race)
@@ -160,8 +156,7 @@ a no-op. Across namespaces (`MOVE PARTITION TO TABLE`), or when the destination 
 earlier attempt, `republishRef` publishes an equivalent-entry
 manifest under the destination ref — a **new** manifest id, with blobs untouched and adopted by
 evidence — then drops the source ref while it still names the republished manifest. A destination
-that already exists with identical entries just drops the source, an idempotent re-drive; one with
-different entries throws.
+that already exists is not overwritten: identical entries are reused, and different entries throw.
 
 For example, a move to a free `detached/<part>` name within the table keeps
 the original manifest and its blob references.
