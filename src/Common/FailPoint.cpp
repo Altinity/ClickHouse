@@ -416,6 +416,8 @@ static struct InitFiu
     REGULAR(cas_relink_receiver_cancel_fetches_in_preparation) \
     REGULAR(cas_relink_sender_omit_pool_cookie) \
     REGULAR(cas_relink_receiver_drop_forced_disk) \
+    REGULAR(cas_fail_before_part_promote) \
+    REGULAR(cas_fail_after_part_promote) \
     ONCE(cas_gc_scheduler_fail_before_heartbeat_worker_start) \
     ONCE(cas_gc_scheduler_fail_before_worker_start) \
     REGULAR(aggregate_function_state_transfer_throw) \

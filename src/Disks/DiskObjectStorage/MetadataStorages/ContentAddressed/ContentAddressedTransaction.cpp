@@ -22,6 +22,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/HashTable/Hash.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
@@ -52,10 +53,17 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int CORRUPTED_DATA;
+    extern const int FAULT_INJECTED;
     extern const int FILE_DOESNT_EXIST;
     extern const int LOGICAL_ERROR;
     extern const int LIMIT_EXCEEDED;
     extern const int NOT_IMPLEMENTED;
+}
+
+namespace FailPoints
+{
+    extern const char cas_fail_before_part_promote[];
+    extern const char cas_fail_after_part_promote[];
 }
 }
 
@@ -798,6 +806,12 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         return precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
     }();
 
+    fiu_do_on(FailPoints::cas_fail_before_part_promote,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "cas_fail_before_part_promote manifest={} for {}/{}",
+            Cas::manifestRefDebugString(manifest_id.ref), ns.string(), ref);
+    });
+
     /// Test-only fault seam (Task 3 TDD): simulate a promote-time backend failure for `ref` right
     /// before the durable promote call. A no-op in production (nothing ever arms it).
     if (metadata_storage.shouldFailPromoteForTest({ns, ref}))
@@ -811,6 +825,12 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
     /// -- so a later throw there cannot lose it.
     const Cas::CommitOutcome oc = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), manifest_id);
     out_slot = oc;
+    /// The rollback must already know which manifest this attempt published.
+    fiu_do_on(FailPoints::cas_fail_after_part_promote,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED, "cas_fail_after_part_promote manifest={} for {}/{}",
+            Cas::manifestRefDebugString(manifest_id.ref), ns.string(), ref);
+    });
     /// Test-only: models a concurrent writer racing in right after this transaction's own confirm. A
     /// no-op in production.
     metadata_storage.runAfterPromoteHookForTest({ns, ref});
