@@ -27,6 +27,7 @@ extern const ContentAddressedSettingsUInt64 manifest_decode_cache_bytes;
 namespace DB::ErrorCodes
 {
 extern const int ABORTED;
+extern const int NETWORK_ERROR;
 extern const int NOT_IMPLEMENTED;
 extern const int INVALID_STATE;
 extern const int CAS_OWNERSHIP_CONFLICT;
@@ -2455,6 +2456,43 @@ TEST(CASTransactionStagedCopies, MoveSameDirectoryAfterTryCommit)
             expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
         },
         [&](auto & tx) { tx.moveDirectory(kTransferPart, kTransferPart); });
+}
+
+TEST(CASTransactionStagedCopies, EarlyCommitRefusalKeepsTransactionOpen)
+{
+    auto storage = openTxStorage();
+    auto pool = storage->store();
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, kTransferPart + "/data.bin", kTransferPayload);
+    pool->setLifecycleForTest(DB::Cas::PoolLifecycle::TransientNotLive);
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { tx->commit(DB::NoCommitOptions{}); });
+    pool->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    tx->moveFile(kTransferPart + "/data.bin", kTransferPart + "/new.bin");
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_FALSE(storage->existsFile(kTransferPart + "/data.bin"));
+    expectCommittedBlob(*storage, "all_1_1_0", "new.bin", kTransferPayload);
+}
+
+TEST(CASTransactionStagedCopies, MoveUnprovenBlobInOpenTransaction)
+{
+    auto move_unproven = []
+    {
+        auto storage = openTxStorage();
+        auto tx = storage->createTransaction();
+        dynamic_cast<DB::ContentAddressedTransaction &>(*tx).stageUnprovenBlobEntryForTest(
+            kTransferPart + "/data.bin", DB::Cas::tests::blobRefOf(1), 16);
+        tx->moveFile(kTransferPart + "/data.bin", kTransferPart + "/new.bin");
+    };
+#ifdef DEBUG_OR_SANITIZER_BUILD
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        move_unproven();
+    }, "no staged payload or borrowed source");
+#else
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "no staged payload or borrowed source", move_unproven);
+#endif
 }
 
 /// Commits a part holding a blob entry with no pending upload and no copy source.
