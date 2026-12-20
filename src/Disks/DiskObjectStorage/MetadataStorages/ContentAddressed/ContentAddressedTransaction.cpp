@@ -1528,8 +1528,20 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     }
 }
 
+void ContentAddressedTransaction::throwIfFinished(std::string_view operation) const
+{
+    /// Only an open transaction may transfer files. After publication, staged entries can outlive
+    /// their payloads and edits to a published part would be skipped. A failed publication cannot
+    /// be retried. Reject the transfer before changing staging or directly renaming a ref or file.
+    if (committed || failed)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "ContentAddressed: {} on a finished transaction (committed={}, failed={})",
+            operation, committed, failed);
+}
+
 void ContentAddressedTransaction::createHardLink(const std::string & path_from, const std::string & path_to)
 {
+    throwIfFinished("createHardLink");
     /// Write gate (rev.7 §1).
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
     auto src = routeOf(path_from);
@@ -1611,6 +1623,7 @@ void ContentAddressedTransaction::setReadOnly(const std::string &)
 
 void ContentAddressedTransaction::moveDirectory(const std::string & path_from, const std::string & path_to)
 {
+    throwIfFinished("moveDirectory");
     /// Write gate (rev.7 §1): mutates durable refs immediately -- throw before touching them on a
     /// Vanished/uncertain disk.
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
@@ -1889,6 +1902,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
 
 void ContentAddressedTransaction::moveFile(const std::string & path_from, const std::string & path_to)
 {
+    throwIfFinished("moveFile");
     /// Write gate (rev.7 §1). (`replaceFile` delegates here, so its own gate below is defense in depth.)
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
     /// Verbatim table-level files and loose mountpoint files: physically move the object (the
@@ -2013,6 +2027,7 @@ void ContentAddressedTransaction::moveFile(const std::string & path_from, const 
 
 void ContentAddressedTransaction::replaceFile(const std::string & path_from, const std::string & path_to)
 {
+    throwIfFinished("replaceFile");
     /// Write gate (rev.7 §1): refuse before dropping staged destination state on a Vanished/uncertain disk.
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
     moveFile(path_from, path_to);

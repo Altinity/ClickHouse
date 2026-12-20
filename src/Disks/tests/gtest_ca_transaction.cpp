@@ -10,9 +10,11 @@
 #include <Disks/tests/cas_test_helpers.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadSettings.h>
+#include <Poco/ConsoleChannel.h>
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <mutex>
 
 
@@ -24,6 +26,7 @@ extern const ContentAddressedSettingsUInt64 manifest_decode_cache_bytes;
 
 namespace DB::ErrorCodes
 {
+extern const int ABORTED;
 extern const int NOT_IMPLEMENTED;
 extern const int INVALID_STATE;
 extern const int CAS_OWNERSHIP_CONFLICT;
@@ -2206,12 +2209,252 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
 namespace
 {
 
-DB::MetadataTransactionPtr commitBlobFile(DB::ContentAddressedMetadataStorage & storage, const std::string & path)
+enum class TransferScenario
 {
+    Committed,
+    Failed,
+    VanishedAfterCommit,
+    TryCommit,
+};
+
+const std::string kTransferPart = kLivenessTable + "/all_1_1_0";
+const std::string kTransferPayload = "payload";
+const std::string kTransferChecksums = "checks";
+
+#ifdef DEBUG_OR_SANITIZER_BUILD
+void prepareTransferDeathTest()
+{
+    /// A re-executed child has no inherited log channel and skips the upload pool listener.
+    Poco::AutoPtr<Poco::ConsoleChannel> channel(new Poco::ConsoleChannel(std::cerr));
+    auto & logger = Poco::Logger::root();
+    logger.setChannel(channel);
+    logger.setLevel(Poco::Message::PRIO_FATAL);
+    DB::Cas::tests::ensureBlobUploadPoolForTest();
+}
+#endif
+
+/// Check the same staging and published state on both sides of the rejected call.
+/// Only the child of a death test can observe the transaction that it prepares.
+void expectFinishedTransfer(
+    const std::string & operation, TransferScenario scenario, auto prepare, auto check, auto transfer)
+{
+    const bool failed = scenario == TransferScenario::Failed;
+    const std::string reason = operation + " on a finished transaction";
+    const std::string flags = failed ? "committed=false, failed=true" : "committed=true, failed=false";
+    auto finish = [&](DB::ContentAddressedMetadataStorage & storage, DB::IMetadataTransaction & tx)
+    {
+        prepare(storage, tx);
+        if (failed)
+        {
+            /// Fail a fresh publication, so its entries have not been moved into a repoint.
+            writeFileTx(tx, kTransferPart + "/data.bin", kTransferPayload);
+            storage.armPromoteFailureForTest({storage.liveNamespace(kLivenessUuid), "all_1_1_0"});
+            DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "test-injected promote failure",
+                [&] { tx.commit(DB::NoCommitOptions{}); });
+        }
+        else if (scenario == TransferScenario::TryCommit)
+            (void)tx.tryCommit(DB::NoCommitOptions{});
+        else
+            tx.commit(DB::NoCommitOptions{});
+    };
+
+#ifdef DEBUG_OR_SANITIZER_BUILD
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        auto storage = openTxStorage();
+        auto tx = storage->createTransaction();
+        finish(*storage, *tx);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+        check(*storage, *tx);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+        if (scenario == TransferScenario::VanishedAfterCommit)
+            storage->store()->setLifecycleForTest(DB::Cas::PoolLifecycle::VanishedReplaced);
+        transfer(*tx);
+    }, reason + ".*" + flags);
+#else
+    JournaledTxStorage env("ca_tx_finished_transfer");
+    auto & storage = *env.storage;
     auto tx = storage.createTransaction();
-    writeFileTx(*tx, path, "committed bytes");
-    tx->commit(DB::NoCommitOptions{});
-    return tx;
+    finish(storage, *tx);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    check(storage, *tx);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+
+    auto events = captureEvents(storage);
+    auto pool = storage.store();
+    if (scenario == TransferScenario::VanishedAfterCommit)
+        pool->setLifecycleForTest(DB::Cas::PoolLifecycle::VanishedReplaced);
+    env.object_storage->clear();
+    env.object_storage->mark();
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, reason + " (" + flags + ")",
+        [&] { transfer(*tx); });
+    const auto requests = env.object_storage->pathsAfterMark();
+    EXPECT_TRUE(requests.empty()) << joinPaths(requests);
+    if (scenario == TransferScenario::VanishedAfterCommit)
+        pool->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    EXPECT_TRUE(events->typed(DB::Cas::CasLogEventType::BuildStart).empty());
+    check(storage, *tx);
+#endif
+}
+
+class CASTransactionFinished : public ::testing::TestWithParam<TransferScenario>
+{
+};
+
+INSTANTIATE_TEST_SUITE_P(Transfers, CASTransactionFinished,
+    ::testing::Values(TransferScenario::Committed, TransferScenario::Failed, TransferScenario::VanishedAfterCommit),
+    [](const auto & param_info)
+    {
+        if (param_info.param == TransferScenario::Failed)
+            return "Failed";
+        return param_info.param == TransferScenario::Committed ? "Committed" : "VanishedAfterCommit";
+    });
+
+void checkPartFileTransfer(TransferScenario scenario, bool link, bool released_blob = false)
+{
+    const bool failed = scenario == TransferScenario::Failed;
+    const bool blob = failed || released_blob;
+    const std::string file = blob ? "data.bin" : "checksums.txt";
+    const auto src = kTransferPart + "/" + file;
+    const auto dst = kTransferPart + (link ? "/copy" : "/new") + (blob ? ".bin" : ".txt");
+    expectFinishedTransfer(link ? "createHardLink" : "moveFile", scenario,
+        [&](auto &, auto & tx)
+        {
+            if (!failed)
+                writeFileTx(tx, src, kTransferPayload);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(src), kTransferPayload.size());
+            EXPECT_FALSE(tx.tryGetInFlightFileSize(dst));
+            EXPECT_FALSE(storage.existsFile(dst));
+            if (failed)
+                EXPECT_FALSE(storage.existsFile(src));
+            else if (blob)
+                expectCommittedBlob(storage, "all_1_1_0", file, kTransferPayload);
+            else
+            {
+                const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), "all_1_1_0", file);
+                ASSERT_TRUE(entry);
+                EXPECT_EQ(entry->placement, DB::Cas::EntryPlacement::Inline);
+                EXPECT_EQ(storage.tryGetInManifestBytes(src), kTransferPayload);
+            }
+        },
+        [&](auto & tx)
+        {
+            if (link)
+                tx.createHardLink(src, dst);
+            else
+                tx.moveFile(src, dst);
+        });
+}
+
+TEST_P(CASTransactionFinished, MoveFile)
+{
+    checkPartFileTransfer(GetParam(), /*link=*/false);
+}
+
+TEST_P(CASTransactionFinished, CreateHardLink)
+{
+    checkPartFileTransfer(GetParam(), /*link=*/true);
+}
+
+TEST_P(CASTransactionFinished, MoveDirectory)
+{
+    std::optional<DB::Cas::ManifestId> original;
+    expectFinishedTransfer("moveDirectory", GetParam(),
+        [&](auto & storage, auto &)
+        {
+            commitPartTx(storage, kLivenessTable + "/", "all_2_2_0", {{"data.bin", "bytes"}});
+            const auto ns = storage.liveNamespace(kLivenessUuid);
+            const auto view = storage.partAccess()->getView({ns, "all_2_2_0"}, DB::Cas::Freshness::ForceFresh);
+            ASSERT_TRUE(view);
+            original = view->manifestId();
+        },
+        [&](auto & storage, auto &)
+        {
+            const auto ns = storage.liveNamespace(kLivenessUuid);
+            const auto view = storage.partAccess()->getView({ns, "all_2_2_0"}, DB::Cas::Freshness::ForceFresh);
+            ASSERT_TRUE(view);
+            EXPECT_EQ(view->manifestId(), *original);
+            EXPECT_FALSE(storage.partAccess()->getView({ns, "delete_tmp_all_2_2_0"}, DB::Cas::Freshness::ForceFresh));
+        },
+        [&](auto & tx) { tx.moveDirectory(kLivenessTable + "/all_2_2_0", kLivenessTable + "/delete_tmp_all_2_2_0"); });
+}
+
+void checkVerbatimTransfer(TransferScenario scenario, bool replace)
+{
+    const auto src = kLivenessTable + (replace ? "/partition_exports/0123.json.tmp" : "/tmp_mutation_123.txt");
+    const auto dst = kLivenessTable + (replace ? "/partition_exports/0123.json" : "/mutation_456.txt");
+    expectFinishedTransfer(replace ? "replaceFile" : "moveFile", scenario,
+        [&](auto &, auto & tx) { writeFileTx(tx, src, "original"); },
+        [&](auto & storage, auto &)
+        {
+            EXPECT_EQ(storage.tryGetInManifestBytes(src), "original");
+            EXPECT_FALSE(storage.existsFile(dst));
+        },
+        [&](auto & tx)
+        {
+            if (replace)
+                tx.replaceFile(src, dst);
+            else
+                tx.moveFile(src, dst);
+        });
+}
+
+TEST_P(CASTransactionFinished, ReplaceFile)
+{
+    checkVerbatimTransfer(GetParam(), /*replace=*/true);
+}
+
+TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)
+{
+    checkPartFileTransfer(TransferScenario::Committed, /*link=*/false, /*released_blob=*/true);
+}
+
+TEST(CASTransactionStagedCopies, MoveMutationFileAfterCommit)
+{
+    checkVerbatimTransfer(TransferScenario::Committed, /*replace=*/false);
+}
+
+TEST(CASTransactionStagedCopies, MoveMixedDirectoryAfterCommit)
+{
+    const auto dst = kLivenessTable + "/all_2_2_0";
+    expectFinishedTransfer("moveDirectory", TransferScenario::Committed,
+        [&](auto &, auto & tx)
+        {
+            writeFileTx(tx, kTransferPart + "/checksums.txt", kTransferChecksums);
+            writeFileTx(tx, kTransferPart + "/data.bin", kTransferPayload);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), "all_1_1_0", "checksums.txt");
+            ASSERT_TRUE(entry);
+            EXPECT_EQ(entry->placement, DB::Cas::EntryPlacement::Inline);
+            EXPECT_EQ(storage.tryGetInManifestBytes(kTransferPart + "/checksums.txt"), kTransferChecksums);
+            expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/checksums.txt"), kTransferChecksums.size());
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
+            for (const auto * file : {"/checksums.txt", "/data.bin"})
+            {
+                EXPECT_FALSE(tx.tryGetInFlightFileSize(dst + file));
+                EXPECT_FALSE(storage.existsFile(dst + file));
+            }
+        },
+        [&](auto & tx) { tx.moveDirectory(kTransferPart, dst); });
+}
+
+TEST(CASTransactionStagedCopies, MoveSameDirectoryAfterTryCommit)
+{
+    expectFinishedTransfer("moveDirectory", TransferScenario::TryCommit,
+        [&](auto &, auto & tx) { writeFileTx(tx, kTransferPart + "/data.bin", kTransferPayload); },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
+            expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+        },
+        [&](auto & tx) { tx.moveDirectory(kTransferPart, kTransferPart); });
 }
 
 /// Commits a part holding a blob entry with no pending upload and no copy source.
@@ -2226,17 +2469,6 @@ void commitUnprovenBlobEntry(DB::ContentAddressedMetadataStorage & storage)
 }
 
 #ifndef DEBUG_OR_SANITIZER_BUILD
-TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)
-{
-    auto storage = openTxStorage();
-    const std::string part = kLivenessTable + "/all_1_1_0/";
-    auto tx = commitBlobFile(*storage, part + "data.bin");
-    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "no staged payload or borrowed source",
-        [&] { tx->moveFile(part + "data.bin", part + "renamed.bin"); });
-    EXPECT_TRUE(storage->existsFile(part + "data.bin"));
-    EXPECT_FALSE(storage->existsFile(part + "renamed.bin"));
-}
-
 /// A blob entry whose body nothing uploads or confirms is refused before its part precommits.
 TEST(CASTransactionStagedCopies, ABlobEntryWithNoUploadAndNoSourceThrows)
 {
@@ -2254,16 +2486,6 @@ TEST(CASTransactionStagedCopies, ABlobEntryWithNoUploadAndNoSourceThrows)
     EXPECT_TRUE(storage->store()->livePrecommitsForTest(storage->liveNamespace(kLivenessUuid)).empty());
 }
 #else
-TEST(CASTransactionStagedCopiesDeathTest, MoveFileAfterCommitRejectsReleasedBlob)
-{
-    CAS_EXPECT_DEATH({
-        auto storage = openTxStorage();
-        const std::string part = kLivenessTable + "/all_1_1_0/";
-        auto tx = commitBlobFile(*storage, part + "data.bin");
-        tx->moveFile(part + "data.bin", part + "renamed.bin");
-    }, "no staged payload or borrowed source");
-}
-
 /// The storage is built inside the child, so the parent of this death suite constructs none.
 TEST(CASTransactionStagedCopiesDeathTest, ABlobEntryWithNoUploadAndNoSourceAborts)
 {

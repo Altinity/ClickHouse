@@ -215,6 +215,8 @@ private:
     /// Cleared in `commit()`'s epilogue.
     std::unordered_set<String> force_fresh_validated_refs;
 
+    void throwIfFinished(std::string_view operation) const;
+
     void registerFinalizedPartFile(const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size,
                             const std::shared_ptr<StagedPartFilePayload> & staged_payload);
     /// Transfer the writer's private file or S3 object only on successful registration.
