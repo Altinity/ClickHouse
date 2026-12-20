@@ -34,7 +34,7 @@ sequenceDiagram
     TX->>TX: hash and stage data.bin on local disk or S3
     MT->>TX: writeFile count.txt, columns.txt, ...
     TX->>TX: buffer inline candidates in memory or spill to local scratch
-    MT->>TX: moveDirectory tmp_insert to final name
+    MT->>TX: moveDirectory tmp_merge to final name (replicated merge)
     Note over TX: No committed source ref, rename affects only the overlay
     end
 
@@ -75,18 +75,30 @@ continues writing there. This limits memory held in payload buffers at the cost 
 I/O, even with `cas_staging_backend = s3`. To track spills caused by the shared budget, use
 [`CASInlineWriteMemoryBudgetSpills`](/antalya/metrics-and-events#cas-manifest-inline-budget).
 
-For a new part with no committed ref under its temporary name, a rename before
-`commit` (`tmp_ → final` inside one transaction) only changes the name in the
-transaction's overlay.
+The diagram shows a replicated merge with no committed ref under the temporary
+name. The rename changes only the name in the transaction's overlay. Ordinary
+`INSERT` and non-replicated merges commit the part under its temporary name
+first, then [rename the committed ref](replication.md#detach-attach-drop).
 
-When renaming a part with staged edits that preserve the base manifest,
-`moveDirectory` renames the committed ref immediately. Other readers can
-already see the original files under the new name. The staged edits become
-visible at `commit`.
+When rebuilding a text index, a separate transaction can publish temporary
+segments under the same part name. Both `moveDirectory` and `publishStaging`
+may discard this base only if the manifest is nonempty, every path starts with
+`text_index_tmp/`, and the staged part has both a finalized write and a
+top-level file. A captured base must still match. This preserves other nested
+files, including projections, even if the transaction adds a top-level file
+after the rename.
 
-Writers commit the part right after `finalize`, under its temporary name.
-The subsequent rename is one ref-log `Move` of the committed ref
-(see [replication](replication.md)).
+When keeping a base, `moveDirectory` moves its ref immediately. Readers see
+the original files under the new name until `commit` publishes the edits.
+If the destination already has writes or removals staged against its own
+base, the rename fails with `CAS_OWNERSHIP_CONFLICT` before moving the ref.
+Otherwise a removal intended for the old destination could delete a file
+at the same path in the source.
+
+File collisions are checked before transferring any staged entries. Once
+the transfer starts, an exception leaves the entire disk transaction unable
+to commit. Retry with a new transaction after checking the current refs.
+Discarding the transaction does not undo a ref change that already took effect.
 
 **Step 1 — `stageManifest`.** At commit, CAS chooses which files to store inline using the
 [manifest limits](/antalya/cas/architecture/manifests-and-refs#part-manifests) of 1 MiB per file
@@ -178,8 +190,8 @@ write, whatever the number of files or projections. A crash leaves either the pa
 
 | Operation | CAS mechanics |
 |---|---|
-| `INSERT` | The canonical path above. Projections ride the parent part's transaction |
-| Merge | Identical for the output part. `<proj>.tmp_proj → <proj>.proj` is an entry-prefix re-key inside the staged manifest, not a rename |
+| `INSERT` | Publish under the temporary name, then rename. Projections share the parent part's transaction |
+| Merge | A replicated merge renames before disk commit. A non-replicated merge commits first. `<proj>.tmp_proj → <proj>.proj` changes the path prefix inside the staged part |
 | Mutation | `createHardLink` per unchanged file: a source staged in *this* transaction copies the entry and its pending-blob record; a **committed** source records a tokenless evidence dependency with no `HEAD` and no `GET`. A mutation is a manifest rewrite where zero bytes move for the carry-forward |
 | `ALTER` / metadata rewrites | Standalone writes into a committed part, i.e. a repoint |
 | Outdated-part removal | One ref drop, see [Part removal](#part-removal) |

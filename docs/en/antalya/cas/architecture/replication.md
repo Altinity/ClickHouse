@@ -149,9 +149,11 @@ but it remains under the root that created it: `<server_root_id>/shadow/<backup>
 check therefore attributes it to exactly that server root, under the same strict prefix rule as live
 content, and that root can confirm its exact refs.
 
-`DETACH`, `ATTACH`, and merge-result renames all reduce to the same two
-moves: re-key any *staged* source into the destination, then rename any *committed* source. Inside
-one table namespace the rename is one ref-log `Move` record (`moveRefExact`): the committed ref
+`DETACH`, `ATTACH`, and merge-result renames transfer any staged files to the
+destination name. A merge can discard a ref containing only temporary text-index
+segments under the [part publication rules](part-lifecycle.md#protocol).
+For a committed base that must be kept, a rename to a free name within
+one table namespace uses one ref-log `Move` record (`moveRefExact`). The committed ref
 changes its name and keeps its manifest, conditional on the manifest the caller resolved — any other
 current binding is `CAS_OWNERSHIP_CONFLICT`, and a retried rename that finds the move already done is
 a no-op. Across namespaces (`MOVE PARTITION TO TABLE`), or when the destination already exists from an
@@ -161,5 +163,5 @@ evidence — then drops the source ref while it still names the republished mani
 that already exists with identical entries just drops the source, an idempotent re-drive; one with
 different entries throws.
 
-Manifests are therefore per-ref and never moved: a detach creates a new manifest for
-`detached/<part>` and retires the old one, and the blobs' net in-degree is unchanged.
+For example, a move to a free `detached/<part>` name within the table keeps
+the original manifest and its blob references.

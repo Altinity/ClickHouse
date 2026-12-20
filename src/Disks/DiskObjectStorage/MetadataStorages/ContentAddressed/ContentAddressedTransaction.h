@@ -179,10 +179,9 @@ private:
         /// Adding, replacing, renaming or removing an entry keeps this map in step with `entries`. A successful commit clears it.
         /// Entries borrowed from one source share one handle (`copy_sources_by_part`).
         std::unordered_map<std::string, std::shared_ptr<Cas::CopySource>> borrowed_blob_sources_by_path;
-        /// The committed manifest this transaction found under the part's name when it first staged a
-        /// write to it; a later commit requires exactly that binding. Empty for a part the transaction
-        /// creates (`tmp_*`), where a committed row at commit time is somebody else's part, not ours,
-        /// and for a staged re-key destination, which has no base by design.
+        /// The committed manifest these edits apply to. A rename that preserves the source
+        /// base records the resulting destination version here. Without a base, publication
+        /// expects a free name except for temporary text-index segments.
         std::optional<Cas::ManifestRef> base_manifest_ref;
         /// Paths removed from a committed part's manifest by this transaction. Publication carries
         /// forward all other committed entries. If `removeDirectory` drops the whole ref in the same
@@ -205,7 +204,7 @@ private:
     /// A later borrow of the same manifest shares it, so one confirmation covers every borrower.
     std::unordered_map<String, std::shared_ptr<Cas::CopySource>> copy_sources_by_part;
     bool committed = false;
-    bool failed = false;
+    bool failed = false;  /// Publication or a whole-part rename may have consumed staged entries.
     bool fail_next_file_registration = false;
 
     /// Memoizes, per (this transaction, ref), whether `unlinkFile` has already resolved a committed

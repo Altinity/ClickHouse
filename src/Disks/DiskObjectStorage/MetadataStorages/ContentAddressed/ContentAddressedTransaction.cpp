@@ -33,6 +33,7 @@
 #include <base/hex.h>
 #include <base/scope_guard.h>
 #include <ctime>
+#include <exception>
 #include <map>
 #include <optional>
 #include <span>
@@ -143,6 +144,36 @@ bool hasTopLevelFile(const std::vector<Cas::ManifestEntry> & entries)
         [](const Cas::ManifestEntry & e) { return e.path.find('/') == std::string::npos; });
 }
 
+enum class BaseAction
+{
+    NoBase,
+    Keep,
+    DropScratch,
+    Conflict,
+};
+
+/// Both rename and publication must recognize the same scratch files. A second disk transaction
+/// can publish text-index segments under the temporary part name before or after we start writing.
+/// Only a part with a finalized write and a top-level entry may replace those segments. A hardlink
+/// or a file move alone can also open a build, and nested writes alone may just extend the base.
+BaseAction decideBaseAction(const std::optional<Cas::ManifestRef> & base, const Cas::PartFolderView * current, bool can_replace_scratch)
+{
+    if (!current)
+        return base ? BaseAction::Conflict : BaseAction::NoBase;
+
+    /// A late scratch publication is allowed only if we have not already captured a different version.
+    if (base && *base != current->manifestId().ref)
+        return BaseAction::Conflict;
+
+    /// Other nested files (e.g. a projection) must survive, even if a root file was added after rename.
+    const auto & entries = current->manifest()->entries;
+    if (can_replace_scratch && !entries.empty()
+        && std::all_of(entries.begin(), entries.end(), [](const auto & entry) { return entry.path.starts_with("text_index_tmp/"); }))
+        return BaseAction::DropScratch;
+
+    return base ? BaseAction::Keep : BaseAction::Conflict;
+}
+
 }
 
 ContentAddressedTransaction::ContentAddressedTransaction(ContentAddressedMetadataStorage & metadata_storage_)
@@ -162,9 +193,8 @@ ContentAddressedTransaction::~ContentAddressedTransaction()
     if (committed)
         return;
 
-    /// No refs are published before `commit`; moving a part from a temporary to a final path is only
-    /// a re-key in this overlay. An abandoned transaction therefore has no early-published ref to
-    /// compensate for; it only needs to abandon still-open builds below.
+    /// A rename of an existing ref takes effect immediately. Abandoning staged edits must not
+    /// try to restore an old binding that may have changed again since the rename.
     for (auto & [key, st] : parts)
     {
         if (!st.build)
@@ -333,9 +363,8 @@ void ContentAddressedTransaction::putEntryForHardLinkOrMove(
 
     if (staged_payload)
     {
-        /// A file finalized in another part does not set `has_finalized_file_write` here.
-        /// Otherwise `publishStaging` could discard the destination's nested files as temporary
-        /// index segments. Only `moveDirectory` carries the flag when moving the whole part.
+        /// Transferring a file cannot establish that the destination has replaced its text-index
+        /// segments. Only a whole-part rename carries the source's finalized-write flag.
         putEntryWithStagedPayload(part_staging, std::move(entry), std::move(staged_payload));
         return;
     }
@@ -661,22 +690,15 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
     if (!st.entries.empty() || !st.content_removed.empty())
         existing_ref_view = metadata_storage.partAccess()->getView({ns, ref}, Cas::Freshness::ForceFresh);
 
-    /// A merge can use two disk transactions under `tmp_merge_<part>`. The first publishes the `text_index_tmp/` segments.
-    /// Once the merge has read them and written the final index files, the part transaction can drop the ref to the
-    /// segment manifest and publish the complete part manifest under the same name.
-    /// A hardlink or move can open a build solely for the destination. Such a transfer must preserve its base.
-    const bool should_drop_existing_ref = existing_ref_view && st.has_finalized_file_write
-        && (!st.base_manifest_ref || *st.base_manifest_ref == existing_ref_view->manifestId().ref)
-        && !hasTopLevelFile(existing_ref_view->manifest()->entries)
-        && hasTopLevelFile(st.entries);
-
-    /// A rewrite requires the ref to still point to its base manifest.
-    /// A write with no base expects the name to be free unless it can replace the temporary segment ref described above.
-    if (st.base_manifest_ref && (!existing_ref_view || existing_ref_view->manifestId().ref != *st.base_manifest_ref))
-        Cas::throwCasOwnershipConflict("ContentAddressedTransaction: committed part {}/{} was moved, dropped or repointed while its rewrite was staged; "
-            "the operation must be re-resolved", ns.string(), ref);
-    if (!st.base_manifest_ref && existing_ref_view && !should_drop_existing_ref)
+    const bool can_replace_scratch = existing_ref_view && st.has_finalized_file_write && hasTopLevelFile(st.entries);
+    const auto action = decideBaseAction(st.base_manifest_ref, existing_ref_view.get(), can_replace_scratch);
+    if (action == BaseAction::Conflict)
+    {
+        if (st.base_manifest_ref)
+            Cas::throwCasOwnershipConflict("ContentAddressedTransaction: committed part {}/{} was moved, dropped or repointed while its rewrite was staged; "
+                "the operation must be re-resolved", ns.string(), ref);
         Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {}/{} was published by another writer while this transaction was staging it", ns.string(), ref);
+    }
 
     std::vector<Cas::ManifestEntry> merged_manifest_entries;
     uint64_t inline_bytes_from_unchanged_base_entries = 0;
@@ -685,7 +707,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
     /// At `COMMIT`, `MergeTree` rewrites `txn_version.txt` to record the assigned commit sequence number. That disk transaction
     /// stages only the new `txn_version.txt`. Carry forward the base entries for `data.bin` and the other untouched files,
     /// including their inline bytes in the budget for the new manifest.
-    if (existing_ref_view && !should_drop_existing_ref)
+    if (action == BaseAction::Keep)
     {
         std::unordered_set<std::string_view> staged_entry_paths;
         for (const auto & entry : st.entries)
@@ -721,7 +743,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
                 "ContentAddressedTransaction: staged blob '{}' of {}/{} has neither a pending upload nor a copy source",
                 entry.path, ns.string(), ref);
 
-    if (should_drop_existing_ref)
+    if (action == BaseAction::DropScratch)
     {
         if (metadata_storage.partAccess()->dropRefExact({ns, ref}, existing_ref_view->manifestId().ref) == Cas::Removal::Mismatch)
             Cas::throwCasOwnershipConflict("ContentAddressedTransaction: scratch ref {}/{} was repointed while this transaction was staging the part",
@@ -730,7 +752,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         st.base_manifest_ref.reset();
         existing_ref_view.reset();
     }
-    else if (existing_ref_view)
+    else if (action == BaseAction::Keep)
     {
         /// The scratch precommit protects new blobs until repointRef publishes the merged manifest.
         if (st.build)
@@ -819,9 +841,7 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         return;
     }
 
-    /// Publish each staged part. [TXN-ONE-PIPELINE] This is the ONLY place a ref becomes durable — the
-    /// tmp->final rename is a pure overlay re-key. Commit
-    /// atomicity: there is no multi-ref atomic publish, so a publish that throws after
+    /// Publish each part's staged changes. There is no multi-ref atomic publish, so a publish that throws after
     /// earlier parts already published would leave a PARTIAL commit — some refs durably visible while
     /// the transaction reports failure, diverging the durable pool from the disk layer's all-or-nothing
     /// expectation. Track the refs THIS commit creates and, on any exception, best-effort unpublish
@@ -1385,13 +1405,8 @@ void ContentAddressedTransaction::discardStagingOf(const ContentAddressedMetadat
 
 void ContentAddressedTransaction::removeDirectory(const std::string & path)
 {
-    /// CONTRACT: `removeDirectory`/`moveDirectory` mutate durable refs at CALL TIME, not at commit —
-    /// this is the everything-immediate model, not a missed "defer to commit" opportunity. A part is
-    /// committed after `finalize` and renamed afterwards; anything that goes wrong after one of these
-    /// calls is undone by a COMPENSATING operation over already-committed state, the same way upstream MergeTree's own
-    /// `rollbackPartsToTemporaryState` and outdated-part cleanup run over committed disk state rather
-    /// than an in-memory intent log. Recording these as staged intents and applying them at commit would
-    /// duplicate that compensation machinery for no correctness gain.
+    /// Removing or renaming a committed ref takes effect immediately, even when a merge
+    /// still has staged edits. A later failure requires compensation against durable state.
     ///
     /// Remove gate (rev.7 §1): a Vanished disk answers no-op success (nothing to remove -- truth), so the
     /// enclosing DROP completes; a transient / IdentityLost disk throws 668 (the DROP re-queues).
@@ -1530,9 +1545,8 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
 
 void ContentAddressedTransaction::throwIfFinished(std::string_view operation) const
 {
-    /// Only an open transaction may transfer files. After publication, staged entries can outlive
-    /// their payloads and edits to a published part would be skipped. A failed publication cannot
-    /// be retried. Reject the transfer before changing staging or directly renaming a ref or file.
+    /// Published entries can outlive their payloads. A failed publication or part rename can
+    /// leave entries partially moved. Reject transfers before touching staging or durable refs.
     if (committed || failed)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
             "ContentAddressed: {} on a finished transaction (committed={}, failed={})",
@@ -1733,62 +1747,14 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
         if (src_key == dst_key)
             return;
 
-        /// Re-key a STAGED source into the destination. A move carries the
-        /// SOURCE's content to the destination — the POSIX `rename` semantic the rest of MergeTree
-        /// assumes, and exactly what `moveFile` does (`dst[file] = src_bytes`). On the happy path the
-        /// destination staging is freshly-created/empty so there is no collision at all; this only
-        /// matters if some future op-order stages the same mutable file under BOTH keys.
-        bool had_staged_source = false;
-        /// The committed manifest the source staging was based on (a rename of a committed part with
-        /// staged edits, e.g. a rollback's `delete_tmp_`); the re-key below drops it from the overlay.
-        std::optional<Cas::ManifestRef> staged_source_base;
-        bool staged_source_looks_like_full_part = false;
         if (auto src_it = parts.find(src_key); src_it != parts.end())
         {
-            had_staged_source = true;
             PartStaging & dst_st = parts[dst_key];
             PartStaging & src_st = src_it->second;
-            staged_source_base = src_st.base_manifest_ref;
-
-            /// Decide whether we can treat the files already published under the source name as temporary
-            /// and safely omit them from the manifest of the new `MergeTree` part.
-            ///
-            /// The ref log records changes to the binding between a part name and an immutable manifest.
-            /// - Drop the source ref. At commit, `publishStaging` builds the destination manifest solely from
-            ///   `st.entries`, without carrying over any entries from the source manifest.
-            /// - Rename the source ref if it still points to the base we staged against. At commit, `publishStaging`
-            ///   combines unchanged base entries with `st.entries` and repoints the renamed ref to the new manifest.
-            ///
-            /// Drop the source ref only when all three conditions hold.
-            /// 1. At least one file write was finalized for the staged source.
-            ///    One finalized write for this part rules out staging built solely from hardlinks and file moves.
-            ///
-            ///    Per-file operation                     Adds to `st.entries`    Sets `has_finalized_file_write`
-            ///    `writeFile` followed by `finalize`     yes                     yes
-            ///    `createHardLink` from another part     yes                     no
-            ///    `moveFile` from another part           yes                     no
-            ///
-            /// 2. The staged source contains a top-level file (possibly a different file).
-            ///    A complete part has files at its root. Nested writes alone may just add files to a subdirectory.
-            ///    Dropping the ref in that case would omit unchanged nested files from the destination manifest.
-            ///
-            /// 3. The committed source manifest has no top-level files (checked below).
-            ///    A top-level file such as `checksums.txt` suggests the source may already be a complete part.
-            ///    Without this check, we could omit unchanged column files from the new manifest or silently
-            ///    drop the ref another writer published under the source name.
-            ///
-            /// For example, a merge can replace the temporary segments published by a separate transaction
-            /// under `text_index_tmp/` in the new part once it has written the final text index.
-            ///
-            /// By "full part" we mean that this transaction appears to have all the entries needed to build
-            /// the final manifest without carrying over any entries from the committed source manifest.
-            ///
-            /// These three checks are a heuristic. They do not prove that the committed files are temporary.
-            /// When all three hold, we assume the final part needs no files found only in the committed
-            /// source manifest. If any of those nested files are still needed, building the destination
-            /// manifest solely from `st.entries` would omit them and could cause silent data loss.
-            /// We know of no SQL execution path that violates this assumption.
-            staged_source_looks_like_full_part = src_st.has_finalized_file_write && hasTopLevelFile(src_st.entries);
+            /// After merging the two sets of entries we can no longer tell which edits belonged to which base.
+            const auto src_base = src_st.base_manifest_ref;
+            const bool can_replace_scratch = src_st.has_finalized_file_write && hasTopLevelFile(src_st.entries);
+            const bool dst_had_based_edits = dst_st.base_manifest_ref && (!dst_st.entries.empty() || !dst_st.content_removed.empty());
 
             /// A written file still has provisional Blob placement. A borrowed Inline can
             /// represent the same bytes, so compare its payload to the staged file's full hash.
@@ -1814,6 +1780,16 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                     "source and destination staged different entries for the same file",
                     entry.path, src->ref, dst->ref);
             }
+
+            /// A collision above leaves both parts usable. From here on, even a source with no
+            /// entries can transfer removal marks. If the transfer or the subsequent ref operation
+            /// fails, committing this transaction could publish edits under the wrong name.
+            const int exceptions_at_entry = std::uncaught_exceptions();
+            SCOPE_EXIT({
+                if (std::uncaught_exceptions() > exceptions_at_entry)
+                    failed = true;
+            });
+
             for (auto & entry : src_st.entries)
             {
                 auto source = copySourceOf(src_st, entry.path);
@@ -1842,48 +1818,35 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
             }
             parts.erase(src_it);
 
-            /// A freshly-written part finalized tmp->final is re-keyed in the
-            /// overlay above (entries, removal marks, staging sources and build moved src->dst). The durable publish
-            /// happens only in this transaction's commit (the existing publishStaging loop), not in
-            /// this method. `MergeTree` commits a part right after `finalize` and renames it afterwards,
-            /// so this re-key serves a rename staged before any commit. No early-published ref to
-            /// compensate on abort within this method (see ~ContentAddressedTransaction).
-        }
-
-        if (had_staged_source)
-        {
-            /// With nested writes alone, rename the base we staged against or reject a competing publication.
-            const auto committed_at_src = metadata_storage.partAccess()->getView(src->refKey(), Cas::Freshness::ForceFresh);
-            if (staged_source_base && !committed_at_src)
-                Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was dropped while its staged edits were being renamed; "
-                    "the operation must be re-resolved", path_from);
-            if (committed_at_src)
+            const auto current = metadata_storage.partAccess()->getView(src->refKey(), Cas::Freshness::ForceFresh);
+            switch (decideBaseAction(src_base, current.get(), can_replace_scratch))
             {
-                const Cas::ManifestRef committed_ref = committed_at_src->manifestId().ref;
-                const auto & base_entries = committed_at_src->manifest()->entries;
-                const bool ours = staged_source_base && *staged_source_base == committed_ref;
-                const bool should_drop_source_ref = staged_source_looks_like_full_part && !hasTopLevelFile(base_entries);
-
-                if (!ours && !should_drop_source_ref)
-                    Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was published as a part by another writer while a staged part is renamed from it",
-                        path_from);
-                /// Our staged edits ride on their base: rename the committed ref now (durable at this call, like
-                /// every committed-part rename) and give the destination staging that manifest as its base, so
-                /// `publishStaging` merges the delta into it under the new name the way it does for an edit in
-                /// place; files neither removed nor rewritten survive. The rename is conditional on the manifest
-                /// the ownership check read.
-                if (ours && !should_drop_source_ref)
-                {
-                    const auto renamed = metadata_storage.partAccess()->renameCommittedRef(src->refKey(), dst->refKey(), committed_ref);
-                    if (!renamed)
-                        Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was dropped while a staged part was renamed from it", path_from);
-                    parts[dst_key].base_manifest_ref = renamed->destination;
-                    retargetCopySource(src->refKey(), dst->refKey(), *renamed);
+                case BaseAction::NoBase:
                     return;
-                }
-                if (metadata_storage.partAccess()->dropRefExact(src->refKey(), committed_ref) == Cas::Removal::Mismatch)
-                    Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was repointed while a staged part was renamed from it", path_from);
+                case BaseAction::Conflict:
+                    Cas::throwCasOwnershipConflict(
+                        "ContentAddressedTransaction: {} was published, dropped or repointed while its staged edits were being renamed",
+                        path_from);
+                case BaseAction::DropScratch:
+                    if (metadata_storage.partAccess()->dropRefExact(src->refKey(), current->manifestId().ref) == Cas::Removal::Mismatch)
+                        Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was repointed while a staged part was renamed from it", path_from);
+                    return;
+                case BaseAction::Keep:
+                    break;
             }
+
+            /// The rename supplies a new base for the destination. Even if that name is now free,
+            /// an unlink staged against its old base must not remove the source's file at the same path.
+            if (dst_had_based_edits)
+                Cas::throwCasOwnershipConflict(
+                    "ContentAddressedTransaction: cannot rename {} to {}: destination has staged edits against its own base",
+                    path_from, path_to);
+
+            const auto renamed = metadata_storage.partAccess()->renameCommittedRef(src->refKey(), dst->refKey(), current->manifestId().ref);
+            if (!renamed)
+                Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was dropped while a staged part was renamed from it", path_from);
+            dst_st.base_manifest_ref = renamed->destination;
+            retargetCopySource(src->refKey(), dst->refKey(), *renamed);
             return;
         }
 
