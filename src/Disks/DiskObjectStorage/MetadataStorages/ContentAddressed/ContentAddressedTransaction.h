@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -45,8 +46,8 @@ namespace DB
 /// when a write exceeds either memory limit. Commit chooses placement per manifest from the
 /// final paths and sizes. Readers and uploads can retain the source after publication.
 ///
-/// Each part file updates the same staging state on finalization. Callers must serialize
-/// these finalizations with each other and with all other access to that state, including `commit`.
+/// Writers for distinct part files may finalize concurrently. Other access to staging,
+/// including `commit`, must not overlap with finalization.
 class ContentAddressedTransaction : public IMetadataTransaction
 {
 public:
@@ -197,6 +198,11 @@ private:
     };
 
     std::shared_ptr<Cas::InlineWriteMemoryBudget> inline_write_budget;
+
+    /// `MergeTree` currently finalizes writers sequentially, but the disk transaction interface does not
+    /// require this. Serialize registration so future parallel finalizations cannot race when creating
+    /// a part's build or updating its manifest entries.
+    std::mutex file_registration_mutex;
 
     /// Keyed by (namespace string, ref name) — the routed identity, so live/detached/shadow
     /// stagings never collide.

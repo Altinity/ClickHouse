@@ -1112,6 +1112,7 @@ void ContentAddressedTransaction::createMetadataFile(const std::string &, const 
 void ContentAddressedTransaction::registerFinalizedPartFile(
     const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size, const std::shared_ptr<StagedPartFilePayload> & staged_payload)
 {
+    std::lock_guard lock(file_registration_mutex);
     auto & part_staging = stagingFor(route);
     const bool had_build = bool(part_staging.build);
     buildFor(route, part_staging);
