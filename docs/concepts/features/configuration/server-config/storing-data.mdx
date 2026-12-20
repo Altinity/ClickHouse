@@ -508,17 +508,15 @@ belongs to the object-storage or generic disk layer.
 These are the commonly used settings; see [Configuration](/antalya/cas/configuration) for the full
 disk-level and server-level settings surface.
 
-- `cas_scratch_path` — a real, server-local filesystem directory used to spill the write buffer before it
-  is committed to the pool (never the object-storage key prefix). Defaults to
-  `<clickhouse-path>/disks/<disk_name>/cas_scratch/`. A relative override is anchored to the server
-  data path, not the process's current working directory.
-- `cas_staging_backend` — `local` (default) or `s3`. Selects where CAS stages part files that always
-  use blob placement, such as column data and marks. A writable disk configured with `s3` requires native
-  same-store copy. Writers for files eligible for inline placement share a 16 MiB budget for
-  payload buffers per disk transaction. With either backend, CAS spills an inline candidate to
-  `cas_scratch_path` if it grows beyond 1 MiB or its writer cannot reserve the next buffer within that budget.
+- `cas_scratch_path` — server-local directory for temporary files. Defaults to
+  `<clickhouse-path>/disks/<disk_name>/cas_scratch/`. Relative paths resolve against the server data path.
+  Even with `cas_staging_backend = s3`, CAS spills an inline candidate here if it grows beyond 1 MiB
+  or its writer cannot reserve the next buffer within the disk transaction's shared 16 MiB payload budget.
   At commit, CAS can read a spilled file back and store it inline if it fits the 1 MiB per-file
   limit and the separate 16 MiB limit on inline data per manifest.
+- `cas_staging_backend` — `local` (default) or `s3`. Selects where CAS stages part files that always
+  use blob placement, such as column data and marks. A writable disk configured with `s3` requires native
+  same-store copy.
 - `cas_blob_hash` — `cityhash128` (default), `xxh3-128`, or `sha256`. Selects the pool's blob
   content-hash function. The choice is fixed at pool creation; a reopen whose `cas_blob_hash` disagrees
   with the pool's recorded algorithm fails closed. See

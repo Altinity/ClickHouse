@@ -371,7 +371,11 @@ void ContentAddressedTransaction::putBorrowedBlobEntry(
 }
 
 void ContentAddressedTransaction::putEntryForHardLinkOrMove(
-    PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePayloadPtr staged_payload)
+    const ContentAddressedMetadataStorage::Route & dst,
+    PartStaging & part_staging,
+    Cas::ManifestEntry && entry,
+    std::shared_ptr<Cas::CopySource> borrowed_blob_source,
+    StagedPartFilePayloadPtr staged_payload)
 {
     chassert(!(borrowed_blob_source && staged_payload));
 
@@ -396,7 +400,8 @@ void ContentAddressedTransaction::putEntryForHardLinkOrMove(
     }
 
     throw Exception(ErrorCodes::LOGICAL_ERROR,
-        "ContentAddressed: cannot link or move blob entry '{}' with no staged payload or borrowed source", entry.path);
+        "ContentAddressed: cannot link or move blob entry to '{}/{}/{}' with no staged payload or borrowed source",
+        dst.ns.string(), dst.ref, entry.path);
 }
 
 void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string & path)
@@ -1629,7 +1634,7 @@ void ContentAddressedTransaction::createHardLink(const std::string & path_from, 
                 build.adoptEvidence(entry);
             entry.path = dst->file;
 
-            putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(staged_payload));
+            putEntryForHardLinkOrMove(*dst, dst_st, std::move(entry), std::move(source), std::move(staged_payload));
             return;
         }
     }
@@ -1656,7 +1661,7 @@ void ContentAddressedTransaction::createHardLink(const std::string & path_from, 
     entry.path = dst->file;
     auto source = entry.placement == Cas::EntryPlacement::Blob ? borrowed : nullptr;
 
-    putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), {});
+    putEntryForHardLinkOrMove(*dst, dst_st, std::move(entry), std::move(source), {});
 }
 
 void ContentAddressedTransaction::setLastModified(const std::string &, const Poco::Timestamp &)
@@ -1779,11 +1784,9 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
         }
     }
 
-    /// Every remaining shape is a PART-DIR move: (ns, ref) -> (ns', ref') with empty files. This
-    /// uniformly covers tmp->final (staged), committed renames (delete_tmp_, merge results),
-    /// DETACH (live -> detached ns), detached renames (attaching_/deleting_), and ATTACH
-    /// (detached -> live ns) - in the new layout they are all the same two moves: re-key any
-    /// staging, then move any committed ref.
+    /// A whole-part rename transfers staged edits to the destination. If the source has a committed
+    /// ref, rename it to preserve the base or drop it when the staged part replaces temporary
+    /// text-index segments (`DropScratch`). A missing or changed captured base is a conflict.
     if (!src->ref.empty() && src->file.empty() && !dst->ref.empty() && dst->file.empty())
     {
         const std::pair<std::string, std::string> src_key{src->ns.string(), src->ref};
@@ -1838,7 +1841,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
             {
                 auto source = copySourceOf(src_st, entry.path);
                 auto staged_payload = findStagedPayload(src_st, entry.path);
-                putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(staged_payload));
+                putEntryForHardLinkOrMove(*dst, dst_st, std::move(entry), std::move(source), std::move(staged_payload));
             }
             /// Carry any staged removal marks forward too — a re-key of the
             /// staging key must not silently drop them.
@@ -2025,7 +2028,7 @@ void ContentAddressedTransaction::moveFile(const std::string & path_from, const 
         entry.path = dst->file;
         markVacatedInBase(*src, src_st, {src->file});
 
-        putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(staged_payload));
+        putEntryForHardLinkOrMove(*dst, dst_st, std::move(entry), std::move(source), std::move(staged_payload));
         eraseEntry(src_st, src->file);
         return;
     }

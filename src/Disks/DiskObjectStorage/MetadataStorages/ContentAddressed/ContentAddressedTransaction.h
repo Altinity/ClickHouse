@@ -255,7 +255,11 @@ private:
 
     /// Hardlinks and moves carry the original file or copy source to the destination path. An entry can have at most one.
     static void putEntryForHardLinkOrMove(
-        PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePayloadPtr staged_payload);
+        const ContentAddressedMetadataStorage::Route & dst,
+        PartStaging & part_staging,
+        Cas::ManifestEntry && entry,
+        std::shared_ptr<Cas::CopySource> borrowed_blob_source,
+        StagedPartFilePayloadPtr staged_payload);
 
     static void eraseEntry(PartStaging & st, const std::string & path);
     /// Renames `entry`, an element of `st.entries`, in place; `new_path` must not be staged.

@@ -2807,7 +2807,7 @@ TEST(CASTransactionRename, FailureDuringEntryTransfer)
         writeFileTx(tx, kCollisionSource + "/good.bin", "first");
         dynamic_cast<DB::ContentAddressedTransaction &>(tx).stageUnprovenBlobEntryForTest(
             kCollisionSource + "/bad.bin", DB::Cas::tests::blobRefOf(1), 16);
-        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "no staged payload or borrowed source",
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "/all_1_2_1/bad.bin' with no staged payload or borrowed source",
             [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
         expectInFlightBytes(tx, kCollisionDestination + "/good.bin", "first");
         EXPECT_FALSE(storage.existsDirectory(kCollisionDestination));
@@ -2819,7 +2819,7 @@ TEST(CASTransactionRename, FailureDuringEntryTransfer)
         auto storage = openTxStorage();
         auto tx = storage->createTransaction();
         partial_move(*storage, *tx);
-    }, "no staged payload or borrowed source");
+    }, "/all_1_2_1/bad.bin' with no staged payload or borrowed source");
 #else
     expectCommitBlockedAfterRename(partial_move);
 #endif
@@ -3246,9 +3246,10 @@ TEST(CASTransactionStagedCopies, MoveUnprovenBlobInOpenTransaction)
     CAS_EXPECT_DEATH({
         prepareTransferDeathTest();
         move_unproven();
-    }, "no staged payload or borrowed source");
+    }, "/all_1_1_0/new.bin' with no staged payload or borrowed source");
 #else
-    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "no staged payload or borrowed source", move_unproven);
+    DB::Cas::tests::expectThrowsCodeWithMessage(
+        DB::ErrorCodes::LOGICAL_ERROR, "/all_1_1_0/new.bin' with no staged payload or borrowed source", move_unproven);
 #endif
 }
 
