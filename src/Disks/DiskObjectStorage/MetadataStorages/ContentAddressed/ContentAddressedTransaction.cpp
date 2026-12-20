@@ -14,6 +14,7 @@
 #include <IO/copyData.h>
 #include <Disks/IO/WriteBufferInlineOrBlob.h>
 #include <Disks/IDiskTransaction.h>
+#include <Core/MergeTreePartPaths.h>
 #include <Common/thread_local_rng.h>
 #include <Common/config_version.h>
 #include <algorithm>
@@ -175,8 +176,12 @@ BaseAction decideBaseAction(const std::optional<Cas::ManifestRef> & base, const 
 
     /// Other nested files (e.g. a projection) must survive, even if a root file was added after rename.
     const auto & entries = current->manifest()->entries;
-    if (can_replace_scratch && !entries.empty()
-        && std::all_of(entries.begin(), entries.end(), [](const auto & entry) { return entry.path.starts_with("text_index_tmp/"); }))
+    const auto is_scratch = [](const auto & entry)
+    {
+        constexpr std::string_view dir = MergeTreePartPaths::TEXT_INDEX_TMP_DIR;
+        return entry.path.size() > dir.size() && entry.path[dir.size()] == '/' && entry.path.starts_with(dir);
+    };
+    if (can_replace_scratch && !entries.empty() && std::all_of(entries.begin(), entries.end(), is_scratch))
         return BaseAction::DropScratch;
 
     return base ? BaseAction::Keep : BaseAction::Conflict;
