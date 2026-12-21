@@ -58,6 +58,13 @@ extern const int NOT_IMPLEMENTED;
 extern const int QUERY_WAS_CANCELLED;
 }
 
+namespace ProfileEvents
+{
+extern const Event CASBlobsReused;
+extern const Event CASBlobsWritten;
+extern const Event CASBlobsWrittenBytes;
+}
+
 namespace DB::FailPoints
 {
 extern const char thread_group_switcher_post_attach_failure[];
@@ -533,6 +540,27 @@ TEST(CASUploadFanout, DuplicateRefsLaunchOneTask)
     EXPECT_EQ(build->dependencyProof(idOf(payload)), BlobDependencyProof::Materialized)
         << "the one task's dep was merged";
     EXPECT_EQ(build->depsSnapshotForTest().size(), 1u) << "exactly one dep for the unique ref";
+}
+
+/// Hardlinked copies in one part need one blob: one upload task, so one write.
+TEST(CASObjectEvents, HardlinkedCopiesCountOneBlob)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-dup"};
+    auto build = precommitBuildFor(s, ns, "part");
+    const String payload = "events-dup-fresh-payload";
+    std::vector<BlobUploadRequest> reqs{localRequest(payload), localRequest(payload)};
+    const uint64_t written_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten];
+    const uint64_t written_bytes_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenBytes];
+    const uint64_t reused_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsReused];
+
+    auto pool = makePool(4);
+    fanOutBlobUploads(*build, reqs, *pool);
+
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten] - written_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenBytes] - written_bytes_before, payload.size());
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsReused] - reused_before, 0u);
 }
 
 /// Test 2, conflicting-size backstop: two records for the SAME ref with different declared sizes are a

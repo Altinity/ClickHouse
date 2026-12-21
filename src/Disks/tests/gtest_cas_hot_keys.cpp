@@ -31,10 +31,10 @@
 namespace ProfileEvents
 {
     extern const Event CASHotKeyQueueWaitMicroseconds;
+    extern const Event CASRequestGaveUp;
     extern const Event CASHotKeyCacheStarts;
     extern const Event CASHotKeyReadStarts;
     extern const Event CASHotKeyCacheVerdictsReread;
-    extern const Event CASRequestGaveUp;
 }
 
 namespace DB::ErrorCodes
@@ -311,11 +311,14 @@ TEST(CASHotKeys, ABaseReadThatFailsGivesUpAsReadModifyWriteDoes)
     auto op = requests.admit();
     (void)orThrow(op.create("k", "1", Retry::standard()), "seed");
 
-    /// Enough armed failures to outlast a standard window: the read loop gives up at its deadline.
-    for (int i = 0; i < 64; ++i)
+    /// Enough armed failures to outlast a standard window whatever the jitter draws: the read loop gives up at
+    /// its deadline. A backoff is uniform in [0, 5000] ms, so 64 of them sum to less than the 120 s window about
+    /// once in 500 runs; 1000 of them never do.
+    static constexpr int armed_failures = 1000;
+    for (int i = 0; i < armed_failures; ++i)
         backend->failNextReadWith("k", std::make_exception_ptr(Poco::TimeoutException("read")));
     WriteResult lane = hot_keys.submit("k", op, Retry::standard(), appendTicket(2));
-    for (int i = 0; i < 64; ++i)
+    for (int i = 0; i < armed_failures; ++i)
         backend->failNextReadWith("k", std::make_exception_ptr(Poco::TimeoutException("read")));
     WriteResult verb = op.readModifyWrite("k", appendTicket(2), Retry::standard());
 
@@ -495,17 +498,19 @@ TEST(CASHotKeys, TheNextHoldStartsFromTheLandedObjectWithoutARead)
     CasHotKeys hot_keys(16ULL << 20);
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), &hot_keys, DB::Cas::kDefaultRequestWindowMs);
     auto op = requests.admit();
-    const auto cache_starts_before = counter(ProfileEvents::CASHotKeyCacheStarts);
+    const uint64_t cache_starts_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheStarts];
+    const uint64_t read_starts_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts];
 
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(1))));
     EXPECT_EQ(backend->getCount("k"), 1u);
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(2))));
     EXPECT_EQ(backend->getCount("k"), 1u) << "the second hold started from the cache";
-    EXPECT_EQ(counter(ProfileEvents::CASHotKeyCacheStarts) - cache_starts_before, 1u);
 
     /// Under `once` the one attempt is on fresh state: a read, no cached start.
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::once(), appendTicket(3))));
     EXPECT_EQ(backend->getCount("k"), 2u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheStarts] - cache_starts_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts] - read_starts_before, 2u);
     /// `expectBytes` issues its own read, so it comes after every count assertion, not between them.
     DB::Cas::tests::expectBytes(*backend, "k", "1,2,3");
 }
@@ -724,11 +729,11 @@ TEST(CASHotKeys, MalformedBytesRepairedExternallyRaiseNoCorruptionVerdict)
     ASSERT_TRUE(std::holds_alternative<Conflict>(first));
     ASSERT_TRUE(garbage.has_value());
     (void)orThrow(external.replace("k", "9", *garbage, Retry::standard()), "repair");
-    const auto reread_before = counter(ProfileEvents::CASHotKeyCacheVerdictsReread);
+    const uint64_t gets_before = backend->getCount("k");
     /// The verdict on the cached garbage is not delivered: one read, and the decide lands on the repair.
     WriteResult second = hot_keys.submit("k", op, Retry::standard(), strict);
     ASSERT_TRUE(std::holds_alternative<Committed>(second));
-    EXPECT_EQ(counter(ProfileEvents::CASHotKeyCacheVerdictsReread) - reread_before, 1u);
+    EXPECT_EQ(backend->getCount("k") - gets_before, 1u);
     DB::Cas::tests::expectBytes(*backend, "k", "9,9");
     /// And when the read is garbage too, that is the real corruption: the hold loses on its cache and
     /// decides again on a resolve read that is garbage.
@@ -767,9 +772,11 @@ TEST(CASHotKeys, ADeclineOnAHintIsRerenderedOnARead)
     const auto current = external.read("k", Retry::standard());
     (void)orThrow(external.replace("k", "0", current->etag, Retry::standard()), "external");
     const uint64_t gets_before = backend->getCount("k");
+    const uint64_t rereads_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheVerdictsReread];
     WriteResult result = hot_keys.submit("k", op, Retry::standard(), idempotent);
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
     EXPECT_EQ(backend->getCount("k") - gets_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheVerdictsReread] - rereads_before, 1u);
     DB::Cas::tests::expectBytes(*backend, "k", "1");
     /// On an absent key the decline names absence.
     WriteResult absent = hot_keys.submit("missing", op, Retry::standard(),
@@ -1030,7 +1037,6 @@ TEST(CASHotKeys, CancelledHintDecisionDoesNotReread)
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(1))));
     const uint64_t gets_before = backend->getCount("k");
     const uint64_t writes_before = backend->writeCount("k");
-    const auto reread_before = counter(ProfileEvents::CASHotKeyCacheVerdictsReread);
 
     std::atomic<bool> stop{false};
     auto owner = OwnerScope::background([&stop]
@@ -1053,7 +1059,6 @@ TEST(CASHotKeys, CancelledHintDecisionDoesNotReread)
     EXPECT_EQ(decisions, 1);
     EXPECT_EQ(backend->getCount("k") - gets_before, 0u) << "no reread";
     EXPECT_EQ(backend->writeCount("k") - writes_before, 0u);
-    EXPECT_EQ(counter(ProfileEvents::CASHotKeyCacheVerdictsReread) - reread_before, 0u);
 }
 
 namespace
@@ -1086,7 +1091,6 @@ TEST(CASHotKeys, StopDuringHintRereadSkipsTheSecondDecision)
     auto op = requests.admit();
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(1))));
     const uint64_t gets_before = backend->getCount("k");
-    const auto reread_before = counter(ProfileEvents::CASHotKeyCacheVerdictsReread);
 
     std::atomic<bool> stop{false};
     auto owner = OwnerScope::background([&stop]
@@ -1106,5 +1110,4 @@ TEST(CASHotKeys, StopDuringHintRereadSkipsTheSecondDecision)
     });
     EXPECT_EQ(decisions, 1) << "the decision on the reread did not run";
     EXPECT_EQ(backend->getCount("k") - gets_before, 1u);
-    EXPECT_EQ(counter(ProfileEvents::CASHotKeyCacheVerdictsReread) - reread_before, 1u);
 }

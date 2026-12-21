@@ -13,7 +13,7 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
 PREV="0 0 0"
 counts() {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
-    CUR=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'build_publish'), countIf(event_type = 'manifest_put'), countIf(event_type = 'ref_move')
+    CUR=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'RefPublish'), countIf(event_type = 'ManifestWrite'), countIf(event_type = 'RefMove')
         FROM system.cas_log WHERE disk_name = '${CLICKHOUSE_DATABASE}_tr'")
     read -r p0 m0 r0 <<< "$PREV"
     read -r p1 m1 r1 <<< "$CUR"

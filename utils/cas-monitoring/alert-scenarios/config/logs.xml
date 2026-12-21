@@ -1,0 +1,22 @@
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <console>true</console>
+    </logger>
+    <cas_log>
+        <database>system</database>
+        <table>cas_log</table>
+        <flush_interval_milliseconds>2000</flush_interval_milliseconds>
+    </cas_log>
+    <cas_gc_log>
+        <database>system</database>
+        <table>cas_gc_log</table>
+        <flush_interval_milliseconds>2000</flush_interval_milliseconds>
+    </cas_gc_log>
+    <text_log>
+        <database>system</database>
+        <table>text_log</table>
+        <level>information</level>
+        <flush_interval_milliseconds>2000</flush_interval_milliseconds>
+    </text_log>
+</clickhouse>

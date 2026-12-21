@@ -1,16 +1,20 @@
 #include <gtest/gtest.h>
-#include <Common/ProfileEvents.h>
 #include <Common/tests/gtest_global_context.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ContentAddressedLog.h>
+
+#include <Poco/AutoPtr.h>
+#include <Poco/Util/XMLConfiguration.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 
 using namespace DB::Cas;
@@ -18,11 +22,6 @@ using namespace DB::Cas;
 namespace DB::ContentAddressedSetting
 {
 extern const ContentAddressedSettingsBool gc_enabled;
-}
-
-namespace ProfileEvents
-{
-extern const Event CASEventDroppedContextExpired;
 }
 
 namespace
@@ -60,9 +59,19 @@ void emitTestEvent(DB::ContentAddressedMetadataStorage & storage)
         throw std::runtime_error("test storage has no pool");
     EventEmitter{*pool}.emit([](CasEvent & event)
     {
-        event.type = CasEventType::Exception;
-        event.reason = "test event";
+        classifyEvent(event, CasLogEventType::BuildAbort, CasEventStatus::Failed);
     });
+}
+
+/// Bypasses the `hasEventSink` gate, so the delivery function itself runs.
+void emitTestEventPastTheGate(DB::ContentAddressedMetadataStorage & storage)
+{
+    auto pool = storage.poolForTest();
+    if (!pool)
+        throw std::runtime_error("test storage has no pool");
+    CasEvent event;
+    classifyEvent(event, CasLogEventType::BuildAbort, CasEventStatus::Failed);
+    pool->emitEvent(std::move(event));
 }
 
 /// Open a pool, arm one teardown phase to throw, destroy it, and report whether the clean-release
@@ -122,64 +131,58 @@ TEST(CASShutdownExitTest, TeardownPhase3ThrowExitsCleanly)
 }
 
 /// `Server.cpp` calls `resetSharedContext` immediately before releasing the context. An event emitted
-/// in that window must be skipped safely, not dereference a null `shared`.
+/// in that window must not dereference a null `shared`.
 TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(
         {
             auto context = makeTestContext();
+            /// The section gives the sink a queue and opens its gate, so the emits run the real sink.
+            std::istringstream config_text("<clickhouse><cas_log/></clickhouse>"); /// STYLE_CHECK_ALLOW_STD_STRING_STREAM
+            context->setConfig(Poco::AutoPtr<Poco::Util::XMLConfiguration>(new Poco::Util::XMLConfiguration(config_text)));
             auto storage = openTestStorage(context);
             ASSERT_TRUE(storage->poolForTest()->hasEventSink());
+            const auto queue = DB::ContentAddressedLog::tryGetLogQueue();
+            if (!queue)
+                std::_Exit(2);
+            const auto before_reset = queue->getLastLogIndex();
             emitTestEvent(*storage);
+            const auto after_first = queue->getLastLogIndex();
             context->resetSharedContext();
             emitTestEvent(*storage);
-            std::_Exit(0);
+            const auto after_second = queue->getLastLogIndex();
+            /// Each emit must reach the log's queue, on both sides of the reset.
+            std::_Exit(after_first == before_reset + 1 && after_second == after_first + 1 ? 0 : 1);
         },
         ::testing::ExitedWithCode(0), "");
 }
 
-/// An EXPIRED weak reference is the one case that is counted.
-TEST(CASShutdownContext, ExpiredContextDropsTheEventAndCountsIt)
-{
-    auto context = makeTestContext();
-    auto storage = openTestStorage(context);
-    ASSERT_TRUE(storage->poolForTest()->hasEventSink());
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-
-    context.reset();
-    emitTestEvent(*storage);
-
-    const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-    EXPECT_EQ(after - before, 1u);
-}
-
-/// `nullptr` at construction means the integration is off. Nothing is emitted and NOTHING is counted --
-/// several existing suites construct the storage this way.
-TEST(CASShutdownContext, DisabledIntegrationCountsNothing)
+/// `nullptr` at construction means the integration is off: nothing is emitted and no queue is created.
+/// Several existing suites construct the storage this way.
+TEST(CASShutdownContext, DisabledIntegrationCreatesNoQueue)
 {
     auto storage = openTestStorage();
     ASSERT_FALSE(storage->poolForTest()->hasEventSink());
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
 
     emitTestEvent(*storage);
+    emitTestEventPastTheGate(*storage);
 
-    const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-    EXPECT_EQ(after - before, 0u);
+    EXPECT_EQ(DB::ContentAddressedLog::tryGetLogQueue(), nullptr);
 }
 
-/// A live context whose system log is not configured is ordinary steady state: no emit, no count.
-TEST(CASShutdownContext, MissingSystemLogCountsNothing)
+/// A live context whose config has no `cas_log` section is ordinary steady state: no queue, and no event
+/// is built.
+TEST(CASShutdownContext, MissingSystemLogBuildsNoEventAndCreatesNoQueue)
 {
     auto context = makeTestContext();
     auto storage = openTestStorage(context);
-    ASSERT_TRUE(storage->poolForTest()->hasEventSink());
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
+    ASSERT_FALSE(storage->poolForTest()->hasEventSink());
 
-    emitTestEvent(*storage);
+    EventEmitter{*storage->poolForTest()}.emit([](CasEvent &) { FAIL() << "an event was built without a `cas_log`"; });
+    emitTestEventPastTheGate(*storage);
 
-    const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-    EXPECT_EQ(after - before, 0u);
+    EXPECT_EQ(DB::ContentAddressedLog::tryGetLogQueue(), nullptr);
 }
 
 /// The storage must no longer keep the context alive. This is the property `Server.cpp` relies on when

@@ -6,8 +6,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInstrumentedBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
 #include <Disks/tests/cas_test_helpers.h>
-#include <Common/ProfileEvents.h>
 #include <IO/Expect404ResponseScope.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
@@ -519,75 +519,52 @@ TEST(CASBackendStream, StreamsWholeBodyOrNullWhenAbsent)
 }
 
 // =====================================================================
-// B168 P0: InstrumentedBackend per-namespace/op ProfileEvents
+// InstrumentedBackend
 // =====================================================================
 
-namespace ProfileEvents
+TEST(CASInstrumentedBackend, ClassifierAndRequestCells)
 {
-extern const Event CASBlobPut;
-extern const Event CASBlobPutDeduplicated;
-extern const Event CASBlobHead;
-extern const Event CASBlobHeadMiss;
-extern const Event CASGCPut;
-}
-
-TEST(CASInstrumentedBackend, ClassifierAndPerNamespaceOpEvents)
-{
-    /// Namespace classification by substring.
-    EXPECT_EQ(classifyCasNs("pool/blobs/ab/abcdef", "pool"), CasNs::Blob);
-    EXPECT_EQ(classifyCasNs("pool/gc/registry", "pool"), CasNs::Gc);   /// gc/ prefix covers GC state (state, retired sets, etc.)
-    EXPECT_EQ(classifyCasNs("pool/roots/default/_files/x", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/gc/state", "pool"), CasNs::Gc);
-    /// D3: the old per-server-control key shapes (`_watermark`, `_precommits/<n>`) have no producer
-    /// anymore -- control state now lives under `/gc/server-roots/...` (classifies as Gc). A key of
-    /// this legacy shape, if it ever showed up, would fall through to the generic /roots/ rule.
-    EXPECT_EQ(classifyCasNs("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_watermark", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_precommits/3", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/_pool_meta", "pool"), CasNs::Other);
-    /// Final opaque-life layout: both immutable streams and point/path-addressed state remain Root
-    /// instrumentation, while part manifests remain Manifest. None may fall into Other (the
-    /// 2026-07-03 operator-stand CREATE storm misread as CASOtherHeadMiss=102 because of this).
-    EXPECT_EQ(classifyCasNs("pool/cas/ns/stream/00000000000000000000000000000017/_log/1-1.zst", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/cas/ns/state/00000000000000000000000000000017/_ckpt.zst", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/cas/ns/state/00000000000000000000000000000017/_files/format_version.txt", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/cas/manifests/0/srv/store/d18/uuid@cas@/24/1/000001.proto", "pool"), CasNs::Manifest);
+    EXPECT_EQ(classifyCasObject("pool/blobs/ab/abcdef", "pool"), CasObject::Blob);
+    EXPECT_EQ(classifyCasObject("pool/gc/registry", "pool"), CasObject::GcState);
+    EXPECT_EQ(classifyCasObject("pool/roots/default/_files/x", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/gc/state", "pool"), CasObject::GcState);
+    EXPECT_EQ(classifyCasObject("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_watermark", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_precommits/3", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/_pool_meta", "pool"), CasObject::Other);
+    EXPECT_EQ(classifyCasObject("pool/cas/ns/stream/00000000000000000000000000000017/_log/1-1.zst", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/cas/ns/state/00000000000000000000000000000017/_ckpt.zst", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/cas/ns/state/00000000000000000000000000000017/_files/format_version.txt", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/cas/manifests/0/srv/store/d18/uuid@cas@/24/1/000001.proto", "pool"), CasObject::Manifest);
 
     auto inner = std::make_shared<InMemoryBackend>();
     auto instrumented = std::make_shared<InstrumentedBackend>(inner, "pool");
     CasRequests requests = openRequestsForTest(instrumented);
     CasOperation op = requests.admit();
 
-    using ProfileEvents::global_counters;
-    const auto blob_put_before   = global_counters[ProfileEvents::CASBlobPut];
-    const auto blob_dedup_before = global_counters[ProfileEvents::CASBlobPutDeduplicated];
-    const auto blob_head_before  = global_counters[ProfileEvents::CASBlobHead];
-    const auto blob_miss_before  = global_counters[ProfileEvents::CASBlobHeadMiss];
-    const auto gc_put_before     = global_counters[ProfileEvents::CASGCPut];
+    const auto cell = [](CasObject object, CasRequest request, CasRequestOutcome outcome)
+    {
+        return casRequestCount(object, request, outcome);
+    };
+    const double blob_put_before = cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok);
+    const double blob_exists_before = cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Exists);
+    const double blob_head_before = cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Ok);
+    const double blob_miss_before = cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Miss);
+    const double gc_put_before = cell(CasObject::GcState, CasRequest::Put, CasRequestOutcome::Ok);
 
     const String blob_key = "pool/blobs/ab/abcdef0123456789";
 
-    /// First create of a blob ⇒ Put.
     EXPECT_TRUE(std::holds_alternative<Committed>(op.create(blob_key, "payload", Retry::once())));
-    /// Second create of the same key ⇒ PutDeduplicated (content already exists).
     EXPECT_TRUE(std::holds_alternative<Conflict>(op.create(blob_key, "payload", Retry::once())));
-    /// head of an absent blob key ⇒ HeadMiss (the 404 signal).
     EXPECT_FALSE(op.head("pool/blobs/zz/absent", Retry::once()).has_value());
-    /// head of the present blob key ⇒ Head.
+    EXPECT_FALSE(op.head("pool/blobs/zz/absent2", Retry::once()).has_value());
     EXPECT_TRUE(op.head(blob_key, Retry::once()).has_value());
-    /// create on a gc key ⇒ Gc Put.
     EXPECT_TRUE(std::holds_alternative<Committed>(op.create("pool/gc/state", "g1", Retry::once())));
-    /// Under coverage builds ProfileEvents propagate into a thread-local subtree that does not reach
-    /// `global_counters`; deltas read 0 there only (see gtest_unique_key_index_cache).
-#if !WITH_COVERAGE
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPut]      - blob_put_before,   1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPutDeduplicated] - blob_dedup_before, 1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobHead]     - blob_head_before,  1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobHeadMiss] - blob_miss_before,  1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASGCPut]        - gc_put_before,     1u);
-#else
-    (void)blob_put_before; (void)blob_dedup_before; (void)blob_head_before;
-    (void)blob_miss_before; (void)gc_put_before;
-#endif
+
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok) - blob_put_before, 1);
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Exists) - blob_exists_before, 1);
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Ok) - blob_head_before, 1);
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Miss) - blob_miss_before, 2);
+    EXPECT_EQ(cell(CasObject::GcState, CasRequest::Put, CasRequestOutcome::Ok) - gc_put_before, 1);
 }
 
 TEST(CASInstrumentedBackend, PublishBlobDelegatesOnceAndRecordsOnePhysicalBlobWrite)
@@ -597,8 +574,7 @@ TEST(CASInstrumentedBackend, PublishBlobDelegatesOnceAndRecordsOnePhysicalBlobWr
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
 
-    using ProfileEvents::global_counters;
-    const auto blob_put_before = global_counters[ProfileEvents::CASBlobPut];
+    const double blob_put_before = casRequestCount(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok);
 
     const auto request = streamingPublication("pool/blobs/ab/published", "fresh", "payload", 7);
     op.publish(request, Retry::once());
@@ -609,11 +585,7 @@ TEST(CASInstrumentedBackend, PublishBlobDelegatesOnceAndRecordsOnePhysicalBlobWr
     const auto published = inner_op.read("pool/blobs/ab/published", Retry::once());
     ASSERT_TRUE(published.has_value());
     EXPECT_EQ(published->bytes, "freshpayload");
-#if !WITH_COVERAGE
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPut] - blob_put_before, 1u);
-#else
-    (void)blob_put_before;
-#endif
+    EXPECT_EQ(casRequestCount(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok) - blob_put_before, 1);
 }
 
 // =====================================================================
@@ -1291,7 +1263,7 @@ TEST(CASObjectStorageBackend, ConditionalWriteSelectsSingleAttemptAndLocalStorag
 namespace
 {
 
-/// Records, at finalize, whether a 404 is declared expected on the calling thread: that is where a
+/// Records, at finalize, whether `Expect404ResponseScope` is active on the calling thread: that is where a
 /// real object store sends the conditional `PUT` and where the HTTP client decides the log level.
 class Expect404RecordingWriteBuffer final : public DB::WriteBufferFromFileBase
 {

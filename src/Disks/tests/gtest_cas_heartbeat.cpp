@@ -25,7 +25,14 @@ namespace DB::ErrorCodes
 }
 
 using namespace DB::Cas;
+using DB::Cas::tests::isTypedEvent;
 
+namespace DB::Cas
+{
+void configureMountRenewObservability(
+    const String * server_root_id, const CasEventSink * event_sink, bool deferred) noexcept;
+void reportMountRenewCompletion(const MountRenewResult & result) noexcept;
+}
 
 /// MountLeaseRenewer behavior: the per-server mount lease and the merged build-watermark floor ride the
 /// SAME slot, renewed by one beat. The renewer anchors durably before return, adopts a slot already
@@ -703,20 +710,24 @@ TEST(CASMountAudit, ClaimReleaseAndForeignConflictEmitEvents)
     ASSERT_EQ(claimMount(ops.op, layout, "a", UInt128{1}, 1, now_ms, /*ttl_ms=*/10'000, {}, sink).kind,
               MountClaimResult::Claimed);
     ASSERT_EQ(seen.size(), 1u);
-    EXPECT_EQ(seen[0].type, CasEventType::MountClaim);
-    EXPECT_EQ(seen[0].detail.at("server_root_id"), "a");
-    EXPECT_EQ(seen[0].detail.at("branch"), "mint");
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountClaim, CasEventStatus::Ok));
+    EXPECT_EQ(seen[0].reason, CasReasonCode::SlotAbsent);
+    EXPECT_EQ(seen[0].writer_epoch, 1u);
+    EXPECT_EQ(seen[0].old_writer_epoch, 0u);
 
-    /// a FOREIGN uuid claiming a live slot -> mount_conflict carrying the current holder's identity
+    /// a FOREIGN uuid claiming a live slot -> a conflict carrying the current holder's identity
     seen.clear();
-    (void)claimMount(ops.op, layout, "a", UInt128{2}, 1, now_ms, /*ttl_ms=*/10'000, {}, sink);
-    ASSERT_FALSE(seen.empty());
-    EXPECT_EQ(seen.back().type, CasEventType::MountConflict);
-    EXPECT_EQ(seen.back().detail.at("server_root_id"), "a");
+    (void)claimMount(ops.op, layout, "a", UInt128{2}, 2, now_ms, /*ttl_ms=*/10'000, {}, sink);
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountClaim, CasEventStatus::Conflict));
+    EXPECT_EQ(seen[0].reason, CasReasonCode::HolderForeign);
+    EXPECT_EQ(seen[0].writer_epoch, 2u);
+    EXPECT_EQ(seen[0].old_writer_epoch, 1u);
+    EXPECT_EQ(seen[0].error_code, 0);
     /// The conflict must carry the ORIGINAL holder's identity (uuid 1, the minter) — not the
     /// foreign claimer's (uuid 2).
-    EXPECT_EQ(seen.back().detail.at("holder_uuid"), u128ToHex(UInt128{1}));
-    EXPECT_NE(seen.back().detail.at("holder_uuid"), u128ToHex(UInt128{2}));
+    EXPECT_NE(seen[0].error.find("server_uuid=" + u128ToHex(UInt128{1})), String::npos) << seen[0].error;
+    EXPECT_EQ(seen[0].error.find(u128ToHex(UInt128{2})), String::npos) << seen[0].error;
 }
 
 /// The MountLeaseRenewer wiring: `start` adopting an already-claimed slot emits mount_claim, `stop`
@@ -741,16 +752,50 @@ TEST(CASMountAudit, RenewerAdoptEmitsClaimAndTerminateEmitsRelease)
     renewer.start();
 
     ASSERT_EQ(seen.size(), 1u);
-    EXPECT_EQ(seen[0].type, CasEventType::MountClaim);
-    EXPECT_EQ(seen[0].detail.at("branch"), "adopt");
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountClaim, CasEventStatus::Ok));
+    EXPECT_EQ(seen[0].reason, CasReasonCode::SlotOwnedBySelf);
+    EXPECT_EQ(seen[0].writer_epoch, 9u);
+    EXPECT_FALSE(seen[0].attempts.has_value()) << "claims are not counted";
 
     seen.clear();
     now_ms = 2000;
     renewer.release();
 
     ASSERT_EQ(seen.size(), 1u);
-    EXPECT_EQ(seen[0].type, CasEventType::MountRelease);
-    EXPECT_EQ(seen[0].detail.at("branch"), "farewell");
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountRelease, CasEventStatus::Ok));
+    EXPECT_EQ(seen[0].reason, CasReasonCode::ServerStopping);
+    EXPECT_EQ(seen[0].writer_epoch, 9u);
+    EXPECT_EQ(seen[0].attempts, std::optional<UInt64>(1));
+}
+
+/// The farewell write is reissued after a timeout; the row counts both attempts. The lease is long, so the
+/// jittered pause between the attempts never reaches its deadline.
+TEST(CASMountAudit, RenewerReleaseRowCountsTheReissuedWrite)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    Layout layout("pool");
+    const String srid = "test";
+    const UInt128 uuid(0x1234);
+    uint64_t now_ms = 1000;
+    uint64_t boot_ms = 100;
+    Ops ops(backend, &boot_ms);
+    seedOwnClaim(ops.op, layout, srid, uuid, /*epoch=*/9, now_ms, /*ttl_ms=*/600'000);
+
+    std::vector<CasEvent> seen;
+    CasEventSink sink = [&](const CasEvent & e) { seen.push_back(e); };
+    MountLeaseRenewer renewer(ops.mount, ops.farewell, layout, srid, uuid, /*writer_epoch=*/9, /*last_unclean_epoch=*/0,
+                            std::chrono::milliseconds(600'000), [&] { return now_ms; },
+                            [] { return uint64_t{5}; }, sink, std::chrono::milliseconds(0),
+                            [&] { return boot_ms; });
+    renewer.start();
+    seen.clear();
+    now_ms = 2000;
+    backend->failNextWriteWith(layout.mountKey(srid), std::make_exception_ptr(Poco::TimeoutException("the write timed out")));
+    renewer.release();
+
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountRelease, CasEventStatus::Ok));
+    EXPECT_EQ(seen[0].attempts, std::optional<UInt64>(2));
 }
 
 /// Renewer-level foreign-conflict refusal: the mount slot is already held by a FOREIGN uuid (X) when
@@ -832,9 +877,70 @@ TEST(CASMountAudit, RenewerAdoptRefusesFencedSelfWithTypedError)
     }
     EXPECT_TRUE(threw);
 
-    ASSERT_FALSE(seen.empty());
-    EXPECT_EQ(seen.back().type, CasEventType::MountConflict);
-    EXPECT_EQ(seen.back().detail.at("branch"), "fenced_by_gc");
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountClaim, CasEventStatus::Conflict));
+    EXPECT_EQ(seen[0].reason, CasReasonCode::SlotFenced);
+    EXPECT_EQ(seen[0].writer_epoch, 9u);
+    EXPECT_EQ(seen[0].old_writer_epoch, 9u);
+    EXPECT_EQ(seen[0].error_code, DB::ErrorCodes::ABORTED);
+    EXPECT_NE(seen[0].error.find("fenced by GC before renewer adoption"), String::npos) << seen[0].error;
+}
+
+/// The renewer's start writes one typed row for each way it can find the slot.
+TEST(CASMountAudit, RenewerStartWritesItsTypedRow)
+{
+    struct Case
+    {
+        String name;
+        std::optional<std::pair<UInt128, uint64_t>> holder;
+        CasEventStatus status;
+        CasReasonCode reason_code;
+    };
+    const UInt128 uuid(0x1234);
+    const std::vector<Case> cases{
+        {"absent slot", std::nullopt, CasEventStatus::Ok, CasReasonCode::SlotAbsent},
+        {"foreign holder", std::pair{UInt128(0x9999), uint64_t{4}}, CasEventStatus::Conflict, CasReasonCode::HolderForeign},
+        {"another epoch of ours", std::pair{uuid, uint64_t{4}}, CasEventStatus::Conflict, CasReasonCode::HolderEpochDiffers},
+    };
+    for (const Case & c : cases)
+    {
+        SCOPED_TRACE(c.name);
+        auto backend = std::make_shared<InMemoryBackend>();
+        Layout layout("pool");
+        const String srid = "test";
+        uint64_t now_ms = 1000;
+        uint64_t boot_ms = 100;
+        Ops ops(backend, &boot_ms);
+        if (c.holder)
+            seedOwnClaim(ops.op, layout, srid, c.holder->first, c.holder->second, now_ms, /*ttl_ms=*/100);
+
+        std::vector<CasEvent> seen;
+        CasEventSink sink = [&](const CasEvent & e) { seen.push_back(e); };
+        MountLeaseRenewer renewer(ops.mount, ops.farewell, layout, srid, uuid, /*writer_epoch=*/9, /*last_unclean_epoch=*/0,
+                                std::chrono::milliseconds(100), [&] { return now_ms; },
+                                [] { return uint64_t{5}; }, sink, std::chrono::milliseconds(0),
+                                [&] { return boot_ms; });
+        if (c.status == CasEventStatus::Ok)
+            renewer.start();
+        else
+            DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { renewer.start(); });
+
+        ASSERT_EQ(seen.size(), 1u);
+        EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountClaim, c.status));
+        EXPECT_EQ(seen[0].reason, c.reason_code);
+        EXPECT_EQ(seen[0].writer_epoch, 9u);
+        if (c.holder)
+        {
+            EXPECT_EQ(seen[0].old_writer_epoch, c.holder->second);
+            EXPECT_EQ(seen[0].error_code, DB::ErrorCodes::ABORTED);
+            EXPECT_FALSE(seen[0].error.empty());
+        }
+        else
+        {
+            EXPECT_EQ(seen[0].old_writer_epoch, 0u);
+            EXPECT_EQ(seen[0].error_code, 0);
+        }
+    }
 }
 
 /// A renew mismatch is classified by BODY, not blamed on "a foreign writer" by default: the GC can
@@ -874,21 +980,27 @@ TEST(CASHeartbeat, RenewOverFencedOwnSlotIsClassifiedNotForeign)
     }
 
     /// The renewal must classify the fence honestly — not "foreign writer":
+    configureMountRenewObservability(&srid, &sink, /*deferred=*/false);
+    const MountRenewResult result = renewer.renew(MountRenewOperationEnvironment{});
+    reportMountRenewCompletion(result);
+    ASSERT_EQ(result.outcome, MountRenewOutcome::Terminal);
     try
     {
-        renewOrThrow(renewer);
-        FAIL() << "renew over a fenced slot must be terminal";
+        std::rethrow_exception(result.failure);
     }
     catch (const MountFencedException & e)
     {
         EXPECT_TRUE(e.message().find("fenced by GC") != String::npos);
         EXPECT_TRUE(e.message().find("foreign writer") == String::npos);
     }
-    /// and the capture sink saw mount_conflict branch=fenced_by_gc with the fenced body's identity.
-    ASSERT_FALSE(seen.empty());
-    EXPECT_EQ(seen.back().type, CasEventType::MountConflict);
-    EXPECT_EQ(seen.back().detail.at("branch"), "fenced_by_gc");
-    EXPECT_EQ(seen.back().detail.at("holder_uuid"), u128ToHex(uuid));
+    /// One terminal renewal row, carrying the fence and the fenced body's identity.
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountLeaseRenew, CasEventStatus::Conflict));
+    EXPECT_EQ(seen[0].reason, CasReasonCode::SlotFenced);
+    EXPECT_EQ(seen[0].writer_epoch, 9u);
+    EXPECT_EQ(seen[0].old_writer_epoch, 9u);
+    EXPECT_EQ(seen[0].error_code, DB::ErrorCodes::ABORTED);
+    EXPECT_NE(seen[0].error.find("server_uuid=" + u128ToHex(uuid)), String::npos) << seen[0].error;
 }
 
 TEST(CASHeartbeat, RenewerStateAllowsOnlyActiveReleaseOrTerminal)

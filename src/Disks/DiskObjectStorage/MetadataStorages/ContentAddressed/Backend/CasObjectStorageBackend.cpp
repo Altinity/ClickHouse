@@ -22,7 +22,6 @@
 #include <IO/WriteSettings.h>
 
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 
 #include "config.h"
@@ -34,14 +33,6 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
-
-namespace ProfileEvents
-{
-    extern const Event CASConditionalWriteAttempts;
-    extern const Event CASConditionalWriteCommitted;
-    extern const Event CASConditionalWriteDefiniteFailure;
-    extern const Event CASConditionalWriteUnresolved;
-}
 
 namespace DB
 {
@@ -60,71 +51,6 @@ namespace DB::Cas
 
 namespace
 {
-
-/// Outcome of ONE HTTP attempt at a CAS conditional write, for the ProfileEvents below only --
-/// distinct from `detail::ConditionalWriteOutcome`, which the caller (`nativeConditionalPut`) acts on.
-///   - Committed: the attempt's own request completed successfully (2xx).
-///   - DefiniteFailure: a synchronous rejection that PROVES the request was never applied server-side
-///     -- a WHITELISTED malformed-request / entity-too-large / access-denied error ONLY.
-///   - Unresolved: everything else -- a lost precondition, a client-side timeout, a connection loss, a
-///     5xx, or any error this classifier does not recognize.
-enum class CasWriteOutcome : uint8_t
-{
-    Committed,
-    DefiniteFailure,
-    Unresolved,
-};
-
-/// The exception path: classify what `buf.finalize()` threw for ONE CAS conditional-write HTTP
-/// attempt. Never rethrows, never touches counters.
-CasWriteOutcome classifyConditionalWriteResult([[maybe_unused]] const std::exception & e)
-{
-#if USE_AWS_S3
-    /// `PreconditionFailed`/`NoSuchKey` (a lost If-None-Match/If-Match), any 5xx
-    /// (InternalError/ServiceUnavailable/SlowDown/RequestTimeout), and any S3 error this function does
-    /// not recognize all fall through to the fail-safe default below: Unresolved. Only the WHITELIST
-    /// below proves the request was never applied.
-    if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
-    {
-        if (S3::isMalformedRequestError(*s3e) || S3::isEntityTooLargeError(*s3e) || S3::isAccessDeniedError(*s3e))
-            return CasWriteOutcome::DefiniteFailure;
-    }
-#endif
-    /// Poco::Net::NetException (connection loss) / Poco::TimeoutException (client-side timeout) and
-    /// every other error type: the request's fate is unproven -- fail toward "resolve before
-    /// reissuing", never toward a false DefiniteFailure.
-    return CasWriteOutcome::Unresolved;
-}
-
-/// The success path: `buf.finalize()` returned without throwing. Always Committed -- kept as a named,
-/// counted entry point so both paths of a classify-then-record call site read the same way.
-constexpr CasWriteOutcome classifyConditionalWriteResult()
-{
-    return CasWriteOutcome::Committed;
-}
-
-/// Records the start of one HTTP attempt for a CAS conditional write (the attempts counter).
-void recordConditionalWriteAttemptStarted()
-{
-    ProfileEvents::increment(ProfileEvents::CASConditionalWriteAttempts);
-}
-
-/// Records one attempt's terminal outcome (the per-class outcome counters).
-void recordConditionalWriteOutcome(CasWriteOutcome outcome)
-{
-    switch (outcome)
-    {
-        case CasWriteOutcome::Committed:
-            ProfileEvents::increment(ProfileEvents::CASConditionalWriteCommitted);
-            return;
-        case CasWriteOutcome::DefiniteFailure:
-            ProfileEvents::increment(ProfileEvents::CASConditionalWriteDefiniteFailure);
-            return;
-        case CasWriteOutcome::Unresolved:
-            ProfileEvents::increment(ProfileEvents::CASConditionalWriteUnresolved);
-            return;
-    }
-}
 
 Backend::RawRemoval toRawRemoval(const ConditionalRemoveResult & result)
 {
@@ -309,27 +235,6 @@ static detail::ConditionalWriteOutcome finalizeConditionalWrite(WriteBuffer & bu
 #endif
 }
 
-/// Instrument the same single `finalize` call used by both Native write paths without changing their
-/// Applied/PreconditionLost-or-rethrow contract. A classified precondition loss is `Unresolved`, not
-/// `Committed` or a definite exception, because the response does not prove who created or replaced
-/// the object -- the caller's own retry loop resolves it with exact-key state.
-static detail::ConditionalWriteOutcome finalizeConditionalWriteInstrumented(WriteBuffer & buf)
-{
-    recordConditionalWriteAttemptStarted();
-    try
-    {
-        const detail::ConditionalWriteOutcome outcome = finalizeConditionalWrite(buf);
-        recordConditionalWriteOutcome(
-            outcome == detail::ConditionalWriteOutcome::Applied ? classifyConditionalWriteResult() : CasWriteOutcome::Unresolved);
-        return outcome;
-    }
-    catch (const std::exception & e)
-    {
-        recordConditionalWriteOutcome(classifyConditionalWriteResult(e));
-        throw;
-    }
-}
-
 /// Issue a conditional PUT (the condition rides on `ws`) and map a precondition loss — see
 /// finalizeConditionalWrite. The condition is checked by the backend when the object is completed,
 /// so the precondition loss always surfaces from the buffer's finalize, never from write.
@@ -352,7 +257,7 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
     if (!ws.object_storage_write_if_match.empty())
         absent_key_is_a_lost_precondition.emplace();
 
-    if (finalizeConditionalWriteInstrumented(*buf) == detail::ConditionalWriteOutcome::PreconditionLost)
+    if (finalizeConditionalWrite(*buf) == detail::ConditionalWriteOutcome::PreconditionLost)
         return std::unexpected(RawConflict{});
 
     /// The response's own value for what it just wrote, normalized and otherwise untouched. An S3
@@ -360,6 +265,21 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
     /// no follow-up HEAD is needed -- and when it carries none, an empty value is the honest answer:
     /// the write may have landed, which only the caller can resolve by reading the key back.
     return normalizeTokenValue(buf->getResultObjectETag().value_or(String{}));
+}
+
+bool isStoreKeyAbsentAnswer([[maybe_unused]] const std::exception & e)
+{
+    /// A stopped query's stored cause can carry a not-found code and says nothing about the key. Any other miss
+    /// is the store's answer: the S3 client replaces a miss it sees under a killed query with the query's exception.
+    if (isQueryStoredCause(std::current_exception()))
+        return false;
+#if USE_AWS_S3
+    if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
+        return s3e->getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY
+            || s3e->getS3ErrorCode() == Aws::S3::S3Errors::RESOURCE_NOT_FOUND
+            || s3e->getExceptionName() == "NoSuchKey";
+#endif
+    return false;
 }
 
 /// True when an exception from a read means "the KEY is simply not there".
@@ -378,16 +298,10 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
 /// Any other error (network, auth, throttle, corruption) propagates unchanged — fail-closed.
 static bool isObjectNotFound(const std::exception & e)
 {
-    /// A stopped query's stored cause can carry a not-found code and says nothing about the key. Any other miss
-    /// is the store's answer: the S3 client replaces a miss it sees under a killed query with the query's exception.
+    if (isStoreKeyAbsentAnswer(e))
+        return true;
     if (isQueryStoredCause(std::current_exception()))
         return false;
-#if USE_AWS_S3
-    if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
-        return s3e->getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY
-            || s3e->getS3ErrorCode() == Aws::S3::S3Errors::RESOURCE_NOT_FOUND
-            || s3e->getExceptionName() == "NoSuchKey";
-#endif
     if (const auto * dbe = dynamic_cast<const Exception *>(&e))
         return dbe->code() == ErrorCodes::FILE_DOESNT_EXIST;
     return false;
