@@ -500,6 +500,7 @@ struct TxnApplyLedger
 /// (a random u128) is a CALLER obligation — duplicate ids make two leaders indistinguishable.
 class Gc
 {
+    friend class BlobDeleteWave;
     friend class tests::GcRoundPlanSignatureAccess;
 
 public:
@@ -1062,8 +1063,6 @@ private:
         std::exception_ptr exception;
     };
 
-    class BlobDeleteWave;
-
     struct IoJobsResult
     {
         /// Jobs enqueued on the pool.
@@ -1104,13 +1103,13 @@ private:
         uint64_t & delete_blob_wave_microseconds;
     };
 
-    /// Runs `job` `workers` times at once: `workers - 1` times on `pool`, enqueued first, then on the calling thread.
+    /// Runs `job` `count_workers` times at once: `count_workers - 1` times on `pool`, enqueued first, then on the calling thread.
     /// Each run gets its own operation under `op`'s generation and `liveness`. Returns after every enqueued job finished.
     /// A refused enqueue ends the enqueueing; when nothing was enqueued, the calling thread does not run `job` either.
-    IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t workers, const CasOperation & op, const Liveness & liveness,
+    IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t count_workers, const CasOperation & op, const Liveness & liveness,
                                    const std::function<void(CasOperation &)> & job);
 
-    void addWaveStats(
+    void addWaveStatsToRound(
         RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_sent, size_t failed_requests,
         const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const;
 

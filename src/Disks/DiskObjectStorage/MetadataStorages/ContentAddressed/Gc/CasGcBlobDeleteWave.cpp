@@ -1,4 +1,4 @@
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteWave.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
@@ -15,13 +15,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
-#include <functional>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -133,166 +129,37 @@ ReportRank reportRank(const std::exception_ptr & error)
 
 }
 
-/// Coordinates conditional blob deletes for one shard. The runner joins its workers before the round applies their answers.
-class Gc::BlobDeleteWave
+struct BlobDeleteWave::FailedChunk
 {
-public:
-    struct WaveResult
-    {
-        std::vector<std::optional<Removal>> outcomes_by_row;
-        std::exception_ptr error;
-
-        void rethrowIfFailed() const
-        {
-            if (error)
-                std::rethrow_exception(error);
-        }
-    };
-
-    BlobDeleteWave(
-        Gc & gc, const RedeleteRoundContext & ctx, const std::vector<BodyDelete> & entries_, size_t concurrency, const Layout & layout_);
-    ~BlobDeleteWave();
-
-    size_t workerCount() const { return workers; }
-    bool isStopped() const;
-    void runWorker(CasOperation & job_op);
-
-    /// Read by the round thread after join, including the runner's exceptional exit.
-    std::exception_ptr rankedRequestError() const noexcept { return ranked_error; }
-    uint64_t chunksTaken() const { return chunks_sent; }
-    size_t failedRequestCount() const { return failed_chunks.size(); }
-    const ConditionalDeleteAttemptStats & attemptStats() const { return attempt_stats; }
-    WaveResult buildWaveResult(const IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_rows);
-
-private:
-    struct DeleteAnswerCounters
-    {
-        size_t & bodies_deleted;
-        uint64_t & deleted;
-        uint64_t & absent;
-        uint64_t & replaced;
-    };
-
-    /// Rows of `entries` still to send, in fold order. Rows a failed request put back go out at most `max_keys` at a time.
-    struct Batch
-    {
-        std::vector<size_t> rows;
-        size_t next = 0;
-        size_t max_keys = 0;
-        bool resend = false;
-    };
-    enum class Row : uint8_t
-    {
-        Unsent,
-        Answered,
-        Failed,
-    };
-    struct FailedChunk
-    {
-        size_t first_row;
-        size_t keys;
-        std::exception_ptr error;
-        ReportRank rank;
-    };
-
-    struct ChunkRequestResult
-    {
-        std::vector<Removal> answers;
-        /// On failure, keep each known answer at its original request position.
-        std::vector<std::optional<Removal>> partial_answers;
-        ConditionalDeleteAttemptStats stats;
-        std::exception_ptr error;
-        ChunkFailure failure = ChunkFailure::Final;
-        uint64_t elapsed_us = 0;
-    };
-
-    /// The worker owns exceptional cleanup. Moving a chunk or destroying the moved-from object cannot release a slot.
-    struct TakenChunk
-    {
-        explicit TakenChunk(BlobChunkSize & controller_) : controller(controller_) {}
-        TakenChunk(TakenChunk &&) noexcept = default;
-
-        void onAnswered(uint64_t elapsed_us, uint64_t request_attempt_timeout_ms)
-        {
-            controller.onAnswered(plan, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), request_attempt_timeout_ms);
-            controller_slot_released = true;
-        }
-
-        void onPartlyAnswered()
-        {
-            controller.onPartlyAnswered(plan);
-            controller_slot_released = true;
-        }
-
-        size_t onFailed()
-        {
-            const size_t max_keys = controller.onFailed(plan);
-            controller_slot_released = true;
-            return max_keys;
-        }
-
-        void onAbandoned()
-        {
-            controller.onAbandoned(plan);
-            controller_slot_released = true;
-        }
-
-        BlobChunkSize & controller;
-        BlobChunkSize::Chunk plan;
-        std::vector<size_t> rows;
-        bool controller_slot_released = false;
-        bool settled = false;
-    };
-
-    std::optional<TakenChunk> waitAndTakeChunk();
-    ChunkRequestResult send(const TakenChunk & chunk, CasOperation & job_op);
-    void complete(TakenChunk & chunk, const ChunkRequestResult & request_result);
-    void recordRowDeleteOutcome(size_t row, Removal delete_outcome) TSA_REQUIRES(blob_chunk_mutex);
-    void recordFailedRequest(size_t first_row, const std::vector<size_t> & unanswered, const std::exception_ptr & error)
-        TSA_REQUIRES(blob_chunk_mutex);
-
-    const std::vector<BodyDelete> & entries;
-    const Layout & layout;
-    const uint64_t round_number;
-    const uint64_t shard;
-    const DeleteAnswerCounters answer_counters;
-    const size_t limit;
-    const uint64_t attempt_timeout_ms;
-    const size_t workers;
-    BlobChunkSize & blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
-    std::mutex & blob_chunk_mutex;
-    const LoggerPtr & logger;
-    const std::function<uint64_t()> & mono_us_fn;
-    const std::function<void(const BlobChunkSize::Chunk &, bool)> & blob_chunk_hook;
-    const std::function<void()> & wave_stopped_hook;
-    const std::function<void(BlobDeleteWaveFaultPoint)> & blob_delete_wave_fault_hook;
-    const BlobDeleteWorkerHook & blob_delete_worker_hook;
-
-    /// Workers update the queue, chunk size controller, counters and answers under blob_chunk_mutex.
-    std::deque<Batch> queue TSA_GUARDED_BY(blob_chunk_mutex);
-    /// Keys not yet taken, over every batch of the queue.
-    size_t queued_keys;
-    size_t takes = 0;
-    size_t in_flight TSA_GUARDED_BY(blob_chunk_mutex) = 0;
-    /// A failure stopped the wave: no worker takes another chunk.
-    bool stopped TSA_GUARDED_BY(blob_chunk_mutex) = false;
-    std::vector<Row> rows;
-    std::vector<std::optional<Removal>> outcomes_by_row;
-    std::vector<FailedChunk> failed_chunks;
-    uint64_t chunks_sent = 0;
-    uint64_t chunks_requeued = 0;
-    std::exception_ptr first_requeue_error;
-    uint64_t ceiling_lowerings = 0;
-    String first_ceiling_lowering;
-    ConditionalDeleteAttemptStats attempt_stats;
-    /// The first delete marker or `LOGICAL_ERROR` of a request, kept before any bookkeeping that allocates: an
-    /// allocation failure after it must not be what the round reports.
-    std::exception_ptr ranked_error;
-    std::condition_variable queue_changed;
+    size_t first_row;
+    size_t keys;
+    std::exception_ptr error;
+    ReportRank rank;
 };
 
-Gc::BlobDeleteWave::BlobDeleteWave(
-    Gc & gc, const RedeleteRoundContext & ctx, const std::vector<BodyDelete> & entries_, size_t concurrency, const Layout & layout_)
+struct BlobDeleteWave::ChunkRequestResult
+{
+    std::vector<Removal> answers;
+    /// On failure, keep each known answer at its original request position.
+    std::vector<std::optional<Removal>> partial_answers;
+    ConditionalDeleteAttemptStats stats;
+    std::exception_ptr error;
+    ChunkFailure failure = ChunkFailure::Final;
+    uint64_t elapsed_us = 0;
+};
+
+size_t BlobDeleteWave::failedRequestCount() const
+{
+    return failed_chunks.size();
+}
+
+bool BlobDeleteWave::hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous)
+{
+    return reportRank(candidate) < reportRank(previous);
+}
+
+BlobDeleteWave::BlobDeleteWave(
+    Gc & gc, const Gc::RedeleteRoundContext & ctx, const std::vector<BodyDelete> & entries_, size_t concurrency, const Layout & layout_)
     : entries(entries_)
     , layout(layout_)
     , round_number(ctx.event_round.round_number)
@@ -321,19 +188,19 @@ Gc::BlobDeleteWave::BlobDeleteWave(
     blob_chunk_size.configureForWave(limit, workers, entries.size());
 }
 
-Gc::BlobDeleteWave::~BlobDeleteWave()
+BlobDeleteWave::~BlobDeleteWave()
 {
     std::lock_guard lock(blob_chunk_mutex);
     blob_chunk_size.endWave();
 }
 
-bool Gc::BlobDeleteWave::isStopped() const
+bool BlobDeleteWave::isStopped() const
 {
     std::lock_guard lock(blob_chunk_mutex);
     return stopped;
 }
 
-std::optional<Gc::BlobDeleteWave::TakenChunk> Gc::BlobDeleteWave::waitAndTakeChunk()
+std::optional<BlobDeleteWave::TakenChunk> BlobDeleteWave::waitAndTakeChunk()
 {
     UniqueLock lock(blob_chunk_mutex);
     /// An empty queue is not the end while chunks are in flight: a failed one puts its keys back.
@@ -341,13 +208,13 @@ std::optional<Gc::BlobDeleteWave::TakenChunk> Gc::BlobDeleteWave::waitAndTakeChu
     {
         const bool ready = stopped || !queue.empty() || in_flight == 0;
         if (!ready && blob_delete_worker_hook)
-            blob_delete_worker_hook(BlobDeleteWorkerPoint::WaitForWork, in_flight);
+            blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::WaitForWork, in_flight);
         return ready;
     });
     if (stopped || queue.empty())
     {
         if (blob_delete_worker_hook)
-            blob_delete_worker_hook(BlobDeleteWorkerPoint::ExitWorker, in_flight);
+            blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::ExitWorker, in_flight);
         return std::nullopt;
     }
     Batch & batch = queue.front();
@@ -376,7 +243,7 @@ std::optional<Gc::BlobDeleteWave::TakenChunk> Gc::BlobDeleteWave::waitAndTakeChu
     return chunk;
 }
 
-Gc::BlobDeleteWave::ChunkRequestResult Gc::BlobDeleteWave::send(const TakenChunk & chunk, CasOperation & job_op)
+BlobDeleteWave::ChunkRequestResult BlobDeleteWave::send(const TakenChunk & chunk, CasOperation & job_op)
 {
     ChunkRequestResult result;
     try
@@ -411,7 +278,7 @@ Gc::BlobDeleteWave::ChunkRequestResult Gc::BlobDeleteWave::send(const TakenChunk
     return result;
 }
 
-void Gc::BlobDeleteWave::runWorker(CasOperation & job_op)
+void BlobDeleteWave::runWorker(CasOperation & job_op)
 {
     while (auto chunk = waitAndTakeChunk())
     {
@@ -437,7 +304,7 @@ void Gc::BlobDeleteWave::runWorker(CasOperation & job_op)
 
 /// Record each answer under the queue lock before later bookkeeping can fail the round.
 /// Update the event and report together so `CASBlobsDeleted` and `system.cas_gc_log.blobs_deleted` count the same deletes.
-void Gc::BlobDeleteWave::recordRowDeleteOutcome(size_t row, Removal delete_outcome)
+void BlobDeleteWave::recordRowDeleteOutcome(size_t row, Removal delete_outcome)
 {
     rows[row] = Row::Answered;
     outcomes_by_row[row] = delete_outcome;
@@ -458,7 +325,7 @@ void Gc::BlobDeleteWave::recordRowDeleteOutcome(size_t row, Removal delete_outco
     ProfileEvents::increment(ProfileEvents::CASBlobsDeletedBytes, entries[row].entry.size);
 }
 
-void Gc::BlobDeleteWave::recordFailedRequest(
+void BlobDeleteWave::recordFailedRequest(
     size_t first_row, const std::vector<size_t> & unanswered, const std::exception_ptr & error)
 {
     failed_chunks.push_back(FailedChunk{first_row, unanswered.size(), error, reportRank(error)});
@@ -466,7 +333,7 @@ void Gc::BlobDeleteWave::recordFailedRequest(
         rows[row] = Row::Failed;
 }
 
-void Gc::BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult & request_result)
+void BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult & request_result)
 {
     const auto & request_error = request_result.error;
     std::vector<size_t> unanswered;
@@ -474,7 +341,7 @@ void Gc::BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult &
     if (request_error)
     {
         if (blob_delete_worker_hook)
-            blob_delete_worker_hook(BlobDeleteWorkerPoint::BeforeUnansweredReserve, std::nullopt);
+            blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::BeforeUnansweredReserve, std::nullopt);
         unanswered.reserve(chunk.rows.size());
         for (size_t i = 0; i < chunk.rows.size(); ++i)
         {
@@ -518,7 +385,7 @@ void Gc::BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult &
                     max_keys = chunk.onFailed();
                 queued_keys += unanswered.size();
                 if (blob_delete_worker_hook)
-                    blob_delete_worker_hook(BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
+                    blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
                 queue.push_front(Batch{.rows = std::move(unanswered), .max_keys = max_keys, .resend = true});
                 if (!first_requeue_error)
                     first_requeue_error = request_error;
@@ -568,11 +435,11 @@ void Gc::BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult &
             round_number, shard);
 }
 
-Gc::BlobDeleteWave::WaveResult Gc::BlobDeleteWave::buildWaveResult(
-    const IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_rows)
+BlobDeleteWave::WaveResult BlobDeleteWave::buildWaveResult(
+    const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_rows)
 {
     if (blob_delete_wave_fault_hook)
-        blob_delete_wave_fault_hook(BlobDeleteWaveFaultPoint::FinishWave);
+        blob_delete_wave_fault_hook(Gc::BlobDeleteWaveFaultPoint::FinishWave);
     if (ceiling_lowerings)
         LOG_WARNING(logger, "CAS gc: {} slow or failed blob delete requests lowered the request ceiling (round {}, shard {}); "
             "the first: {}", ceiling_lowerings, round_number, shard, first_ceiling_lowering);
@@ -633,10 +500,10 @@ Gc::BlobDeleteWave::WaveResult Gc::BlobDeleteWave::buildWaveResult(
 
     std::exception_ptr first_error;
     for (const auto & error : errors)
-        if (!first_error || reportRank(error) < reportRank(first_error))
+        if (!first_error || hasHigherErrorPriority(error, first_error))
             first_error = error;
     /// Missing from `errors` when recording its request failed.
-    if (ranked_error && (!first_error || reportRank(ranked_error) < reportRank(first_error)))
+    if (ranked_error && (!first_error || hasHigherErrorPriority(ranked_error, first_error)))
         first_error = ranked_error;
     /// A row left unsent must fail the round before its commit, or the commit would settle it without a delete.
     if (rows_not_deleted && !first_error)
@@ -644,74 +511,6 @@ Gc::BlobDeleteWave::WaveResult Gc::BlobDeleteWave::buildWaveResult(
             rows_not_deleted);
 
     return {std::move(outcomes_by_row), std::move(first_error)};
-}
-
-void Gc::addWaveStats(
-    RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_sent, size_t failed_requests,
-    const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const
-{
-    ctx.delete_blob_wave_microseconds += elapsed_us;
-
-    ctx.delete_chunks += chunks_sent;
-    ctx.delete_jobs_scheduled += jobs.scheduled;
-    ctx.delete_attempt_stats.attempts_no_response += attempt_stats.attempts_no_response;
-    ctx.delete_attempt_stats.keys_resent += attempt_stats.keys_resent;
-    ctx.delete_attempt_stats.throttle_answers += attempt_stats.throttle_answers;
-    ctx.delete_chunk_jobs_failed += failed_requests;
-    ctx.delete_blob_keys_per_chunk = conditionalDeleteKeysPerChunk();
-}
-
-void Gc::redeleteBlobs(
-    RedeleteRoundContext & ctx,
-    const std::vector<BodyDelete> & entries,
-    ThreadPool & pool,
-    size_t concurrency,
-    const Layout & layout,
-    CasOperation & op)
-{
-    if (entries.empty())
-        return;
-
-    BlobDeleteWave wave(*this, ctx, entries, concurrency, layout);
-    /// Refuse new attempts, including a retry already taken by a worker, as soon as the wave stops.
-    const Liveness is_attempt_allowed_by_wave = [&wave] { return !wave.isStopped(); };
-    BlobDeleteWave::WaveResult result;
-    try
-    {
-        const uint64_t wave_started_us = mono_us_fn();
-        const IoJobsResult jobs = runRedeleteIoJobs(
-            pool, wave.workerCount(), op, is_attempt_allowed_by_wave, [&wave](CasOperation & job_op) { wave.runWorker(job_op); });
-        const uint64_t wave_ended_us = mono_us_fn();
-        const uint64_t elapsed_us = wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
-        addWaveStats(ctx, elapsed_us, wave.chunksTaken(), wave.failedRequestCount(), jobs, wave.attemptStats());
-        result = wave.buildWaveResult(jobs, ctx.delete_chunk_job_schedule_failures, ctx.report.body_delete_failed);
-    }
-    catch (...)
-    {
-        /// A failure of the wave's own bookkeeping replaces a recorded delete marker or `LOGICAL_ERROR` only when it ranks
-        /// before it.
-        const auto ranked_error = wave.rankedRequestError();
-        if (!ranked_error || reportRank(std::current_exception()) < reportRank(ranked_error))
-            throw;
-        std::rethrow_exception(ranked_error);
-    }
-
-    /// All workers have finished. Apply the answered rows in fold order before propagating a failure.
-    try
-    {
-        for (size_t row = 0; row < entries.size(); ++row)
-            if (result.outcomes_by_row[row])
-                applyRedeleteOutcome(ctx, entries[row], *result.outcomes_by_row[row]);
-    }
-    catch (...)
-    {
-        /// The round fails either way; report the failure that ranks first, as for the requests.
-        if (!result.error || reportRank(std::current_exception()) < reportRank(result.error))
-            throw;
-        LOG_WARNING(logger, "CAS gc: recording the answered blob deletes failed (round {}, shard {}): {}", ctx.event_round.round_number,
-            ctx.shard, getCurrentExceptionMessage(false));
-    }
-    result.rethrowIfFailed();
 }
 
 }
