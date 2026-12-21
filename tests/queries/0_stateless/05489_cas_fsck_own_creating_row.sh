@@ -41,7 +41,7 @@ INSERT INTO t_own_creating SELECT number FROM numbers(10);
 SQL
 [ $? -eq 0 ] || { echo "fixture setup failed: leaving the pool directory in place"; exit 1; }
 
-EPOCH=$(${CLICKHOUSE_CLIENT} --query "SELECT writer_epoch FROM system.cas_mounts WHERE disk = '${DISK_NAME}' AND server_root_id = '${ROOT_ID}'")
+EPOCH=$(${CLICKHOUSE_CLIENT} --query "SELECT writer_epoch FROM system.cas_pool_members WHERE disk_name = '${DISK_NAME}' AND server_root_id = '${ROOT_ID}'")
 [ $? -eq 0 ] && [ -n "${EPOCH}" ] || { echo "writer epoch query failed: leaving the pool directory in place"; exit 1; }
 cp -r "${POOL_DIR}/." "${COPY_DIR}/" || { echo "pool copy failed: leaving the pool directory in place"; exit 1; }
 CATALOG=$(find "${COPY_DIR}" -type f -path '*/cas/ref_catalog*' | head -1)
@@ -68,7 +68,7 @@ PY
 
 clickhouse-disks -C "$config" --disk cas_ro_05489 --query "cas-fsck" > "$OUT" 2>&1
 echo "exit $?"
-grep -o 'stalled_creating=[0-9]* creating_unproven=[0-9]*' "$OUT"
+grep -o 'namespaces_creating_stalled=[0-9]* namespaces_creating_unproven=[0-9]*' "$OUT"
 grep "is \`Creating\` under creator '${ROOT_ID}' at writer epoch ${EPOCH}; its mount slot is live" "$OUT" \
     | grep -c 'the GC leader cancels the row once that server remounts.*a writable creator with its GC scheduler running also cancels its own idle rows of its current writer epoch'
 rm -rf "$OUT" "${COPY_DIR:?}"
@@ -81,9 +81,9 @@ ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed: leaving the pool directory in place"; exit 1; }
 LIFECYCLE=$(${CLICKHOUSE_CLIENT} --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'") || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'") || {
     echo "lifecycle query failed: leaving the pool directory in place"; exit 1; }
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 rm -rf "${POOL_DIR:?}"

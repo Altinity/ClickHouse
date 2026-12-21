@@ -17,7 +17,7 @@
 /// into the durable snap exactly as they would during a steady-state insert workload), then
 /// perform the SAME removal a Replicated TRUNCATE issues — a per-ref `dropRef` for every part —
 /// and drive the GC to a fixpoint. The invariant under test: after the drops are folded and the
-/// cascade runs, `runFsck().unreachable` reaches 0 (every shared blob is reclaimed).
+/// cascade runs, `runFsck()` counts no unreferenced blob or manifest (every shared blob is reclaimed).
 ///
 /// A `dropNamespace` variant is included as well (the path `removeRecursive` takes for a whole
 /// table dir, e.g. DROP TABLE): it journals one Remove per former ref, so the cascade should fold
@@ -104,7 +104,7 @@ size_t runGcToFixpoint(const PoolPtr & s, Gc & gc, size_t max_rounds = 64)
 }
 
 /// The faithful soak repro: many parts sharing blobs, GC interleaved with the publishes, then a
-/// per-ref drop of EVERY ref (Replicated TRUNCATE), then GC to a fixpoint. fsck.unreachable must
+/// per-ref drop of EVERY ref (Replicated TRUNCATE), then GC to a fixpoint. fsck must count no unreferenced blob or manifest; it must
 /// reach 0 — no orphaned blob may survive.
 TEST(CASTruncateReclaim, PerRefDropOfSharedBlobsReclaimsToZero)
 {
@@ -139,8 +139,8 @@ TEST(CASTruncateReclaim, PerRefDropOfSharedBlobsReclaimsToZero)
         Gc gc(s, hexToU128("00000000000000000000000000000001"));
         runGcToFixpoint(s, gc);
         const FsckReport before = runFsck(*s, /*detail=*/false);
-        EXPECT_EQ(before.unreachable, 0u) << "live pool must have no unreachable debris";
-        EXPECT_EQ(before.dangling, 0u);
+        EXPECT_EQ((before.blobs_unreferenced + before.manifests_unreferenced), 0u) << "live pool must have no unreachable debris";
+        EXPECT_EQ(before.dangling(), 0u);
         EXPECT_GT(before.reachable, 0u);
     }
 
@@ -158,11 +158,11 @@ TEST(CASTruncateReclaim, PerRefDropOfSharedBlobsReclaimsToZero)
         Gc gc(s, hexToU128("00000000000000000000000000000001"));
         const size_t rounds = runGcToFixpoint(s, gc);
         const FsckReport after = runFsck(*s, /*detail=*/false);
-        EXPECT_EQ(after.dangling, 0u) << "TRUNCATE must never lose a reachable object";
-        EXPECT_EQ(after.unreachable, 0u)
+        EXPECT_EQ(after.dangling(), 0u) << "TRUNCATE must never lose a reachable object";
+        EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
             << "B140: orphaned blobs survived TRUNCATE after " << rounds
             << " GC rounds (reachable=" << after.reachable
-            << ", unreachable=" << after.unreachable << ")";
+            << ", unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced) << ")";
         EXPECT_EQ(after.reachable, 0u) << "no refs remain, so nothing should be reachable";
     }
 }
@@ -218,8 +218,8 @@ TEST(CASTruncateReclaim, TruncateThenKeepInsertingStillReclaims)
     Gc gc(s, hexToU128("00000000000000000000000000000001"));
     const size_t rounds = runGcToFixpoint(s, gc);
     const FsckReport after = runFsck(*s, /*detail=*/false);
-    EXPECT_EQ(after.dangling, 0u);
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ(after.dangling(), 0u);
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "B140: pre-truncate orphans survived after " << rounds << " GC rounds";
     EXPECT_GT(after.reachable, 0u) << "post-truncate refs must stay reachable";
     /// Round bound: the ack-floor pipeline adds a bounded, constant number of rounds over the old
@@ -266,13 +266,13 @@ TEST(CASTruncateReclaim, DropNamespaceLeavesSharedBlobDebrisForPerpetualSweep)
         Gc gc(s, hexToU128("00000000000000000000000000000001"));
         const size_t rounds = runGcToFixpoint(s, gc);
         const FsckReport after = runFsck(*s, /*detail=*/false);
-        EXPECT_EQ(after.dangling, 0u);
+        EXPECT_EQ(after.dangling(), 0u);
         /// Removal still performs no lifecycle-specific physical cleanup -- the perpetual sweep and the
         /// janitor own the orphaned bytes. What changed is that they can now FINISH: dropping the last
         /// namespace leaves an authoritative catalog that decodes to zero entries, which is a positive
         /// proof of no live edge rather than the vacuous 0 == 0, so the round's frontier completes and
         /// the sweep is no longer suppressed on an emptied pool.
-        EXPECT_EQ(after.unreachable, 0u)
+        EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
             << "an emptied pool must drain instead of standing still; the sweep owned these blobs and "
                "reclaimed them within " << rounds << " GC rounds";
         EXPECT_EQ(after.reachable, 0u);

@@ -5,6 +5,7 @@
 #if USE_AWS_S3
 
 #include <IO/S3/URI.h>
+#include <IO/S3/ExpectedAnswers.h>
 #include <IO/S3/ProviderType.h>
 
 #include <aws/core/endpoint/EndpointParameter.h>
@@ -63,8 +64,8 @@ inline void setChecksumAlgorithm(R & request)
 };
 
 /// Non-template interface so callers that only see the SDK's `Aws::AmazonWebServiceRequest` base
-/// (e.g. `Client::BuildHttpRequest`) can still ask whether a request opted into the typed
-/// `NativeConditional` request mode, without knowing which `ExtendedRequest<BaseRequest>` it is.
+/// (e.g. `Client::BuildHttpRequest`) can read what a request carries for its HTTP attempts: the typed
+/// `NativeConditional` request mode, the expected answers and whether the caller counts network errors.
 class RequestWithNativeConditionalMode
 {
 public:
@@ -75,6 +76,8 @@ public:
     RequestWithNativeConditionalMode & operator=(RequestWithNativeConditionalMode &&) = default;
     virtual ~RequestWithNativeConditionalMode() = default;
     virtual bool isNativeConditional() const = 0;
+    virtual ExpectedAnswers getExpectedAnswers() const = 0;
+    virtual bool areNetworkErrorsCountedByCaller() const = 0;
 };
 
 /// The `x-amz-storage-class` value for a storage class name; throws if the name contains CR or LF.
@@ -159,6 +162,40 @@ public:
     /// survive retries and redirects, which each rebuild the HTTP request from scratch.
     void setNativeConditional(bool value = true) const { native_conditional = value; }
     bool isNativeConditional() const override { return native_conditional; }
+
+    /// Error answers this request's owner handles as outcomes; see `ExpectedAnswers`. A copy of the request starts
+    /// without them. A request object reused in place for another key keeps them: nothing can tell, so set them again.
+    void setExpectedAnswers(ExpectedAnswers value) const { call_declaration.expected_answers = value; }
+    ExpectedAnswers getExpectedAnswers() const override { return call_declaration.expected_answers; }
+
+    /// True during `Client::doRequestWithRetryNetworkErrors`, whose handler counts a network exception escaping
+    /// the SDK call as a request error.
+    bool areNetworkErrorsCountedByCaller() const override { return call_declaration.network_errors_counted_by_caller; }
+
+private:
+    friend class Client;
+    void setNetworkErrorsCountedByCaller(bool value) const { call_declaration.network_errors_counted_by_caller = value; }
+
+    /// Belongs to one call of the request: a copy is another call and starts empty, a move keeps it.
+    /// `ExtendedRequest` must keep its implicit move: `getPutRequest`'s result moves into the upload task with it.
+    /// No lock: one thread sends a request at a time.
+    struct CallDeclaration
+    {
+        ExpectedAnswers expected_answers;
+        bool network_errors_counted_by_caller = false;
+
+        CallDeclaration() = default;
+        CallDeclaration(const CallDeclaration &) noexcept { }
+        CallDeclaration & operator=(const CallDeclaration &) noexcept
+        {
+            expected_answers = {};
+            network_errors_counted_by_caller = false;
+            return *this;
+        }
+        CallDeclaration(CallDeclaration &&) noexcept = default;
+        CallDeclaration & operator=(CallDeclaration &&) noexcept = default;
+    };
+    mutable CallDeclaration call_declaration;
 
 protected:
     mutable std::string region_override;

@@ -13,12 +13,15 @@
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
+#include <base/getThreadId.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -35,6 +38,11 @@
 namespace DB::ErrorCodes
 {
 extern const int NETWORK_ERROR;
+}
+
+namespace ProfileEvents
+{
+extern const Event CASGCRoundsCancelled;
 }
 
 namespace CurrentMetrics
@@ -104,6 +112,17 @@ std::shared_ptr<DB::ContentAddressedMetadataStorage> openTestStorage()
     return DB::Cas::tests::ownedByDirectory(std::move(storage), scratch);
 }
 
+/// Whether thread `tid` of this process is sleeping, from its `/proc` stat line.
+bool threadSleeps(uint64_t tid)
+{
+    std::ifstream stat(fmt::format("/proc/self/task/{}/stat", tid));
+    std::string line;
+    if (!std::getline(stat, line))
+        return false;
+    const size_t name_end = line.rfind(')');
+    return name_end != std::string::npos && name_end + 2 < line.size() && line[name_end + 2] == 'S';
+}
+
 /// Completes the first read of `key`, then withholds its return until released, so the round that
 /// issued it is parked with that request already accounted at the backend.
 class ParkFirstReadBackend : public CountingBackend
@@ -164,14 +183,14 @@ public:
         const auto is_finish = [&]
         {
             for (size_t i = from; i < records.size(); ++i)
-                if (records[i].event_type == GcRoundLogRecord::EventType::Finish)
+                if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish)
                     return true;
             return false;
         };
         if (!cv.wait_for(lock, timeout, is_finish))
             return std::nullopt;
         for (size_t i = from; i < records.size(); ++i)
-            if (records[i].event_type == GcRoundLogRecord::EventType::Finish)
+            if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish)
                 return records[i];
         return std::nullopt;
     }
@@ -186,7 +205,7 @@ size_t countStarts(const std::vector<GcRoundLogRecord> & rows)
 {
     size_t n = 0;
     for (const auto & r : rows)
-        if (r.event_type == GcRoundLogRecord::EventType::Start)
+        if (r.event_type == GcRoundLogRecord::EventType::RoundStart)
             ++n;
     return n;
 }
@@ -335,9 +354,9 @@ TEST(CASGCTeardownStop, ShutdownReturnsWhileASynchronousRoundIsParked)
             std::lock_guard lock(rows_mutex);
             rows.push_back(r);
         }
-        /// Park on the `lease` phase row: the round holds `gc_scheduler_mutex` and has more
+        /// Park on the `AcquireLease` phase row: the round holds `gc_scheduler_mutex` and has more
         /// requests ahead of it.
-        if (r.event_type == GcRoundLogRecord::EventType::Phase && r.phase == "lease")
+        if (r.event_type == GcRoundLogRecord::EventType::PhaseFinish && r.phase == gcPhaseName(GcPhase::AcquireLease))
         {
             parked->open();
             release->wait("release");
@@ -364,11 +383,11 @@ TEST(CASGCTeardownStop, ShutdownReturnsWhileASynchronousRoundIsParked)
     {
         std::lock_guard lock(rows_mutex);
         for (const auto & r : rows)
-            if (r.event_type == GcRoundLogRecord::EventType::Finish)
+            if (r.event_type == GcRoundLogRecord::EventType::RoundFinish)
                 finish = r;
     }
     ASSERT_TRUE(finish.has_value());
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Stopped);
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled);
 }
 
 /// A background round parked inside a request is refused at its NEXT request: nothing new reaches
@@ -388,13 +407,15 @@ TEST(CASGCTeardownStop, BackgroundRoundIsCutAtItsNextRequest)
     sched.requestRoundSoon();
     entered->wait("entered");
 
+    const uint64_t cancelled_before = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled];
     store->beginTeardown();
     const uint64_t requests_at_arm = backend->requestsTotal();
     release->open();
 
     const auto finish = sink.waitForFinish(/*from=*/0, std::chrono::seconds(30));
     ASSERT_TRUE(finish.has_value()) << "the parked round never finished";
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Stopped);
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled] - cancelled_before, 1u);
     sched.stop();
     EXPECT_TRUE(sched.isQuiescent());
     EXPECT_EQ(backend->requestsTotal(), requests_at_arm)
@@ -482,4 +503,66 @@ TEST(CASGCTeardownStop, AStopInsideTheJanitorPageIsSwallowedAsDeferred)
     EXPECT_NO_THROW(rep = gc.runRegularRound()) << "the janitor page swallows the refusal";
     EXPECT_TRUE(store->teardownBegun()) << "sanity: the arm landed inside the round";
     EXPECT_TRUE(rep.deferred) << "an idle second round defers; the stop inside its janitor page is advisory";
+}
+
+/// `SYSTEM CAS GC STOP` ends a running rebuild although a `SYSTEM CAS GC RUN` waits behind it while holding
+/// `gc_scheduler_mutex`: the stop reaches the scheduler before STOP waits for that mutex, the rebuild ends at its next
+/// stop check, the manual round runs, and STOP returns.
+TEST(CASGCTeardownStop, StopEndsARebuildThatAManualRoundWaitsBehind)
+{
+    auto storage = openTestStorage();
+    auto parked = std::make_shared<Gate>();
+    auto release = std::make_shared<Gate>();
+    GateOpenedOnExit opener(*release);
+    std::mutex rows_mutex;
+    std::vector<GcRoundLogRecord> rows;
+    storage->setGcRoundRowHookForTest([&](const GcRoundLogRecord & r)
+    {
+        {
+            std::lock_guard lock(rows_mutex);
+            rows.push_back(r);
+        }
+        if (r.trigger == GcRoundLogRecord::Trigger::Rebuild && r.event_type == GcRoundLogRecord::EventType::RoundStart)
+        {
+            parked->open();
+            release->wait("release");
+        }
+    });
+    storage->gcStart();
+    (void)storage->queueGcRebuild(/*force*/ false);
+    parked->wait("parked");
+
+    std::atomic<uint64_t> run_tid{0};
+    storage->setGcVerbAdmitWindowHookForTest([&run_tid] { run_tid = getThreadId(); });
+    auto run = std::async(std::launch::async, [&storage] { return storage->runGarbageCollectionRoundNow(); });
+    /// The manual round sleeps once it holds `gc_scheduler_mutex`, on the round mutex the parked rebuild holds.
+    const auto run_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((run_tid == 0 || !threadSleeps(run_tid)) && std::chrono::steady_clock::now() < run_deadline)
+        std::this_thread::yield();
+    ASSERT_NE(run_tid.load(), 0u);
+    ASSERT_TRUE(threadSleeps(run_tid)) << "the manual round did not block behind the rebuild";
+
+    auto stop = std::async(std::launch::async, [&storage] { storage->gcStop(); });
+    const auto stopped = [&storage]
+    {
+        const auto live = storage->gcLiveState();
+        return live && live->gc_stopped_since.has_value();
+    };
+    const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!stopped() && std::chrono::steady_clock::now() < stop_deadline)
+        std::this_thread::yield();
+    EXPECT_TRUE(stopped()) << "STOP waited for the manual round instead of stopping the rebuild first";
+
+    release->open();
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_NO_THROW((void)run.get());
+    std::optional<GcRoundLogRecord> rebuild_finish;
+    {
+        std::lock_guard lock(rows_mutex);
+        for (const auto & r : rows)
+            if (r.trigger == GcRoundLogRecord::Trigger::Rebuild && r.event_type == GcRoundLogRecord::EventType::RoundFinish)
+                rebuild_finish = r;
+    }
+    ASSERT_TRUE(rebuild_finish.has_value());
+    EXPECT_EQ(rebuild_finish->status, GcRoundLogRecord::Status::Cancelled) << rebuild_finish->error;
 }

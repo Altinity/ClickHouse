@@ -5,6 +5,7 @@
 #include <Core/Settings.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/AntalyaProtocol.h>
+#include <DataTypes/DataTypesBinaryEncoding.h>
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <IO/WriteHelpers.h>
@@ -277,6 +278,11 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
 
 void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antalya_protocol_version)
 {
+    deserialize(in, antalya_protocol_version, Context::getGlobalContextInstance());
+}
+
+void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antalya_protocol_version, const ContextPtr & context)
+{
     size_t protocol_version = 0;
     readVarUInt(protocol_version, in);
     if (protocol_version < DBMS_CLUSTER_INITIAL_PROCESSING_PROTOCOL_VERSION || protocol_version > DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION)
@@ -293,8 +299,8 @@ void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antaly
     if (protocol_version >= DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_DATA_LAKE_METADATA)
     {
         DeserializedSetsRegistry registry;
-        /// Trusted intra-cluster metadata: decode types without the input complexity limit.
-        auto transform = std::make_shared<ActionsDAG>(ActionsDAG::deserialize(in, registry, Context::getGlobalContextInstance(), 0));
+        auto transform = std::make_shared<ActionsDAG>(
+            ActionsDAG::deserialize(in, registry, context, getBinaryTypeDecodingComplexityLimit(context)));
 
         if (!path.empty() && schemaTransformCarriesColumns(*transform))
         {

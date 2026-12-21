@@ -351,7 +351,7 @@ TEST(CASBlobIntentGeneration, RebuildAndDryRunRefuseAGcStateBelowHeader4)
     backend->resetCounts();
     for (const bool force : {false, true})
         expectThrowsCodeWithMessage(DB::ErrorCodes::UNKNOWN_FORMAT_VERSION, "gc/state is at generation 3 in a generation 4 pool",
-            [&] { static_cast<void>(gc.rebuildBaseline(force)); });
+            [&] { static_cast<void>(gc.runRebuildRound(force, {}, nullptr, {})); });
     expectThrowsCodeWithMessage(DB::ErrorCodes::UNKNOWN_FORMAT_VERSION, "gc/state is at generation 3 in a generation 4 pool",
         [&] { static_cast<void>(gc.previewDeletes()); });
     EXPECT_EQ(backend->deleteTotal(), 0u);

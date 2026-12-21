@@ -1,0 +1,16 @@
+without FORCE
+gc/state is readable; FORCE replaces a readable baseline
+queued
+Queued 1 1
+round
+Ok	1	1
+phases
+AcquireLease
+ReconcileNamespaceCatalog
+ReplayOwners
+CheckMountLeases
+WriteFoldSeal
+WritePoolStatistics
+CommitRound
+data
+100	4950

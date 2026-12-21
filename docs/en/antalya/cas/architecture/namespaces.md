@@ -11,8 +11,8 @@ doc_type: 'reference'
 
 A namespace (`Cas::RootNamespace`) is the opaque, per-table, per-server-root string under which one
 table's part manifests and one ref table live — in practice something the wiring layer composes,
-such as `srv1/<table_uuid>` for an ordinary table or `srv1/shadow/<backup>/<table_uuid>` for a
-`FREEZE` shadow. `CAS` never interprets its contents beyond a shape check (non-empty, no empty or
+such as `srv1/store/<u3>/<uuid>@cas@` for a table of an `Atomic` database (`srv1/data/<db>/<tbl>@cas@`
+otherwise) or `srv1/shadow/<backup>/store/<u3>/<uuid>` for a `FREEZE` shadow. `CAS` never interprets its contents beyond a shape check (non-empty, no empty or
 reserved path segment, at most 512 bytes). The [manifests-and-refs page](/antalya/cas/architecture/manifests-and-refs#ref-table)
 covers the ref table one namespace owns; this page covers the namespace itself — its physical
 identity, the catalog that is the sole authority for whether it exists, and its full lifetime from
@@ -68,8 +68,8 @@ Each row (`CatalogEntry`) carries:
 | `creator` | The mounted writer's fence identity (server root, writer epoch, admission fence generation) that is creating this row — **required** iff `state == Creating`, **forbidden** otherwise |
 | `removal_started_round` | The `GC` round observed when removal began — **required** iff `state == Removing`, absent otherwise |
 
-`NsState`'s three wire values (`Creating = 1`, `Live = 2`, `Removing = 3`) are append-only, exactly
-like every other persisted enum in `CAS`: a catalog object written by one build is read by another,
+The persisted state words `creating`, `live` and `removing` are append-only, exactly like every other
+persisted enum in `CAS`: a catalog object written by one build is read by another,
 so a value is never renumbered or repurposed.
 
 ```mermaid
@@ -144,8 +144,7 @@ positive writers are refused while the in-flight ones drain — then transitions
 `Live` to `Removing` in one token-`CAS` (`beginRemoving`, stamping `removal_started_round` from the
 currently observed `GC` round), then appends **one** ref-log transaction that removes every current
 committed and precommit binding and ends with a terminal `RemoveNamespace` op. Removal is never
-refused by an admission check — Constraint 13 in the catalog's own spec — it always succeeds once
-the fence holds.
+refused by an admission check: it always succeeds once the fence holds.
 
 When the drop fails before the row is `Removing`, what happens to the lane depends on whether a write was sent:
 
@@ -189,7 +188,7 @@ positive **cleanup evidence** directly onto that `life_id`'s row in the new fold
 physical listing and no `Pending`/`Completed` handshake; the evidence is a pure fact about which
 ref-log transaction folded.
 
-The **next** round's `pre_fold_ref_drain` phase is what actually removes the catalog row: it reads
+The **next** round's `ReconcileNamespaceCatalog` phase is what actually removes the catalog row: it reads
 the just-adopted parent fold seal, and for every `Removing` row whose life carries durable cleanup
 evidence, it exact-`CAS`-deletes the catalog entry before that round does anything else. This
 two-round shape — evidence sealed in round *n*, catalog row deleted in round *n+1* — is why removal
@@ -200,13 +199,13 @@ proven its ref history is fully drained.
 
 | Object class | Reclaimed by | When |
 |---|---|---|
-| Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `pre_fold_ref_drain` | The round after the fold that sealed cleanup evidence for this life |
+| Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `ReconcileNamespaceCatalog` | The round after the fold that sealed cleanup evidence for this life |
 | Part manifest bodies | Ordinary owner-removal ([phase 15](/antalya/cas/architecture/garbage-collection#the-round)) for anything that had a committed or precommit binding, the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) for anything that never got that far | As each owning ref is dropped by the removal transaction itself, independent of the catalog row |
 | Blob bodies | The ordinary pipeline: condemn, delete the body, remove the intent | Whenever the manifests that named them stop being live, same as any other blob |
-| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 16](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names — independent of, and not gated on, catalog-row deletion |
+| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 17](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names. It skips every life the catalog still names |
 
-The janitor is leak-only: it never fails a round, never blocks progress on an unreadable key, and a
-crash mid-page simply leaves debris for its next page.
+The janitor is leak-only: an ordinary failure leaves debris for its next page and does not fail the round, and
+it never blocks progress on an unreadable key. `SYSTEM CAS GC STOP` does not cancel it: the janitor stops when the round loses the lease, and a stop waits for a running round. Cancelling a manual round's query can end the round as `Cancelled` after its commit.
 
 ### Recreate while removing {#recreate-while-removing}
 
@@ -216,7 +215,7 @@ refused outright — internally this is a misuse `LOGICAL_ERROR`, because the hi
 "creation waits for its terminal fold and catalog removal to complete". A caller that keeps
 resolving the same name simply keeps retrying until the row is gone.
 
-Once `pre_fold_ref_drain` has deleted the row, the name is free again, and the very next opener mints
+Once `ReconcileNamespaceCatalog` has deleted the row, the name is free again, and the very next opener mints
 a **brand new**, independently random `life_id` — never the retired one. That is the whole answer to
 "what happens on recreate": the old physical identity is never revived, so every key ever written
 under it — its `_log`, its `_snap`, its `_ckpt`, its `_files` — stays permanently addressed by a

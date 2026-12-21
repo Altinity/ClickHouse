@@ -28,12 +28,11 @@
 namespace DB::Cas
 {
 
-/// Controls whether `resolveRef` emits its `RefResolve` audit event. `Emit` (the default) preserves
-/// today's behavior for every existing caller (`listRefs`, `dropRef`, GC, and ordinary reads).
-/// `Deferred` is for a caller that itself decides, after inspecting the resolve outcome, whether the
-/// access as a whole did real resolve work worth auditing — see `CachedPartFolderAccess::getView`,
-/// which re-emits the identical event on every path except a warm view-cache hit that served without
-/// re-validating anything.
+/// Controls whether `resolveRef` reports the resolve to the ledger's resolve hook (a test seam).
+/// `Emit` (the default) reports it. `Deferred` is for a caller that itself decides, after inspecting the
+/// resolve outcome, whether the access as a whole did real resolve work — see
+/// `CachedPartFolderAccess::getView`, which reports on every path except a warm view-cache hit that served
+/// without re-validating anything.
 enum class ResolveAudit : uint8_t { Emit, Deferred };
 
 /// Where a queued ref-log follower evaluates its wait condition: `Queued` while it waits stoppably, `Carved` once
@@ -191,8 +190,8 @@ public:
     /// Recovers `ns` on first access and resolves `ref_name` from the authoritative cached table.
     /// The optional staleness argument remains for API compatibility; this mounted writer has no
     /// alternate shard cache, so the recovered table is always the view used for the result.
-    /// `audit` defaults to `Emit` so every existing caller keeps emitting `RefResolve` unchanged;
-    /// `Deferred` suppresses the emit for a caller that re-emits it conditionally itself.
+    /// `audit` defaults to `Emit` so every existing caller reports the resolve unchanged;
+    /// `Deferred` skips the report for a caller that reports it conditionally itself.
     std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale = false,
                                        ResolveAudit audit = ResolveAudit::Emit);
     /// `resolveRef` that also returns the table runtime it read, for a later `confirmPinnedRef`. Recovery of a cold
@@ -329,7 +328,7 @@ public:
     RefTxnId appendRefOps(const RootNamespace & ns, MutationScope scope,
                          std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                          RootMutationOrigin origin, RootMutationKind kind,
-                         bool skip_stale_precommit_sweep = false);
+                         bool skip_stale_precommit_sweep = false, uint32_t * write_attempts = nullptr);
 
     /// Attempts one snapshot publication from a copy of the live state. The copy is made under
     /// `state_mutex`, the conditional `PUT` is performed without that mutex, and counters are adopted
@@ -412,7 +411,7 @@ public:
 
     /// Hooks required by `EventEmitter`: events are delivered to the injected sink when one is present.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink); }
-    void emitEvent(CasEvent && e) const { if (event_sink) event_sink(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink.installed()) event_sink(std::move(e)); }
 
     /// Replaces the mount plane's inter-attempt delay seam for deterministic tests; production callers
     /// leave it untouched.
@@ -476,6 +475,8 @@ public:
     int pendingSnapshotPublishesForTest(const RootNamespace & ns);
     /// Returns the newest snapshot id adopted by the cached runtime, if any.
     std::optional<RefTxnId> newestPublishedSnapshotIdForTest(const RootNamespace & ns);
+    /// The armed snapshot-publish cooldown of resident `ns`, 0 when none or not resident.
+    uint64_t snapshotPublishBackoffMsForTest(const RootNamespace & ns);
     /// Whether `ns` currently has a RECOVERED cached runtime -- WITHOUT forcing a recovery. That is the
     /// whole point: the fail-closed tests assert that a refused recovery
     /// installed nothing, and a seam that recovered on demand would answer its own question.
@@ -564,6 +565,20 @@ public:
     void setAppendAfterRuntimeCaptureHookForTest(std::function<void()> hook)
     {
         append_after_runtime_capture_hook_for_test = std::move(hook);
+    }
+
+    /// Observes each read-side resolve that did real resolve work, with its namespace and ref. Runs outside every
+    /// ledger lock, so it may re-enter a ledger read.
+    void setRefResolveHookForTest(std::function<void(const RootNamespace &, const String &)> hook)
+    {
+        ref_resolve_hook_for_test = std::move(hook);
+    }
+
+    /// Reports one resolve to `setRefResolveHookForTest`'s hook; a no-op without one.
+    void noteRefResolved(const RootNamespace & ns, const String & ref_name) const
+    {
+        if (ref_resolve_hook_for_test)
+            ref_resolve_hook_for_test(ns, ref_name);
     }
 
     /// Pauses `resolveRef` after it captured/recovered an exact runtime but before the result state lock.
@@ -895,6 +910,7 @@ private:
         bool done = false;                       /// guarded by ref_queue_mutex
         std::exception_ptr error;                /// guarded by ref_queue_mutex
         RefTxnId committed_id{};                  /// written by the leader before done = true
+        uint32_t committed_attempts = 0;          /// write attempts of the carrying append; same guard as `committed_id`
     };
 
     /// One coherent decoded `RefTableState` and append runtime for a namespace. It is recovered lazily
@@ -1072,7 +1088,7 @@ private:
         const RootNamespace & ns, const std::shared_ptr<RefTableRuntime> & rt, MutationScope scope,
         std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
         RootMutationOrigin origin, RootMutationKind kind, bool skip_stale_precommit_sweep,
-        bool terminal_removal_authorized);
+        bool terminal_removal_authorized, uint32_t * write_attempts = nullptr);
 
     /// Publishes only from the exact runtime captured by the caller. Background dispatch carries this
     /// pointer across the thread hand-off; it must never resolve the logical name again and accidentally
@@ -1197,6 +1213,7 @@ private:
     std::function<void()> recovery_install_probe_for_test;
     std::function<void()> append_after_runtime_capture_hook_for_test;
     std::function<void()> read_before_state_lock_hook_for_test;
+    std::function<void(const RootNamespace &, const String &)> ref_resolve_hook_for_test;
     std::function<void()> readable_catalog_after_observation_hook_for_test;
     std::function<void()> namespace_presence_probe_after_first_read_hook_for_test;
     std::function<void()> namespace_presence_probe_after_terminal_proven_hook_for_test;
@@ -1490,13 +1507,19 @@ private:
     void maybeScheduleSnapshotPublish(const RootNamespace & ns, const std::shared_ptr<RefTableRuntime> & rt);
 
 
+    enum class RefusedKind : uint8_t { Read, Write };
+
     /// The verdict points that guard a DECISION rather than a request: the engine refuses a request on
     /// its own, but a result already in hand must not be acted on once `op` has stopped being admitted.
     /// `op.admitted()` folds every reason together -- a moved mount incarnation, a lease with too little
     /// time left, or a caller-supplied liveness term that has since gone false -- because none of them
     /// leaves the caller anything more specific to act on than "this admission no longer holds".
-    void refuseUnlessAdmitted(const CasOperation & op, std::string_view what) const;
-    [[noreturn]] void throwNotAdmitted(std::string_view what) const;
+    void refuseUnlessAdmitted(const CasOperation & op, std::string_view what, RefusedKind kind = RefusedKind::Write) const;
+    /// `loss` says why the gate refuses when the caller could ask; the text promises a retry only for a short lease.
+    /// Counts the refusal as `kind`: `Read` only at the sites that serve a read of refs; refusals inside the
+    /// recovery and install paths shared with writes count as `Write`.
+    [[noreturn]] void throwNotAdmitted(
+        std::string_view what, std::optional<CasOperation::AdmissionLoss> loss = std::nullopt, RefusedKind kind = RefusedKind::Write) const;
 
     /// Common candidate predicate for scheduler admission and execution after capture. Caller holds
     /// `rt.state_mutex`; an epoch seal is not state-bearing and cannot be snapshotted.

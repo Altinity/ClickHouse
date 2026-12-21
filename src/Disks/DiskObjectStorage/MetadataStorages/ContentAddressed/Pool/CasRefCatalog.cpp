@@ -3,12 +3,18 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasHotKeys.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 #include <Common/thread_local_rng.h>
 #include <base/defines.h>
 #include <fmt/format.h>
 #include <algorithm>
 #include <exception>
 #include <variant>
+
+namespace ProfileEvents
+{
+    extern const Event CASRefCatalogConflictPause;
+}
 
 namespace DB
 {
@@ -258,10 +264,14 @@ RefCatalog casUpdateImpl(
                 if (conflict->any_ambiguous)
                 {
                     clean_losses = 0;
-                    op.sleepFor(Retry::backoff(++settled_faults));
+                    const uint64_t pause_ms = Retry::backoff(++settled_faults);
+                    op.sleepFor(pause_ms);
                 }
                 else if (const uint64_t pause_ms = Retry::conflictBackoff(++clean_losses); pause_ms > 0)
+                {
+                    ProfileEvents::incrementNoTrace(ProfileEvents::CASRefCatalogConflictPause);
                     op.sleepFor(pause_ms);
+                }
                 continue;
             }
             clean_losses = 0;

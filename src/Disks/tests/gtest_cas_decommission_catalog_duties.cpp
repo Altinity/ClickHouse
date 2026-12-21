@@ -469,11 +469,11 @@ TEST(CASDecommissionCatalogDuties, AVictimCreatingRowCancelledByGcDuringItsDropI
                 },
                 [](const Retry &) {}) == CasRefCatalog::StalledCreatingCancelOutcome::Cancelled;
         });
-        std::vector<String> outcomes;
+        size_t namespace_removals = 0;
         const CasEventSink sink = [&](CasEvent e)
         {
-            if (e.type == CasEventType::MemberDecommission)
-                outcomes.push_back(e.outcome);
+            if (isTypedEvent(e, CasLogEventType::NamespaceRemove))
+                ++namespace_removals;
         };
 
         DecommissionReport report;
@@ -483,7 +483,7 @@ TEST(CASDecommissionCatalogDuties, AVictimCreatingRowCancelledByGcDuringItsDropI
         EXPECT_TRUE(cancelled) << "positive control: GC cancelled the row during the run";
         EXPECT_TRUE(report.member_retired) << (report.warnings.empty() ? String{} : report.warnings.front());
         EXPECT_EQ(report.namespaces_removed, 0u);
-        EXPECT_EQ(std::count(outcomes.begin(), outcomes.end(), "namespace_removed"), 0);
+        EXPECT_EQ(namespace_removals, 0u);
         EXPECT_TRUE(CasRefCatalog::read(catalog_op, Layout("p")).catalog.entries.empty());
     }
 }

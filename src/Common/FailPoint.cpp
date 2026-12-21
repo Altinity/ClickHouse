@@ -216,6 +216,7 @@ static struct InitFiu
     ONCE(aggregator_merge_collect_states_throw) \
     ONCE(aggregator_merge_batch_throw) \
     REGULAR(keepermap_fail_drop_data) \
+    REGULAR(storage_buffer_fail_capturing_flush_identity) \
     PAUSEABLE_ONCE(keepermap_create_pause_before_drop_lock_version) \
     REGULAR(keeper_fault_on_watch_request) \
     REGULAR(keeper_shutdown_delay_before_queue_check) \
@@ -407,6 +408,7 @@ static struct InitFiu
     PAUSEABLE_ONCE(limit_by_sorted_stream_transform_mid_loop_pause) \
     PAUSEABLE_ONCE(limit_by_transform_mid_loop_pause) \
     PAUSEABLE_ONCE(aggregating_in_order_transform_mid_loop_pause) \
+    ONCE(hash_join_throw_after_data_release) \
     REGULAR(smt_force_takeover_predicate_true) \
     REGULAR(smt_takeover_fake_hardware_error_after_set) \
     REGULAR(cas_relink_receiver_force_mechanism_failure) \
@@ -414,6 +416,9 @@ static struct InitFiu
     REGULAR(cas_relink_receiver_cancel_fetches_in_preparation) \
     REGULAR(cas_relink_sender_omit_pool_cookie) \
     REGULAR(cas_relink_receiver_drop_forced_disk) \
+    REGULAR(cas_fail_before_part_promote) \
+    REGULAR(cas_fail_after_part_promote) \
+    REGULAR(cas_fail_after_part_staging_move) \
     ONCE(cas_gc_scheduler_fail_before_heartbeat_worker_start) \
     ONCE(cas_gc_scheduler_fail_before_worker_start) \
     REGULAR(aggregate_function_state_transfer_throw) \

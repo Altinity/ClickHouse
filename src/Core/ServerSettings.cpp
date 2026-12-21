@@ -196,6 +196,11 @@ ClickHouse uses threads from this dedicated server-wide pool to upload blobs in 
 committing a content-addressed (CAS) part. `cas_blob_upload_pool_size` limits the
 maximum number of threads in the pool. Zero is rejected: the pool must have at least one thread.
 )", 0) \
+    DECLARE(UInt64, cas_log_max_manifest_entries, 10000, R"(
+The most files of one manifest that a `system.cas_log` row lists in `files`. A longer list is cut,
+the row gets `is_files_truncated = 1`, and `files_count` keeps the full count. Read when a
+content-addressed disk starts.
+)", 0) \
     DECLARE(UInt64, max_iceberg_manifest_decode_thread_pool_size, 100, R"(Maximum total number of threads to use for decoding Iceberg data manifest files. The setting is deprecated and has no effect: Iceberg manifest files are read on the IO thread pool.)", SettingsTierType::OBSOLETE) \
     DECLARE(UInt64, max_iceberg_manifest_decode_thread_pool_free_size, 0, R"(Maximum number of idle standby threads to keep in the thread pool for decoding Iceberg data manifest files. The setting is deprecated and has no effect: Iceberg manifest files are read on the IO thread pool.)", SettingsTierType::OBSOLETE) \
     DECLARE(UInt64, iceberg_manifest_decode_thread_pool_queue_size, 10000, R"(The maximum number of jobs that can be scheduled on the thread pool for decoding Iceberg data manifest files. The setting is deprecated and has no effect: Iceberg manifest files are read on the IO thread pool.)", SettingsTierType::OBSOLETE) \
@@ -207,6 +212,9 @@ Maximum number of idle standby threads to keep in the thread pool for requests t
 )", 0) \
     DECLARE(UInt64, ai_function_thread_pool_queue_size, 10'000, R"(
 The maximum number of jobs that can be scheduled on the thread pool for requests to AI providers.
+)", 0) \
+    DECLARE(NonZeroUInt64, max_cache_dictionary_update_thread_pool_size, 1000, R"(
+Maximum total number of threads that update the dictionaries of the `cache` layouts (`cache`, `complex_key_cache`, `ssd_cache`, `complex_key_ssd_cache`). All such dictionaries share these threads. A dictionary uses a thread only while it requests keys from its source, and its own limit is the `max_threads_for_updates` parameter of the layout.
 )", 0) \
     DECLARE(UInt64, max_format_parsing_thread_pool_free_size, 0, R"(
 Maximum number of idle standby threads to keep in the thread pool for parsing input.

@@ -29,6 +29,7 @@
 namespace DB::ErrorCodes
 {
 extern const int ABORTED;
+extern const int CORRUPTED_DATA;
 extern const int NETWORK_ERROR;
 }
 
@@ -285,6 +286,229 @@ TEST(CASWriterDuties, WedgeResolvedAsRejectDrainsTheDutyAsNoOp)
 
     successor->abandon();
     EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+}
+
+/// A promote whose append landed but reported an unknown outcome consumes the precommit; the stale
+/// transaction's `abandon` must then treat the absent binding as settled instead of reporting corruption.
+TEST(CASWriterDuties, AbandonAfterLandedPromoteWithUnknownOutcomeIsANoOp)
+{
+    auto backend = std::make_shared<LatchedChunkFaultBackend>();
+    auto store = openSingleAttemptPool(backend);
+    auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const RootNamespace ns{"srv1/abandon_after_landed_promote"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    driveToNetworkErrorGiveUp(*backend, *clock, [&] { build->promote(ns, "r", build->buildId(), id); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    ASSERT_EQ(build->commitState(), PartWriteTxn::CommitState::Uncertain);
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::None;
+    publishEmptyRef(store, ns, "other");
+    ASSERT_FALSE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u) << "the landed promote consumed the precommit";
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value()) << "the promote landed, so the ref is committed";
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "abandoning a consumed precommit writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "abandoning a consumed precommit deletes nothing";
+    const auto after = store->resolveRef(ns, "r");
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->manifest_id.ref, id.ref) << "the published part is still the ref's";
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    EXPECT_GT(store->minActive(), build->buildSeq()) << "abandon itself must retire the build";
+}
+
+/// Same state, but `abandon` is the first mutation after the outage and resolves the wedge itself.
+TEST(CASWriterDuties, AbandonResolvingTheWedgeAfterLandedPromoteIsANoOp)
+{
+    auto backend = std::make_shared<LatchedChunkFaultBackend>();
+    auto store = openSingleAttemptPool(backend);
+    auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const RootNamespace ns{"srv1/abandon_resolves_wedge"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    driveToNetworkErrorGiveUp(*backend, *clock, [&] { build->promote(ns, "r", build->buildId(), id); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::None;
+
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_FALSE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+}
+
+/// An `abandon` whose removal landed with an unknown outcome consumed the binding, so its retry must
+/// find the precommit absent and settle instead of reporting corruption.
+TEST(CASWriterDuties, SecondAbandonAfterLandedRemovalWithUnknownOutcomeIsANoOp)
+{
+    auto backend = std::make_shared<LatchedChunkFaultBackend>();
+    auto store = openSingleAttemptPool(backend);
+    auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const RootNamespace ns{"srv1/second_abandon_after_landed_removal"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    driveToNetworkErrorGiveUp(*backend, *clock, [&] { build->abandon(); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::None;
+    publishEmptyRef(store, ns, "other");
+    ASSERT_FALSE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u) << "the landed removal consumed the precommit";
+
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "the retry of a landed removal writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "the retry of a landed removal deletes nothing";
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    EXPECT_GT(store->minActive(), build->buildSeq()) << "the settled build no longer holds the active-build floor";
+}
+
+/// A promote refused before its append is reported as `Uncertain` too, but the precommit is still bound,
+/// so `abandon` must still remove it.
+TEST(CASWriterDuties, AbandonAfterRefusedPromoteRemovesThePrecommit)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_after_refused_promote"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+
+    store->setMountDeadline(100);
+    DB::Cas::tests::expectThrowsCode(
+        DB::ErrorCodes::NETWORK_ERROR, [&] { build->promote(ns, "r", build->buildId(), id); });
+    ASSERT_EQ(build->commitState(), PartWriteTxn::CommitState::Uncertain);
+    store->setMountDeadline(30000);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 1u);
+
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+}
+
+/// A durable precommit whose promote was never attempted cannot legitimately be absent, so `abandon`
+/// keeps reporting it.
+TEST(CASWriterDuties, AbandonReportsAbsentPrecommitWhenPromoteWasNeverAttempted)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_strict_absent"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    ASSERT_EQ(build->commitState(), PartWriteTxn::CommitState::NotAttempted);
+
+    store->appendRefOps(ns, MutationScope::ref("r"),
+        [ref = String("r"), manifest = id.ref](const RefTableState &) -> std::vector<RefOp>
+        {
+            RefOp op;
+            op.kind = RefOpKind::OwnerTransition;
+            op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref, manifest};
+            return {op};
+        },
+        RootMutationOrigin::Writer, RootMutationKind::Abandon);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+}
+
+/// A strict `abandon` that reported an absent precommit appended nothing, so a retry must report it again
+/// instead of settling the absence it already called corruption.
+TEST(CASWriterDuties, AbandonRetryAfterStrictAbsenceReportsItAgain)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_strict_absent_retry"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    store->appendRefOps(ns, MutationScope::ref("r"),
+        [ref = String("r"), manifest = id.ref](const RefTableState &) -> std::vector<RefOp>
+        {
+            RefOp op;
+            op.kind = RefOpKind::OwnerTransition;
+            op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref, manifest};
+            return {op};
+        },
+        RootMutationOrigin::Writer, RootMutationKind::Abandon);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+}
+
+/// A precommit of a manifest that is already committed at the ref appends no binding, so the same build's
+/// `abandon` has nothing to remove and must not report the missing binding as corruption.
+static void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_after_idempotent_precommit"};
+
+    ManifestId id;
+    auto first = stageEmptyManifest(store, ns, "r", id);
+    first->precommitAdd(ns, "r", id);
+    first->promote(ns, "r", first->buildId(), id);
+
+    if (with_sink)
+        store->setEventSink([](const CasEvent &) {});
+    auto second = store->beginPartWrite(PartWriteInfo{.intended_ref = ns.string() + "/r", .intended_namespace = ns});
+    second->precommitAdd(ns, "r", id);
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
+    EXPECT_NO_THROW(second->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "abandoning an idempotent precommit writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "abandoning an idempotent precommit deletes nothing";
+    store->setEventSink(nullptr);
+
+    EXPECT_EQ(second->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+}
+
+TEST(CASWriterDuties, AbandonAfterIdempotentPrecommitIsANoOpWithSink)
+{
+    expectAbandonAfterIdempotentPrecommitIsANoOp(true);
+}
+
+TEST(CASWriterDuties, AbandonAfterIdempotentPrecommitIsANoOpWithoutSink)
+{
+    expectAbandonAfterIdempotentPrecommitIsANoOp(false);
 }
 
 /// Removing `mutateRefsAfterWriterCleanup` from the `dropRef` delegate leaves the rejected build at

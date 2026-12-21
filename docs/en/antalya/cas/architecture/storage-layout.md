@@ -10,18 +10,17 @@ doc_type: 'reference'
 # CAS architecture — storage layout {#storage-layout}
 
 Every key in a pool is built by one class, `Cas::Layout` (`Formats/CasLayout.h`), which owns
-exactly the pool prefix. Every persisted object opens with a one-line JSON envelope header, and
+exactly the pool prefix. Every persisted object has a one-line JSON envelope header. Decode by type:
 control-plane bodies are JSON Lines — one JSON object per line, sorted where the object is a log
-or a set of entries (`Formats/README.md`; see [Envelope format](#envelope-format) below for which
-parts are a single JSON object versus JSON Lines versus raw payload bytes). The format is
-deliberately this plain: any object can be fetched and read with ordinary line-oriented tools
-while debugging, and the format evolves without a migration. A new optional field is a plain key,
+or a set of entries — some types are zstd-compressed (`.zst`), and blobs and part manifests carry a raw
+payload zone after a text descriptor (`Formats/README.md`; see [Envelope format](#envelope-format) below). An
+uncompressed object can be read with ordinary line-oriented tools while debugging, `cas-inspect` decodes the layouts it recognizes (not `_pool_meta` or `cas/ref_catalog`), and the format evolves without a migration. A new optional field is a plain key,
 and an old reader skips it. A field that changes a reader's decisions is written with the `!`
 prefix, and an old reader fails with `UNKNOWN_FORMAT_VERSION` instead of half-reading the object.
 
 ## Key table {#key-table}
 
-All key patterns are shown under the pool prefix. A **namespace** is the opaque per-table string
+For the operator view of the same keys, see [what is in the bucket](/antalya/cas/bucket-layout). All key patterns are shown under the pool prefix. A **namespace** is the opaque per-table string
 under which one `MergeTree` table's part manifests and ref history live: for a live table it is
 the table's canonical disk path (`store/<xx>/<uuid>`, `@cas@`-marked) prefixed by the owning
 server's `server_root_id`, and a `FREEZE` backup gets its own
@@ -31,6 +30,7 @@ namespace's shape and never interprets its contents.
 | Key pattern | Object | Codec | Writer |
 |---|---|---|---|
 | `_pool_meta` | pool identity + floors | `cas_pool_meta` | pool create/admit |
+| `cas/ref_catalog` | catalog of the tables of the pool | `cas_ref_catalog` | catalog update on `CREATE TABLE` and `DROP TABLE` |
 | `blobs/<algo>/<hex[0:2]>/<hex>` | blob envelope + payload | `cas_blob` | uploads |
 | `blob-intents/<algo>/<hex[0:2]>/<hex>/<dialect>/<tag-hex>` | deletion intent of one body incarnation | `cas_blob_intent` | GC |
 | `cas/ns/stream/<life_id>/_log/<epoch-hex>-<seq-hex>.zst` | ref transaction log | `cas_ref_log` | writer commit path |
@@ -42,6 +42,7 @@ namespace's shape and never interprets its contents.
 | `gc/hb` | GC leader heartbeat | `cas_gc_hb` | GC |
 | `gc/maintenance_state` | leak-only namespace-janitor cursor | `cas_gc_maintenance_state` | future janitor |
 | `gc/gen/<gen>/attempt/<att>/fold_seal` | fold seal (deterministic) | `cas_fold_seal` | GC |
+| `gc/gen/<gen>/attempt/<att>/fold_stats.zst` | advisory pool statistics of the fold | `cas_fold_stats` | GC |
 | `gc/gen/<gen>/attempt/<att>/blob_target/<shard>/<seq>` | GC source-edge run segment | `cas_run` | GC |
 | `gc/gen/<gen>/attempt/<att>/outcomes/<round>/<shard>.zst` | GC outcome log | `cas_gc_outcomes` | GC |
 | `gc/server-roots/<server_root_id>/owner` | server-root owner singleton | `cas_owner` | mount |
@@ -49,6 +50,8 @@ namespace's shape and never interprets its contents.
 | `gc/server-roots/<server_root_id>/mount` | mount lease (incl. `min_active_build_sequence` watermark) | `cas_mount_lease` | mount |
 | `roots/<key>` | loose mountpoint object, verbatim | — (never interpreted) | upper layers |
 | `staging/<server_root_id>/…` | S3-native upload staging scratch | — | writer, own mount only |
+| `_probe/<u128hex>` | scratch object of the startup capability probe | — | probe, on a writable start |
+| `blob-intents/_probe/…` | scratch object of the same probe under `blob-intents/` | — | probe, on a writable start |
 
 `blob-intents/` holds the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent):
 the first four segments mirror the blob's own key, and `<dialect>/<tag-hex>` is the lowercase hex of the
@@ -109,12 +112,14 @@ Condensed from the authoritative traits table in `CasFormat.cpp` (`TRAITS`, asse
 | `cas_gc_state` | `Control` | never |
 | `cas_gc_hb` | `Control` | never |
 | `cas_gc_outcomes` | `Control` | always (`.zst`) |
+| `cas_fold_stats` | `Control` | always (`.zst`) |
 | `cas_gc_maintenance_state` | `Control` | never |
+| `cas_blob_intent` | `Control` | pinned raw |
 | `cas_owner` | `Control` | never |
 | `cas_epoch` | `Control` | never |
 | `cas_mount_lease` | `Control` | never |
 
-"Pinned raw" objects (`cas_run`, `cas_fold_seal`) need stable bytes across
+"Pinned raw" objects (`cas_run`, `cas_fold_seal`, `cas_blob_intent`) need stable bytes across
 re-encodes for deterministic-artifact adoption, so their bytes are never recompressed once
 written. `cas_blob` and `cas_part_manifest` are the `PayloadHybrid` family: a text descriptor
 followed by a raw payload zone, rather than a single JSON body.

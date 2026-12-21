@@ -1,7 +1,7 @@
 ---
 description: 'The object-store contract a bucket must satisfy to host content-addressed storage, what must not run on it, and which providers qualify.'
 sidebar_label: 'Bucket requirements'
-sidebar_position: 4
+sidebar_position: 6
 slug: /antalya/cas/bucket-requirements
 title: 'CAS Bucket Requirements'
 doc_type: 'reference'
@@ -9,27 +9,29 @@ doc_type: 'reference'
 
 # Bucket requirements {#bucket-requirements}
 
-`CAS` is built on a small object-store contract (`Backend/CasBackend.h`), checked by a capability
+`CAS` is built on a small object-store contract, checked by a capability
 probe that runs when a writable disk starts (unless `skip_access_check` skips it) and fails closed: an object store that does not enforce
-these conditions is refused rather than trusted.
+these conditions is refused rather than trusted. The probe covers conditional create and replace, exact-token
+delete, listing and the token form. It does not test ranged reads, copies or multipart publication; check those on a
+new store yourself.
 
 ## The capability table {#capability-table}
 
-| Requirement | Interface method | Why it is needed |
+| Requirement | Request used | Why it is needed |
 |---|---|---|
-| Read-after-write on a fresh key | `Backend::get` / `Backend::head` | Recovery listings and point reads must see what was just written |
-| Conditional create (`If-None-Match: *`) | `Backend::putIfAbsent`, `Backend::casPut` with expected absence | Write-once creation of manifests and control/log objects; blob bodies use unconditional publication after `HEAD` |
-| Conditional overwrite (`If-Match: <token>`) | `Backend::putOverwrite`, `Backend::casPut` | The one mutual-exclusion primitive: mount leases, `gc/state` |
-| Unconditional complete-object publication | `Backend::publishBlob` | An absent or condemned content-addressed body is replaced atomically; native stores may use multipart |
-| Native same-store copy when `cas_staging_backend = s3` | `IObjectStorage::copyObject` with `ObjectStorageCopyMode::NativeOnly` | The first absent staged publication may copy its complete object without a client-side fallback |
-| Exact-token delete | `Backend::remove` | GC must delete only the incarnation it condemned, never a replacement |
-| Ranged same-store copy, for backups only | `UploadPartCopy` through `copyS3File` | A `BACKUP` to an `S3(...)` destination on the pool's own endpoint copies a blob's payload without its header. Optional, but only when the lack is recognized: `GCS` lacks it by its current XML API, so `Client::supportsMultiPartCopy` reports `false` there and the copy goes through the ClickHouse server, which is slower but correct. A store that instead refuses `UploadPartCopy` with an error other than `AccessDenied` fails the `BACKUP`; set `s3_allow_multipart_copy = 0` there |
-| Ranged `GET` | `Backend::get` / `Backend::getStream` with a `Range` | Opening one column file of a part costs one bounded read, not a whole-object fetch |
-| `LIST` with a resumable cursor | `Backend::list` | GC discovery and the orphan-manifest sweep page through the pool without a separate index |
+| Read-after-write on a fresh key | `GET` and `HEAD` | Recovery listings and point reads must see what was just written |
+| Conditional create (`If-None-Match: *`) | `PUT` with `If-None-Match: *` | Write-once creation of manifests and control/log objects; blob bodies use unconditional publication after `HEAD` |
+| Conditional overwrite (`If-Match: <token>`) | `PUT` with `If-Match: <token>` | The one mutual-exclusion primitive: mount leases, `gc/state` |
+| Unconditional complete-object publication | `PUT` without a condition, or a multipart upload | An absent or condemned content-addressed body is replaced atomically; native stores may use multipart |
+| Native same-store copy when `cas_staging_backend = s3` | A `CopyObject` request (a `PUT` with `x-amz-copy-source`) that the store runs itself | The first absent staged publication may copy its complete object without a client-side fallback |
+| Exact-token delete | `DELETE` with the object's token | GC must delete only the incarnation it condemned, never a replacement |
+| Ranged same-store copy, for backups only | `UploadPartCopy` | A `BACKUP` to an `S3(...)` destination on the pool's own endpoint copies a blob's payload without its header. Optional, but only when the lack is recognized or the store answers `AccessDenied`: `GCS` lacks it by its current XML API, so the server treats multipart copy as unavailable there and the copy goes through the ClickHouse server, which is slower but correct. A store that instead refuses `UploadPartCopy` with an error other than `AccessDenied` fails the `BACKUP`; set `s3_allow_multipart_copy = 0` there |
+| Ranged `GET` | `GET` with a `Range` header | Opening one column file of a part costs one bounded read, not a whole-object fetch |
+| `LIST` with a resumable cursor | `LIST` with a continuation token | GC discovery and the orphan-manifest sweep page through the pool without a separate index |
 | No versioning / no delete markers | probed by the capability probe, which refuses a delete that created a delete marker | A delete marker over a live key would break exact-token semantics — GC would archive instead of reclaim |
-| `TOKEN ⟹ CONTENT` (a repeated token implies unchanged bytes) | standing requirement on every `Backend` implementation | Not probed — it cannot be tested cheaply. A backend that recycled tokens would serve stale manifests, i.e. wrong query results, not merely an inefficiency |
+| `TOKEN ⟹ CONTENT` (a repeated token implies unchanged bytes) | standing requirement on the store | Not probed — it cannot be tested cheaply. A backend that recycled tokens would serve stale manifests, i.e. wrong query results, not merely an inefficiency |
 | A body token never recurs at a key | standing requirement on the store | Not probed. A deletion intent and an exact-token delete both name one body incarnation; a store that gave a later body an earlier body's token would let a writer adopt a body `GC` is deleting. A token must also canonicalise to the pool's recorded dialect — the probe checks that the token of its own scratch object does and refuses the writable mount, pool creation and `cas-migrate-pool` otherwise |
-| `GET` of an absent key answers `404` | `Backend::get` on `blob-intents/` | Every blob reuse reads the intent of the body it found; `404` means "no intent exists for this incarnation now"; the writer adopts the body because its precommit edge was durable before the `HEAD`. Any other answer, including `403`, fails the part write; see [deletion intents](#deletion-intents) |
+| `GET` of an absent key answers `404` | `GET` on `blob-intents/` | Every blob reuse reads the intent of the body it found; `404` means "no intent exists for this incarnation now"; the writer adopts the body because its precommit edge was durable before the `HEAD`. Any other answer, including `403`, fails the part write; see [deletion intents](#deletion-intents) |
 
 A writable S3 mount also probes conditional batch deletion. It sends one `DeleteObjects`
 with four scratch keys and an individual `ETag` for each. The probe checks the per-key results
@@ -142,7 +144,7 @@ What breaks:
 - **Expiration** (a lifecycle rule by age, tag or prefix). The one lifecycle action a pool bucket needs is `AbortIncompleteMultipartUpload`, above. By what is gone:
   - A manifest that a committed reference names: an uncached read fails with `FILE_DOESNT_EXIST` and `live ref names manifest at <key> but its object is missing`. A cached decode is served until it is evicted.
   - A blob body that a committed reference names (every file that is not inline in the manifest): a read that needs a range of it fails. With a `type=cache` disk, a range already in the filesystem cache is served without contacting the store, so a query that succeeds on a warm replica does not show that the object still exists.
-  - `cas-fsck` reports either as `dangling`, and `clickhouse-disks --query 'cas-fsck'` exits with 1. It confirms a missing object by `HEAD` and by re-reading the refs. It does not re-check a blob that its own listing shows, so a deletion after the listing can escape that scan.
+  - `cas-fsck` reports either as `blobs_missing` (a blob) or `manifests_missing_or_mismatched` (a manifest body), and `clickhouse-disks --query 'cas-fsck'` exits with 1. It confirms a missing object by `HEAD` and by re-reading the refs. It does not re-check a blob that its own listing shows, so a deletion after the listing can escape that scan.
   - A fold seal that `gc/state` has adopted, or a run the round needs: the loss can stop `GC` reclaiming. See [GC refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
   - `_pool_meta`: the next writable start over the remaining objects, and any read-only open, are refused with `INVALID_STATE`.
 - **A storage class that cannot serve a read at once** (one that needs a restore first). If `HEAD` still answers for such an object, a later insert of the same content reuses its body without reading it. That needs a matching logical size, a canonical token and no deletion intent. `CAS` never takes a read error other than not-found as absence, so an operation that must read the object fails with the store's error. A scheduled `GC` round that fails retries on the next tick.
@@ -168,9 +170,9 @@ A principal can overwrite the keys it may write and remove the keys it may delet
   - A read-only server needs no write right and should not get pool-wide delete rights.
   - Whether a particular IAM policy suffices was not exercised.
 - **Read access.** Part files are stored as blobs behind a constant-size header, and `CAS` adds no encryption of its own: encryption at rest has to come from the object store. A principal that can read the prefix can read the table data.
-- **Readers outside the servers.** Give backup, log-shipping and analytics readers only the read and list rights they need on the source prefix. `cas-fsck`, `cas-inspect` and `cas-gc-dryrun` need a disk with `<readonly>true</readonly>`. A read-only open mints no pool metadata, runs no probe and claims no mount slot, and these tools issue no write requests. Three commands write through such a disk on purpose: `cas-gc-rebuild`, `cas-drop-member` and `cas-fsck --fix legacy-markers`. On a local object storage, `cas-fsck --fix legacy-markers` is refused, because the read-only flag blocks its deletes: run `cas-migrate-pool` instead, which removes the legacy markers of a migrated pool. `cas-migrate-pool` also writes, and its disk need not be read-only. Whether a policy limited to read rights suffices for the read tools was not exercised against a real store.
+- **Readers outside the servers.** Give backup, log-shipping and analytics readers only the read and list rights they need on the source prefix. `cas-fsck`, `cas-inspect` and `cas-gc-dryrun` need a disk with `<readonly>true</readonly>`. A read-only open mints no pool metadata, runs no probe and claims no mount slot, and these tools issue no write requests. Two commands write through such a disk on purpose: `cas-drop-member` and `cas-fsck --fix legacy-markers`. On a local object storage the read-only flag blocks the writes of `cas-drop-member` too, and `cas-fsck --fix legacy-markers` is refused, because the flag blocks its deletes: run `cas-migrate-pool` instead, which removes the legacy markers of a migrated pool. `cas-migrate-pool` also writes, and its disk need not be read-only. Whether a policy limited to read rights suffices for the read tools was not exercised against a real store.
 
-SQL users who insert through the servers do not hold the bucket credential, and ordinary inserts do not give them its authority. A user can still act with that authority without knowing it, when a storage integration that SQL can reach uses the same credential as the pool: an `s3` table function or `S3` table, an S3 named collection, or another disk. Server-managed credentials from the environment are closed to user queries unless `s3_allow_server_credentials_in_user_queries` is on. Static keys in the server `<s3>` configuration or in a named collection are not. Keep the pool's write credential out of every such integration. The `sha256` hash choice for mutually untrusted users ([blob protocol](/antalya/cas/architecture/blob-protocol)) concerns hash collisions between inserted data. It does not limit what a credential can do.
+SQL users who insert through the servers do not hold the bucket credential, and ordinary inserts do not give them its authority. A user can still act with that authority without knowing it, when a storage integration that SQL can reach uses the same credential as the pool: an `s3` table function or `S3` table, an S3 named collection, or another disk. Server-managed credentials from the environment are closed to user queries unless `s3_allow_server_credentials_in_user_queries` is on. The setting is off by default, but a user can enable it for their session, and `compatibility` with an older version enables it. For untrusted users set it to `0` in their profile and mark it `readonly` in the profile constraints. Static keys in the server `<s3>` configuration or in a named collection are not covered by the setting. Keep the pool's write credential out of every such integration. The `sha256` hash choice for mutually untrusted users ([blob protocol](/antalya/cas/architecture/blob-protocol)) concerns hash collisions between inserted data. It does not limit what a credential can do.
 
 ## Request rate, and the limit that is not the one you expect {#request-rate}
 
@@ -246,7 +248,7 @@ establish acceptance of Google's multipart, native-copy, and exact-delete wire b
 |---|---|---|
 | AWS S3 | ✓ | Native `ETag`-based conditional dialect for mutable objects and exact deletion; blob publication is unconditional |
 | Google Cloud Storage | implementation complete; release gate pending | Generation-token dialect for mutable objects/native-token `HEAD`/exact deletion, opted into via `http_client = gcs_hmac` or `gcp_oauth`; blob publication uses ordinary copy/multipart. Real credentialed GCS groups have not run yet |
-| Azure Blob Storage | probably | Azure's REST API documents the equivalent conditional headers, but ClickHouse's Azure object-storage backend does not yet wire up a `CAS` conditional dialect the way the S3 and GCS paths do — untested, not validated by the capability probe |
+| Azure Blob Storage | unsupported | A writable mount is refused with `NOT_IMPLEMENTED`: the Azure object storage does not provide the single-attempt request profile that conditional writes need |
 | Other S3-compatible stores | only with enforced conditional operations | A store that silently ignores required `If-None-Match` or `If-Match` conditions fails the mount probe. RustFS 1.0.6 passes both the required single-key checks and the optional per-object `ETag` check for `DeleteObjects`. Garage was evaluated and rejected because it silently ignores conditional operations. |
 
 The full mechanics of the two dialects — how the backend detects which one a given endpoint speaks,

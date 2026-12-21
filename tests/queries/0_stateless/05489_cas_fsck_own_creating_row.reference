@@ -1,3 +1,3 @@
 exit 0
-stalled_creating=0 creating_unproven=1
+namespaces_creating_stalled=0 namespaces_creating_unproven=1
 1
