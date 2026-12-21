@@ -74,8 +74,6 @@
 #include <Common/ProfileEvents.h>
 #include <Core/SettingsEnums.h>
 #include <Core/Field.h>
-#include <DataTypes/DataTypeLowCardinality.h>
-#include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -810,6 +808,12 @@ Chunk StorageObjectStorageSource::generate()
 
             FailPointInjection::pauseFailPoint(FailPoints::object_storage_source_pause_before_virtual_columns);
 
+            /// `_headers` is added along with the other virtual columns, in the order they are requested in,
+            /// which is the order of the columns in the header of the source.
+            std::optional<Map> http_response_headers;
+            if (read_from_format_info.requested_virtual_columns.contains("_headers"))
+                http_response_headers = tryGetHeadersFromReadBuffer(reader.readBuffer()).value_or(objectAttributesToMap(object_metadata->attributes));
+
             VirtualColumnUtils::addRequestedFileLikeStorageVirtualsToChunk(
                 chunk,
                 read_from_format_info.requested_virtual_columns,
@@ -831,6 +835,7 @@ Chunk StorageObjectStorageSource::generate()
                     .first_row_id = first_row_id,
                     .materialized_row_ids = materialized_row_ids,
                     .materialized_last_updated_sequence_numbers = materialized_last_updated_sequence_numbers,
+                    .http_response_headers = http_response_headers ? &*http_response_headers : nullptr,
                 },
                 read_context,
                 format_settings);
@@ -843,19 +848,6 @@ Chunk StorageObjectStorageSource::generate()
                 chunk.addColumn(constant_column.first,
                     constant_column.second.name_and_type.type->createColumnConst(
                         chunk.getNumRows(), constant_column.second.value));
-            }
-
-            if (read_from_format_info.requested_virtual_columns.contains("_headers"))
-            {
-                auto type = std::make_shared<DataTypeMap>(
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()),
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()));
-
-                const Map headers = tryGetHeadersFromReadBuffer(reader.readBuffer()).value_or(objectAttributesToMap(object_metadata->attributes));
-
-                chunk.addColumn(type->createColumnConst(
-                    chunk.getNumRows(),
-                    headers)->convertToFullColumnIfConst());
             }
 
             if (lazy_row_index_registry)
@@ -1377,6 +1369,11 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                             || (format_filter_info->row_level_filter && column_name == format_filter_info->row_level_filter->column_name)))
                         continue;
 
+                    /// A column absent from the file reads as its Iceberg `initial-default`, not as NULL.
+                    if (format_filter_info && format_filter_info->column_mapper
+                        && format_filter_info->column_mapper->getIcebergInitialDefault(column_name))
+                        continue;
+
                     /// Column is nullable and absent in file
                     constant_columns_with_values[column.second.first] =
                         ConstColumnWithValue{
@@ -1465,8 +1462,14 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         {
             ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
             compression_method = chooseCompressionMethod(object_info->getFileName(), configuration->compression_method);
+            ReadSettings read_settings = context_->getReadSettings();
+            /// A from-start read-ahead is wasted on a reader that seeks straight to a footer at the
+            /// tail, but it is exactly what a reader that cannot seek consumes.
+            read_settings.remote_fs_settings.random_access
+                = FormatFactory::instance().checkIfFormatIsRandomAccessInput(format_name, context_, format_settings);
             read_buf = createReadBuffer(
-                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log, std::nullopt, !headers_requested);
+                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log,
+                read_settings, !headers_requested);
         }
 
         Block initial_header = read_from_format_info.format_header;
@@ -1592,19 +1595,37 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 }
             }
 
+            /// An identity partition value of the file, even NULL, comes before the `initial-default` of the column: the
+            /// mapper of the schema of the file has the defaults of the fields absent from that schema only.
+            ColumnMapperPtr column_mapper = format_filter_info->column_mapper;
+            if (column_mapper
+                && std::any_of(
+                    identity_partition_columns.begin(),
+                    identity_partition_columns.end(),
+                    [&](const auto & column) { return column_mapper->getIcebergInitialDefault(column.first) != nullptr; }))
+            {
+                if (auto per_file_mapper = configuration->getColumnMapperForObject(object_info))
+                    column_mapper = per_file_mapper;
+            }
+
             if (!format_supports_prewhere)
                 return std::make_shared<FormatFilterInfo>(
                     format_filter_info->filter_actions_dag,
                     format_filter_info->context.lock(),
-                    format_filter_info->column_mapper,
+                    column_mapper,
                     nullptr, nullptr);
 
-            if (filters_substituted)
-                return std::make_shared<FormatFilterInfo>(
+            if (filters_substituted || column_mapper != format_filter_info->column_mapper)
+            {
+                auto result = std::make_shared<FormatFilterInfo>(
                     format_filter_info->filter_actions_dag,
                     format_filter_info->context.lock(),
-                    format_filter_info->column_mapper,
+                    column_mapper,
                     row_level_filter, prewhere_info);
+                if (column_mapper != format_filter_info->column_mapper)
+                    result->current_schema_column_mapper = format_filter_info->column_mapper;
+                return result;
+            }
 
             return format_filter_info;
         }();
@@ -2025,8 +2046,13 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     // Create a read buffer that will prefetch the first ~1 MB of the file.
     // When reading lots of tiny files, this prefetching almost doubles the throughput.
     // For bigger files, parallel reading is more useful.
-    const bool object_too_small = is_size_known
-        && object_size <= 2 * context_->getSettingsRef()[Setting::max_download_buffer_size];
+    // For formats with random access (Parquet), we need footer to understand what we should read.
+    // So, it disabled for random access formats, if prefetch doesn't reach footer. (file size > 1MB)
+
+    const size_t prefetch_size_limit = modified_read_settings.remote_fs_settings.random_access
+        ? modified_read_settings.remote_fs_settings.buffer_size
+        : 2 * context_->getSettingsRef()[Setting::max_download_buffer_size];
+    const bool object_too_small = is_size_known && object_size <= prefetch_size_limit;
     const bool use_prefetch = object_too_small
         && modified_read_settings.remote_fs_settings.method == RemoteFSReadMethod::threadpool
         && modified_read_settings.remote_fs_settings.prefetch;

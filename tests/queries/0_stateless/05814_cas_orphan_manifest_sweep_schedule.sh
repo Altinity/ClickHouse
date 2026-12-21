@@ -7,8 +7,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 schedule_default_disk="${CLICKHOUSE_DATABASE}_sweep_default"
 schedule_zero_disk="${CLICKHOUSE_DATABASE}_sweep_zero"
-schedule_default_pool="${CLICKHOUSE_USER_FILES_UNIQUE}_sweep_default"
-schedule_zero_pool="${CLICKHOUSE_USER_FILES_UNIQUE}_sweep_zero"
+schedule_default_pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_sweep_default"
+schedule_zero_pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_sweep_zero"
 
 cleanup()
 {

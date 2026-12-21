@@ -18,7 +18,7 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05485',
     cas_gc_enabled = 0,
     name = '${DISK_NAME}',
-    path = '${CLICKHOUSE_DATABASE}_05485_cas_pool/')"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05485_cas_pool/')"
 
 Q1="${CLICKHOUSE_DATABASE}_05485_insert"
 Q2="${CLICKHOUSE_DATABASE}_05485_optimize"

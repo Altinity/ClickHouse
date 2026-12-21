@@ -3,6 +3,7 @@
 #include <base/extended_types.h>
 #include <functional>
 #include <map>
+#include <type_traits>
 #include <utility>
 
 namespace DB::Cas
@@ -79,7 +80,40 @@ struct CasEvent
 /// Receives events by value so emission sites can move the complete record, including its `detail`
 /// map, into the sink instead of deep-copying it on the emitter thread. Emission sites pass an rvalue
 /// for a completed event; the sink consumes that event while converting it to the system-log row.
-using CasEventSink = std::function<void(CasEvent)>;
+///
+/// A sink may carry an `enabled` predicate for a destination that can appear after the sink is
+/// built (a system log initialized later). `operator bool` is the "build and emit events" gate every
+/// emission site tests; it is true only while the sink is installed and enabled.
+class CasEventSink
+{
+public:
+    using Deliver = std::function<void(CasEvent)>;
+    /// Emitters test it from `noexcept` functions and under ledger locks, so it must not throw or take a CAS lock.
+    using Enabled = std::function<bool()>;
+
+    CasEventSink() = default;
+    CasEventSink(std::nullptr_t) {} /// NOLINT(google-explicit-constructor)
+
+    template <typename F>
+        requires(!std::is_same_v<std::decay_t<F>, CasEventSink> && std::is_invocable_v<F &, CasEvent>)
+    CasEventSink(F && deliver_) : deliver(std::forward<F>(deliver_)) {} /// NOLINT(google-explicit-constructor)
+
+    CasEventSink(Deliver deliver_, Enabled enabled_) : deliver(std::move(deliver_)), enabled(std::move(enabled_)) {}
+
+    /// Same enabled predicate, different delivery.
+    CasEventSink withDelivery(Deliver deliver_) const { return CasEventSink(std::move(deliver_), enabled); }
+
+    /// Whether a delivery function is present, whatever its predicate says now.
+    bool installed() const noexcept { return static_cast<bool>(deliver); }
+
+    explicit operator bool() const { return installed() && (!enabled || enabled()); }
+
+    void operator()(CasEvent event) const { deliver(std::move(event)); }
+
+private:
+    Deliver deliver;
+    Enabled enabled;
+};
 
 /// Builds and emits a `CasEvent` for a store that owns the event sink. The builder supplies the
 /// per-event fields; the emitter supplies the sink owner shared by all events from that store.

@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <Interpreters/CasSystemLogQueue.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
@@ -39,7 +40,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"gc_id", std::make_shared<DataTypeString>(), "GC scheduler instance id (which mounter)."},
         {"trigger", trigger_enum, "Scheduled (background tick) or Manual (SYSTEM command)."},
         {"round", std::make_shared<DataTypeUInt64>(), "GC round number (0 on Start)."},
-        {"outcome", outcome_enum, "Unknown (Start) / Success (led, folded, and completed) / NotALeader (another replica holds the GC lease) / Deferred (led but took the skip-unchanged fast path -- no fold ran) / Aborted (the round threw a transient error -- backend unavailability, a lost lease, a concurrent leader -- and the next scheduled round retries) / Stopped (a transient error observed after the disk\'s teardown began: the round was cut short by a server shutdown or the storage\'s destructor, so neither waited for it; a correlation, not a cause -- a transient incident that started before the teardown is recorded the same way, and decommission does not arm the flag at all) / Error (the round threw a non-transient error -- during a teardown too)."},
+        {"outcome", outcome_enum, "Unknown (Start) / Success (led, folded, and completed) / NotALeader (another replica holds the GC lease) / Deferred (led but took the skip-unchanged fast path -- no fold ran) / Aborted (the round threw a transient error -- backend unavailability, a lost lease, a concurrent leader -- and the next scheduled round retries) / Stopped (the round was cut short on request: a transient error after the disk\'s teardown began, a stop by `SYSTEM CAS GC STOP`, or a manual round whose query was killed or timed out; for a teardown this is a correlation, not a cause -- a transient incident that started before the teardown is recorded the same way, and decommission does not arm the flag at all) / Error (the round threw a non-transient error -- during a teardown too)."},
         {"candidates_marked", std::make_shared<DataTypeUInt64>(), "Objects retired (marked) this round."},
         {"objects_deleted", std::make_shared<DataTypeUInt64>(), "Objects physically deleted this round."},
         {"objects_absent", std::make_shared<DataTypeUInt64>(), "Retire candidates found already absent."},
@@ -49,18 +50,18 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"entries_condemned", std::make_shared<DataTypeUInt64>(), "Retired entries newly condemned this round (retired-cursor pipeline stage 1)."},
         {"entries_intent_confirmed", std::make_shared<DataTypeUInt64>(), "Rows committed `pending` this round: blobs whose deletion intent this round created or found and confirmed. A later round whose cut shows in-degree 0 deletes the body."},
         {"entries_bodies_deleted", std::make_shared<DataTypeUInt64>(), "Exact-token deletes of blob bodies of `pending` rows answered this round."},
-        {"entries_body_delete_failed", std::make_shared<DataTypeUInt64>(), "Pending blob deletes whose HEAD or exact-token DELETE failed this round. Each such row stays `pending` and is retried in the next round; a non-zero value fails the round."},
+        {"entries_body_delete_failed", std::make_shared<DataTypeUInt64>(), "Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted."},
         {"fence_outs", std::make_shared<DataTypeUInt64>(), "Expired mounts fenced out by this round's heartbeat floor."},
         {"anomalies", std::make_shared<DataTypeUInt64>(), "Fold clamps surfaced (and survived) this round; steady >0 warrants a look at the round log details."},
         {"duration_ms", std::make_shared<DataTypeUInt64>(), "Round wall-clock duration (Finish)."},
-        {"error", std::make_shared<DataTypeString>(), "Exception text when outcome = Aborted, Stopped or Error. On a Stopped row it names the engine\'s refusal, not the teardown."},
-        {"error_code", std::make_shared<DataTypeInt32>(), "Exception code when outcome = Aborted, Stopped or Error; 0 otherwise. The structured twin of `error`: key monitoring on this column, not on message text."},
+        {"error", std::make_shared<DataTypeString>(), "Exception text when outcome = Aborted, Stopped or Error. On a Stopped row it is the message of the exception that ended the round: for example `CAS GC round stopped by its scheduler` or the killed query\'s own message; after a teardown it names the engine\'s refusal, not the teardown."},
+        {"error_code", std::make_shared<DataTypeInt32>(), "Exception code when outcome = Aborted, Stopped or Error; 0 otherwise. The structured twin of `error`: key monitoring on this column, not on message text. On a Stopped row it is the code the round ended with: usually ABORTED for SYSTEM CAS GC STOP and QUERY_WAS_CANCELLED or TIMEOUT_EXCEEDED for a manual round, but any transient code can appear, such as NETWORK_ERROR after a write whose outcome is unknown."},
         {"ProfileEvents", std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>()),
             "On a Start/Finish row: the per-round ProfileEvents delta (the Cas* counters and S3 events for this round). On a Phase row: THAT PHASE's delta, so `GROUP BY phase` over `ProfileEvents['S3ListObjects']` attributes the round's LIST budget to the phase that spent it. Requests issued by GC I/O pool workers (the `pending_deletes` fan-out and the fold read-ahead) are missing from their phase rows; they still count in `system.events`."},
         {"round_id", std::make_shared<DataTypeString>(),
             "Correlator for every row of one round attempt (its Start, each Phase, and its Finish). Minted per attempt; unlike `round` it exists even for a round that never committed and for a round that never led. Group by this column to reconstruct one round."},
         {"phase", lc_string,
-            "The GC phase this row describes (empty on Start/Finish), in execution order: lease, pre_fold_ref_drain, heartbeat_floor, defer_decision, parent_seal_read, fold_ref_group, fold_seal_read, fold_ref_intake, intent_sweep_list, fold_reduce, fold_seal_write, pending_deletes, round_commit, handoff_reclaim, manifest_deletes, namespace_cleanup, ref_object_cleanup, orphan_sweep. A round that defers, or that never acquires the lease, emits only the phases it reached."},
+            "The GC phase this row describes (empty on Start/Finish), in execution order: lease, pre_fold_ref_drain, heartbeat_floor, defer_decision, parent_seal_read, fold_ref_group, fold_seal_read, fold_ref_intake, intent_sweep_list, fold_reduce, fold_seal_write, pending_deletes, round_commit, handoff_reclaim, manifest_deletes, orphan_sweep, namespace_cleanup, ref_object_cleanup. A round that defers, or that never acquires the lease, emits only the phases it reached."},
         {"phase_duration_microseconds", std::make_shared<DataTypeUInt64>(),
             "Wall-clock duration of this phase in microseconds (Phase rows only). Microseconds because several phases are routinely sub-millisecond and the point is to see when they are not. Phase durations do not sum to the round's `duration_ms`: the round also does untimed bookkeeping between phases."},
         {"phase_metrics", std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>()),
@@ -125,6 +126,42 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
             map.push_back(Tuple{k, v});
         columns[i++]->insert(map);
     }
+}
+
+namespace
+{
+
+CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & logQueue()
+{
+    static CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> instance("cas_gc_log");
+    return instance;
+}
+
+}
+
+ContentAddressedGarbageCollectionLog::ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_)
+    : SystemLog<ContentAddressedGarbageCollectionLogElement>(context_, settings_, getLogQueue(settings_.queue_settings))
+{
+}
+
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::getLogQueue(const SystemLogQueueSettings & settings)
+{
+    return logQueue().getOrCreate(settings);
+}
+
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::tryGetLogQueue()
+{
+    return logQueue().tryGet();
+}
+
+bool ContentAddressedGarbageCollectionLog::hasLogQueue() noexcept
+{
+    return logQueue().exists();
+}
+
+void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context_)
+{
+    logQueue().createEarly(context_);
 }
 
 }
