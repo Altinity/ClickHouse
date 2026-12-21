@@ -4,7 +4,8 @@ The proxy reads one selected upload body at a fixed rate and traces it (`paced_t
 described by a record: `request_id`, `method`, `key`, `upload_id`, `part_number`, `content_length`,
 `rate_bytes_per_s`, `received`, `outcome` (None while the body is still being read, else `complete`, `peer_eof`,
 `peer_reset`, `timeout` or `proxy_error`), `t_unpaced_mono_ms`, `t_began_mono_ms` and `t_ended_mono_ms` on the proxy's
-clock, and `forwarded` (True once the proxy sent the complete body on to the object store; a short body never is).
+clock, and `forwarded` (True when the proxy starts forwarding the complete body). For a paused PUT, only
+`upstream_result` says whether the store accepted this particular attempt.
 
 `peer_eof` is a close by the sender, and a client-side request timeout looks the same: a caller keeps its client
 timeouts far above the paced time and runs a no-signal control for every paced path.
@@ -17,8 +18,10 @@ speed, so a sender that stopped ends the request short (`peer_eof`, `peer_reset`
 """
 
 import json
+import logging
 import time
 import urllib.request
+from contextlib import contextmanager
 
 DEFAULT_RATE_BYTES_PER_S = 256 * 1024
 CUT_OUTCOMES = ("peer_eof", "peer_reset")
@@ -34,13 +37,15 @@ def control_call(control_url, path, patch=None):
         return json.loads(response.read().decode())
 
 
-def arm_paced_body(control_url, prefix, min_content_length, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S):
+def arm_paced_body(control_url, prefix, min_content_length, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, *, pause_after_bytes=None):
     """Arms the proxy to pace the first `PutObject` or `UploadPart` whose path starts with `prefix` and whose
     `Content-Length` is at least `min_content_length` (above 0). The mode disarms itself when it claims a request.
-    Returns the request id the claimed request will carry; `wait_body_gate` waits for that one."""
+    Returns the request id to wait for with `wait_body_gate` or, with a pause, `wait_body_paused`."""
     assert min_content_length > 0, "a paced body needs a size lower bound, or any small PUT would be claimed"
-    reply = control_call(control_url, "/config", {"paced_body": {
-        "prefix": prefix, "min_content_length": min_content_length, "rate_bytes_per_s": rate_bytes_per_s}})
+    config = {"prefix": prefix, "min_content_length": min_content_length, "rate_bytes_per_s": rate_bytes_per_s}
+    if pause_after_bytes is not None:
+        config["pause_after_bytes"] = pause_after_bytes
+    reply = control_call(control_url, "/config", {"paced_body": config})
     return reply["config"]["paced_body"]["request_id"]
 
 
@@ -57,7 +62,8 @@ def release_pace(control_url, record):
 def paced_requests(control_url):
     """The records of every claimed request, oldest first."""
     records = {}
-    for event in control_call(control_url, "/stats")["paced_trace"]:
+    stats = control_call(control_url, "/stats")
+    for event in stats["paced_trace"]:
         record = records.setdefault(event["request_id"], {"received": 0, "outcome": None, "t_ended_mono_ms": None, "forwarded": False})
         if event["event"] == "began":
             record.update(
@@ -67,8 +73,16 @@ def paced_requests(control_url):
                 t_began_mono_ms=event["t_mono_ms"])
         elif event["event"] == "forwarded":
             record["forwarded"] = True
+        elif event["event"] == "upstream_result":
+            record["upstream_result"] = event
         else:
             record["received"] = event["bytes_read"]
+            if event["event"] == "paused":
+                # The control thread removes the id before the reader wakes up and records 'resumed'.
+                record["pause_active"] = event["request_id"] in stats["paused_ids"]
+                record["t_paused_mono_ms"] = event["t_mono_ms"]
+            if event["event"] == "resumed":
+                record["t_resumed_mono_ms"] = event["t_mono_ms"]
             if event["event"] == "unpaced":
                 record["t_unpaced_mono_ms"] = event["t_mono_ms"]
                 record["received_at_unpace"] = event["bytes_read"]
@@ -87,6 +101,58 @@ def record_of(control_url, record):
     current = _record(control_url, record["request_id"])
     assert current is not None, "the proxy has no record of request {}".format(record["request_id"])
     return current
+
+
+def wait_body_paused(control_url, request_id, pause_after_bytes, timeout_s=60):
+    """Return only a pause still owned by this request in the same snapshot as its trace."""
+    end = time.monotonic() + timeout_s
+    last = None
+    while time.monotonic() < end:
+        last = _record(control_url, request_id)
+        if last is not None:
+            assert (last["outcome"] is None and not last["forwarded"]
+                    and "t_resumed_mono_ms" not in last and "upstream_result" not in last), \
+                "request has already resumed or ended: {}".format(last)
+            if "t_paused_mono_ms" in last:
+                assert last["pause_active"], "request is no longer paused: {}".format(last)
+                assert last["received"] == pause_after_bytes < last["content_length"], last
+                return last
+        time.sleep(0.2)
+    raise AssertionError("request {} did not pause within {} s: {}".format(request_id, timeout_s, last))
+
+
+@contextmanager
+def resume_paced_on_exit(control_url, record):
+    """Resume even if the listing failed, keeping its exception as the primary failure."""
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        try:
+            control_call(control_url, "/resume_paced", {"request_id": record["request_id"]})
+        except Exception as error:
+            # A timeout can end the PUT during the listing. Keep the original snapshot if the proxy is gone.
+            try:
+                current = _record(control_url, record["request_id"]) or record
+            except Exception:
+                current = record
+            if succeeded:
+                raise AssertionError("failed to resume paced PUT: {} ({})".format(current, error)) from error
+            logging.exception("Failed to resume paced PUT after a failed check: %s", current)
+
+
+def wait_upstream_ok(control_url, record, timeout_s):
+    """A retry to the same key must not hide a failed attempt after the proxy read the entire body."""
+    end = time.monotonic() + timeout_s
+    current = record
+    while time.monotonic() < end:
+        current = record_of(control_url, record)
+        if "upstream_result" in current:
+            assert current["upstream_result"]["status"] == 200, "PUT failed: {}".format(current)
+            return current
+        time.sleep(0.2)
+    raise AssertionError("no upstream result within {} s: {}".format(timeout_s, current))
 
 
 def wait_body_gate(control_url, request_id, min_received=256 << 10, min_left_s=5, timeout_s=60):
