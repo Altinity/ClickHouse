@@ -81,23 +81,29 @@ def _wait_until(probe, timeout, describe=None):
         timeout, "" if describe is None else ": " + str(describe())))
 
 
+# `clickhouse disks --save-logs` creates `$HOME/.disks-file-history`; the home of the container's user may not exist.
+HOME_ENV = {"HOME": "/tmp"}
+
+
 @pytest.fixture(scope="module")
 def node():
     cluster.add_instance(
         "node",
         main_configs=["configs/storage_conf.xml", "configs/drop_cooldown.xml"],
         with_rustfs=True,
+        env_variables=HOME_ENV,
     )
     # `stay_alive` lets a test restart the server, which drops its cached ref tables.
     cluster.add_instance("node_stop", main_configs=["configs/storage_conf_stop.xml", "configs/drop_delay.xml",
                                                     "configs/transactions.xml", "configs/blob_upload_serial.xml"],
-                         with_rustfs=True, with_zookeeper=True, stay_alive=True)
-    cluster.add_instance("node_gc", main_configs=["configs/storage_conf_gc.xml"], with_rustfs=True)
-    cluster.add_instance("node_guard", main_configs=["configs/guard.xml"], with_rustfs=True, stay_alive=True)
+                         with_rustfs=True, with_zookeeper=True, stay_alive=True, env_variables=HOME_ENV)
+    cluster.add_instance("node_gc", main_configs=["configs/storage_conf_gc.xml"], with_rustfs=True, env_variables=HOME_ENV)
+    cluster.add_instance("node_guard", main_configs=["configs/guard.xml"], with_rustfs=True, stay_alive=True,
+                         env_variables=HOME_ENV)
     # The source of the fetches into `node_cut`: its tables are on the local disk, so a part is sent as bytes.
     cluster.add_instance("node_src", macros={"shard": "01", "replica": "node_src"}, with_zookeeper=True)
     cluster.add_instance("node_cut", main_configs=["configs/storage_conf_cut.xml", "configs/drop_delay.xml"],
-                         with_rustfs=True, with_zookeeper=True, stay_alive=True)
+                         with_rustfs=True, with_zookeeper=True, stay_alive=True, env_variables=HOME_ENV)
     cluster.base_cmd.extend(["--file", os.path.join(os.path.dirname(__file__), "docker_compose_proxy.yml")])
     try:
         cluster.start()
@@ -1333,7 +1339,7 @@ SEED_PART = CUT_BODY // SEED_PARTS
 CONTROL_BODY = 2 << 20
 CONTROL_SEED_PART = CONTROL_BODY // SEED_PARTS
 CONTROL_RATE = 512 << 10
-CONTROL_MIN_LEFT_S = 1
+CONTROL_PAUSE = 256 << 10
 NO_SIGNAL_TIMEOUT_S = 60
 # The multipart cases use the `*_mp` disks, whose part size is the smallest the object store accepts: a body over two
 # parts is multipart and the claim bound is a full part (parts go out in parallel and the last one is shorter).
@@ -1611,8 +1617,11 @@ def test_merge_without_a_stop_completes_paced(node_cut, staging):
     name = "ctl_merge_" + staging
     create_large_body_table(node_cut, name, staging)
     merge, record, sources, digest = start_paced_merge(
-        node_cut, name, staging, part_size=CONTROL_SEED_PART, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+        node_cut, name, staging, part_size=CONTROL_SEED_PART, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert merges_of(node_cut, name) == 1
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     _wait_until(lambda: part_names(node_cut, name, active_only=True) == [merge], timeout=NO_SIGNAL_TIMEOUT_S)
     assert payload_digest(node_cut, name) == digest
 
@@ -1623,8 +1632,11 @@ def test_mutation_without_a_stop_completes_paced(node_cut):
     name = "ctl_mutation"
     create_large_body_table(node_cut, name, "local")
     source, result_part, record, original, mutated = start_paced_mutation(
-        node_cut, name, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+        node_cut, name, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert merges_of(node_cut, name) == 1
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     _wait_until(lambda: node_cut.query("SELECT is_done FROM system.mutations WHERE table = '{}'".format(name)).strip() == "1",
                 timeout=NO_SIGNAL_TIMEOUT_S)
     assert payload_digest(node_cut, name) == mutated
@@ -1734,18 +1746,23 @@ def part_blocks(part):
 
 
 def start_paced_merge(instance, name, staging, part_size=SEED_PART, min_body=CUT_MIN_BODY,
-                      rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
-    """Seeds mergeable parts, arms the proxy, starts the merge and waits at the gate. Returns the result part name,
+                      rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5, *, pause_after_bytes=None):
+    """Seeds mergeable parts, arms the proxy, starts the merge and waits at the gate, or at the pause when
+    `pause_after_bytes` is set (the caller must resume it). Returns the result part name,
     the gate record, the source part names and the data digest. The selector may leave the newest part out of the
     range (a replicated table does), so the range is read from `system.merges` and checked against the sources."""
     seed_mergeable_parts(instance, name, size=part_size)
     sources = part_names(instance, name, active_only=True)
     digest = payload_digest(instance, name)
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], min_body, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], min_body, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     instance.query("SYSTEM START MERGES {}".format(name))
     merge = _wait_until(lambda: instance.query("SELECT result_part_name FROM system.merges WHERE table = '{}'".format(name)).strip(),
                         timeout=60)
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    if pause_after_bytes is None:
+        record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    else:
+        record = wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes)
     assert merges_of(instance, name) == 1
     first, last = part_blocks(merge)
     lowest = min(part_blocks(source)[0] for source in sources)
@@ -1806,20 +1823,25 @@ STATEMENT_RETURN_S = 60
 
 
 def start_paced_mutation(instance, name, staging="local", size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S,
-                         min_left_s=5):
-    """One part with one large body, a mutation that rewrites it, the proxy armed, the mutation at the gate. Returns
+                         min_left_s=5, *, pause_after_bytes=None):
+    """One part with one large body, a mutation that rewrites it, the proxy armed, the mutation at the gate, or at
+    the pause when `pause_after_bytes` is set (the caller must resume it). Returns
     the part name, the gate record, the digest of the original data and the digest the mutation produces."""
     insert_large_body(instance, name, 1, size=size)
     source = part_names(instance, name, active_only=True)
     assert len(source) == 1, source
     original = payload_digest(instance, name)
     mutated = instance.query(MUTATED_DIGEST_SQL.format(name)).strip()
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     instance.query(MUTATION_SQL.format(name), settings={"mutations_sync": 0})
     probe = "SELECT result_part_name FROM system.merges WHERE database = 'default' AND table = '{}' AND is_mutation".format(name)
     result_part = _wait_until(lambda: instance.query(probe).strip(), timeout=60)
     assert result_part.startswith(source[0] + "_"), (source, result_part)
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    if pause_after_bytes is None:
+        record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    else:
+        record = wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes)
     assert merges_of(instance, name) == 1
     return source[0], result_part, record, original, mutated
 
@@ -2175,7 +2197,7 @@ def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     """No-signal control of a fetch: the paced body is neither cut nor timed out and the part arrives whole."""
     name = "ctl_fetch_" + staging
     part, record, digest = start_paced_fetch(
-        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=256 << 10)
+        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
     # Keep the PUT incomplete throughout the listing, including the time to start clickhouse disks.
     with resume_paced_on_exit(cluster.proxy_url, record):
         assert fetches_of(node_cut, name) == 1
@@ -2290,15 +2312,21 @@ def part_disks(instance, name):
     return instance.query("SELECT disk_name FROM system.parts WHERE database = 'default' AND table = '{}' AND active".format(name)).split()
 
 
-def start_paced_move(instance, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
-    """Returns the part name, the gate record and the data digest of a move that is going out at the gate."""
+def start_paced_move(instance, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5,
+                     *, pause_after_bytes=None):
+    """Returns the part name, the gate record and the data digest of a move that is going out at the gate, or paused
+    at `pause_after_bytes` (the caller must resume it)."""
     seed_ttl_move(instance, name, staging, size=size)
     part = part_names(instance, name, active_only=True)[0]
     digest = payload_digest(instance, name)
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     instance.query("SYSTEM START MOVES {}".format(name))
     _wait_until(lambda: moves_of(instance, name) == 1, timeout=60, describe=lambda: part_disks(instance, name))
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    if pause_after_bytes is None:
+        record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    else:
+        record = wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes)
     assert moves_of(instance, name) == 1
     return part, record, digest
 
@@ -2315,8 +2343,11 @@ def test_move_without_a_stop_completes_paced(node_cut, staging):
     """No-signal control of a policy move: the paced body is neither cut nor timed out and the part is on the pool."""
     name = "ctl_move_" + staging
     part, record, digest = start_paced_move(
-        node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+        node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert moves_of(node_cut, name) == 1
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     assert_move_completes(node_cut, name, staging, part, digest)
 
 
