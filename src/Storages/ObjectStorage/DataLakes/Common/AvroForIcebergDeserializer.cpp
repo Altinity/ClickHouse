@@ -1,6 +1,8 @@
 #include <memory>
 #include <sstream>
+#include <Columns/ColumnTuple.h>
 #include <Core/ColumnWithTypeAndName.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <IO/WriteBufferFromString.h>
 #include <Storages/ObjectStorage/DataLakes/Common/AvroForIcebergDeserializer.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
@@ -319,6 +321,8 @@ ParsedManifestFileEntryPtr AvroForIcebergDeserializer::createParsedManifestFileE
             content_size_in_bytes = content_size_value.safeGet<Int64>();
     }
 
+    const bool encrypted = hasPath(c_data_file_key_metadata) && !getValueFromRowByName(row_index, c_data_file_key_metadata).isNull();
+
     switch (content_type)
     {
         case FileContentType::DATA: {
@@ -340,7 +344,10 @@ ParsedManifestFileEntryPtr AvroForIcebergDeserializer::createParsedManifestFileE
                 /*equality_ids*/ std::nullopt,
                 sort_order_id,
                 record_count,
-                file_size_in_bytes);
+                file_size_in_bytes,
+                /*content_offset_ = */ std::nullopt,
+                /*content_size_in_bytes_ = */ std::nullopt,
+                encrypted);
         }
         case FileContentType::POSITION_DELETE: {
             /// reference_file_path can be absent in schema for some reason, though it is present in specification: https://iceberg.apache.org/spec/#manifests
@@ -413,7 +420,8 @@ ParsedManifestFileEntryPtr AvroForIcebergDeserializer::createParsedManifestFileE
                 record_count,
                 file_size_in_bytes,
                 content_offset,
-                content_size_in_bytes);
+                content_size_in_bytes,
+                encrypted);
         }
         case FileContentType::EQUALITY_DELETE: {
             std::vector<Int32> equality_ids;
@@ -446,7 +454,10 @@ ParsedManifestFileEntryPtr AvroForIcebergDeserializer::createParsedManifestFileE
                 equality_ids,
                 /*sort_order_id = */ std::nullopt,
                 record_count,
-                file_size_in_bytes);
+                file_size_in_bytes,
+                /*content_offset_ = */ std::nullopt,
+                /*content_size_in_bytes_ = */ std::nullopt,
+                encrypted);
         }
     }
 
@@ -551,6 +562,35 @@ String removeAllSlashes(const String & input)
     return result;
 }
 
+/// Replaces the values of the `key_metadata` fields of a tuple, at any depth. They hold the encryption keys of files
+/// (of the manifests in a manifest list, of the data files in a manifest), which must not be shown.
+ColumnPtr redactKeyMetadata(const ColumnPtr & column, const DataTypePtr & type)
+{
+    const auto * tuple_type = typeid_cast<const DataTypeTuple *>(type.get());
+    /// A tuple without elements (e.g. the `partition` of an unpartitioned table) has nothing to redact,
+    /// and `ColumnTuple::create` cannot build it from an empty list of columns.
+    if (!tuple_type || !tuple_type->hasExplicitNames() || tuple_type->getElements().empty())
+        return column;
+
+    Columns elements = assert_cast<const ColumnTuple &>(*column).getColumnsCopy();
+    for (size_t i = 0; i < elements.size(); ++i)
+    {
+        const auto & element_type = tuple_type->getElement(i);
+        if (tuple_type->getElementNames()[i] == f_key_metadata && isString(removeNullable(element_type)))
+        {
+            auto redacted = elements[i]->cloneEmpty();
+            for (size_t row = 0; row < elements[i]->size(); ++row)
+                redacted->insert(elements[i]->isNullAt(row) ? Field() : Field("<redacted>"));
+            elements[i] = std::move(redacted);
+        }
+        else
+        {
+            elements[i] = redactKeyMetadata(elements[i], element_type);
+        }
+    }
+    return ColumnTuple::create(elements);
+}
+
 }
 
 String AvroForIcebergDeserializer::formatRowAsJSON(const ColumnsWithTypeAndName & parsed_columns, size_t row_number) const
@@ -559,7 +599,8 @@ String AvroForIcebergDeserializer::formatRowAsJSON(const ColumnsWithTypeAndName 
     FormatSettings settings;
     settings.write_statistics = false;
     JSONEachRowRowOutputFormat output_format = JSONEachRowRowOutputFormat(buf, std::make_shared<const Block>(parsed_columns), settings);
-    output_format.writeRow({parsed_column}, row_number);
+    const auto & row_column = parsed_columns.at(0);
+    output_format.writeRow({redactKeyMetadata(row_column.column->cut(row_number, 1), row_column.type)}, 0);
     output_format.finalize();
     auto result_json = buf.str();
     /// result_json looks like '{"":<some_json>}\n'. We need to extract just <some_json>
