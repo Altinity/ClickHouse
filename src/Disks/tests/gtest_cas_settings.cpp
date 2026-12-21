@@ -221,6 +221,15 @@ TEST(CASContentAddressedSettings, IntentSweepPageOutsideOneListResponseIsRefused
             "content_addressed disk: cas_intent_sweep_list_budget_keys must be between 1 and 999 (got " + value + ")");
 }
 
+/// The rebuild has no time limit; a configuration that still sets the removed key does not load.
+TEST(CASContentAddressedSettings, RemovedRebuildTimeBudgetIsUnknown)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_rebuild_time_budget_sec>7</cas_gc_rebuild_time_budget_sec>",
+        ErrorCodes::UNKNOWN_SETTING,
+        "Unknown setting 'cas_gc_rebuild_time_budget_sec'");
+}
+
 TEST(CASContentAddressedSettings, SnapshotGenerationsToKeepZeroIsRefused)
 {
     expectLoadFailureWithExactMessage(
@@ -916,4 +925,33 @@ TEST(CASContentAddressedSettings, RequestWindowSettingSetsTheWindow)
     DB::Cas::PoolConfig pool_config;
     DB::Cas::setCasRequestWindow(pool_config.cas_request_budget, s[ContentAddressedSetting::request_window_ms].value);
     EXPECT_EQ(pool_config.cas_request_budget.request_window_ms, 90'000u);
+}
+
+TEST(CASContentAddressedSettings, DescribeEffectiveListsResolvedValuesAndSkipsRetiredOnes)
+{
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_interval_sec>7</cas_gc_interval_sec>"
+        "<skip_access_check>true</skip_access_check>");
+    ContentAddressedSettings s;
+    s.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+
+    const std::string text = s.describeEffective();
+    EXPECT_NE(text.find("cas_gc_interval_sec=7 "), std::string::npos) << text;
+    EXPECT_NE(text.find("cas_server_root_id=srv1 "), std::string::npos) << text;
+    EXPECT_NE(text.find("cas_mount_lease_ttl_ms=40000 "), std::string::npos) << text;
+    EXPECT_NE(text.find("skip_access_check=true"), std::string::npos) << text;
+    EXPECT_EQ(text.find("gc_meta_pool_size"), std::string::npos) << text;
+    EXPECT_EQ(text.find("gc_round_graduation_budget"), std::string::npos) << text;
+}
+
+TEST(CASContentAddressedSettings, DescribeEffectivePrintsClampedValueNotConfiguredOne)
+{
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_snapshot_generations_to_keep>1</cas_gc_snapshot_generations_to_keep>");
+    ContentAddressedSettings s;
+    s.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+
+    const std::string text = s.describeEffective();
+    EXPECT_NE(text.find("cas_gc_snapshot_generations_to_keep=2 "), std::string::npos) << text;
 }

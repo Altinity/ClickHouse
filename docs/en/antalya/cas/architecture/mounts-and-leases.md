@@ -99,20 +99,20 @@ previous life.
 Then a new `server_uuid` first rewrites the terminal `mount` body under its own uuid, and the owner becomes
 `{server_uuid, owner_life + 1}` by `If-Match`. A lost `If-Match` re-reads the owner and decides again. The
 kept counter gives the new life an epoch above every earlier one. Each of the two writes emits a `MountClaim`
-event, `rejoin_mount_rewrite` and `rejoin_owner`, with the retired and the new `server_uuid` and life. A process
+row: reason `MemberRejoined` for the mount rewrite and `OwnerRetired` for the owner write. The row names the rejoined `server_root_id`. The retired and new ids and lives are in the server log warning. A process
 of the old life that is still running stops in `IdentityLost` at its next remount.
 
 | Refusal | Code | Cause |
 |---|---|---|
 | `no server uuid` | `CORRUPTED_DATA` | the process has no server uuid |
 | `cannot rejoin` | `CORRUPTED_DATA` | `epoch` or `mount` is missing: the id was retired by 26.6.4, or the object was deleted by hand |
-| `decommission is not finished` | `CORRUPTED_DATA` | the tombstone is not verified; `system.cas_mounts` shows the id as `retired` with `retirement_verified = 0` once its slot is terminal |
-| `still running` | `ABORTED` | a decommission run holds the slot, or the lease of a killed run or an interrupted restart has not lapsed and been fenced by GC (up to two GC intervals after the lease threshold) |
+| `decommission is not finished` | `CORRUPTED_DATA` | the tombstone is not verified; `system.cas_pool_members` shows the id as `Retired` with `is_retirement_verified = 0` once its slot is terminal |
+| `still running` | `ABORTED` | a decommission run holds the slot, or the lease of a killed run or an interrupted restart has not lapsed and been fenced by GC (at a round start, after the lease threshold) |
 | `previous life remains` | `ABORTED` | the message names the first part left: catalog rows (with the first namespaces and their state), `cas/manifests/<server_root_id>/` or `roots/<server_root_id>/` |
 | `kept changing` | `ABORTED` | the owner or the slot changed under every rejoin attempt of this start; restart |
 
-For `previous life remains`, catalog rows and manifests are removed by GC over several rounds: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
-(`is_leader = 1` in `system.cas_mounts`) and restart. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin until it is deleted by hand.
+For `previous life remains`, catalog rows and manifests are removed by GC over several rounds. First check that no one stopped GC on purpose (a manual run and a restart bypass a stop; see [GC does not run](/antalya/cas/operations/health#gc-not-running)). Then wait for background cleanup, or run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
+(`is_leader = 1` in `system.cas_gc`), and restart after the cleanup. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin. Do not delete it by hand: it can belong to another member. Escalate.
 The operator rule for rerunning a decommission is in [bringing a member back](/antalya/cas/operations/migration#rejoin-rerun-rule).
 
 ## The mount lease {#mount-lease}
@@ -149,10 +149,12 @@ watermark — there is no separate watermark object. `MountLease` fields: `serve
   response.
 - **Per-write recheck.** Every durable write or delete captures the fence generation at admission
   and rechecks it immediately before the object-store call and on every conditional retry. Reads
-  are not gated.
+  are gated too: an ordinary store read starts only while more than one envelope plus the safety margin
+  remain, and a streamed body is rechecked at every refill.
 - **Request-budget admission.** `refAppendFenceOk` refuses to *start* a ref-log attempt unless
-  `2 × envelope + safety_margin` fits inside the remaining lease (a write and its settlement read),
-  rejecting with `BAD_ARGUMENTS` at request-admission time rather than mid-flight.
+  `2 × envelope + safety_margin` fits inside the remaining lease (a write and its settlement read).
+  The refusal is `NETWORK_ERROR` (retry later) and nothing is sent. `BAD_ARGUMENTS` is raised only when
+  the configuration cannot satisfy the budget at open.
 
 **Losing the lease is neither read-only mode nor a process abort.** `MountLeaseRenewer` is a
 synchronous durable-slot state machine. A committed result advances its token, sequence, confirmed
@@ -166,10 +168,10 @@ have moved.
 
 **An expired lease is a pause.** While the store does not answer, writes stop being admitted once the
 remaining lease cannot cover one write: `2 × envelope + safety_margin` before the deadline. From that
-moment `system.cas_mounts` shows `lifecycle = 'not_live'` and `lifecycle_reason = 'lease_expired'`,
-and the server logs one `WARNING`, at the next renewal attempt, that ends with the last renewal error:
-`CAS mount lease of '<server_root_id>' under writer_epoch <E> has too little time left for a write`.
-Nothing is remounted. A confirmed renewal resumes writes under the same `writer_epoch` only if its start
+moment `system.cas_disks` shows `state = 'WritesPaused'`, with a `state_detail` that says the remaining mount
+lease is too short for a write, and the server logs one `WARNING`, at the next renewal attempt, that ends with the
+last renewal error: `CAS mount lease of '<server_root_id>' under writer_epoch <E> has too little time left for a write`.
+Nothing is remounted. Reads pause later than writes, with the same retry-later answer: ordinary store reads one envelope and the margin before the lease ends (31 s after the last renewal started, with the defaults on S3), and reads of resident table refs at the margin (38 s). A confirmed renewal resumes writes under the same `writer_epoch` only if its start
 plus the lease leaves more than `2 × envelope + safety_margin`; a renewal confirmed later than that
 leaves writes paused, and the next one starts at once. A clean shutdown during a pause skips the
 farewell, which has no lease room left, and leaves the slot for GC to observe. Such a late renewal stores an `expires_at_ms` already in the past, and GC still does
@@ -177,7 +179,8 @@ not fence the slot for it: GC fences only a token it watched unchanged for its w
 
 After the renewer call returns, `CasMountRuntime` consumes the result. A terminal result trips the
 local fence (latches `lost`, bumps the fence generation, moves the in-process runtime to
-`TransientNotLive`) and latches one self-remount generation. A confirmed foreign/successor or
+`TransientNotLive`) and latches one self-remount generation. `system.cas_disks` then shows `WritesPaused`, with a
+`state_detail` that says the server is remounting. A confirmed foreign/successor or
 same-pair conflict remains a typed fail-closed error; it is never adopted. A real fence still costs
 only an epoch: recovery reclaims with a fresh one, bounded at three whole-chain attempts. This is the
 general CAS posture: doubt about the source fails closed, while transport ambiguity is retried until a
@@ -190,12 +193,12 @@ lease the slot's body declares (`expires_at_ms − started_at_ms`). A body witho
 non-positive interval (a farewell), declares nothing. A re-mounting server waits out a predecessor the
 same way with the step `max(1, floor(period/2))`. `period` is always the observer's own. The two stamps
 are compared only with each other, never with the observer's clock. `expires_at_ms` alone is a
-writer-stamped diagnostic used by `system.cas_mounts`. Local fencing is derived from the confirmed request's pre-I/O `BOOTTIME`
+writer-stamped diagnostic used by `system.cas_pool_members`. Local fencing is derived from the confirmed request's pre-I/O `BOOTTIME`
 anchor plus the TTL, and wall-clock `now` stays audit-only.
 
-`cas_mount_lease_ttl_ms` is local to each server. It is how long this server may write after its last
-confirmed renewal, and every other server waits at least this long before fencing or reclaiming its
-slot. A configured value above 10 minutes (600000 ms) is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease. When every server of the pool runs a build with this rule, mixed
+`cas_mount_lease_ttl_ms` is local to each server. It is the lease length. A server admits a write only while
+more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with
+defaults); every other server waits at least the TTL before fencing or reclaiming its slot. A configured value above 10 minutes (600000 ms) is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease. When every server of the pool runs a build with this rule, mixed
 values are safe, and so is changing the value one server at a time in any order. A longer
 lease on one server delays recovery after that server's crash, and the GC leader logs one `WARNING` per
 slot whose declared lease differs from its own. A server built without the rule waits only its own
@@ -230,7 +233,7 @@ To add a server, give it its own `cas_server_root_id` and a fresh `uuid` file.
 
 | Counter | Storage | Scope | Protects against |
 |---|---|---|---|
-| `writer_epoch` | durable, `gc/server-roots/<server_root_id>/epoch` (`ServerEpoch::next_writer_epoch`, CAS-bumped by `allocateWriterEpoch`); never deleted: a retired `server_root_id` keeps its counter | across crashes and restarts | a same-`(uuid, epoch)` twin: a present mount under a normal claim attempt is `CORRUPTED_DATA` |
+| `writer_epoch` | durable, `gc/server-roots/<server_root_id>/epoch` (`ServerEpoch::next_writer_epoch`, CAS-bumped by `allocateWriterEpoch`); never deleted: a retired `server_root_id` keeps its counter | across crashes and restarts | a same-`(uuid, epoch)` twin: a claim that finds the same pair in the slot is refused with `ABORTED` (`LiveDoubleStart`) and the slot is not replaced; a fenced slot of the same pair (`FencedSelf`) makes the claimer allocate a new epoch |
 | `build_seq` | in-memory only, `CasMountRuntime::next_build_seq`, reset to 1 on every process start | one process incarnation | orders builds *within* an epoch; combined with `writer_epoch` it gives GC a total order |
 
 Each bump of the `epoch` counter also writes a fresh random 128-bit `allocation_nonce`. When a
@@ -259,7 +262,7 @@ a `MountClaimResult::Kind` together with a `MountPriorState` describing which ce
 | `Kind` | Meaning |
 |---|---|
 | `Claimed` | fresh claim (absent slot), or a certified reclaim of an older `writer_epoch` |
-| `LiveDoubleStart` | same `server_uuid` with an older `writer_epoch` and no certificate of death yet — a live twin, wait it out; or the same `(uuid, epoch)` already in the slot — two starts got one epoch, refused at once |
+| `LiveDoubleStart` | same `server_uuid` with an older `writer_epoch` and no certificate of death yet — a live twin, wait it out; or the same `(uuid, epoch)` in a slot that is not fenced, clean-stopped included — refused at once |
 | `ForeignOwner` | different `server_uuid` — refused, except a terminal body below the claimer's epoch when a fresh owner read shows the claimer's uuid and life (a server start or self-remount after a rejoin) |
 | `FencedSelf` | same `(uuid, epoch)`, but `gc_fenced` — terminal for *this* epoch; the caller must mint a fresh one |
 
@@ -379,14 +382,16 @@ which any reclaim is instant.
 keeps `owner`, `epoch` and `mount` and removes only data, in six steps:
 
 1. Claim the victim's slot as an administrative writer with a no-wait policy. The claim needs a terminal
-   slot (`terminated` or `fenced`); an `expired` slot is refused until the disk's GC leader fences it. A
+   slot (`terminated` or `fenced`) or an absent `mount` object; an `expired` slot is refused until the disk's
+   GC leader fences it. An absent `mount` object cannot be told from a dead member: confirm that no server
+   runs under the id. A
    member without an epoch counter is refused.
 2. Tombstone the owner at the next `owner_life`, on the admin's fenced mount plane: no attempt is sent
    after the admin's lease deadline, but the store may apply a sent one later. When the outcome is unknown and
    the owner does not read back as the tombstone, the run fails without a farewell: the victim restarts only
    after GC fences the admin's slot or its own start sees the lease hold still for the observation threshold.
-   A tombstone applied later than that is the case the
-   [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule) repairs by hand.
+   A tombstone applied later than that is the case in which the
+   [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule) forbids a rerun.
 3. Confirm the slot still holds the admin's claim. A claim lost before the drain rolls the tombstone back,
    unless the owner was already retired before this run. A claim lost during the drain keeps the tombstone:
    the drain may have removed data, and the tombstone keeps the member from mounting over it. Every failed
@@ -396,30 +401,30 @@ keeps `owner`, `epoch` and `mount` and removes only data, in six steps:
 5. Write the admin's clean farewell.
 6. Read the farewell and the tombstone back and set `retirement_verified`.
 
-`member_retired = 1` only when the owner carries a verified retirement. An owner that moved on to a later,
-unretired life after the tombstone (a rejoin, or another run's rollback) reports `member_retired = 0` with
+`status = 'Ok'` only when the owner carries a verified retirement. An owner that moved on to a later,
+unretired life after the tombstone (a rejoin, or another run's rollback) reports `status = 'RetirementUnverified'` with
 the warning `the owner moved on to life N`. Catalog rows GC still has to delete are reported as
-`namespaces_pending_gc`, not as a failure. The operator reruns only after `member_retired = 0`, under the
+`namespaces_pending_gc`, not as a failure. The operator reruns only after `status = 'RetirementUnverified'`, under the
 [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule); a rerun refused as alive or contended
-waits until GC fences the previous run's slot: about one mount lease TTL plus up to two GC intervals, with a GC leader
-running. A later start under that `server_root_id` rejoins it as an empty member once the retirement is
+waits until GC fences the previous run's slot: at least about one mount lease TTL plus 5 % plus one renewal period, with no fixed upper bound (a GC leader must be running). A later start under that `server_root_id` rejoins it as an empty member once the retirement is
 verified and drained ([rejoin](#rejoin)).
 
-## `system.cas_mounts` {#mounts-table}
+## `system.cas_pool_members` {#mounts-table}
 
 A read-only view of the same heartbeat-floor computation GC uses: one `LIST` of
 `gc/server-roots/` plus one `GET` per slot, plus one owner `GET` per terminated or fenced slot, zero writes, per-row fail-open (an undecodable body, or an undecodable owner of a terminated or fenced slot,
-becomes `state = 'corrupt'`, never an exception). Shows every `server_root_id` in the pool, including peers.
+becomes `state = 'Corrupt'`, never an exception). Shows every `server_root_id` in the pool, including peers. One row per slot and nothing else: a disk without a mounted pool has no row.
+A failed listing fails the query. A `WHERE` on `disk_name` lists only the disks it keeps.
 
 | Column | Notes |
 |---|---|
-| `disk`, `server_root_id`, `server_uuid`, `hostname`, `process_id` | identity |
-| `writer_epoch`, `renewal_sequence`, `started_at`, `expires_at`, `min_active_build_sequence`, `gc_fenced` | lease state (`DateTime64(3)` columns; the millisecond-integer field names live only in the internal `MountLease` struct and the on-disk body) |
-| `state` | one of `live`, `expired`, `terminated`, `fenced`, `retired`, `corrupt`; `retired` = terminated or fenced with a tombstoned owner (one more `GET` per terminated or fenced row) |
-| `is_leader`, `pending_reclaim`, `last_success_age_seconds`, `wedged_namespace_count` | GC health, process-local; **`NULL` on every peer row** — a process-local fact must never be stamped onto another server's row. `last_success_age_seconds` is also `NULL` on the local row until this server's GC completes its first round as leader |
-| `lifecycle`, `lifecycle_reason`, `lifecycle_detail`, `lifecycle_since` | the SQL surface for the in-process `PoolLifecycle` runtime above: `lifecycle` is one of `live`, `not_live`, `identity_lost`, `vanished`, `constructing`, `shutdown`; `lifecycle_reason` distinguishes `replaced` from `forgotten` for a `vanished` disk; `lifecycle_detail` carries the full diagnosis text; `lifecycle_since` is when the current non-live state began (`NULL` while live) |
-| `renewal_in_progress`, `renewal_attempts`, `last_renewal_error` | the running (or last) lease renewal: conditional `PUT`s sent so far and the last failed request, updated per attempt; **`NULL` on every peer row** |
-| `retirement_verified` | `1` on a `retired` row whose decommission verified the retirement, else `0`; a rejoin needs `1`, a rerun is for `0` only |
+| `disk_name`, `pool_id`, `server_root_id`, `is_local`, `hostname`, `process_id`, `server_uuid` | identity; `is_local` marks this server's own root id |
+| `writer_epoch`, `lease_renewal_number`, `lease_renewal_time`, `lease_expiration_time`, `build_sequence_watermark`, `is_fenced` | lease state (`DateTime64(3)` columns; the millisecond-integer field names live only in the internal `MountLease` struct and the on-disk body); `build_sequence_watermark` is `NULL` after a farewell |
+| `state` | `Enum8`: `Live`, `Expired`, `Terminated`, `Fenced`, `Retired`, `Corrupt`; `Retired` = terminated or fenced with a tombstoned owner (one more `GET` per terminated or fenced row) |
+| `is_retirement_verified` | `1` on a `Retired` row whose decommission verified the retirement, else `0`; a rejoin needs `1`, a rerun is for `0` only |
 
-The lifecycle snapshot is I/O-free and ungated, so a not-live, never-started, or vanished disk
-still produces a row instead of silently disappearing from the table.
+The state of this server's disk is in [`system.cas_disks`](/operations/system-tables/cas_disks): the SQL surface for the
+in-process `PoolLifecycle` runtime above (`state`, `state_detail`, `non_live_start_time`), the write admission
+of the mount lease, the running or last lease renewal (`is_lease_renewal_in_progress`, `lease_renewal_attempts`, `last_lease_renewal_error`)
+and the wedged namespaces. It is read from memory, so a not-live, never-started or forgotten disk still has a row, and it
+answers during a store outage. GC leadership and the last success are in [`system.cas_gc`](/operations/system-tables/cas_gc).

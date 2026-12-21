@@ -932,7 +932,8 @@ Client::doRequestWithRetryNetworkErrors(RequestType & request, RequestFn request
                 if (outcome.IsSuccess())
                     break;
 
-                // do not increment S3ReadRequestsErrors/S3WriteRequestsErrors here, it has been accounted in IO/S3/PocoHTTPClient.cpp
+                /// Do not increment S3ReadRequestsErrors/S3WriteRequestsErrors here: `PocoHTTPClient` counts the answer, or arms a deferred
+                /// count that `Client::BuildAWSError` settles once the error document is parsed.
 
                 /// Unless retries are coordinated across threads, the SDK has already retried this error.
                 if (!client_configuration.s3_slow_all_threads_after_retryable_error)
@@ -969,12 +970,12 @@ RequestResult Client::processRequestResult(
     if (outcome.IsSuccess() || !isClientForDisk())
         return std::forward<RequestResult>(outcome);
 
-    if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !Expect404ResponseScope::is404Expected())
-        CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
-
     /// A caller under the 404 scope handles the error itself; a declared answer is an outcome, not an error.
     const bool is_expected = Expect404ResponseScope::is404Expected()
         || S3::isExpectedAnswer(getConfirmableAnswers(request, method), outcome.GetError());
+
+    if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !is_expected)
+        CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
 
     String enriched_message = fmt::format(
         "{} {}",
@@ -1096,7 +1097,7 @@ ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest
     if (!wrapper)
         return {};
     const ExpectedAnswers declared = wrapper->getExpectedAnswers();
-    if (!declared.missing_key && !declared.precondition_failed)
+    if (!declared.missing_key && !declared.precondition_failed && !declared.conflict)
         return {};
 
     const bool is_write = method == Aws::Http::HttpMethod::HTTP_PUT || method == Aws::Http::HttpMethod::HTTP_POST
@@ -1116,6 +1117,7 @@ ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest
     return {
         .missing_key = declared.missing_key && (method == Aws::Http::HttpMethod::HTTP_GET || sends_own_if_match),
         .precondition_failed = declared.precondition_failed && sends_own_condition,
+        .conflict = declared.conflict && sends_own_condition,
     };
 }
 

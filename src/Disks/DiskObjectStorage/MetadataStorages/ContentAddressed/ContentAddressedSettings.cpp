@@ -88,7 +88,7 @@ constexpr std::string_view CAS_KEY_PREFIX = "cas_";
     DECLARE(Bool,   allow_packed_parts, false, "Allow new MergeTree parts on this disk to use the Packed format", 0) \
     DECLARE(UInt64, manifest_decode_cache_bytes, 128ULL << 20, "Manifest DECODE cache byte budget (0 disables)", 0) \
     DECLARE(UInt64, gc_meta_pool_size, 16, "Ignored: GC writes no per-blob metadata objects", SettingsTierType::OBSOLETE) \
-    DECLARE(UInt64, gc_io_concurrency, 48, "Maximum number of threads in the GC I/O pool. Used for fold and rebuild read-ahead, deletion-intent creates, orphan-manifest sweep planning reads, pending_deletes HEAD plus conditional DELETE, and namespace janitor batch deletes. Other GC requests run on the round thread. 1 disables parallel GC I/O", 0) \
+    DECLARE(UInt64, gc_io_concurrency, 48, "Maximum number of threads in the GC I/O pool. Used for fold and rebuild read-ahead, deletion-intent creates, orphan-manifest sweep planning reads, the HEAD plus conditional DELETE of scheduled blob deletes, and namespace janitor batch deletes. Other GC requests run on the round thread. 1 disables parallel GC I/O", 0) \
     DECLARE(UInt64, gc_bulk_delete_chunk_keys, 1000, "Maximum keys per GC delete request for conditional blob-body deletes and ordinary deletes of write-once objects, including deletion intents. Range 1 to 1000, capped by the storage limit for the respective operation. 1 makes every blob-body delete request one key. Blob-body delete requests start at cas_gc_blob_delete_initial_chunk_keys", 0) \
     DECLARE(UInt64, gc_blob_delete_initial_chunk_keys, 8, "Keys per conditional blob-body delete request that GC starts from. Range 1 to 1000; above cas_gc_bulk_delete_chunk_keys, the storage limit or max(1, cas_gc_blob_delete_max_keys_in_flight / workers) of a wave, that bound is used. On a wave that starts with at least 8 workers and enough keys, two workers at a time try 4 times the size and two try single deletes, and the size moves to a tried size that takes at most 80% of the time per key of the others; whether a wave runs trials is decided at its start, and each trial round also needs enough keys left. A request slower than half of cas_attempt_timeout_ms, partly answered with retryable errors, or failed with a retryable error, a one-key request after its retries included, lowers the size and holds a ceiling for 256 answered requests, 4 times longer after each further one, up to 4096. When the hold ends in a wave without trials, one request of this size, within the wave's bound, goes out, and every worker uses its size once it is answered in time; after one refused for good, the next waits as long as a hold. Set 1 for a store where batches cost more per key than single deletes and GC waves are small", 0) \
     DECLARE(UInt64, gc_blob_delete_max_keys_in_flight, 3072, "Total keys one GC keeps in concurrent conditional blob-delete requests. A wave divides it by its workers, at least 1 key per request. The default fits AWS S3; raise it for a store that takes more, lower it when the store answers SlowDown", 0) \
@@ -354,6 +354,19 @@ Cas::BlobHashAlgo ContentAddressedSettings::blobHashAlgo() const
 bool ContentAddressedSettings::skipAccessCheck() const
 {
     return impl->skip_access_check_cached;
+}
+
+std::string ContentAddressedSettings::describeEffective() const
+{
+    std::string result;
+    for (const auto & field : impl->all())
+    {
+        if (field.getTier() == SettingsTierType::OBSOLETE)
+            continue;
+        result += fmt::format("{}{}={} ", CAS_KEY_PREFIX, field.getName(), field.getValueString(/*show_secrets=*/ false));
+    }
+    result += fmt::format("skip_access_check={}", impl->skip_access_check_cached);
+    return result;
 }
 
 Cas::StagingBackend ContentAddressedSettings::stagingBackend() const

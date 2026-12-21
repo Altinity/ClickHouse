@@ -1,0 +1,2640 @@
+{
+ "uid": "cas-prom-gc",
+ "title": "CAS GC and garbage (Prometheus)",
+ "description": "GC leader and rounds, garbage backlog, pool inventory, dedup, caches and GC safety counters, from clickhouse-operator metrics.",
+ "tags": [
+  "cas",
+  "prom"
+ ],
+ "schemaVersion": 39,
+ "version": 1,
+ "editable": true,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "browser",
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
+ },
+ "links": [
+  {
+   "asDropdown": false,
+   "icon": "external link",
+   "includeVars": true,
+   "keepTime": true,
+   "tags": [
+    "cas",
+    "prom"
+   ],
+   "targetBlank": false,
+   "title": "CAS dashboards",
+   "type": "dashboards"
+  }
+ ],
+ "templating": {
+  "list": [
+   {
+    "name": "datasource",
+    "label": "Prometheus",
+    "type": "datasource",
+    "query": "prometheus",
+    "refresh": 1,
+    "current": {},
+    "hide": 0,
+    "includeAll": false,
+    "multi": false,
+    "options": []
+   },
+   {
+    "name": "namespace",
+    "label": "namespace",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values(chi_clickhouse_metric_Uptime, namespace)",
+     "refId": "v"
+    },
+    "definition": "label_values(chi_clickhouse_metric_Uptime, namespace)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "chi",
+    "label": "chi",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\"}, chi)",
+     "refId": "v"
+    },
+    "definition": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\"}, chi)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "hostname",
+    "label": "hostname",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\"}, hostname)",
+     "refId": "v"
+    },
+    "definition": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\"}, hostname)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "disk",
+    "label": "CAS disk (sanitized name)",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_.+\",namespace=~\"$namespace\",chi=~\"$chi\"}, __name__)",
+     "refId": "v"
+    },
+    "definition": "label_values({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_.+\",namespace=~\"$namespace\",chi=~\"$chi\"}, __name__)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "/chi_clickhouse_metric_CASDiskIsLive_(.*)/",
+    "hide": 0
+   }
+  ]
+ },
+ "panels": [
+  {
+   "type": "row",
+   "title": "GC leader and rounds",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "id": 1
+  },
+  {
+   "type": "timeseries",
+   "title": "GC leaders per disk (should be 1)",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (__name__) ({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 2
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "thresholdsStyle": {
+       "mode": "line"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 2,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 1
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Time since last good round, per host",
+   "description": "A former leader's age grows without bound; judge the minimum over the disk (overview).",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "{{hostname}} {{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 2400
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "thresholdsStyle": {
+       "mode": "line"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 3,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 1
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Length of last good round (leader)",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1)",
+     "legendFormat": "{{hostname}} {{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 4,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 1
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Leader changes (1 h)",
+   "description": "Flips of the servers' own leader flags per disk in the last hour, sampled every 15 s; roughly 2 per handover.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (disk) (changes(label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\")[1h:15s]))",
+     "legendFormat": "{{disk}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 5,
+   "gridPos": {
+    "h": 6,
+    "w": 8,
+    "x": 0,
+    "y": 8
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Good rounds per hour",
+   "description": "Approximate number of times the last-success age dropped back in the last hour, per server. A first success, or two successes between scrapes, are not counted. Select one disk.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (hostname) (resets({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 8
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 6
+  },
+  {
+   "type": "timeseries",
+   "title": "GC busy share (rolling hour)",
+   "description": "Share of the last hour in which any server was running a GC round, sampled every 15 s from `CASGCRoundRunningSeconds`. Near 1 means rounds run back to back and GC falls behind. A round shorter than the sampling step can be missed.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "avg_over_time((max({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) > bool 0)[1h:15s])",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 8
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 7
+  },
+  {
+   "type": "timeseries",
+   "title": "Failed and cancelled GC rounds (5 min)",
+   "description": "Rounds that ended Failed or Cancelled in the last 5 minutes, per server. Cancelled follows `SYSTEM CAS GC STOP`, a killed manual round and shutdown. Failed with no such cause means GC makes no progress: read `last_error` in `system.cas_gc`. Flat zero when healthy.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASGCRoundsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]))",
+     "legendFormat": "failed {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASGCRoundsCancelled{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]))",
+     "legendFormat": "cancelled {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 16
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 8
+  },
+  {
+   "type": "timeseries",
+   "title": "GC stopped per server",
+   "description": "1 while GC is stopped on that server (`SYSTEM CAS GC STOP`, or its scheduler exited), 0 otherwise. Flat zero when healthy.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASGCIsStopped_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 16
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 9
+  },
+  {
+   "type": "timeseries",
+   "title": "Running round time per server (s)",
+   "description": "Seconds the GC round in flight has run on each server; 0 when none runs. A line that keeps growing is a stuck round.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 16
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 10
+  },
+  {
+   "type": "row",
+   "title": "Garbage and backlog",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 24
+   },
+   "id": 11
+  },
+  {
+   "type": "timeseries",
+   "title": "Condemned blobs",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 12,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 25
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Condemned stored bytes",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 13,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 25
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Ref-log objects",
+   "description": "Ref-log objects the last fold listed and had not deleted. Unbounded growth: ref log not cleaned.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolRefLogObjects_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 14,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 25
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Held and stuck tables",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "held {{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "stuck removing {{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 15,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 32
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Server roots live and fenced",
+   "description": "A dead mount counts as live until GC observed it long enough. Fenced roots that stay fenced are members nobody dropped.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "live {{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsFenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "fenced {{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 16,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 32
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "GC deletions per second",
+   "description": "Blob bodies that the store answered as removed or already absent, and manifest keys in successful delete calls of GC, per second. Objects, not bytes. Compare with the write rate to see if GC keeps up.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(chi_clickhouse_event_CASBlobsDeleted{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "blobs deleted",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(chi_clickhouse_event_CASManifestsDeleted{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "manifests deleted",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 32
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 17
+  },
+  {
+   "type": "row",
+   "title": "Pool inventory and dedup",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 40
+   },
+   "id": 18
+  },
+  {
+   "type": "timeseries",
+   "title": "Referenced blobs and references",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{__name__}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 19,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 41
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Tables by state",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "Live",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesCreating_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "Creating",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "Removing",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "StuckRemoving",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "Held",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 20,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 41
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Refs per blob",
+   "description": "Dedup: references per blob. By count, not bytes. Sums over the selected disks: select one disk for a per-disk ratio.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) / sum({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "__auto",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 21,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 41
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Reused share",
+   "description": "Share of blob bytes reused instead of uploaded, last hour. Shows \"no inserts in the window\" when nothing was uploaded or reused in that hour.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(sum(increase(chi_clickhouse_event_CASBlobsReusedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0)) / (((sum(increase(chi_clickhouse_event_CASBlobsReusedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0)) + (sum(increase(chi_clickhouse_event_CASBlobsWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0))) > 0)",
+     "legendFormat": "__auto",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no inserts in the window"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 22,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 41
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Inline share",
+   "description": "Share of written bytes stored inline, last hour. Shows \"no inserts in the window\" when nothing was written in that hour.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(sum(increase(chi_clickhouse_event_CASInlineFilesWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0)) / (((sum(increase(chi_clickhouse_event_CASInlineFilesWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0)) + (sum(increase(chi_clickhouse_event_CASBlobsWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0)) + (sum(increase(chi_clickhouse_event_CASBlobsReusedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) or vector(0))) > 0)",
+     "legendFormat": "__auto",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no inserts in the window"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 23,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 48
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Last fsck: listed bytes, unreferenced and unaccounted blobs",
+   "description": "Blobs that are listed in the store but unknown to GC state and to every manifest (`BlobsUnaccounted`). Shows nothing until a fsck has run.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckBlobsListedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "listed bytes {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsck(BlobsUnaccounted|BlobsUnreferenced)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "{{__name__}} {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 24,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 4,
+    "y": 48
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Fsck age and status",
+   "description": "Shows nothing until a fsck has run.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "age {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckStatus_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "status {{hostname}} (1 Ok, 5 Failed)",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 25,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 12,
+    "y": 48
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Caches and uploads",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 55
+   },
+   "id": 26
+  },
+  {
+   "type": "timeseries",
+   "title": "Blob upload pool",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max(chi_clickhouse_metric_CASBlobUploadPoolThreadsActive{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "active",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "max(chi_clickhouse_metric_CASBlobUploadPoolThreadsScheduled{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "scheduled",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "max(chi_clickhouse_metric_CASBlobUploadPoolThreads{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "threads",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 27,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 56
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Upload retries and give-ups per second",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(chi_clickhouse_event_CASBlobPublishAttemptFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "publish attempt failed",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(chi_clickhouse_event_CASBlobPublishGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "publish gave up",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum(rate(chi_clickhouse_event_CASRequestReissue{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "request reissue",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 28,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 56
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Cache hit ratio",
+   "description": "Hits over hits plus misses of the manifest decode cache and the part folder cache, from 0 to 1.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(chi_clickhouse_event_CASManifestDecodeCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(label_replace(rate(chi_clickhouse_event_CASManifestDecodeCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASManifestDecodeCacheHits\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_CASManifestDecodeCacheMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASManifestDecodeCacheMisses\", \"__name__\", \".*\"))",
+     "legendFormat": "manifest decode",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(chi_clickhouse_event_CASPartFolderCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(label_replace(rate(chi_clickhouse_event_CASPartFolderCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASPartFolderCacheHits\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_CASPartFolderCacheMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASPartFolderCacheMisses\", \"__name__\", \".*\"))",
+     "legendFormat": "part folder",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 29,
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 56
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Cache bytes and evictions",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(chi_clickhouse_metric_CASManifestDecodeCacheBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "manifest cache bytes",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum(chi_clickhouse_metric_CASPartFolderCacheBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "part-folder cache bytes",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum(chi_clickhouse_metric_CASHotKeyCacheBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "hot-key cache bytes",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "sum(rate(chi_clickhouse_event_CASManifestDecodeCacheEvictions{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "manifest evictions/s",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 30,
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 63
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "GC safety counters (all zero when healthy)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 78
+   },
+   "id": 31
+  },
+  {
+   "type": "timeseries",
+   "title": "GC safety counters, one line each",
+   "description": "Each line is one GC safety counter, in events per second. `CASGCUnmatchedRemoveDeltas` is benign when it is occasional. All lines are flat zero when healthy; see the monitoring documentation, Key metrics, for the meaning of each.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCFoldsSuppressed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCFoldsSuppressed",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCIntentCreatesUnconfirmed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCIntentCreatesUnconfirmed",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCRetiredBodyDeleteFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCRetiredBodyDeleteFailed",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCIntentStandingAnomaly{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCIntentStandingAnomaly",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCUndecodableBlobBody{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCUndecodableBlobBody",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "F",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCUnappliedFoldedTransactions{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCUnappliedFoldedTransactions",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "G",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCIntentTokenRejected{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCIntentTokenRejected",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "H",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCStuckRemovals{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCStuckRemovals",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "I",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCNamespaceCleanupLeaks{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCNamespaceCleanupLeaks",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "J",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCUnmatchedRemoveDeltas{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASGCUnmatchedRemoveDeltas",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "K",
+     "expr": "sum(rate(chi_clickhouse_event_CASMountsFencedByGC{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASMountsFencedByGC",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "L",
+     "expr": "sum(rate(chi_clickhouse_event_CASRefCleanupStoppedAuthorityUnverified{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "CASRefCleanupStoppedAuthorityUnverified",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 32,
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 79
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "GC read-ahead",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 70
+   },
+   "id": 33,
+   "description": ""
+  },
+  {
+   "type": "timeseries",
+   "title": "GC read-ahead: used, inline, wasted per second",
+   "description": "Used: reads whose request was started ahead of the fold and that it took (CASGCReadAheadHits). Inline: reads the fold made itself because none was started ahead (CASGCReadAheadMisses). Wasted: requests started ahead and never taken (CASGCReadAheadWasted). All read families are summed. At cas_gc_io_concurrency 1 every read is inline. A high wasted rate means walks stop early or the look-ahead runs too far. Across all disks on the selected hosts. The disk filter does not apply.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCReadAheadHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "used",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCReadAheadMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "inline",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCReadAheadWasted{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "wasted",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 34,
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 71
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "GC read-ahead: used share",
+   "description": "Used over used plus inline, from 0 to 1. Low means most reads wait on the store one by one: check cas_gc_io_concurrency. Empty when GC did no reads in the interval. Across all disks on the selected hosts. The disk filter does not apply.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(chi_clickhouse_event_CASGCReadAheadHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / (sum(rate(chi_clickhouse_event_CASGCReadAheadHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) + sum(rate(chi_clickhouse_event_CASGCReadAheadMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])))",
+     "legendFormat": "used share",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 35,
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 12,
+    "y": 71
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  }
+ ]
+}

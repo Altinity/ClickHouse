@@ -287,7 +287,7 @@ std::set<String> pendingKeys(Gc & gc)
 {
     std::set<String> out;
     for (const Gc::PreviewEntry & entry : gc.previewDeletes().deletes)
-        if (entry.reason == "pending")
+        if (entry.state == Gc::PreviewBlobState::Pending)
             out.insert(entry.key);
     return out;
 }
@@ -406,7 +406,7 @@ TEST_P(CASGcRedeleteHeadPins, BodyPublishedAfterAnAbsentHeadSurvives)
     bool fired = false;
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase != "fold_reduce" || fired)
+        if (record.phase != gcPhaseName(GcPhase::ReduceBlobReferences) || fired)
             return;
         fired = true;
         writeBlobBody(*backend, store->layout(), numberedBlobHash(republished));
@@ -644,7 +644,7 @@ struct ReplaceAtPhase
     {
         return [this](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_ref_intake")
+            if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
                 backend.mark("cut_complete");
             if (record.phase != phase || fired)
                 return;
@@ -668,7 +668,7 @@ TEST(CASGcRedeleteHead, DeleteHeadSeesABodyThatLandsDuringIntake)
     Gc gc(store, kGc);
     ASSERT_NO_FATAL_FAILURE(makeAllPending(*backend, store, gc, blobs));
     backend->clearRecords();
-    ReplaceAtPhase replace(*backend, *store, "fold_ref_intake", replaced);
+    ReplaceAtPhase replace(*backend, *store, gcPhaseName(GcPhase::ReadRefChanges), replaced);
     gc.setPhaseSink(replace.sink());
 
     const RoundReport rep = runRegularRoundReclaiming(gc);
@@ -694,12 +694,12 @@ TEST(CASGcRedeleteHead, BodyReplacedAfterTheDeleteHeadIsKeptByTheTokenCondition)
     const auto preview = gc.previewDeletes();
     const auto row = std::find_if(preview.deletes.begin(), preview.deletes.end(), [&](const auto & entry)
     {
-        return entry.reason == "pending" && entry.ref == blobRefOf(replaced);
+        return entry.state == Gc::PreviewBlobState::Pending && entry.ref == blobRefOf(replaced);
     });
     ASSERT_NE(row, preview.deletes.end());
     backend->quoted_head_key = blobKeyOf(*store, replaced);
     backend->clearRecords();
-    ReplaceAtPhase replace(*backend, *store, "fold_reduce", replaced);
+    ReplaceAtPhase replace(*backend, *store, gcPhaseName(GcPhase::ReduceBlobReferences), replaced);
     gc.setPhaseSink(replace.sink());
 
     const RoundReport rep = runRegularRoundReclaiming(gc);

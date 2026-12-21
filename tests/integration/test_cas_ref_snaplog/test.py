@@ -138,7 +138,7 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
 
     # Read-only fsck agrees while data is present: no authoritative ref names a missing object.
     live_fsck = _disks(node, "cas-fsck")
-    assert "dangling=0" in live_fsck, live_fsck
+    assert "blobs_missing=0 manifests_missing_or_mismatched=0" in live_fsck, live_fsck
 
     # (3) Rename one table: data must survive (its ref namespace and its logs/snapshots are unaffected).
     node.query("RENAME TABLE ref_t1 TO ref_t1_renamed")
@@ -163,7 +163,7 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
     def drained():
         if _content_objects() > content_baseline:
             return False
-        return "preview_deletes=0" in _disks(node, "cas-gc-dryrun")
+        return "blobs_previewed=0" in _disks(node, "cas-gc-dryrun").splitlines()
 
     for _ in range(RECLAIM_RETRIES):
         if drained():
@@ -186,15 +186,15 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
     rounds = int(
         node.query(
             "SELECT count() FROM system.cas_gc_log "
-            "WHERE event_type = 'Finish' AND outcome = 'Success'"
+            "WHERE event_type = 'RoundFinish' AND status = 'Ok'"
         ).strip()
     )
     assert rounds > 0, "no successful GC round ran at all"
 
     deleted = int(
         node.query(
-            "SELECT sum(objects_deleted + manifests_deleted) "
-            "FROM system.cas_gc_log WHERE event_type = 'Finish'"
+            "SELECT sum(blobs_deleted + manifests_deleted) "
+            "FROM system.cas_gc_log WHERE event_type = 'RoundFinish'"
         ).strip()
         or 0
     )
@@ -202,16 +202,16 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
 
     # (6) Read-only consumers on the DRAINED pool.
     final_fsck = _disks(node, "cas-fsck")
-    assert "dangling=0" in final_fsck, final_fsck
+    assert "blobs_missing=0 manifests_missing_or_mismatched=0" in final_fsck, final_fsck
 
     #     `cas-gc-dryrun` on a fully drained pool has nothing left to preview.
     dryrun = _disks(node, "cas-gc-dryrun")
-    assert "preview_deletes=0" in dryrun, dryrun
-    assert "snapshot=adopted" in dryrun, dryrun
+    assert "blobs_previewed=0" in dryrun.splitlines(), dryrun
+    assert "is_snapshot_adopted=1" in dryrun.splitlines(), dryrun
 
     # (7) A damaged pool must fail the dry run: with the server stopped (no round can move `gc/state`),
     #     remove the adopted fold seal. The command exits non-zero with `CORRUPTED_DATA` and prints no
-    #     `preview_deletes=` line, which a healthy empty pool would print.
+    #     `blobs_previewed=` line, which a healthy empty pool would print.
     #     The seal and the server are put back afterwards: the cluster is module-scoped.
     node.stop_clickhouse()
     seal_key = _adopted_fold_seal_key()
@@ -222,7 +222,7 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
         assert status != 0, (status, out, err)
         assert "CORRUPTED_DATA" in err, err
         assert seal_key in err, err
-        assert "preview_deletes=" not in out, out
+        assert "blobs_previewed=" not in out, out
     finally:
         cluster.rustfs_client.put_object(
             cluster.rustfs_bucket, seal_key, io.BytesIO(seal_bytes), len(seal_bytes)

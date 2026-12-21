@@ -5,6 +5,7 @@
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ThreadStatus.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +15,7 @@ namespace DB::ErrorCodes
 {
     extern const int CANNOT_SCHEDULE_TASK;
     extern const int LOGICAL_ERROR;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace DB::Cas
@@ -71,6 +73,20 @@ void throwIfQueryStopped()
     const auto & owner = OwnerScope::current;
     if (!owner.owed && !owner.shared)
         CurrentThread::checkIfNotCancelled();
+}
+
+std::function<void()> makeQueryInterruptCheck(std::shared_ptr<QueryStatus> query)
+{
+    if (!query)
+        return [] {};
+    return [status = std::move(query)]
+    {
+        /// Also throws the kill's verdict. `false` is the break overflow mode, which a scan has no partial result for.
+        if (!status->checkTimeLimit())
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "Timeout exceeded: `max_execution_time` passed during a CAS scan, which has no partial result under "
+                "`timeout_overflow_mode = 'break'`");
+    };
 }
 
 bool insideOwed()

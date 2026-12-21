@@ -3,6 +3,7 @@
 #include <Storages/MergeTree/TextIndexUtils.h>
 #include <Parsers/ExpressionElementParsers.h>
 #include <Compression/CompressionFactory.h>
+#include <Core/MergeTreePartPaths.h>
 #include <Common/CurrentThread.h>
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadStatus.h>
@@ -711,9 +712,9 @@ void MergeTextIndexesTask::addToChecksums(MergeTreeDataPartChecksums & checksums
 
 MutableDataPartStoragePtr createTemporaryTextIndexStorage(const DiskPtr & disk, const String & part_relative_path)
 {
-    static constexpr const char * temp_part_dir = "text_index_tmp";
-    auto volume = std::make_shared<SingleDiskVolume>("volume_" + part_relative_path + "_" + temp_part_dir, disk, 0);
-    auto storage = std::make_shared<DataPartStorageOnDiskFull>(volume, part_relative_path, temp_part_dir);
+    auto volume = std::make_shared<SingleDiskVolume>(
+        "volume_" + part_relative_path + "_" + MergeTreePartPaths::TEXT_INDEX_TMP_DIR, disk, 0);
+    auto storage = std::make_shared<DataPartStorageOnDiskFull>(volume, part_relative_path, MergeTreePartPaths::TEXT_INDEX_TMP_DIR);
     storage->beginTransaction();
     storage->createDirectories();
     return storage;

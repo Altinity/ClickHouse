@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
-# A committed part rename on a content-addressed disk is one owner move (ref_move), not a second
-# manifest. ref_drop is not counted: outdated parts are removed by the cleanup thread on its own
+# A committed part rename on a content-addressed disk is one owner move (`RefMove`), not a second
+# manifest. `RefDrop` is not counted: outdated parts are removed by the cleanup thread on its own
 # schedule.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -15,7 +15,7 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
 PREV="0 0 0"
 counts() {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
-    CUR=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'build_publish'), countIf(event_type = 'manifest_put'), countIf(event_type = 'ref_move')
+    CUR=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'RefPublish'), countIf(event_type = 'ManifestWrite'), countIf(event_type = 'RefMove')
         FROM system.cas_log WHERE disk_name = '${CLICKHOUSE_DATABASE}_pc2'")
     read -r p0 m0 r0 <<< "$PREV"
     read -r p1 m1 r1 <<< "$CUR"

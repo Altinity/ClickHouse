@@ -69,8 +69,8 @@ TEST(CASEventDispatcher, SerializesConcurrentEmitters)
             for (int m = 0; m < M; ++m)
             {
                 CasEvent e;
-                e.type = CasEventType::BlobPut;
-                e.object_hash = std::to_string(t * M + m);
+                classifyEvent(e, CasLogEventType::BlobWrite, CasEventStatus::Ok);
+                e.blob_hash = std::to_string(t * M + m);
                 disp.emit(std::move(e));
             }
         });
@@ -80,7 +80,7 @@ TEST(CASEventDispatcher, SerializesConcurrentEmitters)
     ASSERT_EQ(seen.size(), static_cast<size_t>(N * M));
     std::set<String> ids;
     for (const auto & e : seen)
-        ids.insert(e.object_hash);
+        ids.insert(e.blob_hash);
     EXPECT_EQ(ids.size(), static_cast<size_t>(N * M)) << "every emitted event delivered exactly once";
 }
 
@@ -92,36 +92,33 @@ TEST(CASEventDispatcher, SerializesConcurrentEmitters)
 TEST(CASEventDispatcher, ReentrantSinkDoesNotDeadlock)
 {
     EventDispatcher disp;
-    std::vector<CasEventType> delivered;
+    std::vector<CasLogEventType> delivered;
     std::atomic<bool> reentered_once{false};
     disp.setSink([&](CasEvent e)
     {
-        delivered.push_back(e.type);
-        if (e.type == CasEventType::BlobPut && !reentered_once.exchange(true))
+        delivered.push_back(e.event_type);
+        if (e.event_type == CasLogEventType::BlobWrite && !reentered_once.exchange(true))
         {
             CasEvent second;
-            second.type = CasEventType::BlobDelete;
+            classifyEvent(second, CasLogEventType::BlobDelete, CasEventStatus::Ok);
             disp.emit(std::move(second));
         }
     });
 
     CasEvent first;
-    first.type = CasEventType::BlobPut;
+    classifyEvent(first, CasLogEventType::BlobWrite, CasEventStatus::Ok);
     disp.emit(std::move(first));
 
     ASSERT_EQ(delivered.size(), 2u) << "both the original and the reentrant event must be delivered";
-    EXPECT_EQ(delivered[0], CasEventType::BlobPut);
-    EXPECT_EQ(delivered[1], CasEventType::BlobDelete)
+    EXPECT_EQ(delivered[0], CasLogEventType::BlobWrite);
+    EXPECT_EQ(delivered[1], CasLogEventType::BlobDelete)
         << "the reentrant event is drained AFTER the current sink returns, not recursively";
 }
 
-/// Test 17: a ledger emission must fire OUTSIDE the ledger lock. Install a sink that, on delivery of
-/// a `RefResolve` event, re-enters a ledger read (`resolveRef`) that itself takes `state_mutex`; then
-/// drive a real emitting `resolveRef` on a worker thread while a second thread emits upload-style
-/// events concurrently. If `resolveRef` emitted while holding `state_mutex` (the pre-fix defect), the
-/// worker would re-lock `state_mutex` on the same thread from inside the sink and self-deadlock. The
-/// restructured emit (after the lock scope) lets the reentrant read take the lock freshly, and the
-/// dispatcher serializes the concurrent upload emissions.
+/// The ledger reports a resolve OUTSIDE the ledger lock. Install a resolve hook that re-enters a ledger read
+/// (`resolveRef`), which itself takes `state_mutex`, and drive a real `resolveRef` on a worker thread while a
+/// second thread emits upload-style events through the dispatcher. If `resolveRef` reported while holding
+/// `state_mutex`, the worker would re-lock it on the same thread from inside the hook and self-deadlock.
 TEST(CASEventDispatcher, LedgerEmissionOutsideLocks)
 {
     auto b = std::make_shared<InMemoryBackend>();
@@ -136,20 +133,20 @@ TEST(CASEventDispatcher, LedgerEmissionOutsideLocks)
     publishOneBlobPart(s, ns.string(), ref, "the-resolvable-payload");
 
     auto reentered = std::make_shared<std::atomic<bool>>(false);
+    auto resolves = std::make_shared<std::atomic<size_t>>(0);
     /// `s` is captured as a raw pointer (`s.get()`), not by reference and not by `shared_ptr`: a
-    /// `shared_ptr` capture here would make the Pool's own `event_sink` hold a permanent reference to
-    /// its owning Pool, a cycle that leaks it; a by-reference capture of the local `s` would dangle once
-    /// this frame returns. Validity is the same invariant every self-referencing hook in the production
-    /// code relies on (e.g. `CasPool.cpp`'s `[s = store.get()]`): the hook can only run while some other
-    /// `shared_ptr` keeps the Pool alive.
+    /// `shared_ptr` capture here would make the Pool's own hook hold a permanent reference to its owning
+    /// Pool, a cycle that leaks it; a by-reference capture of the local `s` would dangle once this frame
+    /// returns. The hook can only run while some other `shared_ptr` keeps the Pool alive.
     Pool * const s_ptr = s.get();
-    s->setEventSink([seen, reentered, s_ptr, ns, ref](CasEvent e)
+    s->setEventSink([seen](CasEvent e) { seen->push(std::move(e)); });
+    s->setRefResolveHookForTest([reentered, resolves, s_ptr, ns, ref](const RootNamespace &, const String &)
     {
-        seen->push(e);
+        ++*resolves;
         /// Re-enter a ledger read that takes `state_mutex`, exactly once (`Deferred` => this read
-        /// itself emits nothing, so there is no unbounded emit recursion). Under the pre-fix code the
-        /// outer `resolveRef` still holds `state_mutex` here, so this call self-deadlocks.
-        if (e.type == CasEventType::RefResolve && !reentered->exchange(true))
+        /// reports nothing, so there is no unbounded recursion). If the outer `resolveRef` still held
+        /// `state_mutex` here, this call would self-deadlock.
+        if (!reentered->exchange(true))
             (void)s_ptr->resolveRef(ns, ref, false, ResolveAudit::Deferred);
     });
 
@@ -157,7 +154,7 @@ TEST(CASEventDispatcher, LedgerEmissionOutsideLocks)
     auto resolve_future = resolve_done->get_future();
     std::thread resolver([&]
     {
-        (void)s->resolveRef(ns, ref);   /// ResolveAudit::Emit (default) -> emits RefResolve -> drives the sink
+        (void)s->resolveRef(ns, ref);   /// ResolveAudit::Emit (default) -> reports the resolve -> runs the hook
         resolve_done->set_value();
     });
 
@@ -168,32 +165,26 @@ TEST(CASEventDispatcher, LedgerEmissionOutsideLocks)
         for (int i = 0; i < 32; ++i)
         {
             CasEvent up;
-            up.type = CasEventType::BlobPut;
-            up.object_hash = "up-" + std::to_string(i);
-            up.reason = "concurrent upload-task emission";
+            classifyEvent(up, CasLogEventType::BlobWrite, CasEventStatus::Ok);
+            up.blob_hash = "up-" + std::to_string(i);
             s->emitEvent(std::move(up));
         }
     });
 
     /// Bounded wait: the resolve is two in-memory map lookups plus queue drains -- microseconds of
     /// real work. 10 seconds is many orders of magnitude above that and only elapses if the
-    /// emit-under-lock defect self-deadlocks the worker on `state_mutex`.
+    /// report-under-lock defect self-deadlocks the worker on `state_mutex`.
     const auto status = resolve_future.wait_for(std::chrono::seconds(10));
     ASSERT_EQ(status, std::future_status::ready)
-        << "resolveRef with a re-entrant sink did not complete: emission is happening under state_mutex";
+        << "resolveRef with a re-entrant hook did not complete: the report is happening under state_mutex";
     resolver.join();
     uploader.join();
 
     EXPECT_TRUE(reentered->load()) << "the reentrant ledger read must have run";
-    size_t resolves = 0;
+    EXPECT_GE(resolves->load(), 1u) << "the driving resolve was reported";
     size_t uploads = 0;
     for (const auto & e : seen->snapshot())
-    {
-        if (e.type == CasEventType::RefResolve)
-            ++resolves;
-        else if (e.type == CasEventType::BlobPut)
+        if (e.event_type == CasLogEventType::BlobWrite)
             ++uploads;
-    }
-    EXPECT_GE(resolves, 1u) << "the driving resolve emitted its RefResolve";
     EXPECT_EQ(uploads, 32u) << "every concurrent upload emission was delivered exactly once";
 }

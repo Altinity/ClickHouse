@@ -73,7 +73,15 @@ private:
             return decodedPartManifestWeight(m);
         }
     };
-    using ManifestDecodeCache = CacheBase<ManifestId, PartManifest, std::hash<ManifestId>, PartManifestWeight>;
+    /// Counts the entries the policy drops on overflow.
+    class ManifestDecodeCache final : public CacheBase<ManifestId, PartManifest, std::hash<ManifestId>, PartManifestWeight>
+    {
+    public:
+        using CacheBase::CacheBase;
+
+    private:
+        void onEntryRemoval(size_t weight_loss, const MappedPtr & mapped_ptr) override;
+    };
 
     CasRequests & requests;
     const Layout & layout;

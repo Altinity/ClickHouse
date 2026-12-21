@@ -25,6 +25,9 @@ struct ExpectedAnswers
     /// Any 404. `Client::getConfirmableAnswers` derives it for a HEAD that declares `missing_key` and ignores a
     /// declaration of it. A HEAD answer has no body, so a missing bucket is not told from a missing key and not counted.
     bool missing_key_by_status = false;
+    /// A 409 `ConditionalRequestConflict` to a write, for the condition the write itself sends: another write to the
+    /// same key was in flight.
+    bool conflict = false;
 };
 
 /// True when the parsed `error` is one of the `expected` answers: the status and the parsed `<Code>` name must both
@@ -39,6 +42,8 @@ bool isExpectedAnswer(const ExpectedAnswers & expected, const Aws::Client::AWSEr
             return expected.missing_key_by_status || (expected.missing_key && error.GetExceptionName() == "NoSuchKey");
         case Aws::Http::HttpResponseCode::PRECONDITION_FAILED:
             return expected.precondition_failed && error.GetExceptionName() == "PreconditionFailed";
+        case Aws::Http::HttpResponseCode::CONFLICT:
+            return expected.conflict && error.GetExceptionName() == "ConditionalRequestConflict";
         default:
             return false;
     }

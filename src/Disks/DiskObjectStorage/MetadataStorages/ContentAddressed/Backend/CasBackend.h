@@ -43,6 +43,11 @@ namespace DB::Cas
 /// request loops and backend adapters surface unchanged.
 bool isLocalFault(const std::exception_ptr & e);
 
+/// True when `e`, the exception being handled, is the S3-family store's own "no such key" answer: `NO_SUCH_KEY`,
+/// `RESOURCE_NOT_FOUND` or the `NoSuchKey` exception name. A stopped query's stored cause is never an answer.
+/// `NO_SUCH_BUCKET`, transport and auth errors, and non-S3 exceptions are not.
+bool isStoreKeyAbsentAnswer(const std::exception & e);
+
 /// Typed erasure evidence for one key or one prefix. Ordinary `head`/`read` answer only two things
 /// for a plain caller: the object, or nullopt for the store's own authoritative "key not found" (see
 /// `isObjectNotFound`) -- every other fault (a missing bucket/container, a permission failure, a
