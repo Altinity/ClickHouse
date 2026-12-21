@@ -567,66 +567,73 @@ void BlobDeleteWave::complete(InFlightDeleteChunk & chunk, const ChunkRequestRes
             round_number, shard);
 }
 
-BlobDeleteWave::WaveResult BlobDeleteWave::buildWaveResult(
-    const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries)
+uint64_t BlobDeleteWave::RequestFailures::collectFailedChunkErrors(std::vector<std::exception_ptr> & errors)
 {
-    if (test_hooks.wave_fault_hook)
-        test_hooks.wave_fault_hook(Gc::BlobDeleteWaveFaultPoint::FinishWave);
-    diagnostics.logWarnings(logger, round_number, shard);
-
     /// The rank decides which failure the round reports, then fold order.
-    auto & failed_chunks = request_failures.failed_chunks;
     std::ranges::sort(failed_chunks, {}, [](const FailedChunk & chunk) { return std::pair{chunk.rank, chunk.first_blob_entry_position}; });
-    std::vector<std::exception_ptr> errors;
-    uint64_t blob_entries_not_deleted = 0;
+    uint64_t failed_chunk_entries = 0;
     for (const FailedChunk & chunk : failed_chunks)
     {
         /// The store may already have removed some blobs. The next round rechecks every pending entry.
-        blob_entries_not_deleted += chunk.keys;
+        failed_chunk_entries += chunk.keys;
         errors.push_back(chunk.error);
     }
+    return failed_chunk_entries;
+}
+
+void BlobDeleteWave::logFailedChunks(uint64_t failed_chunk_entries) const
+{
+    const auto & failed_chunks = request_failures.failed_chunks;
+    if (failed_chunks.empty())
+        return;
+
     /// A refusal such as `AccessDenied` repeats for every request of the wave: one warning names the first.
-    if (!failed_chunks.empty())
-    {
-        const FailedChunk & first = failed_chunks.front();
-        const String others = failed_chunks.size() == 1 ? ""
-            : fmt::format(
-                "; {} more requests failed for good with {} keys", failed_chunks.size() - 1, blob_entries_not_deleted - first.keys);
-        LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, row {}, {} keys, first key '{}'): {}{}",
-            round_number, shard, first.first_blob_entry_position, first.keys,
-            layout.blobKey(entries[first.first_blob_entry_position].entry.ref), getExceptionMessage(first.error, false), others);
-    }
+    const FailedChunk & first = failed_chunks.front();
+    const String others = failed_chunks.size() == 1 ? ""
+        : fmt::format(
+            "; {} more requests failed for good with {} keys", failed_chunks.size() - 1, failed_chunk_entries - first.keys);
+    LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, row {}, {} keys, first key '{}'): {}{}",
+        round_number, shard, first.first_blob_entry_position, first.keys,
+        layout.blobKey(entries[first.first_blob_entry_position].entry.ref), getExceptionMessage(first.error, false), others);
+}
+
+void BlobDeleteWave::collectWorkerErrors(const Gc::IoJobsResult & jobs, std::vector<std::exception_ptr> & errors) const
+{
     for (const auto & error : jobs.job_errors)
     {
         LOG_WARNING(logger, "CAS gc: a blob delete worker failed (round {}, shard {}): {}", round_number, shard,
             getExceptionMessage(error, false));
         errors.push_back(error);
     }
-    const auto first_pending_state = std::ranges::find(blob_entry_states, BlobEntryState::Pending);
-    const uint64_t pending_blob_entries = static_cast<uint64_t>(std::ranges::count(blob_entry_states, BlobEntryState::Pending));
-    if (jobs.job_schedule_error)
-    {
-        ++schedule_failures;
-        const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
-        if (jobs.ran_inline)
-            LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
-                "delete the shard: {}", round_number, shard, jobs.job_schedule_error->index, jobs.scheduled + 1, workers, reason);
-        else
-            LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
-                "{} re-delete entries were not submitted: {}", round_number, shard, jobs.job_schedule_error->index,
-                layout.blobKey(entries.front().entry.ref), pending_blob_entries, reason);
-        errors.push_back(jobs.job_schedule_error->exception);
-    }
-    if (pending_blob_entries && jobs.ran_inline)
-        LOG_WARNING(logger, "CAS gc: {} re-delete entries were not sent after a failure (round {}, shard {}, first key '{}')",
-            pending_blob_entries, round_number, shard, layout.blobKey(entries[first_pending_state - blob_entry_states.begin()].entry.ref));
-    blob_entries_not_deleted += pending_blob_entries;
-    if (blob_entries_not_deleted)
-    {
-        ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed, blob_entries_not_deleted);
-        failed_blob_entries += blob_entries_not_deleted;
-    }
+}
 
+void BlobDeleteWave::recordSchedulingFailure(
+    const Gc::IoJobsResult & jobs,
+    uint64_t pending_blob_entries,
+    uint64_t & schedule_failures,
+    std::vector<std::exception_ptr> & errors) const
+{
+    ++schedule_failures;
+    const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
+    if (jobs.ran_inline)
+        LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
+            "delete the shard: {}", round_number, shard, jobs.job_schedule_error->index, jobs.scheduled + 1, workers, reason);
+    else
+        LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
+            "{} re-delete entries were not submitted: {}", round_number, shard, jobs.job_schedule_error->index,
+            layout.blobKey(entries.front().entry.ref), pending_blob_entries, reason);
+    errors.push_back(jobs.job_schedule_error->exception);
+}
+
+void BlobDeleteWave::logPendingBlobEntries(uint64_t pending_blob_entries) const
+{
+    const auto first_pending_state = std::ranges::find(blob_entry_states, BlobEntryState::Pending);
+    LOG_WARNING(logger, "CAS gc: {} re-delete entries were not sent after a failure (round {}, shard {}, first key '{}')",
+        pending_blob_entries, round_number, shard, layout.blobKey(entries[first_pending_state - blob_entry_states.begin()].entry.ref));
+}
+
+std::exception_ptr BlobDeleteWave::selectWaveError(const std::vector<std::exception_ptr> & errors) const
+{
     std::exception_ptr first_error;
     for (const auto & error : errors)
         if (!first_error || hasHigherErrorPriority(error, first_error))
@@ -635,12 +642,41 @@ BlobDeleteWave::WaveResult BlobDeleteWave::buildWaveResult(
     const auto & ranked_error = request_failures.ranked_error;
     if (ranked_error && (!first_error || hasHigherErrorPriority(ranked_error, first_error)))
         first_error = ranked_error;
-    /// A pending entry must fail the round before commit, or the commit would settle it without a delete outcome.
-    if (blob_entries_not_deleted && !first_error)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS gc: {} blob delete rows were not deleted and no failure was recorded",
-            blob_entries_not_deleted);
+    return first_error;
+}
 
-    return {std::move(outcomes_by_blob_entry), std::move(first_error)};
+BlobDeleteWave::WaveResult BlobDeleteWave::buildWaveResult(
+    const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries)
+{
+    if (test_hooks.wave_fault_hook)
+        test_hooks.wave_fault_hook(Gc::BlobDeleteWaveFaultPoint::FinishWave);
+    diagnostics.logWarnings(logger, round_number, shard);
+
+    std::vector<std::exception_ptr> errors;
+    const uint64_t failed_chunk_entries = request_failures.collectFailedChunkErrors(errors);
+    logFailedChunks(failed_chunk_entries);
+    collectWorkerErrors(jobs, errors);
+
+    const uint64_t pending_blob_entries = static_cast<uint64_t>(std::ranges::count(blob_entry_states, BlobEntryState::Pending));
+    if (jobs.job_schedule_error)
+        recordSchedulingFailure(jobs, pending_blob_entries, schedule_failures, errors);
+    if (pending_blob_entries && jobs.ran_inline)
+        logPendingBlobEntries(pending_blob_entries);
+
+    const uint64_t entries_without_delete_outcome = failed_chunk_entries + pending_blob_entries;
+    if (entries_without_delete_outcome)
+    {
+        ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed, entries_without_delete_outcome);
+        failed_blob_entries += entries_without_delete_outcome;
+    }
+
+    auto wave_error = selectWaveError(errors);
+    /// A pending entry must fail the round before commit, or the commit would settle it without a delete outcome.
+    if (entries_without_delete_outcome && !wave_error)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS gc: {} blob delete rows were not deleted and no failure was recorded",
+            entries_without_delete_outcome);
+
+    return {std::move(outcomes_by_blob_entry), std::move(wave_error)};
 }
 
 }

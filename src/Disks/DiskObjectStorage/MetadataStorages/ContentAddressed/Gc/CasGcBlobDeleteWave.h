@@ -139,6 +139,9 @@ private:
         std::vector<FailedChunk> failed_chunks;
         /// Preserve a delete marker error or `LOGICAL_ERROR` even if recording the failed chunk later throws.
         std::exception_ptr ranked_error;
+
+        /// Append errors in report order and return the number of entries without an answer in these chunks.
+        uint64_t collectFailedChunkErrors(std::vector<std::exception_ptr> & errors);
     };
 
     std::optional<InFlightDeleteChunk> waitAndTakeChunk();
@@ -155,6 +158,16 @@ private:
     void recordFailedRequest(
         size_t first_blob_entry_position, const std::vector<size_t> & unanswered_blob_entry_positions, const std::exception_ptr & error)
         TSA_REQUIRES(blob_chunk_mutex);
+
+    void logFailedChunks(uint64_t failed_chunk_entries) const;
+    void collectWorkerErrors(const Gc::IoJobsResult & jobs, std::vector<std::exception_ptr> & errors) const;
+    void recordSchedulingFailure(
+        const Gc::IoJobsResult & jobs,
+        uint64_t pending_blob_entries,
+        uint64_t & schedule_failures,
+        std::vector<std::exception_ptr> & errors) const;
+    void logPendingBlobEntries(uint64_t pending_blob_entries) const;
+    std::exception_ptr selectWaveError(const std::vector<std::exception_ptr> & errors) const;
 
     const std::vector<BodyDelete> & entries;
     const Layout & layout;
