@@ -823,11 +823,13 @@ def test_export_partition_commit_survives_restart_after_exported_parts_merged(cl
     thing holding them, a reference in memory, is gone) and every commit attempt fails with
     NO_SUCH_DATA_PART until the task times out.
 
+    The commit is kept pending across the restart by detaching the destination table and attaching it
+    again afterwards. The object storage cannot be cut off instead: with a database on an object storage
+    disk the server would not start without it.
+
     Replicated-only, like test_export_task_timeout_kills_stuck_pending_task: the commit failpoint only
     exists on the ZooKeeper-coordinated commit path."""
     node = cluster.instances["replica1"]
-    minio_ip = cluster.minio_ip
-    minio_port = cluster.minio_port
     uid = unique_suffix()
     mt_table = f"mt_restart_{uid}"
     iceberg_table = f"iceberg_restart_{uid}"
@@ -855,40 +857,27 @@ def test_export_partition_commit_survives_restart_after_exported_parts_merged(cl
         node.query(f"INSERT INTO {mt_table} VALUES (3, '2024-03-05')")
         node.query(f"OPTIMIZE TABLE {mt_table} PARTITION ID '202403' FINAL")
 
-        # The failpoint does not survive the restart, so keep the commit failing with the object storage down.
-        with PartitionManager() as pm:
-            pm.add_rule({
-                "instance": node,
-                "destination": node.ip_address,
-                "protocol": "tcp",
-                "source_port": minio_port,
-                "action": "REJECT --reject-with tcp-reset",
-            })
-            pm.add_rule({
-                "instance": node,
-                "destination": minio_ip,
-                "protocol": "tcp",
-                "destination_port": minio_port,
-                "action": "REJECT --reject-with tcp-reset",
-            })
-
-            node.restart_clickhouse()
-
-            # Give the cleanup the chance to remove the merged-away part. Without the stored partition values
-            # that makes the commit fail for good. With them it does not matter whether the part is removed.
-            deadline = time.time() + 30
-            while time.time() < deadline:
-                parts_count = int(node.query(
-                    f"SELECT count() FROM system.parts"
-                    f" WHERE database = currentDatabase() AND table = '{mt_table}' AND partition_id = '202403'"
-                ).strip())
-                if parts_count == 1:
-                    break
-                time.sleep(0.5)
+        # The failpoint does not survive the restart. Without the destination the commit keeps being skipped.
+        node.query(f"DETACH TABLE {iceberg_table} PERMANENTLY")
+        node.restart_clickhouse()
     finally:
         node.query("SYSTEM DISABLE FAILPOINT export_partition_commit_always_throw")
 
-    wait_for_export_status(node, mt_table, iceberg_table, "202403", "COMPLETED", timeout=90)
+    # Give the cleanup the chance to remove the merged-away part. Without the stored partition values
+    # that makes the commit fail for good. With them it does not matter whether the part is removed.
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        parts_count = int(node.query(
+            f"SELECT count() FROM system.parts"
+            f" WHERE database = currentDatabase() AND table = '{mt_table}' AND partition_id = '202403'"
+        ).strip())
+        if parts_count == 1:
+            break
+        time.sleep(0.5)
+
+    node.query(f"ATTACH TABLE {iceberg_table}")
+
+    wait_for_export_status(node, mt_table, iceberg_table, "202403", "COMPLETED", timeout=120)
 
     query_id = f"restart_commit_{uid}"
     node.query(
