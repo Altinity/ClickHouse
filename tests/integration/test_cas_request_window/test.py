@@ -46,8 +46,8 @@ from xml.etree import ElementTree
 import pytest
 
 from helpers.cas_paced_body import (
-    DEFAULT_RATE_BYTES_PER_S, arm_paced_body, control_call, now_mono_ms, paced_requests, record_of, release_pace, wait_body_gate,
-    wait_complete, wait_cut)
+    DEFAULT_RATE_BYTES_PER_S, arm_paced_body, control_call, now_mono_ms, paced_requests, record_of, release_pace,
+    resume_paced_on_exit, wait_body_gate, wait_body_paused, wait_complete, wait_cut, wait_upstream_ok)
 from helpers.cluster import ClickHouseCluster
 
 cluster = ClickHouseCluster(__file__)
@@ -2139,22 +2139,25 @@ def assert_cas_namespace(instance, staging, namespace, parts):
     assert missing_objects(fsck(instance, disk)) == 0
 
 
-def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
+def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S,
+                      *, pause_after_bytes=None):
     """A replica on the `staging` pool of `receiver` with fetches stopped, one large part inserted on `source`, the
-    proxy armed, fetches started and the fetch waited for at the gate. Returns the part name, the gate record and the
-    data digest."""
+    proxy armed and fetches started. The caller must resume a paused PUT even if the visibility check fails."""
     ddl = ("CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{}', "
            "'{{replica}}') ORDER BY id SETTINGS {}")
     source.query(ddl.format(name, name, WIDE_SETTINGS))
     receiver.query(ddl.format(name, name, WIDE_SETTINGS + ", storage_policy = '{}'".format(CUT_POLICY[staging])))
     receiver.query("SYSTEM STOP FETCHES {}".format(name))
     insert_large_body(source, name, 1, size=size)
-    part = part_names(source, name, active_only=True)[0]
+    (part,) = part_names(source, name, active_only=True)
     digest = payload_digest(source, name)
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     receiver.query("SYSTEM START FETCHES {}".format(name))
+    if pause_after_bytes is not None:
+        return part, wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes), digest
     _wait_until(lambda: fetches_of(receiver, name) == 1, timeout=60, describe=lambda: part_names(receiver, name))
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    record = wait_body_gate(cluster.proxy_url, request_id)
     assert fetches_of(receiver, name) == 1
     return part, record, digest
 
@@ -2172,12 +2175,16 @@ def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     """No-signal control of a fetch: the paced body is neither cut nor timed out and the part arrives whole."""
     name = "ctl_fetch_" + staging
     part, record, digest = start_paced_fetch(
-        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
-    # The part directory exists on the pool only as a ref after the publish, so at the gate the listing is non-empty
-    # but holds no part: the absence assertions of `assert_cas_namespace` prove "no published temporary part" only.
-    in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
-    assert in_flight == ["format_version.txt"], in_flight
+        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=256 << 10)
+    # Keep the PUT incomplete throughout the listing, including the time to start clickhouse disks.
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert fetches_of(node_cut, name) == 1
+        in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
+        # Even an empty table has `format_version.txt`, so a missing directory must fail this check.
+        # A part appears only once its ref is published. Neither `tmp-fetch_*` nor the final name should appear yet.
+        assert in_flight == ["format_version.txt"], in_flight
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
 
 

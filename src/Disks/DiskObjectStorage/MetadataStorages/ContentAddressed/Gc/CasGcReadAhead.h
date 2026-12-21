@@ -75,6 +75,9 @@ UInt64 steadyNowNs() noexcept;
 /// many a hinting site keeps in flight. A key hinted twice is one request. Results never taken are
 /// awaited by the destructor, or discarded explicitly by `discardRead`/`discardHead`. Only the owning thread touches the maps; a worker
 /// touches only its own slot.
+///
+/// A read or head worker runs under the background owner of the thread that hinted it (`OwnerScope::effectiveCheck`), so
+/// that owner's check must stay callable until the destructor returns. A `startJob` worker runs under none.
 class GcReadAhead
 {
 public:

@@ -2688,3 +2688,138 @@ TEST(CASThreeCursorMergeDeathTest, NominationInASuppressedRoundIsALogicalError)
     CAS_EXPECT_DEATH({ foldNominations(layout, {nominationOf(1, kTaggedIdentity)}, /*suppressed*/true); }, "suppressed round");
 }
 #endif
+
+namespace
+{
+/// Folds `first` onto an empty pool as generation 1, then `second` (and `retirements`) onto it as generation 2,
+/// and returns the generation-2 reducer result.
+RetiredMergeResult foldTwoGenerations(
+    const std::vector<BlobDelta> & first, const std::vector<BlobDelta> & second,
+    std::vector<BlobSourceRetirement> retirements = {})
+{
+    InMemoryBackend backend;
+    DB::Cas::tests::OperationForTest backend_req(backend);
+    Layout layout{"pool"};
+    std::vector<RunRef> gen1;
+    gen1.push_back(foldDeltasIntoGeneration(*backend_req, layout, {}, foldParent(0), 1, 0, 0, first));
+    RetiredMergeResult rmr;
+    foldDeltasIntoGeneration(
+        *backend_req, layout, gen1, foldParent(0), 2, 0, 0, second,
+        {.out_retired = &rmr, .source_retirements = std::move(retirements)});
+    return rmr;
+}
+}
+
+TEST(CASBlobInDegree, FirstEdgeAddsDistinctAndReferenceBytes)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations({}, {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}});
+    EXPECT_EQ(rmr.distinct_bytes_added, 700u);
+    EXPECT_EQ(rmr.reference_bytes_added, 700u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.prior_blobs_referenced, 0u);
+    EXPECT_EQ(rmr.prior_blob_references, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, SecondEdgeAddsReferenceBytesOnly)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(2), .size = 700}});
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_added, 700u);
+    EXPECT_EQ(rmr.prior_blobs_referenced, 1u);
+    EXPECT_EQ(rmr.prior_blob_references, 1u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, ReleaseOfOneOfTwoSubtractsReferenceBytesOnly)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_removed, 700u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.prior_blobs_referenced, 1u);
+    EXPECT_EQ(rmr.prior_blob_references, 2u);
+}
+
+TEST(CASBlobInDegree, ReleaseOfLastSubtractsDistinctBytes)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_removed, 700u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 700u);
+}
+
+TEST(CASBlobInDegree, DuplicateAddAndUnmatchedRemoveChangeNoBytes)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobDelta{.ref = bh(1), .source_id = s(9), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_EQ(rmr.unmatched_removes, 1u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, UntouchedAndAddedThenRemovedBlobsChangeNoBytes)
+{
+    /// Blob 2 keeps its edge untouched; blob 1 is added and removed in one merge.
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(2), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, ReferenceBytesMultiplyOverflowSetsDoubt)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = UINT64_MAX}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = UINT64_MAX}});
+    EXPECT_TRUE(rmr.doubt);
+    EXPECT_EQ(rmr.blob_references, 2u);
+}
+
+TEST(CASBlobInDegree, ReferenceBytesSumOverflowSetsDoubt)
+{
+    /// Blob 2 gains a second edge (distinct bytes unchanged); blob 1 is new. Only the reference sum can overflow.
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(2), .source_id = s(1), .size = 1}},
+        {BlobDelta{.ref = bh(2), .source_id = s(2), .size = 1}, BlobDelta{.ref = bh(1), .source_id = s(1), .size = UINT64_MAX}});
+    EXPECT_TRUE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, MatchedRetirementSubtractsBytesAndCounts)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = 700}},
+        {},
+        {BlobSourceRetirement{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobSourceRetirement{.ref = bh(1), .source_id = s(7), .size = 700}});
+    EXPECT_EQ(rmr.retirements_matched, 1u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 700u);
+    EXPECT_EQ(rmr.blob_references, 1u);
+    EXPECT_EQ(rmr.unmatched_removes, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, SizeConflictSetsDoubt)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {}, {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = 701}});
+    EXPECT_TRUE(rmr.doubt);
+    EXPECT_EQ(rmr.blobs_referenced, 1u);
+    EXPECT_EQ(rmr.blob_references, 2u);
+}

@@ -4,7 +4,7 @@ RULE = "CasMountsFencedByGC"
 FAULT = "kill a GC follower"
 FIRE_BOUND = 300
 RESOLVE_BOUND = 390
-EXTRA = {"CasServerDown"}
+EXTRA = {"CasServerDown", "CasPoolMemberMissing"}
 
 
 def inject():

@@ -1239,7 +1239,8 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataWithNativeTok
                 with_tags,
                 ObjectStorageRequestMode::NativeConditional,
                 clientForRetryProfile(request),
-                request.attempt_number);
+                request.attempt_number,
+                request.missing_object_is_expected);
         });
 }
 
@@ -1248,11 +1249,13 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     bool with_tags,
     ObjectStorageRequestMode request_mode,
     const std::shared_ptr<const S3::Client> & used_client,
-    size_t attempt_seed) const
+    size_t attempt_seed,
+    bool missing_object_is_expected) const
 {
     auto settings_ptr = s3_settings.get();
     auto object_info = S3::getObjectInfoIfExists(
-        *used_client, uri.bucket, path, {}, /* with_metadata= */ true, with_tags, request_mode, attempt_seed);
+        *used_client, uri.bucket, path, {}, /* with_metadata= */ true, with_tags, request_mode, attempt_seed,
+        missing_object_is_expected);
 
     if (object_info.size == 0 && object_info.last_modification_time == 0 && object_info.metadata.empty())
         return {};

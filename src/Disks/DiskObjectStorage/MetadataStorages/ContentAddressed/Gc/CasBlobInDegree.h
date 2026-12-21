@@ -277,22 +277,20 @@ struct BlobDelta
     bool remove = false;
     /// Round-local index of the ref transaction that emitted this delta, into `Cas::TxnApplyLedger`.
     /// NEVER persisted and never part of any comparator: it exists only so the reducer can prove it
-    /// consumed at least one delta from every transaction the round declared covered (probe B2). It
-    /// lands in the struct's existing tail padding — see `kBlobDeltaSize` below.
+    /// consumed at least one delta from every transaction the round declared covered.
     ///
-    /// DECLARED LAST, and that is load-bearing: several tests brace-initialise a `BlobDelta`
-    /// POSITIONALLY as `{ref, source_id, remove}`. Inserting a field ahead of `remove` silently rebinds
-    /// that third initialiser to the ordinal and turns every removal delta into an activation — a
-    /// compiling, type-correct, wrong-answer change. Any future field goes after this one, or every
-    /// aggregate initialiser gets converted to designated form first.
+    /// New fields go LAST: tests brace-initialise a `BlobDelta` positionally as `{ref, source_id, remove}`, and a
+    /// field inserted ahead of `remove` silently turns every removal delta into an activation.
     uint32_t txn_ordinal = 0;
+    /// Raw byte size of the blob, as the manifest entry records it. Feeds the pool's payload-byte sums.
+    uint64_t size = 0;
 };
 
 /// The fold's per-edge row runs over potentially millions of records per round, so its size is a
-/// deliberate property, not an accident. Pinned here (rather than left to a perf run to discover)
-/// because probe B2's `txn_ordinal` was added into the existing tail padding: the row did NOT grow.
-/// A future field that breaks this assertion is a hot-path change and must be argued as one.
-static constexpr size_t kBlobDeltaSize = 64;
+/// deliberate property: a growth is a hot-path change and must be argued as one. 72 is accepted for
+/// `size`, which must travel with the delta through bucketing, sorting and rebuild flushes; a side map
+/// keyed by blob would break the per-flush memory bound.
+static constexpr size_t kBlobDeltaSize = 72;
 static_assert(sizeof(BlobDelta) == kBlobDeltaSize,
               "BlobDelta is the fold's hot per-edge row; growing it is a hot-path change");
 
@@ -303,6 +301,7 @@ struct BlobSourceRetirement
 {
     BlobRef ref{};
     UInt128 source_id{};
+    uint64_t size = 0;   /// raw byte size of the blob, as in `BlobDelta::size`
 };
 
 /// A row moved to the incarnation now at its key, and the token it held before.
@@ -386,6 +385,21 @@ struct RetiredMergeResult
     /// their matching activation, which is a correctness signal worth paging on. See
     /// `ProfileEvents::CASGCUnmatchedRemoveDeltas`.
     uint64_t unmatched_removes = 0;
+    /// Blob keys with at least one surviving edge in the output run, and those edges.
+    uint64_t blobs_referenced = 0;
+    uint64_t blob_references = 0;
+    /// Payload-byte deltas of this merge, by unit. A reference is one edge; a distinct blob is one blob with edges.
+    uint64_t reference_bytes_added = 0;     /// per blob with more edges than before: edges gained * size
+    uint64_t reference_bytes_removed = 0;   /// per blob with fewer edges than before: edges lost * size
+    uint64_t distinct_bytes_added = 0;      /// size of each blob that went from no edge to some
+    uint64_t distinct_bytes_removed = 0;    /// size of each blob that went from some edges to none
+    /// Two sizes of one blob differed, or a sum overflowed: the four byte figures are not to be trusted.
+    bool doubt = false;
+    uint64_t retirements_matched = 0;       /// source retirements that found their edge present
+    /// The prior run's totals over the blobs this merge touched or passed: `blobs_referenced` and `blob_references`
+    /// minus these give the count deltas of a reduced shard.
+    uint64_t prior_blobs_referenced = 0;
+    uint64_t prior_blob_references = 0;
     /// The first unmatched remove observed this merge, for the caller's WARNING (one example is enough
     /// to start an investigation; logging every occurrence would flood a hot per-edge inner loop).
     std::optional<UnmatchedRemoveExample> unmatched_remove_example;
@@ -562,7 +576,11 @@ struct ShardFoldOptions
     GcRoundWorkBudget * work_budget = nullptr;
     const PendingHeadHints * pending_hints = nullptr;
     std::vector<Layout::ParsedBlobIntentKey> intent_nominations = {};
+    /// Runs every `kMergeRowsPerStopCheck` merge steps; it throws to end the fold before its run is written.
+    std::function<void()> throw_if_stopped = {};
 };
+
+inline constexpr size_t kMergeRowsPerStopCheck = 256;
 
 /// Merge the parent generation's source-edge run segments of `shard` with `scattered` deltas into one
 /// write-once run under `blobTargetRunKey(new_generation, attempt, shard, 0)`, and return its `RunRef`.

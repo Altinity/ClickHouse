@@ -9,6 +9,7 @@
 #include <base/scope_guard.h>
 
 #include <chrono>
+#include <optional>
 
 namespace DB::ErrorCodes
 {
@@ -21,13 +22,16 @@ namespace DB::Cas
 namespace
 {
 
-/// Runs `fn` in `group` and leaves it on return or unwind, before the caller publishes the answer: the round may end its
-/// query once it takes the answer.
+/// Runs `fn` in `group` and under `owner_check`, the background owner of the thread that scheduled it, and leaves both on
+/// return or unwind, before the caller publishes the answer: the round may end its query once it takes the answer.
 template <typename Fn>
-auto runInGroup(const ThreadGroupPtr & group, Fn && fn)
+auto runInGroup(const ThreadGroupPtr & group, const std::function<void()> & owner_check, Fn && fn)
 {
     ThreadGroupSwitcher switcher(group, ThreadName::UNKNOWN);
     throwUnlessInThreadGroup(group, "CAS GC read-ahead worker");
+    std::optional<OwnerScope> owner;
+    if (owner_check)
+        owner.emplace(OwnerScope::background(owner_check));
     return fn();
 }
 
@@ -67,13 +71,14 @@ void GcReadAhead::hint(Slots<T> & slots, const String & key, Request request, Re
     try
     {
         /// The worker joins the round's thread group, so its requests are counted in the round's rows and a manual
-        /// round's query stop vetoes the worker's retry of a failed request.
+        /// round's query stop vetoes the worker's retry of a failed request; the round's background owner does the same
+        /// for the scheduler's stop.
         pool.scheduleOrThrowOnError([slot, key, requests_ptr = &requests, gen = generation, request,
-                                     group = CurrentThread::getGroup()]
+                                     group = CurrentThread::getGroup(), owner_check = OwnerScope::effectiveCheck()]
         {
             try
             {
-                slot->result = runInGroup(group, [&]
+                slot->result = runInGroup(group, owner_check, [&]
                 {
                     CasOperation worker = requests_ptr->resume(gen);
                     return request(worker, key);
@@ -239,7 +244,8 @@ uint64_t GcReadAhead::submitJob(std::function<void(CasOperation &)> body)
         }
         try
         {
-            runInGroup(group, [&]
+            /// No owner: a job's create whose `PUT` may have been sent must resolve, not end at a stop.
+            runInGroup(group, {}, [&]
             {
                 CasOperation worker = requests_ptr->resume(gen);
                 fn(worker);

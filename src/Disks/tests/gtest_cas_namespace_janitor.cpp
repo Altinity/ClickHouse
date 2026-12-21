@@ -993,7 +993,7 @@ TEST(CASNamespaceJanitorIntegration, RegularGcRoundDeletesDeadNamespaceBytes)
 }
 
 /// A page of 1000 keys needs a second store request for its sentinel; the janitor and every GC walk must
-/// ask for the page size that fits one response. A regular round, `rebuildBaseline` and the fsck scan are
+/// ask for the page size that fits one response. A regular round, the rebuild and the fsck scan are
 /// driven; every recorded limit is a probe (1 or 32) or the one-response page. The orphan-manifest sweep
 /// and the intent sweep take a configured budget and are left out.
 TEST(CASNamespaceJanitorIntegration, GcRoundListsEveryWalkWithTheOneResponsePageSize)
@@ -1009,7 +1009,7 @@ TEST(CASNamespaceJanitorIntegration, GcRoundListsEveryWalkWithTheOneResponsePage
     Gc gc(store, UInt128{152});
     const RoundReport report = runRegularRoundReclaiming(gc);
     ASSERT_TRUE(report.acquired_lease);
-    (void)gc.rebuildBaseline(/*force=*/true);
+    (void)gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     (void)runFsck(*store, /*detail=*/false);
 
     bool namespace_root_listed = false;

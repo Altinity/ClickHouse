@@ -158,6 +158,33 @@ public:
         }
     }
 
+    void initializeFromTableState(
+        ObjectStoragePtr object_storage, ContextPtr local_context, const DataLakeTableStateSnapshot & state) override
+    {
+        if constexpr (requires
+            {
+                DataLakeMetadata::createFromTableStateSnapshot(
+                    std::declval<ObjectStoragePtr>(),
+                    std::declval<StorageObjectStorageConfigurationWeakPtr>(),
+                    std::declval<ContextPtr>(),
+                    std::declval<const DataLakeTableStateSnapshot &>());
+            })
+        {
+            if (auto fresh = DataLakeMetadata::createFromTableStateSnapshot(object_storage, weak_from_this(), local_context, state))
+            {
+                BaseStorageConfiguration::update(object_storage, local_context);
+                assertLocalPathCorrect(object_storage, local_context);
+                std::shared_ptr<IDataLakeMetadata> displaced;
+                {
+                    std::lock_guard lock(metadata_mutex);
+                    displaced = std::exchange(current_metadata, std::move(fresh));
+                }
+                return;
+            }
+        }
+        lazyInitializeIfNeeded(object_storage, local_context);
+    }
+
     void create(
         ObjectStoragePtr object_storage,
         ContextPtr local_context,

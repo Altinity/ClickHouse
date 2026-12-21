@@ -970,12 +970,12 @@ RequestResult Client::processRequestResult(
     if (outcome.IsSuccess() || !isClientForDisk())
         return std::forward<RequestResult>(outcome);
 
-    if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !Expect404ResponseScope::is404Expected())
-        CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
-
     /// A caller under the 404 scope handles the error itself; a declared answer is an outcome, not an error.
     const bool is_expected = Expect404ResponseScope::is404Expected()
         || S3::isExpectedAnswer(getConfirmableAnswers(request, method), outcome.GetError());
+
+    if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !is_expected)
+        CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
 
     String enriched_message = fmt::format(
         "{} {}",
@@ -1090,20 +1090,22 @@ bool hasHeader(const Aws::Http::HeaderValueCollection & headers, const std::stri
 }
 
 /// A 412 only to a write that sends its own condition, a missing key only to a GET or to a write or delete that sends
-/// its own `If-Match`.
+/// its own `If-Match`, and any 404 to a HEAD, whose answer has no `<Code>`.
 ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method)
 {
     const auto * wrapper = dynamic_cast<const RequestWithNativeConditionalMode *>(&request);
     if (!wrapper)
         return {};
     const ExpectedAnswers declared = wrapper->getExpectedAnswers();
-    if (!declared.missing_key && !declared.precondition_failed)
+    if (!declared.missing_key && !declared.precondition_failed && !declared.conflict)
         return {};
 
     const bool is_write = method == Aws::Http::HttpMethod::HTTP_PUT || method == Aws::Http::HttpMethod::HTTP_POST
         || method == Aws::Http::HttpMethod::HTTP_DELETE;
     if (!is_write)
-        return {.missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET};
+        return {
+            .missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET,
+            .missing_key_by_status = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_HEAD};
 
     const auto own_headers = request.GetHeaders();
     const auto sends_own = [&](const std::string & name)
@@ -1115,6 +1117,7 @@ ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest
     return {
         .missing_key = declared.missing_key && (method == Aws::Http::HttpMethod::HTTP_GET || sends_own_if_match),
         .precondition_failed = declared.precondition_failed && sends_own_condition,
+        .conflict = declared.conflict && sends_own_condition,
     };
 }
 

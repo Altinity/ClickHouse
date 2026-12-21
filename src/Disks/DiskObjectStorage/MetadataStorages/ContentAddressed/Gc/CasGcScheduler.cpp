@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcCounters.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
@@ -35,6 +36,8 @@ namespace DB::ErrorCodes
     extern const int SOCKET_TIMEOUT;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int FAULT_INJECTED;
+    extern const int BAD_ARGUMENTS;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace DB::FailPoints
@@ -65,12 +68,40 @@ bool isTransientGcRoundError(int code)
 namespace
 {
 
+/// The answer of `SYSTEM CAS GC REBUILD`: the request waits for the next round. Not a log status, so the log `Enum8`
+/// does not carry it.
+enum class RebuildRequestStatus : int8_t
+{
+    Queued,
+};
+
+ReportCell rebuildRequestStatus(const RebuildRequestReport &)
+{
+    return reportLabelCell(RebuildRequestStatus::Queued);
+}
+
+[[noreturn]] void refuseRebuild(std::string_view why)
+{
+    throw Exception(ErrorCodes::BAD_ARGUMENTS, "CAS GC rebuild refused: {}", why);
+}
+
 UInt64 elapsedMicroseconds(std::chrono::steady_clock::time_point since)
 {
     return static_cast<UInt64>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - since).count());
 }
 
+}
+
+std::span<const ReportField<RebuildRequestReport>> rebuildRequestReportFields()
+{
+    using R = RebuildRequestReport;
+    static const std::vector<ReportField<R>> fields{
+        {"gc_id", ReportKind::Text, reportText<R, &R::gc_id>},
+        {"status", ReportKind::Label, rebuildRequestStatus},
+        {"is_forced", ReportKind::Flag, reportFlag<R, &R::is_forced>},
+    };
+    return fields;
 }
 
 CasGcScheduler::CasGcScheduler(
@@ -112,6 +143,14 @@ void CasGcScheduler::start()
         std::lock_guard lock(mutex);
         if (scheduler_state == SchedulerState::Running)
             return;
+    }
+    /// A `requestStop` leaves its workers to the next `stop` or `start`; they exit, as the state is `Stopped`.
+    if (thread.joinable())
+        thread.join();
+    if (hb_thread.joinable())
+        hb_thread.join();
+    {
+        std::lock_guard lock(mutex);
         scheduler_state = SchedulerState::Running;
         loop_exited = false;
         live.gc_stopped_since.reset();
@@ -136,6 +175,7 @@ void CasGcScheduler::start()
             std::lock_guard lock(mutex);
             scheduler_state = SchedulerState::Stopped;
             round_requested = false;
+            rebuild_request.reset();
             live.next_tick_time.reset();
             recordStopTime();
         }
@@ -149,22 +189,25 @@ void CasGcScheduler::start()
     }
 }
 
-void CasGcScheduler::stop()
+void CasGcScheduler::requestStop()
 {
-    std::lock_guard threads_lock(threads_mutex);
     {
         std::lock_guard lock(mutex);
         if (scheduler_state == SchedulerState::Stopped)
-        {
-            i_am_leader.store(false, std::memory_order_relaxed);
             return;
-        }
         scheduler_state = SchedulerState::Stopped;
         round_requested = false;
+        rebuild_request.reset();
         live.next_tick_time.reset();
         recordStopTime();
     }
     wake.notify_all();
+}
+
+void CasGcScheduler::stop()
+{
+    std::lock_guard threads_lock(threads_mutex);
+    requestStop();
     if (thread.joinable())
         thread.join();
     if (hb_thread.joinable())
@@ -203,6 +246,59 @@ void CasGcScheduler::requestRoundSoon()
     wake.notify_all();
 }
 
+RebuildRequestReport CasGcScheduler::queueRebuild(bool force)
+{
+    constexpr std::string_view stopped = "GC is stopped on this server; run SYSTEM CAS GC START first";
+    {
+        std::lock_guard lock(mutex);
+        if (scheduler_state != SchedulerState::Running || loop_exited)
+            refuseRebuild(stopped);
+    }
+
+    /// An absent or undecodable `gc/state` has no lease, so no leader: this server's round runs it.
+    CasOperation op = store->openRequests().admit();
+    std::optional<GcState> readable;
+    if (const auto got = op.read(store->layout().gcStateKey(), Retry::standard()))
+    {
+        try
+        {
+            readable = decodeGcState(got->bytes);
+        }
+        catch (const Exception & e)
+        {
+            if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+                throw;
+        }
+    }
+    if (readable)
+    {
+        const GcState & state = *readable;
+        requireGenerationFourGcState(state);
+        if (!force)
+            refuseRebuild("gc/state is readable; FORCE replaces a readable baseline");
+        const bool never_held = state.lease.owner == UInt128(0) && state.lease.seq == 0;
+        if (state.lease.owner != gc_id && !never_held)
+        {
+            String server_root;
+            if (const auto head = gc.poolStatistics().head(); head && head->gc_id == state.lease.owner)
+                server_root = fmt::format(" on server root '{}'", head->server_root_id);
+            refuseRebuild(fmt::format("the GC lease is held by {}{}; either another server holds it (run the command there) "
+                "or this server restarted and another server won the lease (read is_leader in system.cas_gc on each server and run the command where it is 1)",
+                Cas::u128ToHex(state.lease.owner), server_root));
+        }
+    }
+
+    {
+        std::lock_guard lock(mutex);
+        if (scheduler_state != SchedulerState::Running || loop_exited)
+            refuseRebuild(stopped);
+        rebuild_request = rebuild_request.value_or(false) || force;
+        round_requested = true;
+    }
+    wake.notify_all();
+    return RebuildRequestReport{.gc_id = Cas::u128ToHex(gc_id), .is_forced = force};
+}
+
 void CasGcScheduler::onLeaseAcquired()
 {
     /// Only the leader deletes blobs, so the limit the mount probe settled is logged when a mount starts leading.
@@ -221,8 +317,30 @@ void CasGcScheduler::onLeaseAcquired()
     }
 }
 
-Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRecord::Trigger trigger,
-                                                 std::function<void()> on_lease_acquired, bool allow_steal)
+CasGcScheduler::Round CasGcScheduler::regularRound(bool allow_steal)
+{
+    return {Cas::GcRoundKind::Folding, [this, allow_steal](Cas::RoundReport & report, const String & round_attempt_id, String &, bool &)
+    {
+        (void)gc.runRegularRound([this] { onLeaseAcquired(); }, allow_steal, Cas::UniversePolicy::kDefault, &report,
+            round_attempt_id);
+        return Cas::roundVerdict(report);
+    }};
+}
+
+CasGcScheduler::Round CasGcScheduler::rebuildRound(bool force)
+{
+    return {Cas::GcRoundKind::Rebuild,
+        [this, force](Cas::RoundReport & report, const String & round_attempt_id, String & error, bool & is_refused_before_lease)
+    {
+        const Cas::RebuildReport rebuilt = gc.runRebuildRound(force, [this] { onLeaseAcquired(); }, &report, round_attempt_id);
+        if (!rebuilt.performed)
+            error = rebuilt.refusal;
+        is_refused_before_lease = rebuilt.is_refused_before_lease;
+        return Cas::rebuildRoundVerdict(rebuilt);
+    }};
+}
+
+Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigger, const Round & round)
 {
     using Rec = GcRoundLogRecord;
 
@@ -296,7 +414,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
     /// exception path too), so it never outlives the locals it captures -- this guard is declared after
     /// them, so it is destroyed before them.
     UInt64 keys_listed = 0;
-    round_gc.setPhaseSink([&](const Cas::GcPhaseRecord & p)
+    gc.setPhaseSink([&](const Cas::GcPhaseRecord & p)
     {
         if (p.phase == gcPhaseName(Cas::GcPhase::PlanFold))
         {
@@ -307,16 +425,16 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         row.event_type = Rec::EventType::PhaseFinish;
         row.gc_round_number = known_round_number();
         row.status = p.failed ? Rec::Status::Failed : Rec::Status::Ok;
-        row.phase_number = Cas::gcPhaseNumber(p.kind);
+        row.phase_number = Cas::gcPhaseNumber(p.kind, p.round_kind);
         row.phase = p.phase;
         row.duration_microseconds = p.duration_us;
         row.phase_metrics = Cas::publishedPhaseMetrics(p.kind, p.metrics);
         row.profile_events = p.profile_events;
         emit(row);
     });
-    SCOPE_EXIT({ round_gc.setPhaseSink({}); });
-    round_gc.setLivePublisher(&live_publisher);
-    SCOPE_EXIT({ round_gc.setLivePublisher(nullptr); });
+    SCOPE_EXIT({ gc.setPhaseSink({}); });
+    gc.setLivePublisher(&live_publisher);
+    SCOPE_EXIT({ gc.setLivePublisher(nullptr); });
 
     const auto t0 = std::chrono::steady_clock::now();
     auto collect_profile_events = [&]() -> std::map<String, UInt64>
@@ -393,7 +511,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         live.round_start_time = start_time;
         live.round_start = t0;
         live.phase = {};
-        live.phases_in_round = static_cast<UInt8>(std::size(Cas::kRoundPhases));
+        live.phases_in_round = static_cast<UInt8>(Cas::gcRoundPhases(round.kind).size());
         live.round_group = std::move(group);
         live.round_baseline = std::move(baseline);
         live.attempt_in_flight = true;
@@ -403,20 +521,21 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
     bool attempt_end_published = false;
     try
     {
-        (void)round_gc.runRegularRound(std::move(on_lease_acquired), allow_steal, Cas::UniversePolicy::kDefault, &rep, round_attempt_id);
-        if (rep.acquired_lease)
+        String error;
+        bool is_refused_before_lease = false;
+        const Rec::Status verdict = round.body(rep, round_attempt_id, error, is_refused_before_lease);
+        /// A rebuild that holds the lease and refuses is not a success.
+        if (verdict == Rec::Status::Ok || verdict == Rec::Status::TooFewChanges)
         {
             /// Keep health state per scheduler. Process-global gauges cannot distinguish multiple
             /// content-addressed disks in one server process.
-            pending_reclaim.fetch_add(
-                static_cast<Int64>(rep.condemned) - static_cast<Int64>(rep.bodies_deleted),
-                std::memory_order_relaxed);
             last_success_ms.store(
                 static_cast<UInt64>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count()),
                 std::memory_order_relaxed);
         }
-        fin.status = Cas::roundVerdict(rep);
+        fin.status = verdict;
+        fin.error = std::move(error);
         fill_counters();
         fin.duration_microseconds = elapsedMicroseconds(t0);
         rep.duration_microseconds = fin.duration_microseconds;
@@ -430,7 +549,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         {
             tryLogCurrentException(log, "CA GC round counters dropped");
         }
-        publishAttemptEnd(fin);
+        publishAttemptEnd(fin, is_refused_before_lease);
         attempt_end_published = true;
         log_finish();
         emit(fin);
@@ -447,7 +566,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         const bool query_stopped = fin.error_code == ErrorCodes::QUERY_WAS_CANCELLED
             || (isTransientGcRoundError(fin.error_code) && Cas::queryStopRequested());
         const bool stopped = query_stopped
-            || (isTransientGcRoundError(fin.error_code) && (store->teardownBegun() || round_gc.roundStopObserved()));
+            || (isTransientGcRoundError(fin.error_code) && (store->teardownBegun() || gc.roundStopObserved()));
         fin.status = stopped ? Rec::Status::Cancelled : Rec::Status::Failed;
         fin.duration_microseconds = elapsedMicroseconds(t0);
         /// The error text and the counters allocate; the attempt must still end exactly once, with the original exception.
@@ -461,14 +580,14 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         {
         }
         if (!attempt_end_published)
-            publishAttemptEnd(fin);
+            publishAttemptEnd(fin, /*is_refused_before_lease=*/ false);
         log_finish();
         emit(fin);
         throw;
     }
 }
 
-void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
+void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin, bool is_refused_before_lease) noexcept
 {
     using Status = GcRoundLogRecord::Status;
     /// Copied before the lock: an allocation failure drops the text, never the end of the attempt.
@@ -496,7 +615,7 @@ void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
     live.phases_in_round = 0;
     std::swap(ended_group, live.round_group);
     std::swap(ended_baseline, live.round_baseline);
-    if (fin.status == Status::Failed)
+    if (fin.status == Status::Failed && !is_refused_before_lease)
         ProfileEvents::incrementNoTrace(ProfileEvents::CASGCRoundsFailed);
     else if (fin.status == Status::Cancelled)
         ProfileEvents::incrementNoTrace(ProfileEvents::CASGCRoundsCancelled);
@@ -513,7 +632,7 @@ void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
     live.too_few_changes_rounds = fin.status == Status::TooFewChanges ? live.too_few_changes_rounds + 1 : 0;
 }
 
-void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase) noexcept
+void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase, Cas::GcRoundKind round_kind) noexcept
 {
     current_phase = phase;
     GcLivePhase started;
@@ -526,7 +645,7 @@ void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase) noexcept
         /// Ok: without memory for the name the phase is not shown; the round goes on.
         return;
     }
-    started.number = Cas::gcPhaseNumber(phase);
+    started.number = Cas::gcPhaseNumber(phase, round_kind);
     started.start = std::chrono::steady_clock::now();
     std::lock_guard lock(scheduler.mutex);
     std::swap(scheduler.live.phase, started);
@@ -592,7 +711,7 @@ Cas::RoundReport CasGcScheduler::runOneRoundNow(GcRoundLogRecord::Trigger trigge
     /// allow_steal=false: a manual round may acquire a FREE lease or renew ITS OWN, but must never
     /// steal a live incumbent — see Cas::Gc::runRegularRound's doc comment. Dead-incumbent recovery
     /// stays the loop's job (bounded ~2*interval; loop() below passes the default allow_steal=true).
-    const Cas::RoundReport report = runRoundLogged(gc, trigger, [this] { onLeaseAcquired(); }, /*allow_steal=*/false);
+    const Cas::RoundReport report = runRoundLogged(trigger, regularRound(/*allow_steal=*/false));
     i_am_leader.store(report.acquired_lease, std::memory_order_relaxed);
     return report;
 }
@@ -656,6 +775,10 @@ void CasGcScheduler::loop()
             before_tick_lock_hook_for_test();
         /// Read under the round mutex: a manual round resets the observation as soon as the mutex is free.
         bool round_stopped_by_scheduler = false;
+        /// The queued rebuild this tick runs in place of a regular round.
+        std::optional<bool> rebuild_force;
+        /// The adopted fold of a tick that did not fold, for the follower read after the round mutex is released.
+        std::optional<Cas::AdoptedFoldSighting> fold_to_follow;
         try
         {
             /// LOW/benign: if stop() flips `scheduler_state` while we're blocked here (a concurrent manual
@@ -711,11 +834,19 @@ void CasGcScheduler::loop()
             /// Only the background round: a manual round runs on a stopped scheduler too.
             gc.setStopSignal(stop_requested);
             SCOPE_EXIT({ gc.setStopSignal({}); });
+            {
+                /// A stop drops the request: a stopped scheduler runs no rebuild.
+                std::lock_guard lock(mutex);
+                if (scheduler_state == SchedulerState::Running)
+                    rebuild_force = std::exchange(rebuild_request, std::nullopt);
+            }
             const Cas::RoundReport report = [&]
             {
                 try
                 {
-                    return runRoundLogged(gc, GcRoundLogRecord::Trigger::Scheduled, [this] { onLeaseAcquired(); });
+                    if (rebuild_force)
+                        return runRoundLogged(GcRoundLogRecord::Trigger::Rebuild, rebuildRound(*rebuild_force));
+                    return runRoundLogged(GcRoundLogRecord::Trigger::Scheduled, regularRound(/*allow_steal=*/true));
                 }
                 catch (...)
                 {
@@ -724,6 +855,7 @@ void CasGcScheduler::loop()
                 }
             }();
             i_am_leader.store(report.acquired_lease, std::memory_order_relaxed);
+            fold_to_follow = report.adopted_fold_seen;
             if (report.acquired_lease)
             {
                 consecutive_backoffs = 0;
@@ -773,6 +905,15 @@ void CasGcScheduler::loop()
                 LOG_INFO(log, "CA GC round stopped by the scheduler's stop: {}", getCurrentExceptionMessage(false));
                 continue;
             }
+            if (rebuild_force)
+            {
+                /// The request is not kept: the operator reads the outcome in the round's `RoundFinish` row and runs
+                /// the command again.
+                if (!isTransientGcRoundError(getCurrentExceptionCode()))
+                    i_am_leader.store(false, std::memory_order_relaxed);
+                tryLogCurrentException(log, "CA GC rebuild round failed; the request is dropped");
+                continue;
+            }
             /// Idempotent round - the next tick retries; failures must never kill the pacing thread.
             /// runRoundLogged already emitted the classified (Aborted/Failed) Finish row before rethrowing.
             ///
@@ -787,9 +928,22 @@ void CasGcScheduler::loop()
             /// with or without this flag. A non-transient failure still clears it: a logic-broken leader
             /// must stay depositable, and with the flag held its heartbeat would keep beating and no
             /// follower could ever steal a lease whose holder cannot complete a round.
+            /// A leader deposed during a pause fails with a transient `NETWORK_ERROR` too, so it shows `is_leader = 1`
+            /// and pulses until a later round finds the other lease. Its commit is still fenced by the `gc/state` token.
             if (!isTransientGcRoundError(getCurrentExceptionCode()))
                 i_am_leader.store(false, std::memory_order_relaxed);
             tryLogCurrentException(log, "CA GC round failed (will retry next tick)");
+        }
+        /// Outside `gc_round_mutex`, so a slow read delays neither a manual round nor the heartbeat. The next lease
+        /// observation and a `stop` wait for at most one attempt of each of its two reads.
+        if (fold_to_follow && !store->teardownBegun() && !stopRequested())
+        {
+            const OwnerScope owner = OwnerScope::background([this]
+            {
+                if (stopRequested())
+                    throw Exception(ErrorCodes::ABORTED, "CAS GC scheduler stopped");
+            });
+            statistics_follower.refresh(*store, gc.poolStatistics(), *fold_to_follow);
         }
     }
 }
@@ -847,7 +1001,6 @@ CasGcScheduler::GcHealth CasGcScheduler::gcHealth() const
 {
     GcHealth h;
     h.is_leader = i_am_leader.load(std::memory_order_relaxed);
-    h.pending_reclaim = pending_reclaim.load(std::memory_order_relaxed);
     const UInt64 last_ms = last_success_ms.load(std::memory_order_relaxed);
     h.ever_succeeded = last_ms != 0;
     if (last_ms != 0)
@@ -857,6 +1010,11 @@ CasGcScheduler::GcHealth CasGcScheduler::gcHealth() const
         h.last_success_age_seconds = now_ms > last_ms ? (now_ms - last_ms) / 1000 : 0;
     }
     return h;
+}
+
+CasGcScheduler::PoolStatisticsView CasGcScheduler::poolStatistics() const
+{
+    return PoolStatisticsView{.head = gc.poolStatistics().head(), .is_leader = i_am_leader.load(std::memory_order_relaxed)};
 }
 
 GcLiveState CasGcScheduler::liveState() const

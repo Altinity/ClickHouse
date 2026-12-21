@@ -3,9 +3,9 @@
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
 # Per-disk GC health: `system.cas_gc` (`is_leader`, `last_success_time`), `system.cas_disks`
-# (`namespaces_wedged`) and the asynchronous metric `CASGCPendingReclaim_<disk>` (no SQL column carries
-# the pending-reclaim balance), replacing the retired process-global CasGcIsLeader /
-# CasGcPendingReclaimEntries CurrentMetrics gauges (clobbered with >= 2 CAS disks).
+# (`namespaces_wedged`) and the asynchronous metric `CASPoolBlobsCondemned_<disk>` (the deletion backlog of the pool),
+# replacing the retired process-global CasGcIsLeader / CasGcPendingReclaimEntries CurrentMetrics gauges
+# (clobbered with >= 2 CAS disks).
 # Build one named inline CA disk, run a synchronous GC round so this process has led at least once,
 # then assert the column shapes on the healthy single-disk fixture.
 #
@@ -48,7 +48,7 @@ SELECT
 SYSTEM RELOAD ASYNCHRONOUS METRICS;
 
 SELECT
-    (SELECT value >= 0 FROM system.asynchronous_metrics WHERE metric = 'CASGCPendingReclaim_${CLICKHOUSE_DATABASE}_05010_cas_gc_health'),
+    (SELECT value >= 0 FROM system.asynchronous_metrics WHERE metric = 'CASPoolBlobsCondemned_${CLICKHOUSE_DATABASE}_05010_cas_gc_health'),
     (SELECT dateDiff('second', last_success_time, now()) < 60 FROM system.cas_gc WHERE disk_name = '${CLICKHOUSE_DATABASE}_05010_cas_gc_health');
 
 DROP TABLE t_cas_gc_health;
