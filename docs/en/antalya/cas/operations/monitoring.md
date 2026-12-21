@@ -430,7 +430,7 @@ How ownership changes move the four manifest figures:
 | A part is removed, committed or unfinished, and its manifest is readable | The manifest is subtracted |
 | An unfinished part is removed and its manifest is missing | Nothing. An add that was counted stays counted |
 | A table is dropped and its namespace removed | The manifest of every owner of the table is subtracted |
-| An unfinished part is skipped as dead, its manifest lands later, and its removal then folds | The removal subtracts what was never added: the manifest, its stored length, its inline files and their bytes. These figures read low by that part's share until a rebuild. The blob figures stay right |
+| An unfinished part is skipped as dead because its manifest was lost after it was written, the manifest reappears, and its removal then folds | The removal subtracts what was never added: the manifest, its stored length, its inline files and their bytes. These figures read low by that part's share until a rebuild. The blob figures stay right |
 
 Limits:
 

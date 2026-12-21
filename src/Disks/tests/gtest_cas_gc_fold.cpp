@@ -488,7 +488,7 @@ TEST(CASGCFold, DeadPrecommitWithMissingBodyIsSkippedNotClampedForever)
     const RootNamespace ns{"srv/tbl"};
     setWatermarkMinActive(*backend, store->layout(), "srv", /*writer_epoch*/1, /*min_active_build_sequence*/10);
 
-    /// A precommit naming a build (writer_epoch 1, build_sequence 5) whose body is never written.
+    /// A precommit naming a build (writer_epoch 1, build_sequence 5) whose body is absent.
     const ManifestRef dead = ManifestRef{.writer_epoch = 1, .build_sequence = 5, .manifest_ordinal = 1};
     const uint64_t log_seq =
         addPrecommitTransition(*backend, store->layout(), ns, DB::UInt128(7), "r1", std::nullopt, dead);
