@@ -182,7 +182,7 @@ BlobDeleteWave::BlobDeleteWave(
 {
     std::vector<size_t> all_rows(entries.size());
     std::iota(all_rows.begin(), all_rows.end(), size_t{0});
-    queue.push_back(Batch{.rows = std::move(all_rows), .max_keys = limit});
+    pending_delete_batches.push_back(Batch{.rows = std::move(all_rows), .max_keys = limit});
 
     std::lock_guard lock(blob_chunk_mutex);
     blob_chunk_size.configureForWave(limit, workers, entries.size());
@@ -200,31 +200,31 @@ bool BlobDeleteWave::isStopped() const
     return stopped;
 }
 
-std::optional<BlobDeleteWave::TakenChunk> BlobDeleteWave::waitAndTakeChunk()
+std::optional<BlobDeleteWave::InFlightDeleteChunk> BlobDeleteWave::waitAndTakeChunk()
 {
     UniqueLock lock(blob_chunk_mutex);
     /// An empty queue is not the end while chunks are in flight: a failed one puts its keys back.
     queue_changed.wait(lock.getUnderlyingLock(), [&]() TSA_REQUIRES(blob_chunk_mutex)
     {
-        const bool ready = stopped || !queue.empty() || in_flight == 0;
+        const bool ready = stopped || !pending_delete_batches.empty() || in_flight == 0;
         if (!ready && blob_delete_worker_hook)
             blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::WaitForWork, in_flight);
         return ready;
     });
-    if (stopped || queue.empty())
+    if (stopped || pending_delete_batches.empty())
     {
         if (blob_delete_worker_hook)
             blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::ExitWorker, in_flight);
         return std::nullopt;
     }
-    Batch & batch = queue.front();
+    Batch & batch = pending_delete_batches.front();
     /// Each pass of `workers` takes splits the keys left evenly, so a small wave keeps every worker busy
     /// for one round trip instead of a few workers for several.
     const size_t takes_left_in_pass = workers - takes % workers;
     const size_t share = (queued_keys + takes_left_in_pass - 1) / takes_left_in_pass;
     const size_t available = std::min(batch.max_keys, batch.rows.size() - batch.next);
     /// Allocated before `take`: a trial or recovery slot it hands out is freed only by the end of the request.
-    TakenChunk chunk(blob_chunk_size);
+    InFlightDeleteChunk chunk(blob_chunk_size);
     chunk.rows.reserve(available);
     chunk.plan = blob_chunk_size.take(available, share, queued_keys);
     const auto first = batch.rows.begin() + static_cast<std::ptrdiff_t>(batch.next);
@@ -235,7 +235,7 @@ std::optional<BlobDeleteWave::TakenChunk> BlobDeleteWave::waitAndTakeChunk()
     if (batch.resend)
         attempt_stats.keys_resent += chunk.plan.keys;
     if (batch.next == batch.rows.size())
-        queue.pop_front();
+        pending_delete_batches.pop_front();
     ++in_flight;
     ++chunks_sent;
     if (blob_chunk_hook)
@@ -243,7 +243,7 @@ std::optional<BlobDeleteWave::TakenChunk> BlobDeleteWave::waitAndTakeChunk()
     return chunk;
 }
 
-BlobDeleteWave::ChunkRequestResult BlobDeleteWave::send(const TakenChunk & chunk, CasOperation & job_op)
+BlobDeleteWave::ChunkRequestResult BlobDeleteWave::send(const InFlightDeleteChunk & chunk, CasOperation & job_op)
 {
     ChunkRequestResult result;
     try
@@ -333,7 +333,7 @@ void BlobDeleteWave::recordFailedRequest(
         rows[row] = Row::Failed;
 }
 
-void BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult & request_result)
+void BlobDeleteWave::complete(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
 {
     const auto & request_error = request_result.error;
     std::vector<size_t> unanswered;
@@ -386,7 +386,7 @@ void BlobDeleteWave::complete(TakenChunk & chunk, const ChunkRequestResult & req
                 queued_keys += unanswered.size();
                 if (blob_delete_worker_hook)
                     blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
-                queue.push_front(Batch{.rows = std::move(unanswered), .max_keys = max_keys, .resend = true});
+                pending_delete_batches.push_front(Batch{.rows = std::move(unanswered), .max_keys = max_keys, .resend = true});
                 if (!first_requeue_error)
                     first_requeue_error = request_error;
                 ++chunks_requeued;

@@ -78,10 +78,10 @@ private:
     struct ChunkRequestResult;
 
     /// The worker owns exceptional cleanup. Moving a chunk or destroying the moved-from object cannot release a slot.
-    struct TakenChunk
+    struct InFlightDeleteChunk
     {
-        explicit TakenChunk(BlobChunkSize & controller_) : controller(controller_) {}
-        TakenChunk(TakenChunk &&) noexcept = default;
+        explicit InFlightDeleteChunk(BlobChunkSize & controller_) : controller(controller_) {}
+        InFlightDeleteChunk(InFlightDeleteChunk &&) noexcept = default;
 
         void onAnswered(uint64_t elapsed_us, uint64_t request_attempt_timeout_ms)
         {
@@ -115,9 +115,9 @@ private:
         bool settled = false;
     };
 
-    std::optional<TakenChunk> waitAndTakeChunk();
-    ChunkRequestResult send(const TakenChunk & chunk, CasOperation & job_op);
-    void complete(TakenChunk & chunk, const ChunkRequestResult & request_result);
+    std::optional<InFlightDeleteChunk> waitAndTakeChunk();
+    ChunkRequestResult send(const InFlightDeleteChunk & chunk, CasOperation & job_op);
+    void complete(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result);
     void recordRowDeleteOutcome(size_t row, Removal delete_outcome) TSA_REQUIRES(blob_chunk_mutex);
     void recordFailedRequest(size_t first_row, const std::vector<size_t> & unanswered, const std::exception_ptr & error)
         TSA_REQUIRES(blob_chunk_mutex);
@@ -140,7 +140,7 @@ private:
     const Gc::BlobDeleteWorkerHook & blob_delete_worker_hook;
 
     /// Workers update the queue, chunk size controller, counters and answers under blob_chunk_mutex.
-    std::deque<Batch> queue TSA_GUARDED_BY(blob_chunk_mutex);
+    std::deque<Batch> pending_delete_batches TSA_GUARDED_BY(blob_chunk_mutex);
     /// Keys not yet taken, over every batch of the queue.
     size_t queued_keys;
     size_t takes = 0;
