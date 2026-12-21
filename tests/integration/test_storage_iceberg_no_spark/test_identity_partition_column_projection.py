@@ -69,18 +69,22 @@ def data_file_paths(table):
     return sorted(task.file.file_path for task in table.scan().plan_files())
 
 
+def read_minio_object(started_cluster, bucket, key):
+    response = started_cluster.minio_client.get_object(bucket, key)
+    try:
+        return response.read()
+    finally:
+        response.close()
+        response.release_conn()
+
+
 def drop_column_from_data_file(started_cluster, s3_uri, column):
     """Rewrite the data file at `s3_uri` in place, without `column`, and record its new size in the
     manifests: readers take `file_size_in_bytes` as the length of the file."""
     assert s3_uri.startswith("s3://"), s3_uri
     bucket, key = s3_uri[len("s3://") :].split("/", 1)
 
-    response = started_cluster.minio_client.get_object(bucket, key)
-    try:
-        content = response.read()
-    finally:
-        response.close()
-        response.release_conn()
+    content = read_minio_object(started_cluster, bucket, key)
 
     parquet_table = pq.read_table(pa.BufferReader(content))
     assert column in parquet_table.column_names, s3_uri

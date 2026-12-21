@@ -52,7 +52,10 @@ read_all 6
 ${CLICKHOUSE_CLIENT} $LAZY_SETTINGS --query "SELECT count() > 0 FROM (EXPLAIN $LAZY) WHERE explain ILIKE '%LazilyReadFromObjectStorage%'"
 
 # The filesystem cache and the Parquet metadata cache keep serving the data files without the requests.
-CACHE_SETTINGS="--filesystem_cache_name cache_for_readbigat --read_from_filesystem_cache_if_exists_otherwise_bypass_cache 0 --use_parquet_metadata_cache 1"
+# The reads go through the asynchronous prefetching buffer, as by default: without it (randomized
+# `remote_filesystem_read_method = read` or `remote_filesystem_read_prefetch = 0`) the repeated read reports no
+# `CachedReadBufferReadFromCacheBytes` in this branch.
+CACHE_SETTINGS="--filesystem_cache_name cache_for_readbigat --read_from_filesystem_cache_if_exists_otherwise_bypass_cache 0 --use_parquet_metadata_cache 1 --remote_filesystem_read_method threadpool --remote_filesystem_read_prefetch 1"
 ${CLICKHOUSE_CLIENT} $CACHE_SETTINGS --enable_filesystem_cache 1 --query_id "${Q}r1" --query "SELECT sum(c0) FROM t1"
 ${CLICKHOUSE_CLIENT} $CACHE_SETTINGS --enable_filesystem_cache 1 --query_id "${Q}r2" --query "SELECT sum(c0) FROM t1"
 ${CLICKHOUSE_CLIENT} $CACHE_SETTINGS --enable_filesystem_cache 1 --query_id "${Q}r3" --query "SELECT sum(c0), countIf(_etag != '') FROM t1"
