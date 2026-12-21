@@ -885,6 +885,18 @@ public:
         blob_chunk_hook = std::move(hook);
     }
 
+    enum class BlobDeleteWaveFaultPoint : uint8_t
+    {
+        CollectJobResults,
+        FinishWave,
+    };
+
+    /// Test hook on the round thread, after the delete workers join. It may throw at either bookkeeping boundary.
+    void setBlobDeleteWaveFaultHookForTest(std::function<void(BlobDeleteWaveFaultPoint)> hook)
+    {
+        blob_delete_wave_fault_hook = std::move(hook);
+    }
+
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
     /// delete. An absent key is success; a refused or unanswered request throws naming a key of its chunk.
     /// `delivered`, when set, holds the leading keys of whole chunks already deleted, also when this throws.
@@ -1261,6 +1273,10 @@ private:
     IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t workers, const CasOperation & op, const Liveness & liveness,
                                    const std::function<void(CasOperation &)> & job);
 
+    void addWaveStats(
+        RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_sent, size_t failed_requests,
+        const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const;
+
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
     /// Deletes the bodies of `entries` with up to `concurrency` workers sharing one queue, then applies the answered
@@ -1485,6 +1501,7 @@ private:
     /// Times blob delete requests, which a store can answer in well under a millisecond.
     std::function<uint64_t()> mono_us_fn;
     std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook;
+    std::function<void(BlobDeleteWaveFaultPoint)> blob_delete_wave_fault_hook;
 
     /// The successor of a fold cursor, remembered from this process's own fold that ended at an absent
     /// key. In-process only: nothing is persisted and `cas_fold_seal` does not change.

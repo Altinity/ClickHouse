@@ -4626,6 +4626,111 @@ TEST(CASGCRedeleteConcurrency, ForeignDeleteMarkerKeepsAllAnswersAndFailsTheRoun
     EXPECT_EQ(after.snap_attempt, before.snap_attempt);
 }
 
+namespace
+{
+
+void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_point)
+{
+    struct ErrorCase
+    {
+        int request_error;
+        int bookkeeping_error;
+        bool request_error_wins;
+    };
+    const ErrorCase cases[] = {
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::LIMIT_EXCEEDED, true},
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::CAS_DELETE_MARKER, true},
+        {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::LIMIT_EXCEEDED, false},
+#ifndef DEBUG_OR_SANITIZER_BUILD
+        /// Constructing LOGICAL_ERROR aborts in debug and sanitizer builds.
+        {DB::ErrorCodes::LOGICAL_ERROR, DB::ErrorCodes::CAS_DELETE_MARKER, false},
+#endif
+    };
+    for (const auto & [request_error, bookkeeping_error, request_error_wins] : cases)
+    {
+        SCOPED_TRACE(fmt::format("request error {}, bookkeeping error {}", request_error, bookkeeping_error));
+        constexpr size_t chunk_size = 3;
+        auto backend = std::make_shared<HeldFaultsBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        size_t apply_calls = 0;
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.gc_io_concurrency = 2;
+        config.gc_shards = 1;
+        config.gc_bulk_delete_chunk_keys = chunk_size;
+        config.skip_access_check = true;
+        config.gc_redelete_apply_hook_for_test = [&](const BlobRef &) { ++apply_calls; };
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
+        gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        const auto pending = previewPendingDeletes(gc);
+        ASSERT_EQ(pending.size(), 2 * chunk_size);
+        ASSERT_EQ(backend->requests(), 0u);
+        OperationForTest op(*backend);
+        const auto read_state = [&] { return decodeGcState((*op).read(store->layout().gcStateKey(), Retry::once()).value().bytes); };
+        const auto before = read_state();
+
+        /// Both workers take a chunk. The first request fails after the backend removed all three keys in the second.
+        backend->hold(1, 1, [&](const auto & removals) { return removals.front().key == pending.front().key; },
+            [&](const auto &) -> std::vector<Backend::RawBatchRemoveResult> { throw DB::Exception(request_error, "original delete request"); });
+        const auto round_thread = std::this_thread::get_id();
+        std::atomic<size_t> pooled_chunks_ended{0};
+        std::atomic<size_t> inline_chunks_ended{0};
+        gc.setBlobChunkHookForTest([&](const BlobChunkSize::Chunk &, bool ended)
+        {
+            if (ended)
+                ++(std::this_thread::get_id() == round_thread ? inline_chunks_ended : pooled_chunks_ended);
+        });
+        size_t fault_hits = 0;
+        gc.setBlobDeleteWaveFaultHookForTest([&](Gc::BlobDeleteWaveFaultPoint point)
+        {
+            if (point != fault_point)
+                return;
+            ++fault_hits;
+            EXPECT_EQ(inline_chunks_ended.load(), 1u);
+            EXPECT_EQ(pooled_chunks_ended.load(), 1u);
+            throw DB::Exception(bookkeeping_error, "injected wave bookkeeping");
+        });
+
+        auto rows = std::make_shared<PendingDeletesRows>();
+        gc.setPhaseSink(recordPendingDeletes(rows));
+        RoundReport progress;
+        DB::Cas::tests::expectThrowsCodeWithMessage(request_error_wins ? request_error : bookkeeping_error,
+            request_error_wins ? "original delete request" : "injected wave bookkeeping", [&]
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+        });
+
+        EXPECT_EQ(fault_hits, 1u);
+        EXPECT_EQ(backend->requests(), 2u);
+        for (size_t i = 0; i < pending.size(); ++i)
+            EXPECT_EQ(objectPresent(*backend, pending[i].key), i < chunk_size) << pending[i].key;
+        EXPECT_EQ(progress.bodies_deleted, chunk_size);
+        EXPECT_EQ(progress.deleted, chunk_size);
+        EXPECT_EQ(apply_calls, 0u);
+        ASSERT_EQ(rows->rows.size(), 1u);
+        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == Gc::BlobDeleteWaveFaultPoint::FinishWave ? 2u : 0u);
+        const auto after = read_state();
+        EXPECT_EQ(after.round, before.round);
+        EXPECT_EQ(after.snap_generation, before.snap_generation);
+        EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+    }
+}
+
+}
+
+TEST(CASGCRedeleteConcurrency, RunnerResultFailurePreservesErrorPrecedence)
+{
+    checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::CollectJobResults);
+}
+
+TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
+{
+    checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::FinishWave);
+}
+
 /// Recording the answer that came with a delete marker fails: the round still fails with the marker.
 TEST(CASGCRedeleteConcurrency, FailureToRecordAnAnswerDoesNotHideADeleteMarker)
 {
