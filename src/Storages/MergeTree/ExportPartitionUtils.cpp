@@ -300,19 +300,33 @@ namespace ExportPartitionUtils
     Block deserializePartitionSourceBlock(const String & serialized)
     {
         Poco::JSON::Parser parser;
-        const auto columns = parser.parse(serialized).extract<Poco::JSON::Array::Ptr>();
-        if (!columns)
+        const auto parsed = parser.parse(serialized);
+        if (parsed.type() != typeid(Poco::JSON::Array::Ptr))
             throw Exception(ErrorCodes::CORRUPTED_DATA,
                 "The serialized Iceberg partition source of an export is not a JSON array: {}", serialized);
+        const auto columns = parsed.extract<Poco::JSON::Array::Ptr>();
 
         Block block;
         for (size_t i = 0; i < columns->size(); ++i)
         {
+            /// `getObject` returns a null pointer for an element that is not an object.
             const auto entry = columns->getObject(static_cast<unsigned>(i));
-            const auto name = entry->getValue<String>("name");
-            const auto type = DataTypeFactory::instance().get(entry->getValue<String>("type"));
+            if (!entry)
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "Element {} of the serialized Iceberg partition source of an export is not a JSON object: {}", i, serialized);
 
-            ReadBufferFromOwnString value_buf(base64Decode(entry->getValue<String>("value")));
+            auto get_string = [&](const char * key)
+            {
+                if (!entry->has(key))
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "Element {} of the serialized Iceberg partition source of an export has no '{}': {}", i, key, serialized);
+                return entry->getValue<String>(key);
+            };
+
+            const auto name = get_string("name");
+            const auto type = DataTypeFactory::instance().get(get_string("type"));
+
+            ReadBufferFromOwnString value_buf(base64Decode(get_string("value")));
             const Field value = decodeField(value_buf);
             if (!value_buf.eof())
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
