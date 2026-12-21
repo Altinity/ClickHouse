@@ -65,9 +65,8 @@ extern const int NETWORK_ERROR;
 namespace ProfileEvents
 {
     extern const Event CASRequestReissue;
-    extern const Event CASRequestConflictPause;
     extern const Event CASRequestConnectFailureHint;
-    extern const Event CASRequestFirstAttemptFuse;
+    extern const Event CASRetryLater;
 }
 
 using namespace DB::Cas;
@@ -1410,7 +1409,8 @@ TEST(CASRequests, DeleteMarkerIsANamedException)
     const Etag inc = *orThrow(op.create("k", "v", Retry::standard()), "create");
 
     backend->setSimulateDeleteMarkers(true);
-    expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&] { (void)op.remove("k", inc, Retry::standard()); });
+    expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "versioning is enabled or suspended",
+        [&] { (void)op.remove("k", inc, Retry::standard()); });
     EXPECT_TRUE(clock.sleeps.empty());   /// a versioned bucket answers this way every time
 }
 
@@ -1527,6 +1527,50 @@ TEST(CASRequests, ProbeSentinelWithNoWindowThrowsBeforeAnyProbe)
     expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "gave up at the policy deadline after 0 attempt(s)",
                                 [&] { (void)op.probeSentinel("k", Retry::within(0)); });
     EXPECT_EQ(backend->probes, 0u);
+}
+
+namespace
+{
+
+/// Every `HEAD` times out, so a retried one runs until its window closes.
+struct AlwaysTimingOutHeadBackend : InMemoryBackend
+{
+    using InMemoryBackend::head;
+
+    size_t heads = 0;
+
+    std::optional<RawMeta> head(const String &, TransportAccess &) override
+    {
+        ++heads;
+        throw Poco::TimeoutException("the head timed out");
+    }
+};
+
+}
+
+TEST(CASRequestsAttempts, HeadThatGaveUpReportsSentAttempts)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<AlwaysTimingOutHeadBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)op.head("k", Retry::standard()); });
+    EXPECT_GE(backend->heads, 2u);
+    EXPECT_EQ(op.lastReadAttempts(), backend->heads) << "the count after a throw is the requests sent";
+}
+
+TEST(CASRequestsAttempts, HeadRefusedBeforeItsFirstSendReportsZero)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<AlwaysTimingOutHeadBackend>();
+    auto requests = makeRequests(backend, clock);
+    requests.setAttemptReservationForTest(0);
+    auto op = requests.admit();
+
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)op.head("k", Retry::within(0)); });
+    EXPECT_EQ(backend->heads, 0u);
+    EXPECT_EQ(op.lastReadAttempts(), 0u);
 }
 
 TEST(CASRequests, AdmissionIsCheckedAtThreePoints)
@@ -2314,14 +2358,12 @@ TEST(CASRequests, CleanConflictsArePacedByTheirLossCountAndDoNotAdvanceTheReissu
     (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
     constexpr int K = 4;
     RaceMaker races(backend, clock, "k", K, /*ambiguous=*/false);
-    const auto pauses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestConflictPause];
     const auto reissues_before = ProfileEvents::global_counters[ProfileEvents::CASRequestReissue];
 
     WriteResult result = op.readModifyWrite("k", appendX(), Retry::standard());
 
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
-    /// The first loss is retried at once: no pause is slept or counted for it.
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestConflictPause] - pauses_before, K - 1);
+    /// The first loss is retried at once: no pause is slept for it.
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestReissue] - reissues_before, 0u);
     ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K - 1));
     for (size_t i = 0; i < clock.sleeps.size(); ++i)
@@ -2346,13 +2388,11 @@ TEST(CASRequests, AConflictThatSettledAFaultKeepsTheGrowingSchedule)
     (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
     constexpr int K = 3;
     RaceMaker races(backend, clock, "k", K, /*ambiguous=*/true);
-    const auto pauses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestConflictPause];
     const auto reissues_before = ProfileEvents::global_counters[ProfileEvents::CASRequestReissue];
 
     WriteResult result = op.readModifyWrite("k", appendX(), Retry::standard());
 
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestConflictPause] - pauses_before, 0u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestReissue] - reissues_before, K);
     ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K));
     for (size_t i = 0; i < clock.sleeps.size(); ++i)
@@ -3112,10 +3152,14 @@ TEST(CASRequests, AReadThatGivesUpIsReportedAsAReadNotAWrite)
     auto requests = makeRequests(backend, clock);
     auto op = requests.admit();
 
+    const auto retry_later_before = ProfileEvents::global_counters[ProfileEvents::CASRetryLater];
     const String message = retryLaterMessageOf([&] { (void)op.read("k", Retry::standard()); });
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRetryLater] - retry_later_before, 1);
 
     EXPECT_NE(message.find("read of 'k'"), String::npos) << message;
     EXPECT_NE(message.find("gave up at the policy deadline after "), String::npos) << message;
+    EXPECT_NE(message.find("; the last attempt failed: "), String::npos) << message;
+    EXPECT_NE(message.find("the store answered NoSuchBucket"), String::npos) << message;
     EXPECT_NE(message.find("retrying later"), String::npos) << message;
     EXPECT_EQ(message.find("write"), String::npos) << message;
     EXPECT_GT(backend->getTotal(), 1u) << "positive control: the read was reissued before it gave up";
@@ -3130,7 +3174,9 @@ TEST(CASRequests, ARequestThatGivesUpNamesItsOwnVerb)
     requests.setAttemptReservationForTest(0);
     auto op = requests.admit();
 
+    const auto retry_later_before = ProfileEvents::global_counters[ProfileEvents::CASRetryLater];
     const String message = retryLaterMessageOf([&] { (void)op.probeSentinel("k", Retry::within(0)); });
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRetryLater] - retry_later_before, 1);
 
     EXPECT_NE(message.find("probeSentinel of 'k'"), String::npos) << message;
     EXPECT_EQ(message.find("write"), String::npos) << message;
@@ -3998,14 +4044,12 @@ TEST(CASRequestsFuse, AFirstTimeoutOfAContinuedAttemptSequenceIsNotAFuse)
     auto op = requests.admit();
     Retry policy = Retry::standard();
     policy.attempts_already_sent = 1;
-    const auto fuses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse];
 
     WriteResult result = op.create("k", "v", policy);
     const auto * committed = std::get_if<Committed>(&result);
     ASSERT_NE(committed, nullptr);
     EXPECT_EQ(committed->attempts_sent, 2u);
     EXPECT_EQ(clock.sleeps.size(), 1u);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse] - fuses_before, 0u);
 }
 
 TEST(CASRequestsFuse, GatesRefuseTheZeroPauseReissue)
@@ -4100,27 +4144,22 @@ TEST(CASRequestsFuse, ReadLoopZeroPauseKeepsTheBackoffIndex)
     EXPECT_EQ(backend->read_attempts, (std::vector<size_t>{1, 2, 3}));
 }
 
-/// `Retry::once` forbids the REISSUE, not the observation: a fuse a single-attempt read hits still
-/// counts (the write path already counts at classification, before its own single-attempt check), it
-/// just throws unchanged instead of re-sending.
-TEST(CASRequestsFuse, ReadUnderOnceCountsTheFuseWithoutReissuing)
+/// A fuse that a single-attempt read hits throws unchanged instead of re-sending.
+TEST(CASRequestsFuse, ReadUnderOnceDoesNotReissueAFuse)
 {
     FakeClock clock;
     auto backend = std::make_shared<CountingBackend>();
     backend->failNextReadWith("k", fuseTimeout());
     auto requests = makeRequests(backend, clock);
     auto op = requests.admit();
-    const auto fuses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse];
     expectThrowsCode(DB::ErrorCodes::S3_ERROR, [&] { (void)op.read("k", Retry::once()); });
     EXPECT_EQ(backend->getTotal(), 1u) << "Retry::once performs no second attempt";
     EXPECT_TRUE(clock.sleeps.empty());
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse] - fuses_before, 1u);
 }
 
-/// The fuse counter's credential-refresh twin of `CASRequestsConnectHint.RefreshedCredentialTextDoesNotDoubleCountTheHint`:
-/// a first attempt whose exception is both fuse-text and refreshable-credential-name must be counted
-/// as the credential reissue it actually is, not also as a fuse.
-TEST(CASRequestsFuse, RefreshedCredentialTextDoesNotDoubleCountTheFuse)
+/// A first attempt whose exception is both fuse-text and refreshable-credential-name is a credential
+/// reissue: one refresh, one resend, no read.
+TEST(CASRequestsFuse, RefreshedCredentialTextIsACredentialReissue)
 {
     FakeClock clock;
     auto backend = std::make_shared<CountingBackend>();
@@ -4130,7 +4169,6 @@ TEST(CASRequestsFuse, RefreshedCredentialTextDoesNotDoubleCountTheFuse)
         Aws::S3::S3Errors::NETWORK_CONNECTION, "ExpiredToken")));
     auto requests = makeRequests(backend, clock);
     auto op = requests.admit();
-    const auto fuses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse];
 
     WriteResult result = op.create("k", "v", Retry::standard());
     const auto * committed = std::get_if<Committed>(&result);
@@ -4139,15 +4177,10 @@ TEST(CASRequestsFuse, RefreshedCredentialTextDoesNotDoubleCountTheFuse)
     EXPECT_FALSE(committed->resolved_by_read);
     EXPECT_EQ(backend->getTotal(), 0u);
     EXPECT_EQ(backend->refreshCredentialsCalls(), 1u);
-    /// The refresh -- not the fuse's immediate reissue -- drove the resend, so the fuse counter must not
-    /// move even though the exception's code and text also match `isFirstAttemptFuseTimeout`.
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse] - fuses_before, 0u);
 }
 
-/// The read loop's own twin of `RefreshedCredentialTextDoesNotDoubleCountTheFuse`: a first read attempt
-/// whose exception is both fuse-text and refreshable-credential-name is a credential reissue, not a
-/// fuse, so the counter must not move even though the reissue itself is immediate, exactly like a fuse.
-TEST(CASRequestsFuse, ReadRefreshedCredentialTextDoesNotDoubleCountTheFuse)
+/// The read loop's twin of `RefreshedCredentialTextIsACredentialReissue`.
+TEST(CASRequestsFuse, ReadRefreshedCredentialTextIsACredentialReissue)
 {
     FakeClock clock;
     auto backend = std::make_shared<CountingBackend>();
@@ -4159,7 +4192,6 @@ TEST(CASRequestsFuse, ReadRefreshedCredentialTextDoesNotDoubleCountTheFuse)
     backend->failNextReadWith("k", std::make_exception_ptr(DB::S3Exception(
         "Poco::Exception. Code: 1000, e.code() = 0, Timeout: the socket",
         Aws::S3::S3Errors::NETWORK_CONNECTION, "ExpiredToken")));
-    const auto fuses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse];
 
     const auto seen = op.read("k", Retry::standard());
     ASSERT_TRUE(seen.has_value());
@@ -4167,9 +4199,70 @@ TEST(CASRequestsFuse, ReadRefreshedCredentialTextDoesNotDoubleCountTheFuse)
     EXPECT_EQ(backend->getTotal(), 2u) << "the failed attempt and its immediate reissue both reached the store";
     EXPECT_EQ(backend->refreshCredentialsCalls(), 1u);
     EXPECT_TRUE(clock.sleeps.empty());
-    /// The refresh -- not the fuse's immediate reissue -- drove the resend, so the fuse counter must not
-    /// move even though the exception's code and text also match `isFirstAttemptFuseTimeout`.
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse] - fuses_before, 0u);
+}
+
+namespace
+{
+
+std::exception_ptr ordinaryTimeout()
+{
+    return std::make_exception_ptr(Poco::TimeoutException("the head timed out"));
+}
+
+/// A backend holding `k`, a clock and the operation, ready for a `head` whose failures the test arms.
+struct HeadRig
+{
+    FakeClock clock;
+    std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
+    CasRequests requests = makeRequests(backend, clock);
+    CasOperation op = requests.admit();
+
+    HeadRig() { orThrow(op.create("k", "v", Retry::standard()), "seed"); }
+};
+
+}
+
+TEST(CASRequestsAttempts, HeadReportsSentAttempts)
+{
+    HeadRig rig;
+    rig.backend->failNextHeadWith("k", ordinaryTimeout());
+    rig.backend->failNextHeadWith("k", ordinaryTimeout());
+
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 3u);
+
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 1u) << "the count of the previous request leaked into the next";
+}
+
+TEST(CASRequestsAttempts, FirstAttemptTimeoutIsReissuedAtOnce)
+{
+    HeadRig rig;
+    rig.backend->failNextHeadWith("k", fuseTimeout());
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 2u);
+
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 1u) << "the count of the previous request leaked into the next";
+}
+
+/// The same text on the second attempt is an ordinary failure, so it costs a backed-off attempt.
+TEST(CASRequestsAttempts, FirstAttemptTimeoutTextOnTheSecondAttemptIsOrdinary)
+{
+    HeadRig rig;
+    rig.backend->failNextHeadWith("k", ordinaryTimeout());
+    rig.backend->failNextHeadWith("k", fuseTimeout());
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 3u);
+}
+
+/// A request that may not be reissued ends on the timeout.
+TEST(CASRequestsAttempts, SingleAttemptRequestThatTimesOutSendsOneAttempt)
+{
+    HeadRig rig;
+    rig.backend->failNextHeadWith("k", fuseTimeout());
+    EXPECT_THROW(static_cast<void>(rig.op.head("k", Retry::once())), DB::S3Exception);
+    EXPECT_EQ(rig.op.lastReadAttempts(), 1u);
 }
 
 #endif

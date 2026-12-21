@@ -84,6 +84,8 @@ set (SUPPORT_SOURCES
     "${CH}/src/Common/intExp.cpp"
     "${CH}/src/Common/iota.cpp"
     "${CH}/src/Common/likePatternToRegexp.cpp"
+    "${CH}/src/Common/maskSensitiveQueryParameters.cpp"
+    "${CH}/src/Common/maskURIPassword.cpp"
     "${CH}/src/Common/quoteString.cpp"
     "${CH}/src/Common/typeid_cast.cpp"
     "${CH}/src/Core/DecimalFunctions.cpp"

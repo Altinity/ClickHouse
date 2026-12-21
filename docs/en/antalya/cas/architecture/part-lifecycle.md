@@ -29,18 +29,19 @@ sequenceDiagram
     participant S3 as Object store
 
     rect rgba(140,190,140,0.12)
-    Note over MT,S3: Phase A -- local build, nothing durable, nothing visible
+    Note over MT,S3: Phase A -- stage files before publishing the part
     MT->>TX: writeFile data.bin
-    TX->>TX: classify: blob class spills and hashes to scratch or S3 staging
+    TX->>TX: hash and stage data.bin on local disk or S3
     MT->>TX: writeFile count.txt, columns.txt, ...
-    TX->>TX: buffer small files in memory as inline candidates
-    MT->>TX: moveDirectory tmp_insert to final name
-    Note over TX: pure overlay re-key, not a publish
+    TX->>TX: buffer inline candidates in memory or spill to local scratch
+    MT->>TX: moveDirectory tmp_merge to final name (replicated merge)
+    Note over TX: No committed source ref, rename affects only the overlay
     end
 
     rect rgba(120,160,255,0.12)
     Note over MT,S3: Phase B -- publish, per part, serially
     MT->>TX: commit
+    TX->>TX: choose inline entries and read back any that spilled
     TX->>PW: stageManifest entries
     PW->>S3: PUT manifest, write-once, no preliminary HEAD
     PW->>S3: append ref-log PRECOMMIT, plus NamespaceBirth if needed
@@ -58,19 +59,56 @@ sequenceDiagram
     end
 ```
 
-**Phase A — staging.** The transaction is an eager overlay, not a queue: `writeFile` immediately
-classifies the path and either spills bytes to a hashing buffer or holds them in memory as an
-inline candidate. Blob-class files stage to local scratch by default. Explicit
-`cas_staging_backend = s3` requires native same-store copy at writable mount and stages a complete
-`[header][payload]` object. Its first publication after a destination miss may copy that object
-verbatim; a condemned or subsequent publication opens the staged payload, retags it, and streams.
-A rename staged before the commit (`tmp_ → final` inside one transaction) is a pure overlay re-key.
-Writers commit the part right after `finalize`, under its temporary name; the rename that follows is
-one ref-log `Move` of the committed ref (see [replication](replication.md)).
+**Phase A — staging.** `writeFile` immediately classifies each file by its path. Column data
+files such as `data.bin` and mark files such as `data.mrk2` always use blob placement.
+CAS stages these files on local disk by default. With
+`cas_staging_backend = s3`, CAS stages each as a complete `[header][payload]` object and requires
+native same-store copy on a writable mount. If the destination blob is absent, the first
+publication can copy the staged object verbatim. To replace a condemned blob or publish the same
+staged file again, CAS streams the payload with a fresh tag.
 
-**Step 1 — `stageManifest`.** Caps (see the
-[manifests-and-refs page](/antalya/cas/architecture/manifests-and-refs#part-manifests)) are
-checked before the write; the id is minted as `{epoch, build_seq, ordinal++}`. The encoder refuses
+Writers for files eligible for inline placement share a 16 MiB memory budget across all parts
+in one disk transaction. The budget counts the capacity of payload buffers, including those
+retained after `finalize`. If a file grows beyond 1 MiB or the writer cannot reserve its next
+buffer, the writer copies the buffered bytes to a temporary file in `cas_scratch_path` and
+continues writing there. This limits memory held in payload buffers at the cost of extra local
+I/O, even with `cas_staging_backend = s3`. To track spills caused by the shared budget, use
+[`CASInlineWriteMemoryBudgetSpills`](/antalya/metrics-and-events#cas-manifest-inline-budget).
+
+The diagram shows a replicated merge with no committed ref under the temporary
+name. The rename changes only the name in the transaction's overlay. Ordinary
+`INSERT` and non-replicated merges commit the part under its temporary name
+first, then [rename the committed ref](replication.md#detach-attach-drop).
+
+When rebuilding a text index, a separate transaction can publish temporary
+segments under the same part name. Both `moveDirectory` and `publishStaging`
+may discard this base only if the manifest is nonempty, every path starts with
+`text_index_tmp/`, and the staged part has both a finalized write and a
+top-level file. A captured base must still match. This preserves other nested
+files, including projections, even if the transaction adds a top-level file
+after the rename.
+
+When keeping a base, `moveDirectory` moves its ref immediately. Readers see
+the original files under the new name until `commit` publishes the edits.
+If the destination already has writes or removals staged against its own
+base, the rename fails with `CAS_OWNERSHIP_CONFLICT` before moving the ref.
+Otherwise a removal intended for the old destination could delete a file
+at the same path in the source.
+
+File collisions are checked before transferring any staged entries. Once
+the transfer starts, an exception leaves the entire disk transaction unable
+to commit. Retry with a new transaction after checking the current refs.
+Discarding the transaction does not undo a ref change that already took effect.
+
+**Step 1 — `stageManifest`.** At commit, CAS chooses which files to store inline using the
+[manifest limits](/antalya/cas/architecture/manifests-and-refs#part-manifests) of 1 MiB per file
+and 16 MiB per manifest. These limits apply independently of the writer memory budget. For example,
+if `checksums.txt` spilled because other writers held the available memory, CAS can read it back
+from local scratch, verify its hash, and store it inline. Building and encoding the manifest can
+use additional memory.
+
+`stageManifest` checks the limits before writing the manifest and assigns it the
+`ManifestRef` `{epoch, build_seq, ordinal++}`. The encoder refuses
 a bad or duplicate entry path (such as a `..` segment), which no writer builds (`LOGICAL_ERROR`), and
 a line over the line cap, which an oversized legal input can produce (`LIMIT_EXCEEDED`). The sealed body is then decoded
 with the readers' own decoder, so nothing a reader would reject is written; such a body fails with
@@ -129,7 +167,7 @@ leave only a precommit binding.
 | C10 | `promote` ref-log `PUT` committed, then the install was refused: the mount fence or the install admission failed after the create, or the table changed before installation | A durable promotion this server has not installed; the ref lane needs recovery | The next ref-log recovery installs it. The in-memory part was already rolled back, and part cleanup later drops the ref. A restart before that drop brings the part back on `MergeTree`; on `ReplicatedMergeTree` the part has no Keeper entry and startup detaches it as `ignored_<part>`. The client sees `is durable but was not acknowledged`. When the install was refused at the admission, the message says the write may still take effect; when the table changed before installation, it says only that the lane needs recovery. If a successor's tombstone already holds the slot, the `PUT` conflicts instead and nothing is durable: the client sees `INVALID_STATE` with `was CLOSED by a successor's`, the write was never acknowledged and the lane is closed |
 | C11 | `precommitAdd` ref-log `PUT` committed, then the install was refused, as in C10 | A durable precommit binding this server has not installed | The next ref-log recovery installs the binding; the part is never published. `abandon`, else the stale-precommit sweep, removes it. The client sees `is durable but was not acknowledged` with `the part is never published`. A conflict with a successor's tombstone gives the same result as in C10 |
 
-What each client-visible message means, and when a retry is safe, is in
+What each client-visible message means is in
 [CAS commit errors](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
 ## The repoint {#repoint}
@@ -152,14 +190,14 @@ write, whatever the number of files or projections. A crash leaves either the pa
 
 | Operation | CAS mechanics |
 |---|---|
-| `INSERT` | The canonical path above. Projections ride the parent part's transaction |
-| Merge | Identical for the output part. `<proj>.tmp_proj → <proj>.proj` is an entry-prefix re-key inside the staged manifest, not a rename |
+| `INSERT` | Publish under the temporary name, then rename. Projections share the parent part's transaction |
+| Merge | A replicated merge renames before disk commit. A non-replicated merge commits first. `<proj>.tmp_proj → <proj>.proj` changes the path prefix inside the staged part |
 | Mutation | `createHardLink` per unchanged file: a source staged in *this* transaction copies the entry and its pending-blob record; a **committed** source records a tokenless evidence dependency with no `HEAD` and no `GET`. A mutation is a manifest rewrite where zero bytes move for the carry-forward |
 | `ALTER` / metadata rewrites | Standalone writes into a committed part, i.e. a repoint |
 | Outdated-part removal | One ref drop, see [Part removal](#part-removal) |
 | `DROP PART` | The part becomes outdated and is removed as in [Part removal](#part-removal): one ref drop |
 | `DROP TABLE` / `DETACHED` / `UNFREEZE` | A namespace or prefixed-ref drop. Blobs are never deleted here — removal is pointer-unlink plus deferred `GC` |
-| `RENAME TABLE` | Republishes every ref and verbatim file into the new namespace, then drops the old one. Not atomic across namespaces, but idempotent and re-drivable — true atomicity would need a move journal and is out of scope |
+| `RENAME TABLE` | In an `Atomic` database the table keeps its UUID and namespace; nothing moves. When the namespace changes (a non-`Atomic` layout), every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic: a failure leaves the table split across both namespaces. Keep both sides as they are and escalate: an unchanged source does not make a rerun safe, and an existing destination can block it |
 | `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
 
 `FREEZE` is the one operation that materializes real bytes into a genuinely separate shadow
@@ -169,6 +207,5 @@ reachability root, and `UNFREEZE` releases its refs.
 ## Reads while a part is in flight {#in-flight-reads}
 
 Read-your-writes for a part still inside an open transaction is served by an explicit overlay
-rather than by any durable object — `tryGetInFlightStorageObjects`, `tryReadFileInFlight`,
-`listInFlightDirectory`. One deliberate subtlety: the bare part directory reports as absent in the
+rather than by any durable object. One deliberate subtlety: the bare part directory reports as absent in the
 overlay, so cleanup of a deduplication-rejected temporary part does not mistake it for a real part.

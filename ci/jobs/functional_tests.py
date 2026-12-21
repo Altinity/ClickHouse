@@ -181,10 +181,11 @@ OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
     "azure": " --azure-blob-storage --no-random-settings --no-random-merge-tree-settings",  # azurite is slow, with randomization it can be super slow
     "parallel": "--no-sequential",
     "sequential": "--no-parallel",
-    "amd_tsan": " --timeout 1200",  # NOTE (strtgbb): tsan is slow, increase the timeout to avoid timeout errors
+    "amd_tsan": " --timeout 1200 --skip 06069_backup_async_partition_subquery_after_http_request",  # NOTE (strtgbb): tsan is slow, increase the timeout to avoid timeout errors. NOTE (carlosfelipeor): 06069 triggers a TSan data race (STID 4084-33cb) that aborts the server; remove the skip once ClickHouse#140567 is backported
     "amd_debug": " --timeout 1200", # NOTE (carlosfelipeor): debug jobs hit network-latency tails on Altinity infra
     "arm_binary": " --timeout 1200", # NOTE (carlosfelipeor): binary jobs hit network-latency tails on Altinity infra
     "amd_binary": " --timeout 1200", # NOTE (carlosfelipeor): binary jobs hit network-latency tails on Altinity infra
+    "arm_asan_ubsan": " --skip wasm", # NOTE (carlosfelipeor): a WASM trap aborts ASan on aarch64 with wasmtime v50; remove once ClickHouse#132813 is backported, see #3062
     "flaky check": "--flaky-check",
     "targeted": "--flaky-check --no-self-parallel",
 }
@@ -629,10 +630,12 @@ def main():
     elif is_llvm_coverage:
         # Randomization makes coverage non-deterministic, long tests are slow to collect coverage
         runner_options += " --llvm-coverage"
-        os.environ["LLVM_PROFILE_FILE"] = f"ft-{batch_num}-%2m.profraw"
         if is_per_test_coverage:
+            # No .profraw of the per-test job is merged, so it writes none.
+            os.environ["LLVM_PROFILE_FILE"] = os.devnull
             runner_options += " --collect-per-test-coverage"
         else:
+            os.environ["LLVM_PROFILE_FILE"] = f"ft-{batch_num}-%2m.profraw"
             runner_options += " --no-random-settings --no-random-merge-tree-settings  --no-long"
 
     diagnostics_dir = f"{temp_dir}/random-settings-diagnostics"

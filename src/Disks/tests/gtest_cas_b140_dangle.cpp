@@ -121,9 +121,9 @@ TEST(CASGCDangle, SharedBlobSurvivesDropOfOneOfTwoLiveRefs)
     const bool b_present = (*op).head(s->layout().blobKey(idOf("B")), DB::Cas::Retry::once()).has_value();
 
     /// THE DANGLE ASSERTION: GC must NEVER delete a blob a live ref references.
-    EXPECT_EQ(rep.dangling, 0u)
+    EXPECT_EQ(rep.dangling(), 0u)
         << "B140-dangle: GC deleted shared blob B still referenced by the live ref rb_cur "
-        << "after " << rounds << " rounds (dangling=" << rep.dangling << ", reachable=" << rep.reachable
+        << "after " << rounds << " rounds (dangling=" << rep.dangling() << ", reachable=" << rep.reachable
         << ", B_present=" << b_present << ").";
     EXPECT_TRUE(b_present)
         << "shared blob B must remain present while rb_cur references it";

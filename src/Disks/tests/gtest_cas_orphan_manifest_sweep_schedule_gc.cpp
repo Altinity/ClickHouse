@@ -17,6 +17,11 @@ namespace DB::ErrorCodes
     extern const int CORRUPTED_DATA;
 }
 
+namespace ProfileEvents
+{
+    extern const Event CASManifestsDeleted;
+}
+
 namespace
 {
 
@@ -157,7 +162,7 @@ TEST(CASOrphanManifestSweepScheduleGc, IdleSweepFollowsOrdinaryFoldCadence)
                 const auto deferred = f.run();
                 ASSERT_TRUE(deferred.acquired_lease);
                 ASSERT_TRUE(deferred.deferred);
-                EXPECT_EQ(f.metric("defer_decision", "run_orphan_manifest_sweep"), 1);
+                EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::is_orphan_sweep_due), 1);
                 EXPECT_EQ(f.state().snap_generation, adopted.snap_generation);
                 expectSameSchedule(f.state(), adopted);
             }
@@ -180,7 +185,7 @@ TEST(CASOrphanManifestSweepScheduleGc, WaitingPreservesOldDeferDecision)
     state.orphan_manifest_sweep_completed_at_ms = 1000;
     f.setState(state);
     EXPECT_TRUE(f.run().deferred);
-    EXPECT_EQ(f.metric("defer_decision", "run_orphan_manifest_sweep"), 0);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::is_orphan_sweep_due), 0);
     expectSameSchedule(f.state(), state);
 }
 
@@ -241,7 +246,7 @@ TEST(CASOrphanManifestSweepScheduleGc, WaitingDoesNoSweepIo)
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 0);
     EXPECT_EQ(f.backend->listCount(intents_prefix), 1);
     EXPECT_TRUE(f.state().intent_sweep_cursor.empty());
-    EXPECT_EQ(f.metric("orphan_sweep", "orphan_manifest_sweep_page_listed"), 0);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_manifest_page_listed), 0);
     expectSameSchedule(f.state(), before);
 }
 
@@ -258,17 +263,17 @@ TEST(CASOrphanManifestSweepScheduleGc, FutureCompletionRecoversOnOrdinaryFold)
         f.now = now;
         ASSERT_TRUE(f.run().deferred);
         ASSERT_FALSE(f.run().deferred);
-        EXPECT_EQ(f.metric("defer_decision", "orphan_manifest_sweep_waiting_for_clock"), 1);
+        EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::is_orphan_sweep_waiting_for_clock), 1);
         EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 0);
         expectSameSchedule(f.state(), state);
     }
 
     f.now = 1000;
     ASSERT_TRUE(f.run().deferred);
-    EXPECT_EQ(f.metric("defer_decision", "run_orphan_manifest_sweep"), 1);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::is_orphan_sweep_due), 1);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 0);
     ASSERT_FALSE(f.run().deferred);
-    EXPECT_EQ(f.metric("defer_decision", "orphan_manifest_sweep_waiting_for_clock"), 0);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::is_orphan_sweep_waiting_for_clock), 0);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 1);
     EXPECT_EQ(f.state().orphan_manifest_sweep_completed_at_ms, f.now);
 }
@@ -279,7 +284,7 @@ TEST(CASOrphanManifestSweepScheduleGc, ZeroIntervalRestoresCadence)
     ASSERT_TRUE(f.run().acquired_lease);
     ASSERT_TRUE(f.run().acquired_lease);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 2);
-    EXPECT_EQ(f.metric("orphan_sweep", "orphan_manifest_sweep_page_listed"), 1);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_manifest_page_listed), 1);
 }
 
 TEST(CASOrphanManifestSweepScheduleGc, ReenablingListBudgetResumesFromSavedCursor)
@@ -304,6 +309,8 @@ TEST(CASOrphanManifestSweepScheduleGc, ReenablingListBudgetResumesFromSavedCurso
     ASSERT_FALSE(paused.deferred);
     expectSameSchedule(f.state(), first_page);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 0);
+    EXPECT_GE(f.backend->listCount(f.store->layout().namespaceStreamRootPrefix()), 1)
+        << "the round's own enumeration of the ref streams does not depend on the sweep's budget";
 
     f.config.manifest_sweep_list_budget_keys = 1;
     f.reopenPool();
@@ -546,7 +553,7 @@ TEST(CASOrphanManifestSweepScheduleGc, RebuildMakesNextSweepDue)
     ScheduleFixture f;
     ASSERT_TRUE(f.run().acquired_lease);
     ASSERT_NE(f.state().orphan_manifest_sweep_completed_at_ms, 0);
-    ASSERT_TRUE(f.gc->rebuildBaseline(true).performed);
+    ASSERT_TRUE(f.gc->runRebuildRound(true, {}, nullptr, {}).performed);
     const auto state = f.state();
     EXPECT_TRUE(state.manifest_sweep_cursor.empty());
     EXPECT_EQ(state.orphan_manifest_sweep_completed_at_ms, 0);
@@ -572,7 +579,7 @@ TEST(CASOrphanManifestSweepScheduleGc, ListOnlyCanCompleteTraversal)
     f.reopenPool();
     ASSERT_TRUE(f.run().acquired_lease);
     EXPECT_EQ(f.state().orphan_manifest_sweep_completed_at_ms, 1000);
-    EXPECT_EQ(f.metric("orphan_sweep", "orphan_manifest_sweep_page_listed"), 1);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_manifest_page_listed), 1);
 }
 
 TEST(CASOrphanManifestSweepScheduleGc, SuppressedSweepUsesBoundedDeferral)
@@ -793,7 +800,7 @@ TEST(CASOrphanManifestSweepScheduleGc, ChangedRefsTriggerFoldAfterSweepFailure)
     const auto changed = f.run();
     ASSERT_TRUE(changed.acquired_lease);
     EXPECT_FALSE(changed.deferred);
-    EXPECT_EQ(f.metric("defer_decision", "changed_shards"), 1);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::namespaces_changed), 1);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 1);
 }
 
@@ -835,7 +842,8 @@ TEST(CASOrphanManifestSweepScheduleGc, CorruptCheckpointLimitsFoldReads)
     const auto suppressed = f.run();
     ASSERT_TRUE(suppressed.acquired_lease);
     ASSERT_FALSE(suppressed.deferred);
-    EXPECT_EQ(f.metric("orphan_sweep", "suppressed"), 1);
+    EXPECT_TRUE(suppressed.deletion_suppressed);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 1);
     const auto held = f.state();
     expectSameSchedule(held, completed);
 
@@ -856,7 +864,8 @@ TEST(CASOrphanManifestSweepScheduleGc, CorruptCheckpointLimitsFoldReads)
     ASSERT_FALSE(retry.deferred);
     EXPECT_GT(f.backend->getCount(checkpoint_key), 0);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 0);
-    EXPECT_EQ(f.metric("orphan_sweep", "suppressed"), 1);
+    EXPECT_TRUE(retry.deletion_suppressed);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 1);
     expectSameSchedule(f.state(), completed);
 }
 
@@ -879,8 +888,10 @@ TEST(CASOrphanManifestSweepScheduleGc, RepairedCheckpointResumesSweepAtBoundedFo
     f.now = 3601000;
     for (size_t tick = 0; tick < 2; ++tick)
         ASSERT_TRUE(f.run().deferred);
-    ASSERT_TRUE(f.run().acquired_lease);
-    ASSERT_EQ(f.metric("orphan_sweep", "suppressed"), 1);
+    const auto corrupted_round = f.run();
+    ASSERT_TRUE(corrupted_round.acquired_lease);
+    ASSERT_TRUE(corrupted_round.deletion_suppressed);
+    ASSERT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 1);
     const auto corrupted = (*op).read(checkpoint_key, Retry::once());
     ASSERT_TRUE(corrupted.has_value());
     orThrow((*op).replace(checkpoint_key, checkpoint->bytes, corrupted->etag, Retry::once()), "test restore checkpoint");
@@ -891,7 +902,8 @@ TEST(CASOrphanManifestSweepScheduleGc, RepairedCheckpointResumesSweepAtBoundedFo
     const auto recovered = f.run();
     ASSERT_TRUE(recovered.acquired_lease);
     EXPECT_FALSE(recovered.deferred);
-    EXPECT_EQ(f.metric("orphan_sweep", "suppressed"), 0);
+    EXPECT_FALSE(recovered.deletion_suppressed);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 0);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 1);
     EXPECT_EQ(f.state().orphan_manifest_sweep_completed_at_ms, 3601000);
 }
@@ -909,6 +921,46 @@ TEST(CASOrphanManifestSweepScheduleGc, ChangedRefsTriggerFoldAfterSweepSuppressi
     const auto changed = f.run();
     ASSERT_TRUE(changed.acquired_lease);
     EXPECT_FALSE(changed.deferred);
-    EXPECT_EQ(f.metric("defer_decision", "changed_shards"), 1);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::PlanFold), GcKey::namespaces_changed), 1);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 1);
+}
+
+TEST(CASObjectEvents, GCDeletedOrphanManifest)
+{
+    ScheduleFixture f;
+    const RootNamespace ns{"orphan/table"};
+    const ManifestRef ref{1, 1, 1};
+    writeManifestRaw(*f.backend, f.store->layout(), ns, ref, {});
+    setWatermarkMinActive(*f.backend, f.store->layout(), "orphan", 1, 2);
+    const uint64_t before = ProfileEvents::global_counters[ProfileEvents::CASManifestsDeleted];
+
+    ASSERT_TRUE(f.run().acquired_lease);
+
+    OperationForTest op(*f.backend);
+    ASSERT_FALSE((*op).read(f.store->layout().manifestKey(ManifestId{ns, ref}), Retry::once()).has_value());
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestsDeleted] - before, 1u);
+}
+
+/// The orphan disappears after the fold read it and before the sweep's `HEAD`: GC sends no delete, so nothing counts.
+TEST(CASObjectEvents, GCAbsentOrphanIsNotCounted)
+{
+    ScheduleFixture f;
+    const RootNamespace ns{"orphan/table"};
+    const ManifestRef ref{1, 1, 1};
+    const String key = f.store->layout().manifestKey(ManifestId{ns, ref});
+    writeManifestRaw(*f.backend, f.store->layout(), ns, ref, {});
+    setWatermarkMinActive(*f.backend, f.store->layout(), "orphan", 1, 2);
+    bool fired = false;
+    f.backend->before_round_commit = [&]
+    {
+        fired = true;
+        OperationForTest op(*f.backend);
+        ASSERT_EQ((*op).remove(key, (*op).head(key, Retry::once())->etag, Retry::once()), Removal::Removed);
+    };
+    const uint64_t before = ProfileEvents::global_counters[ProfileEvents::CASManifestsDeleted];
+
+    ASSERT_TRUE(f.run().acquired_lease);
+
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestsDeleted] - before, 0u);
 }

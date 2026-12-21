@@ -15,6 +15,8 @@
 #include <Disks/DiskCommitTransactionOptions.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadHelpers.h>
+#include <Common/CurrentThread.h>
+#include <Common/ProfileEvents.h>
 #include <Common/SipHash.h>
 #include <base/hex.h>
 
@@ -25,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -42,6 +45,11 @@
 namespace DB::ContentAddressedSetting
 {
     extern const ContentAddressedSettingsString staging_backend;
+}
+
+namespace ProfileEvents
+{
+    extern const Event CASInlineWriteMemoryBudgetSpills;
 }
 
 namespace DB::ErrorCodes
@@ -905,6 +913,45 @@ TEST(CASS3Staging, OversizedInlineCandidateKeepsLocalStaging)
     EXPECT_FALSE(storage->tryGetInManifestBytes(path).has_value());
 }
 
+TEST(CASS3Staging, InlineCandidateSpillsToLocalScratchWhenTransactionMemoryIsFull)
+{
+    auto objects = makeFakeNativeCopyStorage(/*native_only_copy_supported=*/true);
+    auto storage = makeS3StagingMetadataStorageForTest(objects, "mountInlineMemorySpill");
+    storage->startup();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const String directory = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/";
+    const String bytes(600 * 1024, 'd');
+
+    std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> writers;
+    for (size_t i = 0; i < 32; ++i)
+    {
+        auto writer = ca_tx.writeFile(directory + std::to_string(i) + ".idx", 65536, DB::WriteMode::Rewrite, {});
+        writer->write(bytes.data(), bytes.size());
+        writers.push_back(std::move(writer));
+    }
+    const auto path = directory + "dict.dct.idx";
+    const auto & events = DB::CurrentThread::getProfileEvents();
+    const auto spills_before = events[ProfileEvents::CASInlineWriteMemoryBudgetSpills];
+    writeThroughS3Transaction(ca_tx, path, bytes);
+    EXPECT_EQ(events[ProfileEvents::CASInlineWriteMemoryBudgetSpills] - spills_before, 1u);
+    for (auto & writer : writers)
+        writer->cancel();
+
+    /// Only the finalized dictionary can still own a staging file.
+    const auto & scratch = storage->scratchPath();
+    ASSERT_TRUE(std::filesystem::is_directory(scratch));
+    ASSERT_EQ(std::ranges::distance(std::filesystem::directory_iterator(scratch)), 1);
+    EXPECT_EQ(std::filesystem::file_size(std::filesystem::directory_iterator(scratch)->path()), bytes.size());
+    DB::RelativePathsWithMetadata staged;
+    objects->listObjects(storage->stagingKeyPrefix(), staged, /*max_keys=*/0);
+    EXPECT_TRUE(staged.empty());
+
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_TRUE(storage->tryGetInManifestBytes(path) == bytes);
+    EXPECT_TRUE(std::filesystem::is_empty(scratch));
+}
+
 /// An aborted transaction deletes its own S3 staging object instead of leaving it for the next mount.
 TEST(CASS3Staging, AbortDeletesS3Staging)
 {
@@ -1179,6 +1226,45 @@ TEST(CASS3Staging, ListPageOverANonPagingStoreStillReportsMoreKeys)
     EXPECT_TRUE(rest.next_cursor.empty());
 }
 
+TEST(CASS3Staging, OpenBlobReaderKeepsStagingObjectThroughCommitOrAbort)
+{
+    for (bool commit : {false, true})
+    {
+        SCOPED_TRACE(commit);
+        auto objects = makeFakeGenerationObjectStorageForTest();
+        objects->content_derived_etags = true;
+        auto storage = makeS3StagingMetadataStorageForTest(objects, "mountReaderLifetime");
+        storage->startup();
+        auto tx = storage->createTransaction();
+        const String path = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin";
+        String bytes(64 * 1024, 'a');
+        bytes.back() = 'z';
+        writeThroughS3Transaction(dynamic_cast<DB::ContentAddressedTransaction &>(*tx), path, bytes);
+
+        DB::RelativePathsWithMetadata staged;
+        objects->listObjects(storage->stagingKeyPrefix(), staged, /*max_keys=*/0);
+        ASSERT_EQ(staged.size(), 1u);
+        const DB::StoredObject key(staged.front()->relative_path);
+        auto reader = tx->tryReadFileInFlight(path, DB::ReadSettings{}, {});
+        ASSERT_NE(reader, nullptr);
+        char byte;
+        reader->readStrict(&byte, 1);
+        EXPECT_EQ(byte, 'a');
+        if (commit)
+            tx->commit(DB::NoCommitOptions{});
+        tx.reset();
+
+        EXPECT_EQ(objects->copiesByDestination().size(), commit ? 1u : 0u);
+        /// The in-memory reader retains a copy. A later S3 range GET also needs the staging key to exist.
+        ASSERT_TRUE(objects->exists(key));
+        reader->seek(bytes.size() - 1, SEEK_SET);
+        reader->readStrict(&byte, 1);
+        EXPECT_EQ(byte, 'z');
+        reader.reset();
+        EXPECT_FALSE(objects->exists(key));
+    }
+}
+
 TEST(CASS3Staging, GenerationBackendMayUseNativeOnlyCopy)
 {
     auto object_storage = makeFakeGenerationObjectStorageForTest();
@@ -1195,6 +1281,90 @@ TEST(CASS3Staging, GenerationBackendMayUseNativeOnlyCopy)
     DB::RelativePathsWithMetadata staged;
     object_storage->listObjects(metadata_storage->stagingKeyPrefix(), staged, /*max_keys=*/0);
     EXPECT_EQ(staged.size(), 1u);
+}
+
+namespace
+{
+
+void checkMixedBlobUpload(const String & inline_bytes, const String & staged_bytes)
+{
+    auto objects = makeFakeGenerationObjectStorageForTest();
+    auto storage = makeS3StagingMetadataStorageForTest(objects, "mixedUploads");
+    storage->startup();
+
+    const String uuid = "a11a11a1-1111-4111-8111-111111111111";
+    const String table = "a11/" + uuid + "/";
+    const String source = table + "all_1_1_0/source.idx";
+    const String ref = "all_2_2_0";
+    const String destination = table + ref + "/";
+    {
+        auto setup = storage->createTransaction();
+        auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*setup);
+        writeThroughS3Transaction(ca_tx, source, inline_bytes);
+        /// Unchanged inline entries in the destination leave no room for the hardlink added below.
+        const String filler(DB::Cas::kMaxManifestInlineEntryBytes, 'x');
+        for (size_t n = 0; n < DB::Cas::kMaxManifestInlineBytesTotal / filler.size(); ++n)
+            writeThroughS3Transaction(ca_tx, destination + std::to_string(n) + ".idx", filler);
+        setup->commit(DB::NoCommitOptions{});
+    }
+    ASSERT_EQ(storage->tryGetInManifestBytes(source), inline_bytes);
+
+    const auto pool = storage->store();
+    const auto inline_ref = DB::Cas::poolContentHash(pool->writeAlgo(), inline_bytes);
+    const auto staged_ref = DB::Cas::poolContentHash(pool->writeAlgo(), staged_bytes);
+    const auto inline_key = pool->layout().blobKey(inline_ref);
+    const auto staged_key = pool->layout().blobKey(staged_ref);
+
+    auto tx = storage->createTransaction();
+    tx->createHardLink(source, destination + "linked.idx");
+    writeThroughS3Transaction(dynamic_cast<DB::ContentAddressedTransaction &>(*tx), destination + "data.bin", staged_bytes);
+    DB::RelativePathsWithMetadata staged;
+    objects->listObjects(storage->stagingKeyPrefix(), staged, /*max_keys=*/0);
+    ASSERT_EQ(staged.size(), 1u);
+    ASSERT_FALSE(objects->exists(DB::StoredObject(inline_key)));
+    ASSERT_FALSE(objects->exists(DB::StoredObject(staged_key)));
+    tx->commit(DB::NoCommitOptions{});
+
+    const auto resolved = pool->resolveRef(storage->liveNamespace(uuid), ref);
+    ASSERT_TRUE(resolved);
+    const auto manifest = pool->readManifest(resolved->manifest_id);
+    const auto expect_blob = [&](const String & name, const DB::Cas::BlobRef & expected_ref, const String & expected_bytes)
+    {
+        const auto * entry = DB::Cas::findEntry(manifest.entries, name);
+        ASSERT_NE(entry, nullptr) << name;
+        ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob) << name;
+        EXPECT_EQ(entry->ref, expected_ref) << name;
+        auto reader = storage->readBlobPayload(pool->locate(*entry), destination + name, {});
+        String bytes;
+        DB::readStringUntilEOF(bytes, *reader);
+        EXPECT_EQ(bytes, expected_bytes) << name;
+    };
+    expect_blob("linked.idx", inline_ref, inline_bytes);
+    expect_blob("data.bin", staged_ref, staged_bytes);
+
+    /// Count both writes and copies to the final blob keys. Either source can supply a shared blob.
+    size_t publications = 0;
+    for (const auto & record : objects->records())
+    {
+        if (record->key != inline_key && record->key != staged_key)
+            continue;
+        ++publications;
+        if (inline_bytes != staged_bytes)
+            EXPECT_EQ(record->copy, record->key == staged_key) << record->key;
+    }
+    EXPECT_EQ(publications, inline_bytes == staged_bytes ? 1u : 2u);
+}
+
+}
+
+TEST(CASS3Staging, PublishesConvertedInlineAndS3StagedBlobsTogether)
+{
+    checkMixedBlobUpload("inline source", "staged source");
+}
+
+TEST(CASS3Staging, PublishesSharedBlobOnceForConvertedInlineAndS3StagedSources)
+{
+    checkMixedBlobUpload("shared source", "shared source");
 }
 
 /// Native prefix: keys pass through unchanged on both sides, so a `physicalKey` that started adding a

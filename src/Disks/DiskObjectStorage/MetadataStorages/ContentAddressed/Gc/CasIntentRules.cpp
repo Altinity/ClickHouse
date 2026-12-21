@@ -159,4 +159,12 @@ IntentDecision decideIntentStep(const IntentRuleInput & input)
     return {.step = IntentStep::Carry};
 }
 
+std::optional<IntentDecision> decideFreshTransition(const BlobHead & head, IntentRuleInput input)
+{
+    if (head.undecodable)
+        return std::nullopt;
+    input.head = classifyDecisionHead(head.meta);
+    return decideIntentStep(input);
+}
+
 }

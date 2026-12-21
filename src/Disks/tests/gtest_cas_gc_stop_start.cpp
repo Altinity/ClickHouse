@@ -142,16 +142,16 @@ public:
         const bool ok = cv.wait_for(lock, timeout, [&]
         {
             for (size_t i = from; i < records.size(); ++i)
-                if (records[i].event_type == GcRoundLogRecord::EventType::Finish
-                    && records[i].outcome == GcRoundLogRecord::Outcome::Success)
+                if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish
+                    && records[i].status == GcRoundLogRecord::Status::Ok)
                     return true;
             return false;
         });
         if (!ok)
             return std::nullopt;
         for (size_t i = from; i < records.size(); ++i)
-            if (records[i].event_type == GcRoundLogRecord::EventType::Finish
-                && records[i].outcome == GcRoundLogRecord::Outcome::Success)
+            if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish
+                && records[i].status == GcRoundLogRecord::Status::Ok)
                 return records[i];
         return std::nullopt;
     }

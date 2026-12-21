@@ -2394,3 +2394,154 @@ TEST(CASRefWriterChunkedFlush, KilledCarvedFollowerWaitsForActualResult)
         EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [&](const RefLogTxn & txn) { return txn.txn_id == rl.id; }), 1);
     }
 }
+
+namespace
+{
+
+/// Loses the response of the next `fault_count` ref-log creates before they land.
+class LostLogCreateBackend final : public InMemoryBackend
+{
+public:
+    using InMemoryBackend::write;
+
+    std::atomic<int> fault_count{0};
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value,
+                                             TransportAccess & access) override
+    {
+        if (!expected_value && key.find("/_log/") != String::npos)
+        {
+            int remaining = fault_count.load();
+            while (remaining > 0 && !fault_count.compare_exchange_weak(remaining, remaining - 1))
+            {
+            }
+            if (remaining > 0)
+                throw Poco::TimeoutException("LostLogCreateBackend: response lost");
+        }
+        return InMemoryBackend::write(key, bytes, expected_value, access);
+    }
+};
+
+struct CountedAppend
+{
+    RefTxnId id{};
+    uint32_t attempts = 0;
+    std::exception_ptr err;
+};
+
+AppendCaller launchCountedAppend(
+    const PoolPtr & store, const RootNamespace & ns, const String & ref, std::shared_ptr<CountedAppend> out)
+{
+    auto prom = std::make_shared<std::promise<AppendResult>>();
+    std::future<AppendResult> fut = prom->get_future();
+    std::thread t([store, ns, ref, out, prom]
+    {
+        try
+        {
+            out->attempts = 77;
+            out->id = store->appendRefOps(
+                ns, MutationScope::ref(ref),
+                [ref](const RefTableState & state) -> std::vector<RefOp>
+                {
+                    const auto it = state.getCommitted().find(ref);
+                    if (it == state.getCommitted().end())
+                        return {};
+                    return {makeSetPublishedAtOp(ref, it->second.manifest_ref, 1234)};
+                },
+                RootMutationOrigin::Writer, RootMutationKind::UpdateRefPublishedAt, /*skip_stale_precommit_sweep=*/false,
+                &out->attempts);
+        }
+        catch (...)
+        {
+            out->err = std::current_exception();
+        }
+        prom->set_value(AppendResult{});
+    });
+    return AppendCaller{std::move(t), std::move(fut)};
+}
+
+struct LostCreateFixture
+{
+    std::shared_ptr<LostLogCreateBackend> backend = std::make_shared<LostLogCreateBackend>();
+    PoolPtr store;
+    RootNamespace ns{"srv1/chunked_attempts"};
+
+    LostCreateFixture()
+    {
+        store = openPool(backend);
+        store->mountRequests().setSleepFnForTest([](uint64_t) {});
+        publishEmptyPart(store, ns, "a");
+        publishEmptyPart(store, ns, "b");
+    }
+};
+
+}
+
+/// Appends that share one ref-log object report one count, and the lost first create shows in it.
+TEST(CASRefLedger, CoBatchedAppendsReportOneCount)
+{
+    LostCreateFixture fx;
+    auto sync = std::make_shared<CaseSync>();
+    armPreCarveBlock(fx.store, fx.ns, sync, 2);
+    fx.backend->fault_count = 1;
+
+    auto first = std::make_shared<CountedAppend>();
+    auto second = std::make_shared<CountedAppend>();
+    AppendCaller leader = launchCountedAppend(fx.store, fx.ns, "a", first);
+    waitEntered(sync);
+    AppendCaller follower = launchCountedAppend(fx.store, fx.ns, "b", second);
+    ASSERT_TRUE(waitPendingAtLeast(fx.store, fx.ns, 2));
+    sync->cv.notify_all();
+    ASSERT_EQ(leader.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    ASSERT_EQ(follower.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    leader.t.join();
+    follower.t.join();
+    fx.store->setRefPreCarveHookForTest(nullptr);
+
+    ASSERT_TRUE(first->err == nullptr);
+    ASSERT_TRUE(second->err == nullptr);
+    EXPECT_EQ(first->id, second->id) << "one flush, one ref-log object";
+    EXPECT_EQ(first->attempts, 2u);
+    EXPECT_EQ(second->attempts, 2u);
+}
+
+/// Whatever interleaving the two callers get, callers that returned one transaction id report one count, and the
+/// transaction whose create was lost reports more than one attempt.
+TEST(CASRefLedger, ConcurrentAppendsWithALostCreateAgreePerTransaction)
+{
+    for (int round = 0; round < 10; ++round)
+    {
+        SCOPED_TRACE(round);
+        LostCreateFixture fx;
+        fx.backend->fault_count = 1;
+        auto first = std::make_shared<CountedAppend>();
+        auto second = std::make_shared<CountedAppend>();
+        AppendCaller a = launchCountedAppend(fx.store, fx.ns, "a", first);
+        AppendCaller b = launchCountedAppend(fx.store, fx.ns, "b", second);
+        ASSERT_EQ(a.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        ASSERT_EQ(b.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        a.t.join();
+        b.t.join();
+
+        ASSERT_TRUE(first->err == nullptr);
+        ASSERT_TRUE(second->err == nullptr);
+        EXPECT_GE(first->attempts, 1u);
+        EXPECT_GE(second->attempts, 1u);
+        if (first->id == second->id)
+            EXPECT_EQ(first->attempts, second->attempts);
+        const CountedAppend & earlier = first->id < second->id ? *first : *second;
+        EXPECT_GE(earlier.attempts, 2u) << "the first create after arming is the lost one";
+    }
+}
+
+/// An append whose builder returns no operations sends nothing, and overwrites any value the caller left in the output.
+TEST(CASRefLedger, NoOpAppendReportsZeroAttempts)
+{
+    LostCreateFixture fx;
+    uint32_t attempts = 77;
+    (void)fx.store->appendRefOps(
+        fx.ns, MutationScope::ref("a"), [](const RefTableState &) { return std::vector<RefOp>{}; },
+        RootMutationOrigin::Writer, RootMutationKind::Publish, /*skip_stale_precommit_sweep=*/false, &attempts);
+    EXPECT_EQ(attempts, 0u);
+}

@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasManifestEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasOrphanManifestSweepSchedule.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
@@ -23,6 +24,7 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/Stopwatch.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/threadPoolCallbackRunner.h>
@@ -31,13 +33,18 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <condition_variable>
 #include <deque>
 #include <exception>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <numeric>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <span>
+#include <tuple>
 #include <variant>
 
 namespace CurrentMetrics
@@ -49,41 +56,21 @@ namespace CurrentMetrics
 
 namespace ProfileEvents
 {
-    extern const Event CASGCClampSuppressedPasses;
-    extern const Event CASGCDeadPrecommitSkipped;
-    extern const Event CASGCRetiredCondemned;
-    extern const Event CASGCRetiredSpared;
-    extern const Event CASGCRetiredIntentConfirmed;
-    extern const Event CASGCRetiredBodyDeleted;
+    extern const Event CASBlobsDeleted;
+    extern const Event CASBlobsDeletedBytes;
+    extern const Event CASManifestsDeleted;
+    extern const Event CASGCFoldsSuppressed;
     extern const Event CASGCRetiredBodyDeleteFailed;
-    extern const Event CASGCRetiredGraduated;
-    extern const Event CASGCRetiredRedeleted;
-    extern const Event CASGCRetiredRedeleteFailed;
-    extern const Event CASGCRetireReplaced;
-    extern const Event CASGCHeartbeatFenceOuts;
-    extern const Event CASGCIntentCreated;
-    extern const Event CASGCIntentConfirmedExisting;
-    extern const Event CASGCIntentUnconfirmedCarry;
-    extern const Event CASGCIntentDeleted;
-    extern const Event CASGCIntentDeletedOnSpare;
+    extern const Event CASMountsFencedByGC;
+    extern const Event CASGCIntentCreatesUnconfirmed;
     extern const Event CASGCUndecodableBlobBody;
-    extern const Event CASGCEnumerationPages;
-    extern const Event CASGCRefWalkPlansBuilt;
-    extern const Event CASGCUnmatchedAdoptedParentLives;
     extern const Event CASGCStuckRemovals;
     extern const Event CASGCNamespaceCleanupLeaks;
-    extern const Event CASGCRebuildVirginByEnumeration;
     extern const Event CASGCUnappliedFoldedTransactions;
-    extern const Event CASRefGlobalListPages;
-    extern const Event CASRefLogBodyGets;
-    extern const Event CASRefManifestBodyFoldGets;
-    extern const Event CASRefEmittedEdges;
-    extern const Event CASRefCleanupObjectsDeleted;
-    extern const Event CASRefCleanupObjectsPlanned;
-    extern const Event CASRefCleanupNamespacesSkipped;
-    extern const Event CASRefCleanupStoppedLeaseMoved;
+    extern const Event CASGCReadAheadHits;
+    extern const Event CASGCReadAheadMisses;
+    extern const Event CASGCReadAheadWasted;
     extern const Event CASRefCleanupStoppedAuthorityUnverified;
-    extern const Event CASRefCleanupChunksUnderCatalogChange;
 }
 
 namespace DB
@@ -93,8 +80,9 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_SCHEDULE_TASK;
+    extern const int CAS_DELETE_MARKER;
     extern const int CORRUPTED_DATA;
-    extern const int INVALID_STATE;
+    extern const int LIMIT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
     extern const int LOGICAL_ERROR;
     extern const int NETWORK_ERROR;
@@ -111,31 +99,22 @@ namespace
 /// Soft limit on the namespace janitor's phase: no page starts after it, the page in progress finishes.
 constexpr uint64_t kJanitorBudgetMs = 20'000;
 
-enum class RetiredCount : uint8_t
+/// Once per family per round, so the events equal the sums of the per-family phase metrics.
+void incrementReadAheadEvents(const ReadFamilyStats & stats)
 {
-    IntentConfirmed,
-    BodyDeleted,
-    BodyDeleteFailed,
-};
+    ProfileEvents::increment(ProfileEvents::CASGCReadAheadHits, stats.takes - stats.unhinted);
+    ProfileEvents::increment(ProfileEvents::CASGCReadAheadMisses, stats.unhinted);
+    ProfileEvents::increment(ProfileEvents::CASGCReadAheadWasted, stats.issued - stats.takes);
+}
 
-/// Each of these counters keeps its released name beside it, for the dashboards and tests that read that name.
-void countRetired(RetiredCount count)
+/// `issued` and `takes` also count the reads nobody hinted, which were read inline rather than ahead.
+void recordReadFamily(GcPhaseTimer & timer, const ReadFamilyKeys & keys, const ReadFamilyStats & stats)
 {
-    switch (count)
-    {
-        case RetiredCount::IntentConfirmed:
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredIntentConfirmed);
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredGraduated);
-            return;
-        case RetiredCount::BodyDeleted:
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleted);
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredRedeleted);
-            return;
-        case RetiredCount::BodyDeleteFailed:
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed);
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredRedeleteFailed);
-            return;
-    }
+    timer.metric(keys.reads_ahead, stats.issued - stats.unhinted);
+    timer.metric(keys.reads_ahead_used, stats.takes - stats.unhinted);
+    timer.metric(keys.reads_inline, stats.unhinted);
+    timer.metric(keys.wait_microseconds, stats.wait_ns / 1000);
+    incrementReadAheadEvents(stats);
 }
 
 GcState decodeGenerationFourGcState(std::string_view bytes)
@@ -143,6 +122,14 @@ GcState decodeGenerationFourGcState(std::string_view bytes)
     GcState state = decodeGcState(bytes);
     requireGenerationFourGcState(state);
     return state;
+}
+
+/// Whether a `LIST` of `gc/gen/` shows any key: one page of at most one key.
+bool gcGenerationsListed(CasOperation & op, const Layout & layout)
+{
+    const String first_generation = layout.gcGenPrefix(0);
+    const String top = first_generation.substr(0, first_generation.size() - 2);
+    return !op.list(top, /*cursor=*/{}, /*limit=*/1, Retry::standard()).keys.empty();
 }
 
 /// What one janitor delete job did with its chunk.
@@ -193,13 +180,6 @@ void removeChunkWriteOnceCountingKeys(CasOperation & op, const std::vector<Write
     }
 }
 
-/// The `on_page_fetched` hook GC passes to every `forEachListedKey`/`recoverRefTable`
-/// call it owns (never passed by fsck/offline-repair callers of those shared helpers) -- one increment
-/// per physical LIST page, never per listed key.
-void onGcEnumerationPage()
-{
-    ProfileEvents::increment(ProfileEvents::CASGCEnumerationPages);
-}
 
 /// Defined below; forward-declared so the post-CAS hand-off delete in `runRegularRound` can
 /// reach the same wholesale LIST-delete helper the retention prune uses.
@@ -213,16 +193,28 @@ String renderIncarnation(const PersistedEtag & token)
     return token.dialect + ":" + token.value;
 }
 
-/// The label one removal carries into the event log and the outcomes audit rows.
-std::string_view removalName(Removal removal)
+/// The attempt and the incarnation of a row about one retired blob entry.
+void describeRetiredBlob(CasEvent & e, const GcEventRound & event_round, const RetiredEntry & entry)
 {
-    switch (removal)
-    {
-        case Removal::Removed:  return "deleted";
-        case Removal::Gone:     return "absent";
-        case Removal::Mismatch: return "replaced";
-    }
-    UNREACHABLE();
+    event_round.stamp(e);
+    e.blob_hash = blobIdOf(entry.ref);
+    e.object_version = renderIncarnation(entry.token);
+}
+
+/// The `attempts` of a hold row at `position`: 1 on its first round, and two more than the carried retry count
+/// while the hold stays at the same position, because that count is raised only after this round's row.
+UInt64 holdAttempts(const std::optional<RefHold> & carried_hold, const RefTxnId & position)
+{
+    if (carried_hold && carried_hold->offending_position == position)
+        return UInt64{carried_hold->retry_count} + 2;
+    return 1;
+}
+
+/// The cursor a held namespace's walk reached, for the `error` of its hold row: `ref_log_id` holds the offending
+/// position there.
+String resolvedThroughText(const RefTxnId & resolved_through)
+{
+    return "resolved through " + (resolved_through == RefTxnId{} ? String("none") : renderRefTxnId(resolved_through));
 }
 
 }
@@ -299,7 +291,6 @@ std::optional<String> stuckRemovalWarning(
 
 RefPlan buildRefWalkPlan(RoundInput && round_input)
 {
-    ProfileEvents::increment(ProfileEvents::CASGCRefWalkPlansBuilt);
     RefPlan plan{std::move(round_input.ref_scan), std::move(round_input.catalog_cut)};
     const CasRefCatalog::Snapshot & catalog_cut = plan.catalog_cut;
     const RefScanSummary & ref_scan = plan.ref_scan;
@@ -328,11 +319,9 @@ RefPlan buildRefWalkPlan(RoundInput && round_input)
             /// longer names. There is nothing to attach it to and nothing for anyone to do, so this
             /// is counted, not narrated -- a per-drop log line would be pure noise, and it could not
             /// discriminate the expected case from an illegitimately vanished row anyway: this site
-            /// sees only the absence, never the evidence. The signal lives in
-            /// `CASGCUnmatchedAdoptedParentLives` and in the round's own
-            /// `walk_plan_dropped_parent_rows` phase metric; proving that a row disappeared WITHOUT a
+            /// sees only the absence, never the evidence. The signal lives in the round's own
+            /// `parent_namespaces_dropped` phase metric; proving that a row disappeared WITHOUT a
             /// completed removal belongs to fsck, which can compare against the removal evidence.
-            ProfileEvents::increment(ProfileEvents::CASGCUnmatchedAdoptedParentLives);
             ++plan.dropped_parent_rows;
             continue;
         }
@@ -457,17 +446,17 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     /// production (no test seam in play) is unaffected.
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
-    /// The GC I/O pool (read-ahead, the `pending_deletes` fan-out and the namespace janitor's batch deletes),
-    /// built here (ctor body), not in a member-initializer, so it can read `store->poolConfig()` after the null
-    /// check above.
-    /// The queue is UNBOUNDED because the hinting sites throttle themselves against
-    /// `GcReadAhead::window`; a bounded queue would only move the throttle into
-    /// `scheduleOrThrowOnError`, blocking the round thread instead of the hint loop that already knows
-    /// how much it wants in flight.
+    mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
+    blob_chunk_size = BlobChunkSize(
+        store->poolConfig().gc_blob_delete_initial_chunk_keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
+    /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `DeleteScheduledBlobs`
+    /// fan-out and the namespace janitor's batch deletes), built here (ctor body), not in a member-initializer, so
+    /// it can read `store->poolConfig()` after the null check above.
+    /// The queue is unbounded. The fold's hint sites and jobs bound themselves by `GcReadAhead::window` and
+    /// `FoldJobs::window`; `redeleteBlobs` and the janitor enqueue their whole batch.
     const size_t io_concurrency = std::max<size_t>(1, store->poolConfig().gc_io_concurrency);
-    /// Keep `shutdown_on_exception` false: every task on this pool (read-ahead, re-delete, janitor delete) is submitted
-    /// through a callback runner that stores its exception in the task's future, and no caller invokes
-    /// `wait` on this pool.
+    /// Keep `shutdown_on_exception` false: every task on this pool stores its exception in a promise or in its callback
+    /// runner's future, and no caller invokes `wait` on this pool.
     io_pool = std::make_unique<ThreadPool>(
         CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
         /*max_threads*/ io_concurrency, /*max_free_threads*/ io_concurrency, /*queue_size*/ 0,
@@ -478,8 +467,9 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
 void Gc::runNamespaceJanitor(
     const GcState & leased_state, bool suppress_destructive, uint64_t cleanup_evidence_rows)
 {
-    GcPhaseTimer t(phase_sink, "namespace_cleanup");
-    t.metric("evidence_rows", cleanup_evidence_rows);
+    GcPhaseTimer t(phase_hooks, GcPhase::DeleteRemovedNamespaceObjects);
+    t.metric(GcKey::namespaces_with_cleanup_evidence, cleanup_evidence_rows);
+    t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
     NamespaceJanitorResult janitor_result;
     bool budget_exhausted = false;
     try
@@ -504,6 +494,9 @@ void Gc::runNamespaceJanitor(
             janitor_result.deleted += page.deleted;
             janitor_result.leaked += page.leaked;
             janitor_result.delete_requests += page.delete_requests;
+            t.publish(janitor_result.pages, std::nullopt,
+                {{GcKey::removed_namespace_pages, janitor_result.pages}, {GcKey::removed_namespace_objects_listed, janitor_result.keys},
+                 {GcKey::removed_namespace_objects_deleted, janitor_result.deleted}, {GcKey::delete_requests, janitor_result.delete_requests}});
             for (const String & anomaly : page.anomalies)
                 LOG_WARNING(logger, "CAS namespace janitor: {}", anomaly);
             if (!page.more)
@@ -522,12 +515,12 @@ void Gc::runNamespaceJanitor(
     }
     if (janitor_result.leaked)
         ProfileEvents::increment(ProfileEvents::CASGCNamespaceCleanupLeaks, janitor_result.leaked);
-    t.metric("janitor_pages", janitor_result.pages);
-    t.metric("janitor_keys", janitor_result.keys);
-    t.metric("janitor_deleted", janitor_result.deleted);
-    t.metric("leaked", janitor_result.leaked);
-    t.metric("delete_requests", janitor_result.delete_requests);
-    t.metric("budget_exhausted", budget_exhausted ? 1 : 0);
+    t.metric(GcKey::removed_namespace_pages, janitor_result.pages);
+    t.metric(GcKey::removed_namespace_objects_listed, janitor_result.keys);
+    t.metric(GcKey::removed_namespace_objects_deleted, janitor_result.deleted);
+    t.metric(GcKey::removed_namespace_objects_leaked, janitor_result.leaked);
+    t.metric(GcKey::delete_requests, janitor_result.delete_requests);
+    t.metric(GcKey::is_time_budget_exhausted, budget_exhausted ? 1 : 0);
 }
 
 void Gc::removeWriteOnceOnIoPool(CasOperation & op, const std::vector<WriteOnceKey> & keys, NamespaceJanitorResult & out)
@@ -610,12 +603,18 @@ void Gc::removeWriteOnceOnIoPool(CasOperation & op, const std::vector<WriteOnceK
     }
 }
 
-uint64_t removeChunkWriteOnceOrOneByOne(CasOperation & op, const std::vector<WriteOnceKey> & chunk, const Retry & policy)
+namespace
+{
+/// `removeChunkWriteOnceOrOneByOne`, calling `on_keys_deleted`, when set, with the key count of each request that completed.
+uint64_t removeChunkReportingKeys(
+    CasOperation & op,
+    const std::vector<WriteOnceKey> & chunk,
+    const Retry & policy,
+    const std::function<void(size_t)> & on_keys_deleted)
 {
     try
     {
         op.removeManyWriteOnce(chunk, policy);
-        return 1;
     }
     catch (const Exception & e)
     {
@@ -623,24 +622,42 @@ uint64_t removeChunkWriteOnceOrOneByOne(CasOperation & op, const std::vector<Wri
         if (e.code() != ErrorCodes::NOT_IMPLEMENTED || isQueryStoredCause(std::current_exception()))
             throw;
         for (const WriteOnceKey & key : chunk)
+        {
             op.removeManyWriteOnce({key}, policy);
+            if (on_keys_deleted)
+                on_keys_deleted(1);
+        }
         /// +1: the failed bulk attempt above is itself a call this helper made.
         return 1 + chunk.size();
     }
+    if (on_keys_deleted)
+        on_keys_deleted(chunk.size());
+    return 1;
+}
+}
+
+uint64_t removeChunkWriteOnceOrOneByOne(CasOperation & op, const std::vector<WriteOnceKey> & chunk, const Retry & policy)
+{
+    return removeChunkReportingKeys(op, chunk, policy, {});
 }
 
 namespace
 {
 /// Deletes `cohort` as consecutive requests of at most `request_keys` keys; returns the call count.
+/// `on_keys_deleted`, when set, gets the key count of each request that completed.
 uint64_t removeCohortWriteOnce(
-    CasOperation & op, const std::vector<WriteOnceKey> & cohort, size_t request_keys, const Retry & policy)
+    CasOperation & op,
+    const std::vector<WriteOnceKey> & cohort,
+    size_t request_keys,
+    const Retry & policy,
+    const std::function<void(size_t)> & on_keys_deleted = {})
 {
     uint64_t calls = 0;
     for (size_t begin = 0; begin < cohort.size(); begin += request_keys)
     {
         const size_t end = std::min(cohort.size(), begin + request_keys);
         const std::vector<WriteOnceKey> request(cohort.begin() + begin, cohort.begin() + end);
-        calls += removeChunkWriteOnceOrOneByOne(op, request, policy);
+        calls += removeChunkReportingKeys(op, request, policy, on_keys_deleted);
     }
     return calls;
 }
@@ -653,7 +670,309 @@ size_t Gc::bulkDeleteChunkKeys() const
     return std::clamp<size_t>(std::min(configured, storage_limit), 1, kBulkDeleteMaxKeys);
 }
 
-void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)
+void BlobChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
+{
+    elapsed_us += std::min(elapsed, kMaxSampleUs);
+    keys += chunk_keys;
+}
+
+void BlobChunkSize::startWave(const size_t limit, const size_t workers, const size_t rows)
+{
+    wave_limit = std::max<size_t>(limit, 1);
+    wave_workers = std::max<size_t>(workers, 1);
+    wave_bound = std::min(wave_limit, std::max<size_t>(1, max_keys_in_flight / wave_workers));
+    wave_trials = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && rows >= trialAdmissionKeys();
+}
+
+size_t BlobChunkSize::current() const
+{
+    const size_t held = ceiling_keys ? std::min(keys, ceiling_keys) : keys;
+    return std::clamp<size_t>(held, 1, wave_bound);
+}
+
+size_t BlobChunkSize::largerTrialKeys() const
+{
+    return std::min(kBlobTrialStep * current(), wave_bound);
+}
+
+size_t BlobChunkSize::trialAdmissionKeys() const
+{
+    /// Four passes of every worker at the current size, then each tried size's samples.
+    return kBlobTrialSamples * (wave_workers * current() + largerTrialKeys() + 1);
+}
+
+void BlobChunkSize::startRoundIfDue(const size_t keys_left)
+{
+    if (trialRunning() || pause_left || !wave_trials || keys_left < trialAdmissionKeys())
+        return;
+    const size_t size = current();
+    const auto tried = [&](const size_t trial_keys) -> size_t
+    {
+        return trial_keys == size || (ceiling_keys && trial_keys > ceiling_keys) ? 0 : trial_keys;
+    };
+    const size_t larger_keys = tried(largerTrialKeys());
+    const size_t single_keys = tried(1);
+    if (!larger_keys && !single_keys)
+        return;
+    ++rounds;
+    larger = {};
+    larger.keys = larger_keys;
+    single = {};
+    single.keys = single_keys;
+    regular = {};
+    regular_answered = 0;
+}
+
+void BlobChunkSize::endRound()
+{
+    larger = {};
+    single = {};
+    regular = {};
+    regular_answered = 0;
+}
+
+BlobChunkSize::Chunk BlobChunkSize::take(const size_t available, const size_t share, const size_t keys_left)
+{
+    startRoundIfDue(keys_left);
+    const size_t fits = std::min(available, std::max<size_t>(share, 1));
+    /// The tried size with fewer requests taken goes first, the larger one on a tie.
+    Arm * arm = nullptr;
+    Kind arm_kind = Kind::Regular;
+    for (const Kind kind : {Kind::TrialLarger, Kind::TrialSingle})
+    {
+        Arm & candidate = kind == Kind::TrialLarger ? larger : single;
+        const bool open = candidate.keys && candidate.taken < kBlobTrialSamples
+            && inFlight(kind) < kBlobTrialWorkersPerSize && candidate.keys <= fits;
+        if (open && (!arm || candidate.taken < arm->taken))
+        {
+            arm = &candidate;
+            arm_kind = kind;
+        }
+    }
+    if (arm)
+    {
+        ++arm->taken;
+        ++inFlight(arm_kind);
+        return Chunk{.keys = arm->keys, .kind = arm_kind, .changes_at_take = changes, .round_at_take = rounds};
+    }
+    if (const size_t recovery_keys = recoveryKeys(fits))
+    {
+        recovery_due = false;
+        ++inFlight(Kind::Recovery);
+        return Chunk{.keys = recovery_keys, .kind = Kind::Recovery, .changes_at_take = changes, .round_at_take = rounds};
+    }
+    const size_t size = next(wave_limit);
+    const size_t keys_now = std::min(size, fits);
+    return Chunk{.keys = keys_now, .kind = Kind::Regular, .full = keys_now == size, .changes_at_take = changes, .round_at_take = rounds};
+}
+
+void BlobChunkSize::release(const Chunk & chunk)
+{
+    if (chunk.kind == Kind::Regular)
+        return;
+    size_t & slots = inFlight(chunk.kind);
+    chassert(slots > 0);
+    if (slots)
+        --slots;
+}
+
+void BlobChunkSize::onAnswered(const Chunk & chunk, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
+{
+    release(chunk);
+    if (!fresh(chunk))
+        return;
+    const uint64_t elapsed_us = static_cast<uint64_t>(std::max<int64_t>(elapsed.count(), 0));
+    /// Slower than half the attempt timeout; 128 bits because the timeout setting has no upper bound.
+    if (static_cast<unsigned __int128>(elapsed_us) * 2 > static_cast<unsigned __int128>(attempt_timeout_ms) * 1000)
+        onBadAnswer(chunk);
+    else if (chunk.kind == Kind::Regular)
+        countRegularAnswer(chunk, elapsed_us);
+    else if (chunk.kind == Kind::Recovery)
+        onRecoveryAnswered(chunk);
+    else if (inRunningRound(chunk))
+        countTrialAnswer(chunk, elapsed_us);
+}
+
+size_t BlobChunkSize::onFailed(const Chunk & chunk)
+{
+    release(chunk);
+    if (fresh(chunk))
+        onBadAnswer(chunk);
+    return std::max<size_t>(1, chunk.keys / 2);
+}
+
+void BlobChunkSize::onPartlyAnswered(const Chunk & chunk)
+{
+    release(chunk);
+    if (fresh(chunk))
+        onBadAnswer(chunk);
+}
+
+void BlobChunkSize::onAbandoned(const Chunk & chunk)
+{
+    release(chunk);
+    /// Another worker may take the request the round still needs.
+    if (chunk.trial() && inRunningRound(chunk))
+        --armOf(chunk).taken;
+    /// A final failure would repeat on the next recovery request, so it waits for the end of a full hold.
+    if (chunk.kind == Kind::Recovery && fresh(chunk))
+        hold_left = hold_length;
+}
+
+void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elapsed_us)
+{
+    const bool sample = chunk.full && inRunningRound(chunk);
+    if (sample)
+    {
+        regular.add(elapsed_us, chunk.keys);
+        ++regular_answered;
+    }
+    if (old_ceiling && chunk.keys > old_ceiling && ++clean_above_old_ceiling >= kBlobChunkCeilingHoldMin)
+    {
+        hold_length = kBlobChunkCeilingHoldMin;
+        old_ceiling = 0;
+        clean_above_old_ceiling = 0;
+    }
+    if (!trialRunning() && pause_left)
+        --pause_left;
+    if (reversal_guard_left)
+        --reversal_guard_left;
+    if (hold_left && --hold_left == 0)
+        endHold();
+    /// After the countdowns: this answer counts toward the reversal guard the verdict checks.
+    if (sample && roundComplete())
+        decideRound();
+}
+
+void BlobChunkSize::countTrialAnswer(const Chunk & chunk, const uint64_t elapsed_us)
+{
+    Arm & arm = armOf(chunk);
+    arm.sums.add(elapsed_us, chunk.keys);
+    ++arm.answered;
+    if (roundComplete())
+        decideRound();
+}
+
+bool BlobChunkSize::roundComplete() const
+{
+    const auto done = [](const Arm & a) { return !a.keys || a.answered >= kBlobTrialSamples; };
+    return trialRunning() && done(larger) && done(single) && regular_answered >= kBlobTrialRegularSamples;
+}
+
+void BlobChunkSize::decideRound()
+{
+    using Wide = unsigned __int128;
+    const auto wins = [&](const Arm & arm)
+    {
+        if (!arm.keys || !arm.sums.elapsed_us || !arm.sums.keys || !regular.elapsed_us || !regular.keys)
+            return false;
+        return Wide{kBlobTrialWinDenominator} * arm.sums.elapsed_us * regular.keys
+            <= Wide{kBlobTrialWinNumerator} * regular.elapsed_us * arm.sums.keys;
+    };
+    const Arm * winner = nullptr;
+    if (wins(larger) && wins(single))
+        winner = Wide{single.sums.elapsed_us} * larger.sums.keys < Wide{larger.sums.elapsed_us} * single.sums.keys ? &single : &larger;
+    else if (wins(larger))
+        winner = &larger;
+    else if (wins(single))
+        winner = &single;
+
+    size_t new_keys = winner ? winner->keys : 0;
+    /// A size cheap for two trial workers can be dear for all of them; turning straight back would flip every round.
+    if (new_keys && reversal_guard_left && (new_keys < current()) == (moved_from < keys))
+        new_keys = 0;
+    if (!new_keys)
+    {
+        endRound();
+        pause_left = kBlobTrialPause;
+        return;
+    }
+    change(new_keys, ceiling_keys, current());
+    pause_left = 0;
+}
+
+void BlobChunkSize::change(const size_t new_keys, const size_t new_ceiling, const size_t verdict_from)
+{
+    /// A change of the ceiling alone keeps the last verdict and its guard.
+    if (verdict_from || new_keys != keys)
+    {
+        moved_from = verdict_from;
+        reversal_guard_left = verdict_from ? kBlobTrialPause : 0;
+    }
+    keys = new_keys;
+    ceiling_keys = new_ceiling;
+    recovery_due = false;
+    ++changes;
+    endRound();
+}
+
+void BlobChunkSize::onBadAnswer(const Chunk & chunk)
+{
+    if (wave_limit <= 1)
+        return;
+    const size_t size = current();
+    /// The last size that worked below the request.
+    size_t worked = std::max<size_t>(1, chunk.keys / 4);
+    if (chunk.kind == Kind::TrialLarger || chunk.kind == Kind::Recovery)
+        worked = size;
+    else if (moved_from && moved_from < size && chunk.keys == size)
+        worked = moved_from;
+    const size_t new_ceiling = ceiling_keys ? std::min(ceiling_keys, worked) : worked;
+    hold_left = hold_length;
+    hold_length = std::min(hold_length * 4, kBlobChunkCeilingHoldMax);
+    old_ceiling = 0;
+    clean_above_old_ceiling = 0;
+    ++ceiling_lowerings;
+    /// A lower size starts the next round at once; the same size waits as after a round that moved nothing.
+    pause_left = new_ceiling < size ? 0 : kBlobTrialPause;
+    change(std::min(keys, new_ceiling), new_ceiling);
+}
+
+void BlobChunkSize::endHold()
+{
+    /// A hold after an abandoned recovery request has no ceiling and keeps the one the hold before it removed.
+    if (ceiling_keys)
+    {
+        old_ceiling = ceiling_keys;
+        clean_above_old_ceiling = 0;
+    }
+    change(keys, 0);
+    recovery_due = keys < initial_keys;
+}
+
+size_t BlobChunkSize::recoveryKeys(const size_t fits) const
+{
+    if (!recovery_due || wave_trials || in_flight[static_cast<size_t>(Kind::Recovery)])
+        return 0;
+    const size_t configured = std::clamp<size_t>(initial_keys, 1, wave_bound);
+    return configured > current() && configured <= fits ? configured : 0;
+}
+
+void BlobChunkSize::onRecoveryAnswered(const Chunk & chunk)
+{
+    change(chunk.keys, ceiling_keys);
+}
+
+size_t Gc::conditionalDeleteKeyLimit() const
+{
+    const uint64_t storage_limit = store->poolBackendPtr()->conditionalBatchDeleteKeyLimit();
+    return std::clamp<uint64_t>(std::min(store->poolConfig().gc_bulk_delete_chunk_keys, storage_limit), 1, kBulkDeleteMaxKeys);
+}
+
+size_t Gc::conditionalDeleteKeysPerChunk() const
+{
+    const size_t limit = conditionalDeleteKeyLimit();
+    std::lock_guard lock(blob_chunk_mutex);
+    return blob_chunk_size.next(limit);
+}
+
+size_t Gc::conditionalDeleteKeysCeiling() const
+{
+    std::lock_guard lock(blob_chunk_mutex);
+    return blob_chunk_size.ceiling();
+}
+
+void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered)
 {
     const size_t request_keys = bulkDeleteChunkKeys();
     for (size_t begin = 0; begin < keys.size(); begin += request_keys)
@@ -661,7 +980,11 @@ void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & 
         const std::vector<WriteOnceKey> chunk(keys.begin() + begin, keys.begin() + std::min(keys.size(), begin + request_keys));
         try
         {
-            removeChunkWriteOnceOrOneByOne(op, chunk, Retry::standard());
+            removeChunkReportingKeys(op, chunk, Retry::standard(), [&](size_t deleted_keys)
+            {
+                if (delivered)
+                    *delivered += deleted_keys;
+            });
         }
         catch (Exception & e)
         {
@@ -673,63 +996,202 @@ void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & 
     }
 }
 
-Gc::RedeleteIo Gc::performRedeleteIo(const BodyDelete & body_delete, const Layout & layout, CasOperation & op)
+void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, const Removal removal)
 {
-    RedeleteIo io;
-    io.blob_key = layout.blobKey(body_delete.entry.ref);
-    /// Conditional on the raw token the fold's `HEAD` saw: a body replaced since then is refused by the store.
-    io.del = op.remove(io.blob_key, body_delete.observed->etag, Retry::standard());
-    return io;
-}
-
-void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const RetiredEntry & entry, const RedeleteIo & io)
-{
+    const RetiredEntry & entry = body_delete.entry;
     if (const auto & hook = store->poolConfig().gc_redelete_apply_hook_for_test)
         hook(entry.ref);
-    const OutcomeKind outcome_kind = io.del == Removal::Removed ? OutcomeKind::Deleted
-        : io.del == Removal::Gone                               ? OutcomeKind::Absent
-                                                                : OutcomeKind::Replaced;
+    const OutcomeKind outcome_kind = removal == Removal::Removed ? OutcomeKind::Deleted
+        : removal == Removal::Gone                               ? OutcomeKind::Absent
+                                                                 : OutcomeKind::Replaced;
     OutcomeEntry outcome{.kind = entry.kind, .ref = entry.ref, .token = entry.token, .outcome = outcome_kind};
-    const String del_outcome{removalName(io.del)};
-    /// The single content-delete site is attributable per row. A mismatch (a writer recreated
-    /// the incarnation) is terminal-OK: the fresh incarnation is a live object.
+    /// The delete was sent: an answer of "gone" is the store's, not an absence seen before sending. A mismatch
+    /// (a writer recreated the incarnation) deleted nothing; the fresh incarnation is a live object.
     EventEmitter{*store}.emit(
         [&](CasEvent & e)
         {
-            e.type = CasEventType::BlobDelete;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(entry.ref);
-            e.token = renderIncarnation(entry.token);
-            e.round = ctx.new_round;
-            e.gen = ctx.snap_generation;
-            e.outcome = del_outcome;
-            e.reason = "pending row at zero whose HEAD showed its incarnation; exact-incarnation delete (pre-CAS)";
-            e.detail = {{"condemn_round", std::to_string(entry.condemn_round)}, {"key", io.blob_key}};
+            switch (removal)
+            {
+                case Removal::Removed:
+                    classifyEvent(e, CasLogEventType::BlobDelete, CasEventStatus::Ok);
+                    break;
+                case Removal::Gone:
+                    classifyEvent(e, CasLogEventType::BlobDelete, CasEventStatus::Ok, CasReasonCode::ObjectAbsent);
+                    break;
+                case Removal::Mismatch:
+                    classifyEvent(e, CasLogEventType::BlobDelete, CasEventStatus::Conflict);
+                    break;
+            }
+            describeRetiredBlob(e, ctx.event_round, entry);
+            e.gc_condemn_round_number = entry.condemn_round;
+            /// The `HEAD` that decided the delete, not the row: a standing row's size is unknown.
+            if (body_delete.observed)
+            {
+                e.payload_bytes = body_delete.observed->size;
+                e.stored_bytes = body_delete.observed->size + store->poolMeta().blob_header_len;
+            }
         });
-    /// The audit row is observability only -- the delete in `performRedeleteIo` already executed
+    /// The audit row is observability only -- the conditional delete already executed
     /// regardless of this cap. Skipping it here bounds the per-shard `GcOutcomes` body without
     /// skipping or deferring any destructive work.
     ctx.outcome_tallies[ctx.shard].add(outcome_kind);
     if (ctx.round_work_budget.admitOutcomeRow(ctx.shard, outcome))
         ctx.outcomes[ctx.shard].entries.push_back(std::move(outcome));
-    ++ctx.report.bodies_deleted;
-    countRetired(RetiredCount::BodyDeleted);
 }
 
-void Gc::reportRedeleteFailure(
-    RedeleteRoundContext & ctx,
-    const RetiredEntry & entry,
-    const Layout & layout,
-    std::exception_ptr exception,
-    std::optional<size_t> unsent_count)
+Gc::IoJobsResult Gc::runRedeleteIoJobs(
+    ThreadPool & pool, const size_t workers, const CasOperation & op, const Liveness & liveness,
+    const std::function<void(CasOperation &)> & job)
 {
-    countRetired(RetiredCount::BodyDeleteFailed);
-    ++ctx.report.body_delete_failed;
-    LOG_WARNING(logger,
-        "CAS gc: pending delete of blob {} (key `{}`, condemned at round {}) failed; the round fails before its commit "
-        "and the row stays pending: {}{}",
-        blobIdOf(entry.ref), layout.blobKey(entry.ref), entry.condemn_round, getExceptionMessage(exception, false),
-        unsent_count ? fmt::format("; {} re-delete entries were not submitted", *unsent_count) : String{});
+    IoJobsResult result;
+    ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::CAS_GC_REDELETE);
+    std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
+    handles.reserve(workers);
+
+    SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
+
+    const uint64_t admitted_generation = op.generation();
+    try
+    {
+        for (; result.scheduled + 1 < workers; ++result.scheduled)
+        {
+            if (io_pool_refuse_at_for_test == result.scheduled)
+            {
+                io_pool_refuse_at_for_test.reset();
+                throw Exception(
+                    ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", result.scheduled);
+            }
+            handles.emplace_back(runner.enqueueAndGiveOwnership(
+                [&job, &liveness, pool_store = store, admitted_generation, group = CurrentThread::getGroup()]
+                {
+                    throwUnlessInThreadGroup(group, "CAS GC re-delete worker");
+                    CasOperation job_op = pool_store->openRequests().resume(admitted_generation, liveness);
+                    job(job_op);
+                }));
+        }
+    }
+    catch (...)
+    {
+        result.job_schedule_error = IndexedException{result.scheduled, std::current_exception()};
+    }
+
+    std::exception_ptr inline_error;
+    if (!result.job_schedule_error || result.scheduled > 0)
+    {
+        result.ran_inline = true;
+        try
+        {
+            CasOperation job_op = store->openRequests().resume(admitted_generation, liveness);
+            job(job_op);
+        }
+        catch (...)
+        {
+            inline_error = std::current_exception();
+        }
+    }
+
+    ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles);
+    for (const auto & handle : handles)
+    {
+        try
+        {
+            handle->future.get();
+        }
+        catch (...)
+        {
+            result.job_errors.push_back(std::current_exception());
+        }
+    }
+    if (inline_error)
+        result.job_errors.push_back(inline_error);
+    return result;
+}
+
+namespace
+{
+
+enum class ChunkFailure : uint8_t
+{
+    /// The keys left unanswered go back to the queue.
+    Requeue,
+    /// Final for the keys left unanswered; the other chunks go on.
+    Final,
+    /// A one-key chunk ran out of retries on a store or transport fault: final for its key, a bad answer for the size.
+    Exhausted,
+    /// Final, and no worker takes another chunk.
+    StopWave,
+};
+
+/// Only a transient store or transport failure of a one-attempt request is sent again. A one-key chunk already ran out
+/// of retries, and a refusal, a credential failure or a local fault would fail the same way again.
+ChunkFailure classifyChunkFailure(const std::exception_ptr & error, const CasOperation & op, const size_t keys)
+{
+    if (ownerStopRequested() || op.lostAdmission())
+        return ChunkFailure::StopWave;
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const Exception & e)
+    {
+        const int code = e.code();
+        if (code == ErrorCodes::CAS_DELETE_MARKER || code == ErrorCodes::LOGICAL_ERROR || code == ErrorCodes::ABORTED)
+            return ChunkFailure::StopWave;
+        /// `isTransientStoreFault` accepts these, but the same request would fail the same way.
+        if (code == ErrorCodes::LIMIT_EXCEEDED || isMemoryLimitExceeded(e))
+            return ChunkFailure::Final;
+        if (!isTransientStoreFault(e))
+            return ChunkFailure::Final;
+        return keys > 1 ? ChunkFailure::Requeue : ChunkFailure::Exhausted;
+    }
+    catch (const std::exception & e)
+    {
+        if (!isTransientStoreFault(e))
+            return ChunkFailure::Final;
+        return keys > 1 ? ChunkFailure::Requeue : ChunkFailure::Exhausted;
+    }
+    catch (...)
+    {
+        return ChunkFailure::Final;
+    }
+}
+
+/// The order in which a round reports its failures. A `LOGICAL_ERROR` stops the wave, so the retries refused after the
+/// stop must not hide it.
+enum class ReportRank : uint8_t
+{
+    DeleteMarker,
+    LogicalError,
+    Other,
+};
+
+const char * requestKindName(const BlobChunkSize::Chunk & chunk)
+{
+    if (chunk.trial())
+        return "trial request";
+    return chunk.kind == BlobChunkSize::Kind::Recovery ? "recovery request" : "request";
+}
+
+ReportRank reportRank(const std::exception_ptr & error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() == ErrorCodes::CAS_DELETE_MARKER)
+            return ReportRank::DeleteMarker;
+        if (e.code() == ErrorCodes::LOGICAL_ERROR)
+            return ReportRank::LogicalError;
+        return ReportRank::Other;
+    }
+    catch (...)
+    {
+        return ReportRank::Other;
+    }
+}
+
 }
 
 void Gc::redeleteBlobs(
@@ -740,126 +1202,472 @@ void Gc::redeleteBlobs(
     const Layout & layout,
     CasOperation & op)
 {
-    std::vector<RedeleteIo> io_results(entries.size());
-    std::vector<std::exception_ptr> io_errors(entries.size());
-    std::optional<IndexedException> schedule_error;
-    size_t scheduled = 0;
-    if (concurrency <= 1 || entries.size() <= 1)
-    {
-        for (size_t i = 0; i < entries.size(); ++i)
-        {
-            try
-            {
-                io_results[i] = performRedeleteIo(entries[i], layout, op);
-            }
-            catch (...)
-            {
-                io_errors[i] = std::current_exception();
-            }
-        }
-        scheduled = entries.size();
-    }
-    else
-    {
-        ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::CAS_GC_REDELETE);
-        std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
-        handles.reserve(entries.size());
-        SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
+    if (entries.empty())
+        return;
 
-        const uint64_t admitted_generation = op.generation();
-        try
+    const size_t limit = conditionalDeleteKeyLimit();
+    const uint64_t attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms;
+
+    /// Rows of `entries` still to send, in fold order. Rows a failed request put back go out at most `max_keys` at a time.
+    struct Batch
+    {
+        std::vector<size_t> rows;
+        size_t next = 0;
+        size_t max_keys = 0;
+        bool resend = false;
+    };
+    enum class Row : uint8_t
+    {
+        Unsent,
+        Answered,
+        Failed,
+    };
+    struct FailedChunk
+    {
+        size_t first_row;
+        size_t keys;
+        std::exception_ptr error;
+        ReportRank rank;
+    };
+
+    /// Everything up to `queue_changed` is guarded by `blob_chunk_mutex`, as `blob_chunk_size` is.
+    std::deque<Batch> queue;
+    {
+        std::vector<size_t> all_rows(entries.size());
+        std::iota(all_rows.begin(), all_rows.end(), size_t{0});
+        queue.push_back(Batch{.rows = std::move(all_rows), .max_keys = limit});
+    }
+    /// Keys not yet taken, over every batch of the queue.
+    size_t queued_keys = entries.size();
+    size_t takes = 0;
+    size_t in_flight = 0;
+    /// A failure stopped the wave: no worker takes another chunk.
+    bool stopped = false;
+    std::vector<Row> rows(entries.size(), Row::Unsent);
+    std::vector<Removal> removals(entries.size());
+    std::vector<FailedChunk> failed_chunks;
+    uint64_t chunks_sent = 0;
+    uint64_t chunks_requeued = 0;
+    std::exception_ptr first_requeue_error;
+    uint64_t ceiling_lowerings = 0;
+    String first_ceiling_lowering;
+    ConditionalDeleteAttemptStats attempt_stats;
+    /// The first delete marker or `LOGICAL_ERROR` of a request, kept before any bookkeeping that allocates: an
+    /// allocation failure after it must not be what the round reports.
+    std::exception_ptr ranked_error;
+    std::condition_variable queue_changed;
+
+    /// Every worker gets a request even when the wave is smaller than `workers` requests of the current size.
+    const size_t workers = std::min(std::max<size_t>(concurrency, 1), entries.size());
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        blob_chunk_size.startWave(limit, workers, entries.size());
+    }
+    SCOPE_EXIT({
+        std::lock_guard lock(blob_chunk_mutex);
+        blob_chunk_size.endWave();
+    });
+
+    const auto worker = [&](CasOperation & job_op)
+    {
+        while (true)
         {
-            for (; scheduled < entries.size(); ++scheduled)
+            std::vector<size_t> chunk_rows;
+            BlobChunkSize::Chunk chunk;
             {
-                if (io_pool_refuse_at_for_test == scheduled)
+                std::unique_lock lock(blob_chunk_mutex);
+                /// An empty queue is not the end while chunks are in flight: a failed one puts its keys back.
+                queue_changed.wait(lock, [&] { return stopped || !queue.empty() || in_flight == 0; });
+                if (stopped || queue.empty())
+                    return;
+                Batch & batch = queue.front();
+                /// Each pass of `workers` takes splits the keys left evenly, so a small wave keeps every worker busy
+                /// for one round trip instead of a few workers for several.
+                const size_t takes_left_in_pass = workers - takes % workers;
+                const size_t share = (queued_keys + takes_left_in_pass - 1) / takes_left_in_pass;
+                const size_t available = std::min(batch.max_keys, batch.rows.size() - batch.next);
+                /// Allocated before `take`: a trial or recovery slot it hands out is freed only by the end of the request.
+                chunk_rows.reserve(available);
+                chunk = blob_chunk_size.take(available, share, queued_keys);
+                const auto first = batch.rows.begin() + static_cast<std::ptrdiff_t>(batch.next);
+                chunk_rows.assign(first, first + static_cast<std::ptrdiff_t>(chunk.keys));
+                batch.next += chunk.keys;
+                queued_keys -= chunk.keys;
+                ++takes;
+                if (batch.resend)
+                    attempt_stats.keys_resent += chunk.keys;
+                if (batch.next == batch.rows.size())
+                    queue.pop_front();
+                ++in_flight;
+                ++chunks_sent;
+                if (blob_chunk_hook)
+                    blob_chunk_hook(chunk, false);
+            }
+
+            /// A worker that throws past its chunk stops the wave, so no other worker waits for that chunk forever. The
+            /// chunk ends in `blob_chunk_size` exactly once, here when its answer did not reach it.
+            bool settled = false;
+            bool released = false;
+            SCOPE_EXIT({
+                if (settled)
+                    return;
                 {
-                    io_pool_refuse_at_for_test.reset();
-                    throw Exception(ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", scheduled);
+                    std::lock_guard lock(blob_chunk_mutex);
+                    --in_flight;
+                    if (!released)
+                        blob_chunk_size.onAbandoned(chunk);
+                    if (blob_chunk_hook)
+                        blob_chunk_hook(chunk, true);
+                    stopped = true;
                 }
-                handles.emplace_back(runner.enqueueAndGiveOwnership(
-                    [slot = &io_results[scheduled],
-                     body_delete = entries[scheduled],
-                     layout_ptr = &layout,
-                     pool_store = store,
-                     admitted_generation,
-                     group = CurrentThread::getGroup()]
-                    {
-                        throwUnlessInThreadGroup(group, "CAS GC re-delete worker");
-                        CasOperation job_op = pool_store->openRequests().resume(admitted_generation);
-                        *slot = performRedeleteIo(body_delete, *layout_ptr, job_op);
-                    }));
-            }
-        }
-        catch (...)
-        {
-            schedule_error = IndexedException{scheduled, std::current_exception()};
-        }
-        ctx.jobs_scheduled += handles.size();
+                queue_changed.notify_all();
+            });
 
-        ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles);
-        for (size_t i = 0; i < handles.size(); ++i)
-        {
+            /// Counted right after the answer, before the bookkeeping that can fail the round. The event and the report
+            /// are counted together, so `CASBlobsDeleted` and `blobs_deleted` of `system.cas_gc_log` count the same deletes.
+            const auto count_answered_delete = [&](size_t row, Removal removal)
+            {
+                ++ctx.report.bodies_deleted;
+                switch (removal)
+                {
+                    case Removal::Removed:
+                        break;
+                    case Removal::Gone:
+                        ++ctx.report.absent;
+                        break;
+                    case Removal::Mismatch:
+                        ++ctx.report.replaced;
+                        return;
+                }
+                ++ctx.report.deleted;
+                ProfileEvents::increment(ProfileEvents::CASBlobsDeleted);
+                ProfileEvents::increment(ProfileEvents::CASBlobsDeletedBytes, entries[row].entry.size);
+            };
+            std::vector<Removal> answer;
+            /// Filled on a throw too: the keys a reply settled before the request failed.
+            std::vector<std::optional<Removal>> answered;
+            ConditionalDeleteAttemptStats chunk_stats;
+            std::exception_ptr error;
+            ChunkFailure failure = ChunkFailure::Final;
+            uint64_t elapsed_us = 0;
             try
             {
-                handles[i]->future.get();
+                std::vector<ConditionalRemove> request;
+                request.reserve(chunk.keys);
+                for (const size_t row : chunk_rows)
+                {
+                    /// The fold authorized this incarnation using this exact raw token.
+                    chassert(entries[row].observed);
+                    request.push_back({layout.blobKey(entries[row].entry.ref), entries[row].observed->etag});
+                }
+                /// One attempt for a multi-key chunk: what it left unanswered comes back through the queue.
+                const uint64_t started_us = mono_us_fn();
+                answer = job_op.removeManyByConditional(
+                    request, chunk.keys == 1 ? Retry::standard() : Retry::once(), &chunk_stats, &answered);
+                const uint64_t answered_us = mono_us_fn();
+                elapsed_us = answered_us > started_us ? answered_us - started_us : 0;
             }
             catch (...)
             {
-                io_errors[i] = std::current_exception();
+                error = std::current_exception();
+                if (const ReportRank rank = reportRank(error); rank != ReportRank::Other)
+                {
+                    std::lock_guard lock(blob_chunk_mutex);
+                    if (!ranked_error || rank < reportRank(ranked_error))
+                        ranked_error = error;
+                }
+                failure = classifyChunkFailure(error, job_op, chunk.keys);
             }
+
+            std::vector<size_t> unanswered;
+            bool partly_answered = false;
+            if (error)
+            {
+                unanswered.reserve(chunk_rows.size());
+                for (size_t i = 0; i < chunk_rows.size(); ++i)
+                {
+                    if (i < answered.size() && answered[i])
+                        partly_answered = true;
+                    else
+                        unanswered.push_back(chunk_rows[i]);
+                }
+            }
+            const size_t unanswered_keys = unanswered.size();
+
+            bool stopped_wave = false;
+            size_t size_before = 0;
+            size_t size_after = 0;
+            size_t ceiling_before = 0;
+            size_t ceiling_after = 0;
+            {
+                std::lock_guard lock(blob_chunk_mutex);
+                size_before = blob_chunk_size.next(limit);
+                ceiling_before = blob_chunk_size.ceiling();
+                const uint64_t lowerings_before = blob_chunk_size.lowerings();
+                if (!error)
+                {
+                    chassert(answer.size() == chunk_rows.size());
+                    for (size_t i = 0; i < chunk_rows.size(); ++i)
+                    {
+                        rows[chunk_rows[i]] = Row::Answered;
+                        removals[chunk_rows[i]] = answer[i];
+                        count_answered_delete(chunk_rows[i], answer[i]);
+                    }
+                    blob_chunk_size.onAnswered(chunk, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), attempt_timeout_ms);
+                    released = true;
+                }
+                else
+                {
+                    for (size_t i = 0; i < answered.size(); ++i)
+                    {
+                        if (!answered[i])
+                            continue;
+                        rows[chunk_rows[i]] = Row::Answered;
+                        removals[chunk_rows[i]] = *answered[i];
+                        count_answered_delete(chunk_rows[i], *answered[i]);
+                    }
+                    if (failure == ChunkFailure::Requeue && !unanswered.empty())
+                    {
+                        /// A partial answer says the store is up: only its unanswered keys go back, at the same size.
+                        size_t max_keys = chunk.keys;
+                        if (partly_answered)
+                            blob_chunk_size.onPartlyAnswered(chunk);
+                        else
+                            max_keys = blob_chunk_size.onFailed(chunk);
+                        released = true;
+                        queued_keys += unanswered.size();
+                        queue.push_front(Batch{.rows = std::move(unanswered), .max_keys = max_keys, .resend = true});
+                        if (!first_requeue_error)
+                            first_requeue_error = error;
+                        ++chunks_requeued;
+                    }
+                    else
+                    {
+                        if (failure == ChunkFailure::Exhausted)
+                            blob_chunk_size.onFailed(chunk);
+                        else
+                            blob_chunk_size.onAbandoned(chunk);
+                        released = true;
+                        failed_chunks.push_back(
+                            FailedChunk{unanswered.empty() ? chunk_rows.front() : unanswered.front(), unanswered.size(), error,
+                                reportRank(error)});
+                        for (const size_t row : unanswered)
+                            rows[row] = Row::Failed;
+                        if (failure == ChunkFailure::StopWave)
+                            stopped = stopped_wave = true;
+                    }
+                }
+                attempt_stats.attempts_no_response += chunk_stats.attempts_no_response;
+                attempt_stats.keys_resent += chunk_stats.keys_resent;
+                attempt_stats.throttle_answers += chunk_stats.throttle_answers;
+                size_after = blob_chunk_size.next(limit);
+                ceiling_after = blob_chunk_size.ceiling();
+                if (blob_chunk_size.lowerings() != lowerings_before && !ceiling_lowerings++)
+                {
+                    const String answer_text = !error ? fmt::format("was answered after {} ms", elapsed_us / 1000)
+                        : partly_answered ? fmt::format("left {} keys unanswered: {}", unanswered_keys, getExceptionMessage(error, false))
+                                          : fmt::format("failed: {}", getExceptionMessage(error, false));
+                    first_ceiling_lowering = fmt::format("a {} of {} keys {}; the ceiling is {} keys for {} answered requests",
+                        requestKindName(chunk), chunk.keys, answer_text, ceiling_after, blob_chunk_size.ceilingHold());
+                }
+                if (blob_chunk_hook)
+                    blob_chunk_hook(chunk, true);
+                --in_flight;
+                settled = true;
+            }
+            queue_changed.notify_all();
+            if (const auto & hook = store->poolConfig().gc_blob_wave_stopped_hook_for_test; stopped_wave && hook)
+                hook();
+            if (size_after != size_before)
+                LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys after a {} {} (round {}, shard {})", size_before,
+                    size_after, requestKindName(chunk), error ? "that failed" : fmt::format("answered in {} ms", elapsed_us / 1000),
+                    ctx.event_round.round_number, ctx.shard);
+            /// Only a hold that ends removes the ceiling; a bad answer sets or lowers it.
+            if (ceiling_before && ceiling_after == 0)
+                LOG_DEBUG(logger, "CAS gc: the blob delete request ceiling of {} keys ended (round {}, shard {})", ceiling_before,
+                    ctx.event_round.round_number, ctx.shard);
         }
+    };
+    /// Refuses every attempt after the stop, a retry of a one-key request already taken included.
+    const Liveness wave_running = [this, &stopped]
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        return !stopped;
+    };
+    std::exception_ptr first_error;
+    try
+    {
+        const uint64_t wave_started_us = mono_us_fn();
+        const IoJobsResult jobs = runRedeleteIoJobs(pool, workers, op, wave_running, worker);
+        const uint64_t wave_ended_us = mono_us_fn();
+        ctx.delete_blob_wave_microseconds += wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
+
+        ctx.delete_chunks += chunks_sent;
+        ctx.delete_jobs_scheduled += jobs.scheduled;
+        ctx.delete_attempt_stats.attempts_no_response += attempt_stats.attempts_no_response;
+        ctx.delete_attempt_stats.keys_resent += attempt_stats.keys_resent;
+        ctx.delete_attempt_stats.throttle_answers += attempt_stats.throttle_answers;
+        ctx.delete_chunk_jobs_failed += failed_chunks.size();
+        ctx.delete_blob_keys_per_chunk = conditionalDeleteKeysPerChunk();
+
+        if (ceiling_lowerings)
+            LOG_WARNING(logger, "CAS gc: {} slow or failed blob delete requests lowered the request ceiling (round {}, shard {}); "
+                "the first: {}", ceiling_lowerings, ctx.event_round.round_number, ctx.shard, first_ceiling_lowering);
+        if (chunks_requeued)
+            LOG_WARNING(logger, "CAS gc: {} blob delete requests failed and their unanswered keys went back to the queue "
+                "(round {}, shard {}): {}", chunks_requeued, ctx.event_round.round_number, ctx.shard, getExceptionMessage(first_requeue_error, false));
+
+        /// The rank decides which failure the round reports, then fold order.
+        std::ranges::sort(failed_chunks, {}, [](const FailedChunk & chunk) { return std::pair{chunk.rank, chunk.first_row}; });
+        std::vector<std::exception_ptr> errors;
+        uint64_t rows_not_deleted = 0;
+        for (const FailedChunk & chunk : failed_chunks)
+        {
+            /// The store may already have removed some bodies. The next round rechecks every pending row.
+            rows_not_deleted += chunk.keys;
+            errors.push_back(chunk.error);
+        }
+        /// A refusal such as `AccessDenied` repeats for every request of the wave: one warning names the first.
+        if (!failed_chunks.empty())
+        {
+            const FailedChunk & first = failed_chunks.front();
+            const String others = failed_chunks.size() == 1 ? ""
+                : fmt::format("; {} more requests failed for good with {} keys", failed_chunks.size() - 1, rows_not_deleted - first.keys);
+            LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, row {}, {} keys, first key '{}'): {}{}",
+                ctx.event_round.round_number, ctx.shard, first.first_row, first.keys, layout.blobKey(entries[first.first_row].entry.ref),
+                getExceptionMessage(first.error, false), others);
+        }
+        for (const auto & error : jobs.job_errors)
+        {
+            LOG_WARNING(logger, "CAS gc: a blob delete worker failed (round {}, shard {}): {}", ctx.event_round.round_number, ctx.shard,
+                getExceptionMessage(error, false));
+            errors.push_back(error);
+        }
+        const auto first_unsent = std::ranges::find(rows, Row::Unsent);
+        const uint64_t unsent = static_cast<uint64_t>(std::ranges::count(rows, Row::Unsent));
+        if (jobs.job_schedule_error)
+        {
+            ++ctx.delete_chunk_job_schedule_failures;
+            const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
+            if (jobs.ran_inline)
+                LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
+                    "delete the shard: {}", ctx.event_round.round_number, ctx.shard, jobs.job_schedule_error->index, jobs.scheduled + 1, workers, reason);
+            else
+                LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
+                    "{} re-delete entries were not submitted: {}", ctx.event_round.round_number, ctx.shard, jobs.job_schedule_error->index,
+                    layout.blobKey(entries.front().entry.ref), unsent, reason);
+            errors.push_back(jobs.job_schedule_error->exception);
+        }
+        if (unsent && jobs.ran_inline)
+            LOG_WARNING(logger, "CAS gc: {} re-delete entries were not sent after a failure (round {}, shard {}, first key '{}')",
+                unsent, ctx.event_round.round_number, ctx.shard, layout.blobKey(entries[first_unsent - rows.begin()].entry.ref));
+        rows_not_deleted += unsent;
+        if (rows_not_deleted)
+        {
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed, rows_not_deleted);
+            ctx.report.body_delete_failed += rows_not_deleted;
+        }
+
+        for (const auto & error : errors)
+            if (!first_error || reportRank(error) < reportRank(first_error))
+                first_error = error;
+        /// Missing from `errors` when recording its request failed.
+        if (ranked_error && (!first_error || reportRank(ranked_error) < reportRank(first_error)))
+            first_error = ranked_error;
+        /// A row left unsent must fail the round before its commit, or the commit would settle it without a delete.
+        if (rows_not_deleted && !first_error)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS gc: {} blob delete rows were not deleted and no failure was recorded",
+                rows_not_deleted);
+    }
+    catch (...)
+    {
+        /// A failure of the wave's own bookkeeping replaces a recorded delete marker or `LOGICAL_ERROR` only when it ranks
+        /// before it.
+        if (!ranked_error || reportRank(std::current_exception()) < reportRank(ranked_error))
+            throw;
+        std::rethrow_exception(ranked_error);
     }
 
-    std::optional<IndexedException> first_error;
-    for (size_t i = 0; i < scheduled; ++i)
+    /// All workers have finished. Apply the answered rows in fold order before propagating a failure.
+    try
     {
-        if (!io_errors[i])
-            continue;
-        reportRedeleteFailure(ctx, entries[i].entry, layout, io_errors[i]);
-        if (!first_error)
-            first_error = IndexedException{i, io_errors[i]};
+        for (size_t row = 0; row < entries.size(); ++row)
+            if (rows[row] == Row::Answered)
+                applyRedeleteOutcome(ctx, entries[row], removals[row]);
     }
-    if (schedule_error)
+    catch (...)
     {
-        reportRedeleteFailure(
-            ctx, entries[schedule_error->index].entry, layout, schedule_error->exception, entries.size() - schedule_error->index);
-        if (!first_error || schedule_error->index < first_error->index)
-            first_error = schedule_error;
+        /// The round fails either way; report the failure that ranks first, as for the requests.
+        if (!first_error || reportRank(std::current_exception()) < reportRank(first_error))
+            throw;
+        LOG_WARNING(logger, "CAS gc: recording the answered blob deletes failed (round {}, shard {}): {}", ctx.event_round.round_number,
+            ctx.shard, getCurrentExceptionMessage(false));
     }
-
-    /// Every submitted delete of the batch has already run. If `applyRedeleteOutcome` throws, the batch stays deleted
-    /// but unrecorded: the round fails before its outcome logs and `gc/state` commit, every entry stays
-    /// `delete_pending`, and the next round records the deleted ones as `Absent`.
-    for (size_t i = 0; i < scheduled; ++i)
-    {
-        if (!io_errors[i])
-            applyRedeleteOutcome(ctx, entries[i].entry, io_results[i]);
-    }
-
     if (first_error)
-        std::rethrow_exception(first_error->exception);
+        std::rethrow_exception(first_error);
+}
+
+void Gc::checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report, FoldStatsHead & head,
+                          const std::function<void()> & throw_if_stopped)
+{
+    /// Etag-guarded fence-out of dead mounts (liveness only — row decisions pace on GC
+    /// rounds via the round number, not on heartbeat acks). A slot is fenced only after `mount_obs` has
+    /// watched its token hold unchanged on this leader's own monotonic clock for
+    /// `mountObservationThresholdMs` over the longer of this server's lease and the one the slot
+    /// declares, with the full renewal period as the step.
+    const uint64_t ttl_ms = static_cast<uint64_t>(store->poolConfig().mount_lease_ttl_ms.count());
+    const uint64_t renew_period_ms = static_cast<uint64_t>(store->poolConfig().mount_renew_period.count());
+
+    /// One LIST of `gc/server-roots/`, one GET per mount slot, and a fence PUT per newly-fenced mount.
+    GcPhaseTimer t(phase_hooks, GcPhase::CheckMountLeases);
+    /// One row per mount fenced this round, so the log tells which mount was reclaimed. Reported as each fence is
+    /// written: a later failure or stop must not hide a fence that already landed.
+    const auto report_fence = [&](const String & srid)
+    {
+        ++report.fence_outs;
+        ProfileEvents::increment(ProfileEvents::CASMountsFencedByGC);
+        EventEmitter{*store}.emitContained([&](CasEvent & e)
+        {
+            classifyEvent(e, CasLogEventType::MountFence, CasEventStatus::Ok, CasReasonCode::HolderObservedDead);
+            event_round.stamp(e);
+            e.server_root_id = srid;
+        });
+    };
+    const auto throw_if_stopped_with_floor = [&](const HeartbeatFloor &) { throw_if_stopped(); };
+    const HeartbeatFloor floor = computeHeartbeatFloor(op, store->layout(), now_ms_fn(), mono_ms_fn,
+                                                       ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned,
+                                                       throw_if_stopped_with_floor, report_fence);
+
+    head.server_roots_live = floor.live;
+    head.server_roots_fenced = floor.already_fenced + floor.fenced_now;
+    t.metric(GcKey::mounts_live, floor.live);
+    t.metric(GcKey::mounts_released, floor.terminated);
+    t.metric(GcKey::mounts_already_fenced, floor.already_fenced);
 }
 
 RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool allow_steal, UniversePolicy policy,
-                                RoundReport * progress)
+                                RoundReport * progress, const String & round_attempt_id)
 {
     RoundReport local_report;
     RoundReport & report = progress ? *progress : local_report;
     report = RoundReport{};
     round_stop_observed = false;
+    phase_hooks.round_kind = GcRoundKind::Folding;
     GcState state;
     std::optional<Etag> state_etag;
 
-    /// Phase `lease`. Also the ONLY phase a `NotALeader` round emits, which is why the phase rows
-    /// are correlated by `round_id` and not by the round number a follower never learns.
+    /// Phase `AcquireLease`. Also the ONLY phase a round that does not lead emits.
     {
-        GcPhaseTimer t(phase_sink, "lease");
+        GcPhaseTimer t(phase_hooks, GcPhase::AcquireLease);
         report.acquired_lease = acquireOrRenewLease(state, state_etag, allow_steal);
-        t.metric("acquired", report.acquired_lease ? 1 : 0);
-        t.metric("steal_allowed", allow_steal ? 1 : 0);
     }
     if (!report.acquired_lease)
+    {
+        if (lease_read_adopted_fold)
+            report.adopted_fold_seen = AdoptedFoldSighting{
+                .fold = *lease_read_adopted_fold, .statistics_revision = pool_statistics.revision()};
         return report;
+    }
 
     /// Fire the acquire-time hook BEFORE the long fold below, not after the round
     /// returns - a new leader's first round could otherwise run for the whole fold with no
@@ -877,6 +1685,10 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     const Layout & layout = store->layout();
     CasOperation op = store->openRequests().admit();
     const uint64_t new_round = state.round + 1;
+    if (phase_hooks.live)
+        phase_hooks.live->roundNumberKnown(new_round);
+    const GcEventRound event_round{
+        .round_attempt_id = round_attempt_id, .round_number = new_round};
 
     /// ONE budget instance for the WHOLE round, threaded into every destructive-or-observability-write
     /// family below: `fold` (blob intent creates and body deletes, the `GcOutcomes` audit rows, the orphan-manifest
@@ -910,7 +1722,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         throw Exception(ErrorCodes::ABORTED, "CAS GC round stopped by its scheduler");
     };
     {
-        GcPhaseTimer t(phase_sink, "pre_fold_ref_drain");
+        GcPhaseTimer t(phase_hooks, GcPhase::ReconcileNamespaceCatalog);
         /// The scheduler owns the drain as a background owner: every background check in the drain throws on its stop.
         std::optional<OwnerScope> scheduler_owner;
         if (stop_signal)
@@ -918,10 +1730,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         uint64_t completed_erases = 0;
         uint64_t cancelled_creating = 0;
         /// Declared after `t`, so it runs before the timer emits its record, on a throw too.
-        SCOPE_EXIT({
-            t.metric("deleted", completed_erases);
-            t.metric("cancelled_creating", cancelled_creating);
-        });
+        SCOPE_EXIT({ recordReconcileMetrics(t, completed_erases, cancelled_creating); });
         const CatalogLifecycleReconcileResult drain_result
             = drainCompletedRemoving(state, state_etag, completed_erases, cancelled_creating);
         if (drain_result.authority_status != AuthorityStatus::Authoritative
@@ -929,60 +1738,10 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             throwCasRequestRetryLater("CAS GC pre-fold drain lost authority before the catalog settled");
     }
 
-    /// Etag-guarded fence-out of dead mounts (liveness only — row decisions pace on GC
-    /// rounds via `new_round`, not on heartbeat acks). A slot is fenced only after `mount_obs` has
-    /// watched its token hold unchanged on this leader's own monotonic clock for
-    /// `mountObservationThresholdMs` over the longer of this server's lease and the one the slot
-    /// declares, with the full renewal period as the step.
-    const uint64_t ttl_ms = static_cast<uint64_t>(store->poolConfig().mount_lease_ttl_ms.count());
-    const uint64_t renew_period_ms = static_cast<uint64_t>(store->poolConfig().mount_renew_period.count());
+    /// Tier A pool statistics, from what the phases below compute anyway.
+    FoldStatsHead statistics_head;
 
-    /// Phase `heartbeat_floor`: one LIST of `gc/server-roots/`, one GET per mount slot, and a fence
-    /// PUT per newly-fenced mount.
-    {
-        GcPhaseTimer t(phase_sink, "heartbeat_floor");
-        const HeartbeatFloor floor = computeHeartbeatFloor(op, layout, now_ms_fn(), mono_ms_fn,
-                                                           ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned);
-        report.fence_outs = floor.fenced_now;
-        if (floor.fenced_now > 0)
-            ProfileEvents::increment(ProfileEvents::CASGCHeartbeatFenceOuts, floor.fenced_now);
-
-        /// GcFenceOut audit row per expired mount fenced-out this round: the round latched a fence-out to
-        /// re-arm a sleeper's write fence (its held token is now invalid). One row per srid so the log
-        /// reconstructs which mount was reclaimed.
-        for (const String & srid : floor.fenced_srids)
-            EventEmitter{*store}.emit([&](CasEvent & e)
-            {
-                e.type = CasEventType::GcFenceOut;
-                e.object_kind = CasEventObjectKind::Snap;
-                e.round = new_round;
-                e.gen = state.snap_generation;
-                e.outcome = "fenced";
-                e.reason = "expired mount lease past skew margin; token-guarded fence-out re-arms the write "
-                           "fence (prevents a resumed sleeper from mutating)";
-                e.detail = {{"server_root_id", srid}};
-            });
-
-        /// Emit the round's heartbeat classification (what mounts are live/terminated/fenced this round).
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::GcFence;
-            e.object_kind = CasEventObjectKind::Snap;
-            e.round = new_round;
-            e.gen = state.snap_generation;
-            e.outcome = "floor";
-            e.reason = "R1: heartbeat classification (live/terminated/fenced mounts)";
-            e.detail = {{"live", std::to_string(floor.live)},
-                        {"terminated", std::to_string(floor.terminated)},
-                        {"fenced_now", std::to_string(floor.fenced_now)},
-                        {"already_fenced", std::to_string(floor.already_fenced)}};
-        });
-
-        t.metric("live", floor.live);
-        t.metric("terminated", floor.terminated);
-        t.metric("fenced_now", floor.fenced_now);
-        t.metric("already_fenced", floor.already_fenced);
-    }
+    checkMountLeases(op, event_round, report, statistics_head, throw_if_round_stopped);
 
     /// Decide DEFER vs FOLD from cheap pre-fold signals.
     /// A DEFER round re-adopts the sealed generation — no fold, no delete, no gc/state write — so a
@@ -993,11 +1752,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     /// (rather than discarded once the defer decision is taken) because `fold` regroups the very same
     /// keys instead of listing the prefix again. A deferred round simply drops it.
     ///
-    /// Phase `defer_decision`. `ref_scan` OUTLIVES the timer because the fold consumes it, and
-    /// `report.deferred` is set INSIDE the scope so the row already reflects the verdict when the
-    /// timer's destructor fires on the deferred round's early return. This phase also performs TWO of
-    /// the round's reads of the adopted fold seal (`rowDecisionDue` and `listRefPrefix` each read the
-    /// same key) -- see `fold_seal_reads` below.
+    /// Phase `PlanFold`. `ref_scan` OUTLIVES the timer because the fold consumes it. This phase also performs
+    /// TWO of the round's reads of the adopted fold seal (`rowDecisionDue` and `listRefPrefix` each read the
+    /// same key).
     std::optional<RefPlan> walk_plan;
     bool defer_round = false;
     const uint64_t orphan_manifest_sweep_decision_at_ms = now_ms_fn();
@@ -1008,9 +1765,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         || orphan_manifest_sweep_decision == OrphanManifestSweepDecision::ContinueSweep;
     throw_if_round_stopped();
     {
-        GcPhaseTimer t(phase_sink, "defer_decision");
+        GcPhaseTimer t(phase_hooks, GcPhase::PlanFold);
         const bool row_decision_due = rowDecisionDue(state, new_round);
-        walk_plan.emplace(buildRefWalkPlan(listRefPrefix(state, state_etag)));
+        walk_plan.emplace(buildRefWalkPlan(listRefPrefix(state, state_etag, &t, throw_if_round_stopped)));
         reportStuckRemovals(*walk_plan, state.round);
         const RefScanSummary & ref_scan = walk_plan->refScan();
         const size_t changed = walk_plan->changedRows();
@@ -1020,58 +1777,34 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         uint64_t ref_log_keys = 0;
         for (const auto & [scanned_life, ids] : ref_scan.logs_by_life)
             ref_log_keys += ids.size();
-        t.metric("changed_shards", changed);
-        t.metric("namespaces_seen", ref_scan.max_log_by_life.size());
-        t.metric("ref_log_keys_listed", ref_log_keys);
-        t.metric("ref_keys_listed", ref_scan.keys.size());
-        t.metric("row_decision_due", row_decision_due ? 1 : 0);
-        t.metric("run_orphan_manifest_sweep", run_orphan_manifest_sweep ? 1 : 0);
-        t.metric("orphan_manifest_sweep_active", state.manifest_sweep_cursor.empty() ? 0 : 1);
-        t.metric("orphan_manifest_sweep_waiting_for_clock", orphan_manifest_sweep_decision == OrphanManifestSweepDecision::SkipUntilIntervalElapsed
+        statistics_head.ref_log_objects = ref_log_keys;
+        t.metric(GcKey::namespaces_changed, changed);
+        t.metric(GcKey::ref_log_keys_listed, ref_log_keys);
+        t.metric(GcKey::ref_keys_listed, ref_scan.keys.size());
+        t.metric(GcKey::is_row_decision_due, row_decision_due ? 1 : 0);
+        t.metric(GcKey::is_orphan_sweep_due, run_orphan_manifest_sweep ? 1 : 0);
+        t.metric(GcKey::is_orphan_sweep_waiting_for_clock, orphan_manifest_sweep_decision == OrphanManifestSweepDecision::SkipUntilIntervalElapsed
             && orphan_manifest_sweep_decision_at_ms < state.orphan_manifest_sweep_completed_at_ms ? 1 : 0);
-        t.metric("dead_life_debris", ref_scan.dead_life_debris);
-        t.metric("walk_plan_builds", 1);
-        t.metric("walk_plan_rows", walk_plan->size());
-        t.metric("walk_plan_dropped_parent_rows", walk_plan->droppedParentRows());
-        t.metric("walk_plan_dropped_listed_lives", walk_plan->droppedListedLives());
-        t.metric("walk_plan_dropped_tails", walk_plan->droppedTails());
-        t.metric("deferred", defer_round ? 1 : 0);
-        /// The number of consecutive rounds already deferred BEFORE this one (this round's own verdict is
-        /// `deferred` above), so the pair reads unambiguously against `gc_fold_max_defer_rounds`.
-        t.metric("rounds_deferred_before", rounds_since_last_fold_);
-        /// `rowDecisionDue` and `listRefPrefix` each GET the adopted fold seal at the SAME
-        /// (generation, attempt). Recorded, not fixed -- see the `fold_seal_read` phase, which records
-        /// the other duplicate pair; the round GETs that one key FIVE times on a folding round.
-        t.metric("fold_seal_reads", 2);
+        t.metric(GcKey::removed_namespace_ref_lives_listed, ref_scan.dead_life_debris);
+        t.metric(GcKey::walk_plan_namespaces, walk_plan->size());
+        t.metric(GcKey::parent_namespaces_dropped, walk_plan->droppedParentRows());
+        t.metric(GcKey::listed_ref_lives_dropped, walk_plan->droppedListedLives());
+        t.metric(GcKey::listed_tails_dropped, walk_plan->droppedTails());
+        /// Rounds deferred before this one; this round's own verdict is the `status` of its `RoundFinish` row.
+        t.metric(GcKey::rounds_deferred_before, rounds_since_last_fold_);
 
         if (defer_round)
         {
             ++rounds_since_last_fold_;
             report.deferred = true;
-            /// A DEFER round mints no new round -- unlike the fold path below, which sets
-            /// `report.round = state.round` only AFTER the round's single `gc/state` CAS has committed
-            /// `next.round = new_round` and `state` was reassigned to that committed `next` (so on that
-            /// path `state.round` reads the FRESH round number). Here the round CAS never runs, so `state`
-            /// is still the round that was already adopted BEFORE this round started: `state.round` is the
-            /// honest, already-durable round number, while `new_round` (`state.round + 1`) would report a
-            /// round that never actually happened. Use `state.round` so `RoundReport::round` and the
-            /// `system.cas_gc_log` row it feeds never print a fabricated
-            /// round number on a deferred round.
-            report.round = state.round;
-            EventEmitter{*store}.emit([&](CasEvent & e)
-            {
-                e.type = CasEventType::GcFence;   /// reuse the Snap round-event channel; outcome = "deferred"
-                e.object_kind = CasEventObjectKind::Snap;
-                e.round = state.round;
-                e.gen = state.snap_generation;
-                e.outcome = "deferred";
-                e.reason = "skip-unchanged: no changed shard reached the fold threshold and no row decision "
-                           "is due; re-adopting the sealed generation (snapshot rebuild elided)";
-                e.detail = {{"changed_shards", std::to_string(changed)},
-                            {"rounds_since_last_fold", std::to_string(rounds_since_last_fold_)}};
-            });
+            report.adopted_fold_seen = AdoptedFoldSighting{
+                .fold = AdoptedFold{.generation = state.snap_generation, .attempt = state.snap_attempt},
+                .statistics_revision = pool_statistics.revision()};
+            /// The round this attempt tried, as its `system.cas_gc_log` rows say; the round CAS never runs, so
+            /// the durable round stays `state.round`.
+            report.round = new_round;
             /// Return after the timer scope so the independently timed janitor phase is not nested
-            /// inside `defer_decision`.
+            /// inside `PlanFold`.
         }
         else
             rounds_since_last_fold_ = 0;   /// this round folds
@@ -1086,37 +1819,34 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         return report;   /// no fold, no pre-CAS deletes, no gc/state CAS — sealed generation stays pinned
     }
 
-    /// Emit that the round's single pass begins.
-    EventEmitter{*store}.emit([&](CasEvent & e)
-    {
-        e.type = CasEventType::GcFoldBegin;
-        e.object_kind = CasEventObjectKind::Snap;
-        e.round = new_round;
-        e.gen = state.snap_generation;
-        e.reason = "R2: one-pass fold (edges x deltas x retired) into a new durable generation";
-    });
-
     /// Capture the PARENT seal's run refs BEFORE fold mutates
     /// `state.snap_generation`/`snap_attempt` in-memory. We compare these against the
     /// NEW seal's refs post-CAS to detect a ref that moved OFF an already-pruned generation (the
     /// wholesale prune skipped it while it was still referenced and its cursor advanced past it), and
     /// hand-off delete that generation's now-unreferenced leftover. Absent parent seal => empty.
     ///
-    /// Phase `parent_seal_read`: the round's THIRD GET of the adopted fold seal (`rowDecisionDue`
-    /// and `listRefPrefix` already read it in `defer_decision`, and `fold` reads it twice more). One
+    /// Phase `LoadParentRuns`: the round's THIRD GET of the adopted fold seal (`rowDecisionDue`
+    /// and `listRefPrefix` already read it in `PlanFold`, and `fold` reads it twice more). One
     /// small GET, given its own row rather than left untimed, because "the same key, five times a round"
     /// is only actionable if each read is attributable to a phase.
     std::vector<RunRef> parent_seal_runs;
+    const AdoptedFold parent_fold{.generation = state.snap_generation, .attempt = state.snap_attempt};
+    std::optional<UInt128> parent_seal_checksum;
     {
-        GcPhaseTimer t(phase_sink, "parent_seal_read");
-        if (const auto parent_seal = readFoldSeal(state.snap_generation, state.snap_attempt))
+        GcPhaseTimer t(phase_hooks, GcPhase::LoadParentRuns);
+        std::optional<UInt128> checksum;
+        if (const auto parent_seal = readFoldSeal(state.snap_generation, state.snap_attempt, &checksum))
+        {
             parent_seal_runs = parent_seal->blob_target_runs;
-        t.metric("parent_runs", parent_seal_runs.size());
+            parent_seal_checksum = checksum;
+        }
+        t.metric(GcKey::parent_seal_runs, parent_seal_runs.size());
     }
 
     /// The pass performs discovery, windowing, and the three-cursor merge (spare / confirm intent / condemn).
     /// It emits phases 5..10 of its own.
-    FoldResult folded = fold(state, state_etag, report, new_round, *walk_plan, policy, round_work_budget, run_orphan_manifest_sweep);
+    FoldResult folded = fold(
+        state, state_etag, report, new_round, *walk_plan, policy, round_work_budget, run_orphan_manifest_sweep, event_round);
 
     /// THE ROUND'S DESTRUCTIVE GATE, read once, here, and consulted at EVERY destructive site below.
     /// It is available this early because `fold` computes it (see `FoldResult::suppress_destructive`),
@@ -1124,56 +1854,99 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     /// used to run before this value was ever read.
     const bool suppress_destructive = folded.suppress_destructive;
 
-    EventEmitter{*store}.emit([&](CasEvent & e)
-    {
-        e.type = CasEventType::GcFoldEnd;
-        e.object_kind = CasEventObjectKind::Snap;
-        e.round = new_round;
-        e.gen = state.snap_generation;
-        e.outcome = "ok";
-        e.reason = "R2 complete";
-        e.detail = {{"shards", std::to_string(folded.root_shards.size())},
-                    {"anomalies", std::to_string(report.anomalies.size())}};
-    });
-
     const uint64_t generation = state.snap_generation;   /// set in-memory by fold; committed below
     const uint64_t attempt = state.snap_attempt;
+
+    if (round_point_hook_for_test)
+        runRoundPointHookForTest(RoundPointForTest::AfterFoldSeal);
+    std::optional<StatisticsCandidate> statistics_candidate;
+    std::optional<FoldStatsHead> collected_head;
+    tryStatisticsStep("the collection", [&]
+    {
+        countCatalogStates(walk_plan->catalogCut().catalog.entries, statistics_head);
+        statistics_head.namespaces_stuck_removing = countStuckRemovals(walk_plan->catalogCut().catalog.entries,
+            folded.fold_seal.ref_lives, new_round, store->poolConfig().gc_stuck_removal_rounds);
+        statistics_head.namespaces_held = report.namespaces_held;
+        uint64_t condemned = 0;
+        uint64_t oldest_candidate = std::numeric_limits<uint64_t>::max();
+        for (const auto & [shard, summary] : folded.fold_seal.condemned_summary)
+        {
+            condemned += summary.condemned_total;
+            oldest_candidate = std::min(oldest_candidate, summary.oldest_nonpending_condemn_round);
+        }
+        statistics_head.blobs_condemned = condemned;
+        if (oldest_candidate != std::numeric_limits<uint64_t>::max())
+            statistics_head.oldest_candidate_condemn_round = oldest_candidate;
+        /// Only a reduced shard has rows in hand; a carried one has none, since a condemned row forces the reduce.
+        const uint64_t envelope = store->poolMeta().blob_header_len;
+        uint64_t condemned_bytes = 0;
+        bool bytes_overflow = false;
+        for (const RetiredMergeResult & merged : folded.retired_merge)
+            for (const RetiredEntry & row : merged.still_retired)
+                if (!row.standing)
+                    bytes_overflow |= __builtin_add_overflow(condemned_bytes, row.size, &condemned_bytes)
+                        || __builtin_add_overflow(condemned_bytes, envelope, &condemned_bytes);
+        if (!bytes_overflow)
+            statistics_head.blobs_condemned_stored_bytes = condemned_bytes;
+        statistics_head.round = new_round;
+        statistics_head.written_at_ms = now_ms_fn();
+        statistics_head.gc_id = gc_id;
+        statistics_head.server_root_id = store->poolConfig().server_root_id;
+        collected_head = std::move(statistics_head);
+    });
+    statistics_candidate = writePoolStatistics(folded.shard_statistics, folded.seal_checksum, parent_fold, parent_seal_checksum,
+        AdoptedFold{.generation = generation, .attempt = attempt}, folded.fold_seal.payload_sums, std::move(collected_head));
 
     /// PRE-CAS deletes: the body deletes of `pending` rows read from the adopted state, then the intent deletes
     /// of incarnations observed gone, plus outcome bookkeeping for every settled entry. THE SINGLE
     /// CONTENT-DELETE SITE. Any failed delete fails the round before its commit, so every row keeps its state.
     ///
-    /// Phase `pending_deletes`, covering both the exact-token delete loop and the outcome-log
+    /// Phase `DeleteScheduledBlobs`, covering both the exact-token delete loop and the outcome-log
     /// writes it feeds. Held in an `optional` rather than a `{ }` scope purely so this long, delicate
     /// block is not reindented wholesale; `reset()` below is what emits the row, and an exception
     /// escaping before it still emits from the destructor.
     std::optional<GcPhaseTimer> pending_deletes_timer;
-    pending_deletes_timer.emplace(phase_sink, "pending_deletes");
+    pending_deletes_timer.emplace(phase_hooks, GcPhase::DeleteScheduledBlobs);
     const uint64_t bodies_deleted_before = report.bodies_deleted;
-    const uint64_t intent_confirmed_before = report.intent_confirmed;
     const uint64_t body_delete_failed_before = report.body_delete_failed;
-    uint64_t redelete_jobs_scheduled = 0;
+    uint64_t delete_jobs_scheduled = 0;
+    uint64_t delete_chunk_jobs_failed = 0;
+    uint64_t delete_chunk_job_schedule_failures = 0;
+    uint64_t delete_chunks = 0;
+    ConditionalDeleteAttemptStats delete_attempt_stats;
+    size_t delete_blob_keys_per_chunk = 0;
+    uint64_t delete_blob_wave_microseconds = 0;
     const auto record_redelete_job_metrics = [&]
     {
-        pending_deletes_timer->metric("jobs_scheduled", redelete_jobs_scheduled);
-        pending_deletes_timer->metric("jobs_failed", report.body_delete_failed - body_delete_failed_before);
+        pending_deletes_timer->metric(GcKey::blob_delete_jobs_scheduled, delete_jobs_scheduled);
+        pending_deletes_timer->metric(GcKey::blob_delete_errors, report.body_delete_failed - body_delete_failed_before);
+        pending_deletes_timer->metric(GcKey::delete_chunk_jobs_failed, delete_chunk_jobs_failed);
+        pending_deletes_timer->metric(GcKey::delete_chunk_job_schedule_failures, delete_chunk_job_schedule_failures);
+        pending_deletes_timer->metric(GcKey::delete_chunks, delete_chunks);
+        pending_deletes_timer->metric(GcKey::delete_blob_attempts_no_response, delete_attempt_stats.attempts_no_response);
+        pending_deletes_timer->metric(GcKey::delete_blob_keys_resent, delete_attempt_stats.keys_resent);
+        pending_deletes_timer->metric(GcKey::delete_blob_keys_per_chunk, delete_blob_keys_per_chunk);
+        pending_deletes_timer->metric(GcKey::delete_blob_keys_ceiling, conditionalDeleteKeysCeiling());
+        pending_deletes_timer->metric(GcKey::delete_blob_throttle_answers, delete_attempt_stats.throttle_answers);
+        pending_deletes_timer->metric(GcKey::delete_blob_wave_microseconds, delete_blob_wave_microseconds);
     };
     SCOPE_EXIT_SAFE({
         if (pending_deletes_timer)
             record_redelete_job_metrics();
     });
-    /// Called inside each emit callback, so a disabled event formats neither the hash nor the token.
-    const auto describeRow = [&](CasEvent & e, CasEventType type, const RetiredEntry & entry)
+    /// A standing row may be an adopted intent whose body was absent or replaced, which leaves its size unknown.
+    const auto knownPayloadBytes = [](const RetiredEntry & entry) -> std::optional<UInt64>
     {
-        e.type = type;
-        e.object_kind = CasEventObjectKind::Blob;
-        e.object_hash = blobIdOf(entry.ref);
-        e.token = renderIncarnation(entry.token);
-        e.round = new_round;
-        e.gen = generation;
+        if (entry.standing)
+            return std::nullopt;
+        return entry.size;
     };
     std::map<uint64_t, OutcomeLog> outcomes;
     std::map<uint64_t, OutcomeTally> outcome_tallies;
+    uint64_t body_deletes_decided = 0;
+    if (!suppress_destructive)
+        for (const RetiredMergeResult & merge : folded.retired_merge)
+            body_deletes_decided += merge.body_deletes.size();
     for (uint64_t shard = 0; shard < folded.retired_merge.size(); ++shard)
     {
         RetiredMergeResult & merge = folded.retired_merge[shard];
@@ -1184,41 +1957,51 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         const std::vector<BodyDelete> & redelete_now =
             suppress_destructive ? kNothingToDelete : merge.body_deletes;
         RedeleteRoundContext redelete_ctx{
-            .new_round = new_round,
-            .snap_generation = generation,
+            .event_round = event_round,
             .shard = shard,
             .round_work_budget = round_work_budget,
             .report = report,
             .outcomes = outcomes,
             .outcome_tallies = outcome_tallies,
-            .jobs_scheduled = redelete_jobs_scheduled};
+            .delete_jobs_scheduled = delete_jobs_scheduled,
+            .delete_chunk_jobs_failed = delete_chunk_jobs_failed,
+            .delete_chunk_job_schedule_failures = delete_chunk_job_schedule_failures,
+            .delete_chunks = delete_chunks,
+            .delete_attempt_stats = delete_attempt_stats,
+            .delete_blob_keys_per_chunk = delete_blob_keys_per_chunk,
+            .delete_blob_wave_microseconds = delete_blob_wave_microseconds};
         redeleteBlobs(redelete_ctx, redelete_now, *io_pool, store->poolConfig().gc_io_concurrency, layout, op);
-        for (const RetiredEntry & entry : merge.to_standing)
+        if (!redelete_now.empty())
+        {
+            const uint64_t answered = report.bodies_deleted - bodies_deleted_before;
+            pending_deletes_timer->publish(answered, body_deletes_decided,
+                {{GcKey::blob_deletes_answered, answered}, {GcKey::blob_delete_jobs_scheduled, delete_jobs_scheduled}});
+        }
+        for (const RetiredEntry & entry : merge.found_absent)
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                describeRow(e, CasEventType::GcRecheckVerdict, entry);
-                e.outcome = "standing";
-                e.reason = "pending row at zero: the body delete was answered or the body is absent; the intent stays "
-                           "until a later cut at zero";
-                e.detail = {{"condemn_round", std::to_string(entry.condemn_round)}};
+                classifyEvent(e, CasLogEventType::BlobDelete, CasEventStatus::Skipped, CasReasonCode::ObjectAbsent);
+                describeRetiredBlob(e, event_round, entry);
+                e.gc_condemn_round_number = entry.condemn_round;
+                e.payload_bytes = knownPayloadBytes(entry);
             });
         for (const RetiredEntry & entry : merge.adopted)
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                describeRow(e, CasEventType::BlobIntentAdopt, entry);
-                e.outcome = entry.standing ? "standing" : "candidate";
-                e.reason = "a listed deletion intent had no row; the body's HEAD decided the row";
-                if (const auto identity = entry.token.canonical())
-                    e.detail = {{"key", layout.blobIntentKey(entry.ref, *identity)}};
+                classifyEvent(e, CasLogEventType::BlobIntentAdopt, CasEventStatus::Ok,
+                    entry.standing ? CasReasonCode::BodyAbsentOrReplaced : CasReasonCode::None);
+                describeRetiredBlob(e, event_round, entry);
+                e.payload_bytes = knownPayloadBytes(entry);
             });
         for (const RetiredEntry & entry : merge.spared)
         {
-            /// Emit the spare verdict: a reference reached the blob again, so the row is dropped and its intent stays.
+            /// A reference reached the blob again, so the row is dropped and its intent stays.
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                describeRow(e, CasEventType::GcRecheckVerdict, entry);
-                e.outcome = "spared";
-                e.reason = "in-degree recovered in the pass merge; entry dropped";
+                classifyEvent(e, CasLogEventType::BlobSpare, CasEventStatus::Ok);
+                describeRetiredBlob(e, event_round, entry);
+                e.gc_condemn_round_number = entry.condemn_round;
+                e.payload_bytes = knownPayloadBytes(entry);
             });
             /// The audit row is observability only -- `settleEntry` already unconditionally spared this
             /// entry (recovery wins past any budget), so this cap can never re-condemn it;
@@ -1226,39 +2009,34 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             OutcomeEntry spared_row{.kind = entry.kind, .ref = entry.ref,
                                     .token = entry.token, .outcome = OutcomeKind::Spared};
             outcome_tallies[shard].add(OutcomeKind::Spared);
+            ++report.spared;
             if (round_work_budget.admitOutcomeRow(shard, spared_row))
                 outcomes[shard].entries.push_back(std::move(spared_row));
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredSpared);
         }
         for (const RetiredEntry & entry : merge.confirmed)
         {
             ++report.intent_confirmed;
-            countRetired(RetiredCount::IntentConfirmed);
             /// The intent is confirmed; a later round whose cut shows zero deletes the body.
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                describeRow(e, CasEventType::GcRecheckVerdict, entry);
-                e.outcome = "pending";
-                e.reason = "deletion intent confirmed; pending until a later cut shows in-degree 0";
-                e.detail = {{"condemn_round", std::to_string(entry.condemn_round)}};
+                classifyEvent(e, CasLogEventType::BlobDeleteSchedule, CasEventStatus::Ok);
+                describeRetiredBlob(e, event_round, entry);
+                e.gc_condemn_round_number = entry.condemn_round;
+                e.payload_bytes = knownPayloadBytes(entry);
             });
         }
         for (const ReplacedEntry & replaced : merge.replaced)
         {
             const RetiredEntry & entry = merge.still_retired[replaced.row];
-            ProfileEvents::increment(ProfileEvents::CASGCRetireReplaced);
             /// RESURRECT-REUPLOAD-ORPHAN: the current object token differed from a stale retired entry;
             /// the fold superseded that entry and re-condemned the current token in the same window.
-            /// `detail["superseded_token"]` carries the STALE token the supersede
-            /// dropped — `entry.token` above is only the fresh CURRENT token, and without the old one
-            /// this event cannot tell an operator WHICH incarnation was replaced.
+            /// `old_object_version` names the incarnation the row named before.
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                describeRow(e, CasEventType::BlobRetireReplaced, entry);
-                e.outcome = "replaced";
-                e.reason = "current object token differs from the row's token: a republication replaced the "
-                           "incarnation; the row moved to the current token";
-                e.detail = {{"superseded_token", renderIncarnation(replaced.old_token)}};
+                classifyEvent(e, CasLogEventType::BlobCondemn, CasEventStatus::Ok);
+                describeRetiredBlob(e, event_round, entry);
+                e.old_object_version = renderIncarnation(replaced.old_token);
+                e.payload_bytes = knownPayloadBytes(entry);
             });
         }
     }
@@ -1287,32 +2065,38 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         }
         if (!suppress_destructive && !intent_deletes.empty())
         {
-            sendIntentDeletes(op, intent_deletes);
-            ProfileEvents::increment(ProfileEvents::CASGCIntentDeleted, intent_deletes.size());
-            ProfileEvents::increment(ProfileEvents::CASGCIntentDeletedOnSpare, intent_deletes.size() - first_spare_delete);
-            for (size_t i = 0; i < intent_deletes.size(); ++i)
-                EventEmitter{*store}.emit([&](CasEvent & e)
-                {
-                    const WriteOnceKey & key = intent_deletes[i];
-                    e.type = CasEventType::BlobIntentDelete;
-                    e.object_kind = CasEventObjectKind::Blob;
-                    if (const auto parsed = layout.parseBlobIntentKey(key.str()))
+            /// Rows for the chunks that were deleted are written even when a later chunk throws.
+            size_t delivered = 0;
+            const auto emit_delivered_rows = [&]
+            {
+                for (size_t i = 0; i < delivered; ++i)
+                    EventEmitter{*store}.emitContained([&](CasEvent & e)
                     {
-                        e.object_hash = blobIdOf(parsed->ref);
-                        if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
-                            e.token = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
-                    }
-                    e.round = new_round;
-                    e.gen = generation;
-                    e.outcome = "deleted";
-                    e.reason = i >= first_spare_delete
-                        ? "the blob is referenced again and its body has another incarnation than the intent names; the "
-                          "deletion intent is removed"
-                        : "the incarnation the intent names is gone from the key; the deletion intent is removed";
-                    e.detail = {{"key", key.str()}};
-                });
+                        const WriteOnceKey & key = intent_deletes[i];
+                        classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
+                            i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
+                        event_round.stamp(e);
+                        if (const auto parsed = layout.parseBlobIntentKey(key.str()))
+                        {
+                            e.blob_hash = blobIdOf(parsed->ref);
+                            if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
+                                e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
+                        }
+                        else
+                            e.object_key = key.str();
+                    });
+            };
+            try
+            {
+                sendIntentDeletes(op, intent_deletes, &delivered);
+            }
+            catch (...)
+            {
+                emit_delivered_rows();
+                throw;
+            }
+            emit_delivered_rows();
         }
-        pending_deletes_timer->metric("intents_deleted", suppress_destructive ? 0 : intent_deletes.size());
         if (unconfirmed_creates.count)
             LOG_WARNING(logger,
                 "CAS gc: {} deletion-intent creates were not confirmed this round; those blobs stay candidates and "
@@ -1337,8 +2121,8 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     }
 
     /// Outcome logs: write-once + byte-adopt (observation-bearing HEAD tokens — never the
-    /// deterministic-artifact path). The report counts this round's decisions, except for a shard whose
-    /// log an earlier attempt of the same round already wrote: that durable log is adopted and counted.
+    /// deterministic-artifact path). A shard whose log an earlier attempt of the same round already wrote
+    /// adopts that durable log; the report counts this attempt's answers either way.
     uint64_t outcome_rows_recorded = 0;
     uint64_t outcome_decisions = 0;
     for (const auto & [shard, log] : outcomes)
@@ -1378,32 +2162,14 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                     throw Exception(ErrorCodes::ABORTED,
                         "CAS gc: undecodable outcome log at {} cannot be adopted: {}", key, e.message());
                 }
-                OutcomeTally adopted;
-                for (const OutcomeEntry & o : log.entries)
-                    adopted.add(o.outcome);
-                outcome_tallies[shard] = adopted;
             }
         }
         else
             orThrow(std::move(written), fmt::format("CAS gc: outcome log at {}", key));
     }
-    for (const auto & [shard, tally] : outcome_tallies)
-    {
-        report.deleted += tally.deleted;
-        report.absent += tally.absent;
-        report.replaced += tally.replaced;
-        report.spared += tally.spared;
-    }
-    pending_deletes_timer->metric("bodies_deleted", report.bodies_deleted - bodies_deleted_before);
-    pending_deletes_timer->metric("intents_confirmed", report.intent_confirmed - intent_confirmed_before);
-    pending_deletes_timer->metric("deleted", report.deleted);
-    pending_deletes_timer->metric("absent", report.absent);
-    pending_deletes_timer->metric("replaced", report.replaced);
-    pending_deletes_timer->metric("spared", report.spared);
-    pending_deletes_timer->metric("outcome_logs_written", outcomes.size());
-    pending_deletes_timer->metric("outcome_rows_dropped", outcome_decisions - outcome_rows_recorded);
+    pending_deletes_timer->metric(GcKey::outcome_rows_dropped, outcome_decisions - outcome_rows_recorded);
     record_redelete_job_metrics();
-    pending_deletes_timer.reset();   /// emits the `pending_deletes` row
+    pending_deletes_timer.reset();   /// emits the `DeleteScheduledBlobs` row
 
     /// Retired-in-snapshot — there is NO separate retired-list object to publish anymore. The
     /// round's surviving condemned entries were already sealed as `RunMarker::Condemned` rows inside the fold's
@@ -1412,14 +2178,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
 
     /// The SINGLE round CAS publishes the round, adopted (generation, attempt), and retention cursor.
     ///
-    /// Phase `round_commit`. It deliberately covers BOTH the retention prune (heavy: LISTs and
+    /// Phase `CommitRound`. It deliberately covers BOTH the retention prune (heavy: LISTs and
     /// wholesale deletes, bounded at 64 generations a round) and the single `gc/state` CAS (trivial),
     /// because the prune's writes are only safe as a pre-CAS action and splitting the two would suggest
     /// they are independently retryable. `generations_visited` vs the prune's actual deletes is what
     /// separates the two costs inside the row.
     std::optional<GcPhaseTimer> round_commit_timer;
-    round_commit_timer.emplace(phase_sink, "round_commit");
-    const String manifest_sweep_cursor_before = state.manifest_sweep_cursor;
+    round_commit_timer.emplace(phase_hooks, GcPhase::CommitRound);
     GcState next = state;
     next.round = new_round;
     if (folded.intent_sweep_next_cursor)
@@ -1442,10 +2207,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     /// run/blob is independently protected via `referenced_generations` (captured pre-fold above).
     const uint64_t pruned_through_before = state.snap_pruned_through;
     pruneSupersededGenerations(generation, attempt, next, referenced_generations, suppress_destructive,
-                               round_work_budget);
-    round_commit_timer->metric("generations_visited", next.snap_pruned_through - pruned_through_before);
-    round_commit_timer->metric("pruned_through", next.snap_pruned_through);
-    round_commit_timer->metric("generations_referenced", referenced_generations.size());
+                               round_work_budget, *round_commit_timer);
+    round_commit_timer->metric(GcKey::generations_visited, next.snap_pruned_through - pruned_through_before);
+    round_commit_timer->metric(GcKey::retention_cursor_generation, next.snap_pruned_through);
     if (!suppress_destructive && folded.orphan_sweep.orphan_manifest_sweep_page_listed)
     {
         next.manifest_sweep_cursor = folded.orphan_sweep.next_cursor;
@@ -1469,24 +2233,15 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     }
     state_etag = orThrow(std::move(commit), "CAS gc round commit");
     state = std::move(next);
+    adoptStatistics(std::move(statistics_candidate));
+    reportSumsTransitions(folded.sealed_sums, folded.parent_sums, generation);
     creates_resume_after_ = round_work_budget.intent_creates.nextResumeAfter();
     /// A suppressed round takes no redelete slot, so its empty budget would look like the end of the queue.
     if (!suppress_destructive)
         redeletes_resume_after_ = round_work_budget.redeletes.nextResumeAfter();
     report.round = state.round;
-    round_commit_timer->metric("round", report.round);
-    round_commit_timer->metric("generation", generation);
-    round_commit_timer.reset();   /// emits the `round_commit` row
-
-    /// The retire pipeline's REMAINING sizes, read from the seal this round's CAS just
-    /// committed (`folded.fold_seal.condemned_summary` is TOTAL over every gc-shard -- see its own doc
-    /// comment in `CasFoldSealFormat.h`). Zero-shard pools (never folded) leave these at 0.
-    for (const auto & [shard, summary] : folded.fold_seal.condemned_summary)
-    {
-        report.pending_retired += summary.pending_total;
-        report.pending_candidates += summary.condemned_total - summary.pending_total;
-        report.pending_condemned += summary.condemned_total;
-    }
+    report.committed_generation = generation;
+    round_commit_timer.reset();   /// emits the `CommitRound` row
 
     /// Post-CAS reference-parent HAND-OFF DELETE. `pruneSupersededGenerations` SKIPS a
     /// generation the live seal still references AND advances `snap_pruned_through` PAST it
@@ -1500,13 +2255,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     /// a crash between the CAS and here leaks the prefix to fsck (single-crash window, no permanent leak —
     /// but note the cursor already advanced, so a plain retry will NOT re-attempt it; fsck is the backstop).
     ///
-    /// Phase `handoff_reclaim`, then phase `manifest_deletes`, both owed: the round committed, and nothing revisits
+    /// Phase `ReclaimUnusedGenerations`, then phase `DeleteRemovedPartManifests`, both owed: the round committed, and nothing revisits
     /// what it handed off. A stop that skipped the manifest deletes would leave them to the orphan sweep, the only
     /// backstop.
     {
         const auto owed = OwnerScope::owed();
         {
-            GcPhaseTimer t(phase_sink, "handoff_reclaim");
+            GcPhaseTimer t(phase_hooks, GcPhase::ReclaimUnusedGenerations);
             uint64_t objects_reclaimed = 0;
             std::set<uint64_t> new_referenced_generations;
             for (const RunRef & r : folded.fold_seal.blob_target_runs)
@@ -1523,7 +2278,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             /// the old generation on this very round and the next round's parent seal no longer names it.
             /// Nothing revisits it: `snap_pruned_through` is already past that generation and the wholesale
             /// prune only walks forward. The prefix is left to `fsck`, which is the same outcome this site
-            /// already documents for a crash in this window (see the `handoff_reclaim` comment above). Bounded --
+            /// already documents for a crash in this window (see the `ReclaimUnusedGenerations` comment above). Bounded --
             /// one small run per shard per occurrence of a suppressed round that also folded a delta -- and
             /// not a correctness problem, but it is the one place where the gate costs something permanent,
             /// so it is asserted rather than left to be discovered.
@@ -1541,7 +2296,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                     continue;   /// already reclaimed this round via another shard's ref
                 /// `bounded_remaining` draws from the hand-off's OWN reserve, never `UINT64_MAX` and never
                 /// `pruneSupersededGenerations`' shared remainder: this hand-off is a ONE-SHOT event (see the
-                /// `handoff_reclaim` comment above) -- a generation this call reclaims only PARTIALLY is left
+                /// `ReclaimUnusedGenerations` comment above) -- a generation this call reclaims only PARTIALLY is left
                 /// exactly like a crash in this window already is -- to `fsck`, never revisited by a later
                 /// round's hand-off (the parent-seal difference that triggers it does not recur once the ref
                 /// has moved). The prune, by contrast, safely retries an under-served generation next round
@@ -1554,14 +2309,16 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                     op, layout.gcGenPrefix(old_ref.key_generation), remaining);
                 round_work_budget.handoff_prefix_wholesale_objects_used += reclaimed;
                 objects_reclaimed += reclaimed;
+                t.publish(handed_off.size(), std::nullopt,
+                    {{GcKey::generations_reclaim_attempted, handed_off.size()}, {GcKey::objects_delete_attempted, objects_reclaimed}});
                 LOG_TRACE(logger,
                     "CAS GC hand-off: generation {} moved out of the live seal below the retention cursor "
                     "({} objects) — post-CAS wholesale reclaim (the prune had skipped it while referenced)",
                     old_ref.key_generation, reclaimed);
             }
-            t.metric("generations_reclaimed", handed_off.size());
-            t.metric("objects_reclaimed", objects_reclaimed);
-            t.metric("suppressed", suppress_destructive ? 1 : 0);
+            t.metric(GcKey::generations_reclaim_attempted, handed_off.size());
+            t.metric(GcKey::objects_delete_attempted, objects_reclaimed);
+            t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
         }
 
         /// Post-CAS: owner-removed manifest bodies — deleted ONLY now, after their decrements were
@@ -1574,9 +2331,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         /// gate below) leaves an entry for the orphan-manifest sweep to reclaim later.
         /// The bodies go in batch requests of write-once keys; see the block.
         ///
-        /// Phase `manifest_deletes`.
+        /// Phase `DeleteRemovedPartManifests`.
         {
-            GcPhaseTimer t(phase_sink, "manifest_deletes");
+            GcPhaseTimer t(phase_hooks, GcPhase::DeleteRemovedPartManifests);
             const uint64_t manifests_deleted_before = report.manifests_deleted;
             /// GATED. A manifest body is content the ref graph still describes until its decrements are both
             /// sealed AND taken on a round that could prove its frontier -- an unprovable round's `-1` may
@@ -1606,25 +2363,31 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                 /// A backend without `DeleteObjects` (GCS) falls back to one admitted delete per key here;
                 /// `chunk_entries`' per-key bookkeeping below is unaffected either way -- it counts objects
                 /// that are gone after this call returns, not how many requests it took to get them there.
-                requests += removeCohortWriteOnce(op, chunk, request_keys, Retry::standard());
-                for (const auto * entry : chunk_entries)
+                /// The count and the rows follow each completed request, so a later failing request leaves
+                /// neither a count without rows nor rows without a count.
+                size_t rows_emitted = 0;
+                requests += removeCohortWriteOnce(op, chunk, request_keys, Retry::standard(), [&](size_t keys)
                 {
-                    ++report.manifests_deleted;
-                    EventEmitter{*store}.emit([&](CasEvent & e)
+                    ProfileEvents::increment(ProfileEvents::CASManifestsDeleted, keys);
+                    report.manifests_deleted += keys;
+                    for (const auto * entry : std::span(chunk_entries).subspan(rows_emitted, keys))
                     {
-                        e.type = CasEventType::ManifestDelete;
-                        e.namespace_ = entry->first.root_namespace.string();
-                        e.object_kind = CasEventObjectKind::Manifest;
-                        e.object_hash = manifestRefDebugString(entry->first.ref);
-                        e.token = entry->second.render();
-                        e.round = new_round;
-                        e.gen = generation;
-                        e.outcome = "deleted_or_absent";
-                        e.reason = "owner-removed manifest body; batch delete of a write-once key after decrements adopted";
-                    });
-                }
+                        /// A batch answer does not tell a deleted key from an absent one.
+                        EventEmitter{*store}.emitContained([&](CasEvent & e)
+                        {
+                            classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok);
+                            event_round.stamp(e);
+                            e.namespace_ = entry->first.root_namespace.string();
+                            e.manifest_id = manifestRefDebugString(entry->first.ref);
+                            e.object_version = entry->second.render();
+                        });
+                    }
+                    rows_emitted += keys;
+                });
                 chunk.clear();
                 chunk_entries.clear();
+                const uint64_t accepted = report.manifests_deleted - manifests_deleted_before;
+                t.publish(accepted, mf_cleanup_now.size(), {{GcKey::manifests_deleted, accepted}, {GcKey::delete_requests, requests}});
             };
             for (const auto & entry : mf_cleanup_now)
             {
@@ -1635,10 +2398,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                     flush();
             }
             flush();
-            t.metric("attempted", attempted);
-            t.metric("accepted", report.manifests_deleted - manifests_deleted_before);
-            t.metric("requests", requests);
-            t.metric("suppressed", suppress_destructive ? 1 : 0);
+            t.metric(GcKey::manifest_deletes_attempted, attempted);
+            t.metric(GcKey::delete_requests, requests);
+            t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
         }
     }
 
@@ -1650,12 +2412,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     /// source edges into the adopted runs and placed cursor progress in the SAME `gc/state` CAS above.
     /// Only this post-CAS tail may delete candidate bodies. It runs before the janitor and the ref cleanup:
     /// those resume next round, while the commit moved the sweep cursor past these nominations.
-    /// Phase `orphan_sweep`.
+    /// Phase `DeleteOrphanManifests`.
     {
-        GcPhaseTimer t(phase_sink, "orphan_sweep");
+        GcPhaseTimer t(phase_hooks, GcPhase::DeleteOrphanManifests);
         ManifestSweepResult & sweep = folded.orphan_sweep;
-        t.metric("orphan_manifest_sweep_page_listed", sweep.orphan_manifest_sweep_page_listed ? 1 : 0);
-        t.metric("orphan_manifest_sweep_completed", sweep.wrapped ? 1 : 0);
+        t.metric(GcKey::is_manifest_page_listed, sweep.orphan_manifest_sweep_page_listed ? 1 : 0);
+        t.metric(GcKey::is_manifest_sweep_wrapped, sweep.wrapped ? 1 : 0);
+        UInt64 nominations_done = 0;
         for (const ManifestSweepResult::Nomination & nomination : sweep.nominations)
         {
             /// The nominated token was recorded from an earlier read, so the body is observed and compared by version
@@ -1666,74 +2429,79 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                 outcome = sameVersion(nomination.token, observed->etag)
                     ? op.remove(nomination.key, observed->etag, Retry::standard())
                     : Removal::Mismatch;
-            EventEmitter{*store}.emit([&](CasEvent & e)
+            const auto changed_message = [&]
             {
-                e.type = CasEventType::ManifestDelete;
+                return fmt::format("CAS orphan sweep: manifest key {} changed incarnation after the exact read; immutable "
+                    "manifest identity suffered illegal ABA, retained replacement", nomination.key);
+            };
+            /// Contained: a `Mismatch` throws right after, and the row must not replace that exception.
+            EventEmitter{*store}.emitContained([&](CasEvent & e)
+            {
+                if (!observed)
+                    classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Skipped, CasReasonCode::ObjectAbsent);
+                else if (outcome == Removal::Removed)
+                    classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok);
+                else if (outcome == Removal::Gone)
+                    classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok, CasReasonCode::ObjectAbsent);
+                else
+                {
+                    classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Failed);
+                    e.error_code = ErrorCodes::CORRUPTED_DATA;
+                    e.error = changed_message();
+                }
+                event_round.stamp(e);
                 e.namespace_ = nomination.id.root_namespace.string();
-                e.object_kind = CasEventObjectKind::Manifest;
-                e.object_hash = nomination.key;
-                e.token = renderIncarnation(nomination.token);
-                e.round = new_round;
-                e.gen = generation;
-                e.outcome = String{removalName(outcome)};
-                e.reason = "orphan-manifest sweep: source edges retired and adopted before exact-incarnation delete";
+                e.manifest_id = manifestRefDebugString(nomination.id.ref);
+                e.object_key = nomination.key;
+                e.object_version = renderIncarnation(nomination.token);
             });
             if (outcome == Removal::Mismatch)
-                throw Exception(ErrorCodes::CORRUPTED_DATA,
-                    "CAS orphan sweep: manifest key {} changed incarnation after the exact read; immutable "
-                    "manifest identity suffered illegal ABA, retained replacement", nomination.key);
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", changed_message());
+            /// An orphan already gone at the `HEAD` was sent no delete.
+            if (observed)
+                ProfileEvents::increment(ProfileEvents::CASManifestsDeleted);
             if (outcome == Removal::Removed)
                 ++sweep.deleted;
             else
                 ++sweep.skipped;
+            t.publish(++nominations_done, sweep.nominations.size(), {{GcKey::orphan_manifests_deleted, sweep.deleted}, {GcKey::orphan_manifests_skipped, sweep.skipped}});
         }
         reportSweepRetention(sweep);
-        t.metric("cursor_advanced", state.manifest_sweep_cursor != manifest_sweep_cursor_before ? 1 : 0);
-        t.metric("list_budget_keys", store->poolConfig().manifest_sweep_list_budget_keys);
-        t.metric("suppressed", suppress_destructive ? 1 : 0);
-        t.metric("listed", sweep.listed);
-        t.metric("floor_lookups", sweep.floor_lookups);
-        t.metric("floor_reads", sweep.floor_reads);
-        t.metric("deleted", sweep.deleted);
-        t.metric("skipped", sweep.skipped);
-        t.metric("undecodable", sweep.undecodable);
-        /// THE DELETION PREMISE'S SHARE OF `skipped`, BY REASON CLASS. The premise holds only for a
-        /// closed-and-folded epoch, so a pass in which everything examined was RETAINED is an ordinary
-        /// outcome, and without these numbers it is indistinguishable on the row from a pass that found
-        /// nothing to do.
-        /// A row where `deleted` is 0 and all five are 0 means the sweep genuinely had no candidates.
-        t.metric("retained_no_coverage", sweep.retained_no_coverage);
-        t.metric("retained_hold", sweep.retained_hold);
-        t.metric("retained_unconsumed_seal", sweep.retained_unconsumed_seal);
-        t.metric("retained_tail_removal", sweep.retained_tail_removal);
-        t.metric("retained_work_budget", sweep.retained_work_budget);
+        t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
+        t.metric(GcKey::manifest_keys_listed, sweep.listed);
+        t.metric(GcKey::orphan_manifests_deleted, sweep.deleted);
+        t.metric(GcKey::orphan_manifests_skipped, sweep.skipped);
+        t.metric(GcKey::manifests_undecodable, sweep.undecodable);
+        /// The deletion premise's share of `orphan_manifests_skipped`, by reason class. The premise holds only for a
+        /// closed-and-folded epoch, so a pass in which everything examined was retained is an ordinary outcome.
+        t.metric(GcKey::retained_no_coverage, sweep.retained_no_coverage);
+        t.metric(GcKey::retained_hold, sweep.retained_hold);
+        t.metric(GcKey::retained_unconsumed_seal, sweep.retained_unconsumed_seal);
+        t.metric(GcKey::retained_tail_removal, sweep.retained_tail_removal);
+        t.metric(GcKey::retained_work_budget, sweep.retained_work_budget);
     }
 
     uint64_t cleanup_evidence_rows = 0;
     for (const auto & [life_id, ref_life_state] : folded.fold_seal.ref_lives)
         cleanup_evidence_rows += ref_life_state.cleanup_evidence ? 1 : 0;
     runNamespaceJanitor(state, suppress_destructive, cleanup_evidence_rows);
-    /// Phase `ref_object_cleanup`. Emitted even when the whole pass is skipped (`trim_enabled` is
-    /// a test seam, `suppressed` gates the deletes), because "this phase did nothing and why" is exactly
-    /// what a reader of a round that reclaimed nothing needs to see.
+    /// Phase `DeleteFoldedRefObjects`. Emitted even when the whole pass is skipped, so a round that reclaimed
+    /// nothing shows why.
     {
-        GcPhaseTimer t(phase_sink, "ref_object_cleanup");
+        GcPhaseTimer t(phase_hooks, GcPhase::DeleteFoldedRefObjects);
         RefCleanupPassStats cleanup_stats;
         /// Runs before `t` emits its row, also when a delete chunk throws: the pass has then already
         /// deleted objects that the row must account for.
         SCOPE_EXIT_SAFE({
-            t.metric("suppressed", suppress_destructive ? 1 : 0);
-            t.metric("trim_enabled", trim_enabled ? 1 : 0);
-            t.metric("namespaces_planned", folded.ref_tables.size());
-            t.metric("objects_planned", cleanup_stats.objects_planned);
-            t.metric("objects_deleted", cleanup_stats.objects_deleted);
-            t.metric("namespaces_skipped", cleanup_stats.namespaces_skipped);
-            t.metric("stopped_lease_moved", cleanup_stats.stopped_lease_moved ? 1 : 0);
-            t.metric("stopped_authority_unverified", cleanup_stats.stopped_authority_unverified ? 1 : 0);
-            t.metric("chunks_under_catalog_change", cleanup_stats.chunks_under_catalog_change);
+            t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
+            t.metric(GcKey::ref_objects_planned, cleanup_stats.objects_planned);
+            t.metric(GcKey::ref_objects_deleted, cleanup_stats.objects_deleted);
+            t.metric(GcKey::namespaces_skipped, cleanup_stats.namespaces_skipped);
+            t.metric(GcKey::is_stopped_by_lease_move, cleanup_stats.stopped_lease_moved ? 1 : 0);
+            t.metric(GcKey::is_stopped_by_unverified_authority, cleanup_stats.stopped_authority_unverified ? 1 : 0);
         });
         if (trim_enabled)
-            cleanupRefObjects(folded, state.lease, suppress_destructive, round_work_budget, cleanup_stats);
+            cleanupRefObjects(folded, state.lease, suppress_destructive, round_work_budget, cleanup_stats, t);
     }
 
     return report;
@@ -1753,8 +2521,9 @@ void Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
     }
 }
 
-bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
-                           std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal)
+std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
+                                                     std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                                                     std::vector<CasEvent> * staged_events)
 {
     const Layout & layout = store->layout();
 
@@ -1771,16 +2540,34 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
     /// order, exactly as they always did.
     const auto got = reads.takeRead(key, ReadFamily::Manifest);
     if (!got)
-        return false;   /// absent body: caller decides (missing-body precommit OK; committed => fail closed)
-    ProfileEvents::increment(ProfileEvents::CASRefManifestBodyFoldGets);   /// one body GET per manifest fold
+        return std::nullopt;   /// absent body: caller decides (missing-body precommit OK; committed => fail closed)
+    return foldManifestBody(id, *got, sign, deltas, mf_cleanup, txn_ordinal, staged_events);
+}
 
-    const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
+ManifestFigures Gc::foldManifestBody(const ManifestId & id, const Object & got, int sign, std::vector<BlobDelta> & deltas,
+                                     std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                                     std::vector<CasEvent> * staged_events)
+{
+    return foldDecodedManifest(id, got, decodeFoldedManifest(id, got), sign, deltas, mf_cleanup, txn_ordinal, staged_events);
+}
+
+PartManifest Gc::decodeFoldedManifest(const ManifestId & id, const Object & got) const
+{
+    const String key = store->layout().manifestKey(id);
+    PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got.bytes));
     if (!refMatchesBody(id.ref, body))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS gc fold: manifest body ref mismatch at {} (refMatchesBody fail-closed)", key);
     if (!manifestNamespaceMatches(id.root_namespace, body))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS gc fold: manifest body namespace mismatch at {} (manifestNamespaceMatches fail-closed)", key);
+    return body;
+}
+
+ManifestFigures Gc::foldDecodedManifest(const ManifestId & id, const Object & got, const PartManifest & body, int sign,
+                                        std::vector<BlobDelta> & deltas, std::map<ManifestId, Etag> & mf_cleanup,
+                                        uint32_t txn_ordinal, std::vector<CasEvent> * staged_events)
+{
     /// The manifest-wide `blob_hash_len` foreign-width gate is GONE (the field
     /// itself was deleted — entries now carry their own per-entry algo/width). `decodePartManifest`
     /// already fail-closes on an algo byte this BUILD does not know (`blobHashAlgoFromWord` throws
@@ -1815,33 +2602,41 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
                 .ref = entry.ref,
                 .source_id = sourceEdgeId(id, entry.path),
                 .remove = (sign < 0),
-                .txn_ordinal = txn_ordinal});
-            /// A folded owner edge over this blob (the manifest-model analog of the old
-            /// `RootAdd`). +1 = the manifest's owner activated this blob's reference; -1 =
-            /// the owner was removed, dropping the reference. Reconstructs WHY a blob's in-degree moved.
-            EventEmitter{*store}.emit([&](CasEvent & ev)
-            {
-                ev.type = sign > 0 ? CasEventType::RootAdd : CasEventType::RootRemove;
-                ev.namespace_ = id.root_namespace.string();
-                ev.object_kind = CasEventObjectKind::Blob;
-                ev.object_hash = blobIdOf(entry.ref);
-                ev.outcome = sign > 0 ? "edge_added" : "edge_removed";
-                ev.reason = sign > 0
-                    ? "fold: manifest owner activated; +1 blob edge"
-                    : "fold: manifest owner removed; -1 blob edge";
-                ev.detail = {{"manifest_ref_instance", manifestRefDebugString(id.ref)},
-                             {"path", entry.path}};
-            });
+                .txn_ordinal = txn_ordinal,
+                .size = entry.blob_size});
         }
 
+    if (staged_events && store->hasEventSink())
+    {
+        /// A row that cannot be built is dropped; it must not fail the fold.
+        const size_t staged_before = staged_events->size();
+        try
+        {
+            CasEvent & ev = staged_events->emplace_back();
+            classifyEvent(ev, sign > 0 ? CasLogEventType::ManifestActivate : CasLogEventType::ManifestRelease, CasEventStatus::Ok);
+            ev.namespace_ = id.root_namespace.string();
+            ev.manifest_id = manifestRefDebugString(id.ref);
+            ev.object_version = got.etag.render();
+            ev.stored_bytes = got.bytes.size();
+            fillManifestContents(ev, body.entries, store->maxEventFileListEntries());
+        }
+        catch (...)
+        {
+            if (staged_events->size() > staged_before)
+                staged_events->pop_back();
+            logDroppedEvent();
+        }
+    }
+
     if (sign < 0)
-        mf_cleanup.emplace(id, got->etag);   /// owner removed: defer the exact body delete to recheck
-    return true;
+        mf_cleanup.emplace(id, got.etag);   /// owner removed: defer the exact body delete to recheck
+    return manifestFiguresOf(body, got.bytes.size());
 }
 
 Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
                                                     const std::map<String, RefTableListing> & ref_tables,
-                                                    const CasRefCatalog::Snapshot & catalog_cut)
+                                                    const CasRefCatalog::Snapshot & catalog_cut,
+                                                    const std::function<void()> & throw_if_stopped)
 {
     /// Read the checkpoint of every namespace in the round's catalog cut, every namespace `ref_tables`
     /// names, PLUS every namespace a HELD row in `parent_cursors` names. A catalog-only namespace is the
@@ -1905,6 +2700,8 @@ Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
     {
         const String & ns_str = witness_key.ns;
         const String & ckpt_key = witness_key.ckpt_key;
+        if (throw_if_stopped)
+            throw_if_stopped();
         topUpWitnessHints();
         /// THE GET AND THE DECODE ARE SPLIT HERE, rather than taken together through `readCkpt`, so the
         /// catch below can scope to the DECODE ALONE. Wrapping the read too would turn a transport
@@ -1949,7 +2746,8 @@ Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
     return out;
 }
 
-std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
+std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef(bool unsealed_generations_are_debris,
+                                                                     const std::function<void()> & throw_if_stopped)
 {
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
@@ -1963,30 +2761,19 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     std::set<uint64_t> listed_generations;
     bool listed_anything = false;
     std::optional<std::pair<uint64_t, uint64_t>> newest;
+    throw_if_stopped();
     op.forEachListedKey(top, [&](const ListedKey & k)
     {
         listed_anything = true;
-        const size_t from = top.size();
-        const size_t gen_end = k.key.find('/', from);
-        if (gen_end == String::npos)
-            return true;
-        uint64_t generation = 0;
-        try
-        {
-            generation = std::stoull(k.key.substr(from, gen_end - from));
-        }
-        catch (...) // NOLINT(bugprone-empty-catch)
-        {
-            return true;   /// foreign key shape under `gc/gen` is debris, not a generation number
-        }
-        listed_generations.insert(generation);
+        if (const std::optional<uint64_t> generation = layout.generationOfGcGenKey(k.key))
+            listed_generations.insert(*generation);
         return true;
-    }, Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
+    }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_if_stopped);
     const uint64_t listed_max_generation = listed_generations.empty() ? 0 : *listed_generations.rbegin();
 
     /// STEP DOWN THROUGH THE GENERATIONS THE LISTING ITSELF REPORTED until one carries a seal. The
     /// newest generation routinely exists WITHOUT one: a round writes its runs during the reduce phase
-    /// and its fold seal only in phase `fold_seal_write`, so an ordinary crash in between leaves exactly that
+    /// and its fold seal only in phase `WriteFoldSeal`, so an ordinary crash in between leaves exactly that
     /// shape. Stopping at the maximum would then refuse a pool whose holds are sitting readable one
     /// generation down -- turning a plain crash into "recreate the pool".
     ///
@@ -2000,7 +2787,7 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     /// instead of being skipped over in favour of an older, readable one.
     for (auto it = listed_generations.rbegin(); it != listed_generations.rend(); ++it)
     {
-        if (const auto probe = probeGenerationForSeal(*it); probe.seal_attempt)
+        if (const auto probe = probeGenerationForSeal(*it, throw_if_stopped); probe.seal_attempt)
         {
             newest = std::make_pair(*it, *probe.seal_attempt);
             break;
@@ -2025,7 +2812,7 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     for (uint64_t above = 1; above <= kProbeGenerationsAbove; ++above)
     {
         const uint64_t generation = listed_max_generation + above;
-        const GenerationSealProbe probe = probeGenerationForSeal(generation);
+        const GenerationSealProbe probe = probeGenerationForSeal(generation, throw_if_stopped);
         if (!probe.seal_attempt)
             continue;
         throw Exception(ErrorCodes::CORRUPTED_DATA,
@@ -2039,11 +2826,12 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     if (newest)
         return newest;
 
-    /// THE VIRGIN VERDICT, and everything it rests on. `gc/state` is already known absent or
-    /// unreadable (the caller's precondition); the wide listing found nothing; and one narrow probe of
+    /// THE VIRGIN VERDICT, and everything it rests on. `gc/state` is already known to adopt no fold
+    /// seal (the caller's precondition); the wide listing found no seal; and one narrow probe of
     /// generation 1 -- the first generation any pool would ever mint -- also finds nothing. That is
     /// three pieces of ENUMERATION evidence and no point read, because the seal key's attempt component
-    /// has no arithmetic successor to probe.
+    /// has no arithmetic successor to probe. A caller that reads unsealed generations as debris gets the
+    /// verdict when both found objects but no seal.
     ///
     /// NAMED RESIDUAL, and the generation-1 probe NARROWS it rather than closing it. On a pool that has
     /// been pruned, generation 1 LEGITIMATELY does not exist -- `pruneSupersededGenerations` deletes
@@ -2056,8 +2844,8 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     /// generation alone. The fix is a derivable per-generation marker that CAN be point-read, and it
     /// would survive the blackout precisely because it needs no enumeration. Anything the listing DOES
     /// show above its own maximum is caught by the refusal above instead.
-    const GenerationSealProbe genesis = probeGenerationForSeal(1);
-    if (listed_anything || genesis.generation_exists)
+    const GenerationSealProbe genesis = probeGenerationForSeal(1, throw_if_stopped);
+    if ((listed_anything || genesis.generation_exists) && !unsealed_generations_are_debris)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS GC rebuild: the pool-wide enumeration of {} yielded no fold seal, yet {} -- so the "
             "pool is NOT provably new and its holds cannot be enumerated. GC refuses to rebuild; this "
@@ -2066,56 +2854,49 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
             listed_anything ? "that enumeration did return objects under it"
                             : "a narrow probe of generation 1 found objects the wide listing omitted");
 
-    ProfileEvents::increment(ProfileEvents::CASGCRebuildVirginByEnumeration);
     LOG_WARNING(logger,
         "CAS GC rebuild PROCEEDING AS NEVER-SEALED: no fold seal was found by the broad listing of {} "
-        "or by the generation-1 probe, and gc/state is absent or unreadable, so NO durable hold is "
-        "carried forward. IMPLICATION: if this pool HAS sealed and then pruned, generation 1 is gone "
-        "legitimately and this verdict rests on a total enumeration blackout -- holds may be lost and "
+        "or by the generation-1 probe{}, and gc/state adopts no fold seal (it is absent, unreadable or at "
+        "generation 0), so NO durable hold is carried forward. IMPLICATION: if this pool HAS sealed and "
+        "then pruned, generation 1 is gone legitimately and this verdict rests on a total enumeration "
+        "blackout -- holds may be lost and "
         "GC may reclaim blobs a held namespace still protects. The verdict rests on ENUMERATION ALONE: "
         "no point read can prove it, because a fold seal key needs an attempt component that is a "
         "lease sequence number. Verify with the store operator that the object listing is complete "
         "before trusting this rebuild.",
-        top);
+        top,
+        listed_anything || genesis.generation_exists
+            ? "; the generations they found hold no seal and are taken as debris of an interrupted round" : "");
     return std::nullopt;
 }
 
-Gc::GenerationSealProbe Gc::probeGenerationForSeal(uint64_t generation)
+Gc::GenerationSealProbe Gc::probeGenerationForSeal(uint64_t generation, const std::function<void()> & throw_if_stopped)
 {
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
 
     GenerationSealProbe probe;
+    throw_if_stopped();
     op.forEachListedKey(layout.gcGenPrefix(generation), [&](const ListedKey & k)
     {
         probe.generation_exists = true;   /// ANY object proves this generation was minted
-        /// Parse a candidate attempt out of the path and then PROVE it by rebuilding the key: only a
-        /// string `foldSealKey` itself would have produced is a fold seal. Everything else under a
-        /// generation -- run objects, outcome sets, debris of a lost era -- must not get to decide
-        /// which baseline this pool's holds are read from.
-        static constexpr std::string_view kAttempt = "/attempt/";
-        const size_t a_begin = k.key.find(kAttempt);
-        if (a_begin == String::npos)
-            return true;
-        const size_t a_from = a_begin + kAttempt.size();
-        const size_t a_end = k.key.find('/', a_from);
-        if (a_end == String::npos)
-            return true;
-        uint64_t attempt = 0;
-        try
+        /// Only a key `foldSealKey` itself would produce is a seal. A seal-named key of another shape is refused rather
+        /// than read as debris: skipping it could drop the holds it carries.
+        const std::optional<uint64_t> attempt = layout.foldSealAttemptOf(k.key, generation);
+        if (!attempt)
         {
-            attempt = std::stoull(k.key.substr(a_from, a_end - a_from));
-        }
-        catch (...) // NOLINT(bugprone-empty-catch)
-        {
-            return true;   /// foreign key shape is debris, not an attempt
-        }
-        if (layout.foldSealKey(generation, attempt) != k.key)
+            if (k.key.ends_with("/fold_seal"))
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "CAS GC rebuild: '{}' is named as a fold seal of generation {} but is not a key GC writes, so the "
+                    "holds of this pool cannot be read unambiguously. GC refuses to rebuild; remove the object if it is "
+                    "not a GC seal and retry.",
+                    k.key, generation);
             return true;
-        if (!probe.seal_attempt || *probe.seal_attempt < attempt)
-            probe.seal_attempt = attempt;
+        }
+        if (!probe.seal_attempt || *probe.seal_attempt < *attempt)
+            probe.seal_attempt = *attempt;
         return true;
-    }, Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
+    }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_if_stopped);
     return probe;
 }
 
@@ -2295,6 +3076,28 @@ PlannedRecord classifyPlannedRecord(const Object & object, const String & key, c
     return {.kind = PlannedRecord::Kind::Seal, .head = *successor};
 }
 
+/// A walk's reader that serves the bodies planning kept and reads every other key inline. It hints nothing.
+class RetainedRefBodiesReader final : public KeyReader
+{
+public:
+    RetainedRefBodiesReader(CasOperation & op_, RetainedRefBodies & retained_) : op(op_), retained(retained_) {}
+
+    void hint(const String &) override {}
+    std::optional<Object> take(const String & key) override
+    {
+        if (std::optional<Object> kept = retained.take(key))
+            return kept;
+        return op.read(key, Retry::standard());
+    }
+    void discard(const String &) override {}
+    size_t pending() const override { return 0; }
+    size_t window() const override { return 0; }
+
+private:
+    CasOperation & op;
+    RetainedRefBodies & retained;
+};
+
 uint64_t saturatingAdd(uint64_t a, uint64_t b)
 {
     return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
@@ -2304,12 +3107,13 @@ uint64_t saturatingAdd(uint64_t a, uint64_t b)
 /// always reads. In each epoch it reads the greatest hinted id above the last record read present, doubles past
 /// that record to the first key read absent and bisects strictly between the two; a seal sends it to the head
 /// the seal's body names. Every absence it relies on is an exact `GET` answered absent, and every read error
-/// propagates. Bodies it reads go to `retained`; its absent reads are added to `absent_probes`. It asks
+/// propagates. Bodies it reads go to `retained`; its absent reads are added to `ref_log_absent_reads`. It asks
 /// `stop_requested` before every read and returns no plan once it answers true, because what it read so far
 /// fixes no stop.
 std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layout, const NamespaceLifeId & life,
                                         const RefTxnId & first, const RefLifeHint & hint, RetainedRefBodies & retained,
-                                        uint64_t & absent_probes, const std::function<bool()> & stop_requested)
+                                        uint64_t & absent_probes, const std::function<bool()> & stop_requested,
+                                        uint64_t max_crossings = kRefPlanMaxCrossings)
 {
     RefStopPlan plan;
     plan.hint_empty = std::upper_bound(hint.logs.begin(), hint.logs.end(), first) == hint.logs.end();
@@ -2329,7 +3133,6 @@ std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layo
             ++absent_probes;
             return std::nullopt;
         }
-        ProfileEvents::increment(ProfileEvents::CASRefLogBodyGets);
         const PlannedRecord record = classifyPlannedRecord(*got, key, life, id);
         retained.keep(key, std::move(*got));
         return record;
@@ -2398,7 +3201,7 @@ std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layo
             case PlannedRecord::Kind::End:
                 return plan;
             case PlannedRecord::Kind::Seal:
-                if (plan.crossings == kRefPlanMaxCrossings)
+                if (plan.crossings == max_crossings)
                 {
                     plan.crossing_limit_reached = true;
                     return plan;
@@ -2412,17 +3215,37 @@ std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layo
 
 }
 
+IntentCreateResult Gc::createIntentOnWorker(CasOperation & worker, const Layout & layout, const BlobRef & ref,
+                                            const CanonicalIdentity & identity) const
+{
+    IntentCreateResult created;
+    try
+    {
+        created = createBlobIntent(worker, layout, ref, identity, Retry::standard());
+    }
+    catch (...)
+    {
+        LOG_WARNING(logger,
+            "CAS gc: the deletion-intent create of blob {} failed; the round fails before its commit: {}",
+            blobIdOf(ref), getCurrentExceptionMessage(false));
+        throw;
+    }
+    if (created.outcome == IntentCreate::Unconfirmed)
+        ProfileEvents::increment(ProfileEvents::CASGCIntentCreatesUnconfirmed);
+    return created;
+}
+
 Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                         RoundReport & report,
                         uint64_t current_round, const RefPlan & walk_plan, UniversePolicy policy,
-                        GcRoundWorkBudget & work_budget, bool run_orphan_manifest_sweep)
+                        GcRoundWorkBudget & work_budget, bool run_orphan_manifest_sweep,
+                        const GcEventRound & event_round)
 {
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
-    /// The fold's read-ahead. It fetches through `op`'s own admitted generation and hands every result
-    /// back at the site that would otherwise have read inline, so the walk's order, its counters, its
-    /// holds and its events are what they were; only the moment of the fetch moves. At
-    /// `gc_io_concurrency` 1 it hints nothing and every take IS the original inline read.
+    /// The fold's read-ahead and jobs. A hinted read fetches through `op`'s own admitted generation and is taken at
+    /// the site, and in the order, of the inline read; only the moment of the fetch moves. At `gc_io_concurrency` 1
+    /// it hints nothing and every take is the inline read.
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
     reads.enableFamilyAccounting(intake_clock_ns);
     FoldResult result;
@@ -2435,10 +3258,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// because it does not consult the listing for completeness at all -- it walks by exact key from
     /// the cursor.
     ///
-    /// Phase `fold_ref_group`: the strict regrouping -- what this round will fold, decided before it
+    /// Phase `GroupRefObjects`: the strict regrouping -- what this round will fold, decided before it
     /// reads a single body. No I/O: the keys are already in hand.
     std::optional<GcPhaseTimer> ref_list_timer;
-    ref_list_timer.emplace(phase_sink, "fold_ref_group");
+    ref_list_timer.emplace(phase_hooks, GcPhase::GroupRefObjects);
     const RefScanSummary & ref_scan = walk_plan.refScan();
     const std::vector<String> & ref_object_keys = ref_scan.keys;
 
@@ -2503,13 +3326,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     for (const auto & [ns_str, listing] : ref_tables)
         result.root_shards.emplace_back(RootNamespace{ns_str}, 0);
 
-    ref_list_timer->metric("ref_keys_listed", ref_object_keys.size());
-    ref_list_timer->metric("namespaces_seen", ref_tables.size());
-    /// The round's only remaining whole-round ref abort: a key attributable to no namespace. Reported on
-    /// every round, healthy or not — a column that is always 0 is what makes the one round where it is
-    /// not stand out.
-    ref_list_timer->metric("ref_folding_aborted", ref_folding_aborted ? 1 : 0);
-    ref_list_timer.reset();   /// emits the `fold_ref_group` row
+    ref_list_timer->metric(GcKey::namespaces_with_ref_objects, ref_tables.size());
+    /// The round's only whole-round ref abort: a key attributable to no namespace.
+    ref_list_timer->metric(GcKey::is_ref_folding_aborted, ref_folding_aborted ? 1 : 0);
+    ref_list_timer.reset();   /// emits the `GroupRefObjects` row
 
     /// Parent cursors — the per-(ns,shard) cursors a prior round sealed. `listRefPrefix` read them from
     /// the fold seal at the adopted (snap_generation, snap_attempt) before it built this round's one
@@ -2522,14 +3342,12 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// protected. NOTE the distinction from a PRESENT seal with empty `ref_lives` (a legitimate
     /// empty-universe generation) — the audit keys on object absence, not coverage emptiness.
     ///
-    /// Phase `fold_seal_read`. The scope reaches down to `discover_ref_seal` below, because that is
-    /// a SECOND GET of the SAME key at the SAME (generation, attempt) -- the two reads belong on one row
-    /// or the redundancy is invisible. Everything between them is I/O-free (a `resize`, three lambda
+    /// Phase `LoadFoldState`. The scope reaches down to `discover_ref_seal` below, because that is
+    /// a SECOND GET of the SAME key at the SAME (generation, attempt): the two reads belong on one row.
+    /// Everything between them is I/O-free (a `resize`, three lambda
     /// DEFINITIONS, and plain assignments), so the duration is honestly the two GETs and their decodes.
-    /// Instrumented, NOT fixed: removing the second read is a behaviour change, and the `redundant_reads`
-    /// metric is the evidence for deciding it.
     std::optional<GcPhaseTimer> seal_read_timer;
-    seal_read_timer.emplace(phase_sink, "fold_seal_read");
+    seal_read_timer.emplace(phase_hooks, GcPhase::LoadFoldState);
     const std::optional<CasFoldSeal> adopted_seal = readFoldSeal(state.snap_generation, state.snap_attempt);
     if (!adopted_seal && state.snap_generation > 0)
     {
@@ -2544,7 +3362,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// it. The successor seal owns its mutable copy; this separate const snapshot remains the prior
     /// coverage/hold view while the successor earns changes later in this fold.
     const std::map<UInt128, RefLifeFoldState> parent_ref_lives = walk_plan.parentFoldStates();
-    const uint64_t dropped_parent_ref_lives = walk_plan.droppedParentRows();
     result.fold_seal.ref_lives = walk_plan.successorFoldStates();
 
     /// Retired-in-snapshot: the prior generation's condemned entries RIDE the source-edge run as
@@ -2555,114 +3372,35 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     const uint64_t condemn_round = state.round + 1;
     result.retired_merge.resize(state.gc_shards);
 
-    /// HEAD READ-AHEAD FOR THE REDUCE PHASE. `head_candidates[shard]` is filled in that phase with the
-    /// blobs the merge can bring to in-degree zero, in the merge's own ascending key order; `head_blob`
-    /// below tops the hints up a window deep before each take. It is EMPTY everywhere else, the whole of
-    /// intake included, so every take outside that phase is the plain inline HEAD.
-    ///
-    /// Hints are issued from INSIDE the lambda rather than in one burst at phase start, so the requests
-    /// this can ever add are bounded by one window past the last candidate the merge actually reaches.
-    /// A superset that overshoots badly therefore costs a window, not its own size -- which matters
-    /// because nothing bounds a round's condemnation count.
-    std::vector<std::vector<BlobRef>> head_candidates(state.gc_shards);
-    size_t head_hint_shard = 0;
-    size_t next_head_hint = 0;
-    const auto topUpHeadHints = [&]
-    {
-        const std::vector<BlobRef> & shard_candidates = head_candidates[head_hint_shard];
-        while (next_head_hint < shard_candidates.size() && reads.pendingHeads() < reads.window())
-            reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]));
-    };
-
-    /// Condemn-time observation: ONE HEAD per new zero-transition captures the exact incarnation token
-    /// the intent and the eventual delete name (absent, or a token with no identity => nothing to condemn).
-    /// Emits the Candidate trail (IndegZero / GcRetireObserve / BlobRetire) where the decision is made.
-    ///
-    /// THE READ-AHEAD NEVER RUNS THIS LAMBDA, only feeds it: the trail and the counters below must not run
-    /// over a superset of the candidates. The prefetch is a bare HEAD issued after the cut.
     /// A body shorter than the pool's envelope is not a blob GC can account for: counted and recorded, and the
     /// fold neither condemns, adopts nor deletes it, so one bad object cannot stop every round.
     const uint64_t blob_header_len = store->poolMeta().blob_header_len;
-    const auto undecodableHead = [&](const BlobRef & ref, const Meta & observed, bool spared) -> BlobHead
+    const auto undecodableHead = [&](const BlobRef & ref, const Meta & observed, bool spared)
     {
         ProfileEvents::increment(ProfileEvents::CASGCUndecodableBlobBody);
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
-            e.type = CasEventType::CorruptDecode;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.token = observed.etag.render();
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.outcome = spared ? "spared" : "carried";
-            e.reason = spared
-                ? "the body is shorter than the pool's blob envelope; the blob is referenced again, so GC drops its row, "
-                  "keeps its intent and deletes nothing"
-                : "the body is shorter than the pool's blob envelope; GC neither condemns nor deletes it";
-            e.detail = {{"key", layout.blobKey(ref)}, {"size", std::to_string(observed.size)},
-                        {"envelope", std::to_string(blob_header_len)}};
+            classifyEvent(e, CasLogEventType::BlobHeaderValidate, CasEventStatus::Failed,
+                spared ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
+            event_round.stamp(e);
+            e.blob_hash = blobIdOf(ref);
+            e.object_version = observed.etag.render();
+            e.stored_bytes = observed.size;
+            e.error_code = ErrorCodes::CORRUPTED_DATA;
+            e.error = fmt::format("body of {} bytes is shorter than the blob header of {} bytes", observed.size, blob_header_len);
         });
-        return BlobHead::undecodableBody();
     };
-    /// GC accounts a blob by its payload size, without the pool's envelope.
-    const auto blobHeadOf = [&](const BlobRef & ref, std::optional<Meta> observed, bool spared = false) -> BlobHead
+    const auto blobHeadOf = [&](const BlobRef & ref, const std::optional<Meta> & observed, bool spared = false) -> BlobHead
     {
-        if (!observed)
-            return std::nullopt;
-        if (observed->size < blob_header_len)
-            return undecodableHead(ref, *observed, spared);
-        observed->size -= blob_header_len;
-        return std::move(*observed);
-    };
-
-    const auto head_blob = [&](const BlobRef & ref) -> BlobHead
-    {
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::IndegZero;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.reason = "last folded owner edge dropped; in-degree reached 0";
-        });
-        topUpHeadHints();
-        const std::optional<Meta> observed = reads.takeHead(layout.blobKey(ref));
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::GcRetireObserve;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.token = observed ? observed->etag.render() : "";
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.outcome = observed ? "present" : "absent";
-            e.reason = "zero-in-degree candidate; observe the current incarnation";
-        });
-        BlobHead head = blobHeadOf(ref, observed);
-        if (!head.meta || !head.meta->etag.canonical())
-            return head;
-        ++report.candidates;
-        ++report.condemned;
-        ProfileEvents::increment(ProfileEvents::CASGCRetiredCondemned);
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::BlobRetire;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.token = head.meta->etag.render();
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.outcome = "retired";
-            e.reason = "condemned zero-in-degree candidate; entering the current retired list";
-        });
+        BlobHead head = classifyBlobBody(observed, blob_header_len);
+        if (head.undecodable)
+            undecodableHead(ref, *observed, spared);
         return head;
     };
 
     /// The decision `HEAD` of a touched key that has a row: every rule of that row in this round reads it,
-    /// whatever it answers. A plain HEAD with no events and no counters; a move to another incarnation emits
-    /// `blob_retire_replaced` once, from `merge.replaced`. It is sent inline, not read ahead, so it is
-    /// never older than the cut and the observations that preceded it.
+    /// whatever it answers. A plain HEAD with no events and no counters. It is sent inline from the round thread,
+    /// while the merge decides the row, not read ahead.
     const auto peek_head = [&](const BlobRef & ref) -> BlobHead
     {
         return blobHeadOf(ref, op.head(layout.blobKey(ref), Retry::standard()));
@@ -2674,6 +3412,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::unordered_set<String> spare_head_reserved;
     /// The pending row whose redelete slot the fold has taken and whose `HEAD` it takes next.
     std::optional<String> settling_pending_head;
+    uint64_t pending_heads_hinted_at_settle = 0;
+    uint64_t spare_heads_hinted_at_settle = 0;
 
     /// The `HEAD` before a pending row's body delete, taken when the merge settles the row. It is sent in the
     /// merge, so after the round's cut and before the row's run is written. A failed `HEAD` fails the round before
@@ -2685,11 +3425,11 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         settling_pending_head.reset();
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key));
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::PendingHead));
         }
         catch (...)
         {
-            countRetired(RetiredCount::BodyDeleteFailed);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed);
             ++report.body_delete_failed;
             LOG_WARNING(logger,
                 "CAS gc: the HEAD before the pending delete of blob {} (key `{}`) failed; the round fails before its "
@@ -2707,7 +3447,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         spare_head_reserved.erase(key);
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key), /*spared*/ true);
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::SpareHead), /*spared*/ true);
         }
         catch (...)
         {
@@ -2718,44 +3458,117 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
     };
 
-    /// Sent in the fold, on the I/O pool up to `gc_io_concurrency` at a time, and answered before the row is
-    /// written: only a confirmed create may record `pending`. Once a create throws, the round fails with that
-    /// error, and `GcReadAhead::startCreate` sends none of the creates not started yet.
+    /// The fold's jobs, this one and `fresh_request`, run inline at width 1 and otherwise on the I/O pool,
+    /// `gc_io_concurrency` at a time. The fold takes an answer before it writes the row: only a confirmed create may
+    /// record `pending`. Once a job throws, the round fails with that error, and `GcReadAhead::startJob` sends none
+    /// of the jobs not started yet.
     const auto create_request = [this, layout_ptr = &layout](const BlobRef & ref, const CanonicalIdentity & identity)
     {
-        return [this, layout_ptr, ref, identity](CasOperation & worker) -> IntentCreateResult
+        return [this, layout_ptr, ref, identity](CasOperation & worker)
         {
-            IntentCreateResult created;
+            return createIntentOnWorker(worker, *layout_ptr, ref, identity);
+        };
+    };
+
+    /// The job of a blob that reached in-degree zero with no row: ONE `HEAD`, the pure decision, and the intent
+    /// create on `Create`, all on the worker (inline at width 1). It holds values, the `Gc` and the `Layout` only,
+    /// which outlive `reads`.
+    struct FreshTransitionJobAnswer
+    {
+        std::optional<Meta> observed;
+        FreshTransitionAnswer answer;
+    };
+    const auto fresh_request = [this, layout_ptr = &layout, blob_header_len](const BlobRef & ref, const IntentRuleInput & input)
+    {
+        return [this, layout_ptr, blob_header_len, ref, input](CasOperation & worker)
+        {
+            FreshTransitionJobAnswer out;
+            /// `createIntentOnWorker` logs its own failure, so a failed create is not logged again here.
+            std::string_view stage = "head";
             try
             {
-                created = createBlobIntent(worker, *layout_ptr, ref, identity, Retry::standard());
+                out.answer = runFreshTransition(ref, input,
+                    [&](const BlobRef &)
+                    {
+                        out.observed = worker.head(layout_ptr->blobKey(ref), Retry::standard());
+                        stage = "decide";
+                        return classifyBlobBody(out.observed, blob_header_len);
+                    },
+                    [&](const BlobRef & created_ref, const CanonicalIdentity & identity)
+                    {
+                        stage = "create";
+                        return createIntentOnWorker(worker, *layout_ptr, created_ref, identity);
+                    });
             }
             catch (...)
             {
-                LOG_WARNING(logger,
-                    "CAS gc: the deletion-intent create of blob {} failed; the round fails before its commit and sends no "
-                    "further create: {}", blobIdOf(ref), getCurrentExceptionMessage(false));
+                if (stage != "create")
+                    LOG_WARNING(logger,
+                        "CAS gc: the {} of candidate blob {} (key `{}`) failed; the round fails before its commit: {}",
+                        stage == "head" ? "HEAD" : "decision", blobIdOf(ref), layout_ptr->blobKey(ref),
+                        getCurrentExceptionMessage(false));
                 throw;
             }
-            if (created.outcome == IntentCreate::Created)
-                ProfileEvents::increment(ProfileEvents::CASGCIntentCreated);
-            else if (created.outcome == IntentCreate::ConfirmedExisting)
-                ProfileEvents::increment(ProfileEvents::CASGCIntentConfirmedExisting);
-            else
-                ProfileEvents::increment(ProfileEvents::CASGCIntentUnconfirmedCarry);
-            return created;
+            return out;
         };
     };
-    IntentCreates create_intent;
-    create_intent.start = [&reads, &create_request](const BlobRef & ref, const CanonicalIdentity & identity)
+    uint64_t candidate_head_takes = 0;
+    FoldJobs fold_jobs;
+    /// The trail and the counters of a fresh transition come from its answer, on the round thread, in start order:
+    /// a job that throws leaves none.
+    fold_jobs.start_fresh = [&](const BlobRef & ref, const IntentRuleInput & input) -> FreshTransitionTake
     {
-        return reads.startCreate(create_request(ref, identity));
+        std::function<FreshTransitionJobAnswer()> taken = reads.startJob<FreshTransitionJobAnswer>(fresh_request(ref, input));
+        return [&, ref, taken]
+        {
+            FreshTransitionJobAnswer got = taken();
+            if (got.answer.head.undecodable)
+                undecodableHead(ref, *got.observed, /*spared*/ false);
+            else if (!got.observed || !got.answer.head.meta->etag.canonical())
+            {
+                EventEmitter{*store}.emit([&](CasEvent & e)
+                {
+                    event_round.stamp(e);
+                    e.blob_hash = blobIdOf(ref);
+                    if (!got.observed)
+                    {
+                        classifyEvent(e, CasLogEventType::BlobCondemn, CasEventStatus::Skipped, CasReasonCode::ObjectAbsent);
+                        return;
+                    }
+                    classifyEvent(e, CasLogEventType::BlobCondemn, CasEventStatus::Skipped, CasReasonCode::VersionUnrecognized);
+                    e.object_version = got.answer.head.meta->etag.render();
+                    e.payload_bytes = got.answer.head.meta->size;
+                    e.stored_bytes = got.answer.head.meta->size + blob_header_len;
+                });
+            }
+            const std::optional<IntentDecision> & decision = got.answer.decision;
+            if (decision && (decision->step == IntentStep::Create || decision->step == IntentStep::Candidate))
+            {
+                ++report.candidates;
+                ++report.condemned;
+                EventEmitter{*store}.emit([&](CasEvent & e)
+                {
+                    classifyEvent(e, CasLogEventType::BlobCondemn, CasEventStatus::Ok);
+                    event_round.stamp(e);
+                    e.blob_hash = blobIdOf(ref);
+                    e.object_version = got.answer.head.meta->etag.render();
+                    e.payload_bytes = got.answer.head.meta->size;
+                    e.stored_bytes = got.answer.head.meta->size + blob_header_len;
+                });
+            }
+            ++candidate_head_takes;
+            return std::move(got.answer);
+        };
     };
-    create_intent.window = store->poolConfig().gc_io_concurrency;
+    fold_jobs.start_create = [&reads, &create_request](const BlobRef & ref, const CanonicalIdentity & identity)
+    {
+        return reads.startJob<IntentCreateResult>(create_request(ref, identity));
+    };
+    fold_jobs.window = reads.jobWindow();
 
     const uint64_t new_generation = state.snap_generation + 1;
     /// The fold mints THIS round's attempt id from `lease.seq` (the renew/steal paths bump it every
-    /// round; a rebuild's give-back resets it to 0). EVERY fold-artifact WRITE below lands under this
+    /// round and never go back). EVERY fold-artifact WRITE below lands under this
     /// attempt; the PARENT-generation READS keep using `state.snap_attempt` (the attempt the prior round
     /// adopted). The fold-adopt CAS #1 then commits `(new_generation, attempt)` together — a deposed
     /// leader's fold lands under its own unadopted attempt and is invisible to every reader.
@@ -2764,6 +3577,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     result.fold_seal.parent_generation = state.snap_generation;
 
     std::vector<BlobDelta> deltas;
+    /// Manifest figures of the logs folded this round; unset once a sums step failed.
+    std::optional<ManifestSumsDelta> manifest_sums = ManifestSumsDelta{};
     /// PROBE B2's round-local ledger (see `TxnApplyLedger`). Grows one entry per ref log the intake
     /// opens; the reducers mark `applied` through `&ledger.applied` at the point they consume a delta.
     TxnApplyLedger ledger;
@@ -2790,20 +3605,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// SECOND read of the key `adopted_seal` already holds: same generation, same attempt, same bytes
     /// (nothing between the two touches `state.snap_generation` / `snap_attempt` or writes that key).
     /// One redundant GET per folding round, and the round's FIFTH GET of this one key overall --
-    /// `rowDecisionDue` and `listRefPrefix` make two in `defer_decision`, `parent_seal_read` a third,
-    /// `adopted_seal` above a fourth. Recorded on this row, not fixed here.
+    /// `rowDecisionDue` and `listRefPrefix` make two in `PlanFold`, `LoadParentRuns` a third,
+    /// `adopted_seal` above a fourth.
     CasFoldSeal discover_ref_seal;
     if (const auto fold_seal = readFoldSeal(state.snap_generation, state.snap_attempt))
         discover_ref_seal = *fold_seal;
-    seal_read_timer->metric("seal_reads", 2);
-    seal_read_timer->metric("redundant_reads", 1);
-    seal_read_timer->metric("parent_ref_lives", parent_ref_lives.size());
-    seal_read_timer->metric("dropped_parent_ref_lives", dropped_parent_ref_lives);
-    seal_read_timer->metric("parent_runs", discover_ref_seal.blob_target_runs.size());
-    seal_read_timer->metric("parent_cleanup_evidence", std::count_if(
-        discover_ref_seal.ref_lives.begin(), discover_ref_seal.ref_lives.end(),
-        [](const auto & row) { return row.second.cleanup_evidence.has_value(); }));
-    seal_read_timer.reset();   /// emits the `fold_seal_read` row
+    seal_read_timer->metric(GcKey::parent_namespaces, parent_ref_lives.size());
+    seal_read_timer.reset();   /// emits the `LoadFoldState` row
 
     /// Each fully-folded `remove_namespace` transaction earns terminal cleanup evidence.
     std::vector<std::pair<RootNamespace, RefTxnId>> new_removals;
@@ -2837,7 +3645,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// be attributed to any namespace at all (`groupRefKeys` above), which is why nothing in this loop
     /// sets `ref_folding_aborted` anymore.
     ///
-    /// Phase `fold_ref_intake`: one GET per record (always owed -- the round read every body anyway),
+    /// Phase `ReadRefChanges`: one GET per record (always owed -- the round read every body anyway),
     /// plus the exact 404 probes that fix each namespace's stop -- one for a quiet namespace, up to about
     /// `1 + log2(m + 1)` for one `m` records past its listed tail -- the reads that resolve a cold cursor,
     /// and one GET per manifest edge, which on a busy pool is where the round's object-read budget goes.
@@ -2851,17 +3659,16 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// trips overlap instead of running strictly one after another. Every take happens where the inline
     /// read happened, in the same order, and increments the same counters, so this row's semantic metrics
     /// do not depend on `gc_io_concurrency` unless the slice cuts the walk: pass 1 reads one read-ahead
-    /// window, whose size follows `gc_io_concurrency`. Its S3 VERB counts are not: a request
-    /// a worker performed lands on that worker's ProfileEvents. Read `CASGCReadAheadHit`/`Miss`/`Wasted` on this row for the read-ahead's own behaviour.
+    /// window, whose size follows `gc_io_concurrency`. Its S3 verb counts include the workers' requests that
+    /// ran during the phase.
     std::optional<GcPhaseTimer> intake_timer;
-    intake_timer.emplace(phase_sink, "fold_ref_intake");
+    intake_timer.emplace(phase_hooks, GcPhase::ReadRefChanges);
     /// The slice of `kRefIntakeBudgetMs` that bounds pass 2 of the walk below. It starts before planning, so
     /// planning time is taken from the walk.
     const uint64_t intake_deadline_ms = mono_ms_fn() + kRefIntakeBudgetMs;
     uint64_t intake_tables_changed = 0;
     uint64_t intake_tables_clamped = 0;
     uint64_t intake_tables_held = 0;
-    uint64_t intake_dead_precommits_skipped = 0;
     uint64_t intake_absent_probes = 0;
     uint64_t intake_epoch_crossings = 0;
     uint64_t intake_cursor_resolves = 0;
@@ -2917,7 +3724,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// round's destruction but not its fold.
     ///
     /// THE PROOF IS A READ. A quiet namespace costs one exact `GET` of its successor because that read
-    /// IS the frontier proof: an unprovable namespace leaves `frontier_complete` false forever, which
+    /// IS the frontier proof: an unprovable namespace leaves `is_frontier_complete` false forever, which
     /// stops ref-object cleanup, so its listing never drains and it never becomes provable by any other
     /// route either.
     ///
@@ -2940,7 +3747,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::vector<WalkTarget> walk_targets;
     /// The three buckets classify the hinted, UNHELD namespaces -- the ones whose tail comparison
     /// decided how much they could fold. A held namespace folds up to a bound its HOLD also determines
-    /// and is reported by `tables_held`, so counting it here would make `tails_unchanged` stop meaning
+    /// and is reported by `namespaces_held`, so counting it here would make `namespaces_tail_unchanged` stop meaning
     /// "namespaces with no work this round", which is the number the row exists to publish.
     uint64_t intake_tails_advanced = 0;
     uint64_t intake_tails_unchanged = 0;
@@ -2949,7 +3756,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     uint64_t intake_unhinted_quiet = 0;
     uint64_t frontier_probe_budget = store->poolConfig().gc_frontier_probe_budget;
     uint64_t intake_unprobed_budget = 0;
-    uint64_t intake_catalog_only = 0;
     for (const auto & [catalog_ns_str, catalog_incarnation] : live_incarnation)
     {
         const auto listing_it = ref_tables.find(catalog_ns_str);
@@ -2974,8 +3780,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 ++intake_unhinted_quiet;
             }
         }
-        else if (listing_it == ref_tables.end())
-            ++intake_catalog_only;
 
         walk_targets.push_back({catalog_ns_str, catalog_incarnation, listing});
         if (listing->logs.empty() || (parent_cov && parent_cov->hold))
@@ -3088,6 +3892,43 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         return RefTxnId{cursor.writer_epoch, cursor.ref_sequence + 1};
     };
 
+    /// The classification and identity of a hold row at `position`. A carried `ManifestBodyMissing` hold does not
+    /// say whether the missing manifest belongs to an unfinished part or to a committed one, so it has a code of
+    /// its own; the row of the round that found it has the exact one.
+    const auto describeHold = [&](CasEvent & ev, const NamespaceIntake & s, HoldReason reason, const RefTxnId & position)
+    {
+        const auto failed = [&](CasReasonCode code)
+        {
+            classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Failed, code);
+            ev.error_code = ErrorCodes::CORRUPTED_DATA;
+        };
+        switch (reason)
+        {
+            case HoldReason::GapBelowWitness:
+                classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Deferred, CasReasonCode::RefLogGap);
+                break;
+            case HoldReason::UnconsumedSealCrossing:
+                classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Deferred, CasReasonCode::RefLogSealUnconsumed);
+                break;
+            case HoldReason::ManifestBodyMissing:
+                classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Deferred, CasReasonCode::HeldManifestMissing);
+                break;
+            case HoldReason::CheckpointUndecodable:
+                failed(CasReasonCode::CheckpointInvalid);
+                break;
+            case HoldReason::BodyUndecodable:
+                failed(CasReasonCode::RefLogInvalid);
+                break;
+            case HoldReason::WitnessDisappeared:
+                failed(CasReasonCode::RefLogWitnessLost);
+                break;
+        }
+        event_round.stamp(ev);
+        ev.namespace_ = s.target->ns;
+        ev.namespace_life_id = renderIncarnation(s.life.incarnation);
+        ev.ref_log_id = renderRefTxnId(position);
+    };
+
     /// Record the position an impossible shape was detected at, hold the namespace, and stop walking
     /// it. The reason is a BOUNDED enum because it is persisted in the seal: an operator reading a
     /// held row learns what stopped the namespace and exactly where, without correlating logs. The hold
@@ -3101,15 +3942,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         report.recordAnomaly(ns, 0, ManifestId{ns, {}}, message);
         EventEmitter{*store}.emit([&](CasEvent & ev)
         {
-            ev.type = CasEventType::GcFoldClamp;
-            ev.namespace_ = ns_str;
-            ev.object_kind = CasEventObjectKind::Root;
-            ev.outcome = "held";
-            ev.reason = message;
-            ev.detail = {{"expected", renderRefTxnId(at)},
-                         {"resolved_through",
-                          s.resolved_through == RefTxnId{} ? "none" : renderRefTxnId(s.resolved_through)},
-                         {"life", life_id}};
+            describeHold(ev, s, reason, at);
+            ev.attempts = holdAttempts(s.carried_hold, at);
+            ev.error = fmt::format("{}{}{}; {}", message, detail.empty() ? "" : ": ", detail, resolvedThroughText(s.resolved_through));
         });
         LOG_ERROR(logger,
             "CAS GC ref intake: namespace {} (life {}) HELD at {} -- {}{}{}. The cursor stays at {} and this "
@@ -3389,7 +4224,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         ++intake_cursor_resolves;
         intake_cursor_resolve_ns += intake_clock_ns() - resolve_start_ns;
         intake_absent_probes += resume.absent_probes;
-        ProfileEvents::increment(ProfileEvents::CASRefLogBodyGets, resume.body_gets);
         switch (resume.kind)
         {
             case RefCursorResumeKind::Key:
@@ -3533,8 +4367,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             if (!got)
             {
                 got = reads.takeRead(expected_key, ReadFamily::RefLog);
-                if (got)
-                    ProfileEvents::increment(ProfileEvents::CASRefLogBodyGets);
             }
             ++takes;
             if (!s.lookahead.empty() && s.lookahead.front().first == *s.expected)
@@ -3644,14 +4476,18 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
 
             std::vector<BlobDelta> log_deltas;
             std::map<ManifestId, Etag> log_mf_cleanup;
+            std::vector<CasEvent> log_manifest_events;
+            ManifestSumsDelta log_manifest_sums;
             for (size_t edge_index = 0; edge_index < edges.size(); ++edge_index)
             {
                 const RefManifestEdge & edge = edges[edge_index];
-                ProfileEvents::increment(ProfileEvents::CASRefEmittedEdges);   /// one manifest-edge event
                 s.manifest_ahead.erase(edge_keys[edge_index]);
-                if (foldManifestEdges(reads, edge.manifest_id, edge.change, log_deltas, log_mf_cleanup,
-                                      txn_ordinal))
+                if (const auto figures = foldManifestEdges(reads, edge.manifest_id, edge.change, log_deltas, log_mf_cleanup,
+                                                           txn_ordinal, &log_manifest_events))
+                {
+                    log_manifest_sums.add(edge.change, *figures);
                     continue;
+                }
 
                 if (edge.change < 0 && edge.owner_kind == RefOwnerKind::Precommit)
                     continue;   /// removed precommit that never activated: no edge to mirror, no clamp
@@ -3668,18 +4504,14 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                            BuildPrefix{.writer_epoch = edge.manifest_id.ref.writer_epoch,
                                        .build_sequence = edge.manifest_id.ref.build_sequence}))
                 {
-                    ProfileEvents::increment(ProfileEvents::CASGCDeadPrecommitSkipped);
-                    ++intake_dead_precommits_skipped;
                     EventEmitter{*store}.emit([&](CasEvent & ev)
                     {
-                        ev.type = CasEventType::GcFoldClamp;   /// reuse the fold-decision channel; outcome distinguishes
+                        classifyEvent(ev, CasLogEventType::PrecommitSkip, CasEventStatus::Skipped, CasReasonCode::WriterDead);
+                        event_round.stamp(ev);
                         ev.namespace_ = ns_str;
-                        ev.object_kind = CasEventObjectKind::Root;
-                        ev.object_hash = manifestRefDebugString(edge.manifest_id.ref);
-                        ev.outcome = "dead_precommit_skipped";
-                        ev.reason = "live precommit body absent AND its build is below the watermark floor "
-                                    "(provably dead); skip the non-activating edge instead of clamping forever";
-                        ev.detail = {{"log", renderRefTxnId(log_id)}};
+                        ev.namespace_life_id = renderIncarnation(s.life.incarnation);
+                        ev.manifest_id = manifestRefDebugString(edge.manifest_id.ref);
+                        ev.ref_log_id = renderRefTxnId(log_id);
                     });
                     continue;
                 }
@@ -3690,18 +4522,35 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                            : "committed/promoted ref names a missing manifest body")
                     : "owner-removal: edge-bearing committed body missing at removal-fold";
                 report.recordAnomaly(ns, 0, edge.manifest_id, reason);
-                EventEmitter{*store}.emit([&](CasEvent & ev)
+                /// The second pass walks a namespace held here again and reaches the same edge; the hold has one row.
+                const bool held_here_already = fired && fired->offending_position == log_id;
+                if (!held_here_already)
                 {
-                    ev.type = CasEventType::GcFoldClamp;
-                    ev.namespace_ = ns_str;
-                    ev.object_kind = CasEventObjectKind::Root;
-                    ev.object_hash = manifestRefDebugString(edge.manifest_id.ref);
-                    ev.outcome = "clamped";
-                    ev.reason = reason;
-                    ev.detail = {{"log", renderRefTxnId(log_id)},
-                                 {"resolved_through",
-                                  resolved_through == RefTxnId{} ? "none" : renderRefTxnId(resolved_through)}};
-                });
+                    EventEmitter{*store}.emit([&](CasEvent & ev)
+                    {
+                        if (edge.change < 0)
+                        {
+                            classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Failed,
+                                CasReasonCode::ReleasedManifestMissing);
+                            ev.error_code = ErrorCodes::CORRUPTED_DATA;
+                        }
+                        else if (edge.owner_kind == RefOwnerKind::Precommit)
+                            classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Deferred,
+                                CasReasonCode::PrecommitManifestPending);
+                        else
+                        {
+                            classifyEvent(ev, CasLogEventType::NamespaceFoldHold, CasEventStatus::Failed, CasReasonCode::ManifestMissing);
+                            ev.error_code = ErrorCodes::CORRUPTED_DATA;
+                        }
+                        event_round.stamp(ev);
+                        ev.namespace_ = ns_str;
+                        ev.namespace_life_id = renderIncarnation(s.life.incarnation);
+                        ev.manifest_id = manifestRefDebugString(edge.manifest_id.ref);
+                        ev.ref_log_id = renderRefTxnId(log_id);
+                        ev.attempts = holdAttempts(s.carried_hold, log_id);
+                        ev.error = fmt::format("{}; {}", reason, resolvedThroughText(resolved_through));
+                    });
+                }
                 /// The barrier is a HOLD like any other -- same durable shape, same clearing rule (fold
                 /// through `log_id`), and the same suppression consequence. Its reason is the one whose
                 /// ordinary cause is benign (a writer that appended its record before finishing the
@@ -3715,7 +4564,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             }
 
             if (fired)
-                break;   /// discard the staged log_deltas / log_mf_cleanup (never merged) and stop this table
+                break;   /// discard the staged log_deltas / log_mf_cleanup / log_manifest_events (never merged) and stop this table
 
             /// The whole log folded: merge its staged transaction into the round buffers.
             if (!log_deltas.empty())
@@ -3725,6 +4574,27 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 deltas.push_back(std::move(d));
             for (const auto & [mid, tok] : log_mf_cleanup)
                 result.mf_cleanup.emplace(mid, tok);
+            if (manifest_sums
+                && !tryStatisticsStep("the manifest sums", [&]
+                {
+                    runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                    manifest_sums->merge(log_manifest_sums);
+                }))
+                manifest_sums.reset();
+            for (CasEvent & ev : log_manifest_events)
+            {
+                try
+                {
+                    event_round.stamp(ev);
+                    ev.namespace_life_id = renderIncarnation(s.life.incarnation);
+                    ev.ref_log_id = renderRefTxnId(log_id);
+                    store->emitEvent(std::move(ev));
+                }
+                catch (...)
+                {
+                    logDroppedEvent();
+                }
+            }
 
             /// A fully-folded `remove_namespace` transaction hands its `{ns, remove_txn_id}` to the
             /// life row's cleanup evidence; its owner-removal edges were folded above.
@@ -3809,15 +4679,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 "ref intake: namespace still held below an unresolved position");
             EventEmitter{*store}.emit([&](CasEvent & ev)
             {
-                ev.type = CasEventType::GcFoldClamp;
-                ev.namespace_ = ns_str;
-                ev.object_kind = CasEventObjectKind::Root;
-                ev.outcome = "held";
-                ev.reason = "carried hold: the offending position did not resolve this round";
-                ev.detail = {{"expected", renderRefTxnId(carried_hold->offending_position)},
-                             {"resolved_through",
-                              resolved_through == RefTxnId{} ? "none" : renderRefTxnId(resolved_through)},
-                             {"retry_count", std::to_string(carried_hold->retry_count)}};
+                describeHold(ev, s, carried_hold->reason, carried_hold->offending_position);
+                ev.attempts = holdAttempts(carried_hold, carried_hold->offending_position);
+                ev.error = "carried hold; " + resolvedThroughText(resolved_through);
             });
         }
 
@@ -3912,11 +4776,36 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
 
     if (round_point_hook_for_test)
         runRoundPointHookForTest(RoundPointForTest::AfterDiscovery);
+
+    /// A namespace is finished once it has nothing left to read. A walk that read nothing, such as a quiet
+    /// namespace ending at its planned stop, is shown with the next walk that read.
+    UInt64 intake_finished = std::count_if(intakes.begin(), intakes.end(), [](const NamespaceIntake & i) { return !i.expected; });
+    UInt64 intake_finished_published = intake_finished;
+    const auto publishIntake = [&]
+    {
+        intake_finished_published = intake_finished;
+        intake_timer->publish(intake_finished, intakes.size(),
+            {{GcKey::ref_logs_applied, logs_applied}, {GcKey::deltas_emitted, deltas.size()},
+             {GcKey::ref_log_absent_reads, intake_absent_probes}});
+    };
+    const auto walkAndPublish = [&](NamespaceIntake & s, std::optional<size_t> take_limit, bool sliced)
+    {
+        const bool unfinished_before = s.expected.has_value();
+        const uint64_t applied_before = logs_applied;
+        const uint64_t absent_before = intake_absent_probes;
+        walkNamespace(s, take_limit, sliced);
+        if (unfinished_before && !s.expected)
+            ++intake_finished;
+        if (logs_applied != applied_before || intake_absent_probes != absent_before)
+            publishIntake();
+    };
+    publishIntake();
+
     const size_t pass_one_takes = std::max<size_t>(reads.window(), 1);
     for (size_t i = 0; i < intakes.size(); ++i)
     {
         NamespaceIntake & s = intakes[i];
-        walkNamespace(s, pass_one_takes, /*sliced=*/false);
+        walkAndPublish(s, pass_one_takes, /*sliced=*/false);
         if (i + 1 < intakes.size())
             afterWalkHook(1, s, &intakes[i + 1]);
     }
@@ -3933,9 +4822,11 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     for (size_t i = 0; i < unfinished.size(); ++i)
     {
         NamespaceIntake & s = *pass_two_at(i);
-        walkNamespace(s, std::nullopt, /*sliced=*/true);
+        walkAndPublish(s, std::nullopt, /*sliced=*/true);
         afterWalkHook(2, s, i + 1 < unfinished.size() ? pass_two_at(i + 1) : nullptr);
     }
+    if (intake_finished != intake_finished_published)
+        publishIntake();
     /// The final intake poll. An empty catalog gives the walk nothing to poll, and a stop after the last walk would
     /// otherwise go unseen; either way the round must not delete.
     stopRequested();
@@ -3953,7 +4844,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// number of rows this loop actually ADDED to the seal, never by the count the skip loop predicted.
     /// The two are the same set under the same filters, so they agree -- but agreeing "because both
     /// filters were written the same way" is exactly the kind of coincidence that decays under editing,
-    /// and `frontier_namespaces` is the denominator an operator (and the integration test) reads as THE
+    /// and `frontier_namespaces` is the denominator an operator reads as THE
     /// universe. Deriving it from the seal removes the possibility of publishing a number that
     /// describes a different universe than the round sealed. The `chassert` states the equality so a
     /// future divergence surfaces in debug rather than silently; it is metric integrity, not a safety
@@ -3974,6 +4865,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     if (ref_folding_aborted)
     {
         deltas.clear();
+        if (manifest_sums)
+            manifest_sums = ManifestSumsDelta{};
         ledger = TxnApplyLedger{};   /// the deltas are gone, so nothing can be unapplied
         result.mf_cleanup.clear();
         folded_any = false;
@@ -4000,13 +4893,15 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             }
             RefLifeFoldState & ref_life_state = result.fold_seal.ref_lives.at(target.life_id);
             ref_life_state.coverage = cov;
+            if (cov.hold)
+                ++intake_tables_held;
         }
     }
 
     /// PROBE B1's recomputation, taken HERE rather than at the seal write: every input it reads
     /// (`walked_segments`, the sealed ref-life coverage) is final as of this line, and nothing
     /// between here and the seal write touches any of them. Computing it inside the intake phase is what
-    /// lets the `fold_ref_intake` row carry both numbers; the comparison and its fail-closed throw stay
+    /// lets the `ReadRefChanges` row carry both numbers; the comparison and its fail-closed throw stay
     /// where they were, just before the seal write. Both stay 0 on a ref-folding abort -- that path
     /// discards every cursor advance and carries the parent cursors, so the identity does not apply.
     ///
@@ -4056,71 +4951,53 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         logs_applied_this_round = logs_applied;
     }
 
-    intake_timer->metric("logs_accounted", logs_accounted_this_round);
-    intake_timer->metric("logs_applied", logs_applied_this_round);
-    intake_timer->metric("deltas_emitted", deltas.size());
-    intake_timer->metric("transactions_opened", ledger.txns.size());
-    intake_timer->metric("tables_scanned", ref_tables.size());
-    intake_timer->metric("tables_changed", intake_tables_changed);
-    intake_timer->metric("tables_clamped", intake_tables_clamped);
-    /// `tables_held` counts the coverage rows this round SEALED held -- the ones it detected plus the
-    /// ones it carried. It is what `suppress_destructive` keys on, so a round that reclaims nothing has
-    /// this column to explain itself. `unhinted_held_walked` is the subset the hint never mentioned:
-    /// nonzero means the store stopped listing a namespace that is still held, which is the shape that
-    /// used to clear a hold silently.
-    intake_timer->metric("tables_held", intake_tables_held);
-    intake_timer->metric("unhinted_held_walked", intake_unhinted_held);
-    /// THE LISTED WORK, ON THE ROW THAT PAID FOR IT. `tails_advanced` is how many hinted namespaces
-    /// had records to fold this round because their listed tail sat above their cursor -- the round's
-    /// real work -- and `tails_unchanged` is how many listed nothing new, which on a wide pool with a few
-    /// hot namespaces is most of them and is the number that explains a short round.
-    /// `tails_below_cursor` is the anomaly of the three: cleanup deletes logs
-    /// from the bottom up, so a listing whose greatest id is below a cursor we folded through is stale or
-    /// lying, and a column that is normally 0 is what makes the pool where it is not stand out.
-    intake_timer->metric("tails_advanced", intake_tails_advanced);
-    intake_timer->metric("tails_unchanged", intake_tails_unchanged);
-    intake_timer->metric("tails_below_cursor", intake_tails_below_cursor);
-    /// THE FRONTIER OBLIGATION, on the row that explains a round which reclaimed nothing:
-    /// `frontier_namespaces` is the round's universe (hint ∪ sealed cursors ∪ catalog `Live`/`Removing`
-    /// entries), `frontier_proven` the part of it that reached an honest end-of-stream, and the
-    /// remaining columns say where the rest went -- walked because the hint had gone quiet about them,
-    /// not walked at all because the probe budget ran out, or walked ONLY because the catalog named a
-    /// namespace neither the hint nor a carried cursor did (`catalog_only_walked` -- always 0 until a
-    /// namespace is admitted with no listed objects and no sealed cursor yet).
-    intake_timer->metric("frontier_namespaces", result.frontier_namespaces);
-    intake_timer->metric("frontier_proven", result.frontier_proven);
-    /// `catalog_entries` is the hot-scan catalog cut's own row count (every lifecycle state, `Creating`
-    /// included), and `catalog_proved_empty` is the derived verdict the destructive gate's non-vacuity
-    /// term consults. Together they let an operator tell a proved-empty `0/0` (success) apart from a
-    /// `Creating`-only or otherwise unprovable `0/0` (still suppressed) without re-deriving either fact.
-    intake_timer->metric("catalog_entries", catalog_snapshot.catalog.entries.size());
-    intake_timer->metric("catalog_proved_empty", result.catalog_cut_proved_empty ? 1 : 0);
-    intake_timer->metric("unhinted_quiet_walked", intake_unhinted_quiet);
-    intake_timer->metric("frontier_unprobed_budget", intake_unprobed_budget);
-    intake_timer->metric("catalog_only_walked", intake_catalog_only);
-    intake_timer->metric("dead_precommits_skipped", intake_dead_precommits_skipped);
-    /// `absent_probes` counts EVERY `_log` read that came back absent: the key that ended a walk, and
-    /// the absent reads of `resolveRefCursorSuccessor` for a cold cursor. `epoch_crossings` counts the
-    /// tombstones the walks crossed after folding them; a start that resumes in another epoch is not one.
-    intake_timer->metric("absent_probes", intake_absent_probes);
-    intake_timer->metric("epoch_crossings", intake_epoch_crossings);
-    intake_timer->metric("namespace_removals", new_removals.size());
-    intake_timer->metric("ref_folding_aborted", ref_folding_aborted ? 1 : 0);
-    const auto familyMetrics = [&](const String & prefix, ReadFamily family)
+    intake_timer->metric(GcKey::ref_logs_accounted, logs_accounted_this_round);
+    intake_timer->metric(GcKey::ref_logs_applied, logs_applied_this_round);
+    intake_timer->metric(GcKey::deltas_emitted, deltas.size());
+    intake_timer->metric(GcKey::namespaces_with_folded_logs, intake_tables_changed);
+    intake_timer->metric(GcKey::namespaces_newly_held, intake_tables_clamped);
+    /// The coverage rows this round SEALED held: the ones it detected plus the ones it carried. The deletion gate
+    /// keys on them. `held_namespaces_not_listed` is the subset the hint never mentioned: nonzero means the store
+    /// stopped listing a namespace that is still held.
+    report.namespaces_held = intake_tables_held;
+    intake_timer->metric(GcKey::held_namespaces_not_listed, intake_unhinted_held);
+    /// `namespaces_tail_below_cursor` is the anomaly of the three: cleanup deletes logs from the bottom up, so a
+    /// listing whose greatest id is below a cursor we folded through is stale or lying.
+    intake_timer->metric(GcKey::namespaces_tail_advanced, intake_tails_advanced);
+    intake_timer->metric(GcKey::namespaces_tail_unchanged, intake_tails_unchanged);
+    intake_timer->metric(GcKey::namespaces_tail_below_cursor, intake_tails_below_cursor);
+    /// The frontier is the round's universe (hint, sealed cursors, catalog `Live`/`Removing` entries); `proven` is
+    /// the part of it that reached an honest end-of-stream.
+    /// An aborted fold counted no frontier; its universe is the walk targets, whose coverage it carried.
+    report.namespaces_in_frontier = ref_folding_aborted ? walk_targets.size() : result.frontier_namespaces;
+    report.namespaces_proven = result.frontier_proven;
+    /// `catalog_rows` counts every lifecycle state, `Creating` included; `is_catalog_empty` is the verdict the
+    /// deletion gate's non-vacuity term consults. Together they tell a proved-empty frontier apart from a
+    /// `Creating`-only one.
+    intake_timer->metric(GcKey::catalog_rows, catalog_snapshot.catalog.entries.size());
+    intake_timer->metric(GcKey::is_catalog_empty, result.catalog_cut_proved_empty ? 1 : 0);
+    intake_timer->metric(GcKey::quiet_namespaces_probed, intake_unhinted_quiet);
+    intake_timer->metric(GcKey::namespaces_unprobed_over_budget, intake_unprobed_budget);
+    /// Every `_log` read that came back absent: the key that ended a walk, and the absent reads of
+    /// `resolveRefCursorSuccessor` for a cold cursor. A start that resumes in another epoch crosses no tombstone.
+    intake_timer->metric(GcKey::ref_log_absent_reads, intake_absent_probes);
+    intake_timer->metric(GcKey::tombstones_crossed, intake_epoch_crossings);
+    intake_timer->metric(GcKey::namespace_removals_folded, new_removals.size());
+    recordReadFamily(*intake_timer, checkpoint_read_keys, reads.familyStats(ReadFamily::RefCheckpoint));
+    recordReadFamily(*intake_timer, ref_log_read_keys, reads.familyStats(ReadFamily::RefLog));
+    recordReadFamily(*intake_timer, manifest_read_keys, reads.familyStats(ReadFamily::Manifest));
+    for (const auto & [family, takes_waited, between_takes] : {
+             std::tuple{ReadFamily::RefCheckpoint, GcKey::checkpoint_takes_waited, GcKey::checkpoint_between_takes_microseconds},
+             std::tuple{ReadFamily::RefLog, GcKey::ref_log_takes_waited, GcKey::ref_log_between_takes_microseconds},
+             std::tuple{ReadFamily::Manifest, GcKey::manifest_takes_waited, GcKey::manifest_between_takes_microseconds}})
     {
         const ReadFamilyStats & stats = reads.familyStats(family);
-        intake_timer->metric(prefix + "_reads_issued", stats.issued);
-        intake_timer->metric(prefix + "_takes", stats.takes);
-        intake_timer->metric(prefix + "_awaited", stats.awaited);
-        intake_timer->metric(prefix + "_wait_us", stats.wait_ns / 1000);
-        intake_timer->metric(prefix + "_apply_us", stats.apply_ns / 1000);
-    };
-    familyMetrics("ckpt", ReadFamily::RefCheckpoint);
-    familyMetrics("reflog", ReadFamily::RefLog);
-    familyMetrics("manifest", ReadFamily::Manifest);
-    intake_timer->metric("cursor_resolves", intake_cursor_resolves);
-    intake_timer->metric("cursor_resolve_us", intake_cursor_resolve_ns / 1000);
-    intake_timer.reset();   /// emits the `fold_ref_intake` row
+        intake_timer->metric(takes_waited, stats.awaited);
+        intake_timer->metric(between_takes, stats.apply_ns / 1000);
+    }
+    intake_timer->metric(GcKey::cold_cursor_resolves, intake_cursor_resolves);
+    intake_timer->metric(GcKey::cold_cursor_resolve_microseconds, intake_cursor_resolve_ns / 1000);
+    intake_timer.reset();   /// emits the `ReadRefChanges` row
 
     result.frontier_unprobed_budget = intake_unprobed_budget;
 
@@ -4234,12 +5111,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// must not delete a body or an intent. Deletes resume on the first clamp-free pass. This is the honest-mode
     /// counterpart of the model's SabotageSkipChangedShard counterexample.
     ///
-    /// Phase `fold_reduce`: the prior-run streaming GETs, one HEAD per zero-transition candidate and per
-    /// settled pending row, and the run PUTs -- the heaviest phase of a folding round on a pool with churn. It
-    /// also carries probe B2's verdict (`transactions_unapplied`), which is 0 on every committed round because a nonzero
-    /// value throws a few lines below; the row is therefore the forensic record of a round that failed.
+    /// Phase `ReduceBlobReferences`: the prior-run streaming GETs, one HEAD per zero-transition candidate and per
+    /// settled pending row, and the run PUTs -- the heaviest phase of a folding round on a pool with churn.
     std::optional<GcPhaseTimer> reduce_timer;
-    const uint64_t deltas_in = deltas.size();
     const uint64_t condemned_before = report.condemned;
     uint64_t shards_pure_carry = 0;
     /// ============================ THE DESTRUCTIVE GATE ============================
@@ -4326,9 +5200,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
 
     result.suppress_destructive = suppressed_by_intake || result.parent_unconfirmed;
     const bool suppress_destructive = result.suppress_destructive;
+    report.deletion_suppressed = suppress_destructive;
     if (suppress_destructive)
     {
-        ProfileEvents::increment(ProfileEvents::CASGCClampSuppressedPasses);
+        ProfileEvents::increment(ProfileEvents::CASGCFoldsSuppressed);
         /// LEVEL SPLIT, deliberately. A pass suppressed by an anomaly, a hold, an unproven namespace or
         /// an empty universe has a per-round cause an operator can chase, and that is a WARNING. A pass
         /// suppressed because the CALLER refused to supply a universe carries no such cause -- nothing on
@@ -4399,7 +5274,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::vector<std::vector<Layout::ParsedBlobIntentKey>> intent_nominations(state.gc_shards);
     if (!suppress_destructive)
     {
-        GcPhaseTimer t(phase_sink, "intent_sweep_list");
+        GcPhaseTimer t(phase_hooks, GcPhase::ListDeletionIntents);
         const ListPage page = op.list(layout.blobIntentsPrefix(), state.intent_sweep_cursor,
                                       store->poolConfig().intent_sweep_list_budget_keys, Retry::standard());
         std::set<BlobRef> nominated;
@@ -4418,15 +5293,14 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 intent_nominations[blobShard(parsed->ref, state.gc_shards)].push_back(*parsed);
         }
         result.intent_sweep_next_cursor = page.next_cursor;
-        t.metric("listed", page.keys.size());
-        t.metric("nominated", nominated.size());
-        t.metric("unparsed", unparsed);
-        t.metric("wrapped", page.next_cursor.empty() ? 1 : 0);
-        t.metric("list_budget_keys", store->poolConfig().intent_sweep_list_budget_keys);
+        t.metric(GcKey::intent_keys_listed, page.keys.size());
+        t.metric(GcKey::blobs_nominated, nominated.size());
+        t.metric(GcKey::intent_keys_unparsed, unparsed);
+        t.metric(GcKey::is_intent_sweep_wrapped, page.next_cursor.empty() ? 1 : 0);
     }
 
     /// Started after the intent sweep, so the sweep's `LIST` is counted in its own phase row only.
-    reduce_timer.emplace(phase_sink, "fold_reduce");
+    reduce_timer.emplace(phase_hooks, GcPhase::ReduceBlobReferences);
 
     std::vector<BlobSourceRetirement> orphan_source_retirements;
     if (run_orphan_manifest_sweep && !suppress_destructive)
@@ -4448,18 +5322,16 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 nomination.source_retirements.end());
     }
 
-    /// The blobs the merge may close at zero: a key whose last verdict is a removal, and none whose last verdict
-    /// is an activation. Retirements count after the deltas, as the merge applies them. The set is a superset, and
-    /// nothing may depend on it being exact: a blob that keeps an untouched prior edge costs one unused `HEAD`, and
-    /// a missed one is decided inline. Built after the sweep decided `orphan_source_retirements`, past the cut.
-    ///
     /// The two sets below steer the condemned-row read-ahead and are disjoint. They stay empty when nothing reads
     /// them: on the sequential setting, in a suppressed round, and when no parent row is `pending` or `standing`.
+    /// Each key's last verdict decides; retirements count after the deltas, as the merge applies them. Built after
+    /// the sweep decided `orphan_source_retirements`, past the cut.
     /// Blobs touched only by removals: their rows may be decided inline at zero.
     std::set<BlobRef> touched_blobs;
     /// Blobs that end this merge with a reference, from an activation that is the last verdict at its key; their
     /// rows are spared.
     std::set<BlobRef> referenced_blobs;
+    if (reads.window() > 0 && !suppress_destructive && parent_has_pending_rows)
     {
         std::map<std::pair<BlobRef, UInt128>, bool> last_verdict_is_remove;
         for (const BlobDelta & delta : deltas)
@@ -4471,17 +5343,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         std::set<BlobRef> surviving_add;
         for (const auto & [edge, is_remove] : last_verdict_is_remove)
             (is_remove ? removed : surviving_add).insert(edge.first);
-        const bool keep_read_ahead_sets = reads.window() > 0 && !suppress_destructive && parent_has_pending_rows;
         for (const BlobRef & ref : removed)
-        {
-            if (surviving_add.contains(ref))
-                continue;
-            head_candidates[blobShard(ref, state.gc_shards)].push_back(ref);
-            if (keep_read_ahead_sets)
+            if (!surviving_add.contains(ref))
                 touched_blobs.insert(ref);
-        }
-        if (keep_read_ahead_sets)
-            referenced_blobs = std::move(surviving_add);
+        referenced_blobs = std::move(surviving_add);
     }
 
     /// Pending-row read-ahead: hints the body `HEAD` of an untouched pending row while the redelete budget and the
@@ -4505,9 +5370,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// A row the rotation skips this round is carried without its `HEAD`.
         if (!work_budget.redeletes.admits(blobShard(ref, state.gc_shards), ref))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::PendingHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::PendingHead);
         pending_head_reserved.insert(key);
         return true;
     };
@@ -4519,9 +5384,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         const String key = layout.blobKey(ref);
         if (spare_head_reserved.contains(key))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::SpareHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::SpareHead);
         spare_head_reserved.insert(key);
         return true;
     };
@@ -4542,14 +5407,20 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         {
             const String key = layout.blobKey(ref);
             if (pending_head_reserved.erase(key) == 0)
-                reads.hintHead(key);
+            {
+                reads.hintHead(key, ReadFamily::PendingHead);
+                ++pending_heads_hinted_at_settle;
+            }
             settling_pending_head = key;
         },
         .take_spare = [&](const BlobRef & ref)
         {
             const String key = layout.blobKey(ref);
             if (spare_head_reserved.insert(key).second)
-                reads.hintHead(key);
+            {
+                reads.hintHead(key, ReadFamily::SpareHead);
+                ++spare_heads_hinted_at_settle;
+            }
         }};
     const PendingHeadHints * pending_hints = reads.window() > 0 ? &pending_head_hints : nullptr;
     /// A reservation left after a shard's merge belongs to no settlement.
@@ -4598,6 +5469,16 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             retirement_buckets[blobShard(retirement.ref, state.gc_shards)].push_back(std::move(retirement));
     }
 
+    /// Blob figures of the shards reduced this round; a carried shard changes none. Unset once a sums step failed.
+    std::optional<BlobSumsDelta> blob_sums = BlobSumsDelta{};
+    /// A shard that is only carried reads nothing, so it is shown with the next shard that merges, or after the loop.
+    std::optional<UInt64> reduce_done_published;
+    const auto publishReduce = [&](UInt64 shards_done)
+    {
+        reduce_done_published = shards_done;
+        reduce_timer->publish(shards_done, state.gc_shards,
+            {{GcKey::gc_shards_carried, shards_pure_carry}, {GcKey::blobs_newly_condemned, report.condemned - condemned_before}});
+    };
     for (uint64_t shard = 0; shard < state.gc_shards; ++shard)
     {
         /// One shard also merges when intake changed a table but produced no delta.
@@ -4607,13 +5488,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             /// Nothing changed and no condemned entries to settle => zero run I/O. Carry the parent refs and
             /// summary into the seal so coverage and resume stay durable.
             carryParentRefs(shard);
+            addShardStatistics(result.shard_statistics, FoldStatsShardInput{.source = parent_runs_by_shard.contains(shard)
+                ? FoldStatsShardInput::Source::Carried : FoldStatsShardInput::Source::NoRun});
             ++shards_pure_carry;
             continue;
         }
         /// Empty deltas still settle the `RunMarker::Condemned` rows riding the parent run. Two replicas may
         /// run reducers for DIFFERENT shards concurrently (CasGcScheduler ownership); their run keys never collide.
-        head_hint_shard = shard;
-        next_head_hint = 0;
         RunRef shard_run;
         bool absence_classified = false;
         try
@@ -4630,11 +5511,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 ShardFoldOptions{
                     .current_round = current_round,
                     .condemn_round = condemn_round,
-                    .head_blob = head_blob,
+                    .jobs = fold_jobs,
                     .peek_head = peek_head,
                     .pending_head = pending_head,
                     .spare_head = spare_head,
-                    .create_intent = create_intent,
                     .out_retired = &result.retired_merge[shard],
                     .suppress_destructive = suppress_destructive,
                     .out_applied_by_txn_ordinal = &ledger.applied,
@@ -4645,6 +5525,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
         catch (const Exception & e)
         {
+            reads.abandonJobs();
             /// The parent runs this merge streams are what a newer leader's retention removes. An absent run was
             /// classified by its own probe; a second probe could contradict it.
             if (e.code() == ErrorCodes::CORRUPTED_DATA && !absence_classified && !isQueryStoredCause(std::current_exception()))
@@ -4654,7 +5535,20 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         discardReservedReads();
         result.fold_seal.blob_target_runs.push_back(std::move(shard_run));
         result.fold_seal.condemned_summary[shard] = summarize(result.retired_merge[shard].still_retired);
+        addShardStatistics(result.shard_statistics, FoldStatsShardInput{.source = FoldStatsShardInput::Source::Reduced,
+            .blobs_referenced = result.retired_merge[shard].blobs_referenced,
+            .blob_references = result.retired_merge[shard].blob_references});
+        if (blob_sums
+            && !tryStatisticsStep("the blob sums of a shard", [&]
+            {
+                runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                blob_sums->addShard(result.retired_merge[shard]);
+            }))
+            blob_sums.reset();
+        publishReduce(shard + 1);
     }
+    if (reduce_done_published != state.gc_shards)
+        publishReduce(state.gc_shards);
 
     if (nominations_waiting > 0)
         result.intent_sweep_next_cursor.reset();
@@ -4680,7 +5574,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 "but a persistent nonzero rate means removal deltas are reaching the reducer without "
                 "their matching activation, which is a correctness signal) — example: blob {} source {}",
                 total_unmatched_removes, blobIdOf(example->ref), u128ToHex(example->source_id));
-        reduce_timer->metric("unmatched_removes", total_unmatched_removes);
     }
 
     /// PROBE B2's ledger verdict, computed inside the reduce phase so the row carries it; the
@@ -4688,35 +5581,28 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     const std::vector<uint32_t> unapplied_txns = ledger.unapplied();
     transactions_unapplied_this_round = unapplied_txns.size();
     {
-        uint64_t intent_confirmed = 0;
         uint64_t spared = 0;
         uint64_t body_deletes_decided = 0;
         uint64_t adopted = 0;
+        uint64_t retirements_matched = 0;
         for (const RetiredMergeResult & merge : result.retired_merge)
         {
-            intent_confirmed += merge.confirmed.size();
             spared += merge.spared.size();
             body_deletes_decided += merge.body_deletes.size();
             adopted += merge.adopted.size();
+            retirements_matched += merge.retirements_matched;
         }
-        reduce_timer->metric("shards_total", state.gc_shards);
-        reduce_timer->metric("shards_pure_carry", shards_pure_carry);
-        reduce_timer->metric("shards_reduced", state.gc_shards - shards_pure_carry);
-        reduce_timer->metric("nominations_waiting", nominations_waiting);
-        reduce_timer->metric("read_ahead_blobs", touched_blobs.size() + referenced_blobs.size());
-        reduce_timer->metric("deltas_in", deltas_in);
-        reduce_timer->metric("runs_written", result.fold_seal.blob_target_runs.size());
-        reduce_timer->metric("condemned", report.condemned - condemned_before);
-        reduce_timer->metric("intents_confirmed", intent_confirmed);
-        reduce_timer->metric("spared", spared);
-        reduce_timer->metric("body_deletes_decided", body_deletes_decided);
-        reduce_timer->metric("adopted", adopted);
-        reduce_timer->metric("suppress_destructive", suppress_destructive ? 1 : 0);
-        /// Published separately from `suppress_destructive` so a reader can tell the frontier term apart
+        reduce_timer->metric(GcKey::gc_shards_carried, shards_pure_carry);
+        reduce_timer->metric(GcKey::intent_nominations_waiting, nominations_waiting);
+        reduce_timer->metric(GcKey::read_ahead_blobs, touched_blobs.size() + referenced_blobs.size());
+        reduce_timer->metric(GcKey::blobs_spared_by_merge, spared);
+        reduce_timer->metric(GcKey::blob_deletes_decided, body_deletes_decided);
+        reduce_timer->metric(GcKey::intents_adopted, adopted);
+        reduce_timer->metric(GcKey::retirements_matched, retirements_matched);
+        /// Published separately from the deletion gate so a reader can tell the frontier term apart
         /// from the anomaly and hold terms without re-deriving the formula from the tally.
-        reduce_timer->metric("frontier_complete", result.frontier_complete ? 1 : 0);
-        reduce_timer->metric("parent_unconfirmed", result.parent_unconfirmed ? 1 : 0);
-        reduce_timer->metric("transactions_unapplied", transactions_unapplied_this_round);
+        reduce_timer->metric(GcKey::is_frontier_complete, result.frontier_complete ? 1 : 0);
+        reduce_timer->metric(GcKey::is_parent_unconfirmed, result.parent_unconfirmed ? 1 : 0);
         uint64_t condemned_rows = 0;
         uint64_t pending_rows = 0;
         for (const auto & [shard, summary] : result.fold_seal.condemned_summary)
@@ -4724,10 +5610,24 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             condemned_rows += summary.condemned_total;
             pending_rows += summary.pending_total;
         }
-        reduce_timer->metric("condemned_rows", condemned_rows);
-        reduce_timer->metric("pending_rows", pending_rows);
+        reduce_timer->metric(GcKey::seal_blobs_condemned, condemned_rows);
+        report.blobs_pending_delete = pending_rows;
+        reduce_timer->metric(GcKey::candidate_head_takes, candidate_head_takes);
+        const ReadFamilyStats & pending_heads = reads.familyStats(ReadFamily::PendingHead);
+        reduce_timer->metric(GcKey::pending_head_reads_issued, pending_heads.issued);
+        reduce_timer->metric(GcKey::pending_head_takes, pending_heads.takes);
+        reduce_timer->metric(GcKey::pending_head_hinted_at_settle, pending_heads_hinted_at_settle);
+        const ReadFamilyStats & spare_heads = reads.familyStats(ReadFamily::SpareHead);
+        reduce_timer->metric(GcKey::spare_head_reads_ahead, spare_heads.issued - spare_heads.unhinted);
+        reduce_timer->metric(GcKey::spare_head_reads_ahead_used, spare_heads.takes - spare_heads.unhinted);
+        reduce_timer->metric(GcKey::spare_head_reads_inline, spare_heads.unhinted);
+        reduce_timer->metric(GcKey::spare_head_hinted_at_settle, spare_heads_hinted_at_settle);
+        incrementReadAheadEvents(pending_heads);
+        incrementReadAheadEvents(spare_heads);
+        reduce_timer->metric(GcKey::reduce_wait_microseconds,
+            (reads.jobWaits().wait_ns + pending_heads.wait_ns + reads.familyStats(ReadFamily::SpareHead).wait_ns) / 1000);
     }
-    reduce_timer.reset();   /// emits the `fold_reduce` row
+    reduce_timer.reset();   /// emits the `ReduceBlobReferences` row
 
     /// The part-manifest cleanup RUN + its fold-seal record are removed: the run
     /// object had no reader — the manifest cleanups execute inline from `result.mf_cleanup` (below /
@@ -4766,7 +5666,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     }
 
     /// PROBE B1's comparison. Both terms were derived at the end of the ref intake (see the
-    /// recomputation there, which is also what the `fold_ref_intake` row reports) and are 0 on a
+    /// recomputation there, which is also what the `ReadRefChanges` row reports) and are 0 on a
     /// ref-folding abort, where the identity does not apply -- so the inequality below can only fire on
     /// a round that actually folded.
     if (logs_accounted_this_round != logs_applied_this_round)
@@ -4775,18 +5675,28 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             "a cursor advanced past a log this round never applied. {}",
             logs_accounted_this_round, logs_applied_this_round, kCorruptBookkeeping);
 
-    /// Phase `fold_seal_write`: one PUT (or, on a deterministic replay, a byte-compare GET).
+    /// A new pool has no seal to continue from, so its figures start at zero. Without a composed result all eight are unknown.
+    const PoolPayloadSums parent_sums = state.snap_generation == 0 ? zeroPoolPayloadSums() : discover_ref_seal.payload_sums;
+    ComposedSums composed = composeSealSums(PoolPayloadSums{}, std::nullopt, std::nullopt);
+    tryStatisticsStep("the seal sums", [&]
     {
-        GcPhaseTimer t(phase_sink, "fold_seal_write");
+        runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+        composed = composeSealSums(parent_sums, blob_sums, manifest_sums);
+    });
+    result.fold_seal.payload_sums = composed.sums;
+
+    /// Phase `WriteFoldSeal`: one PUT (or, on a deterministic replay, a byte-compare GET).
+    {
+        GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
         validateFoldSealForWrite(result.fold_seal, layout, store->poolConfig().gc_shards);
-        const String seal_body = encodeFoldSeal(result.fold_seal);
-        t.metric("seal_bytes", seal_body.size());
-        t.metric("seal_runs", result.fold_seal.blob_target_runs.size());
-        t.metric("seal_ref_lives", result.fold_seal.ref_lives.size());
-        t.metric("seal_cleanup_evidence", std::count_if(
-            result.fold_seal.ref_lives.begin(), result.fold_seal.ref_lives.end(),
-            [](const auto & item) { return item.second.cleanup_evidence.has_value(); }));
+        const String seal_body = encodeSealFittingSums(result.fold_seal, composed);
+        result.sealed_sums = composed;
+        result.parent_sums = parent_sums;
+        t.metric(GcKey::seal_bytes, seal_body.size());
+        t.metric(GcKey::seal_runs, result.fold_seal.blob_target_runs.size());
+        t.metric(GcKey::seal_namespaces, result.fold_seal.ref_lives.size());
         putDeterministicArtifact(op, layout.foldSealKey(new_generation, attempt), seal_body);
+        result.seal_checksum = statisticsSealChecksum(seal_body);
     }
 
     /// One-pass round: the fold NO LONGER CASes gc/state. (new_generation, attempt) are adopted
@@ -4853,14 +5763,12 @@ enum class RefCleanupLicence : uint8_t
 struct RefCleanupVerdict
 {
     RefCleanupLicence licence;
-    /// The catalog read for this verdict has another etag than the fold's cut.
-    bool catalog_etag_differs;
 };
 }
 
 void Gc::cleanupRefObjects(
     const FoldResult & folded, const GcLease & adopted_lease, bool suppress_destructive,
-    GcRoundWorkBudget & work_budget, RefCleanupPassStats & stats)
+    GcRoundWorkBudget & work_budget, RefCleanupPassStats & stats, GcPhaseTimer & progress)
 {
     stats = RefCleanupPassStats{};
 
@@ -4874,8 +5782,10 @@ void Gc::cleanupRefObjects(
     if (!folded.catalog_cut)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS GC ref cleanup: fold result carries no catalog cut");
 
+    UInt64 namespaces_done = 0;
     for (const auto & [ns_str, listing] : folded.ref_tables)
     {
+        SCOPE_EXIT({ ++namespaces_done; });
         const RootNamespace ns{ns_str};
         /// Look up the SAME complete cut the round's walk resolved, never re-resolve
         /// independently. A fresh read here could see a namespace dropped and recreated since the
@@ -4894,17 +5804,14 @@ void Gc::cleanupRefObjects(
         /// this namespace's own row and life plus the GC lease, re-read immediately before the chunk. The
         /// unit of licence is one chunk of write-once keys: a `_log` or `_snap` key is published once at a
         /// life-qualified key and never rewritten, so there is nothing to HEAD, and the plan below is
-        /// derived from durable state a successor leader derives too. The catalog etag decides nothing; it
-        /// is only compared for `CASRefCleanupChunksUnderCatalogChange`. An ambiguous catalog still stops
+        /// derived from durable state a successor leader derives too. An ambiguous catalog still stops
         /// the pass, whichever rows alias. Churn on other namespaces' rows does not touch this life's keys.
         /// `gc/state` is read last, so the lease check is the observation nearest the delete.
-        bool catalog_etag_differs = false;
         const auto licenceForChunk = [&](const String & first_key) -> RefCleanupVerdict
         {
             try
             {
                 const CasRefCatalog::Snapshot current_catalog = CasRefCatalog::read(op, layout);
-                catalog_etag_differs = !identicalToken(current_catalog.etag, folded.catalog_cut->etag);
                 current_catalog.life_index.throwIfAmbiguous("CAS GC ref cleanup revalidation");
                 const auto current_entry_it = std::lower_bound(
                     current_catalog.catalog.entries.begin(), current_catalog.catalog.entries.end(), ns,
@@ -4918,7 +5825,7 @@ void Gc::cleanupRefObjects(
                     LOG_DEBUG(logger,
                         "CAS GC ref cleanup skips namespace '{}' from the chunk starting at '{}': its catalog row or life moved",
                         ns_str, first_key);
-                    return {RefCleanupLicence::SkipNamespace, catalog_etag_differs};
+                    return {RefCleanupLicence::SkipNamespace};
                 }
 
                 const auto current_state_object = op.read(layout.gcStateKey(), Retry::standard());
@@ -4927,7 +5834,7 @@ void Gc::cleanupRefObjects(
                     LOG_WARNING(logger,
                         "CAS GC ref cleanup stopped before the chunk starting at '{}': mandatory gc/state is absent",
                         first_key);
-                    return {RefCleanupLicence::StopAuthorityUnverified, catalog_etag_differs};
+                    return {RefCleanupLicence::StopAuthorityUnverified};
                 }
                 const GcState current_state = decodeGcState(current_state_object->bytes);
                 if (current_state.lease.owner != adopted_lease.owner
@@ -4935,7 +5842,7 @@ void Gc::cleanupRefObjects(
                 {
                     LOG_DEBUG(logger,
                         "CAS GC ref cleanup stopped before the chunk starting at '{}': GC fence moved", first_key);
-                    return {RefCleanupLicence::StopLeaseMoved, catalog_etag_differs};
+                    return {RefCleanupLicence::StopLeaseMoved};
                 }
             }
             catch (const std::exception & e)
@@ -4943,9 +5850,9 @@ void Gc::cleanupRefObjects(
                 LOG_WARNING(logger,
                     "CAS GC ref cleanup stopped before the chunk starting at '{}': authority revalidation failed: {}",
                     first_key, e.what());
-                return {RefCleanupLicence::StopAuthorityUnverified, catalog_etag_differs};
+                return {RefCleanupLicence::StopAuthorityUnverified};
             }
-            return {RefCleanupLicence::Delete, catalog_etag_differs};
+            return {RefCleanupLicence::Delete};
         };
 
         const auto row_it = folded.fold_seal.ref_lives.find(entry_it->incarnation);
@@ -4991,7 +5898,6 @@ void Gc::cleanupRefObjects(
             cohort.push_back(layout.writeOnceRefSnapshotKey(life, snap_id));
         }
         stats.objects_planned += cohort.size();
-        ProfileEvents::increment(ProfileEvents::CASRefCleanupObjectsPlanned, cohort.size());
 
         const size_t chunk_keys = std::clamp<size_t>(store->poolConfig().gc_bulk_delete_chunk_keys, 1, kBulkDeleteMaxKeys);
         const size_t request_keys = bulkDeleteChunkKeys();
@@ -5010,13 +5916,11 @@ void Gc::cleanupRefObjects(
             if (verdict.licence == RefCleanupLicence::SkipNamespace)
             {
                 ++stats.namespaces_skipped;
-                ProfileEvents::increment(ProfileEvents::CASRefCleanupNamespacesSkipped);
                 break;
             }
             if (verdict.licence == RefCleanupLicence::StopLeaseMoved)
             {
                 stats.stopped_lease_moved = true;
-                ProfileEvents::increment(ProfileEvents::CASRefCleanupStoppedLeaseMoved);
                 return;
             }
             if (verdict.licence == RefCleanupLicence::StopAuthorityUnverified)
@@ -5026,17 +5930,13 @@ void Gc::cleanupRefObjects(
                 return;
             }
             /// A backend without `DeleteObjects` (GCS) falls back to one admitted delete per key here.
-            /// The budget and the profile event below count OBJECTS in `chunk`, which is the same
+            /// The budget below counts OBJECTS in `chunk`, which is the same
             /// `chunk.size()` whichever way `removeChunkWriteOnceOrOneByOne` actually sent them.
             removeCohortWriteOnce(op, chunk, request_keys, Retry::standard());
             work_budget.ref_cleanup_objects_used += chunk.size();
-            ProfileEvents::increment(ProfileEvents::CASRefCleanupObjectsDeleted, chunk.size());   /// cleanup object deletion
             stats.objects_deleted += chunk.size();
-            if (verdict.catalog_etag_differs)
-            {
-                ++stats.chunks_under_catalog_change;
-                ProfileEvents::increment(ProfileEvents::CASRefCleanupChunksUnderCatalogChange);
-            }
+            progress.publish(namespaces_done, folded.ref_tables.size(),
+                {{GcKey::ref_objects_planned, stats.objects_planned}, {GcKey::ref_objects_deleted, stats.objects_deleted}});
             /// Advance by what was actually sent, not the nominal chunk size: the budget cap above can
             /// truncate a chunk short of `chunk_keys`, and advancing by the full stride would skip the
             /// untried remainder instead of retrying it next iteration.
@@ -5075,8 +5975,6 @@ uint64_t deletePrefixWholesale(CasOperation & op, const String & prefix, uint64_
     while (deleted < bounded_remaining)
     {
         ListPage page = op.list(prefix, cursor, kListPageLimit, Retry::standard());
-        /// One page fetched, not one increment per listed key below.
-        ProfileEvents::increment(ProfileEvents::CASGCEnumerationPages);
         for (const auto & listed : page.keys)
         {
             if (deleted >= bounded_remaining)
@@ -5107,9 +6005,10 @@ uint64_t deletePrefixWholesale(CasOperation & op, const String & prefix, uint64_
 
 void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attempt, GcState & next,
                                     const std::set<uint64_t> & referenced_generations,
-                                    bool suppress_destructive, GcRoundWorkBudget & work_budget)
+                                    bool suppress_destructive, GcRoundWorkBudget & work_budget,
+                                    GcPhaseTimer & progress)
 {
-    /// GATED, and `snap_pruned_through` stays where it is. The cursor is a monotone high-water mark the
+    /// GATED, and `snap_pruned_through` stays where it is. The cursor is a high-water mark the
     /// wholesale prune never revisits, so advancing it over a generation this round declined to delete
     /// would strand that generation's whole prefix with no reclaimer left (the hand-off only covers
     /// generations a LIVE ref moved off, not ones skipped for suppression).
@@ -5139,11 +6038,13 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
     /// FULLY processes this round — ref-retained (skipped) generations count as fully processed (there
     /// is nothing left for THIS loop to do to them), but a generation whose delete the work budget cut
     /// short does NOT: the loop stops there, so the cursor never strands a partially-drained prefix
-    /// behind it. It is a monotone high-water cursor, NOT a proof that everything below it is gone.
+    /// behind it. It is a high-water cursor, NOT a proof that everything below it is gone.
     if (adopted_generation > keep)
     {
         const uint64_t prune_floor = adopted_generation - keep;   /// prune generations <= prune_floor
-        uint64_t g = next.snap_pruned_through + 1;
+        const uint64_t first = next.snap_pruned_through + 1;
+        const uint64_t to_visit = prune_floor >= first ? std::min(prune_floor - first + 1, kMaxPrunePerRound) : 0;
+        uint64_t g = first;
         uint64_t pruned = 0;
         for (; g <= prune_floor && pruned < kMaxPrunePerRound; ++g, ++pruned)
         {
@@ -5170,7 +6071,7 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
             /// `deletePrefixWholesale` call this round (never `UINT64_MAX`; the post-CAS hand-off draws
             /// from its own separate reserve, never this one). A generation whose prefix
             /// this call cannot FULLY drain within the remaining budget must not let the cursor advance
-            /// past it -- `snap_pruned_through` is a monotone high-water mark this loop never revisits,
+            /// past it -- `snap_pruned_through` is a high-water mark this loop never revisits,
             /// so stranding a partially-drained generation behind it would leak the remainder forever.
             /// Stop the loop here; `g - 1` (the previous, fully-processed generation) is what gets
             /// persisted below.
@@ -5183,6 +6084,7 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
             work_budget.prefix_wholesale_objects_used += reclaimed;
             if (!fully_drained)
                 break;
+            progress.publish(g - first + 1, to_visit, {{GcKey::generations_visited, g - first + 1}});
         }
         next.snap_pruned_through = g - 1;   /// highest generation FULLY processed this round
     }
@@ -5204,13 +6106,408 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
     (void)attempt;
 }
 
-std::optional<CasFoldSeal> Gc::readFoldSeal(uint64_t generation, uint64_t attempt)
+std::optional<CasFoldSeal> Gc::readFoldSeal(uint64_t generation, uint64_t attempt, std::optional<UInt128> * checksum)
 {
     CasOperation op = store->openRequests().admit();
     if (const auto got = op.read(store->layout().foldSealKey(generation, attempt), Retry::standard()))
-        return decodeFoldSeal(
+    {
+        std::optional<CasFoldSeal> seal = decodeFoldSeal(
             got->bytes, store->layout(), store->poolConfig().gc_shards, generation);
+        if (checksum)
+            *checksum = statisticsSealChecksum(got->bytes);
+        return seal;
+    }
     return std::nullopt;
+}
+
+std::optional<FoldStatsHead> PoolStatisticsSlot::head() const
+{
+    std::lock_guard lock(mutex);
+    return current;
+}
+
+bool PoolStatisticsSlot::holds(AdoptedFold fold) const
+{
+    std::lock_guard lock(mutex);
+    return current && current->generation == fold.generation && current->attempt == fold.attempt;
+}
+
+uint64_t PoolStatisticsSlot::revision() const
+{
+    std::lock_guard lock(mutex);
+    return current_revision;
+}
+
+void PoolStatisticsSlot::publish(FoldStatsHead head)
+{
+    std::lock_guard lock(mutex);
+    current = std::move(head);
+    ++current_revision;
+}
+
+void PoolStatisticsSlot::clear()
+{
+    std::optional<FoldStatsHead> dropped;
+    std::lock_guard lock(mutex);
+    std::swap(dropped, current);
+    ++current_revision;
+}
+
+bool PoolStatisticsSlot::settleFollowed(std::optional<FoldStatsHead> head, uint64_t seen_revision)
+{
+    std::lock_guard lock(mutex);
+    if (current_revision != seen_revision)
+        return false;
+    std::swap(head, current);
+    ++current_revision;
+    return true;
+}
+
+namespace
+{
+
+/// The statistics object of `fold`, decoded, when its body names `fold`; the seal checksum is the caller's check.
+FoldStats decodeStatisticsOf(const Object & got, AdoptedFold fold)
+{
+    FoldStats stats = decodeFoldStats(openObject(FormatId::FoldStats, got.bytes));
+    if (stats.head.generation != fold.generation || stats.head.attempt != fold.attempt)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "the object describes generation {} attempt {}",
+            stats.head.generation, stats.head.attempt);
+    return stats;
+}
+
+void logStatisticsFailure(std::string_view what, std::string_view consequence) noexcept
+{
+    try
+    {
+        LogSeriesLimiter log(getLogger("CasGcPoolStatistics"), /*allowed_count=*/1, /*interval_s=*/60);
+        LOG_WARNING(log, "CAS GC pool statistics: {} failed, {}: {}", what, consequence, getCurrentExceptionMessage(false));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+}
+
+void Gc::recordReconcileMetrics(GcPhaseTimer & t, uint64_t completed_erases, uint64_t cancelled_creating) const noexcept
+{
+    try
+    {
+        if (reconcile_metrics_hook_for_test)
+            reconcile_metrics_hook_for_test();
+        t.metric(GcKey::removing_rows_erased, completed_erases);
+        t.metric(GcKey::creating_rows_cancelled, cancelled_creating);
+    }
+    catch (...)
+    {
+        try
+        {
+            LogSeriesLimiter log(logger, /*allowed_count=*/1, /*interval_s=*/60);
+            LOG_WARNING(log, "CAS GC: the counts of the `ReconcileNamespaceCatalog` row are not recorded: {}",
+                getCurrentExceptionMessage(false));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+        }
+    }
+}
+
+void Gc::reportStatisticsFailure(std::string_view what, std::string_view consequence) const noexcept
+{
+    try
+    {
+        runStatisticsStepHookForTest(StatisticsStepForTest::FailureReport);
+        logStatisticsFailure(what, consequence);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+template <typename Step>
+bool Gc::tryStatisticsStep(std::string_view what, Step && step)
+{
+    try
+    {
+        step();
+        return true;
+    }
+    catch (...)
+    {
+        /// A stop asked for is honoured as by every catch that would swallow a failure, and after a teardown the round's
+        /// next request is refused anyway. GC requests do not depend on the mount fence, so a lost one is not a stop.
+        rethrowIfStoppedOwnersFailure();
+        if (store->teardownBegun())
+            throw;
+        reportStatisticsFailure(what, "the statistics of this fold are unknown");
+        return false;
+    }
+}
+
+std::optional<UInt128> Gc::statisticsSealChecksum(std::string_view stored_bytes)
+{
+    std::optional<UInt128> checksum;
+    tryStatisticsStep("the seal checksum", [&]
+    {
+        runStatisticsStepHookForTest(StatisticsStepForTest::SealChecksum);
+        checksum = foldSealChecksum(stored_bytes);
+    });
+    return checksum;
+}
+
+void Gc::addShardStatistics(FoldStatsShardInputs & into, const FoldStatsShardInput & input)
+{
+    if (into.lost)
+        return;
+    if (!tryStatisticsStep("the input of a shard", [&]
+        {
+            runStatisticsStepHookForTest(StatisticsStepForTest::ShardInput);
+            into.inputs.push_back(input);
+        }))
+    {
+        into.inputs.clear();
+        into.lost = true;
+    }
+}
+
+uint64_t Gc::foldSealObjectCapForWrite() const
+{
+    return fold_seal_object_cap_for_test ? fold_seal_object_cap_for_test : foldSealCaps().object_cap;
+}
+
+String Gc::encodeSealFittingSums(CasFoldSeal & seal, ComposedSums & composed)
+{
+    const bool blob_sums_known_before = isBlobSumsKnown(composed.sums);
+    const bool manifest_sums_known_before = isManifestSumsKnown(composed.sums);
+    EncodedFoldSeal encoded = encodeFoldSealFittingSums(seal, foldSealObjectCapForWrite());
+    if (encoded.is_sums_dropped)
+    {
+        composed.sums = seal.payload_sums;
+        if (blob_sums_known_before)
+            composed.blob_cause = SumsUnknownCause::SealOverCap;
+        if (manifest_sums_known_before)
+            composed.manifest_cause = SumsUnknownCause::SealOverCap;
+    }
+    return std::move(encoded.bytes);
+}
+
+void Gc::reportRebuildSumsDrift(const CasFoldSeal & adopted, const CasFoldSeal & rebuilt) noexcept
+{
+    try
+    {
+        const PoolPayloadSums & before = adopted.payload_sums;
+        const PoolPayloadSums & after = rebuilt.payload_sums;
+        /// Equal figures need equal ref log positions; otherwise a write since the adopted seal explains any difference.
+        const bool is_same_cut = std::ranges::equal(adopted.ref_lives, rebuilt.ref_lives,
+            [](const auto & a, const auto & b)
+            {
+                return a.first == b.first && a.second.coverage.last_folded_ref_id == b.second.coverage.last_folded_ref_id;
+            });
+        const auto report = [&](std::string_view figure, const std::optional<uint64_t> & was, const std::optional<uint64_t> & is)
+        {
+            if (was && is && *was != *is)
+                LOG_WARNING(logger,
+                    "CAS GC rebuild: `{}` was {} in the adopted fold seal and is {} after the rebuild over the same ref logs",
+                    figure, *was, *is);
+        };
+        const bool is_any_known = before.blobs_referenced || before.blob_references || before.blobs_referenced_payload_bytes
+            || before.blob_references_payload_bytes || before.manifests_owned || before.manifests_owned_stored_bytes
+            || before.inline_files || before.inline_payload_bytes;
+        if (!is_same_cut)
+        {
+            if (is_any_known)
+                LOG_INFO(logger,
+                    "CAS GC rebuild: the figures of the adopted fold seal were not compared with the rebuilt ones: "
+                    "the pool changed since that seal");
+            return;
+        }
+        report("blobs_referenced", before.blobs_referenced, after.blobs_referenced);
+        report("blob_references", before.blob_references, after.blob_references);
+        report("blobs_referenced_payload_bytes", before.blobs_referenced_payload_bytes, after.blobs_referenced_payload_bytes);
+        report("blob_references_payload_bytes", before.blob_references_payload_bytes, after.blob_references_payload_bytes);
+        report("manifests_owned", before.manifests_owned, after.manifests_owned);
+        report("manifests_owned_stored_bytes", before.manifests_owned_stored_bytes, after.manifests_owned_stored_bytes);
+        report("inline_files", before.inline_files, after.inline_files);
+        report("inline_payload_bytes", before.inline_payload_bytes, after.inline_payload_bytes);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(logger, "CAS GC rebuild: the drift of the pool sums is not logged");
+    }
+}
+
+void Gc::reportSumsTransitions(const ComposedSums & composed, const PoolPayloadSums & parent, uint64_t generation) noexcept
+{
+    /// A group was known when this `Gc` last logged it so, or when the parent seal says so: another leader or a
+    /// rebuild may have restored it since.
+    const auto report = [&](std::string_view group, bool known, bool parent_known, bool & logged_known,
+                            const std::optional<SumsUnknownCause> & cause)
+    {
+        chassert(known || cause);
+        if (!known && (logged_known || parent_known))
+            LOG_WARNING(logger,
+                "CAS GC: the {} sums of the pool are unknown from generation {} on, cause `{}`; "
+                "`SYSTEM CAS GC REBUILD FORCE` restores them",
+                group, generation, cause ? sumsUnknownCauseName(*cause) : std::string_view());
+        else if (known && (!logged_known || !parent_known))
+            LOG_INFO(logger, "CAS GC: the {} sums of the pool are known again from generation {} on", group, generation);
+        logged_known = known;
+    };
+    report("blob", isBlobSumsKnown(composed.sums), isBlobSumsKnown(parent), blob_sums_logged_known, composed.blob_cause);
+    report("manifest", isManifestSumsKnown(composed.sums), isManifestSumsKnown(parent), manifest_sums_logged_known,
+           composed.manifest_cause);
+}
+
+std::optional<Gc::StatisticsCandidate> Gc::writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
+    const std::optional<UInt128> & seal_checksum, AdoptedFold parent, const std::optional<UInt128> & parent_seal_checksum,
+    AdoptedFold sealed, const PoolPayloadSums & sealed_sums, std::optional<FoldStatsHead> head)
+{
+    GcPhaseTimer t(phase_hooks, GcPhase::WritePoolStatistics);
+    std::optional<StatisticsCandidate> candidate;
+    uint64_t statistics_bytes = 0;
+    bool parent_used = false;
+    uint64_t shards_without_counts = store->poolConfig().gc_shards;
+    /// Also runs while a stop unwinds this scope, where an escaping exception would end the process.
+    const auto record_phase = [&]() noexcept
+    {
+        try
+        {
+            runStatisticsStepHookForTest(StatisticsStepForTest::PhaseMetrics);
+            t.metric(GcKey::statistics_bytes, statistics_bytes);
+            t.metric(GcKey::is_statistics_written, candidate && candidate->is_written ? 1 : 0);
+            t.metric(GcKey::is_parent_statistics_loaded, parent_used ? 1 : 0);
+            t.metric(GcKey::gc_shards_without_counts, shards_without_counts);
+            t.metric(GcKey::is_blob_sums_known, isBlobSumsKnown(sealed_sums) ? 1 : 0);
+            t.metric(GcKey::is_manifest_sums_known, isManifestSumsKnown(sealed_sums) ? 1 : 0);
+        }
+        catch (...)
+        {
+            reportStatisticsFailure("the counts of the phase row", "the row lacks them");
+        }
+    };
+    SCOPE_EXIT({ record_phase(); });
+
+    if (!head || !seal_checksum || shard_statistics.lost)
+        return std::nullopt;
+
+    /// Only the snapshot this leader holds continues the fold, and only while it describes the adopted seal: another
+    /// leader may have folded since, and the pair alone repeats after a claim of a never-held lease. Without it the
+    /// statistics start over: reading the parent object would add a request window before the commit.
+    const FoldStats * parent_stats = parent_seal_checksum && held_statistics && held_statistics->is_complete
+            && isBoundTo(held_statistics->head, parent.generation, parent.attempt, *parent_seal_checksum)
+        ? &*held_statistics
+        : nullptr;
+    parent_used = parent_stats != nullptr;
+
+    head->generation = sealed.generation;
+    head->attempt = sealed.attempt;
+    head->seal_checksum = *seal_checksum;
+    head->blobs_referenced = sealed_sums.blobs_referenced;
+    head->blob_references = sealed_sums.blob_references;
+    head->blobs_referenced_payload_bytes = sealed_sums.blobs_referenced_payload_bytes;
+    head->blob_references_payload_bytes = sealed_sums.blob_references_payload_bytes;
+    head->manifests_owned = sealed_sums.manifests_owned;
+    head->manifests_owned_stored_bytes = sealed_sums.manifests_owned_stored_bytes;
+    head->inline_files = sealed_sums.inline_files;
+    head->inline_payload_bytes = sealed_sums.inline_payload_bytes;
+    FoldStats next;
+    String body;
+    if (!tryStatisticsStep("the encode", [&]
+        {
+            next = continueFrom(parent_stats, std::move(*head), shard_statistics.inputs);
+            body = sealObject(FormatId::FoldStats, encodeFoldStats(next));
+        }))
+        return std::nullopt;
+    statistics_bytes = body.size();
+    shards_without_counts = std::count_if(next.shards.begin(), next.shards.end(),
+        [](const FoldStatsShard & shard) { return !shard.blobs_referenced.has_value(); });
+    candidate.emplace(StatisticsCandidate{.stats = std::move(next)});
+
+    /// After the seal and before the deletes and the commit, so the commit adopts the object with the seal; a round
+    /// that loses its commit leaves it under an attempt nobody adopts.
+    tryStatisticsStep("the write", [&]
+    {
+        const String key = store->layout().foldStatsKey(sealed.generation, sealed.attempt);
+        CasOperation op = store->openRequests().admit();
+        WriteResult result = op.create(key, body, Retry::standard());
+        if (const auto * conflict = std::get_if<Conflict>(&result))
+        {
+            const auto * occupant = std::get_if<Object>(&conflict->seen);
+            if (!occupant || occupant->bytes != body)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "another body occupies {} ({})", key,
+                    detail::renderObservation(conflict->seen));
+        }
+        else
+            orThrow(std::move(result), "CAS GC: the pool statistics write");
+        candidate->is_written = true;
+    });
+    return candidate;
+}
+
+void Gc::adoptStatistics(std::optional<StatisticsCandidate> candidate) noexcept
+{
+    try
+    {
+        /// An unwritten candidate still continues the next fold from memory; a follower cannot read it, so it is not shown.
+        if (candidate && candidate->is_written)
+            pool_statistics.publish(candidate->stats.head);
+        else
+            pool_statistics.clear();
+        if (candidate)
+            held_statistics = std::move(candidate->stats);
+        else
+            held_statistics.reset();
+    }
+    catch (...)
+    {
+        held_statistics.reset();
+        pool_statistics.clear();
+        reportStatisticsFailure("the adoption of the statistics", "nothing is held or shown");
+    }
+}
+
+void PoolStatisticsFollower::refresh(Pool & store, PoolStatisticsSlot & slot, AdoptedFoldSighting adopted) noexcept
+{
+    const AdoptedFold fold = adopted.fold;
+    if (settled == fold || slot.holds(fold))
+        return;
+    try
+    {
+        std::optional<FoldStatsHead> shown;
+        if (fold.generation != 0)
+        {
+            CasOperation op = store.openRequests().admit();
+            /// The request engine does not check a stop before a first attempt.
+            throwIfBackgroundStopped();
+            const auto got = op.read(store.layout().foldStatsKey(fold.generation, fold.attempt), Retry::once());
+            std::optional<FoldStats> stats;
+            if (got)
+            {
+                try
+                {
+                    stats = decodeStatisticsOf(*got, fold);
+                }
+                catch (...)
+                {
+                    logStatisticsFailure("the decode of the adopted object", "it is not shown");
+                }
+            }
+            if (stats)
+            {
+                throwIfBackgroundStopped();
+                const auto seal = op.read(store.layout().foldSealKey(fold.generation, fold.attempt), Retry::once());
+                if (seal && isBoundTo(stats->head, fold.generation, fold.attempt, foldSealChecksum(seal->bytes)))
+                    shown = std::move(stats->head);
+            }
+        }
+        if (slot.settleFollowed(std::move(shown), adopted.statistics_revision))
+            settled = fold;
+    }
+    catch (...)
+    {
+        logStatisticsFailure("the read of the adopted object", "the older head stays");
+    }
 }
 
 void Gc::throwIfStateMoved(CasOperation & op, const std::optional<Etag> & state_etag, const String & failure)
@@ -5329,7 +6626,7 @@ bool Gc::rowDecisionDue(const GcState & state, uint64_t current_round)
     return false;
 }
 
-RefScanSummary Gc::enumerateRefPrefix()
+RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress, const std::function<void()> & throw_if_stopped)
 {
     /// One full enumeration of `cas/ns/stream/`: the raw keys, plus a lenient per-life index of the
     /// Log-kind ids among them. Lenient is deliberate — a malformed key is kept in `keys` and left
@@ -5342,7 +6639,17 @@ RefScanSummary Gc::enumerateRefPrefix()
 
     RefScanSummary scan;
     static constexpr size_t kListPageLimit = CasOperation::kCasListPageKeys;
-    size_t count_in_page = 0;
+    /// The page hook fires before a page's keys are walked, so it shows the pages walked before it.
+    UInt64 pages_fetched = 0;
+    const auto publish_walked = [&](UInt64 pages_walked)
+    {
+        if (progress && pages_walked > 0)
+            progress->publish(pages_walked, std::nullopt, {{GcKey::ref_keys_listed, scan.keys.size()}});
+    };
+    const auto on_page_fetched = [&]
+    {
+        publish_walked(pages_fetched++);
+    };
     op.forEachListedKey(layout.casRefsPrefix(), [&](const ListedKey & lk)
     {
         scan.keys.push_back(lk.key);
@@ -5358,27 +6665,20 @@ RefScanSummary Gc::enumerateRefPrefix()
                     g = parsed->txn_id;
             }
         }
-        if (++count_in_page == kListPageLimit)
-        {
-            count_in_page = 0;
-            ProfileEvents::increment(ProfileEvents::CASRefGlobalListPages);
-        }
         return true;
-    }, Retry::standard(), kListPageLimit, onGcEnumerationPage);
-    /// The walk's list lands at least once even for an empty/undersized final page --
-    /// count it (one increment per physical LIST call).
-    if (count_in_page > 0 || scan.keys.empty())
-        ProfileEvents::increment(ProfileEvents::CASRefGlobalListPages);
+    }, Retry::standard(), kListPageLimit, on_page_fetched, throw_if_stopped);
+    publish_walked(pages_fetched);
     return scan;
 }
 
-RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & state_etag)
+RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & state_etag, GcPhaseTimer * progress,
+                             const std::function<void()> & throw_if_stopped)
 {
     /// The round's ONE hint enumeration, followed by the parent coverage and authoritative catalog cut
     /// needed to build the DEFER/FOLD walk plan. The caller computes the DEFER signal from that frozen
     /// plan. A listed id absent from the later cut is dead, inert debris: it contributes no work and
     /// cannot force DEFER.
-    RefScanSummary scan = enumerateRefPrefix();
+    RefScanSummary scan = enumerateRefPrefix(progress, throw_if_stopped);
     CasOperation op = store->openRequests().admit();
     const CasRefCatalog::Snapshot catalog_cut = CasRefCatalog::read(op, store->layout());
     /// TEST SEAM: see `setPostHotScanCatalogReadHookForTest`. Moved into a local before invoking (the
@@ -5415,7 +6715,229 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
     return RoundInput{std::move(scan), catalog_cut};
 }
 
-RebuildReport Gc::rebuildBaseline(bool force)
+namespace
+{
+
+/// The owner changes of one manifest over the records after a fold cursor.
+struct OwnerChange
+{
+    int64_t change = 0;
+    bool removed = false;
+    /// The fold holds on the removal of a committed owner whose body is absent; it skips that of a precommit.
+    bool removed_committed = false;
+    /// The kind of the owner at the cursor, from the first record after it naming the manifest; unset when that
+    /// record adds the manifest.
+    std::optional<RefOwnerKind> kind_at_cursor;
+};
+
+/// The owner changes of the records of `life` after `cursor`, read the way the fold reads them, through the end
+/// `replayed` reached. `nullopt`, with `why` set, when that window cannot be read to the same end.
+std::optional<std::map<ManifestId, OwnerChange>> ownerChangesAbove(
+    CasOperation & op, const Layout & layout, const NamespaceLifeId & life, const RefTxnId & cursor,
+    const RefCkpt & checkpoint, const RecoveryGrounding & grounding, const std::optional<RefTxnId> & replay_stop,
+    const RecoveredRefTable & replayed, const std::function<void()> & throw_if_stopped, String & why)
+{
+    std::map<ManifestId, OwnerChange> changes;
+    if (!checkpoint.life_epoch)
+    {
+        why = "the checkpoint names no life epoch";
+        return std::nullopt;
+    }
+    /// No checkpoint token: the logs above the adopted cursor are never cleaned, so the walk needs no base check.
+    RefChainOrigin origin{
+        .first_key = RefTxnId{*checkpoint.life_epoch, 1},
+        .open_transition = std::nullopt,
+        .ckpt_token = std::nullopt,
+        .confirm_base_after_end = false,
+        .old_frontier = grounding.committed_through,
+        .fixed_end = replay_stop};
+    try
+    {
+        if (cursor != RefTxnId{})
+        {
+            const RefCursorResume resume
+                = resolveRefCursorSuccessor(op, layout, life, cursor, checkpoint.checkpoint_snapshot_id);
+            if (resume.kind == RefCursorResumeKind::Hold)
+            {
+                why = "no successor of the cursor is provable: " + resume.detail;
+                return std::nullopt;
+            }
+            if (resume.kind == RefCursorResumeKind::Terminal)
+            {
+                if (replayed.end == RefChainEnd::Terminal && replayed.next_key == cursor)
+                    return changes;
+                why = "the record at the cursor is terminal, and the replay ended elsewhere";
+                return std::nullopt;
+            }
+            origin.first_key = resume.next_key;
+            origin.open_transition = resume.open_transition;
+        }
+        const RefChainWalk walk = walkRefChain(op, layout, life, origin, [&](RefLogTxn && txn, uint64_t)
+        {
+            throw_if_stopped();
+            const RootNamespace ns{txn.ns};
+            /// A promote or a move emits no edge, so the kind at the cursor comes from the operations.
+            for (const RefOp & ref_op : txn.ops)
+            {
+                const std::optional<RefOwnerBinding> & binding = ref_op.old_binding ? ref_op.old_binding : ref_op.new_binding;
+                if (ref_op.kind != RefOpKind::OwnerTransition || !binding)
+                    continue;
+                const auto [it, first] = changes.try_emplace(ManifestId{ns, binding->manifest_ref});
+                if (first && ref_op.old_binding)
+                    it->second.kind_at_cursor = ref_op.old_binding->kind;
+            }
+            for (const RefManifestEdge & edge : manifestEdgesOfTxn(txn))
+            {
+                OwnerChange & owner = changes[edge.manifest_id];
+                owner.change += edge.change;
+                if (edge.change < 0)
+                {
+                    owner.removed = true;
+                    owner.removed_committed |= edge.owner_kind == RefOwnerKind::Committed;
+                }
+            }
+            return true;
+        });
+        if (walk.end != replayed.end || walk.next_key != replayed.next_key)
+        {
+            why = fmt::format("the walk from the cursor ended at {}-{}, the replay at {}-{}",
+                walk.next_key.writer_epoch, walk.next_key.ref_sequence,
+                replayed.next_key.writer_epoch, replayed.next_key.ref_sequence);
+            return std::nullopt;
+        }
+    }
+    catch (const Exception & e)
+    {
+        /// A record in a newer format decodes after this server's upgrade, so it fails the rebuild instead.
+        if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+            throw;
+        why = e.message();
+        return std::nullopt;
+    }
+    return changes;
+}
+
+/// One manifest body the rebuild reads for a life.
+struct OwnerRead
+{
+    enum class Role : uint8_t
+    {
+        /// An owner at the chain end: a body that cannot be read refuses the rebuild.
+        Committed,
+        Precommit,
+        /// An owner a record after the cursor removed: the next fold reads this body for the removal.
+        RemovedAfterCursor,
+    };
+    ManifestId id;
+    String ref_name;
+    Role role;
+    /// Counted as an owner at the life's cut; otherwise the body is only checked.
+    bool counted = true;
+    RefOwnerKind kind_at_cut = RefOwnerKind::Committed;
+};
+
+/// The bodies a life's rebuild reads, in the order it reads them, so the read-ahead hints them in that order. Without
+/// `window` it counts the owners at the chain end. With it, it counts the owners at the cursor and checks the bodies
+/// the next fold reads for a committed owner or a removal; a precommit added after the cursor is the next fold's to
+/// hold on.
+std::vector<OwnerRead> planOwnerReads(const RefTableState & st, const RootNamespace & ns,
+                                      const std::map<ManifestId, OwnerChange> * window,
+                                      std::map<ManifestId, int64_t> owners_at_cursor)
+{
+    std::vector<OwnerRead> plan;
+    std::set<ManifestId> planned;
+    /// Takes one owner of `id` at the cursor; false when none is left there.
+    const auto take_at_cursor = [&](const ManifestId & id)
+    {
+        if (!window)
+            return true;
+        const auto it = owners_at_cursor.find(id);
+        if (it == owners_at_cursor.end() || it->second <= 0)
+            return false;
+        --it->second;
+        return true;
+    };
+    const auto kind_at_cut = [&](const ManifestId & id, RefOwnerKind kind_at_end)
+    {
+        if (window)
+            if (const auto it = window->find(id); it != window->end() && it->second.kind_at_cursor)
+                return *it->second.kind_at_cursor;
+        return kind_at_end;
+    };
+    for (const auto [ref_name, owner] : st.getCommitted())
+    {
+        const ManifestId id{ns, owner.manifest_ref};
+        const bool counted = take_at_cursor(id);
+        plan.push_back(OwnerRead{.id = id, .ref_name = String(ref_name), .role = OwnerRead::Role::Committed,
+                                 .counted = counted, .kind_at_cut = kind_at_cut(id, RefOwnerKind::Committed)});
+        planned.insert(id);
+    }
+    for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
+    {
+        const ManifestId id{ns, manifest_ref};
+        if (!take_at_cursor(id))
+            continue;
+        plan.push_back(OwnerRead{.id = id, .ref_name = ref_name, .role = OwnerRead::Role::Precommit,
+                                 .counted = true, .kind_at_cut = RefOwnerKind::Precommit});
+        planned.insert(id);
+    }
+    if (!window)
+        return plan;
+    for (const auto & [id, change] : *window)
+    {
+        if (!change.removed || planned.contains(id))
+            continue;
+        plan.push_back(OwnerRead{.id = id, .ref_name = {}, .role = OwnerRead::Role::RemovedAfterCursor,
+                                 .counted = owners_at_cursor.at(id) > 0, .kind_at_cut = kind_at_cut(id, RefOwnerKind::Committed)});
+    }
+    return plan;
+}
+
+}
+
+RebuildReport Gc::runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
+                                  const String & round_attempt_id)
+{
+    RoundReport local_report;
+    const RebuildAsRound as_round{
+        .on_lease_acquired = std::move(on_lease_acquired),
+        .progress = progress ? progress : &local_report,
+        .round_attempt_id = round_attempt_id};
+    *as_round.progress = RoundReport{};
+    round_stop_observed = false;
+    return rebuildBaselineGuarded(force, as_round);
+}
+
+RebuildReport Gc::rebuildBaselineGuarded(bool force, const RebuildAsRound & as_round)
+{
+    phase_hooks.round_kind = GcRoundKind::Rebuild;
+    std::optional<String> state_decode_error;
+    /// A read-ahead worker can end with the store's error after the scheduler asked to stop; the round is still stopped.
+    const auto latch_stop = [this]
+    {
+        if (stop_signal && stop_signal())
+            round_stop_observed = true;
+    };
+    try
+    {
+        return rebuildBaselineBody(force, state_decode_error, as_round);
+    }
+    catch (Exception & e)
+    {
+        latch_stop();
+        if (state_decode_error && e.message().find(*state_decode_error) == String::npos)
+            e.addMessage("gc/state did not decode: {}", *state_decode_error);
+        throw;
+    }
+    catch (...)
+    {
+        latch_stop();
+        throw;
+    }
+}
+
+RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_decode_error,
+                                          const RebuildAsRound & as_round)
 {
     /// The `gc/state` disaster-recovery command.
     /// DRY: the engine is the round's own bricks — one catalog cut for the universe,
@@ -5424,28 +6946,81 @@ RebuildReport Gc::rebuildBaseline(bool force)
     /// Writes ONLY the GC plane; namespace streams/state, manifests, and blobs are read-only inputs;
     /// the rebuild never deletes them.
     RebuildReport rep;
+    rep.is_forced = force;
+    const auto throw_if_round_stopped = [this]
+    {
+        if (!stop_signal || !stop_signal())
+            return;
+        round_stop_observed = true;
+        throw Exception(ErrorCodes::ABORTED, "CAS GC rebuild stopped by its scheduler; nothing was committed");
+    };
+    /// The scheduler's stop and an owner's stop end the round at the same points, through these two.
+    /// A scheduler stop is latched where it is seen: a `START` may withdraw the signal before the throw re-reads it.
+    const auto may_continue = [&]
+    {
+        if (stop_signal && stop_signal())
+        {
+            round_stop_observed = true;
+            return false;
+        }
+        return !backgroundStopRequested();
+    };
+    const auto throw_why_stopped = [&]
+    {
+        throw_if_round_stopped();
+        throwIfBackgroundStopped();
+        throw Exception(ErrorCodes::ABORTED, "CAS GC rebuild stopped; nothing was committed");
+    };
+    const auto throw_unless_may_continue = [&]
+    {
+        if (!may_continue())
+            throw_why_stopped();
+    };
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
-    /// The rebuild reads through the same seam the fold does, so the two share one implementation of
-    /// "read this key" rather than growing a second.
-    ///
-    /// WHAT THAT MEANS HERE, exactly: `readCheckpointWitnesses` hints its own keys and does not ask who
-    /// called it, so the rebuild's checkpoint reads ARE fetched ahead, on the same pool and by the same
-    /// rule as the fold's. That is a gain and not an accident -- a rebuild reads every namespace's
-    /// checkpoint too. Nothing on THIS path hints a manifest key, so `foldManifestEdges` below takes
-    /// them one at a time, exactly as it did before: a rebuild walks a plan it already holds rather
-    /// than discovering its next key from the body it just read, so a lookahead would have nothing to
-    /// hide behind.
+    /// The fold's read-ahead: checkpoints and the owned manifests of one life are hinted before they are taken in
+    /// order. At most `reads.window()` bodies are pending. No ref log is hinted.
+    /// Declared before `reads`: its workers evaluate a copy of this owner's check until the destructor of `reads` joins them.
+    /// The scheduler's stop ends a retry in the reads before the lease and in the reconstruction, never in the lease write.
+    std::optional<OwnerScope> scheduler_owner;
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
 
-    /// Read bookkeeping health before the lease (the lease acquire on an absent state CREATES a
-    /// bootstrap body, which must not make scenario (а) look healthy). A generation-0 ref-baseline
-    /// check is deliberately postponed to the sole post-LIST work cut below.
     /// The prior seal, when `gc/state` claims one. It is the ONLY place holds live, so the rebuild
-    /// either reads it and carries every hold forward, or refuses (see the refusal below).
+    /// either reads it and carries forward every hold its replay does not pass, or refuses (see the refusal below).
     std::optional<CasFoldSeal> prior_seal;
-    bool healthy = false;
-    bool validate_generation_zero_ref_baseline = false;
+    /// False when the prior seal is only the newest listed one, which may be an attempt `gc/state` never adopted.
+    bool prior_seal_is_adopted = false;
+    uint64_t adopted_seal_attempt = 0;
+    /// `gc/state` decoded before the lease step. Only a lost state numbers the generation above the listed ones.
+    bool state_readable = false;
+    /// No lease exists: `gc/state` does not decode, or is absent on a pool with GC history. The round then writes
+    /// `gc/state` only at its commit, conditional on `lost_state_token` (a create when absent), so a stopped round
+    /// leaves the lost state in place and every regular round keeps failing on it.
+    bool without_lease = false;
+    std::optional<Etag> lost_state_token;
+    if (stop_signal)
+        scheduler_owner.emplace(OwnerScope::background(throw_if_round_stopped));
+    /// `readFoldSeal` with the read outside the `catch`: only bytes that were read and do not decode make the seal
+    /// undecodable. A failed read and a seal in a newer format propagate unchanged, as a rerun can succeed.
+    const auto read_prior_seal = [&](uint64_t seal_generation, uint64_t seal_attempt,
+                                     const std::function<String(const String &)> & undecodable) -> std::optional<CasFoldSeal>
+    {
+        CasOperation seal_op = store->openRequests().admit();
+        const auto got = seal_op.read(layout.foldSealKey(seal_generation, seal_attempt), Retry::standard());
+        if (!got)
+            return std::nullopt;
+        try
+        {
+            return decodeFoldSeal(got->bytes, layout, store->poolConfig().gc_shards, seal_generation);
+        }
+        catch (const Exception & e)
+        {
+            rethrowIfStoppedOwnersFailure();
+            if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+                throw;
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", undecodable(e.message()));
+        }
+    };
     {
         const auto got = op.read(layout.gcStateKey(), Retry::standard());
         /// The state's own decode stays inside its own try: an undecodable `gc/state` IS scenario (а),
@@ -5458,10 +7033,22 @@ RebuildReport Gc::rebuildBaseline(bool force)
             {
                 decoded = decodeGcState(got->bytes);
             }
-            catch (...) // NOLINT(bugprone-empty-catch)
+            catch (const Exception & e)
             {
-                /// undecodable state = scenario (а)
+                /// Only undecodable bytes are scenario (а); a newer format version or a stopped owner is not.
+                rethrowIfStoppedOwnersFailure();
+                if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+                    throw;
+                state_decode_error = e.message();
+                without_lease = true;
+                lost_state_token = got->etag;
             }
+        }
+        else
+        {
+            /// A lease this `Gc` observed is gone with the state, so the lease step would refuse it as vanished on every
+            /// attempt. The round then runs without a lease, as over GC history, and creates the state at its commit.
+            without_lease = has_observation || gcGenerationsListed(op, layout);
         }
         if (decoded && decoded->header_generation < G_BLOB_INTENTS)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "gc/state is at generation {} in a generation 4 pool",
@@ -5469,14 +7056,7 @@ RebuildReport Gc::rebuildBaseline(bool force)
         if (decoded)
         {
             const GcState & st = *decoded;
-            healthy = true;
-            if (st.snap_generation == 0)
-            {
-                /// This check needs the rebuild universe. Delay it until after lease acquisition, the
-                /// zero-mutation generation-0 drain, the completed hot LIST and the sole fresh work cut.
-                /// No pre-lease catalog snapshot may become authority for successor construction.
-                validate_generation_zero_ref_baseline = true;
-            }
+            state_readable = true;
             if (st.snap_generation > 0)
             {
                 /// THE REFUSAL. The prior seal is where every hold lives, and a rebuild
@@ -5489,21 +7069,16 @@ RebuildReport Gc::rebuildBaseline(bool force)
                 /// force means "rebuild deliberately", never "drop the holds". It THROWS rather than
                 /// returning `rep.refusal` because, unlike every other refusal here, no flag and no
                 /// retry makes it succeed.
-                std::optional<CasFoldSeal> seal;
-                try
-                {
-                    seal = readFoldSeal(st.snap_generation, st.snap_attempt);
-                }
-                catch (const Exception & e)
-                {
-                    rethrowIfStoppedOwnersFailure();
-                    throw Exception(ErrorCodes::CORRUPTED_DATA,
-                        "CAS GC rebuild: the prior fold seal (generation {}, attempt {}) is UNDECODABLE "
-                        "({}), so the holds it carries cannot be read. A rebuild that dropped them would "
-                        "bless a baseline whose frontier is unproven. GC refuses to rebuild; this pool "
-                        "must be recreated.",
-                        st.snap_generation, st.snap_attempt, e.message());
-                }
+                std::optional<CasFoldSeal> seal = read_prior_seal(st.snap_generation, st.snap_attempt,
+                    [&](const String & error)
+                    {
+                        return fmt::format(
+                            "CAS GC rebuild: the prior fold seal (generation {}, attempt {}) is UNDECODABLE "
+                            "({}), so the holds it carries cannot be read. A rebuild that dropped them would "
+                            "bless a baseline whose frontier is unproven. GC refuses to rebuild; this pool "
+                            "must be recreated.",
+                            st.snap_generation, st.snap_attempt, error);
+                    });
                 if (!seal)
                     throw Exception(ErrorCodes::CORRUPTED_DATA,
                         "CAS GC rebuild: the prior fold seal (generation {}, attempt {}) is MISSING under "
@@ -5511,11 +7086,10 @@ RebuildReport Gc::rebuildBaseline(bool force)
                         "that dropped them would bless a baseline whose frontier is unproven. GC refuses "
                         "to rebuild; this pool must be recreated.",
                         st.snap_generation, st.snap_attempt);
-                for (const RunRef & r : seal->blob_target_runs)
-                    if (!op.head(r.key, Retry::standard()))
-                        healthy = false;
                 prior_seal = std::move(seal);
+                prior_seal_is_adopted = true;
                 rep.adopted_seal_generation = st.snap_generation;
+                adopted_seal_attempt = st.snap_attempt;
             }
         }
 
@@ -5540,29 +7114,26 @@ RebuildReport Gc::rebuildBaseline(bool force)
         /// by the fact that both attempts walked the same cursor state.
         if (!decoded || decoded->snap_generation == 0)
         {
-            const auto newest = newestFoldSealRef();
+            /// A readable generation-0 state adopted no fold, so an unsealed generation is debris of an interrupted
+            /// first round or rebuild; a regular round folds over it the same way.
+            const auto newest = newestFoldSealRef(/*unsealed_generations_are_debris=*/without_lease || decoded.has_value(),
+                                                  throw_unless_may_continue);
             /// Absent here is the VIRGIN verdict, and it is the one path left on which a durable hold
-            /// can still be dropped without anything failing. It is REPORTED on the command's own row,
-            /// not merely logged: this command is run by hand during a disaster, and its operator is
-            /// exactly the person who needs to know the clean slate was inferred rather than proved.
+            /// can still be dropped without anything failing, so the `ReplayOwners` phase reports it as
+            /// `is_baseline_absent`: the clean slate was inferred rather than proved.
             rep.virgin_by_enumeration = !newest.has_value();
             if (newest)
             {
-                std::optional<CasFoldSeal> seal;
-                try
-                {
-                    seal = readFoldSeal(newest->first, newest->second);
-                }
-                catch (const Exception & e)
-                {
-                    rethrowIfStoppedOwnersFailure();
-                    throw Exception(ErrorCodes::CORRUPTED_DATA,
-                        "CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal "
-                        "(generation {}, attempt {}) is UNDECODABLE ({}), so the holds this pool carries "
-                        "cannot be read. A rebuild that dropped them would bless a baseline whose "
-                        "frontier is unproven. GC refuses to rebuild; this pool must be recreated.",
-                        newest->first, newest->second, e.message());
-                }
+                std::optional<CasFoldSeal> seal = read_prior_seal(newest->first, newest->second,
+                    [&](const String & error)
+                    {
+                        return fmt::format(
+                            "CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal "
+                            "(generation {}, attempt {}) is UNDECODABLE ({}), so the holds this pool carries "
+                            "cannot be read. A rebuild that dropped them would bless a baseline whose "
+                            "frontier is unproven. GC refuses to rebuild; this pool must be recreated.",
+                            newest->first, newest->second, error);
+                    });
                 if (!seal)
                     throw Exception(ErrorCodes::CORRUPTED_DATA,
                         "CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal "
@@ -5577,44 +7148,82 @@ RebuildReport Gc::rebuildBaseline(bool force)
             /// -- a pool that never sealed a baseline has no hold to lose.
         }
     }
-    if (healthy && !force && !validate_generation_zero_ref_baseline)
+    scheduler_owner.reset();
+    /// Checked when the round runs, not only when it was queued: the state may have become readable since.
+    if (state_readable && !force)
     {
-        rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
-                      "live bookkeeping; re-run with FORCE to rebuild deliberately";
+        rep.refusal = "gc/state is readable; FORCE replaces a readable baseline";
+        rep.is_refused_before_lease = true;
         return rep;
     }
 
-    /// Lease: single leader vs regular rounds and other rebuilds. On an absent state this CREATES
-    /// a lease-bearing bootstrap body whose token anchors our final CAS. allow_steal=false: this is a
-    /// manual disaster-recovery command, same reasoning as the manual GC round (runRegularRound's doc
-    /// comment) — though it is structurally moot here too (a fresh one-shot `this` with
-    /// has_observation==false always takes the non-steal branch on its one and only call), pass it
-    /// explicitly rather than rely on that invariant.
+    /// Lease: single leader vs regular rounds and other rebuilds. On an absent state with no GC history this CREATES
+    /// a lease-bearing bootstrap body whose token anchors our final CAS. allow_steal=false: a rebuild
+    /// never takes the lease from a live holder; dead-incumbent recovery stays the scheduler loop's job.
     GcState state;
     std::optional<Etag> state_etag;
-    bool claimed_never_held = false;
-    if (!acquireOrRenewLease(state, state_etag, /*allow_steal=*/false, &claimed_never_held))
+    if (without_lease)
     {
-        rep.refusal = "another GC leader holds the lease";
-        return rep;
+        state.gc_shards = store->poolConfig().gc_shards;
     }
-    /// Gives back a lease this call claimed over a never-held one: a rebuild never steals, so a claim it kept
-    /// would make every later rebuild, each with a fresh identity, refuse as a competing leader.
-    bool baseline_installed = false;
-    SCOPE_EXIT({
-        if (claimed_never_held && !baseline_installed)
-            giveBackRebuildLease(op, state, *state_etag);
-    });
+    else
+    {
+        bool lease_held = false;
+        {
+            GcPhaseTimer t(phase_hooks, GcPhase::AcquireLease);
+            lease_held = acquireOrRenewLease(state, state_etag, /*allow_steal=*/false);
+        }
+        if (!lease_held)
+        {
+            rep.is_lease_held_elsewhere = true;
+            rep.refusal = "another GC leader holds the lease";
+            return rep;
+        }
+        /// The seal was read before the lease. A round that committed in between deleted the manifests its fold
+        /// released, so a life rebuilt at a cursor of the older seal would hold on them at the next fold.
+        if (prior_seal_is_adopted
+            && (state.snap_generation != rep.adopted_seal_generation || state.snap_attempt != adopted_seal_attempt))
+            throwCasRequestRetryLater("CAS GC rebuild: a GC round committed after the rebuild read the adopted fold seal; "
+                                      "nothing was committed");
+    }
+    RoundReport & round_report = *as_round.progress;
+    const auto lease_acquired = [&]
+    {
+        round_report.acquired_lease = true;
+        if (as_round.on_lease_acquired)
+            as_round.on_lease_acquired();
+    };
+    if (!without_lease)
+        lease_acquired();
 
     /// Healthy `FORCE REBUILD` shares the same parent-authorized barrier as an ordinary round. A
     /// damaged-state rebuild has no adopted parent (`snap_generation == 0`) and the barrier performs
     /// zero catalog mutations. Only after that distinction is resolved do we complete the hot LIST and
     /// take the sole fresh work cut.
-    const CatalogLifecycleReconcileResult drain_result = drainCompletedRemoving(state, state_etag);
-    if (drain_result.authority_status != AuthorityStatus::Authoritative
-        || drain_result.catalog_resolution != CatalogResolution::DrainComplete)
-        throwCasRequestRetryLater("CAS GC rebuild lost authority before the catalog settled");
-    const RefScanSummary rebuild_ref_scan = enumerateRefPrefix();
+    /// The scheduler owns the reconstruction as a background owner: a retry inside it ends at the scheduler's stop.
+    if (stop_signal)
+        scheduler_owner.emplace(OwnerScope::background(throw_if_round_stopped));
+    {
+        GcPhaseTimer t(phase_hooks, GcPhase::ReconcileNamespaceCatalog);
+        uint64_t completed_erases = 0;
+        uint64_t cancelled_creating = 0;
+        SCOPE_EXIT({ recordReconcileMetrics(t, completed_erases, cancelled_creating); });
+        const CatalogLifecycleReconcileResult drain_result
+            = drainCompletedRemoving(state, state_etag, completed_erases, cancelled_creating);
+        if (drain_result.authority_status != AuthorityStatus::Authoritative
+            || drain_result.catalog_resolution != CatalogResolution::DrainComplete)
+            throwCasRequestRetryLater("CAS GC rebuild lost authority before the catalog settled");
+    }
+    throw_unless_may_continue();
+    /// Held in an `optional`, so the long owner replay below is not reindented; `reset` emits its row.
+    std::optional<GcPhaseTimer> replay_timer;
+    replay_timer.emplace(phase_hooks, GcPhase::ReplayOwners);
+    /// Known before the replay, so a rebuild that refuses or throws inside it still reports them.
+    if (rep.adopted_seal_generation)
+        replay_timer->metric(GcKey::adopted_seal_generation, rep.adopted_seal_generation);
+    replay_timer->metric(GcKey::is_forced, force);
+    replay_timer->metric(GcKey::is_baseline_absent, rep.virgin_by_enumeration);
+    const RefScanSummary rebuild_ref_scan = enumerateRefPrefix(nullptr, throw_unless_may_continue);
     const CasRefCatalog::Snapshot rebuild_work_catalog_cut = CasRefCatalog::read(op, layout);
 
     RefScanSummary rebuild_round_scan = rebuild_ref_scan;
@@ -5627,81 +7236,58 @@ RebuildReport Gc::rebuildBaseline(bool force)
     /// universe. `recoverRefTableDetailedFromAuthority` deliberately has no internal catalog or
     /// checkpoint read: a later cut could admit a different life or frontier than the one every other
     /// part of this rebuild is using.
-    const CheckpointWitnesses rebuild_checkpoints = readCheckpointWitnesses(reads, {}, rebuild_walk_plan.catalogCut());
+    const CheckpointWitnesses rebuild_checkpoints
+        = readCheckpointWitnesses(reads, {}, rebuild_walk_plan.catalogCut(), throw_unless_may_continue);
+    throw_unless_may_continue();
 
-    if (validate_generation_zero_ref_baseline)
-    {
-        /// A generation-0 state is healthy only when no table proves that a now-lost cursor cleaned
-        /// covered logs. The check consumes the same catalog-built universe as reconstruction; it does
-        /// not own an earlier catalog cut or a second admission rule.
-        for (const NamespaceLifeId & life : rebuild_walk_universe)
-        {
-            std::vector<String> table_keys;
-            op.forEachListedKey(layout.namespaceStreamPrefix(life),
-                [&](const ListedKey & lk) { table_keys.push_back(lk.key); return true; },
-                Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
-            std::map<NamespaceLifePhysicalId, RefTableListing> grouped;
-            try
-            {
-                grouped = groupRefKeys(layout, table_keys);
-            }
-            catch (const Exception & e)
-            {
-                if (e.code() != ErrorCodes::CORRUPTED_DATA)
-                    throw;
-                healthy = false;
-                break;
-            }
-            const auto grouped_it = grouped.find(life.incarnation);
-            if (grouped_it != grouped.end() && !grouped_it->second.snapshots.empty()
-                && (grouped_it->second.logs.empty()
-                    || grouped_it->second.snapshots.back() < grouped_it->second.logs.front()))
-            {
-                healthy = false;
-                break;
-            }
-        }
-        if (healthy && !force)
-        {
-            rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
-                          "live bookkeeping; re-run with FORCE to rebuild deliberately";
-            return rep;
-        }
-    }
-
-    /// Numbering, part 1: generation above ANY surviving gc/gen prefix (putDeterministicArtifact
-    /// must never collide with debris of the lost era).
+    /// The listed generations are a floor for the round number.
     uint64_t max_gen = state.snap_generation;
     {
         const String gen_prefix = layout.gcGenPrefix(0);
         const String top = gen_prefix.substr(0, gen_prefix.size() - 2);   /// ".../gc/gen/"
         op.forEachListedKey(top, [&](const ListedKey & k)
         {
-            const size_t from = top.size();
-            const size_t slash = k.key.find('/', from);
-            if (slash == String::npos)
-                return true;
-            try
-            {
-                max_gen = std::max(max_gen, static_cast<uint64_t>(std::stoull(k.key.substr(from, slash - from))));
-            }
-            catch (...) // NOLINT(bugprone-empty-catch)
-            {
-                /// Foreign key shape under `gc/gen` is debris, not a numbering input.
-            }
+            if (const std::optional<uint64_t> listed = layout.generationOfGcGenKey(k.key))
+                max_gen = std::max(max_gen, *listed);
             return true;
-        }, Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
+        }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_unless_may_continue);
     }
-    const uint64_t generation = max_gen + 1;
+    throw_unless_may_continue();
+    /// Generation: `snap_generation + 1`, as a regular fold, over a readable state that adopted a fold. Otherwise
+    /// above every listed generation: a generation-0 state over a pool with history was minted again over debris of
+    /// the lost era. Attempts come from the lease, below.
+    const uint64_t generation = state_readable && state.snap_generation > 0 ? state.snap_generation + 1 : max_gen + 1;
     const uint64_t budget = rebuild_edge_budget_override ? rebuild_edge_budget_override
                                                          : store->poolConfig().rebuild_edge_budget;
 
-    /// Per-gc-shard attempt-iterated fold state: batch k folds with attempt k and the previous
-    /// attempt's runs as priors; the FINAL attempt's runs go into the seal.
+    /// Per-gc-shard iterated fold state: each flush folds with the previous flush's runs as priors; the LAST
+    /// flush's runs go into the seal.
     const uint64_t gc_shards = state.gc_shards ? state.gc_shards : store->poolConfig().gc_shards;
+    rep.gc_shards = gc_shards;
     std::vector<std::vector<BlobDelta>> buckets(gc_shards);
     std::vector<std::vector<RunRef>> prior_runs(gc_shards);
-    std::vector<uint64_t> attempt_of(gc_shards, 0);
+    std::vector<bool> shard_flushed(gc_shards, false);
+    /// Each flush runs under a `seq` this round reserved by renewing the lease, as a regular fold runs under its
+    /// own. `seq` never goes back, so no later round mints the `(generation, attempt)` of a run this round wrote
+    /// and did not commit. Without a lease the flushes count from 1: the generation is above every listed one,
+    /// and no regular round writes under `gc/gen/` while `gc/state` is lost, as its lease step throws first.
+    /// Two servers that rebuild a lost state at once mint the same `(generation, attempt)`. The slower one fails with
+    /// `CORRUPTED_DATA` on divergent bytes; with byte-equal seals, the statistics object a follower reads can be the
+    /// loser's, as it is created once per attempt. Accepted for this operator-run recovery: run it on one server.
+    uint64_t attempts_without_lease = 0;
+    const auto reserve_attempt = [&]() -> uint64_t
+    {
+        if (without_lease)
+            return ++attempts_without_lease;
+        if (!acquireOrRenewLease(state, state_etag, /*allow_steal=*/false))
+            throwCasRequestRetryLater("CAS GC rebuild lost the GC lease to another leader; nothing was committed");
+        return state.lease.seq;
+    };
+    /// The counts of the last flush of each shard: it merged every earlier flush, so they are the shard's.
+    std::vector<RetiredMergeResult> shard_counts(gc_shards);
+    /// Absolute figures: the byte and count deltas of every flush add up to the pool's, as the rounds' do over a parent of zero.
+    std::optional<BlobSumsDelta> rebuild_blob_sums = BlobSumsDelta{};
+    std::optional<ManifestSumsDelta> rebuild_manifest_sums = ManifestSumsDelta{};
     /// The fold is EDGE-ONLY here: a rebuild condemns nothing, so no head source and no create hook is
     /// supplied. Its prior runs are its own earlier flushes, which hold no row, so no blob reaches the intent
     /// rules -- this call is `foldDeltasIntoGeneration`'s pure edge form.
@@ -5709,13 +7295,25 @@ RebuildReport Gc::rebuildBaseline(bool force)
     {
         if (buckets[shard].empty())
             return;
+        throw_unless_may_continue();
         /// No applied-delta ledger either: the rebuild derives edges from owner state, not from ref transactions.
+        shard_counts[shard] = RetiredMergeResult{};
         RunRef run = foldDeltasIntoGeneration(op, layout, prior_runs[shard],
                                               AdoptedRunContext{.gc_shards = gc_shards, .parent_round = state.round,
                                                                 .summary = CondemnedSummary{}},
-                                              generation, ++attempt_of[shard], shard, std::move(buckets[shard]));
+                                              generation, reserve_attempt(), shard, std::move(buckets[shard]),
+                                              ShardFoldOptions{.out_retired = &shard_counts[shard],
+                                                               .throw_if_stopped = throw_unless_may_continue});
+        if (rebuild_blob_sums
+            && !tryStatisticsStep("the blob sums of a shard", [&]
+            {
+                runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                rebuild_blob_sums->addShard(shard_counts[shard]);
+            }))
+            rebuild_blob_sums.reset();
         buckets[shard].clear();
         prior_runs[shard] = {std::move(run)};
+        shard_flushed[shard] = true;
     };
     auto route_deltas = [&](std::vector<BlobDelta> & deltas)
     {
@@ -5734,24 +7332,22 @@ RebuildReport Gc::rebuildBaseline(bool force)
     /// cut. Listed ids absent from that later cut are inert dead-life debris and cannot mint work or
     /// refuse reconstruction.
     std::set<String> seen_ns;
-    std::set<String> owned_manifest_keys;
     CasFoldSeal seal;
     seal.generation = generation;
     seal.parent_generation = state.snap_generation;
     seal.ref_lives = rebuild_walk_plan.successorFoldStates();
-    uint64_t max_fence_round = 0;
     std::map<ManifestId, Etag> mf_cleanup_unused;
+    uint64_t namespaces_held = 0;
+    uint64_t lives_replayed = 0;
 
     for (const NamespaceLifeId & life : rebuild_walk_universe)
     {
+        throw_unless_may_continue();
+        replay_timer->publish(lives_replayed++, rebuild_walk_universe.size());
         const RootNamespace & ns = life.ns;
         seen_ns.insert(ns.string());
-        ++rep.shards;
 
-        /// Recover from the exact catalog row and exact checkpoint paired with this plan. A visible
-        /// log above `committed_through` is not logical history yet, and a Live/Removing row without a
-        /// readable checkpoint has no bounded recovery frontier; both cases must refuse rather than
-        /// letting a stream LIST decide what this baseline protects.
+        /// Recover from the exact catalog row and exact checkpoint paired with this plan, never from a stream LIST.
         const auto entry_it = std::lower_bound(
             rebuild_walk_plan.catalogCut().catalog.entries.begin(), rebuild_walk_plan.catalogCut().catalog.entries.end(), ns,
             [](const CatalogEntry & entry, const RootNamespace & needle) { return entry.ns < needle; });
@@ -5766,120 +7362,236 @@ RebuildReport Gc::rebuildBaseline(bool force)
         if (const auto checkpoint_it = rebuild_checkpoints.recovery_checkpoints.find(ns.string());
             checkpoint_it != rebuild_checkpoints.recovery_checkpoints.end())
             checkpoint = checkpoint_it->second;
-        /// The plan is frozen, so a moved base cannot be re-read here; the next attempt plans again.
-        const std::optional<RecoveredRefTable> recovered = recoverRefTableDetailedFromAuthority(
-            op, layout, *entry_it, checkpoint);
-        if (!recovered)
-            throwCasRequestRetryLater("CAS GC rebuild: the checkpoint of namespace '" + ns.string()
-                + "' moved while its ref chain was read");
+        std::vector<RefTxnId> listed_logs;
+        if (const auto listed = rebuild_walk_plan.refScan().logs_by_life.find(life.incarnation);
+            listed != rebuild_walk_plan.refScan().logs_by_life.end())
+            listed_logs.assign(listed->second.begin(), listed->second.end());
+        /// A snapshot published during the replay moves `_ckpt`: only this life is read again. The catalog row stays the
+        /// one of the frozen cut, which chose this life.
+        std::optional<RecoveredRefTable> recovered;
+        std::optional<RecoveryGrounding> replay_grounding;
+        std::optional<RefTxnId> replay_stop;
+        for (size_t restarts = 0;; ++restarts)
+        {
+            /// The replay ends at the key `planRefStops` reads absent, as a regular round's walk does, so a writer that
+            /// appends as fast as the replay reads cannot keep it going. The next round folds the records after it.
+            const RecoveryGrounding grounding = chooseRecoveryGrounding(
+                *entry_it, checkpoint ? std::optional<RefCkpt>{checkpoint->ckpt} : std::nullopt);
+            RetainedRefBodies planned_bodies(ref_plan_retained_bytes);
+            uint64_t planning_absent_reads = 0;
+            const std::optional<RefStopPlan> end_plan = planRefStops(reads, layout, life, *grounding.walk_from,
+                RefLifeHint{.logs = listed_logs}, planned_bodies, planning_absent_reads, [&] { return !may_continue(); },
+                /*max_crossings=*/std::numeric_limits<uint64_t>::max());
+            /// Epoch crossings are not capped: a writer that opens epochs faster than this reads them keeps the
+            /// planning of this life going, and regular rounds wait. Only a stop or a shutdown ends it.
+            if (!end_plan)
+                throw_why_stopped();
+            RetainedRefBodiesReader planned_reader(op, planned_bodies);
+            BoundedRefRecovery recovery = recoverRefTableDetailedFromAuthorityBounded(
+                op, layout, *entry_it, checkpoint, &planned_reader, may_continue, end_plan->stop);
+            if (recovery.end == BoundedRefRecovery::End::Stopped)
+                throw_why_stopped();
+            if (recovery.end == BoundedRefRecovery::End::Recovered)
+            {
+                recovered = std::move(recovery.table);
+                replay_grounding = grounding;
+                replay_stop = end_plan->stop;
+                break;
+            }
+            if (restarts == kRefReadOnlyRecoveryMaxRestarts)
+                throwCasRequestRetryLater(fmt::format(
+                    "CAS GC rebuild: the checkpoint of namespace '{}' moved {} times while its ref chain was read; "
+                    "nothing was committed", ns.string(), restarts + 1));
+            checkpoint = readCkpt(op, layout, life);
+            if (!checkpoint)
+                throwCasRequestRetryLater("CAS GC rebuild: the checkpoint of namespace '" + ns.string()
+                    + "' vanished while its ref chain was read; nothing was committed");
+        }
         const RefTableState & st = recovered->state;
+        RefLifeFoldState & row = seal.ref_lives.at(life.incarnation);
+
+        /// An unheld life of the adopted seal is rebuilt at its adopted cursor: the owners there are the owners at the
+        /// chain end minus the changes after the cursor. Its row stays, so the next fold applies those changes, and
+        /// its removals reach the blobs and manifests as they would without the rebuild. A seal found by enumeration
+        /// may have cursors below the adopted ones, and a held life must be resolved here, so both keep the chain end.
+        std::optional<std::map<ManifestId, OwnerChange>> window;
+        std::map<ManifestId, int64_t> owners_at_cursor;
+        const auto rebuild_at_chain_end = [&](const String & why)
+        {
+            LOG_WARNING(logger, "CAS GC rebuild: namespace '{}' is rebuilt at the end of its ref chain, so the parts "
+                "removed after its fold cursor {}-{} are not reclaimed: {}", ns.string(),
+                row.coverage.last_folded_ref_id.writer_epoch, row.coverage.last_folded_ref_id.ref_sequence, why);
+            window.reset();
+            owners_at_cursor.clear();
+        };
+        if (prior_seal_is_adopted && !row.coverage.hold)
+        {
+            String why = checkpoint ? "" : "the life has no checkpoint";
+            if (checkpoint)
+                window = ownerChangesAbove(op, layout, life, row.coverage.last_folded_ref_id, checkpoint->ckpt,
+                                           *replay_grounding, replay_stop, *recovered, throw_unless_may_continue, why);
+            if (window)
+            {
+                for (const auto [ref_name, owner] : st.getCommitted())
+                    ++owners_at_cursor[ManifestId{ns, owner.manifest_ref}];
+                for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
+                    ++owners_at_cursor[ManifestId{ns, manifest_ref}];
+                for (const auto & [id, owner] : *window)
+                {
+                    int64_t & count = owners_at_cursor[id];
+                    count -= owner.change;
+                    /// The ref table admits one owner per manifest, so this is defensive: a removed manifest is read once,
+                    /// and a second owner at the cursor would go uncounted.
+                    if ((count < 0 || count > 1) && why.empty())
+                        why = fmt::format("manifest {} has {} owners at the cursor", layout.manifestKey(id), count);
+                }
+            }
+            if (!why.empty())
+                rebuild_at_chain_end(why);
+        }
+        else if (prior_seal && prior_seal->ref_lives.contains(life.incarnation)
+                 && row.coverage.last_folded_ref_id < st.getGreatestApplied())
+            rebuild_at_chain_end(prior_seal_is_adopted
+                ? "the last fold held the table"
+                : "gc/state adopts no fold seal, so the cursor is that of the newest fold seal found by listing");
 
         RefCoverage cov;
         cov.classification = CoverageClass::Folded;   /// unless the prior seal's hold is carried below
         cov.last_folded_ref_id = st.getGreatestApplied();
 
         std::vector<BlobDelta> deltas;
-
-        /// Committed owners: a missing/invalid body under a committed ref is DATA LOSS the rebuild must
-        /// not bless -- refuse.
-        for (const auto [ref_name, row] : st.getCommitted())
+        ManifestSumsDelta namespace_sums;
+        const uint64_t committed_refs_before = rep.committed_refs;
+        const uint64_t live_precommits_before = rep.live_precommits;
+        /// At most twice: a body the next fold would hold or throw on sends the life from its cursor to the chain end.
+        while (true)
         {
-            const ManifestId id{ns, row.manifest_ref};
-            owned_manifest_keys.insert(layout.manifestKey(id));
-            if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
+            const std::vector<OwnerRead> owner_reads
+                = planOwnerReads(st, ns, window ? &*window : nullptr, owners_at_cursor);
+            size_t next_owned_hint = 0;
+            const auto hint_owned = [&]
             {
-                rep.refusal = "committed ref '" + ns.string() + "/" + ref_name
-                    + "' names a missing or invalid part manifest — that is DATA LOSS the rebuild "
-                      "must not bless; run fsck forensics first";
-                return rep;
-            }
-            ++rep.committed_refs;
-        }
-
-        /// Live precommits: an owner like a committed ref, so its manifest must be readable. A rebuild
-        /// cannot hold the namespace until the body lands: the precommit's log is below the rebuilt cursor,
-        /// no round re-reads it, and its promote emits no edge.
-        for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
-        {
-            const ManifestId id{ns, manifest_ref};
-            owned_manifest_keys.insert(layout.manifestKey(id));
-            if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
+                while (next_owned_hint < owner_reads.size() && reads.pending() < reads.window())
+                    reads.hintRead(layout.manifestKey(owner_reads[next_owned_hint++].id), ReadFamily::Manifest);
+            };
+            String unusable;
+            size_t taken = 0;
+            while (taken < owner_reads.size() && unusable.empty())
             {
-                rep.refusal = "live precommit '" + ns.string() + "/" + ref_name + "' names part manifest "
-                    + layout.manifestKey(id) + ", which cannot be read, so the blobs it references cannot be "
-                      "counted. Its writer is still uploading the manifest or stopped before it did; retry after "
-                      "the writer finishes, or after its server mounts the table again and its stale-precommit "
-                      "sweep removes the precommit";
-                return rep;
+                const OwnerRead & owner = owner_reads[taken++];
+                throw_unless_may_continue();
+                hint_owned();
+                std::vector<BlobDelta> checked_only;
+                std::optional<ManifestFigures> figures;
+                /// Read outside the `try`: an error of the read says nothing about the bytes.
+                const auto got = reads.takeRead(layout.manifestKey(owner.id), ReadFamily::Manifest);
+                if (got)
+                {
+                    std::optional<PartManifest> body;
+                    try
+                    {
+                        body = decodeFoldedManifest(owner.id, *got);
+                    }
+                    catch (const Exception & e)
+                    {
+                        /// The rebuild is the recovery command: a body that can never decode must not make it fail forever.
+                        /// A body in a newer format decodes after this server's upgrade, so it fails the rebuild instead.
+                        if (owner.role != OwnerRead::Role::RemovedAfterCursor || !isMalformedStoredRecordError(e)
+                            || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+                            throw;
+                        unusable = fmt::format("the manifest {} of a part removed after the cursor does not decode: {}",
+                                               layout.manifestKey(owner.id), e.message());
+                        break;
+                    }
+                    /// Outside the `try`: the algorithm admission check may read the pool meta, and its error says
+                    /// nothing about the bytes.
+                    figures = foldDecodedManifest(owner.id, *got, *body, +1, owner.counted ? deltas : checked_only,
+                                                  mf_cleanup_unused, /*txn_ordinal=*/0);
+                }
+                if (!figures)
+                {
+                    /// A missing body under a committed ref is DATA LOSS the rebuild must not bless.
+                    if (owner.role == OwnerRead::Role::Committed)
+                    {
+                        rep.refusal = "committed ref '" + ns.string() + "/" + owner.ref_name
+                            + "' names a missing or invalid part manifest — that is DATA LOSS the rebuild "
+                              "must not bless; run fsck forensics first";
+                        return rep;
+                    }
+                    /// A rebuild cannot hold the namespace until the body lands: the precommit's log is below the
+                    /// rebuilt cursor, no round re-reads it, and its promote emits no edge.
+                    if (owner.role == OwnerRead::Role::Precommit)
+                    {
+                        rep.refusal = "live precommit '" + ns.string() + "/" + owner.ref_name + "' names part manifest "
+                            + layout.manifestKey(owner.id) + ", which cannot be read, so the blobs it references cannot be "
+                              "counted. Its writer is still uploading the manifest or stopped before it did; retry after "
+                              "the writer finishes, or after its server mounts the table again and its stale-precommit "
+                              "sweep removes the precommit";
+                        return rep;
+                    }
+                    /// The next fold holds on the removal of a committed owner whose body is absent. A removed
+                    /// precommit whose body never landed is skipped by the fold, so it is not counted here either.
+                    if (window->at(owner.id).removed_committed)
+                        unusable = fmt::format("the manifest {} of a part removed after the cursor is absent",
+                                               layout.manifestKey(owner.id));
+                    continue;
+                }
+                if (!owner.counted)
+                    continue;
+                namespace_sums.add(+1, *figures);
+                if (owner.kind_at_cut == RefOwnerKind::Precommit)
+                    ++rep.live_precommits;
+                else
+                    ++rep.committed_refs;
             }
-            ++rep.live_precommits;
+            if (unusable.empty())
+                break;
+            for (size_t hinted = taken; hinted < next_owned_hint; ++hinted)
+                reads.discardRead(layout.manifestKey(owner_reads[hinted].id));
+            rebuild_at_chain_end(unusable);
+            deltas.clear();
+            namespace_sums = ManifestSumsDelta{};
+            rep.committed_refs = committed_refs_before;
+            rep.live_precommits = live_precommits_before;
         }
+        if (rebuild_manifest_sums
+            && !tryStatisticsStep("the manifest sums", [&]
+            {
+                runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                rebuild_manifest_sums->merge(namespace_sums);
+            }))
+            rebuild_manifest_sums.reset();
         route_deltas(deltas);
+        if (window)
+            continue;
 
-        /// HOLDS RIDE THROUGH A REBUILD VERBATIM. The rebuild derives coverage from owner
-        /// state, which knows nothing about a ref-log position that would not resolve -- so without
-        /// this every held row would be overwritten by a clean one and the rebuilt baseline would claim
-        /// a frontier proof it does not have. `retry_count` and `next_retry_round` ride unchanged too:
-        /// the rebuild retried nothing, so it must not reset the count that says how long the namespace
-        /// has been stuck. The ordinary clearing rule then applies from the next round on.
+        /// A HOLD ABOVE THE REBUILT CURSOR RIDES THROUGH VERBATIM: the replay did not reach its position, so
+        /// the rebuilt baseline has no frontier proof there. `retry_count` and `next_retry_round` ride unchanged
+        /// too: the rebuild retried nothing. A hold at or below the cursor is resolved: the recovered state is
+        /// the writer's owner state after that position, and every owner of it was counted above.
         if (prior_seal)
         {
             const auto pit = prior_seal->ref_lives.find(life.incarnation);
-            if (pit != prior_seal->ref_lives.end() && pit->second.coverage.hold)
+            if (pit != prior_seal->ref_lives.end() && pit->second.coverage.hold
+                && cov.last_folded_ref_id < pit->second.coverage.hold->offending_position)
             {
                 cov.classification = CoverageClass::Clamped;
                 cov.hold = pit->second.coverage.hold;
+                ++namespaces_held;
             }
         }
 
-        RefLifeFoldState & row = seal.ref_lives.at(life.incarnation);
         row.coverage = cov;
+        /// The cursor is past the removal record, so no later fold reads it: record the evidence a fold of that
+        /// record records, or the catalog row is never drained.
+        if (st.isTerminal())
+            row.cleanup_evidence = RefCleanupEvidence{.remove_txn_id = *st.getRemoveTxnId()};
     }
     rep.namespaces = seen_ns.size();
+    round_report.namespaces_held = namespaces_held;
 
-    /// Trimmed-but-live precommits: a build alive across trim has NO journal
-    /// evidence; its manifests look unowned. Include edges of every manifest that is unowned AND
-    /// not provably build-dead (the watermark fact) — over-protect. An unowned manifest that later
-    /// dies without journal evidence leaks its edges until a future rebuild (documented, bounded,
-    /// fsck-visible); provably-dead ones stay excluded (the orphan sweep owns their bodies).
-    for (const String & ns_str : seen_ns)
-    {
-        const RootNamespace ns{ns_str};
-        std::vector<BlobDelta> deltas;
-        op.forEachListedKey(layout.manifestNamespacePrefix(ns), [&](const ListedKey & k)
-        {
-            if (owned_manifest_keys.contains(k.key))
-                return true;
-            /// The one shared manifest-path parser for the canonical hexadecimal manifest identifier,
-            /// also used by fsck's parseBuildPrefix and the orphan sweep's parseListedManifestObject.
-            const auto parsed = layout.parseManifestKey(k.key);
-            if (!parsed)
-                return true;   /// foreign key shape — debris
-            const ManifestRef & mref = parsed->ref;
-            if (buildPrefixEligibleUnderFloor(*store, ns, BuildPrefix{mref.writer_epoch, mref.build_sequence}))
-                return true;   /// provably dead — the orphan sweep's territory, never an edge
-            const ManifestId id{ns, mref};
-            if (foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
-            {
-                ++rep.unowned_alive_manifests;
-                route_deltas(deltas);
-            }
-            /// A missing/invalid UNOWNED body is debris (no owner claims it) — skip, never refuse.
-            return true;
-        }, Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
-    }
-
-    /// A REBUILD CONDEMNS NOTHING.
-    ///
-    /// It used to end here with a LIST of `blobs/`, condemning every listed body its traversal had not
-    /// reached ("pipeline blindness repair": the fold discovers candidates by TRANSITIONS to zero, so a
-    /// blob whose edges were already gone by rebuild time would have no row and never be reclaimed).
-    /// The premise was that a full traversal knows every live blob. It does not. BOTH legs of the
-    /// traversal above are listing-driven -- the owner replay reads the ref prefix, the trimmed-but-live
-    /// pass reads the manifest prefix -- so a store that omits a durable key from one enumeration hides
-    /// a LIVE owner, and this pass would then condemn the very blob that owner pins: one lying
-    /// enumeration, and acked data is scheduled for deletion. Hiding is not
-    /// hypothetical here; it is the observed `0x1430c` shape that made every ref walk arithmetic.
+    /// A REBUILD CONDEMNS NOTHING. Condemning every listed body under `blobs/` that the traversal did not
+    /// reach would condemn the blobs of a part appended after the replay of its life.
     ///
     /// The residual this leaves: a blob whose manifest no
     /// longer exists anywhere is unreclaimable -- nothing can enumerate it safely -- until the
@@ -5888,22 +7600,31 @@ RebuildReport Gc::rebuildBaseline(bool force)
     /// rule that reclaims from an enumeration is the same vector wearing a different hat, and a
     /// fallback that deletes on incomplete evidence is precisely what "fail closed" forbids.
     ///
-    /// Numbering, part 2: the round above every surviving fence/state/generation number.
-    const uint64_t round = std::max({max_fence_round, state.round, max_gen}) + 1;
+    /// Numbering, part 2: the round above the state's round and every surviving generation number.
+    const uint64_t round = std::max(state.round, max_gen) + 1;
+    if (phase_hooks.live)
+        phase_hooks.live->roundNumberKnown(round);
 
     for (uint64_t shard = 0; shard < gc_shards; ++shard)
         flush_shard(shard);   /// real-edge rows only: a rebuild condemns nothing, so it seeds nothing
+    replay_timer->metric(GcKey::namespaces_read, rep.namespaces);
+    replay_timer->metric(GcKey::gc_shards, rep.gc_shards);
+    replay_timer->metric(GcKey::refs_committed, rep.committed_refs);
+    replay_timer->metric(GcKey::precommits_live, rep.live_precommits);
+    replay_timer->metric(GcKey::blob_references, rep.edges);
+    replay_timer.reset();
+    scheduler_owner.reset();
+    throw_unless_may_continue();
 
     for (uint64_t shard = 0; shard < gc_shards; ++shard)
         for (const RunRef & r : prior_runs[shard])
             seal.blob_target_runs.push_back(r);
 
-    /// Also fence out any dead mounts as part of the disaster-recovery pass (liveness cleanup; the
-    /// returned classification counts are not needed for the round mint — row decisions pace on rounds).
-    /// Use the same threshold/`mount_obs` as the regular round.
-    const uint64_t ttl_ms = static_cast<uint64_t>(store->poolConfig().mount_lease_ttl_ms.count());
-    const uint64_t renew_period_ms = static_cast<uint64_t>(store->poolConfig().mount_renew_period.count());
-    computeHeartbeatFloor(op, layout, now_ms_fn(), mono_ms_fn, ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned);
+    const GcEventRound event_round{
+        .round_attempt_id = as_round.round_attempt_id, .round_number = round};
+    FoldStatsHead statistics_head;
+    checkMountLeases(op, event_round, round_report, statistics_head, throw_unless_may_continue);
+    throw_unless_may_continue();
 
     /// Retired-in-snapshot: the rebuilt seal's `condemned_summary` must be TOTAL over gc_shards so a
     /// subsequent regular round reads row-decision/carry decisions zero-I/O off it (and its `carryParentRefs`
@@ -5913,13 +7634,60 @@ RebuildReport Gc::rebuildBaseline(bool force)
     for (uint64_t shard = 0; shard < gc_shards; ++shard)
         seal.condemned_summary[shard] = CondemnedSummary{};
 
-    /// Seal (deterministic artifact) + the single state CAS. attempt = the max per-shard attempt
-    /// (>= 1 so the seal key is stable даже for an empty universe).
-    uint64_t seal_attempt = 1;
-    for (uint64_t a : attempt_of)
-        seal_attempt = std::max(seal_attempt, a);
-    validateFoldSealForWrite(seal, layout, gc_shards);
-    putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), encodeFoldSeal(seal));
+    /// Seal (deterministic artifact) + the single state CAS, under the last `seq` this round reserved.
+    const uint64_t seal_attempt = without_lease ? std::max<uint64_t>(attempts_without_lease, 1) : state.lease.seq;
+    std::optional<UInt128> seal_checksum;
+    ComposedSums sealed_sums;
+    {
+        GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
+        /// Absolute figures are the round's composition over a parent of zero with every owner as a delta.
+        ComposedSums composed = composeSealSums(PoolPayloadSums{}, std::nullopt, std::nullopt);
+        tryStatisticsStep("the seal sums", [&]
+        {
+            runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+            composed = composeSealSums(zeroPoolPayloadSums(), rebuild_blob_sums, rebuild_manifest_sums);
+        });
+        seal.payload_sums = composed.sums;
+        validateFoldSealForWrite(seal, layout, gc_shards);
+        const String seal_body = encodeSealFittingSums(seal, composed);
+        sealed_sums = composed;
+        t.metric(GcKey::seal_bytes, seal_body.size());
+        t.metric(GcKey::seal_runs, seal.blob_target_runs.size());
+        t.metric(GcKey::seal_namespaces, seal.ref_lives.size());
+        putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), seal_body);
+        seal_checksum = statisticsSealChecksum(seal_body);
+    }
+    throw_unless_may_continue();
+
+    /// Every shard is counted: a flushed shard by its last flush, any other has no edge.
+    FoldStatsShardInputs shard_statistics;
+    for (uint64_t shard = 0; shard < gc_shards; ++shard)
+        addShardStatistics(shard_statistics, !shard_flushed[shard]
+            ? FoldStatsShardInput{.source = FoldStatsShardInput::Source::NoRun}
+            : FoldStatsShardInput{.source = FoldStatsShardInput::Source::Reduced,
+                                  .blobs_referenced = shard_counts[shard].blobs_referenced,
+                                  .blob_references = shard_counts[shard].blob_references});
+    std::optional<FoldStatsHead> collected_head;
+    tryStatisticsStep("the collection", [&]
+    {
+        countCatalogStates(rebuild_walk_plan.catalogCut().catalog.entries, statistics_head);
+        statistics_head.namespaces_stuck_removing = countStuckRemovals(rebuild_walk_plan.catalogCut().catalog.entries,
+            seal.ref_lives, round, store->poolConfig().gc_stuck_removal_rounds);
+        statistics_head.namespaces_held = namespaces_held;
+        uint64_t ref_log_keys = 0;
+        for (const auto & [scanned_life, ids] : rebuild_ref_scan.logs_by_life)
+            ref_log_keys += ids.size();
+        statistics_head.ref_log_objects = ref_log_keys;
+        statistics_head.blobs_condemned = 0;
+        statistics_head.blobs_condemned_stored_bytes = 0;
+        statistics_head.round = round;
+        statistics_head.written_at_ms = now_ms_fn();
+        statistics_head.gc_id = gc_id;
+        statistics_head.server_root_id = store->poolConfig().server_root_id;
+        collected_head = std::move(statistics_head);
+    });
+    std::optional<StatisticsCandidate> statistics_candidate = writePoolStatistics(shard_statistics, seal_checksum,
+        AdoptedFold{}, std::nullopt, AdoptedFold{.generation = generation, .attempt = seal_attempt}, seal.payload_sums, std::move(collected_head));
 
     GcState next = state;
     next.round = round;
@@ -5933,37 +7701,141 @@ RebuildReport Gc::rebuildBaseline(bool force)
     next.orphan_manifest_sweep_completed_at_ms = 0;
     /// The rebuilt state has no row, so every intent is an orphan again; the sweep starts over to meet each.
     next.intent_sweep_cursor = "";
-    WriteResult commit = op.replace(layout.gcStateKey(), encodeGcState(next), *state_etag,
-                                    Retry::standard());
+    /// Every run moves to this generation, and no hand-off follows this commit. A generation the prune passed only
+    /// because a run of the replaced seal lived there would never be pruned, so the cursor moves back before the
+    /// earliest one and ordinary pruning takes it once it ages out.
+    if (prior_seal_is_adopted)
+        for (const RunRef & r : prior_seal->blob_target_runs)
+            if (r.key_generation > 0 && r.key_generation <= next.snap_pruned_through)
+                next.snap_pruned_through = r.key_generation - 1;
+    /// The lease the next tick of this scheduler renews.
+    if (without_lease)
+        next.lease = GcLease{gc_id, seal_attempt};
+    /// A round whose budget ran out, or that was stopped, before its commit request never adopts.
+    throw_unless_may_continue();
+    GcPhaseTimer commit_timer(phase_hooks, GcPhase::CommitRound);
+    commit_timer.metric(GcKey::generations_visited, 0);
+    commit_timer.metric(GcKey::retention_cursor_generation, next.snap_pruned_through);
+    const String next_bytes = encodeGcState(next);
+    WriteResult commit = !without_lease ? op.replace(layout.gcStateKey(), next_bytes, *state_etag, Retry::standard())
+        : lost_state_token              ? op.replace(layout.gcStateKey(), next_bytes, *lost_state_token, Retry::standard())
+                                        : op.create(layout.gcStateKey(), next_bytes, Retry::standard());
     if (std::holds_alternative<Conflict>(commit))
     {
         rep.refusal = "gc/state changed under the rebuild (a competing writer) — re-run";
         return rep;
     }
     orThrow(std::move(commit), "CAS gc rebuild: gc/state commit");
-    baseline_installed = true;
+    if (without_lease)
+    {
+        noteLeaderSighting(next.lease, std::nullopt);
+        rememberObservation(next.lease);
+        lease_acquired();
+    }
+    adoptStatistics(std::move(statistics_candidate));
+    reportSumsTransitions(sealed_sums, prior_seal ? prior_seal->payload_sums : zeroPoolPayloadSums(), generation);
+    if (prior_seal_is_adopted)
+        reportRebuildSumsDrift(*prior_seal, seal);
+    /// They point into the replaced baseline: its cursors and its queues of condemned rows.
+    ref_fold_memo.clear();
+    creates_resume_after_.reset();
+    redeletes_resume_after_.reset();
+    rounds_since_last_fold_ = 0;
+    round_report.round = round;
+    round_report.committed_generation = generation;
 
     rep.performed = true;
     rep.round = round;
     rep.generation = generation;
-    EventEmitter{*store}.emit([&](CasEvent & e)
-    {
-        e.type = CasEventType::GcRebuild;
-        e.object_kind = CasEventObjectKind::Snap;
-        e.round = round;
-        e.gen = generation;
-        e.outcome = "performed";
-        e.reason = "raw baseline rebuild from owner state (gc/state disaster recovery)";
-        e.detail = {{"namespaces", std::to_string(rep.namespaces)},
-                    {"shards", std::to_string(rep.shards)},
-                    {"committed_refs", std::to_string(rep.committed_refs)},
-                    {"live_precommits", std::to_string(rep.live_precommits)},
-                    {"unowned_alive_manifests", std::to_string(rep.unowned_alive_manifests)},
-                    {"edges", std::to_string(rep.edges)},
-                    {"clamped_shards", std::to_string(rep.clamped_shards)},
-                    {"force", force ? "1" : "0"}};
-    });
     return rep;
+}
+
+namespace
+{
+
+ReportCell previewShardStatus(const Gc::PreviewShardLine & line)
+{
+    return reportEnumCell(line.blobs_previewed ? CasEventStatus::Ok : CasEventStatus::Failed);
+}
+
+ReportCell previewShardReason(const Gc::PreviewShardLine & line)
+{
+    return reportLabelCell(line.blobs_previewed ? Gc::PreviewReason::None : Gc::PreviewReason::GCRunCorrupted);
+}
+
+ReportCell previewShardCount(const Gc::PreviewShardLine & line)
+{
+    if (!line.blobs_previewed)
+        return std::monostate{};
+    return *line.blobs_previewed;
+}
+
+ReportCell previewRowState(const Gc::PreviewEntry & entry)
+{
+    return reportEnumCell(entry.state);
+}
+
+}
+
+std::span<const ReportField<Gc::PreviewHeader>> Gc::previewHeaderFields()
+{
+    using R = PreviewHeader;
+    static const std::vector<ReportField<R>> fields{
+        {"blobs_previewed", ReportKind::Count, reportCount<R, &R::blobs_previewed>},
+        {"is_snapshot_adopted", ReportKind::Flag, reportFlag<R, &R::is_snapshot_adopted>},
+    };
+    return fields;
+}
+
+std::span<const ReportField<Gc::PreviewShardLine>> Gc::previewShardFields()
+{
+    using R = PreviewShardLine;
+    static const std::vector<ReportField<R>> fields{
+        {"gc_shard", ReportKind::Count, reportCount<R, &R::gc_shard>},
+        {"blobs_previewed", ReportKind::NullableCount, previewShardCount},
+        {"status", ReportKind::Enum, previewShardStatus, reportEnumLabels<CasEventStatus>()},
+        {"reason_code", ReportKind::Label, previewShardReason},
+        {"detail", ReportKind::Text, reportText<R, &R::detail>},
+    };
+    return fields;
+}
+
+std::span<const ReportField<Gc::PreviewEntry>> Gc::previewRowFields()
+{
+    using R = PreviewEntry;
+    static const std::vector<ReportField<R>> fields{
+        {"blob_state", ReportKind::Enum, previewRowState, reportEnumLabels<PreviewBlobState>()},
+        {"object_key", ReportKind::Text, reportText<R, &R::key>},
+        {"stored_bytes", ReportKind::Count, reportCount<R, &R::size>},
+    };
+    return fields;
+}
+
+void Gc::DeletePreview::writeTo(std::ostream & out) const
+{
+    for (const auto & [name, value] : reportKeyValues(previewHeaderFields(),
+             PreviewHeader{.blobs_previewed = deletes.size(), .is_snapshot_adopted = snapshot == SnapshotVerdict::Adopted}))
+        out << name << "=" << value << "\n";
+    size_t next_refusal = 0;
+    for (const auto & [shard, count] : shard_deletes)
+    {
+        const PreviewShardLine line{.gc_shard = shard, .blobs_previewed = count, .detail = count ? String{} : refused_shards.at(next_refusal++)};
+        String text;
+        for (const auto & [name, value] : reportKeyValues(previewShardFields(), line))
+        {
+            if (name == "detail" && value.empty())
+                continue;
+            text += (text.empty() ? "" : " ") + name + "=" + value;
+        }
+        out << text << "\n";
+    }
+    for (const PreviewEntry & entry : deletes)
+    {
+        String row;
+        for (const ReportField<PreviewEntry> & field : previewRowFields())
+            row += (row.empty() ? "" : "\t") + renderReportCell(field.value(entry));
+        out << row << "\n";
+    }
 }
 
 Gc::DeletePreview Gc::previewDeletes()
@@ -6004,24 +7876,32 @@ Gc::DeletePreview Gc::previewDeletes()
             if (rows.refusal)
             {
                 preview.refused_shards.push_back(rows.refusal->message);
+                preview.shard_deletes[shard] = std::nullopt;
                 continue;
             }
+            const size_t rows_before = preview.deletes.size();
             for (const BlobRef & ref : rows.zero)
             {
                 const std::optional<Meta> observed = op.head(layout.blobKey(ref), Retry::standard());
                 if (!observed)
                     continue;
                 preview.deletes.push_back(PreviewEntry{.kind = ObjectKind::Blob, .ref = ref, .key = layout.blobKey(ref),
-                    .size = observed->size, .reason = "unreachable", .token = {}, .condemn_round = 0});
+                    .size = observed->size, .state = PreviewBlobState::Unreachable, .token = {}, .condemn_round = 0});
             }
             /// A condemned row carries the incarnation it condemned, so it needs no observation.
             for (const SourceEdgeRecord & rec : rows.condemned)
             {
                 if (!rec.standing)
                 {
+                    /// The row holds the payload size; every other row of the preview reports stored bytes.
+                    const uint64_t envelope = store->poolMeta().blob_header_len;
+                    if (rec.size > std::numeric_limits<uint64_t>::max() - envelope)
+                        throw Exception(ErrorCodes::CORRUPTED_DATA,
+                            "CAS GC preview: persisted blob size {} overflows with the {}-byte envelope", rec.size, envelope);
                     preview.deletes.push_back(PreviewEntry{.kind = ObjectKind::Blob, .ref = rec.ref, .key = layout.blobKey(rec.ref),
-                        .size = rec.size, .reason = rec.delete_pending ? "pending" : "candidate", .token = rec.token,
-                        .condemn_round = rec.condemn_round});
+                        .size = rec.size + envelope,
+                        .state = rec.delete_pending ? PreviewBlobState::Pending : PreviewBlobState::Candidate,
+                        .token = rec.token, .condemn_round = rec.condemn_round});
                     continue;
                 }
                 /// The next round removes the intent of a standing row's token, if it names one; no `HEAD` is sent here.
@@ -6029,9 +7909,10 @@ Gc::DeletePreview Gc::previewDeletes()
                 if (!identity)
                     continue;
                 preview.deletes.push_back(PreviewEntry{.kind = ObjectKind::Blob, .ref = rec.ref,
-                    .key = layout.blobIntentKey(rec.ref, *identity), .size = blobIntentRecord().size(), .reason = "standing",
+                    .key = layout.blobIntentKey(rec.ref, *identity), .size = blobIntentRecord().size(), .state = PreviewBlobState::Standing,
                     .token = rec.token, .condemn_round = rec.condemn_round});
             }
+            preview.shard_deletes[shard] = preview.deletes.size() - rows_before;
         }
         return preview;
     };
@@ -6083,6 +7964,30 @@ void Gc::rememberObservation(const GcLease & lease)
     last_seen_seq = lease.seq;
 }
 
+void Gc::noteLeaderSighting(const GcLease & lease, const std::optional<GcHeartbeat> & heartbeat) noexcept
+{
+    const bool same_owner = leader_sighting && leader_sighting->lease.owner == lease.owner;
+    if (!same_owner)
+    {
+        leader_progress_time.reset();
+        leader_sighting = LeaderSighting{.lease = lease, .heartbeat = heartbeat};
+    }
+    else
+    {
+        /// A heartbeat counts only under the lease owner's name: a deposed leader pulses until its next round.
+        const auto & seen_heartbeat = leader_sighting->heartbeat;
+        const bool heartbeat_moved = heartbeat && seen_heartbeat && heartbeat->owner == lease.owner
+            && seen_heartbeat->owner == lease.owner && heartbeat->hb_seq > seen_heartbeat->hb_seq;
+        if (lease.seq != leader_sighting->lease.seq || heartbeat_moved)
+            leader_progress_time = std::chrono::system_clock::now();
+        leader_sighting->lease = lease;
+        if (heartbeat)
+            leader_sighting->heartbeat = heartbeat;
+    }
+    if (phase_hooks.live)
+        phase_hooks.live->leaderObserved(lease.owner, leader_progress_time);
+}
+
 void Gc::refreshAuthority(uint64_t admitted_generation, const Retry & policy)
 {
     /// Fail-closed first, so every early exit below leaves this leader deposed.
@@ -6124,8 +8029,7 @@ void Gc::pulseHeartbeat(Pool & store, UInt128 gc_id)
         op.create(key, body, Retry::once());
 }
 
-bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal,
-                             bool * claimed_never_held)
+bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal)
 {
     CasOperation op = store->openRequests().admit();
     const String key = store->layout().gcStateKey();
@@ -6134,17 +8038,22 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
     /// on a read taken after its pause, so the last decision is the committed one, and a competing
     /// leader's write makes the next decision see a moved lease tuple.
     GcState decided;
-    bool decided_never_held = false;
+    lease_read_adopted_fold.reset();
     const std::optional<Etag> committed = orThrow(op.readModifyWrite(key,
         [&](const std::optional<Object> & current_object) -> std::optional<String>
     {
-        decided_never_held = false;
         if (!current_object)
         {
             if (has_observation)
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
-                    "CAS gc/state vanished after being observed (owner {}, seq {})",
+                    "CAS gc/state vanished after being observed (owner {}, seq {}); run SYSTEM CAS GC REBUILD",
                     u128ToHex(last_seen_owner), last_seen_seq);
+            /// A first round creates `gc/state` here, before its first write under `gc/gen/`, so keys there belong
+            /// to a lost state whose holds a fresh one would drop. A LIST that misses them only creates the fresh
+            /// state; one that shows a key never refuses a pool without history, as a LIST never invents keys.
+            if (gcGenerationsListed(op, store->layout()))
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD");
 
             GcState fresh;
             fresh.lease = GcLease{gc_id, 1};
@@ -6153,7 +8062,6 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
             /// PoolConfig carries the configured value from the disk XML.
             fresh.gc_shards = store->poolConfig().gc_shards;
             decided = fresh;
-            decided_never_held = true;
             return encodeGcState(fresh);
         }
 
@@ -6171,21 +8079,20 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
             return encodeGcState(next);
         }
 
-        /// Owner 0 with seq 0 is a lease nobody holds: the migration tool creates `gc/state` so, and a refused
-        /// rebuild gives its claim back to it. No incumbent can be alive, so any caller claims it, and the
-        /// conditional write admits one claimant.
+        /// Owner 0 with seq 0 is a lease nobody holds: the migration tool creates `gc/state` so. No incumbent can be
+        /// alive, so any caller claims it, and the conditional write admits one claimant.
         if (current.lease.owner == UInt128(0) && current.lease.seq == 0)
         {
             GcState next = current;
             next.lease = GcLease{gc_id, 1};
             decided = next;
-            decided_never_held = true;
             return encodeGcState(next);
         }
 
         GcHeartbeat hb;
         if (const auto hb_got = op.read(store->layout().gcHbKey(), Retry::standard()))
             hb = decodeGcHeartbeat(hb_got->bytes);
+        noteLeaderSighting(current.lease, hb);
         /// Observation-based heartbeat liveness, symmetric with the frozen-lease-tuple check below:
         /// ANY movement of the observed (owner, hb_seq) pair between this contender's two ticks is
         /// proof of life, and `hb_seq` values are comparable only under the SAME remembered hb owner.
@@ -6219,6 +8126,7 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
                 last_seen_hb_owner = hb.owner;
                 last_seen_hb_seq = hb.hb_seq;
             }
+            lease_read_adopted_fold = AdoptedFold{.generation = current.snap_generation, .attempt = current.snap_attempt};
             return std::nullopt;
         }
 
@@ -6232,46 +8140,11 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
     if (!committed)
         return false;   /// declined: a live incumbent holds the lease
 
+    noteLeaderSighting(decided.lease, std::nullopt);
     rememberObservation(decided.lease);
     state = std::move(decided);
     state_etag = committed;
-    if (claimed_never_held)
-        *claimed_never_held = decided_never_held;
     return true;
-}
-
-void Gc::giveBackRebuildLease(CasOperation & op, const GcState & claimed, const Etag & claim_etag) noexcept
-{
-    const auto warn = [&](const String & why)
-    {
-        LOG_WARNING(logger,
-            "CAS GC rebuild refused but could not give back its GC lease (owner {}, seq {}): {}. If gc/state still "
-            "holds that lease, the next rebuild reports 'another GC leader holds the lease'",
-            u128ToHex(claimed.lease.owner), claimed.lease.seq, why);
-    };
-    try
-    {
-        GcState restored = claimed;
-        restored.lease = GcLease{};
-        const WriteResult written = op.replace(store->layout().gcStateKey(), encodeGcState(restored), claim_etag,
-                                               Retry::once());
-        if (std::holds_alternative<Conflict>(written))
-            warn("gc/state changed after the claim");
-        else if (!std::holds_alternative<Committed>(written))
-            warn("the conditional write was not committed");
-    }
-    catch (...)
-    {
-        /// The warning allocates, and an exception that escapes this `noexcept` function terminates the process.
-        try
-        {
-            warn(getCurrentExceptionMessage(/*with_stacktrace=*/false));
-        }
-        catch (...)
-        {
-            tryLogCurrentException(logger, "CAS GC rebuild refused but could not give back its GC lease");
-        }
-    }
 }
 
 void Gc::OutcomeTally::add(OutcomeKind kind)
@@ -6356,6 +8229,84 @@ CatalogLifecycleReconcileResult Gc::drainCompletedRemoving(
         invalidate_retired();
         throw;
     }
+}
+
+
+GcRoundLogRecord::Status roundVerdict(const RoundReport & report)
+{
+    using Status = GcRoundLogRecord::Status;
+    if (!report.acquired_lease)
+        return Status::NotLeader;
+    if (report.deferred)
+        return Status::TooFewChanges;
+    return Status::Ok;
+}
+
+GcRoundLogRecord::Status rebuildRoundVerdict(const RebuildReport & rebuild)
+{
+    using Status = GcRoundLogRecord::Status;
+    if (rebuild.is_lease_held_elsewhere)
+        return Status::NotLeader;
+    if (!rebuild.performed)
+        return Status::Failed;
+    return Status::Ok;
+}
+
+namespace
+{
+
+/// A gauge is read from the `gc/state` the round committed; a round that did not fold measured none.
+template <auto Member>
+ReportCell roundGauge(const RoundReport & report)
+{
+    if (!report.acquired_lease || report.deferred)
+        return std::monostate{};
+    return static_cast<uint64_t>(report.*Member);
+}
+
+ReportCell roundStatus(const RoundReport & report)
+{
+    return reportLabelCell(roundVerdict(report));
+}
+
+/// The round this attempt tried; a round that did not take the lease established none.
+ReportCell roundNumber(const RoundReport & report)
+{
+    if (!report.acquired_lease)
+        return std::monostate{};
+    return static_cast<uint64_t>(report.round);
+}
+
+ReportCell roundAnomalyCount(const RoundReport & report)
+{
+    return static_cast<uint64_t>(report.anomalies.size());
+}
+
+}
+
+std::span<const ReportField<RoundReport>> roundReportFields()
+{
+    using R = RoundReport;
+    /// The counters are in the order of `system.cas_gc_log`.
+    static const std::vector<ReportField<R>> fields{
+        {"gc_round_attempt_id", ReportKind::Text, reportText<R, &R::round_attempt_id>},
+        {"gc_round_number", ReportKind::NullableCount, roundNumber},
+        {"status", ReportKind::Label, roundStatus},
+        {"duration_microseconds", ReportKind::Count, reportCount<R, &R::duration_microseconds>},
+        {"blobs_newly_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
+        {"blobs_scheduled_for_deletion", ReportKind::Count, reportCount<R, &R::intent_confirmed>},
+        {"blobs_deleted", ReportKind::Count, reportCount<R, &R::deleted>},
+        {"blobs_already_absent", ReportKind::Count, reportCount<R, &R::absent>},
+        {"blobs_replaced", ReportKind::Count, reportCount<R, &R::replaced>},
+        {"blobs_spared", ReportKind::Count, reportCount<R, &R::spared>},
+        {"blob_delete_failures", ReportKind::Count, reportCount<R, &R::body_delete_failed>},
+        {"blob_deletes_answered", ReportKind::Count, reportCount<R, &R::bodies_deleted>},
+        {"manifests_deleted", ReportKind::Count, reportCount<R, &R::manifests_deleted>},
+        {"mounts_fenced", ReportKind::Count, reportCount<R, &R::fence_outs>},
+        {"anomalies", ReportKind::Count, roundAnomalyCount},
+        {"blobs_pending_delete", ReportKind::NullableCount, roundGauge<&R::blobs_pending_delete>},
+    };
+    return fields;
 }
 
 }

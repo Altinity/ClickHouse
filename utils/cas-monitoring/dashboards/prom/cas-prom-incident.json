@@ -1,0 +1,1438 @@
+{
+ "uid": "cas-prom-incident",
+ "title": "CAS incident and requests (Prometheus)",
+ "description": "Lease and ref-log counters, object-store requests and latency, and the safety counters that moved in the range.",
+ "tags": [
+  "cas",
+  "prom"
+ ],
+ "schemaVersion": 39,
+ "version": 1,
+ "editable": true,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "browser",
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   },
+   {
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "enable": true,
+    "iconColor": "orange",
+    "name": "Server restarts",
+    "expr": "1000 * (time() - (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} < 120))",
+    "step": "15s",
+    "titleFormat": "Server restart",
+    "textFormat": "{{hostname}} started",
+    "tagKeys": "hostname",
+    "useValueForTime": true,
+    "hide": true
+   }
+  ]
+ },
+ "links": [
+  {
+   "asDropdown": true,
+   "icon": "external link",
+   "includeVars": true,
+   "keepTime": true,
+   "tags": [
+    "cas",
+    "prom"
+   ],
+   "targetBlank": false,
+   "title": "CAS dashboards",
+   "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "SQL version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-sql-incident"
+  }
+ ],
+ "templating": {
+  "list": [
+   {
+    "name": "datasource",
+    "label": "Prometheus",
+    "type": "datasource",
+    "query": "prometheus",
+    "refresh": 1,
+    "current": {},
+    "hide": 0,
+    "includeAll": false,
+    "multi": false,
+    "options": []
+   },
+   {
+    "name": "namespace",
+    "label": "namespace",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values(chi_clickhouse_metric_Uptime, namespace)",
+     "refId": "v"
+    },
+    "definition": "label_values(chi_clickhouse_metric_Uptime, namespace)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0,
+    "allValue": ".+"
+   },
+   {
+    "name": "chi",
+    "label": "chi",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\"}, chi)",
+     "refId": "v"
+    },
+    "definition": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\"}, chi)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0,
+    "allValue": ".+"
+   },
+   {
+    "name": "hostname",
+    "label": "hostname",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\"}, hostname)",
+     "refId": "v"
+    },
+    "definition": "label_values(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\"}, hostname)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0,
+    "allValue": ".+"
+   },
+   {
+    "name": "disk",
+    "label": "Disk",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "query": {
+     "query": "label_values({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_.+\",namespace=~\"$namespace\",chi=~\"$chi\"}, __name__)",
+     "refId": "v"
+    },
+    "definition": "label_values({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_.+\",namespace=~\"$namespace\",chi=~\"$chi\"}, __name__)",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "/chi_clickhouse_metric_CASDiskIsLive_(.*)/",
+    "hide": 0,
+    "description": "CAS disk name as it appears in the metric names."
+   }
+  ]
+ },
+ "panels": [
+  {
+   "type": "row",
+   "title": "Object store",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "id": 6
+  },
+  {
+   "type": "timeseries",
+   "title": "S3 requests, errors and throttling per second",
+   "description": "Server-wide. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} read requests",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} write requests",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} read errors",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} write errors",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} read throttled",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "F",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} write throttled",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 7,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 1
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "S3 calls per second, by kind",
+   "description": "Per verb, server-wide. DELETE counts the calls a disk makes, including the conditional deletes of CAS GC; deletes outside a disk, such as BACKUP, are not in it. The split by component (write, read, GC) is only in cas_gc_log phase rows and cas_requests_total.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3GetObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} GET",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3HeadObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} HEAD",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3PutObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} PUT",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ListObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} LIST",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_DiskS3DeleteObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} DELETE (disk)",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 8,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 1
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Mean S3 latency per kind (ms)",
+   "description": "Means, server-wide.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} GET+HEAD ms",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} write ms",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ListObjectsMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3ListObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} LIST ms",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3HeadObjectMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3HeadObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} HEAD ms",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 9,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 9
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Failed or throttled share of S3 requests, read and write (5 min)",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "legendFormat": "read {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "legendFormat": "write {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 0.05
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "thresholdsStyle": {
+       "mode": "line"
+      },
+      "axisSoftMax": 0.1
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 12,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 9
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "CAS requests per second by object kind (every scraped native endpoint)",
+   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Series with `namespace` and `chi` follow those filters. Series of a server's own endpoint carry only `instance`: they add up over every scraped native endpoint, whatever the filters, under `no installation label`. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (installation, object) (label_replace(label_join(rate(ClickHouseDimensionalMetrics_cas_requests_total{namespace=~\"$namespace|\",chi=~\"$chi|\"}[$__rate_interval]), \"installation\", \"/\", \"namespace\", \"chi\"), \"installation\", \"no installation label\", \"installation\", \"/\"))",
+     "legendFormat": "{{object}} ({{installation}})",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (installation) (label_replace(label_join(rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\",namespace=~\"$namespace|\",chi=~\"$chi|\"}[$__rate_interval]), \"installation\", \"/\", \"namespace\", \"chi\"), \"installation\", \"no installation label\", \"installation\", \"/\"))",
+     "legendFormat": "errors and conflicts ({{installation}})",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "needs the native /metrics endpoint scraped"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "right",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 13,
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 17
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Lease, mount and ref-log",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 25
+   },
+   "id": 1
+  },
+  {
+   "type": "timeseries",
+   "title": "Lease, write pause and remount events per minute",
+   "description": "`write paused` (`CASMountWritePauses`): the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `lease lost` stays flat. No line shows when healthy: a line appears only while a counter moves. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "lease lost {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "remount failed {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountRenewalDeadlineExceeded{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "renewal deadline missed {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRemountHeldTransient{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "remount held (transient) {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "exclusivity violation {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "F",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "write paused {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "opm",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 1,
+      "fillOpacity": 80,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "none in this range"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 2,
+   "gridPos": {
+    "h": 9,
+    "w": 12,
+    "x": 0,
+    "y": 26
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Ref-log fault events per minute",
+   "description": "Ref-log append and recovery faults. Flat or empty when healthy; lines appear only while a counter moves. `append wedged` (`CASRefAppendWedged`): an append lane exhausted its retries after an uncertain PUT, so ref-log progress may stall. `append unwedged`: the lane recovered when that PUT was later seen durable. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "append wedged {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendUnwedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "append unwedged {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "needs recovery {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendOccupantUnreadable{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "append occupant unreadable {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefCheckpointNotAdvanced{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "checkpoint not advanced {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "F",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefRecoveryRetries{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "recovery retries {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "G",
+     "expr": "60 * sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefRollbackBestEffortDropFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) > 0",
+     "legendFormat": "rollback drop failed {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "opm",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 1,
+      "fillOpacity": 80,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "none in this range"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 3,
+   "gridPos": {
+    "h": 9,
+    "w": 12,
+    "x": 12,
+    "y": 26
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Ref-write queue wait per mutation (mean, ms)",
+   "description": "A: mean time from enqueue to batch completion per committed ref mutation, in ms. B: the hot-key lane wait divided by the same mutation count, in ms; not a mean per waiter. Means only: no percentiles from counters.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASHotKeyQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "hot-key wait per mutation {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 4,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 35
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Hosts that rejoined (uptime)",
+   "description": "Uptime of every host. A sudden drop means the server restarted.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 35
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 5
+  },
+  {
+   "type": "row",
+   "title": "Safety counters over the range",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 43
+   },
+   "id": 10
+  },
+  {
+   "type": "bargauge",
+   "title": "Safety counters that moved in the range",
+   "description": "Increase over the dashboard range of the main CAS safety counters, per host. One bar per counter that moved. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "lease lost {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "remount failed {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "C",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountsFencedByGC{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "fenced by GC {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "D",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "exclusivity violation {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "E",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRequestGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "gave up {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "F",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRequestRefused{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "refused {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "G",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRetryLater{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "retry later {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "H",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "append wedged {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "I",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "needs recovery {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "J",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "digest mismatch {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "K",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASBlobPublishGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "blob publish gave up {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "L",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASGCStuckRemovals{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "stuck removals {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "N",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "write paused {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "O",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASGCRoundsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "legendFormat": "GC rounds failed {{hostname}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "none moved in this range",
+     "min": 0,
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 9,
+    "w": 24,
+    "x": 0,
+    "y": 44
+   },
+   "options": {
+    "orientation": "horizontal",
+    "displayMode": "basic",
+    "valueMode": "color",
+    "namePlacement": "left",
+    "showUnfilled": true,
+    "sizing": "auto",
+    "minVizWidth": 8,
+    "minVizHeight": 10,
+    "maxVizHeight": 24,
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 11
+  }
+ ]
+}

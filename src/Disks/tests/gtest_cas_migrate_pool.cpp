@@ -4,6 +4,7 @@
 #include <base/scope_guard.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -25,12 +26,16 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasExclusiveAdmission.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasMigratePool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBoundedRun.h>
 #include <Common/FailPoint.h>
 #include <Common/ThreadPool.h>
 #include "cas_killable_query.h"
 #include "cas_test_helpers.h"
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <latch>
 
@@ -55,10 +60,6 @@ namespace DB::FailPoints
 extern const char thread_group_switcher_post_attach_failure[];
 }
 
-namespace ProfileEvents
-{
-extern const Event CASGCIntentConfirmedExisting;
-}
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
@@ -367,6 +368,7 @@ struct Fixture
     String prefix;
     Layout layout;
     bool skip_access_check = false;
+    bool probe_conditional_batch_delete = true;
     std::optional<uint64_t> request_window_ms;
 
     void body(uint64_t b) { writeBlobBody(*backend, layout, numberedBlobHash(b)); }
@@ -465,6 +467,7 @@ struct Fixture
     {
         PoolConfig config{.pool_prefix = prefix, .server_root_id = "migration-tool"};
         config.skip_access_check = skip_access_check;
+        config.probe_conditional_batch_delete = probe_conditional_batch_delete;
         if (request_window_ms)
             setCasRequestWindow(config.cas_request_budget, *request_window_ms);
         config.boot_ms_fn = clock.nowFn();
@@ -678,10 +681,32 @@ TEST(CASMigratePool, SummaryLineNamesEachCountByItsReportField)
     report.floor_raised = true;
     report.legacy_markers_deleted = 11;
     report.legacy_markers_changed = 12;
+    report.legacy_markers_absent = 13;
+    report.migrated = true;
 
     EXPECT_EQ(formatMigratePoolSummary(report),
-              "floor_read=1 probes_run=2 slots_read=3 condemned_rows=4 markers_read=5 bodies_listed=6 intents_confirmed=7 "
-              "control_objects_written=8 slots_reread=9 floor_raised=1 legacy_markers_deleted=11 legacy_markers_changed=12");
+              "status=Ok reason_code=MarkersKept "
+              "min_reader_generation=1 probes_run=2 slots_read=3 blobs_condemned_read=4 legacy_markers_read=5 blobs_listed=6 "
+              "intents_confirmed=7 control_objects_written=8 slots_reread=9 is_min_reader_generation_raised=1 "
+              "legacy_markers_deleted=11 legacy_markers_changed=12 legacy_markers_absent=13 is_migrated=1 is_completed=0");
+}
+
+/// `intents_confirmed` counts every confirmation, an intent an earlier run created included: a rerun after M5 creates
+/// nothing and confirms them all again.
+TEST(CASMigratePool, IntentsConfirmedCountsAnIntentAlreadyPresent)
+{
+    Fixture f(3);
+    seedOneBodyOfEachMarking(f);
+    MigratePoolOptions stop;
+    stop.stop_after_step_for_test = 5;
+    messageOf(DB::ErrorCodes::ABORTED, [&] { f.run(stop); });
+    const size_t intents = f.intents().size();
+    ASSERT_EQ(intents, 3u) << "positive control: the stopped run created an intent per body";
+
+    const MigratePoolReport rerun = f.run();
+    ASSERT_TRUE(rerun.completed);
+    EXPECT_EQ(f.intents().size(), intents) << "the rerun created no intent";
+    EXPECT_EQ(rerun.intents_confirmed, intents);
 }
 
 TEST(CASMigratePool, RefusesASlotThatRenews)
@@ -1074,6 +1099,16 @@ TEST(CASMigratePool, MissingRightOnTheIntentPrefixRefusesAtM1)
     EXPECT_TRUE(f.intents().empty());
 }
 
+/// The tool pins no capability, so the optional batch probe would only spend requests.
+TEST(CASMigratePool, RunsNoConditionalBatchProbe)
+{
+    Fixture f(3);
+    seedMixedPool(f);
+    f.run();
+    EXPECT_GT(f.backend->ioCountForKeysContaining("/_probe/"), 0u) << "positive control: the battery ran";
+    EXPECT_EQ(f.backend->ioCountForKeysContaining("/batch-"), 0u);
+}
+
 /// `--keep-markers` ends the run once the floor is 4; a rerun removes the markers with no other write.
 TEST(CASMigratePool, KeepMarkersStopsAtTheFloorAndARerunRemovesThem)
 {
@@ -1085,12 +1120,16 @@ TEST(CASMigratePool, KeepMarkersStopsAtTheFloorAndARerunRemovesThem)
     const MigratePoolReport kept = f.run(keep, &lines);
     EXPECT_TRUE(kept.migrated);
     EXPECT_FALSE(kept.completed);
+    EXPECT_EQ(migratePoolStatus(kept), CasEventStatus::Ok);
+    EXPECT_EQ(migratePoolReasonCode(kept), MigratePoolReasonCode::MarkersKept);
     EXPECT_TRUE(contains(lines, "servers of this build may start now"));
     EXPECT_EQ(f.poolMeta().min_reader_generation, G_BLOB_INTENTS);
     EXPECT_EQ(f.markers().size(), 3u);
 
     const MigratePoolReport rerun = f.run();
     EXPECT_TRUE(rerun.completed);
+    EXPECT_EQ(migratePoolStatus(rerun), CasEventStatus::Ok);
+    EXPECT_EQ(migratePoolReasonCode(rerun), MigratePoolReasonCode::None);
     EXPECT_EQ(rerun.legacy_markers_deleted, 3u);
     EXPECT_TRUE(f.markers().empty());
 }
@@ -1333,8 +1372,8 @@ TEST(CASMigratePool, LostGcStateIsRefusedUntilItIsRecovered)
 }
 
 /// A `gc/state` at generation 0 beside a fold seal it does not name stops the run and its dry run at M3, before any
-/// marker read or write of M4 onward. An interrupted `cas-gc-rebuild` leaves the state holding its lease, which an
-/// older `cas-gc-rebuild` refuses, so the advice is a backup on every store.
+/// marker read or write of M4 onward. An interrupted rebuild of the older build leaves the state holding its lease,
+/// which that build's `cas-gc-rebuild` refuses, so the advice is a backup on every store.
 TEST(CASMigratePool, InterruptedRebuildIsRefusedBeforeAnyIntent)
 {
     for (const bool lease_held : {true, false})
@@ -1878,7 +1917,8 @@ TEST(CASMigratePool, DeferredStartupSendsNoRequest)
         auto object_storage = makeLocalObjectStorageForTest();
         auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(object_storage, "pool", "srv1", "", nullptr, settings);
         storage->startup();
-        EXPECT_NE(storage->poolForTest(), nullptr);
+        ASSERT_NE(storage->poolForTest(), nullptr);
+        EXPECT_FALSE(storage->poolForTest()->poolConfig().probe_conditional_batch_delete);
         EXPECT_GT(count_files(object_storage), 0u);
     }
 }
@@ -2020,6 +2060,55 @@ TEST(CASRemoveLegacyMarkers, ChangedMarkerIsLeftAndCounted)
     EXPECT_EQ(f.markers(), (std::set<String>{changing}));
 }
 
+TEST(CASRemoveLegacyMarkers, AnAbsentMarkerIsCounted)
+{
+    Fixture f(3);
+    f.cleanMarker(1);
+    auto pool = f.open();
+    const LegacyMarkerRemoval removal
+        = removeLegacyMarkers(*pool, {f.layout.blobMetaKey(blobRefOf(1)), f.layout.blobMetaKey(blobRefOf(9))}, *makeBoundedPool(1));
+    EXPECT_EQ(removal.deleted, 1u);
+    EXPECT_EQ(removal.absent, 1u) << "the marker that was never written";
+    EXPECT_EQ(removal.changed, 0u);
+}
+
+TEST(CASMigratePool, AMarkerGoneBetweenHeadAndDeleteIsCountedByTheMigration)
+{
+    Fixture f(3);
+    ASSERT_TRUE(f.run().completed) << "migrate first, so the next run goes straight to M9";
+    f.cleanMarker(1);
+    f.cleanMarker(2);
+    const String first_key = f.layout.blobMetaKey(blobRefOf(1));
+    std::optional<Meta> first;
+    {
+        OperationForTest op(*f.backend);
+        first = (*op).head(first_key, Retry::standard());
+    }
+    ASSERT_TRUE(first.has_value());
+    const Etag etag = first->etag;
+    f.backend->afterHead(first_key, [&]
+    {
+        OperationForTest op(*f.backend);
+        EXPECT_EQ((*op).remove(first_key, etag, Retry::standard()), Removal::Removed);
+    });
+    const String foreign = f.prefix + "/blobs/import.meta";
+    {
+        OperationForTest op(*f.backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(foreign, "foreign", Retry::standard())));
+    }
+    f.backend->on_read_or_head = [&] { f.clock.now.fetch_add(11'000); };
+
+    std::vector<String> lines;
+    const MigratePoolReport report = f.run({}, &lines);
+    ASSERT_TRUE(report.completed);
+    EXPECT_EQ(report.legacy_markers_deleted, 1u);
+    EXPECT_EQ(report.legacy_markers_absent, 1u);
+    EXPECT_EQ(report.legacy_markers_changed, 0u);
+    EXPECT_TRUE(contains(lines, "M9: 1 marker(s) removed, 1 already gone, 0 left because they changed during the removal;"));
+    EXPECT_TRUE(std::any_of(lines.begin(), lines.end(), [](const String & line) { return line.starts_with("M9: 2 marker(s) processed"); }));
+    EXPECT_EQ(f.markers(), (std::set<String>{foreign}));
+}
+
 TEST(CASMigratePool, FloorOneCrashAfterM5RerunStillCoversEveryBody)
 {
     Fixture f(1);
@@ -2063,6 +2152,9 @@ TEST(CASMigratePool, DryRunOnAMigratedPoolWritesNothing)
     std::vector<String> lines;
     const MigratePoolReport report = f.run(options, &lines);
     EXPECT_FALSE(report.completed);
+    EXPECT_EQ(migratePoolStatus(report), CasEventStatus::Skipped);
+    EXPECT_EQ(migratePoolReasonCode(report), MigratePoolReasonCode::DryRun);
+    EXPECT_EQ(report.bodies_listed, 6u) << "the dry run listed every body of `blobs/`";
     EXPECT_TRUE(contains(lines, "2 marker(s) would be removed; nothing was written"));
     EXPECT_FALSE(contains(lines, "marker(s) removed"));
 
@@ -2400,6 +2492,15 @@ TEST(CASMigratePool, PoolBelowTheWriteFloorIsAnUnknownFormat)
     EXPECT_FALSE(anyMutation(f.backend->journal()));
 }
 
+TEST(CASMigratePool, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
+{
+    Fixture f(3);
+    f.probe_conditional_batch_delete = false;
+    EXPECT_EQ(f.run().probes_run, 1u);
+    EXPECT_EQ(f.backend->deleteCountForKeysContaining(f.prefix + "/_probe/"), 2u);
+    EXPECT_EQ(f.backend->ioCountForKeysContaining("/batch-"), 0u);
+}
+
 /// `skip_access_check` skips the capability battery, not the rights on `blob-intents/` or the token form: the
 /// servers need both once the floor is 4.
 TEST(CASMigratePool, SkipAccessCheckStillProbesTheIntentPrefixAndTheTokenForm)
@@ -2677,11 +2778,6 @@ BlobUploadResult writeThroughServer(const PoolPtr & server, const String & paylo
     return build->uploadBlobDetached(BlobUploadRequest{idOf(payload), BlobSource::fromString(payload), payload.size()});
 }
 
-uint64_t confirmedExisting()
-{
-    return static_cast<uint64_t>(ProfileEvents::global_counters[ProfileEvents::CASGCIntentConfirmedExisting]);
-}
-
 }
 
 TEST(CASMigratePool, OnlyThisCommandReachesOpenForMigration)
@@ -2710,17 +2806,41 @@ TEST(CASGcIntents, InheritedCandidateConfirmsOnTheToolsIntent)
     f.rows({f.row(1, /*pending*/ false)});
     ASSERT_TRUE(f.run().completed);
     ASSERT_TRUE(f.hasIntent(1, f.identity(1))) << "positive control: the tool created the intent";
+    const String intent_key = f.layout.blobIntentKey(blobRefOf(1), f.identity(1));
+    const auto intent_before = [&]
+    {
+        OperationForTest op(*f.backend);
+        return (*op).head(intent_key, Retry::standard());
+    }();
+    ASSERT_TRUE(intent_before.has_value());
 
     auto server = openServer(f);
     Gc gc(server, hexToU128("000000000000000000000000000000c1"));
-    const uint64_t before = confirmedExisting();
+    f.backend->clearJournal();
     ASSERT_TRUE(roundAfterMigration(server, gc).acquired_lease);
 
     const auto rows = currentRetiredSet(*f.backend, f.layout, 0);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_TRUE(rows[0].delete_pending) << "the inherited candidate did not confirm on the tool's intent";
-    EXPECT_EQ(confirmedExisting() - before, 1u);
     EXPECT_TRUE(f.current(1).has_value()) << "nothing is deleted in the confirming round";
+
+    /// The round's create on the intent key meets the tool's intent and is confirmed against it: one create, no
+    /// remove, and the intent it leaves is the tool's own incarnation.
+    size_t creates = 0;
+    size_t removes = 0;
+    for (const JournalEntry & entry : f.backend->journal())
+    {
+        if (std::find(entry.keys.begin(), entry.keys.end(), intent_key) == entry.keys.end())
+            continue;
+        creates += entry.verb == JournalVerb::Write && entry.detail == "create";
+        removes += entry.verb == JournalVerb::Remove || entry.verb == JournalVerb::RemoveMany;
+    }
+    EXPECT_EQ(creates, 1u);
+    EXPECT_EQ(removes, 0u);
+    OperationForTest op(*f.backend);
+    const auto intent_after = (*op).head(intent_key, Retry::standard());
+    ASSERT_TRUE(intent_after.has_value());
+    EXPECT_EQ(tokenText(intent_after->etag), tokenText(intent_before->etag)) << "the tool's intent must not be replaced";
 }
 
 /// The tool creates an absent `gc/state` with the never-held lease; a manual round takes it at once.
@@ -2857,7 +2977,7 @@ TEST(CASGcIntents, RebuildOnAMigratedPoolKeepsHeader4AndAdoptsEveryIntent)
     Gc gc(server, hexToU128("000000000000000000000000000000c4"));
     /// The rebuild needs the lease; the round that takes it also settles the inherited rows.
     ASSERT_TRUE(roundAfterMigration(server, gc).acquired_lease);
-    const RebuildReport rebuilt = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
     ASSERT_EQ(f.gcState()->header_generation, G_BLOB_INTENTS);
     EXPECT_TRUE(f.gcState()->intent_sweep_cursor.empty());
@@ -3077,4 +3197,338 @@ TEST(CASMigratePool, InheritedRunReadLeavesTheStoredQueryExceptionUnchanged)
     ASSERT_TRUE(fired) << "the run never refilled the inherited run";
     EXPECT_EQ(code, DB::ErrorCodes::CORRUPTED_DATA);
     EXPECT_EQ(storedMessageAfter(cause), stored_text) << "M3 annotated the query's stored exception";
+}
+
+/// A pool statistics object under a generation prefix is history like any other key there: beside a state that names
+/// no fold seal it stops the run at M3, and beside the adopted seal it changes nothing.
+TEST(CASMigratePool, FoldStatsUnderAGenerationIsHistoryLikeAnyKey)
+{
+    {
+        Fixture f(3);
+        f.body(1);
+        f.condemnedMarker(1);
+        f.editGcState([](GcState & state) { state.header_generation = G_REF_CHAIN; });
+        ASSERT_EQ(f.gcState()->snap_generation, 0u);
+        {
+            OperationForTest op(*f.backend);
+            ASSERT_TRUE(std::holds_alternative<Committed>(
+                (*op).create(f.layout.foldStatsKey(1, 1), "statistics", Retry::standard())));
+        }
+        const String message = messageOf(DB::ErrorCodes::INVALID_STATE, [&] { f.run(); });
+        EXPECT_NE(message.find("M3: gc/state names no fold seal, but `p/gc/gen/"), String::npos) << message;
+        EXPECT_TRUE(f.intents().empty());
+    }
+    {
+        Fixture f(3);
+        f.body(1);
+        f.condemnedMarker(1);
+        f.rows({f.row(1, /*pending*/ false)});
+        const GcState adopted = *f.gcState();
+        ASSERT_NE(adopted.snap_generation, 0u);
+        {
+            OperationForTest op(*f.backend);
+            ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(
+                f.layout.foldStatsKey(adopted.snap_generation, adopted.snap_attempt), "statistics", Retry::standard())));
+        }
+        ASSERT_TRUE(f.run().completed);
+        EXPECT_TRUE(f.hasIntent(1, f.identity(1)));
+    }
+}
+
+namespace
+{
+
+/// The journal as text: a request is `<verb> <key> <detail>`, a progress line is `> <line>`. The scratch keys of the
+/// capability and intent probes are random, so they are replaced by a placeholder.
+std::vector<String> renderJournal(const std::vector<JournalEntry> & journal, const Fixture & f)
+{
+    constexpr std::array<std::string_view, 9> verbs{"read", "head", "list", "write", "remove", "remove-many", "publish", "stream", ">"};
+    std::vector<String> lines;
+    for (const JournalEntry & e : journal)
+    {
+        String line(verbs[static_cast<size_t>(e.verb)]);
+        for (const String & key : e.keys)
+        {
+            if (key.starts_with(f.prefix + "/_probe/"))
+                line += " <capability probe>";
+            else if (f.layout.isBlobIntentProbeKey(key))
+                line += " <intent probe>";
+            else
+                line += " " + key;
+        }
+        if (!e.detail.empty())
+            line += " " + e.detail;
+        lines.push_back(std::move(line));
+    }
+    /// Consecutive equal lines become one with ` xN`, so the polls of a watch read as one entry.
+    std::vector<String> out;
+    for (size_t i = 0; i < lines.size();)
+    {
+        size_t n = 1;
+        while (i + n < lines.size() && lines[i + n] == lines[i])
+            ++n;
+        out.push_back(n == 1 ? lines[i] : fmt::format("{} x{}", lines[i], n));
+        i += n;
+    }
+    return out;
+}
+
+void removeSlot(Fixture & f, const String & srid)
+{
+    OperationForTest op(*f.backend);
+    ASSERT_EQ((*op).removeCurrent(f.layout.mountKey(srid), Retry::standard()), Removal::Removed);
+}
+
+}
+
+/// One scripted run of the exclusivity guard: a slot watched and fenced, a slot that said farewell, a `gc/hb`. The
+/// printed lines and every request, in order.
+TEST(CASMigratePool, GuardRunPrintsItsLinesAndSendsItsRequestsInOrder)
+{
+    Fixture f(3);
+    f.body(1);
+    f.condemnedMarker(1);
+    f.rows({});
+    f.heartbeat(1);
+    f.slot("srv-silent", liveLease());
+    f.slot("srv-gone", farewellLease());
+    f.backend->clearJournal();
+    MigratePoolOptions options;
+    options.grace_ms = 5'000;
+    options.concurrency = 1;
+
+    ASSERT_TRUE(f.run(options).completed);
+    const std::vector<String> expected{
+        "read p/_pool_meta x2",
+        "> M1: every body gets an intent",
+        "write <capability probe> create",
+        "read <capability probe>",
+        "write <capability probe> create",
+        "read <capability probe>",
+        "write <capability probe> replace",
+        "read <capability probe>",
+        "write <capability probe> replace",
+        "read <capability probe>",
+        "remove <capability probe>",
+        "read <capability probe>",
+        "list <capability probe>",
+        "head <capability probe>",
+        "remove <capability probe>",
+        "read <capability probe>",
+        "list <capability probe>",
+        "head <capability probe>",
+        "head p/_pool_meta",
+        "read <intent probe>",
+        "write <intent probe> create",
+        "list <intent probe>",
+        "remove-many <intent probe>",
+        "read <intent probe>",
+        "> M1: pool at reader generation 3, token dialect emulated",
+        "read p/gc/state",
+        "read p/gc/hb",
+        "list p/gc/server-roots/",
+        "read p/cas/ref_catalog",
+        "read p/gc/server-roots/srv-gone/mount",
+        "read p/gc/server-roots/srv-silent/mount",
+        "> M2: server root 'srv-silent' holds a mount lease; it is fenced if it does not renew for 32500 ms",
+        "read p/gc/server-roots/srv-silent/mount x9",
+        "> M2: 1 mount slot(s) still watched",
+        "read p/gc/server-roots/srv-silent/mount x10",
+        "> M2: 1 mount slot(s) still watched",
+        "read p/gc/server-roots/srv-silent/mount x10",
+        "> M2: 1 mount slot(s) still watched",
+        "read p/gc/server-roots/srv-silent/mount x4",
+        "write p/gc/server-roots/srv-silent/mount replace",
+        "> M2: server root 'srv-silent' fenced",
+        "> M2: waiting 5000 ms in which no mount slot and no GC lease may move",
+        "read p/gc/state",
+        "read p/gc/hb",
+        "list p/gc/server-roots/",
+        "read p/cas/ref_catalog",
+        "read p/gc/server-roots/srv-gone/mount",
+        "read p/gc/server-roots/srv-silent/mount",
+        "> M2: 2 mount slot(s), 1 fenced; no slot and no GC lease moved in 5000 ms",
+        "read p/gc/state",
+        "list p/gc/gen/",
+        "> M3: 0 condemned row(s), 0 pending",
+        "list p/blobs/",
+        "read p/blobs/ch128/00/00000000000000010000000000000001.meta",
+        "> M4: 1 marker(s), 1 not Clean; 1 bod(ies) listed; 0 blob(s) converted",
+        "> M5: about 1 blob(s), one HEAD and one create each, 1 in flight",
+        "head p/blobs/ch128/00/00000000000000010000000000000001",
+        "write p/blob-intents/ch128/00/00000000000000010000000000000001/emulated/33 create",
+        "> M5: 1 intent(s) confirmed for 1 blob(s); until M6 an older build can still open and use this pool",
+        "read p/_pool_meta",
+        "> M6: rewriting gc/state at generation 4; after this write a GC of an older build is refused",
+        "write p/gc/state replace",
+        "> M6: gc/state rewritten at generation 4: a GC of an older build is refused from now on",
+        "read p/gc/state x2",
+        "read p/gc/hb",
+        "list p/gc/server-roots/",
+        "read p/cas/ref_catalog",
+        "read p/gc/server-roots/srv-gone/mount",
+        "read p/gc/server-roots/srv-silent/mount",
+        "> M7: no mount slot, GC lease or gc/state moved",
+        "> M8: raising the reader floor to 4 with token dialect emulated; after this write an older build can no longer open this pool",
+        "read p/_pool_meta",
+        "write p/_pool_meta replace",
+        "> M8: reader floor at 4 with token dialect emulated",
+        "read p/gc/state x2",
+        "read p/gc/hb",
+        "list p/gc/server-roots/",
+        "read p/cas/ref_catalog",
+        "read p/gc/server-roots/srv-gone/mount",
+        "read p/gc/server-roots/srv-silent/mount",
+        "> M8: the pool is migrated: servers of this build may start now; marker removal needs no downtime",
+        "list p/blobs/",
+        "head p/blobs/ch128/00/00000000000000010000000000000001.meta",
+        "remove p/blobs/ch128/00/00000000000000010000000000000001.meta",
+        "> M9: 1 marker(s) removed, 0 already gone, 0 left because they changed during the removal; a rerun or `cas-fsck --fix legacy-markers` removes those",
+        "list p/gc/server-roots/",
+        "read p/cas/ref_catalog",
+        "read p/gc/server-roots/srv-gone/mount",
+        "read p/gc/server-roots/srv-silent/mount",
+        "read p/gc/state x2",
+        "read p/gc/hb",
+    };
+    const std::vector<String> actual = renderJournal(f.backend->journal(), f);
+    EXPECT_EQ(actual, expected) << fmt::format("{}", fmt::join(actual, "\n"));
+}
+
+/// A fenced slot and a slot that said farewell are terminal: neither is watched nor written, and both are rechecked.
+TEST(CASMigratePool, TerminalSlotsAreNeitherWatchedNorFenced)
+{
+    Fixture f(3);
+    f.body(1);
+    f.condemnedMarker(1);
+    MountLease fenced = liveLease();
+    fenced.gc_fenced = true;
+    f.slot("srv-fenced", fenced);
+    f.slot("srv-gone", farewellLease());
+    f.backend->clearJournal();
+
+    std::vector<String> lines;
+    const MigratePoolReport report = f.run({}, &lines);
+    ASSERT_TRUE(report.completed);
+    EXPECT_FALSE(contains(lines, "holds a mount lease"));
+    EXPECT_TRUE(contains(lines, "M2: 2 mount slot(s), 0 fenced"));
+    EXPECT_EQ(report.slots_read, 2u);
+    EXPECT_EQ(report.slots_reread, 2u);
+    const auto journal = f.backend->journal();
+    EXPECT_EQ(writesTo(journal, f.layout.mountKey("srv-fenced")), 0u);
+    EXPECT_EQ(writesTo(journal, f.layout.mountKey("srv-gone")), 0u);
+}
+
+TEST(CASMigratePool, SlotThatAppearsDuringTheGraceIsRefused)
+{
+    Fixture f(3);
+    f.body(1);
+    f.condemnedMarker(1);
+    f.on_sleep = [&](uint64_t)
+    {
+        if (!f.slotBody("srv-new"))
+            f.slot("srv-new", farewellLease());
+    };
+    f.backend->clearJournal();
+
+    const String message = messageOf(DB::ErrorCodes::INVALID_STATE, [&] { f.run(); });
+    EXPECT_NE(message.find("mount slot of server root 'srv-new' changed during the migration; stop that server and run the tool again"),
+        String::npos) << message;
+    const auto journal = f.backend->journal();
+    EXPECT_TRUE(intentWriteIndices(journal, f.layout).empty());
+    EXPECT_EQ(writesTo(journal, f.layout.gcStateKey()), 0u);
+}
+
+TEST(CASMigratePool, SlotThatVanishesDuringTheGraceIsRefused)
+{
+    Fixture f(3);
+    f.body(1);
+    f.condemnedMarker(1);
+    f.slot("srv-gone", farewellLease());
+    f.on_sleep = [&](uint64_t)
+    {
+        if (f.slotBody("srv-gone"))
+            removeSlot(f, "srv-gone");
+    };
+    f.backend->clearJournal();
+
+    const String message = messageOf(DB::ErrorCodes::INVALID_STATE, [&] { f.run(); });
+    EXPECT_NE(message.find("mount slot of server root 'srv-gone' changed during the migration; stop that server and run the tool again"),
+        String::npos) << message;
+    const auto journal = f.backend->journal();
+    EXPECT_TRUE(intentWriteIndices(journal, f.layout).empty());
+    EXPECT_EQ(writesTo(journal, f.layout.gcStateKey()), 0u);
+}
+
+TEST(CASMigratePool, HeartbeatThatAppearsDuringTheGraceIsRefused)
+{
+    Fixture f(3);
+    f.body(1);
+    f.condemnedMarker(1);
+    f.on_sleep = [&](uint64_t)
+    {
+        f.heartbeat(1);
+    };
+    f.backend->clearJournal();
+
+    const String message = messageOf(DB::ErrorCodes::INVALID_STATE, [&] { f.run(); });
+    EXPECT_NE(message.find("GC lease of owner " + u128ToHex(kOldLeader)
+                           + " moved during the migration; stop that server and run the tool again"), String::npos) << message;
+    const auto journal = f.backend->journal();
+    EXPECT_TRUE(intentWriteIndices(journal, f.layout).empty());
+    EXPECT_EQ(writesTo(journal, f.layout.gcStateKey()), 0u);
+}
+
+/// `gc/state` rewritten after the tool's own rewrite with its lease pair unchanged: the recheck before the floor
+/// refuses by the token alone, naming the lease owner.
+TEST(CASMigratePool, RecheckRefusesAGcStateRewrittenAfterTheToolsWrite)
+{
+    Fixture f(3);
+    f.body(1);
+    f.condemnedMarker(1);
+    f.rows({});
+    f.editGcState([](GcState & state) { state.lease = GcLease{.owner = kOldLeader, .seq = 3}; });
+    f.backend->afterWrite(f.layout.gcStateKey(), [&] { f.editGcState([](GcState & state) { ++state.round; }); });
+
+    const String message = messageOf(DB::ErrorCodes::INVALID_STATE, [&] { f.run(); });
+    EXPECT_NE(message.find("GC lease of owner " + u128ToHex(kOldLeader)
+                           + " moved during the migration; stop that server and run the tool again"), String::npos) << message;
+    EXPECT_EQ(f.poolMeta().min_reader_generation, 3u);
+    EXPECT_EQ(f.markers().size(), 1u);
+}
+
+/// The guard through its own interface, as a second offline tool calls it: the wait fences the silent slot and returns
+/// the tokens and the GC pair it saw; the recheck passes, then names a slot that moved, in the caller's wording.
+TEST(CASExclusiveAdmission, WaitReturnsWhatItSawAndTheRecheckRefusesAMovedSlot)
+{
+    Fixture f(3);
+    f.heartbeat(2);
+    f.slot("srv-silent", liveLease());
+    f.slot("srv-gone", farewellLease());
+    PoolPtr pool = f.open();
+    CasOperation op = pool->openRequests().admit();
+    std::vector<String> lines;
+    ExclusiveAdmission admission(*pool, op, AdmissionWording{.step = "R2", .activity = "the rebuild"}, /*poll_step_ms*/ 1'000,
+        [&](const String & line) { lines.push_back(line); });
+
+    const Admitted admitted = admission.waitForNoLiveMember(5'000, "stop it");
+    EXPECT_EQ(admitted.slots_listed, 2u);
+    ASSERT_EQ(admitted.slots.size(), 2u);
+    EXPECT_TRUE(admitted.slots.contains("srv-gone"));
+    EXPECT_TRUE(admitted.slots.contains("srv-silent"));
+    ASSERT_TRUE(admitted.pairs.heartbeat);
+    EXPECT_EQ(admitted.pairs.heartbeat->owner, kOldLeader);
+    EXPECT_EQ(admitted.pairs.heartbeat->hb_seq, 2u);
+    EXPECT_TRUE(f.slotBody("srv-silent")->gc_fenced);
+    EXPECT_TRUE(contains(lines, "R2: server root 'srv-silent' fenced"));
+    EXPECT_TRUE(contains(lines, "R2: 2 mount slot(s), 1 fenced; no slot and no GC lease moved in 5000 ms"));
+
+    const std::optional<Object> state = op.read(f.layout.gcStateKey(), Retry::standard());
+    const std::optional<Etag> state_token = state ? std::optional<Etag>(state->etag) : std::nullopt;
+    admission.recheck(admitted.slots, admitted.pairs, state_token, "stop it");
+
+    f.slot("srv-gone", liveLease());
+    const String message = messageOf(DB::ErrorCodes::INVALID_STATE,
+        [&] { admission.recheck(admitted.slots, admitted.pairs, state_token, "stop it"); });
+    EXPECT_NE(message.find("mount slot of server root 'srv-gone' changed during the rebuild; stop it"), String::npos) << message;
 }

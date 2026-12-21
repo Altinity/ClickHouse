@@ -28,7 +28,6 @@
 
 namespace ProfileEvents
 {
-extern const Event CASMountReleaseSkippedForeignOccupant;
 extern const Event CASMountExclusivityViolation;
 }
 
@@ -580,10 +579,17 @@ TEST(CASRefContiguousAlloc, SurvivingWriterIsFencedByTheRecreatedPoolsMount)
     survivor_cfg.mount_renew_period = std::chrono::milliseconds{50};
     DB::Cas::tests::seedPoolMetaForRestart(*backend);
     auto survivor = Pool::open(backend, survivor_cfg);
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    survivor->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    const auto foreign_holder_rows = [&]
+    {
+        size_t rows = 0;
+        for (const CasEvent & e : events->typed(CasLogEventType::MountLeaseRenew))
+            rows += e.status == CasEventStatus::Conflict && e.reason == CasReasonCode::HolderForeign;
+        return rows;
+    };
     const RootNamespace ns{"srv1/contig_survivor"};
     ASSERT_EQ(publishRef(survivor, ns, "ref_1", 1), (RefTxnId{survivor->writerEpoch(), 1}));
-    const uint64_t skipped_before
-        = ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant];
     const uint64_t violations_before
         = ProfileEvents::global_counters[ProfileEvents::CASMountExclusivityViolation];
 
@@ -606,34 +612,28 @@ TEST(CASRefContiguousAlloc, SurvivingWriterIsFencedByTheRecreatedPoolsMount)
     EXPECT_FALSE(survivor->mayMutate())
         << "a survivor whose slot was reclaimed must be fenced closed by its own failing renewal, not "
            "left writing into the new pool";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant],
-              skipped_before + 1)
-        << "the conclusive foreign-successor observation must be counted when deposition is detected";
     EXPECT_NE(messageOfThrow([&] { publishRef(survivor, ns, "ref_2", 2); }), String())
         << "the survivor's queued write must be refused";
+    EXPECT_EQ(foreign_holder_rows(), 1u) << "the failing renewal records the foreign holder once";
 
     /// The recreated pool is unaffected and owns the stream from 1.
     EXPECT_EQ(publishRef(recreated, ns, "ref_1", 1), (RefTxnId{recreated->writerEpoch(), 1}));
 
     /// The survivor's TEARDOWN is the other half, and it is asserted here rather than left to the
     /// destructor at scope exit. A terminal renewer must skip release without backend I/O: the renewal
-    /// conflict already counted the conclusive foreign successor, and teardown must neither double-count
-    /// it nor stamp a farewell over the successor's slot.
+    /// conflict already recorded the conclusive foreign successor, and teardown must neither record it
+    /// again nor stamp a farewell over the successor's slot.
     const String survivor_mount_key = recreated->layout().mountKey("test");
     OperationForTest teardown_op(*backend);
     const auto successor_slot_before = (*teardown_op).read(survivor_mount_key, Retry::once());
     ASSERT_TRUE(successor_slot_before.has_value());
-    const uint64_t skipped_after_deposition
-        = ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant];
 
     survivor.reset();
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant],
-              skipped_after_deposition)
-        << "terminal teardown must not count the already-observed successor twice";
+    EXPECT_EQ(foreign_holder_rows(), 1u) << "teardown must not record the foreign holder a second time";
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountExclusivityViolation],
               violations_before)
-        << "and must NOT report an exclusivity violation: this is a failover, not a broken guarantee";
+        << "terminal teardown must NOT report an exclusivity violation: this is a failover, not a broken guarantee";
     const auto successor_slot_after = (*teardown_op).read(survivor_mount_key, Retry::once());
     ASSERT_TRUE(successor_slot_after.has_value());
     EXPECT_EQ(successor_slot_after->bytes, successor_slot_before->bytes)

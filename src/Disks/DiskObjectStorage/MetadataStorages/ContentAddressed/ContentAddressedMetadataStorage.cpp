@@ -2,6 +2,7 @@
 #include "config.h"
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/CasBlobViewReadBuffer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
@@ -16,6 +17,7 @@
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadPipeline.h>
+#include <Core/ServerSettings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
 #include <Interpreters/ContentAddressedLog.h>
@@ -27,7 +29,8 @@
 #include <Common/LoggingHelpers.h>
 #include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
-#include <Common/thread_local_rng.h>
+#include <Common/setThreadName.h>
+#include <Common/Stopwatch.h>
 #include <Poco/String.h>
 #include <Poco/Util/AbstractConfiguration.h>
 #include <base/sleep.h>
@@ -42,7 +45,7 @@ namespace fs = std::filesystem;
 namespace ProfileEvents
 {
     extern const Event CASDetachedWorkDrainTimeouts;
-    extern const Event CASEventDroppedContextExpired;
+    extern const Event CASFsckRunsFailed;
 }
 
 namespace DB
@@ -59,6 +62,11 @@ namespace ErrorCodes
     extern const int NETWORK_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int INVALID_STATE;
+}
+
+namespace ServerSetting
+{
+    extern const ServerSettingsUInt64 cas_log_max_manifest_entries;
 }
 
 namespace ContentAddressedSetting
@@ -91,6 +99,8 @@ namespace ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 manifest_decode_cache_bytes;
     extern const ContentAddressedSettingsUInt64 gc_io_concurrency;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_initial_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_max_keys_in_flight;
     extern const ContentAddressedSettingsUInt64 attempt_timeout_ms;
     extern const ContentAddressedSettingsUInt64 lease_safety_margin_ms;
     extern const ContentAddressedSettingsUInt64 request_window_ms;
@@ -99,38 +109,19 @@ namespace ContentAddressedSetting
 
 namespace
 {
-/// The `lifecycle` column value for `system.cas_mounts` (spec §7): the pool lifecycle
-/// condition collapsed to the operator-facing vocabulary. The two `Vanished*` sub-states both map to the
-/// bare `vanished` -- the sub-state (replaced/forgotten) lives in the `lifecycle_reason` column,
-/// so a `NULL`-free `lifecycle` stays a small, stable enumerated set.
-const char * casLifecycleToString(Cas::PoolLifecycle lc)
+/// The global context a GC scheduler builds its round thread groups from. `nullptr` when integration was
+/// disabled; an expired context refuses the scheduler, as `startup` refuses the mount.
+ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & context, const String & storage_path)
 {
-    switch (lc)
-    {
-        case Cas::PoolLifecycle::Live:              return "live";
-        case Cas::PoolLifecycle::TransientNotLive:  return "not_live";
-        case Cas::PoolLifecycle::IdentityLost:      return "identity_lost";
-        case Cas::PoolLifecycle::VanishedReplaced:
-        case Cas::PoolLifecycle::VanishedForgotten: return "vanished";
-    }
-    return "unknown";
-}
-
-/// The ENUM-CLEAN `lifecycle_reason` word: the `vanished` sub-state (replaced/forgotten) so a
-/// downstream `lifecycle || '(' || lifecycle_reason || ')'` yields exactly e.g. `vanished(forgotten)`.
-/// Empty for every non-`vanished` state (the `lifecycle` column already fully names those). The rich [D5]
-/// text is carried separately in `lifecycle_detail`.
-const char * casLifecycleReasonWord(Cas::PoolLifecycle lc)
-{
-    switch (lc)
-    {
-        case Cas::PoolLifecycle::Live:
-        case Cas::PoolLifecycle::TransientNotLive:
-        case Cas::PoolLifecycle::IdentityLost:      return "";
-        case Cas::PoolLifecycle::VanishedReplaced:  return "replaced";
-        case Cas::PoolLifecycle::VanishedForgotten: return "forgotten";
-    }
-    return "";
+    if (!context)
+        return nullptr;
+    const ContextPtr locked = context->lock();
+    if (!locked)
+        throw Exception(
+            ErrorCodes::INVALID_STATE,
+            "Cannot create the garbage collection scheduler of content-addressed metadata storage {} because its `Context` has expired",
+            storage_path);
+    return locked->getGlobalContext();
 }
 }
 
@@ -147,7 +138,7 @@ const char * casLifecycleReasonWord(Cas::PoolLifecycle lc)
 ///   appliesOperationsEagerly, supportsAtomicFileWrites, supportsTransactionalMutableFiles,
 ///   areBlobPathsRandom, getHardlinkCount, createTransaction (I/O-free -- allocates a txn), getPoolUUID,
 ///   serverRootId, scratchPath, stagingBackend, objectStorage, gcHealth,
-///   lifecycleSnapshot (both non-store()-gated introspection reads for system.cas_mounts --
+///   diskSnapshot (both non-store()-gated introspection reads --
 ///   readable in EVERY lifecycle state including a not-live/vanished/null pool, spec §7),
 ///   parseStagingBackend/
 ///   tryFromDisk (static), checkNotReadOnly, the *ForTest seams, serverPrefix/liveNamespace/
@@ -167,7 +158,7 @@ const char * casLifecycleReasonWord(Cas::PoolLifecycle lc)
 ///              (the ONE ContentRead entry that converts the gate's refusal into its own typed
 ///              `Unknown` answer instead of propagating it -- a confirm never throws at its caller).
 /// Write:       adoptPartFromManifest.
-/// Admin:       runOneGcRoundForTest, runGarbageCollectionRoundNow, runGcRebuildNow, runFsckNow (the
+/// Admin:       runOneGcRoundForTest, runGarbageCollectionRoundNow, queueGcRebuild, runFsckNow (the
 ///              rev.8 FSCK-on-running path -- an FSCK of a not-live disk is refused by the Admin gate).
 /// Lifecycle/uncgated drivers (NOT op-gated -- they DRIVE the state): startup, shutdown, forgetDisk,
 ///   gcStop, gcStart. store()/partAccess()/poolAccess() are the internal accessors, not public op entries.
@@ -181,6 +172,9 @@ const char * casLifecycleReasonWord(Cas::PoolLifecycle lc)
 ///         createDirectoryRecursive, createHardLink, moveDirectory, moveFile, replaceFile,
 ///         setLastModified, setReadOnly.
 /// Remove: removeDirectory, removeRecursive, unlinkFile.
+///         Exception, not gated: `removeRecursive` of a temporary projection directory of a part, while the transaction
+///         is unfinished and has a staging for the part, only drops the entries staged under it; removing their private
+///         staging payload is best effort.
 /// commit/tryCommit: Remove when there is nothing to publish (parts empty -- the DROP/rename path, which
 ///         applied its ref mutations immediately), Write when it must publish staged parts. This is what
 ///         lets a vanished-disk table's DROP finish (Remove -> no-op success) while a publishing commit
@@ -318,6 +312,8 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , manifest_decode_cache_bytes(settings_[ContentAddressedSetting::manifest_decode_cache_bytes].value)
     , gc_io_concurrency(settings_[ContentAddressedSetting::gc_io_concurrency].value)
     , gc_bulk_delete_chunk_keys(settings_[ContentAddressedSetting::gc_bulk_delete_chunk_keys].value)
+    , gc_blob_delete_initial_chunk_keys(settings_[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value)
+    , gc_blob_delete_max_keys_in_flight(settings_[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight].value)
     , cas_attempt_timeout_ms(settings_[ContentAddressedSetting::attempt_timeout_ms].value)
     , cas_lease_safety_margin_ms(settings_[ContentAddressedSetting::lease_safety_margin_ms].value)
     , cas_request_window_ms(settings_[ContentAddressedSetting::request_window_ms].value)
@@ -326,6 +322,7 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , blob_hash_allow_new(settings_[ContentAddressedSetting::blob_hash_allow_new].value)
     , skip_access_check(settings_.skipAccessCheck())
 {
+    LOG_INFO(getLogger("ContentAddressedMetadataStorage"), "CAS disk '{}' effective settings: {}", disk_name, settings_.describeEffective());
 }
 
 ContentAddressedMetadataStorage::~ContentAddressedMetadataStorage()
@@ -364,6 +361,14 @@ ContentAddressedMetadataStorage * ContentAddressedMetadataStorage::tryFromDisk(c
     /// A content-addressed disk always implements getMetadataStorage (it IS the CA metadata
     /// storage), so no NOT_IMPLEMENTED handling is needed past the predicate.
     return dynamic_cast<ContentAddressedMetadataStorage *>(disk->getMetadataStorage().get());
+}
+
+ContentAddressedMetadataStorage * ContentAddressedMetadataStorage::tryFromOwningDisk(const DiskPtr & disk)
+{
+    auto * storage = tryFromDisk(disk);
+    if (storage && storage->diskName() != disk->getName())
+        return nullptr;
+    return storage;
 }
 
 void ContentAddressedMetadataStorage::runOneGcRoundForTest()
@@ -408,7 +413,7 @@ void ContentAddressedMetadataStorage::runOneGcRoundForTest()
                 throwStorageNotStarted();
             gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
                 cas_store, gc_interval, fmt::format("{}::ContentAddressedGC", storage_path_full),
-                disk_name, makeGcRoundLogger());
+                disk_name, makeGcRoundLogger(), gcSchedulerGlobalContext(context, storage_path_full));
         }
         snapshot = gc_scheduler;
     }
@@ -429,8 +434,8 @@ void ContentAddressedMetadataStorage::requestGcRoundSoon()
 std::optional<Cas::CasGcScheduler::GcHealth> ContentAddressedMetadataStorage::gcHealth() const
 {
     /// A brief pointer_mutex snapshot only -- this must NEVER wait behind gc_scheduler_mutex (an
-    /// in-flight round can hold that for a long time; an unprivileged SELECT on
-    /// system.cas_mounts must not stall behind it). The snapshot keeps the scheduler
+    /// in-flight round can hold that for a long time; an asynchronous-metrics
+    /// tick must not stall behind it). The snapshot keeps the scheduler
     /// alive via its own refcount even if `shutdown` concurrently resets the member, and
     /// CasGcScheduler::gcHealth() is itself lock-free (atomic reads), so calling it outside any lock
     /// here is safe.
@@ -444,18 +449,101 @@ std::optional<Cas::CasGcScheduler::GcHealth> ContentAddressedMetadataStorage::gc
     return snapshot->gcHealth();
 }
 
-CasLifecycleSnapshot ContentAddressedMetadataStorage::lifecycleSnapshot() const
+std::optional<Cas::GcLiveState> ContentAddressedMetadataStorage::gcLiveState() const
 {
-    /// Factory-class (spec §7): I/O-free and reachable in EVERY state. NEVER calls store()/poolAccess()
-    /// (which refuse a not-mounted disk) or touches the backend -- that is the whole point, so the disk
-    /// that vanished is still visible. Only a brief pointer_mutex snapshot of the pool pointer, plus reads
-    /// of storage members that are immutable after startup.
-    CasLifecycleSnapshot snap;
+    std::shared_ptr<Cas::CasGcScheduler> snapshot;
+    {
+        std::lock_guard lock(pointer_mutex);
+        snapshot = gc_scheduler;
+    }
+    if (!snapshot)
+        return std::nullopt;
+    return snapshot->liveState();
+}
+
+bool ContentAddressedMetadataStorage::holdsMountedPoolIdentity() const
+{
+    Cas::PoolPtr pool;
+    {
+        std::lock_guard lock(pointer_mutex);
+        pool = cas_store;
+    }
+    if (!pool)
+        return false;
+    const Cas::PoolLifecycle lifecycle = pool->lifecycle();
+    return lifecycle != Cas::PoolLifecycle::IdentityLost && lifecycle != Cas::PoolLifecycle::VanishedReplaced
+        && lifecycle != Cas::PoolLifecycle::VanishedForgotten;
+}
+
+std::optional<Cas::CasGcScheduler::PoolStatisticsView> ContentAddressedMetadataStorage::poolStatisticsView() const
+{
+    if (!holdsMountedPoolIdentity())
+        return std::nullopt;
+    std::shared_ptr<Cas::CasGcScheduler> snapshot;
+    {
+        std::lock_guard lock(pointer_mutex);
+        snapshot = gc_scheduler;
+    }
+    if (!snapshot)
+        return std::nullopt;
+    return snapshot->poolStatistics();
+}
+
+std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics() const
+{
+    if (!holdsMountedPoolIdentity())
+    {
+        std::lock_guard lock(last_fsck_mutex);
+        last_fsck.reset();
+        return {};
+    }
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+
+    std::vector<Cas::DiskMetric> metrics;
+    const auto append = [&](std::vector<Cas::DiskMetric> more)
+    {
+        metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+    };
+
+    if (const auto view = poolStatisticsView())
+        append(Cas::poolStatisticsMetrics(view->head, now_ms));
+    append(Cas::namespacesWedgedMetrics(diskSnapshot().namespaces_wedged));
+    if (const auto live = gcLiveState())
+        append(Cas::lastSuccessfulRoundDurationMetrics(live->last_led_round_duration_microseconds));
+    {
+        std::lock_guard lock(last_fsck_mutex);
+        append(Cas::fsckMetrics(last_fsck, now_ms));
+    }
+    return metrics;
+}
+
+std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics() const
+{
+    std::vector<Cas::DiskMetric> metrics;
+    const auto append = [&](std::vector<Cas::DiskMetric> more)
+    {
+        metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+    };
+
+    const CasDiskSnapshot snapshot = diskSnapshot();
+    const bool has_pause_state = snapshot.state == CasDiskState::Live || snapshot.state == CasDiskState::WritesPaused;
+    append(Cas::writeAdmissionMetrics(
+        snapshot.state == CasDiskState::Live,
+        has_pause_state ? std::optional<bool>(snapshot.state == CasDiskState::WritesPaused) : std::nullopt,
+        snapshot.write_admission_remaining_milliseconds));
+    if (const auto live = gcLiveState())
+        append(Cas::gcSchedulerMetrics(*live, std::chrono::steady_clock::now()));
+    return metrics;
+}
+
+CasDiskSnapshot ContentAddressedMetadataStorage::diskSnapshot() const
+{
+    CasDiskSnapshot snap;
     snap.server_root_id = server_root_id;
-    /// The last-known pool identity. `pool_uuid` is written once (single-threaded) at the end of `startup`
-    /// and never reset by `shutdown`, so it is empty ONLY before the first successful startup and stable
-    /// thereafter -- the disk stays introspectable under its identity even once the pool is torn down.
     snap.pool_id = pool_uuid;
+    snap.is_read_only = read_only;
 
     Cas::PoolPtr pool;
     {
@@ -464,19 +552,45 @@ CasLifecycleSnapshot ContentAddressedMetadataStorage::lifecycleSnapshot() const
     }
     if (!pool)
     {
-        /// No pool published: the storage-level lifecycle (spec §1's Constructing/ShutDown). Distinguish
-        /// the two by whether startup ever ran, which `pool_uuid` records (empty => never started). A
-        /// disk that was started then torn down (shutdown) reports `shutdown`. reason/detail/since stay
-        /// empty/0 -- no terminal cause.
-        snap.lifecycle = snap.pool_id.empty() ? "constructing" : "shutdown";
+        /// `pool_uuid` is empty only until the first successful `startup`, and `shutdown` keeps it.
+        snap.state = snap.pool_id.empty() ? CasDiskState::Constructing : CasDiskState::Shutdown;
         return snap;
     }
 
-    const Cas::Pool::LifecycleSnapshot ps = pool->lifecycleSnapshot();
-    snap.lifecycle = ps.writes_paused ? "not_live" : casLifecycleToString(ps.lifecycle);
-    snap.reason = ps.writes_paused ? "lease_expired" : casLifecycleReasonWord(ps.lifecycle);
-    snap.detail = ps.detail;
-    snap.since = ps.since;
+    const Cas::Pool::LocalState local = pool->localState();
+    switch (local.lifecycle.lifecycle)
+    {
+        case Cas::PoolLifecycle::Live:
+            snap.state = local.lifecycle.writes_paused ? CasDiskState::WritesPaused : CasDiskState::Live;
+            break;
+        case Cas::PoolLifecycle::TransientNotLive:
+            snap.state = CasDiskState::WritesPaused;
+            break;
+        case Cas::PoolLifecycle::IdentityLost:
+            snap.state = CasDiskState::IdentityLost;
+            break;
+        case Cas::PoolLifecycle::VanishedReplaced:
+            snap.state = CasDiskState::PoolReplaced;
+            break;
+        case Cas::PoolLifecycle::VanishedForgotten:
+            snap.state = CasDiskState::PoolForgotten;
+            break;
+    }
+    /// No case matched: `state` still holds its initial value.
+    if (snap.state == CasDiskState::Constructing)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR, "Unknown lifecycle {} of content-addressed pool '{}'",
+            static_cast<int>(local.lifecycle.lifecycle), server_root_id);
+    snap.state_detail = local.lifecycle.detail;
+    if (local.lifecycle.since != 0)
+        snap.non_live_start_time = local.lifecycle.since;
+    snap.writer_epoch = local.writer_epoch;
+    snap.write_admission_remaining_milliseconds = local.write_admission_remaining_ms;
+    snap.lease_renewal_state = local.renewal_driver_state;
+    snap.is_lease_renewal_in_progress = local.renewal_progress.in_progress;
+    snap.lease_renewal_attempts = local.renewal_progress.attempts_sent;
+    snap.last_lease_renewal_error = local.renewal_progress.last_error.value_or(String());
+    snap.namespaces_wedged = local.wedged_namespaces;
     return snap;
 }
 
@@ -487,92 +601,32 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
     const std::function<void(const Cas::GcRoundLogRecord &)> hook = gc_round_row_hook_for_test;
     if (!context)
         return hook ? Cas::GcRoundLogger(hook) : Cas::GcRoundLogger{};
-    const ContextWeakPtr weak_context = *context;
+    if (const auto context_now = context->lock())
+        ContentAddressedGarbageCollectionLog::createLogQueueEarly(*context_now);
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    return [weak_context, disk, hook](const Cas::GcRoundLogRecord & r)
+    return [disk, hook](const Cas::GcRoundLogRecord & r)
     {
         if (hook)
             hook(r);
-        auto ctx = weak_context.lock();
-        if (!ctx)
-        {
-            ProfileEvents::increment(ProfileEvents::CASEventDroppedContextExpired);
-            return;
-        }
-        auto log = ctx->getContentAddressedGarbageCollectionLog();
-        if (!log)
+        const auto queue = ContentAddressedGarbageCollectionLog::tryGetLogQueue();
+        if (!queue)
             return;
         ContentAddressedGarbageCollectionLogElement e;
         const auto now = std::chrono::system_clock::now();
         e.event_time = std::chrono::system_clock::to_time_t(now);
         e.event_time_microseconds = timeInMicroseconds(now);
-        switch (r.event_type)
+        e.thread_id = getThreadId();
+        e.thread_name = String(toString(getThreadName()));
+        e.record = r;
+        if (e.record.disk_name.empty())
+            e.record.disk_name = disk;
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
+        queue->add([&](ContentAddressedGarbageCollectionLogElement & element)
         {
-            case Cas::GcRoundLogRecord::EventType::Start:
-                e.event_type = ContentAddressedGarbageCollectionLogElement::START;
-                break;
-            case Cas::GcRoundLogRecord::EventType::Finish:
-                e.event_type = ContentAddressedGarbageCollectionLogElement::FINISH;
-                break;
-            case Cas::GcRoundLogRecord::EventType::Phase:
-                e.event_type = ContentAddressedGarbageCollectionLogElement::PHASE;
-                break;
-        }
-        e.disk_name = r.disk_name.empty() ? disk : r.disk_name;
-        e.srid = r.srid;
-        e.gc_id = r.gc_id;
-        e.trigger = r.trigger == Cas::GcRoundLogRecord::Trigger::Manual
-            ? ContentAddressedGarbageCollectionLogElement::MANUAL
-            : ContentAddressedGarbageCollectionLogElement::SCHEDULED;
-        switch (r.outcome)
-        {
-            case Cas::GcRoundLogRecord::Outcome::Unknown:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::UNKNOWN;
-                break;
-            case Cas::GcRoundLogRecord::Outcome::Success:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::SUCCESS;
-                break;
-            case Cas::GcRoundLogRecord::Outcome::NotALeader:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::NOT_A_LEADER;
-                break;
-            case Cas::GcRoundLogRecord::Outcome::Failed:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::FAILED;
-                break;
-            case Cas::GcRoundLogRecord::Outcome::Deferred:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::DEFERRED;
-                break;
-            case Cas::GcRoundLogRecord::Outcome::Aborted:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::ABORTED;
-                break;
-            case Cas::GcRoundLogRecord::Outcome::Stopped:
-                e.outcome = ContentAddressedGarbageCollectionLogElement::STOPPED;
-                break;
-        }
-        e.round = r.round;
-        e.candidates_marked = r.candidates_marked;
-        e.objects_deleted = r.objects_deleted;
-        e.objects_absent = r.objects_absent;
-        e.objects_replaced = r.objects_replaced;
-        e.objects_spared = r.objects_spared;
-        e.manifests_deleted = r.manifests_deleted;
-        e.entries_condemned = r.entries_condemned;
-        e.entries_intent_confirmed = r.entries_intent_confirmed;
-        e.entries_bodies_deleted = r.entries_bodies_deleted;
-        e.entries_body_delete_failed = r.entries_body_delete_failed;
-        e.fence_outs = r.fence_outs;
-        e.anomalies = r.anomalies;
-        e.duration_ms = r.duration_ms;
-        e.error = r.error;
-        e.error_code = r.error_code;
-        e.profile_events = r.profile_events;
-        e.round_id = r.round_id;
-        e.phase = r.phase;
-        e.phase_duration_microseconds = r.phase_duration_microseconds;
-        e.phase_metrics = r.phase_metrics;
-        /// Best-effort: SystemLog::add never blocks GC; a full queue drops the row with a warning.
-        log->add([&](ContentAddressedGarbageCollectionLogElement & element) { element = std::move(e); });
+            element = std::move(e);
+        });
     };
 }
 
@@ -581,43 +635,39 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     /// Unit tests pass a null context (no system logs); the Pool then runs without a sink.
     if (!context)
         return {};
-    const ContextWeakPtr weak_context = *context;
+    const auto context_now = context->lock();
+    if (!context_now)
+        return {};
+    const size_t max_file_list_entries = context_now->getServerSettings()[ServerSetting::cas_log_max_manifest_entries];
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    return [weak_context, disk](Cas::CasEvent ev)
+    const String srid = server_root_id;
+    ContentAddressedLog::createLogQueueEarly(*context_now);
+    auto log_enabled = []
     {
-        auto ctx = weak_context.lock();
-        if (!ctx)
-        {
-            ProfileEvents::increment(ProfileEvents::CASEventDroppedContextExpired);
+        return ContentAddressedLog::hasLogQueue();
+    };
+    auto deliver = [disk, srid, max_file_list_entries](Cas::CasEvent ev)
+    {
+        const auto queue = ContentAddressedLog::tryGetLogQueue();
+        if (!queue)
             return;
-        }
-        auto log = ctx->getContentAddressedLog();
-        if (!log)
-            return;
-        ContentAddressedLogElement e;
+        auto e = ContentAddressedLogElement::fromEvent(std::move(ev), srid, max_file_list_entries);
         const auto now = std::chrono::system_clock::now();
         e.event_time = std::chrono::system_clock::to_time_t(now);
         e.event_time_microseconds = timeInMicroseconds(now);
-        e.event_type = toString(ev.type);
-        e.disk_name = disk;
-        e.namespace_ = std::move(ev.namespace_);
-        e.ref_name = std::move(ev.ref_name);
-        e.object_kind = toString(ev.object_kind);
-        e.object_hash = std::move(ev.object_hash);
-        e.token = std::move(ev.token);
-        e.round = ev.round;
-        e.gen = ev.gen;
-        e.at_version = ev.at_version;
-        e.outcome = std::move(ev.outcome);
-        e.reason = std::move(ev.reason);
-        e.thread_id = getThreadId();
         e.query_id = CurrentThread::getQueryId();
-        e.detail = std::move(ev.detail);
-        /// Best-effort: SystemLog::add never blocks the Core; a full queue drops the row with a warning.
-        log->add([&](ContentAddressedLogElement & element) { element = std::move(e); });
+        e.thread_id = getThreadId();
+        e.thread_name = String(toString(getThreadName()));
+        e.disk_name = disk;
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
+        queue->add([&](ContentAddressedLogElement & element)
+        {
+            element = std::move(e);
+        });
     };
+    return Cas::CasEventSink(std::move(deliver), std::move(log_enabled)).withMaxFileListEntries(max_file_list_entries);
 }
 
 Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
@@ -661,48 +711,36 @@ Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
                 throwStorageNotStarted();
             gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
                 cas_store, gc_interval, fmt::format("{}::ContentAddressedGC", storage_path_full),
-                disk_name, makeGcRoundLogger());
+                disk_name, makeGcRoundLogger(), gcSchedulerGlobalContext(context, storage_path_full));
         }
         snapshot = gc_scheduler;
     }
     return snapshot->runOneRoundNow(Cas::GcRoundLogRecord::Trigger::Manual);
 }
 
-Cas::RebuildReport ContentAddressedMetadataStorage::runGcRebuildNow(bool force) const
+Cas::RebuildRequestReport ContentAddressedMetadataStorage::queueGcRebuild(bool force)
 {
     checkNotReadOnly("GC rebuild");
     if (!gc_enabled)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "Garbage collection is not enabled on this content-addressed disk");
-    /// Admin class (rev.7 spec §1): refuse on a transient / IdentityLost / Vanished pool. (`store()` below
-    /// already throws on a terminal pool, but not on the merely-transient one -- this closes that gap and
-    /// keeps the refusal uniform with the other GC entry points.) Pre-lock: only a fast-fail.
+    /// Admin class: refuse on a transient / IdentityLost / Vanished pool. Pre-lock: only a fast-fail.
     checkOpAdmitted(CasOpClass::Admin);
-    /// Serialize the whole rebuild under `gc_scheduler_mutex`, exactly as a synchronous round and FORGET's
-    /// teardown are (both hold this same mutex). Held for the rebuild's DURATION so a concurrent FORGET waits
-    /// it out (fail-closed) instead of reporting the disk decommissioned while the rebuild's one-shot
-    /// `Cas::Gc` is still issuing durable `gc/`-plane writes. `Gc::rebuildBaseline` holds only the
-    /// Pool/backend (no back-reference to this storage), so it never re-takes this mutex -- no deadlock; and
-    /// `store()` takes only the brief `pointer_mutex` (lock order gc_scheduler -> pointer), so
-    /// gcHealth/store/partAccess never block behind this rebuild.
+    /// Under `gc_scheduler_mutex`, as `gcStop` and FORGET's teardown: a request queued after either finished meets a
+    /// stopped or absent scheduler and refuses. The round itself runs on the scheduler's loop, which both stop.
     std::lock_guard round_lock(gc_scheduler_mutex);
-    /// Re-run the admission gate under the lock (mirroring the round verbs): a rebuild admitted while `Live`
-    /// but blocked here behind a FORGET refuses once the pool is `Vanished` (the later `store()` is also
-    /// fail-closed, so this is a fast-fail before minting the GC identity).
     checkOpAdmitted(CasOpClass::Admin);
-    /// Test-only seam (inert in production): fires WHILE this rebuild holds `gc_scheduler_mutex` -- the
-    /// in-flight window a concurrent FORGET must serialize behind (I-2). Lets a test hold the lock here and
-    /// observe that FORGET blocks until the rebuild releases it.
     if (gc_verb_admit_window_hook_for_test)
         gc_verb_admit_window_hook_for_test();
-    /// A one-shot Gc instance is fine here (unlike the scheduler's stable-instance requirement for
-    /// the lease's observation-window steal protocol): rebuildBaseline does its own lease
-    /// acquire/steal check internally and this command runs exactly one round.
-    const UInt128 gc_id = (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng();
-    const auto cas_store_snapshot = store();
-    Cas::Gc gc(cas_store_snapshot, gc_id, {}, {},
-        getLogger(fmt::format("CasGc({})", cas_store_snapshot->poolConfig().server_root_id)));
-    return gc.rebuildBaseline(force);
+    std::shared_ptr<Cas::CasGcScheduler> snapshot;
+    {
+        std::lock_guard ptr_lock(pointer_mutex);
+        snapshot = gc_scheduler;
+    }
+    if (!snapshot)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first");
+    return snapshot->queueRebuild(force);
 }
 
 std::optional<uint64_t> ContentAddressedMetadataStorage::freezeConnectTimeoutCapMs(
@@ -810,6 +848,7 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.background_watermark = context_available && !read_only;
     pool_config.read_only = read_only;
     pool_config.skip_access_check = skip_access_check;
+    pool_config.probe_conditional_batch_delete = Cas::conditionalBatchProbeApplies(*object_storage);
     /// The node-local write algorithm: `PoolMeta::createOrValidate` accepts it with no write once
     /// it is a member of the pool's `algos_used`; a not-yet-admitted algo is admitted via
     /// `blob_hash_allow_new` or refused (BAD_ARGUMENTS, the default).
@@ -832,6 +871,8 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.gc_round_outcome_entry_budget = gc_round_outcome_entry_budget;
     pool_config.gc_io_concurrency = gc_io_concurrency;
     pool_config.gc_bulk_delete_chunk_keys = gc_bulk_delete_chunk_keys;
+    pool_config.gc_blob_delete_initial_chunk_keys = gc_blob_delete_initial_chunk_keys;
+    pool_config.gc_blob_delete_max_keys_in_flight = gc_blob_delete_max_keys_in_flight;
     pool_config.cas_request_budget.attempt_timeout_ms = cas_attempt_timeout_ms;
     pool_config.cas_request_budget.lease_safety_margin_ms = cas_lease_safety_margin_ms;
     setCasRequestWindow(pool_config.cas_request_budget, cas_request_window_ms);
@@ -842,6 +883,9 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.mount_renew_period = mount_renew_period;
     pool_config.unsafe_remount_no_delay = cas_unsafe_remount_no_delay;
     pool_config.event_sink = makeCasEventSink();
+    /// A sink of its own: the pool's sink goes through the pool's event dispatcher, which does not outlive the pool,
+    /// and a read buffer can.
+    pool_config.blob_read_reporter = std::make_shared<Cas::BlobReadReporter>(makeCasEventSink(), Cas::Layout(pool_config.pool_prefix), disk_name);
 
     /// Built here rather than above so it carries the budget the pool was configured with. Only a
     /// WRITABLE Native mount takes the single-attempt profile for its control-plane requests: it owns
@@ -947,7 +991,7 @@ void ContentAddressedMetadataStorage::startup()
     {
         scheduler = std::make_shared<Cas::CasGcScheduler>(
             pool, gc_interval, fmt::format("{}::ContentAddressedGC", storage_path_full),
-            disk_name, makeGcRoundLogger());
+            disk_name, makeGcRoundLogger(), startup_context->getGlobalContext());
         scheduler->start();
     }
 
@@ -1048,6 +1092,11 @@ void ContentAddressedMetadataStorage::stopAndDrainForTeardown() noexcept
     guarded([&] { old_part_access.reset(); }, "CAS storage teardown: releasing part access");
     guarded([&]
     {
+        std::lock_guard sample_lock(last_fsck_mutex);
+        last_fsck.reset();
+    }, "CAS storage teardown: dropping the last scan sample");
+    guarded([&]
+    {
         if (!old_pool)
             return;
         const auto & budget = old_pool->poolConfig().cas_request_budget;
@@ -1088,6 +1137,10 @@ void ContentAddressedMetadataStorage::forgetDisk()
     /// synchronous GC round by `gc_scheduler_mutex` (a round holds the latter, so this waits it out).
     std::lock_guard lifecycle(lifecycle_mutex);
     std::lock_guard round_lock(gc_scheduler_mutex);
+    {
+        std::lock_guard sample_lock(last_fsck_mutex);
+        last_fsck.reset();
+    }
 
     Cas::PoolPtr pool;
     std::shared_ptr<Cas::CasGcScheduler> scheduler;
@@ -1136,6 +1189,17 @@ void ContentAddressedMetadataStorage::gcStop()
     /// waits it out). It does NOT consult `checkOpAdmitted` -- stopping GC works on ANY disk state, including
     /// a not-live/Vanished one (stopping the reclaimer on a sick disk is a legitimate operator action).
     std::lock_guard lifecycle(lifecycle_mutex);
+    /// Signal the stop before waiting for `gc_scheduler_mutex`: a manual round holds it while it waits for the
+    /// scheduler's round, which can be a rebuild with no time bound; the stop ends that round.
+    {
+        std::shared_ptr<Cas::CasGcScheduler> running;
+        {
+            std::lock_guard lock(pointer_mutex);
+            running = gc_scheduler;
+        }
+        if (running)
+            running->requestStop();
+    }
     std::lock_guard round_lock(gc_scheduler_mutex);
 
     /// Snapshot the scheduler under `pointer_mutex` by COPY (never `std::move`): leave it in the member.
@@ -1174,7 +1238,7 @@ void ContentAddressedMetadataStorage::gcStart()
             "Garbage collection is not enabled on this content-addressed disk");
     /// Admin class (rev.7 spec §1): refuse on a transient / `IdentityLost` / `Vanished` pool (typed 668 /
     /// [D5]) and on a null pool (`throwStorageNotStarted`). Only a `Live` pool proceeds -- the same uniform
-    /// gate every GC entry point uses (`runGarbageCollectionRoundNow` / `runGcRebuildNow`).
+    /// gate every GC entry point uses (`runGarbageCollectionRoundNow` / `queueGcRebuild`).
     checkOpAdmitted(CasOpClass::Admin);
     if (shutdown_called)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -1193,7 +1257,7 @@ void ContentAddressedMetadataStorage::gcStart()
                 throwStorageNotStarted();
             gc_scheduler = std::make_shared<Cas::CasGcScheduler>(
                 cas_store, gc_interval, fmt::format("{}::ContentAddressedGC", storage_path_full),
-                disk_name, makeGcRoundLogger());
+                disk_name, makeGcRoundLogger(), gcSchedulerGlobalContext(context, storage_path_full));
         }
         snapshot = gc_scheduler;
     }
@@ -1205,19 +1269,105 @@ void ContentAddressedMetadataStorage::gcStart()
     snapshot->start();
 }
 
-Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail) const
+Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const std::function<void()> & check_interrupted) const
 {
     /// Outermost lock (see its own doc comment): held for the WHOLE scan, so a concurrent lifecycle-control
     /// verb (FORGET / GC STOP / GC START) cannot race the disk out from under an in-flight FSCK.
     std::lock_guard lifecycle(lifecycle_mutex);
+    /// The wait for the lock above is no request, so a query killed while it waited stops here, before any I/O.
+    if (check_interrupted)
+        check_interrupted();
 
     /// FSCK scans the LIVE running pool directly (rev.8). Admin class -- refuse on a transient /
     /// IdentityLost / Vanished / null pool before touching it, exactly like the GC entry points
-    /// (`runGarbageCollectionRoundNow`/`runGcRebuildNow`). The scan is read-only and its findings are
+    /// (`runGarbageCollectionRoundNow`/`queueGcRebuild`). The scan is read-only and its findings are
     /// revalidated against a fresh authoritative read (`CasFsck`'s Dangling / missing-manifest rechecks),
     /// so concurrent writers never yield a phantom finding.
     checkOpAdmitted(CasOpClass::Admin);
-    return Cas::runFsck(*store(), detail);
+    /// Taken before the `try` and counted only after admission: a refused run never started a scan.
+    /// The last stored report is left alone.
+    const Cas::PoolPtr pool = store();
+    Cas::FsckReport report;
+    /// The first throw of the check is the stop. A failure with no throw of the check behind it is a stop only if
+    /// the query says so when asked once more, which a kill that arrived during a request does.
+    std::mutex stop_mutex;
+    std::exception_ptr stop;
+    const auto stopOfQuery = [&]() -> std::exception_ptr
+    {
+        std::lock_guard lock(stop_mutex);
+        if (!stop && check_interrupted)
+        {
+            try
+            {
+                check_interrupted();
+            }
+            catch (...)
+            {
+                stop = std::current_exception();
+            }
+        }
+        return stop;
+    };
+    Cas::ToolDeadline deadline;
+    if (check_interrupted)
+        deadline = deadline.withInterrupt([&]
+        {
+            try
+            {
+                check_interrupted();
+            }
+            catch (...)
+            {
+                std::lock_guard lock(stop_mutex);
+                if (!stop)
+                    stop = std::current_exception();
+                throw;
+            }
+        });
+    /// A scan can run for a long time; a progress line at most every 30 s shows that it is alive and where it is.
+    Stopwatch scan_watch;
+    const LoggerPtr scan_log = getLogger("ContentAddressedMetadataStorage");
+    Cas::FsckMetricsSample sample;
+    try
+    {
+        report = Cas::runFsck(
+            *pool,
+            detail,
+            Cas::makeRateLimitedFsckProgress(
+                30.0,
+                [&scan_watch] { return scan_watch.elapsedSeconds(); },
+                [scan_log](const String & line) { LOG_INFO(scan_log, "{}", line); }),
+            deadline);
+        /// A check swallowed by a catch that records a finding fires again here, so a stopped scan never publishes.
+        if (check_interrupted)
+            deadline.check("finishing");
+        /// The rate limit may drop the last progress line, so the end of the scan is logged on its own.
+        LOG_INFO(scan_log, "cas-fsck: scan finished in {:.1f} s", scan_watch.elapsedSeconds());
+        sample = Cas::makeFsckMetricsSample(report, static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+    }
+    catch (...)
+    {
+        const std::exception_ptr stopped = stopOfQuery();
+        if (!stopped)
+        {
+            ProfileEvents::increment(ProfileEvents::CASFsckRunsFailed);
+            throw;
+        }
+        /// An operator stopping a scan is not a failed scan, and the caller gets the stop, not the store error it met.
+        const String in_flight = getCurrentExceptionMessage(false);
+        const bool met_other_error = in_flight != getExceptionMessage(stopped, false);
+        LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s{}{}", scan_watch.elapsedSeconds(),
+            met_other_error ? ", the request that met the stop failed with: " : "",
+            met_other_error ? in_flight : "");
+        std::rethrow_exception(stopped);
+    }
+
+    {
+        std::lock_guard sample_lock(last_fsck_mutex);
+        last_fsck = std::move(sample);
+    }
+    return report;
 }
 
 ContentAddressedMetadataStorage::PoolAccessSnapshot ContentAddressedMetadataStorage::poolAccess() const
@@ -1246,8 +1396,8 @@ void ContentAddressedMetadataStorage::throwStorageNotStarted() const
 {
     /// No pool is published: the storage-level lifecycle is Constructing (before `startup`) or ShutDown
     /// (after `shutdown`). `pool_uuid` is empty ONLY before the first successful startup (written once at
-    /// its end, never reset by `shutdown`), so it distinguishes the two, exactly as `lifecycleSnapshot()`
-    /// reports `constructing`/`shutdown`. Immutable-after-startup, so read without `pointer_mutex`.
+    /// its end, never reset by `shutdown`), so it distinguishes the two, exactly as `diskSnapshot()`
+    /// reports `Constructing`/`Shutdown`. Immutable-after-startup, so read without `pointer_mutex`.
     const char * phase = pool_uuid.empty() ? "constructing" : "shutdown";
     throw Exception(ErrorCodes::INVALID_STATE,
         "content-addressed disk '{}' is not started (storage lifecycle: {})", disk_name, phase);
@@ -2187,7 +2337,7 @@ std::optional<ContentAddressedMetadataStorage::BlobViewPlan> ContentAddressedMet
     /// `partAccess()` then `store()` pair (each an independent `pointer_mutex` acquisition) -- see
     /// `poolAccess()`.
     const auto snap = poolAccess();
-    const auto manifest_view = snap.part_access->getView(r->refKey(), Cas::Freshness::CachedForLoad);
+    auto manifest_view = snap.part_access->getView(r->refKey(), Cas::Freshness::CachedForLoad);
     if (!manifest_view)
         return std::nullopt;
     if (const auto * entry = manifest_view->findFile(r->file))
@@ -2199,6 +2349,7 @@ std::optional<ContentAddressedMetadataStorage::BlobViewPlan> ContentAddressedMet
         plan.object = StoredObject(physicalKey(location.key), path, location.offset + location.length);
         plan.payload_offset = location.offset;
         plan.payload_end = location.offset + location.length;
+        plan.make_view = Cas::makeBlobViewFactory(manifest_view, entry, snap.pool->poolConfig().blob_read_reporter);
         return plan;
     }
     return std::nullopt;

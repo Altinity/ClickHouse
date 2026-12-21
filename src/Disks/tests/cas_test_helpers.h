@@ -16,6 +16,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPoolMetaFormat.h>
@@ -346,6 +347,17 @@ private:
     std::vector<uint64_t> values;
 };
 
+/// Whether `event` is a typed event of `type` with `status`.
+inline bool isTypedEvent(const CasEvent & event, CasLogEventType type, CasEventStatus status)
+{
+    return event.event_type == type && event.status == status;
+}
+
+inline bool isTypedEvent(const CasEvent & event, CasLogEventType type)
+{
+    return event.event_type == type;
+}
+
 /// Heap-owned event log for an `event_sink`-shaped test hook: a hook that pushed into a stack-local
 /// vector would read (or write) a dead frame if a background completion outlives the test -- a `Pool`'s
 /// own detached publish can hold `shared_from_this()` past the test function's return, and its farewell
@@ -364,6 +376,16 @@ public:
     {
         std::lock_guard lock(mutex);
         return values;
+    }
+    /// The typed events of `type`, in delivery order.
+    std::vector<CasEvent> typed(CasLogEventType type) const
+    {
+        std::lock_guard lock(mutex);
+        std::vector<CasEvent> result;
+        for (const CasEvent & event : values)
+            if (event.event_type == type)
+                result.push_back(event);
+        return result;
     }
 
 private:
@@ -2204,6 +2226,24 @@ public:
         return InMemoryBackend::remove(key, expected_value, access);
     }
 
+    /// A conditional delete has the same per-key verb for a single key and for a batch. Keep the
+    /// request boundary in the journal, and let single-key fixtures intercept their usual remove.
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, DB::Cas::TransportAccess & access) override
+    {
+        if (removals.size() <= 1)
+            return Backend::removeManyIfTokensMatch(removals, access);
+
+        std::vector<String> keys;
+        keys.reserve(removals.size());
+        for (const auto & removal : removals)
+            keys.push_back(removal.key);
+        append(JournalVerb::Remove, std::move(keys), {});
+        for (const auto & removal : removals)
+            tick(delete_counts, delete_total, removal.key);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    }
+
     /// One `removeManyWriteOnce` call is one bulk-delete request that names every key it carried; the
     /// per-key `delete_counts` grow by one for each key named, exactly as a single-key `remove` would,
     /// so `deleteCount(key)` reads the same whichever verb deleted it.
@@ -2678,7 +2718,7 @@ private:
     Rewrite rewrite;
 };
 
-/// Appends `cut_complete` to the journal when the round emits its `fold_ref_intake` row. The row is emitted
+/// Appends `cut_complete` to the journal when the round emits its `ReadRefChanges` row. The row is emitted
 /// on the round thread at the end of intake, so every request issued later, on any thread, follows the mark.
 /// The boundary orders blob `HEAD`s, deletes and writes against the cut; intake reads (a read-ahead read
 /// nobody took) can still be journalled after it. Replaces any phase sink installed on `gc`.
@@ -2686,7 +2726,7 @@ inline void markCutComplete(DB::Cas::Gc & gc, CountingBackend & backend)
 {
     gc.setPhaseSink([&backend](const DB::Cas::GcPhaseRecord & record)
     {
-        if (record.phase == "fold_ref_intake")
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             backend.mark("cut_complete");
     });
 }
@@ -2704,6 +2744,7 @@ inline const char * roundInterleavePointName(RoundInterleavePoint point)
         /// The name the generated test parameters and their gtest filters use.
         case RoundInterleavePoint::AfterNamespaceWalk: return "BetweenNamespaces";
         case RoundInterleavePoint::AfterIntake: return "AfterIntake";
+        case RoundInterleavePoint::AfterFoldSeal: return "AfterFoldSeal";
         case RoundInterleavePoint::AfterRequestsBeforeCommit: return "AfterRequestsBeforeCommit";
     }
     return "?";

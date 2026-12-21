@@ -8,7 +8,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
-#include <Common/ProfileEvents.h>
 #include <base/defines.h>
 #include "cas_test_helpers.h"
 
@@ -56,10 +55,6 @@ extern const int LIMIT_EXCEEDED;
 extern const int LOGICAL_ERROR;
 }
 
-namespace ProfileEvents
-{
-extern const Event CASGCRebuildVirginByEnumeration;
-}
 
 namespace
 {
@@ -184,6 +179,16 @@ RefHold holdOf(Backend & backend, const Layout & layout, const RootNamespace & n
     EXPECT_EQ(cov->classification, CoverageClass::Clamped) << "a held namespace is classification clamped";
     EXPECT_TRUE(cov->hold.has_value()) << "classification clamped without a hold is the forbidden shape";
     return cov->hold ? *cov->hold : RefHold{};
+}
+
+/// The typed hold rows `sink` received.
+std::vector<CasEvent> holdRows(const SharedEventLog & sink)
+{
+    std::vector<CasEvent> out;
+    for (const CasEvent & e : sink.snapshot())
+        if (e.event_type == CasLogEventType::NamespaceFoldHold)
+            out.push_back(e);
+    return out;
 }
 
 UInt128 fixtureLifeId(std::string_view key)
@@ -720,9 +725,12 @@ TEST(CASGCHoldGrammar, GapBelowWitnessNamesTheExactAbsentPosition)
     /// {1,3} never existed; {1,4} is durable AND listed, so the gap is impossible under contiguity.
     publishAt(*backend, layout, ns, RefTxnId{1, 4}, "ref_4", 4, DB::UInt128(4));
     writeCommittedCkptAt(*backend, layout, ns, RefTxnId{1, 4});
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
 
     Gc gc(store, kGc);
-    ASSERT_TRUE(gc.runRegularRound().acquired_lease);
+    const RoundReport report = gc.runRegularRound();
+    ASSERT_TRUE(report.acquired_lease);
 
     const RefHold hold = holdOf(*backend, layout, ns);
     EXPECT_EQ(hold.reason, HoldReason::GapBelowWitness);
@@ -730,6 +738,17 @@ TEST(CASGCHoldGrammar, GapBelowWitnessNamesTheExactAbsentPosition)
     EXPECT_EQ(hold.retry_count, 0u) << "the round that creates a hold has retried nothing yet";
     EXPECT_GT(hold.next_retry_round, 0u);
     EXPECT_EQ(sealedCursorOf(*backend, layout, ns), (RefTxnId{1, 2}));
+
+    const auto rows = holdRows(*sink);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Deferred);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::RefLogGap);
+    EXPECT_EQ(rows[0].namespace_, ns.string());
+    EXPECT_FALSE(rows[0].namespace_life_id.empty());
+    EXPECT_EQ(rows[0].ref_log_id, renderRefTxnId(RefTxnId{1, 3})) << "the row names the offending position";
+    EXPECT_NE(rows[0].error.find("resolved through " + renderRefTxnId(RefTxnId{1, 2})), String::npos) << rows[0].error;
+    EXPECT_EQ(rows[0].attempts, 1u);
+    EXPECT_EQ(rows[0].gc_round_number, report.round);
 }
 
 TEST(CASGCHoldGrammar, UnconsumedSealCrossingNamesTheAbsentPosition)
@@ -777,6 +796,8 @@ TEST(CASGCHoldGrammar, UndecodableBodyNamesTheRecordItCouldNotRead)
         (*op).create(layout.refLogKey(fixture::fixtureLife(ns), RefTxnId{1, 2}), "this is not a cas_ref_log object", Retry::once());
     }
     writeCommittedCkptAt(*backend, layout, ns, RefTxnId{1, 2});
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
 
     Gc gc(store, kGc);
     ASSERT_TRUE(gc.runRegularRound().acquired_lease);
@@ -784,6 +805,48 @@ TEST(CASGCHoldGrammar, UndecodableBodyNamesTheRecordItCouldNotRead)
     const RefHold hold = holdOf(*backend, layout, ns);
     EXPECT_EQ(hold.reason, HoldReason::BodyUndecodable);
     EXPECT_EQ(hold.offending_position, (RefTxnId{1, 2}));
+
+    const auto rows = holdRows(*sink);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::RefLogInvalid);
+    EXPECT_EQ(rows[0].error_code, DB::ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(rows[0].ref_log_id, renderRefTxnId(RefTxnId{1, 2}));
+}
+
+/// A round whose ref folding aborts folds nothing, yet the seal it writes keeps the holds of the parent seal:
+/// the report has to describe that seal and universe, not the counters of an intake that never ran.
+TEST(CASGCHoldGrammar, AbortedRefFoldingStillReportsTheHeldNamespaces)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/aa@cas@"};
+    fixture::admitLive(*backend, store->layout(), ns);
+
+    publishAt(*backend, layout, ns, RefTxnId{1, 1}, "ref_1", 1, DB::UInt128(1), /*birth=*/true);
+    {
+        OperationForTest op(*backend);
+        (*op).create(layout.refLogKey(fixture::fixtureLife(ns), RefTxnId{1, 2}), "this is not a cas_ref_log object", Retry::once());
+    }
+    writeCommittedCkptAt(*backend, layout, ns, RefTxnId{1, 2});
+
+    Gc gc(store, kGc);
+    const RoundReport holding = gc.runRegularRound();
+    ASSERT_TRUE(holding.acquired_lease);
+    ASSERT_EQ(holding.namespaces_held, 1u) << "positive control: the first round holds the namespace";
+
+    {
+        OperationForTest op(*backend);
+        (*op).create(layout.casRefsPrefix() + "not-a-ref-object", "x", Retry::once());
+    }
+    const RoundReport aborted = gc.runRegularRound();
+    ASSERT_TRUE(aborted.acquired_lease);
+    ASSERT_FALSE(aborted.anomalies.empty()) << "the malformed key must abort ref folding";
+    EXPECT_EQ(holdOf(*backend, layout, ns).reason, HoldReason::BodyUndecodable) << "the seal keeps the hold";
+    EXPECT_EQ(aborted.namespaces_held, 1u);
+    EXPECT_EQ(aborted.namespaces_in_frontier, 1u);
+    EXPECT_EQ(aborted.namespaces_proven, 0u);
 }
 
 /// The fold barrier is a hold too, and it is the ONE hold whose ordinary cause is benign: a writer that
@@ -1124,9 +1187,18 @@ TEST(CASGCHoldGrammar, HoldRidesARoundWhoseHintOmitsTheNamespace)
     const RootNamespace ns{"00/aa@cas@"};
     Gc gc(store, kGc);
     const RefHold first = seedHeldThenUnhinted(backend, store, ns, gc);
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
 
     ASSERT_TRUE(gc.runRegularRound().acquired_lease);
     ASSERT_GT(backend->holesServed(), 0u);
+
+    /// The carried hold's row counts this round's attempt on top of the one that created it.
+    const auto rows = holdRows(*sink);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::RefLogGap);
+    EXPECT_EQ(rows[0].ref_log_id, renderRefTxnId(first.offending_position));
+    EXPECT_EQ(rows[0].attempts, 2u);
 
     const RefHold second = holdOf(*backend, store->layout(), ns);
     EXPECT_EQ(second.reason, first.reason) << "a quiet hint must not rewrite why the namespace is held";
@@ -1262,7 +1334,7 @@ TEST(CASGCHoldGrammar, RebuildCarriesMatchingHoldAndDropsAbsentLife)
         seal.ref_lives[absent_life_id].coverage = gone;
     });
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     const auto rebuilt = newestSeal(*backend, layout);
@@ -1327,7 +1399,7 @@ TEST(CASGCHoldGrammar, RebuildStepsDownPastACrashedNewestGenerationToTheSealBelo
     headThenRemove(*backend, layout.gcStateKey());
 
     Gc gc2(store, hexToU128("0000000000000000000000000000000c"));
-    const RebuildReport rep = gc2.rebuildBaseline(/*force=*/false);
+    const RebuildReport rep = gc2.runRebuildRound(/*force=*/false, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_FALSE(rep.virgin_by_enumeration) << "a pool with a readable seal is not virgin";
     EXPECT_EQ(rep.adopted_seal_generation, older_generation)
@@ -1367,7 +1439,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWithAMissingPriorSeal)
     for (const bool force : {false, true})
     {
         SCOPED_TRACE(force ? "force" : "plain");
-        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.rebuildBaseline(force); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.runRebuildRound(force, {}, nullptr, {}); });
     }
 
     const GcState after = decodeGcState(readAt(*backend, layout.gcStateKey())->bytes);
@@ -1389,7 +1461,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWithAnUndecodablePriorSeal)
     const String seal_key = layout.foldSealKey(st.snap_generation, st.snap_attempt);
     headThenReplace(*backend, seal_key, "{\"type\":\"cas_fold_seal\",\"v\":1}\nthis is not a seal body\n");
 
-    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.rebuildBaseline(/*force=*/true); });
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc.runRebuildRound(/*force=*/true, {}, nullptr, {}); });
 }
 
 /// LOSING THE POINTER IS NOT WEAKER THAN LOSING THE SEAL. `gc/state` names the adopted seal, and it is
@@ -1429,7 +1501,7 @@ TEST(CASGCHoldGrammar, RebuildWithLostStateStillCarriesHoldsFromTheNewestSeal)
     headThenRemove(*backend, layout.gcStateKey());
 
     Gc gc2(store, hexToU128("00000000000000000000000000000009"));
-    const RebuildReport rep = gc2.rebuildBaseline(/*force=*/false);
+    const RebuildReport rep = gc2.runRebuildRound(/*force=*/false, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     const auto rebuilt = newestSeal(*backend, layout);
@@ -1463,7 +1535,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWhenTheNewestSealIsUnreadableAndTheStateIsL
     for (const bool force : {false, true})
     {
         SCOPED_TRACE(force ? "force" : "plain");
-        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.rebuildBaseline(force); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.runRebuildRound(force, {}, nullptr, {}); });
     }
 }
 
@@ -1539,7 +1611,7 @@ TEST(CASGCHoldGrammar, RebuildRefusesWhenANarrowProbeFindsASealAboveTheListingMa
     for (const bool force : {false, true})
     {
         SCOPED_TRACE(force ? "force" : "plain");
-        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.rebuildBaseline(force); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { gc2.runRebuildRound(force, {}, nullptr, {}); });
     }
     ASSERT_GT(backend->holes_served, 0u) << "the broad listing never actually lied";
 
@@ -1550,11 +1622,10 @@ TEST(CASGCHoldGrammar, RebuildRefusesWhenANarrowProbeFindsASealAboveTheListingMa
 
 /// The virgin verdict, pinned so the refusal can never grow to swallow a fresh pool — and pinned as
 /// what it actually is. It rests on THREE pieces of enumeration evidence (wide LIST empty, narrow
-/// generation-1 probe empty, no `gc/state`) and on no point read at all, so it is COUNTED: an operator
-/// reading a disaster-recovery run needs to see that the clean slate came from enumeration rather than
-/// from proof. `CASGCRebuildVirginByEnumeration` on a pool that has ever completed a round means the
-/// enumeration lied.
-TEST(CASGCHoldGrammar, RebuildProceedsOnAPoolThatNeverSealedABaselineAndCountsTheVerdict)
+/// generation-1 probe empty, no `gc/state`) and on no point read at all, so the report says so: an
+/// operator reading a disaster-recovery run needs to see that the clean slate came from enumeration
+/// rather than from proof.
+TEST(CASGCHoldGrammar, RebuildProceedsOnAPoolThatNeverSealedABaselineAndReportsTheVerdict)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
@@ -1566,12 +1637,9 @@ TEST(CASGCHoldGrammar, RebuildProceedsOnAPoolThatNeverSealedABaselineAndCountsTh
     writeCommittedCkptAt(*backend, layout, ns, RefTxnId{1, 1});
     ASSERT_FALSE(existsAt(*backend, layout.gcStateKey()));
 
-    using ProfileEvents::global_counters;
-    const auto virgin_before = global_counters[ProfileEvents::CASGCRebuildVirginByEnumeration];
-
     Gc gc(store, kGc);
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/false);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/false, {}, nullptr, {});
     EXPECT_TRUE(rep.performed) << rep.refusal;
-    EXPECT_GT(global_counters[ProfileEvents::CASGCRebuildVirginByEnumeration], virgin_before)
+    EXPECT_TRUE(rep.virgin_by_enumeration)
         << "a clean slate granted from enumeration alone must be visible to whoever reads the run";
 }
