@@ -138,6 +138,12 @@ struct BlobDeleteWave::FailedChunk
     ReportRank rank;
 };
 
+struct BlobDeleteWave::PartialDeleteResults
+{
+    std::vector<size_t> unanswered_blob_entry_positions;
+    bool has_known_answers = false;
+};
+
 struct BlobDeleteWave::ChunkRequestResult
 {
     std::vector<Removal> answers;
@@ -147,6 +153,22 @@ struct BlobDeleteWave::ChunkRequestResult
     std::exception_ptr error;
     ChunkFailure failure = ChunkFailure::Final;
     uint64_t elapsed_us = 0;
+
+    PartialDeleteResults collectUnansweredBlobEntryPositions(const std::vector<size_t> & blob_entry_positions) const
+    {
+        PartialDeleteResults result;
+        result.unanswered_blob_entry_positions.reserve(blob_entry_positions.size());
+        for (size_t blob_entry_position_in_chunk = 0;
+             blob_entry_position_in_chunk < blob_entry_positions.size();
+             ++blob_entry_position_in_chunk)
+        {
+            if (blob_entry_position_in_chunk < partial_answers.size() && partial_answers[blob_entry_position_in_chunk])
+                result.has_known_answers = true;
+            else
+                result.unanswered_blob_entry_positions.push_back(blob_entry_positions[blob_entry_position_in_chunk]);
+        }
+        return result;
+    }
 };
 
 /// The worker owns exceptional cleanup. Moving a chunk or destroying the moved-from object cannot release a slot.
@@ -424,31 +446,82 @@ void BlobDeleteWave::recordFailedRequest(
         blob_entry_states[blob_entry_position_in_wave] = BlobEntryState::Failed;
 }
 
-void BlobDeleteWave::complete(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
+void BlobDeleteWave::recordKnownDeleteOutcomes(const InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
 {
-    const auto & request_error = request_result.error;
-    std::vector<size_t> unanswered_blob_entry_positions;
-    bool partly_answered = false;
-    if (request_error)
+    if (!request_result.error)
     {
-        if (test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeUnansweredReserve, std::nullopt);
-        unanswered_blob_entry_positions.reserve(chunk.blob_entry_positions.size());
+        chassert(request_result.answers.size() == chunk.blob_entry_positions.size());
         for (size_t blob_entry_position_in_chunk = 0;
              blob_entry_position_in_chunk < chunk.blob_entry_positions.size();
              ++blob_entry_position_in_chunk)
         {
-            if (blob_entry_position_in_chunk < request_result.partial_answers.size()
-                && request_result.partial_answers[blob_entry_position_in_chunk])
-                partly_answered = true;
-            else
-            {
-                const size_t blob_entry_position_in_wave = chunk.blob_entry_positions[blob_entry_position_in_chunk];
-                unanswered_blob_entry_positions.push_back(blob_entry_position_in_wave);
-            }
+            const size_t blob_entry_position_in_wave = chunk.blob_entry_positions[blob_entry_position_in_chunk];
+            recordBlobEntryDeleteOutcome(blob_entry_position_in_wave, request_result.answers[blob_entry_position_in_chunk]);
+        }
+        return;
+    }
+
+    for (size_t blob_entry_position_in_chunk = 0;
+         blob_entry_position_in_chunk < request_result.partial_answers.size();
+         ++blob_entry_position_in_chunk)
+    {
+        if (const auto & answer = request_result.partial_answers[blob_entry_position_in_chunk])
+        {
+            const size_t blob_entry_position_in_wave = chunk.blob_entry_positions[blob_entry_position_in_chunk];
+            recordBlobEntryDeleteOutcome(blob_entry_position_in_wave, *answer);
         }
     }
-    const size_t unanswered_keys = unanswered_blob_entry_positions.size();
+}
+
+bool BlobDeleteWave::requeueOrRecordFailure(
+    InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result, PartialDeleteResults && partial_results)
+{
+    auto & unanswered_blob_entry_positions = partial_results.unanswered_blob_entry_positions;
+    if (request_result.failure == ChunkFailure::Requeue && !unanswered_blob_entry_positions.empty())
+    {
+        /// A partial answer says the store is up: only its unanswered keys go back, at the same size.
+        size_t max_keys = chunk.plan.keys;
+        if (partial_results.has_known_answers)
+            chunk.onPartlyAnswered();
+        else
+            max_keys = chunk.onFailed();
+        delete_queue.queued_keys += unanswered_blob_entry_positions.size();
+        if (test_hooks.worker_hook)
+            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
+        delete_queue.pending_batches.push_front(
+            Batch{.blob_entry_positions = std::move(unanswered_blob_entry_positions), .max_keys = max_keys, .resend = true});
+        diagnostics.recordRequeue(request_result.error);
+        return false;
+    }
+
+    if (request_result.failure == ChunkFailure::Exhausted)
+        chunk.onFailed();
+    else
+        chunk.onAbandoned();
+    /// A delete marker on another key can fail the request even when every key has an answer.
+    const size_t first_blob_entry_position = unanswered_blob_entry_positions.empty()
+        ? chunk.blob_entry_positions.front()
+        : unanswered_blob_entry_positions.front();
+    recordFailedRequest(first_blob_entry_position, unanswered_blob_entry_positions, request_result.error);
+    if (request_result.failure != ChunkFailure::StopWave)
+        return false;
+
+    delete_queue.stopped = true;
+    return true;
+}
+
+void BlobDeleteWave::complete(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
+{
+    const auto & request_error = request_result.error;
+    PartialDeleteResults partial_results;
+    if (request_error)
+    {
+        if (test_hooks.worker_hook)
+            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeUnansweredReserve, std::nullopt);
+        partial_results = request_result.collectUnansweredBlobEntryPositions(chunk.blob_entry_positions);
+    }
+    const size_t unanswered_keys = partial_results.unanswered_blob_entry_positions.size();
+    const bool has_known_answers = partial_results.has_known_answers;
 
     bool stopped_wave = false;
     size_t size_before = 0;
@@ -460,59 +533,13 @@ void BlobDeleteWave::complete(InFlightDeleteChunk & chunk, const ChunkRequestRes
         size_before = blob_chunk_size.next(limit);
         ceiling_before = blob_chunk_size.ceiling();
         const uint64_t lowerings_before = blob_chunk_size.lowerings();
-        if (!request_error)
-        {
-            chassert(request_result.answers.size() == chunk.blob_entry_positions.size());
-            for (size_t blob_entry_position_in_chunk = 0;
-                 blob_entry_position_in_chunk < chunk.blob_entry_positions.size();
-                 ++blob_entry_position_in_chunk)
-            {
-                const size_t blob_entry_position_in_wave = chunk.blob_entry_positions[blob_entry_position_in_chunk];
-                recordBlobEntryDeleteOutcome(blob_entry_position_in_wave, request_result.answers[blob_entry_position_in_chunk]);
-            }
-            chunk.onAnswered(request_result.elapsed_us, attempt_timeout_ms);
-        }
+
+        recordKnownDeleteOutcomes(chunk, request_result);
+        if (request_error)
+            stopped_wave = requeueOrRecordFailure(chunk, request_result, std::move(partial_results));
         else
-        {
-            for (size_t blob_entry_position_in_chunk = 0;
-                 blob_entry_position_in_chunk < request_result.partial_answers.size();
-                 ++blob_entry_position_in_chunk)
-            {
-                if (const auto & answer = request_result.partial_answers[blob_entry_position_in_chunk])
-                {
-                    const size_t blob_entry_position_in_wave = chunk.blob_entry_positions[blob_entry_position_in_chunk];
-                    recordBlobEntryDeleteOutcome(blob_entry_position_in_wave, *answer);
-                }
-            }
-            if (request_result.failure == ChunkFailure::Requeue && !unanswered_blob_entry_positions.empty())
-            {
-                /// A partial answer says the store is up: only its unanswered keys go back, at the same size.
-                size_t max_keys = chunk.plan.keys;
-                if (partly_answered)
-                    chunk.onPartlyAnswered();
-                else
-                    max_keys = chunk.onFailed();
-                delete_queue.queued_keys += unanswered_blob_entry_positions.size();
-                if (test_hooks.worker_hook)
-                    test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
-                delete_queue.pending_batches.push_front(
-                    Batch{.blob_entry_positions = std::move(unanswered_blob_entry_positions), .max_keys = max_keys, .resend = true});
-                diagnostics.recordRequeue(request_error);
-            }
-            else
-            {
-                if (request_result.failure == ChunkFailure::Exhausted)
-                    chunk.onFailed();
-                else
-                    chunk.onAbandoned();
-                const size_t first_blob_entry_position = unanswered_blob_entry_positions.empty()
-                    ? chunk.blob_entry_positions.front()
-                    : unanswered_blob_entry_positions.front();
-                recordFailedRequest(first_blob_entry_position, unanswered_blob_entry_positions, request_error);
-                if (request_result.failure == ChunkFailure::StopWave)
-                    delete_queue.stopped = stopped_wave = true;
-            }
-        }
+            chunk.onAnswered(request_result.elapsed_us, attempt_timeout_ms);
+
         attempt_stats.attempts_no_response += request_result.stats.attempts_no_response;
         attempt_stats.keys_resent += request_result.stats.keys_resent;
         attempt_stats.throttle_answers += request_result.stats.throttle_answers;
@@ -520,7 +547,7 @@ void BlobDeleteWave::complete(InFlightDeleteChunk & chunk, const ChunkRequestRes
         ceiling_after = blob_chunk_size.ceiling();
         if (blob_chunk_size.lowerings() != lowerings_before)
             diagnostics.recordCeilingLowering(
-                chunk.plan, request_result, partly_answered, unanswered_keys, ceiling_after, blob_chunk_size.ceilingHold());
+                chunk.plan, request_result, has_known_answers, unanswered_keys, ceiling_after, blob_chunk_size.ceilingHold());
         if (test_hooks.blob_chunk_hook)
             test_hooks.blob_chunk_hook(chunk.plan, true);
         --delete_queue.in_flight;

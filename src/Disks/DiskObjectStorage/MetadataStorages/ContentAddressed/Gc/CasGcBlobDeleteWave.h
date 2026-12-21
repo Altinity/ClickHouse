@@ -101,6 +101,7 @@ private:
         Failed,
     };
 
+    struct PartialDeleteResults;
     struct ChunkRequestResult;
 
     struct WaveDiagnostics
@@ -144,6 +145,12 @@ private:
     InFlightDeleteChunk takeNextChunk() TSA_REQUIRES(blob_chunk_mutex);
     ChunkRequestResult send(const InFlightDeleteChunk & chunk, CasOperation & job_op);
     void complete(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result);
+    void recordKnownDeleteOutcomes(const InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
+        TSA_REQUIRES(blob_chunk_mutex);
+    /// Returns true only when this request calls for stopping the wave.
+    bool requeueOrRecordFailure(
+        InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result, PartialDeleteResults && partial_results)
+        TSA_REQUIRES(blob_chunk_mutex);
     void recordBlobEntryDeleteOutcome(size_t blob_entry_position_in_wave, Removal delete_outcome) TSA_REQUIRES(blob_chunk_mutex);
     void recordFailedRequest(
         size_t first_blob_entry_position, const std::vector<size_t> & unanswered_blob_entry_positions, const std::exception_ptr & error)
