@@ -49,12 +49,14 @@ QUERY_ID="${CLICKHOUSE_DATABASE}_pr_join_s3_$RANDOM"
 $CLICKHOUSE_CLIENT --query_id "$QUERY_ID" -q "SELECT count(), sum(dim.v) ${QUERY_BODY} SETTINGS ${PR_SETTINGS}"
 
 # The query can still return the right result when the initiator finishes before a failing replica
-# reports back, so also check the secondary queries.
+# reports back, so also check the secondary queries. Ignore `NETWORK_ERROR` (210): a replica can
+# hit a broken connection after the initiator has already finished and closed the socket.
 echo "-- failed secondary queries"
 $CLICKHOUSE_CLIENT -q "SYSTEM FLUSH LOGS query_log"
 $CLICKHOUSE_CLIENT -q "
     SELECT count()
     FROM system.query_log
-    WHERE event_date >= yesterday() AND initial_query_id = '${QUERY_ID}' AND NOT is_initial_query AND exception_code != 0"
+    WHERE event_date >= yesterday() AND initial_query_id = '${QUERY_ID}' AND NOT is_initial_query
+        AND exception_code != 0 AND exception_code != 210"
 
 $CLICKHOUSE_CLIENT -q "DROP TABLE mt_fact"
