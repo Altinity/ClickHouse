@@ -599,12 +599,16 @@ TEST(IcebergSchemaProcessor, AnnotationMustDescribeTheFieldType)
     processor.addIcebergTableSchema(schema, context, {{1, {"SimpleAggregateFunction(max, UInt32)"}}});
     EXPECT_EQ(processor.getClickHouseTableSchemaById(0)->front().type->getName(), "SimpleAggregateFunction(max, UInt32)");
 
+    /// A state can't be inside `Nullable`, so an optional field still reads as the state.
+    processor.addIcebergTableSchema(
+        parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"u","required":false,"type":"binary"}]})json"),
+        context,
+        {{1, {"AggregateFunction(uniq, UInt64)"}}});
+    EXPECT_EQ(processor.getClickHouseTableSchemaById(1)->front().type->getName(), "AggregateFunction(uniq, UInt64)");
+
     /// An annotation recorded for the schema itself must describe its field.
     expectAnnotatedSchemaRejected(schema, {{1, {"AggregateFunction(uniq, UInt64)"}}});
     expectAnnotatedSchemaRejected(schema, {{1, {"SimpleAggregateFunction(max, Int32)"}}});
-    expectAnnotatedSchemaRejected(
-        parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"u","required":false,"type":"binary"}]})json"),
-        {{1, {"AggregateFunction(uniq, UInt64)"}}});
 }
 
 #if USE_AVRO

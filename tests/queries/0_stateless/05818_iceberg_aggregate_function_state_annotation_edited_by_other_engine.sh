@@ -13,7 +13,7 @@ TABLE="t_${CLICKHOUSE_DATABASE}_${RANDOM}_edited"
 
 cleanup()
 {
-    for suffix in partition rollback tuple nested; do
+    for suffix in partition rollback tuple nested state; do
         ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS ${TABLE}_${suffix}"
         rm -rf "${USER_FILES_PATH}/${TABLE}_${suffix}/"
     done
@@ -114,3 +114,32 @@ ${CLIENT} --query "DESCRIBE TABLE ${TABLE}_nested" | cut -f1,2
 ${CLIENT} --query "SELECT uniqMerge(e.x) FROM ${TABLE}_nested ARRAY JOIN a AS e"
 ${CLIENT} --query "SELECT uniqMerge(m['k'].x) FROM ${TABLE}_nested"
 ${CLIENT} --query "SELECT uniqMerge(t.n.x) FROM ${TABLE}_nested"
+
+echo "-- annotated states made optional"
+# The same for states themselves, which can't be inside `Nullable`, at the top level and nested.
+TABLE_PATH="${USER_FILES_PATH}/${TABLE}_state/"
+${CLIENT} --query "
+    CREATE TABLE ${TABLE}_state (
+        u AggregateFunction(uniq, UInt64),
+        t Tuple(x AggregateFunction(uniq, UInt64)),
+        a Array(AggregateFunction(uniq, UInt64)),
+        m Map(String, AggregateFunction(uniq, UInt64)))
+    ENGINE = IcebergLocal('${TABLE_PATH}')
+    SETTINGS ${SETTING} = 1"
+${CLIENT} --query "
+    INSERT INTO ${TABLE}_state
+    SELECT uniqState(toUInt64(number)), tuple(uniqState(toUInt64(number))), [uniqState(toUInt64(number))], map('k', uniqState(toUInt64(number)))
+    FROM numbers(5)"
+edit_metadata "${TABLE_PATH}" "
+schema = copy.deepcopy(next(s for s in metadata['schemas'] if s['schema-id'] == metadata['current-schema-id']))
+schema['schema-id'] = 1
+fields = {field['name']: field for field in schema['fields']}
+fields['u']['required'] = False
+fields['t']['type']['fields'][0]['required'] = False
+fields['a']['type']['element-required'] = False
+fields['m']['type']['value-required'] = False
+metadata['schemas'].append(schema)
+metadata['current-schema-id'] = 1"
+${CLIENT} --query "DESCRIBE TABLE ${TABLE}_state" | cut -f1,2
+${CLIENT} --query "SELECT uniqMerge(u), uniqMerge(t.x), uniqMerge(m['k']) FROM ${TABLE}_state"
+${CLIENT} --query "SELECT uniqMerge(e) FROM ${TABLE}_state ARRAY JOIN a AS e"

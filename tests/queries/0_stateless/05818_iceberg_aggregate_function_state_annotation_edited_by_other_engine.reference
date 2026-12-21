@@ -17,3 +17,10 @@ t	Tuple(\n    n Tuple(\n        x AggregateFunction(uniq, UInt64)))
 5
 5
 5
+-- annotated states made optional
+u	AggregateFunction(uniq, UInt64)
+t	Tuple(\n    x AggregateFunction(uniq, UInt64))
+a	Array(AggregateFunction(uniq, UInt64))
+m	Map(String, AggregateFunction(uniq, UInt64))
+5	5	5
+5
