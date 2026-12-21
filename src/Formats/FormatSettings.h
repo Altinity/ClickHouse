@@ -389,6 +389,8 @@ struct FormatSettings
         bool page_filter_push_down = true;
         bool use_offset_index = true;
         bool use_constant_column_optimization = true;
+        UInt64 read_alignment_bytes = 0;
+        UInt64 read_alignment_min_bytes = 1048576;
 
         bool enable_json_parsing = true;
         bool preserve_order = false;
