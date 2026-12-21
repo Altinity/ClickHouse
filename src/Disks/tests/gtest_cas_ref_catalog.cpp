@@ -39,7 +39,6 @@ using DB::Cas::tests::deleteCompletedRemovingForTest;
 
 namespace ProfileEvents
 {
-    extern const Event CASGCUnmatchedAdoptedParentLives;
     extern const Event CASGCStuckRemovals;
 }
 
@@ -54,7 +53,7 @@ public:
     using FoldSignature = decltype(&Gc::fold);
     using ExpectedFoldSignature = Gc::FoldResult (Gc::*)(
         GcState &, std::optional<Etag> &, RoundReport &, uint64_t, const RefPlan &, UniversePolicy,
-        GcRoundWorkBudget &, bool);
+        GcRoundWorkBudget &, bool, const GcEventRound &);
     using BuilderSignature = decltype(&buildRefWalkPlan);
     using ExpectedBuilderSignature = RefPlan (*)(RoundInput &&);
 
@@ -2390,13 +2389,8 @@ TEST(CASGCRefWalkPlan, UnmatchedAdoptedParentLifeIsObservedWithoutEnteringThePla
     scan.parent_ref_lives.emplace(unmatched_life, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{9, 9}}});
 
-    const uint64_t events_before =
-        ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedAdoptedParentLives];
     const RefPlan plan = tests::buildRefWalkPlanForTest(scan, cut);
 
-    EXPECT_EQ(
-        ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedAdoptedParentLives] - events_before,
-        1u);
     EXPECT_EQ(plan.droppedParentRows(), 1u);
     EXPECT_EQ(plan.size(), 1u);
     EXPECT_TRUE(plan.contains(current_life));
@@ -2451,10 +2445,8 @@ TEST(CASGCRefPlan, RoundInputOwnsObservationsAndSuccessorStateCannotChangePlan)
 
 namespace ProfileEvents
 {
-    extern const Event CASHotKeyReadStarts;
-    extern const Event CASHotKeyCacheVerdictsReread;
-    extern const Event CASRequestConflictPause;
     extern const Event CASRequestReissue;
+    extern const Event CASRefCatalogConflictPause;
 }
 
 namespace
@@ -2510,10 +2502,8 @@ TEST(CASRefCatalog, AStaleHintNeverProducesAFalseEntryChanged)
     const CatalogEntry observed = CasRefCatalog::read(other, layout).catalog.entries.at(0);
     ASSERT_EQ(observed.state, NsState::Live);
     const uint64_t reads_before = f.backend->getCount(layout.refCatalogKey());
-    const uint64_t rereads_before = eventCount(ProfileEvents::CASHotKeyCacheVerdictsReread);
     EXPECT_EQ(CasRefCatalog::beginRemoving(pool_op, layout, observed, 7), CasRefCatalog::BeginRemovingOutcome::Transitioned);
     EXPECT_EQ(f.backend->getCount(layout.refCatalogKey()) - reads_before, 1u) << "one lane read";
-    EXPECT_EQ(eventCount(ProfileEvents::CASHotKeyCacheVerdictsReread) - rereads_before, 1u);
     EXPECT_EQ(CasRefCatalog::read(other, layout).catalog.entries.at(0).state, NsState::Removing);
 }
 
@@ -2611,21 +2601,19 @@ TEST(CASRefCatalog, ATrueRefusalCreateNamespaceStep1SeesASuperseder)
     const CreatorFence other_creator{.server_root_id = "other", .writer_epoch = 1, .fence_generation = 1};
     CatalogEntry other_creating = entryInState("a", NsState::Creating, 5);
     other_creating.creator = other_creator;
+    /// The hook's admission shares the pool's backend, so its requests are marked off as a rival's.
     CasRefCatalog::setCreateNamespaceStep1PreReadHookForTest([&]
     {
+        f.backend->mark("rival{");
         CasRefCatalog::casAdmitEntry(other, layout, 1, other_creating);
+        f.backend->mark("}rival");
     });
 
-    /// The hook's own admission is a real write on the SAME shared backend the pool uses, so a raw
-    /// backend read/write count taken across this call would count the rival's own IO alongside the
-    /// lane's -- `CASHotKeyCacheVerdictsReread` does not: it increments only when a CACHED hint's
-    /// verdict is dropped and re-decided, which the rival's cache-less admission (its own private,
-    /// budget-0 `CasHotKeys`) never does, so it isolates the lane's own contribution cleanly.
-    const uint64_t rereads_before = eventCount(ProfileEvents::CASHotKeyCacheVerdictsReread);
+    f.backend->clearJournal();
     EXPECT_EQ(CasRefCatalog::createNamespace(pool_op, layout, 1, RootNamespace{"a"}, creator),
               CasRefCatalog::NamespaceCreationOutcome::Superseded);
-    EXPECT_EQ(eventCount(ProfileEvents::CASHotKeyCacheVerdictsReread) - rereads_before, 1u)
-        << "one lane read: the cached hint's verdict was dropped and redecided on a fresh read";
+    EXPECT_EQ(DB::Cas::tests::renderOwnRequests(*f.backend, layout.refCatalogKey()), "RR")
+        << "the pre-check read plus one lane read: the cached hint's verdict was dropped and redecided on a fresh read";
 
     /// No write of ours landed: the row for "a" is exactly what the rival left it as.
     const CasRefCatalog::Snapshot snap_after = CasRefCatalog::read(other, layout);
@@ -2652,7 +2640,6 @@ public:
 
         bodies.push_back(bytes);
         attempt_numbers.push_back(access.attemptNo());
-        lane_reads_at_write.push_back(eventCount(ProfileEvents::CASHotKeyReadStarts));
         if (on_write)
             on_write();
 
@@ -2696,8 +2683,6 @@ public:
     std::function<void()> after_read;
     std::vector<String> bodies;
     std::vector<size_t> attempt_numbers;
-    /// `CASHotKeyReadStarts` as seen by each conditional catalog write, taken before the write is sent.
-    std::vector<uint64_t> lane_reads_at_write;
 };
 
 namespace
@@ -2787,15 +2772,22 @@ TEST(CASRefCatalog, CreateNamespaceStep1RetryAfterALostResponseMintsAFreshIncarn
 {
     Step1Fixture t;
     t.backend->failNextWriteWith(t.backend->catalog_key, lostResponse());
+    t.backend->clearJournal();
 
     ASSERT_EQ(t.createA(), CasRefCatalog::NamespaceCreationOutcome::Live);
     t.expectDistinctIncarnationsAndTheLastOneLive();
-    ASSERT_GE(t.backend->lane_reads_at_write.size(), 2u);
-    EXPECT_GT(t.backend->lane_reads_at_write[1], t.backend->lane_reads_at_write[0])
-        << "the second decision must start from a fresh read, not from the cached catalog";
     ASSERT_GE(t.backend->attempt_numbers.size(), 2u);
     EXPECT_EQ(t.backend->attempt_numbers[0], 1u);
     EXPECT_EQ(t.backend->attempt_numbers[1], 2u);
+
+    /// Two reads between the first and the second write: the engine's settle read, and the fresh read the
+    /// second decision starts from. A retry from the cached catalog would leave only the settle read.
+    const String requests = DB::Cas::tests::renderOwnRequests(*t.backend, t.backend->catalog_key);
+    const size_t first_write = requests.find('W');
+    ASSERT_NE(first_write, String::npos) << requests;
+    const size_t second_write = requests.find('W', first_write + 1);
+    ASSERT_NE(second_write, String::npos) << requests;
+    EXPECT_GE(std::count(requests.begin() + first_write, requests.begin() + second_write, 'R'), 2) << requests;
 }
 
 /// A lost response of a write that DID apply is settled by the engine's read as our own commit: no
@@ -3362,7 +3354,6 @@ TEST(CASRefCatalog, TheCatalogLoopPacesAConflictByWhetherItSettledAFault)
         ++moved;
         inside = false;
     });
-    const auto pauses_before = eventCount(ProfileEvents::CASRequestConflictPause);
     CasRefCatalog::casUpdate(pool_op, layout, [](const RefCatalog & cur)
     {
         RefCatalog next = cur;
@@ -3375,7 +3366,6 @@ TEST(CASRefCatalog, TheCatalogLoopPacesAConflictByWhetherItSettledAFault)
     ASSERT_EQ(f.clock.sleeps.size(), static_cast<size_t>(K - 2));
     for (size_t i = 0; i < f.clock.sleeps.size(); ++i)
         EXPECT_TRUE(DB::Cas::tests::isConflictPause(f.clock.sleeps[i], static_cast<uint32_t>(i + 2)));
-    EXPECT_EQ(eventCount(ProfileEvents::CASRequestConflictPause) - pauses_before, 0u) << "the lane's caller pauses itself; the engine's counter is for its own loops";
 
     /// K2 conflicts that each settled a fault: the fault schedule, on the loop's own count of them.
     f.clock.sleeps.clear();
@@ -3396,6 +3386,55 @@ TEST(CASRefCatalog, TheCatalogLoopPacesAConflictByWhetherItSettledAFault)
     EXPECT_GT(outside_clean, 0u) << "a fault paced by the clean schedule";
 }
 
+TEST(CASRefCatalog, TheCatalogLoopCountsItsPausesByKind)
+{
+    PoolAndExternal f(std::make_shared<CountingBackend>());
+    const Layout layout("p");
+    CasOperation pool_op = f.pool.admit();
+    CasRefCatalog::initializeEmptyForNewPool(pool_op, layout);
+    CasRefCatalog::casAdmitEntry(pool_op, layout, 1, liveEntry("a", 1));
+    CasOperation other = f.external.admit();
+    const String key = layout.refCatalogKey();
+
+    constexpr int K = 3;
+    constexpr int K2 = 8;
+    int moved = 0;
+    int limit = K;
+    bool inside = false;
+    bool ambiguous = false;
+    String prefix = "x";
+    uint64_t incarnation_base = 10;
+    f.backend->onBeforeWrite(key, [&]
+    {
+        if (inside || moved >= limit)
+            return;
+        inside = true;
+        CasRefCatalog::casAdmitEntry(other, layout, 1, liveEntry(prefix + std::to_string(moved), incarnation_base + moved));
+        if (ambiguous)
+            f.backend->injectAmbiguousWrite(key);
+        ++moved;
+        inside = false;
+    });
+    auto identity = [](const RefCatalog & cur) { return cur; };
+
+    /// Clean races: only the pauses of positive length are counted; the first clean loss is retried at once.
+    uint64_t clean_before = eventCount(ProfileEvents::CASRefCatalogConflictPause);
+    CasRefCatalog::casUpdate(pool_op, layout, identity);
+    ASSERT_EQ(f.clock.sleeps.size(), static_cast<size_t>(K - 2));
+    EXPECT_EQ(eventCount(ProfileEvents::CASRefCatalogConflictPause) - clean_before, 1u);
+
+    /// Races that each settle a fault: one fault pause per race, and no conflict pause.
+    f.clock.sleeps.clear();
+    moved = 0;
+    limit = K2;
+    ambiguous = true;
+    prefix = "y";
+    incarnation_base = 20;
+    clean_before = eventCount(ProfileEvents::CASRefCatalogConflictPause);
+    CasRefCatalog::casUpdate(pool_op, layout, identity);
+    ASSERT_EQ(f.clock.sleeps.size(), static_cast<size_t>(K2));
+    EXPECT_EQ(eventCount(ProfileEvents::CASRefCatalogConflictPause) - clean_before, 0u);
+}
 namespace
 {
 

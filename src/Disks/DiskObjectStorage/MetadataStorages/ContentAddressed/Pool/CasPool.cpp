@@ -15,6 +15,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
 #include <Common/Stopwatch.h>
@@ -34,6 +35,7 @@ namespace ErrorCodes
 {
     extern const int NOT_IMPLEMENTED;
     extern const int ABORTED;
+    extern const int CAS_OWNERSHIP_CONFLICT;
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
     extern const int FILE_DOESNT_EXIST;
@@ -47,29 +49,19 @@ namespace ErrorCodes
 namespace ProfileEvents
 {
     extern const Event CASPartFolderManifestGets;
-    extern const Event CASRemountAttempts;
     extern const Event CASRelinkConfirmRefusedSlotMoved;
     extern const Event CASRelinkConfirmRefusedSlotUnreadable;
-    extern const Event CASRemountSucceeded;
-    extern const Event CASRemountFailed;
+    extern const Event CASMountRemountsFailed;
     extern const Event CASRemountHeldTransient;
     extern const Event CASRefBatchFlushes;
     extern const Event CASRefBatchedMutations;
-    extern const Event CASRefBatchScopeCuts;
     extern const Event CASRefQueueWaitMicroseconds;
-    extern const Event CASRefRecoveryRestarts;
     extern const Event CASRefRecoveryRetries;
     extern const Event CASRefAppendWedged;
     extern const Event CASRefAppendUnwedged;
-    extern const Event CASRefAppendDefiniteFailure;
-    extern const Event CASRefSweepDeferred;
-    extern const Event CASRefSweepRearmed;
-    extern const Event CASRefStalePrecommitsReclaimed;
     extern const Event CASRefTableEvictions;
     extern const Event CASRefSnapshotPutBytes;
-    extern const Event CASRefSnapshotTailLogs;
     extern const Event CASRefSnapshotPublishDispatched;
-    extern const Event CASRefSnapshotPublishBackoff;
 }
 
 namespace DB::Cas
@@ -357,6 +349,33 @@ void Pool::armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t de
     mount_runtime.armMountFence(server_uuid, writer_epoch, deadline_boot_ms);
 }
 
+namespace
+{
+
+enum class WritesPausedCause : uint8_t
+{
+    LeaseLost,
+    LeaseTooShort,
+    FenceLost,
+};
+
+/// The detail of a disk whose writes are paused but whose pool is not terminal: the cause and what clears it.
+String writesPausedDetail(WritesPausedCause cause)
+{
+    switch (cause)
+    {
+        case WritesPausedCause::LeaseLost:
+            return "the mount lease was lost and the server is remounting; writes resume when the remount succeeds";
+        case WritesPausedCause::LeaseTooShort:
+            return "the remaining mount lease is too short for a write; writes resume when a renewal restores it";
+        case WritesPausedCause::FenceLost:
+            return "the mount fence is lost while the pool is still published, as during a forget; writes are refused";
+    }
+    return {};
+}
+
+}
+
 String Pool::lifecycleReasonDetail(PoolLifecycle lc) const
 {
     /// The per-reason detail (spec §1) — named once here so the typed error and the introspection
@@ -364,8 +383,9 @@ String Pool::lifecycleReasonDetail(PoolLifecycle lc) const
     switch (lc)
     {
         case PoolLifecycle::Live:
-        case PoolLifecycle::TransientNotLive:
             return {};
+        case PoolLifecycle::TransientNotLive:
+            return writesPausedDetail(WritesPausedCause::LeaseLost);
         case PoolLifecycle::IdentityLost:
             return "identity lost — the pool sentinels are absent, or the owner moved to another life; access fails "
                    "loud. Recover by restart or SYSTEM CAS FORGET (a matching-sentinel restore does not auto-revive it).";
@@ -413,15 +433,39 @@ Pool::LifecycleSnapshot Pool::lifecycleSnapshot() const
     snap.since = mount_runtime.lifecycleSinceWallS();
     if (snap.lifecycle == PoolLifecycle::Live)
     {
+        mount_runtime.countWritePause();
+        if (mount_runtime.mountFenceLost())
+        {
+            snap.writes_paused = true;
+            snap.detail = writesPausedDetail(WritesPausedCause::FenceLost);
+        }
         if (const std::optional<uint64_t> paused_at = mount_runtime.writesPausedSinceBootMs())
         {
             snap.writes_paused = true;
+            snap.detail = writesPausedDetail(WritesPausedCause::LeaseTooShort);
             const uint64_t now_ms = mount_runtime.bootMsNow();
             const uint64_t ago_s = (now_ms > *paused_at ? now_ms - *paused_at : 0) / 1000;
             snap.since = ::time(nullptr) - static_cast<time_t>(ago_s);
         }
     }
     return snap;
+}
+
+Pool::LocalState Pool::localState()
+{
+    LocalState state;
+    state.lifecycle = lifecycleSnapshot();
+    if (!config.read_only)
+    {
+        if (const uint64_t epoch = mount_runtime.liveWriterEpoch())
+            state.writer_epoch = epoch;
+        if (state.lifecycle.lifecycle == PoolLifecycle::Live || state.lifecycle.lifecycle == PoolLifecycle::TransientNotLive)
+            state.write_admission_remaining_ms = mount_runtime.writeAdmissionRemainingMs();
+    }
+    state.renewal_driver_state = mount_runtime.renewalDriverState();
+    state.renewal_progress = mount_runtime.renewalProgress();
+    state.wedged_namespaces = wedgedRefLaneCount();
+    return state;
 }
 
 void requireGeneration4Pool(const PoolMeta & meta, Dialect backend_dialect, PoolOpenPurpose purpose)
@@ -444,6 +488,19 @@ void requireGeneration4Pool(const PoolMeta & meta, Dialect backend_dialect, Pool
             dialectWord(*meta.token_dialect), dialectWord(backend_dialect));
 }
 
+namespace
+{
+
+/// A backend that already counts its requests is not wrapped again; a second layer would count each request twice.
+BackendPtr instrumented(BackendPtr backend, const String & pool_prefix)
+{
+    if (std::dynamic_pointer_cast<InstrumentedBackend>(backend))
+        return backend;
+    return std::make_shared<InstrumentedBackend>(std::move(backend), pool_prefix);
+}
+
+}
+
 PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
 {
     if (config.read_only)
@@ -451,10 +508,9 @@ PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
     else
         validateWritableMountTiming(config);
 
-    /// Wrap the pool backend once, transparently, so EVERY CA S3 op — probe, pool-meta,
-    /// writer, GC, watermark — flows through the per-namespace/op ProfileEvents chokepoint. The
-    /// decorator only delegates and counts; it changes no behavior (read-only opens stay write-free).
-    backend = std::make_shared<InstrumentedBackend>(std::move(backend), config.pool_prefix);
+    /// Wrap the pool backend once, so every CA store call — probe, pool-meta, writer, GC, watermark — is
+    /// counted. The decorator only delegates and counts; it changes no behavior (read-only opens stay write-free).
+    backend = instrumented(std::move(backend), config.pool_prefix);
 
     /// FAIL-CLOSED: the capability probe throws NOT_IMPLEMENTED on any failed check, and
     /// PoolMeta::createOrValidate is pool-authoritative — the config constants apply only at creation.
@@ -665,7 +721,7 @@ PoolPtr Pool::openForMigration(BackendPtr backend, PoolConfig config)
     validateCasRequestWindow(config.cas_request_budget);
     config.read_only = true;
     config.background_watermark = false;
-    backend = std::make_shared<InstrumentedBackend>(std::move(backend), config.pool_prefix);
+    backend = instrumented(std::move(backend), config.pool_prefix);
 
     const Layout layout(config.pool_prefix);
     CasRequests bootstrap_requests(
@@ -764,7 +820,7 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
     CasOperation owner_op = store->gc_requests.admit();
     const uint64_t owner_life = claimOwnerOrThrow(
         owner_op, store->pool_layout, srid, our_uuid, observe_catalog, claim_retired_policy,
-        [s = store.get()](CasEvent e) { s->emitEvent(std::move(e)); });
+        store->mountEventSink());
     store->recorded_owner_life = owner_life;
 
     const auto now_ms = []() -> uint64_t
@@ -818,9 +874,9 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
     /// Mount-slot writer audit (the "foreign writer" instrument): route every mount-slot
     /// write/conflict event through the Pool's own sink. The factory installs the configured sink
     /// before this mount protocol starts, including before either runtime worker can emit.
-    /// `s` outlives the lambda: the runtime-owned renewer and workers are stopped before `Pool`
-    /// destruction reaches the event dispatcher.
-    const auto emit_mount_event = [s = store.get()](CasEvent e) { s->emitEvent(std::move(e)); };
+    /// The sink is falsy while no event can be delivered. It points at the `Pool`: the runtime-owned
+    /// renewer and workers that use it stop before `Pool` destruction reaches the event dispatcher.
+    const CasEventSink emit_mount_event = store->mountEventSink();
 
     Pool * raw = store.get();
 
@@ -915,7 +971,7 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
             {
                 /// No FORCE variant, no wait-and-observe: the decommission gate treats any live-looking
                 /// or foreign-owner lease as an immediate refusal, and names the terminal states it
-                /// accepts, because `expired` in system.cas_mounts is wall-clock arithmetic this claim
+                /// accepts, because `Expired` in system.cas_pool_members is wall-clock arithmetic this claim
                 /// never trusts. A raced write that observed nobody has no holder to describe.
                 const String holder = claim.body
                     ? fmt::format("mount lease held by uuid={} epoch={} pid={} hostname={} (expires_at_ms={})",
@@ -925,12 +981,12 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
                              "so the holder is unknown to this server");
                 throw Exception(ErrorCodes::ABORTED,
                     "CAS decommission '{}': pool member is alive or contended — {}. Refusing; there is no FORCE "
-                    "variant. A member can be removed only once its mount slot is terminal in system.cas_mounts "
-                    "(server_root_id = '{}'): state = 'terminated' (the server stopped cleanly) or state = 'fenced' "
-                    "(GC fenced its lease). A hard-killed member shows state = 'expired' first and is not removable "
+                    "variant. A member can be removed only once its mount slot is terminal in system.cas_pool_members "
+                    "(server_root_id = '{}'): state = 'Terminated' (the server stopped cleanly) or state = 'Fenced' "
+                    "(its lease was durably revoked). A hard-killed member shows state = 'Expired' first and is not removable "
                     "yet. The disk's GC leader fences it at the start of a GC round, once it has seen the lease unchanged "
                     "for about one cas_mount_lease_ttl_ms plus one cas_mount_renew_period_ms, so the wait can be one "
-                    "GC round longer. SYSTEM CAS GC RUN on the leader (is_leader = 1 in system.cas_mounts) can "
+                    "GC round longer. SYSTEM CAS GC RUN on the leader (is_leader = 1 in system.cas_gc) can "
                     "trigger the fence, but the run that fences must come at least that long after the first run "
                     "that saw the lease. "
                     "Then rerun this command.",
@@ -1081,7 +1137,7 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
 
 PoolPtr Pool::openForDecommission(BackendPtr backend, PoolConfig config, const String & victim_srid)
 {
-    backend = std::make_shared<InstrumentedBackend>(std::move(backend), config.pool_prefix);
+    backend = instrumented(std::move(backend), config.pool_prefix);
     validateServerRootId(victim_srid);
 
     config.server_root_id = victim_srid;
@@ -1364,8 +1420,8 @@ void Pool::forgetDisk(const std::function<void()> & stop_and_join_gc, const Stri
     mount_runtime.publishVanishedIntent();
 
     /// (2) Trip the local fence — the deliberate decommission act (allowed on a live disk). No durable-
-    /// effect write admits past this point (the fence-generation gate), and a live pool moves to
-    /// `TransientNotLive`, so store-class access already fails loud during the teardown window below.
+    /// effect write admits past this point (the fence-generation gate). The lifecycle does not move: with the
+    /// intent published, `tripMountLost` skips `noteLeaseLost`, so the pool stays `Live` until `enterVanished`.
     mount_runtime.tripMountLost();
 
     /// (3+4) Stop the GC scheduler (clears its leadership and JOINS its worker + heartbeat threads) BEFORE
@@ -1443,12 +1499,16 @@ uint64_t Pool::peekNextBuildSeq()
 bool Pool::tryRemountOnce()
 {
     const uint64_t attempt_no = remount_attempt_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    ProfileEvents::increment(ProfileEvents::CASRemountAttempts);
     const String & srid = config.server_root_id;
     std::string_view step = "entry";
     bool succeeded = false;
     uint64_t result_writer_epoch = 0;
     String error;
+    /// The row's verdict, set before each return: the scope exit below cannot tell the returns apart.
+    CasEventStatus row_status = CasEventStatus::Failed;
+    CasReasonCode row_reason = CasReasonCode::None;
+    Int32 row_error_code = 0;
+    String gate_reason;
     SCOPE_EXIT(
     {
         /// A parked redo completed while the whole-chain serializer was held. Drain its POD snapshot
@@ -1456,30 +1516,23 @@ bool Pool::tryRemountOnce()
         /// containing remount result without any callback or allocation under `remount_mutex`.
         deliverDeferredMountRenewObservability(attempt_no);
 
-        if (succeeded)
-            ProfileEvents::increment(ProfileEvents::CASRemountSucceeded);
-        else
-            ProfileEvents::increment(ProfileEvents::CASRemountFailed);
+        if (!succeeded)
+            ProfileEvents::increment(ProfileEvents::CASMountRemountsFailed);
 
         try
         {
             if (hasEventSink())
             {
                 CasEvent event;
-                event.type = CasEventType::MountRemount;
-                event.outcome = succeeded ? "ok" : "failed";
-                event.reason = succeeded
-                    ? "whole-chain remount restored Live under a fresh mount incarnation"
-                    : "whole-chain remount returned without restoring Live";
-                event.detail = {
-                    {"attempt_no", std::to_string(attempt_no)},
-                    {"step", String{step}},
-                    {"server_root_id", srid},
-                };
-                if (result_writer_epoch != 0)
-                    event.detail["writer_epoch"] = std::to_string(result_writer_epoch);
-                if (!error.empty())
-                    event.detail["error"] = error;
+                if (succeeded)
+                    classifyEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok);
+                else
+                    classifyEvent(event, CasLogEventType::MountRemount, row_status, row_reason);
+                event.writer_epoch = result_writer_epoch;
+                event.remount_number = attempt_no;
+                event.error_code = row_error_code;
+                if (const String & detail = error.empty() ? gate_reason : error; !detail.empty())
+                    event.error = fmt::format("{}: {}", step, detail);
                 emitEvent(std::move(event));
             }
         }
@@ -1539,7 +1592,11 @@ bool Pool::tryRemountOnce()
     /// A fully-terminal `Vanished` pool never probes/claims/writes again.
     step = "terminal_gate";
     if (mount_runtime.isVanished())
+    {
+        row_status = CasEventStatus::Skipped;
+        row_reason = CasReasonCode::PoolVanished;
         return false;
+    }
     {
         step = "pool_identity_probe";
         /// The open plane: this runs with the mount fence latched lost -- that is what a remount is
@@ -1564,6 +1621,8 @@ bool Pool::tryRemountOnce()
             /// The same contract as the startup-protocol steps below: a remount attempt reports failure
             /// by returning false, never by throwing at whoever called it. A probe that could not reach
             /// the store proved nothing, so the pool stays where it was and the loop retries.
+            row_reason = CasReasonCode::PoolUnreachable;
+            row_error_code = getCurrentExceptionCode();
             try
             {
                 error = getCurrentExceptionMessage(/*with_stacktrace*/ false);
@@ -1579,7 +1638,10 @@ bool Pool::tryRemountOnce()
                 /// No auto-revival: a matching-sentinel observation while `IdentityLost` does NOT
                 /// bring the disk back — the state is terminal; only a restart recovers.
                 if (mount_runtime.lifecycle() == PoolLifecycle::IdentityLost)
+                {
+                    row_reason = CasReasonCode::PoolIdentityLost;
                     return false;
+                }
                 break;   /// fall through to the existing fresh-incarnation recovery.
             case LifecycleGateVerdict::Replaced:
                 /// NOT while a FORGET is in progress (spec §9). `forgetDisk` publishes the
@@ -1593,8 +1655,15 @@ bool Pool::tryRemountOnce()
                 /// SEPARATE hazard `forgetDisk`'s post-join re-trip (trip#2) guards. Post-excision this is the
                 /// ONLY surviving mid-FORGET natural-terminal race (the old erasure-proof promotion is gone).
                 if (mount_runtime.vanishedIntentPublished())
+                {
+                    row_status = CasEventStatus::Skipped;
+                    row_reason = CasReasonCode::ForgetInProgress;
                     return false;
+                }
                 mount_runtime.enterVanished(PoolLifecycle::VanishedReplaced, gate.reason);
+                row_status = CasEventStatus::Conflict;
+                row_reason = CasReasonCode::PoolReplaced;
+                gate_reason = std::move(gate.reason);
                 return false;
             case LifecycleGateVerdict::IdentityLost:
                 /// Both sentinels authoritatively absent. Enter `IdentityLost` once (from `TransientNotLive`);
@@ -1603,6 +1672,8 @@ bool Pool::tryRemountOnce()
                 /// `CasMountRuntime::remountTerminal`), so there is no demoted observer.
                 if (mount_runtime.lifecycle() != PoolLifecycle::IdentityLost)
                     mount_runtime.enterIdentityLost(gate.reason);
+                row_reason = CasReasonCode::PoolIdentityLost;
+                gate_reason = std::move(gate.reason);
                 return false;
             case LifecycleGateVerdict::StayTransient:
                 /// Uncertain — remain transient and let the recovery loop retry. The probe's own reason is
@@ -1618,6 +1689,9 @@ bool Pool::tryRemountOnce()
                     "metadata is unreadable to this build (a pool below its format floor must be "
                     "recreated) rather than merely unavailable.",
                     config.server_root_id, config.pool_prefix, gate.reason);
+                row_status = CasEventStatus::Deferred;
+                row_reason = CasReasonCode::PoolStateUnknown;
+                gate_reason = std::move(gate.reason);
                 return false;
         }
     }
@@ -1651,6 +1725,8 @@ bool Pool::tryRemountOnce()
                 error = fmt::format("the SYSTEM CAS DROP POOL MEMBER run for '{}' lost its admin claim and does not "
                                     "remount; the run reports its own outcome ({})", srid, error);
             mount_runtime.enterIdentityLost(error);
+            row_status = CasEventStatus::Conflict;
+            row_reason = CasReasonCode::OwnerChanged;
             return false;
         }
         step = "owner_claim";
@@ -1662,6 +1738,8 @@ bool Pool::tryRemountOnce()
             error = fmt::format("the owner moved from life {} to life {} since this process started; restart the server",
                                 recorded_owner_life, owner_life);
             mount_runtime.enterIdentityLost(error);
+            row_status = CasEventStatus::Conflict;
+            row_reason = CasReasonCode::OwnerChanged;
             return false;
         }
         step = "writer_epoch_allocate";
@@ -1672,7 +1750,7 @@ bool Pool::tryRemountOnce()
 
         /// Mount-slot writer audit: `this` is already fully open (setEventSink ran long ago), so
         /// unlike the initial `open`, every event fired below reaches the real sink immediately.
-        const auto emit_mount_event = [this](CasEvent e) { emitEvent(std::move(e)); };
+        const CasEventSink emit_mount_event = mountEventSink();
 
         /// Routes through `mount_runtime.waitSleep` (which itself routes through `config.wait_sleep_fn`
         /// when a test injected one) rather than a bare `sleep_for` directly, so a test intercepting
@@ -1695,6 +1773,23 @@ bool Pool::tryRemountOnce()
             OwnerExpectation{.server_uuid = our_uuid, .owner_life = recorded_owner_life, .retired = RetiredOwnerPolicy::Refuse});
         if (claim.kind != MountClaimResult::Claimed)
         {
+            switch (claim.kind)
+            {
+                case MountClaimResult::ForeignOwner:
+                    row_status = CasEventStatus::Conflict;
+                    row_reason = CasReasonCode::HolderForeign;
+                    break;
+                case MountClaimResult::FencedSelf:
+                    row_status = CasEventStatus::Conflict;
+                    row_reason = CasReasonCode::SlotFenced;
+                    break;
+                case MountClaimResult::LiveDoubleStart:
+                    row_status = CasEventStatus::Deferred;
+                    row_reason = CasReasonCode::HolderMaybeAlive;
+                    break;
+                case MountClaimResult::Claimed:
+                    break;
+            }
             LOG_WARNING(getLogger("CasPool"),
                 "CAS self-remount '{}': mount not claimable ({}); will retry", srid,
                 claim.kind == MountClaimResult::ForeignOwner ? "foreign live body, or the owner did not match — not taking over"
@@ -1797,6 +1892,7 @@ bool Pool::tryRemountOnce()
     }
     catch (...)
     {
+        row_error_code = getCurrentExceptionCode();
         try
         {
             error = getCurrentExceptionMessage(/*with_stacktrace*/ false);
@@ -2010,13 +2106,16 @@ void Pool::reportImpossibleInterference(const String & key, const String & reaso
         "{} -- fencing this mount closed and scheduling a remount",
         config.server_root_id, offending_ns.value_or(String{}), key, reason);
 
-    EventEmitter{*this}.emit([&](CasEvent & e)
+    /// Contained: the fence below must trip whatever happens to the row.
+    EventEmitter{*this}.emitContained([&](CasEvent & e)
     {
-        e.type = CasEventType::ForeignInterference;
+        classifyEvent(e, CasLogEventType::ForeignInterferenceDetect, CasEventStatus::Conflict);
         if (offending_ns)
             e.namespace_ = *offending_ns;
-        e.reason = reason;
-        e.detail = {{"key", key}, {"server_root_id", config.server_root_id}};
+        e.object_key = key;
+        e.error_code = ErrorCodes::CAS_OWNERSHIP_CONFLICT;
+        e.error = reason;
+        e.writer_epoch = liveWriterEpoch();
     });
 
     /// Incidental-only detection has the same fail-closed reaction as a foreign/superseded lease
@@ -2400,12 +2499,12 @@ void Pool::reconcileRefCatalogCut(const CasRefCatalog::Snapshot & catalog_cut)
 RefTxnId Pool::appendRefOps(const RootNamespace & ns, MutationScope scope,
                              std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                              RootMutationOrigin origin, RootMutationKind kind,
-                             bool skip_stale_precommit_sweep)
+                             bool skip_stale_precommit_sweep, uint32_t * write_attempts)
 {
     return mutateRefsAfterWriterCleanup(ns, [&]
     {
         return ref_ledger.appendRefOps(
-            ns, std::move(scope), std::move(build_ops), origin, kind, skip_stale_precommit_sweep);
+            ns, std::move(scope), std::move(build_ops), origin, kind, skip_stale_precommit_sweep, write_attempts);
     });
 }
 
@@ -2490,6 +2589,11 @@ int Pool::pendingSnapshotPublishesForTest(const RootNamespace & ns)
 std::optional<RefTxnId> Pool::newestPublishedSnapshotIdForTest(const RootNamespace & ns)
 {
     return ref_ledger.newestPublishedSnapshotIdForTest(ns);
+}
+
+uint64_t Pool::snapshotPublishBackoffMsForTest(const RootNamespace & ns)
+{
+    return ref_ledger.snapshotPublishBackoffMsForTest(ns);
 }
 
 bool Pool::refTableRecoveredForTest(const RootNamespace & ns)

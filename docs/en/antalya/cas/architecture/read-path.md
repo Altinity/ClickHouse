@@ -31,7 +31,8 @@ The full chain for a blob-backed file is: resolve the ref, read the manifest, lo
 build a blob view plan, ranged `GET`, then `ReadBufferFromFileView`. Because the payload always
 starts at a pool-constant offset (the manifest's `blob_header_len`), no header parse is needed to
 locate content — see the [envelope format](/antalya/cas/architecture/storage-layout#envelope-format)
-on the storage-layout page.
+on the storage-layout page. The view buffer reports a store "no such key" answer to
+[`system.cas_log`](/operations/system-tables/cas_log#missing-blob-bodies) and rethrows it unchanged.
 
 Part manifests themselves are read whole after opening the object: there is no on-disk random
 access, `seek`, or streaming requirement for their entry records — a manifest is small enough that
@@ -41,8 +42,10 @@ decoding the whole body is cheaper than any partial-read machinery would be.
 
 | Cache | Keyed by | Setting | Default | What still hits the network |
 |---|---|---|---|---|
-| Manifest decode cache | `ManifestId` | `cas_manifest_decode_cache_bytes` | 128 MiB | Nothing on a hit; one `GET` on a miss |
+| Manifest decode cache | `ManifestId` | `cas_manifest_decode_cache_bytes` | 128 MiB | Nothing on a hit; a miss enters read admission, which can fail before any request, and retries can send several `GET`s |
 | Part-folder view cache (`Cas::CachedPartFolderAccess`, `Parts/PartFolderAccess.h`) | Part ref key | `cas_part_folder_cache_bytes`, `cas_part_folder_cache_max_entries`, `cas_part_folder_cache_max_entry_bytes` | 64 MiB / 10 000 entries / 16 MiB | Nothing on a validated hit; a `ForceFresh` access bypasses the retained view and rebuilds from the manifest decode cache |
+
+The manifest decode cache is counted by `CASManifestDecodeCacheHits`, `CASManifestDecodeCacheMisses` and `CASManifestDecodeCacheEvictions`; a miss is one failed lookup with the cache enabled, counted before any request, so misses and `CASPartFolderManifestGets` do not match one to one.
 
 **A cache hit costs no request.** A manifest id is minted once and its body is written once, so one
 id names one content forever and a cached decode can be served without asking the object store:

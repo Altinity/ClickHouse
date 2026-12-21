@@ -14,6 +14,16 @@ trailer, followed by a banner-framed raw payload zone for inline file bytes.
 
 **Rule:** any change to a persisted format lands in the SAME commit as its row here.
 
+## Compatibility policy
+
+Starting with release 26.8:
+
+- **Later releases read older pools.** A pool written by 26.8 or a later release can be opened by every later release. Formats may evolve, but only in increments that keep older objects readable.
+- **Offline migration is the exception.** In rare cases an upgrade may require an offline migration of the pool. Such a release documents the migration and ships the tool for it.
+- **Downgrade stays possible.** A release that starts to write a format an older release cannot read must also be able to keep writing the older format, selected by a setting (a format version setting of the disk, or the `compatibility` setting). The new format is written only after the operator opts in.
+
+The same text heads `CasFormat.h`.
+
 ## Bucket map
 
 | Key (under the pool prefix) | Object | Codec | Writer |

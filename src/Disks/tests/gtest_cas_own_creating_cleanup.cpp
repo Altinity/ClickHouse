@@ -2,7 +2,6 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
-#include <Common/ProfileEvents.h>
 #include "cas_test_helpers.h"
 
 #include <fmt/format.h>
@@ -14,11 +13,6 @@
 namespace DB::ErrorCodes
 {
 extern const int ABORTED;
-}
-
-namespace ProfileEvents
-{
-extern const Event CASOwnCreatingCancelled;
 }
 
 using namespace DB::Cas;
@@ -39,11 +33,6 @@ CreatorFence liveFenceOf(const PoolPtr & store)
 {
     return CreatorFence{.server_root_id = store->poolConfig().server_root_id,
                         .writer_epoch = store->writerEpoch(), .fence_generation = store->fenceGeneration()};
-}
-
-uint64_t ownCancels()
-{
-    return ProfileEvents::global_counters[ProfileEvents::CASOwnCreatingCancelled];
 }
 
 uint64_t requestTotal(const CountingBackend & backend)
@@ -92,13 +81,13 @@ TEST(CASOwnCreatingCleanup, AStopRequestAfterTheFirstCancelEndsThePass)
     CasOperation op = requests.admit();
     seedThreeOwnRows(op, store);
 
-    const uint64_t cancels = ownCancels();
-    store->cancelIdleOwnCreatingRows([&] { return ownCancels() - cancels >= 1; });
-    EXPECT_EQ(ownCancels() - cancels, 1u);
+    /// Each cancel is one catalog write here: nothing else writes the catalog.
+    const String catalog_key = store->layout().refCatalogKey();
+    const uint64_t catalog_writes = backend->writeCount(catalog_key);
+    store->cancelIdleOwnCreatingRows([&] { return backend->writeCount(catalog_key) - catalog_writes >= 1; });
     EXPECT_EQ(ownCreatingRows(op, store), 2u);
 
     store->cancelIdleOwnCreatingRows();
-    EXPECT_EQ(ownCancels() - cancels, 3u);
     EXPECT_EQ(ownCreatingRows(op, store), 0u) << "the rows the stopped pass left wait for the next one";
 }
 
@@ -148,10 +137,8 @@ TEST(CASOwnCreatingCleanup, AStopRequestDuringARowsConflictEndsThePass)
         stop = true;
     });
 
-    const uint64_t cancels = ownCancels();
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { store->cancelIdleOwnCreatingRows([&] { return stop.load(); }); });
     backend->onBeforeWrite(key, {});
     EXPECT_EQ(catalog_writes, 1u) << "the stopped cancel submitted again";
-    EXPECT_EQ(ownCancels() - cancels, 0u);
     EXPECT_EQ(ownCreatingRows(op, store), 3u);
 }

@@ -106,6 +106,8 @@ struct ScriptedAnswer
     /// Promise one byte more than `body` and hold the connection until `releaseStalls`, so the client times out
     /// while it reads the answer.
     bool stall_body = false;
+    /// Runs on the server thread when the request that gets this answer arrives, before the answer is sent.
+    std::function<void()> on_request = nullptr;
 };
 
 /// Answers non-HEAD requests from a fixed script, in order. HEAD requests are not scripted: they get 404,
@@ -162,6 +164,9 @@ class ExpectedAnswersScriptServer
                     }
                 }
             }
+
+            if (answer.on_request)
+                answer.on_request();
 
             response.setStatus(static_cast<Poco::Net::HTTPResponse::HTTPStatus>(answer.status));
             for (const auto & [name, value] : answer.headers)
@@ -2688,6 +2693,8 @@ TEST(S3ExpectedAnswers, ErrorDocumentTimeoutOnADeclaredBufferWriteCounts)
     EXPECT_EQ(result.buffer_write, 1u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result);
+    ASSERT_TRUE(result.thrown_type.has_value());
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NETWORK_CONNECTION);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_put);
 }
@@ -2695,8 +2702,13 @@ TEST(S3ExpectedAnswers, ErrorDocumentTimeoutOnADeclaredBufferWriteCounts)
 /// The SDK retries a 500; the declared answer that follows does not count.
 TEST(S3ExpectedAnswers, DeclaredReadRetriedAfterAServerErrorCountsOnce)
 {
-    ExpectedAnswersScriptServer server({internal_error, no_such_key});
+    const auto read_errors_before = snapshotS3ErrorCounters().request_read;
+    auto read_errors_at_retry = std::make_shared<std::atomic<UInt64>>(0);
+    ScriptedAnswer declared_answer = no_such_key;
+    declared_answer.on_request = [read_errors_at_retry] { *read_errors_at_retry = snapshotS3ErrorCounters().request_read; };
+    ExpectedAnswersScriptServer server({internal_error, declared_answer});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .sdk_retries = 1, .missing_object_expected = true});
+    EXPECT_EQ(*read_errors_at_retry - read_errors_before, 1u) << "the 500 was not counted before the retry was sent";
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.buffer_read, 0u);
     EXPECT_EQ(result.s3_error, 0u);
@@ -2708,13 +2720,17 @@ TEST(S3ExpectedAnswers, DeclaredReadRetriedAfterAServerErrorCountsOnce)
 TEST(S3ExpectedAnswers, ConditionalDeleteRetriedAfterAServerErrorCountsOnce)
 {
     (void)getContext();
-    ExpectedAnswersScriptServer server({internal_error, no_such_key});
+    const auto before = snapshotS3ErrorCounters();
+    auto write_errors_at_retry = std::make_shared<std::atomic<UInt64>>(0);
+    ScriptedAnswer declared_answer = no_such_key;
+    declared_answer.on_request = [write_errors_at_retry] { *write_errors_at_retry = snapshotS3ErrorCounters().request_write; };
+    ExpectedAnswersScriptServer server({internal_error, declared_answer});
     auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true, /*sdk_retries=*/1);
 
-    const auto before = snapshotS3ErrorCounters();
     const auto result = object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", DB::ObjectStorageControlRequest{});
     const auto after = snapshotS3ErrorCounters();
 
+    EXPECT_EQ(*write_errors_at_retry - before.request_write, 1u) << "the 500 was not counted before the retry was sent";
     EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::NotFound);
     expectRequestErrorDeltas(before, after, /*for_disk_s3=*/true, /*read=*/0, /*write=*/1);
     EXPECT_EQ(after.s3_error - before.s3_error, 0u);
@@ -2732,6 +2748,8 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchWriteAnsweredNoSuchBucketCounts)
     EXPECT_EQ(result.buffer_write, 1u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result);
+    ASSERT_TRUE(result.thrown_type.has_value());
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NO_SUCH_BUCKET);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_put);
 }
@@ -2745,6 +2763,8 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchWriteAnsweredBodyless404Counts)
     EXPECT_EQ(result.buffer_write, 1u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result);
+    ASSERT_TRUE(result.thrown_type.has_value());
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_put);
 }

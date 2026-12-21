@@ -42,7 +42,7 @@ def latest_gc_round(node, disk_name):
     node.query("SYSTEM FLUSH LOGS")
     return int(
         node.query(
-            f"SELECT max(round) FROM system.cas_gc_log WHERE disk_name = '{disk_name}'"
+            f"SELECT max(gc_round_number) FROM system.cas_gc_log WHERE disk_name = '{disk_name}'"
         ).strip()
     )
 
@@ -50,18 +50,35 @@ def latest_gc_round(node, disk_name):
 def gc_pending_delete_rows(node, disk_name, after_round):
     node.query("SYSTEM FLUSH LOGS")
     rows = node.query(
-        "SELECT f.round AS round_no, p.phase_metrics AS metrics, "
-        "p.ProfileEvents['DiskS3DeleteObjects'] AS s3_requests, "
-        "p.ProfileEvents['CASBulkDeleteRequests'] AS intent_requests "
+        "SELECT f.gc_round_number AS round_no, p.phase_metrics AS metrics, "
+        "f.blobs_deleted AS deleted, f.blob_deletes_answered AS answered, "
+        "i.intents_deleted AS intents_deleted, "
+        "p.ProfileEvents['DiskS3DeleteObjects'] AS s3_requests "
         "FROM system.cas_gc_log AS p INNER JOIN "
-        "(SELECT round_id, round FROM system.cas_gc_log "
-        f"WHERE disk_name = '{disk_name}' AND event_type = 'Finish' AND outcome = 'Success' "
-        f"AND round > {after_round}) AS f USING round_id "
-        f"WHERE p.disk_name = '{disk_name}' AND p.event_type = 'Phase' "
-        "AND p.phase = 'pending_deletes' ORDER BY f.round FORMAT JSONEachRow",
+        "(SELECT gc_round_attempt_id, gc_round_number, blobs_deleted, blob_deletes_answered FROM system.cas_gc_log "
+        f"WHERE disk_name = '{disk_name}' AND event_type = 'RoundFinish' AND status = 'Ok' "
+        f"AND gc_round_number > {after_round}) AS f USING gc_round_attempt_id "
+        "LEFT JOIN (SELECT gc_round_attempt_id, count() AS intents_deleted FROM system.cas_log "
+        "WHERE event_type = 'BlobIntentDelete' AND status = 'Ok' GROUP BY gc_round_attempt_id) AS i "
+        "USING gc_round_attempt_id "
+        f"WHERE p.disk_name = '{disk_name}' AND p.event_type = 'PhaseFinish' "
+        "AND p.phase = 'DeleteScheduledBlobs' ORDER BY f.gc_round_number FORMAT JSONEachRow",
         settings={"output_format_json_quote_64bit_integers": 0},
     )
     return [json.loads(row) for row in rows.splitlines()]
+
+
+def cas_request_total(node, cas_object, request):
+    """Sum of the `cas_requests_total` cells of one object and request over every outcome."""
+    return int(
+        float(
+            node.query(
+                "SELECT sum(value) FROM system.dimensional_metrics WHERE metric = 'cas_requests_total' "
+                f"AND labels['object'] = '{cas_object}' AND labels['request'] = '{request}'"
+            ).strip()
+            or 0
+        )
+    )
 
 
 def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
@@ -85,6 +102,8 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     created_blobs = list_keys(pool_prefix, "blobs")
     assert len(created_blobs) > BLOB_REQUEST_START_KEYS
     first_round = latest_gc_round(node, disk_name)
+    intent_requests_before = cas_request_total(node, "intent", "delete_batch")
+    blob_requests_before = cas_request_total(node, "blob", "delete_batch")
     before_drop_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
     node.query(f"DROP TABLE {table} SYNC")
 
@@ -97,19 +116,20 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         pytest.fail(f"{disk_name}: GC left blobs {remaining} or intents {list_keys(pool_prefix, 'blob-intents')}")
 
     total_deleted = total_body_requests = total_intent_requests = 0
+    total_s3_requests = total_expected_intent_requests = 0
     max_single_blob_requests = single_intent_tails = 0
     saw_intent_request_over_blob_start = False
     for row in gc_pending_delete_rows(node, disk_name, first_round):
         logging.info("Conditional delete requests on %s: %s", disk_name, row)
         metrics = row["metrics"]
-        assert metrics["jobs_scheduled"] == 0, row
-        assert metrics["jobs_failed"] == metrics["delete_chunk_jobs_failed"] == 0, row
+        assert metrics["blob_delete_jobs_scheduled"] == 0, row
+        assert metrics["blob_delete_errors"] == metrics["delete_chunk_jobs_failed"] == 0, row
         assert metrics["delete_chunk_job_schedule_failures"] == 0, row
         # No other writer replaces or removes these blobs after the drop.
-        assert metrics["bodies_deleted"] == metrics["deleted"], row
+        assert row["answered"] == row["deleted"], row
         # A slow answer lowers the request size, so only its bounds are known.
         chunk_keys = metrics["delete_blob_keys_per_chunk"]
-        bodies = metrics["bodies_deleted"]
+        bodies = row["answered"]
         chunks = metrics["delete_chunks"]
         if bodies:
             assert 1 <= chunk_keys <= blob_chunk_keys, row
@@ -118,23 +138,35 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         assert (bodies + blob_chunk_keys - 1) // blob_chunk_keys <= chunks <= bodies, row
         assert metrics["delete_blob_attempts_no_response"] == 0, row
         assert metrics["delete_blob_keys_resent"] == 0, row
-        # Only intent cleanup uses write-once deletes in this phase. The phase
-        # also sees all conditional S3 requests because blob deletes run inline.
-        expected_intent_requests = (metrics["intents_deleted"] + intent_chunk_keys - 1) // intent_chunk_keys
+        # The phase sees the blob delete requests, which run inline, and the write-once intent deletes.
+        expected_intent_requests = (row["intents_deleted"] + intent_chunk_keys - 1) // intent_chunk_keys
+        body_requests = chunks
+        row["intent_requests"] = row["s3_requests"] - body_requests
         assert row["intent_requests"] == expected_intent_requests, row
-        body_requests = row["s3_requests"] - row["intent_requests"]
-        assert body_requests == chunks, row
-        total_deleted += metrics["deleted"]
+        total_s3_requests += row["s3_requests"]
+        total_expected_intent_requests += expected_intent_requests
+        total_deleted += row["deleted"]
         total_body_requests += body_requests
         total_intent_requests += row["intent_requests"]
         # The most one-key requests `chunks` requests of at most `blob_chunk_keys` keys can hold for `bodies` keys.
         if blob_chunk_keys > 1:
             max_single_blob_requests += (blob_chunk_keys * chunks - bodies) // (blob_chunk_keys - 1)
-        single_intent_tails += metrics["intents_deleted"] % intent_chunk_keys == 1
-        if metrics["intents_deleted"] > row["intent_requests"] * BLOB_REQUEST_START_KEYS:
+        single_intent_tails += row["intents_deleted"] % intent_chunk_keys == 1
+        if row["intents_deleted"] > row["intent_requests"] * BLOB_REQUEST_START_KEYS:
             saw_intent_request_over_blob_start = True
     assert total_deleted == len(created_blobs)
     assert total_intent_requests > 0
+    # Three counts taken apart: the engine's requests per object kind, and the store's requests of the delete phase.
+    # No term of one comes from another, so errors that cancel between rounds or between kinds fail one of them.
+    intent_request_delta = cas_request_total(node, "intent", "delete_batch") - intent_requests_before
+    blob_request_delta = cas_request_total(node, "blob", "delete_batch") - blob_requests_before
+    assert intent_request_delta == total_expected_intent_requests, (intent_request_delta, total_expected_intent_requests)
+    assert blob_request_delta == total_body_requests, (blob_request_delta, total_body_requests)
+    assert total_s3_requests == blob_request_delta + intent_request_delta, (
+        total_s3_requests,
+        blob_request_delta,
+        intent_request_delta,
+    )
     if blob_chunk_keys > 1:
         assert total_body_requests < total_deleted, "expected a multi-key blob delete request"
     # The intent request size does not follow the blob request size.

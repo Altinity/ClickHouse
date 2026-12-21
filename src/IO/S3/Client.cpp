@@ -932,7 +932,8 @@ Client::doRequestWithRetryNetworkErrors(RequestType & request, RequestFn request
                 if (outcome.IsSuccess())
                     break;
 
-                // do not increment S3ReadRequestsErrors/S3WriteRequestsErrors here, it has been accounted in IO/S3/PocoHTTPClient.cpp
+                /// Do not increment S3ReadRequestsErrors/S3WriteRequestsErrors here: `PocoHTTPClient` counts the answer, or arms a deferred
+                /// count that `Client::BuildAWSError` settles once the error document is parsed.
 
                 /// Unless retries are coordinated across threads, the SDK has already retried this error.
                 if (!client_configuration.s3_slow_all_threads_after_retryable_error)

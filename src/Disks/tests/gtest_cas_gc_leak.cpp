@@ -220,11 +220,11 @@ TEST(CASGCLeak, DisplacedPartBlobsReclaimedFoldBetween)
 
     const FsckReport after = displaceAndGc(s, b, ns, ref, part_a);
 
-    EXPECT_EQ(after.dangling, 0u) << "S1 INV-NO-LOSS: displacement must never lose a reachable object";
+    EXPECT_EQ(after.dangling(), 0u) << "S1 INV-NO-LOSS: displacement must never lose a reachable object";
     EXPECT_GT(after.reachable, 0u) << "S1: the live ref points at partB; partB's closure is reachable";
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "S1 INV-NO-LEAK: an interleaved fold recorded partA's edges; the removal -1 + retire must "
-           "reclaim partA's blobs (unreachable=" << after.unreachable << ")";
+           "reclaim partA's blobs (unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced) << ")";
 
     /// Backend-level no-debris: partA's blobs and body object are gone; the in-degree counters are 0.
     EXPECT_FALSE(blobPresent(b, s->layout(), "data-A")) << "S1: partA data blob object must be deleted";
@@ -249,11 +249,11 @@ TEST(CASGCLeak, DisplacedPartBlobsReclaimedNoFoldBetween)
 
     const FsckReport after = displaceAndGc(s, b, ns, ref, part_a);
 
-    EXPECT_EQ(after.dangling, 0u) << "S2 INV-NO-LOSS: displacement must never lose a reachable object";
+    EXPECT_EQ(after.dangling(), 0u) << "S2 INV-NO-LOSS: displacement must never lose a reachable object";
     EXPECT_GT(after.reachable, 0u) << "S2: the live ref points at partB; partB's closure is reachable";
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "S2 INV-NO-LEAK: partA's blobs must be reclaimed even with no interleaved fold — the recorded "
-           "owner edges drive the removal -1 + retire (unreachable=" << after.unreachable << ")";
+           "owner edges drive the removal -1 + retire (unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced) << ")";
 
     EXPECT_FALSE(blobPresent(b, s->layout(), "data-A")) << "S2: partA data blob object must be deleted";
     EXPECT_FALSE(blobPresent(b, s->layout(), "mark-A")) << "S2: partA mark blob object must be deleted";
@@ -287,10 +287,10 @@ TEST(CASGCLeak, DroppedPartFullyReclaimed)
     runGcToFixpoint(s, gc);
 
     const FsckReport after = runFsck(*s, /*detail=*/false);
-    EXPECT_EQ(after.dangling, 0u) << "drop INV-NO-LOSS: nothing reachable was lost";
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ(after.dangling(), 0u) << "drop INV-NO-LOSS: nothing reachable was lost";
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "drop INV-NO-LEAK: the dropped closure's blobs + body must be fully reclaimed "
-           "(unreachable=" << after.unreachable << ")";
+           "(unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced) << ")";
     EXPECT_FALSE(blobPresent(b, s->layout(), "drop-data")) << "dropped data blob must be deleted";
     EXPECT_FALSE(blobPresent(b, s->layout(), "drop-mark")) << "dropped mark blob must be deleted";
     EXPECT_FALSE(manifestPresent(b, s->layout(), id)) << "dropped manifest body must be gone";
@@ -350,10 +350,10 @@ TEST(CASGCLeak, ResurrectReplacedIncarnationReclaimed)
     runGcToFixpoint(s, gc);
 
     const FsckReport after = runFsck(*s, /*detail=*/false);
-    EXPECT_EQ(after.dangling, 0u) << "republication INV-NO-LOSS: nothing reachable was lost";
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ(after.dangling(), 0u) << "republication INV-NO-LOSS: nothing reachable was lost";
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "republication INV-NO-LEAK: the replaced incarnation B must not orphan "
-           "(unreachable=" << after.unreachable << ")";
+           "(unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced) << ")";
     EXPECT_FALSE(blobPresent(b, s->layout(), P)) << "B's object must be deleted";
     EXPECT_EQ(inDegreeOf(*b, s->layout(), u128Of(P)), 0) << "no stranded positive in-degree";
 }
@@ -402,8 +402,8 @@ TEST(CASGCLeak, ResurrectReplacedReclaimIsIdempotent)
     EXPECT_EQ(inDegreeOf(*b, s->layout(), u128Of(P)), 0) << "no stranded positive in-degree";
 
     const FsckReport after = runFsck(*s, /*detail=*/false);
-    EXPECT_EQ(after.unreachable, 0u) << "re-condemn churn must not manufacture a fresh unreachable object";
-    EXPECT_EQ(after.dangling, 0u) << "idempotent extra rounds must never lose a reachable object";
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u) << "re-condemn churn must not manufacture a fresh unreachable object";
+    EXPECT_EQ(after.dangling(), 0u) << "idempotent extra rounds must never lose a reachable object";
 }
 
 /// WRITER-SIDE half of the republication-orphan fold: after the round that folds the replaced incarnation
@@ -517,7 +517,7 @@ TEST(CASReuseGcRace, ReuseOfBlobDeletedBeforePublish)
     /// deleted B as dangling. This is where an absent adopted blob surfaces under §4 — not at the promote
     /// gate. Detection moved, it did not disappear.
     const FsckReport rep = runFsck(*s, /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u)
+    EXPECT_GE(rep.dangling(), 1u)
         << "§4 D4 backstop: promote trusts the adopted leaf and commits; the deleted B must surface as an "
-           "fsck dangling finding (dangling=" << rep.dangling << ", reachable=" << rep.reachable << ")";
+           "fsck dangling finding (dangling=" << rep.dangling() << ", reachable=" << rep.reachable << ")";
 }

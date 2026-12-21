@@ -4,7 +4,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <IO/WriteHelpers.h>
-#include <Storages/System/StorageSystemContentAddressedMounts.h>
+#include <Storages/System/StorageSystemCasPoolMembers.h>
 #include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 #include <Poco/Exception.h>
@@ -35,8 +35,8 @@ namespace DB::ErrorCodes
 
 namespace ProfileEvents
 {
-    extern const Event CASIdentityLost;
-    extern const Event CASMountLeaseLost;
+    extern const Event CASDisksIdentityLost;
+    extern const Event CASMountLeasesLost;
     extern const Event CASMountExclusivityViolation;
 }
 
@@ -1217,7 +1217,7 @@ TEST(CASMountLease, VanishedBackingStoreStopsRenewalWithoutLogicalError)
     k.start();
 
     const String mount_key = l.mountKey("r");
-    const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];  /// NOLINT(clang-analyzer-deadcode.DeadStores)
+    const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];  /// NOLINT(clang-analyzer-deadcode.DeadStores)
 
     /// Simulate `rm -rf` of the backing store: the mount slot object is gone, but the renewer still
     /// names a (now stale) incarnation as its precondition.
@@ -1233,7 +1233,7 @@ TEST(CASMountLease, VanishedBackingStoreStopsRenewalWithoutLogicalError)
         EXPECT_EQ(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
         EXPECT_NE(e.code(), DB::ErrorCodes::LOGICAL_ERROR);
     }
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], lost_before)
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], lost_before)
         << "renewer classification is metric-free; the runtime records operational loss";
 }
 
@@ -1245,7 +1245,7 @@ TEST(CASMountLease, VanishedBackingStoreStopsRenewalWithoutLogicalError)
 /// this must be a no-op, never a `LOGICAL_ERROR` (which aborts debug/ASan builds).
 ///
 /// Driven WITHOUT a prior failed renew, so the count is deterministic: this is the only place along
-/// this path that increments `CASMountLeaseLost`, so we expect exactly +1 (not +2, since renewal was
+/// this path that increments `CASMountLeasesLost`, so we expect exactly +1 (not +2, since renewal was
 /// never invoked here).
 TEST(CASMountLease, TerminateAfterVanishedBackingStoreIsNoOpRelease)
 {
@@ -1259,7 +1259,7 @@ TEST(CASMountLease, TerminateAfterVanishedBackingStoreIsNoOpRelease)
     k.start();
 
     const String mount_key = l.mountKey("r");
-    const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];
+    const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     /// Simulate `rm -rf` of the backing store: the mount slot object is gone before we ever attempt
     /// a renewal, so the farewell's guarded write is the first thing to observe it.
@@ -1267,7 +1267,7 @@ TEST(CASMountLease, TerminateAfterVanishedBackingStoreIsNoOpRelease)
 
     EXPECT_NO_THROW(k.release())
         << "clean release against a vanished store must be a no-op, not a LOGICAL_ERROR abort";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], lost_before);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], lost_before);
 }
 
 /// rev.6: a bare `claimMount` (no `proven_dead_incarnation`) NEVER reclaims a same-uuid, different-epoch
@@ -1572,13 +1572,12 @@ TEST(CASMountClaim, UnsafeAuthorizationIsTokenExact)
                                                   [&](CasEvent e) { events.push_back(std::move(e)); }, current);
     ASSERT_EQ(reclaimed.kind, MountClaimResult::Claimed);
     EXPECT_EQ(reclaimed.prior, MountPriorState::UncleanUnsafe);
-    ASSERT_FALSE(events.empty());
-    EXPECT_THAT(events.back().reason, testing::HasSubstr("cas_unsafe_remount_no_delay"));
-    /// Pin the fields `system.cas_log` consumers actually key on, not just the free-form reason: the
-    /// unsafe reclaim shares the same event type and outcome as every other reclaim (`emitMountEvent`'s
-    /// "reclaim" branch argument), so nothing about this path is a separate, unaudited channel.
-    EXPECT_EQ(events.back().type, CasEventType::MountClaim);
-    EXPECT_EQ(events.back().outcome, "reclaim");
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].event_type, CasLogEventType::MountClaim);
+    EXPECT_EQ(events[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(events[0].reason, CasReasonCode::DelayDisabled);
+    EXPECT_EQ(events[0].writer_epoch, 8u);
+    EXPECT_EQ(events[0].old_writer_epoch, 7u);
     EXPECT_EQ(decodeMountLease(ops.op.read(l.mountKey("r"), Retry::standard())->bytes).writer_epoch, 8u);
 }
 
@@ -2081,6 +2080,33 @@ TEST(CASHeartbeatFloor, StableIncarnationPastThresholdIsFenced)
     const MountLease fenced = decodeMountLease(ops.op.read(l.mountKey("s1"), Retry::standard())->bytes);
     EXPECT_TRUE(fenced.gc_fenced);
     EXPECT_EQ(fenced.seq, before.seq + 1);
+}
+
+/// A fence that landed is reported through `on_fenced` even when a later slot read throws and no floor is returned.
+TEST(CASHeartbeatFloor, FenceIsReportedWhenALaterSlotFailsTheWalk)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    Layout l("p");
+    Ops ops(b);
+    seedMount(ops.op, l, "s1", /*expires*/ 10, /*fenced*/ false, /*min_active_build_sequence*/ 0);
+    seedMount(ops.op, l, "s2", /*expires*/ 10, /*fenced*/ false, /*min_active_build_sequence*/ 0);
+
+    MountObservationMap obs;
+    std::set<String> warned;
+    computeHeartbeatFloor(ops.op, l, kNowMs, frozenClock(0), kObserverLeaseMs, kCadenceMs, obs, warned);
+
+    const auto got = ops.op.read(l.mountKey("s2"), Retry::standard());
+    ASSERT_TRUE(got.has_value());
+    mustCommit(ops.op.replace(l.mountKey("s2"), "not a mount body", got->etag, Retry::standard()), "s2 damaged");
+
+    std::vector<String> reported;
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
+    {
+        computeHeartbeatFloor(ops.op, l, kNowMs, frozenClock(kStableThresholdMs),
+            kObserverLeaseMs, kCadenceMs, obs, warned, {}, [&](const String & srid) { reported.push_back(srid); });
+    });
+    EXPECT_EQ(reported, std::vector<String>{"s1"});
+    EXPECT_TRUE(decodeMountLease(ops.op.read(l.mountKey("s1"), Retry::standard())->bytes).gc_fenced);
 }
 
 TEST(CASHeartbeatFloor, RenewalBetweenRoundsRestartsObservation)
@@ -2734,6 +2760,23 @@ TEST(CASHeartbeatFloor, UnseenSridPrunedFromLeaseMismatchWarned)
 
 /// ---- Task 1 (Phase 2): `listMounts` — read-only mount-slot enumeration for introspection ----
 
+namespace
+{
+String stateWord(MountSlotState state)
+{
+    switch (state)
+    {
+        case MountSlotState::Live: return "live";
+        case MountSlotState::Expired: return "expired";
+        case MountSlotState::Terminated: return "terminated";
+        case MountSlotState::Fenced: return "fenced";
+        case MountSlotState::Retired: return "retired";
+        case MountSlotState::Corrupt: return "corrupt";
+    }
+    return "unknown";
+}
+}
+
 TEST(CASListMounts, ClassifiesEveryStateReadOnly)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -2755,7 +2798,7 @@ TEST(CASListMounts, ClassifiesEveryStateReadOnly)
     ASSERT_EQ(mounts.size(), 3u);
     std::map<String, String> by_srid;
     for (const auto & m : mounts)
-        by_srid[m.srid] = m.state;
+        by_srid[m.srid] = stateWord(m.state);
     EXPECT_EQ(by_srid["a"], "live");
     EXPECT_EQ(by_srid["b"], "expired");
     EXPECT_EQ(by_srid["c"], "corrupt");
@@ -2767,12 +2810,12 @@ TEST(CASListMounts, ClassifiesEveryStateReadOnly)
         if (m.srid == "b")
         {
             EXPECT_FALSE(m.lease.gc_fenced);
-            EXPECT_EQ(m.state, "expired");
+            EXPECT_EQ(stateWord(m.state), "expired");
         }
 }
 
 /// A pool may hold a mount slot whose `srid` contains `/`, written before `validateServerRootId` refused
-/// one; `system.cas_mounts` must still name it whole. Slicing the key by the last `/` before the `/mount`
+/// one; `system.cas_pool_members` must still name it whole. Slicing the key by the last `/` before the `/mount`
 /// suffix (as opposed to by `serverRootsPrefix()` length) truncates it to `replica-a`.
 TEST(CASListMounts, NestedSridIsNotTruncated)
 {
@@ -2788,10 +2831,10 @@ TEST(CASListMounts, NestedSridIsNotTruncated)
     auto mounts = listMounts(ops.op, layout, now_ms, /*skew_margin_ms=*/ttl_ms / 2);
     ASSERT_EQ(mounts.size(), 1u);
     EXPECT_EQ(mounts[0].srid, "shard-01/replica-a");
-    EXPECT_EQ(mounts[0].state, "live");
+    EXPECT_EQ(stateWord(mounts[0].state), "live");
 }
 
-/// `system.cas_mounts.server_uuid` must read as the server's uuid file does. The halves differ, so
+/// `system.cas_pool_members.server_uuid` must read as the server's uuid file does. The halves differ, so
 /// reading the number as a `UUID` directly swaps them.
 TEST(CASListMounts, ServerUuidRendersAsTheUuidFile)
 {
@@ -3232,13 +3275,22 @@ TEST(CASFenceTerminal, TheSlotProbeTellsAbsentUndecodableLiveAndTerminalApart)
 {
     Ops ops(std::make_shared<InMemoryBackend>());
     Layout l{"p"};
-    EXPECT_EQ(probeCreatorSlot(ops.op, l, "never-mounted", 1), CreatorSlotStatus::Absent);
+    std::optional<uint64_t> slot_epoch = 99;
+    EXPECT_EQ(probeCreatorSlot(ops.op, l, "never-mounted", 1, Retry::standard(), &slot_epoch), CreatorSlotStatus::Absent);
+    EXPECT_FALSE(slot_epoch.has_value());
     mustCommit(ops.op.create(l.mountKey("garbled"), "garbage-not-a-lease", Retry::standard()), "undecodable lease");
-    EXPECT_EQ(probeCreatorSlot(ops.op, l, "garbled", 1), CreatorSlotStatus::Undecodable);
+    slot_epoch = 99;
+    EXPECT_EQ(probeCreatorSlot(ops.op, l, "garbled", 1, Retry::standard(), &slot_epoch), CreatorSlotStatus::Undecodable);
+    EXPECT_FALSE(slot_epoch.has_value());
     ASSERT_EQ(claimMount(ops.op, l, "r", UInt128(1), /*our_epoch=*/7, 1000, 500).kind, MountClaimResult::Claimed);
-    EXPECT_EQ(probeCreatorSlot(ops.op, l, "r", 7), CreatorSlotStatus::Live);
-    EXPECT_EQ(probeCreatorSlot(ops.op, l, "r", 8), CreatorSlotStatus::Live) << "a lower epoch in the slot certifies nothing";
-    EXPECT_EQ(probeCreatorSlot(ops.op, l, "r", 6), CreatorSlotStatus::Terminal);
+    EXPECT_EQ(probeCreatorSlot(ops.op, l, "r", 7, Retry::standard(), &slot_epoch), CreatorSlotStatus::Live);
+    EXPECT_EQ(slot_epoch, 7u);
+    slot_epoch.reset();
+    EXPECT_EQ(probeCreatorSlot(ops.op, l, "r", 8, Retry::standard(), &slot_epoch), CreatorSlotStatus::Live) << "a lower epoch in the slot certifies nothing";
+    EXPECT_EQ(slot_epoch, 7u);
+    slot_epoch.reset();
+    EXPECT_EQ(probeCreatorSlot(ops.op, l, "r", 6, Retry::standard(), &slot_epoch), CreatorSlotStatus::Terminal);
+    EXPECT_EQ(slot_epoch, 7u);
 }
 
 /// The absent-epoch path's post-conflict recheck is a CHECK, not a blanket refusal, and both halves
@@ -3630,7 +3682,7 @@ void writeOwnerAt(Backend & backend, const Layout & l, const String & srid, cons
 }
 
 /// The owner changed while `store` was fenced. The remount stops in `IdentityLost` before it claims the slot or
-/// allocates an epoch, says `why` in its result, and counts one `CASIdentityLost`.
+/// allocates an epoch, says `why` in its result, and counts one `CASDisksIdentityLost`.
 void expectRemountStopsForGood(const std::shared_ptr<InMemoryBackend> & b, const PoolPtr & store,
                                const std::function<void()> & change_owner, std::string_view why)
 {
@@ -3642,14 +3694,14 @@ void expectRemountStopsForGood(const std::shared_ptr<InMemoryBackend> & b, const
     const String owner_before = ops.op.read(l.ownerKey("r"), Retry::standard())->bytes;
     const String counter_before = ops.op.read(l.epochKey("r"), Retry::standard())->bytes;
     const uint64_t epoch_before = slotBody(*b, l, "r").writer_epoch;
-    const uint64_t identity_lost_before = ProfileEvents::global_counters[ProfileEvents::CASIdentityLost];
+    const uint64_t identity_lost_before = ProfileEvents::global_counters[ProfileEvents::CASDisksIdentityLost];
     DB::Cas::tests::ScopedLogCapture capture("CasPool", "warning");
 
     EXPECT_FALSE(store->tryRemountOnce());
     EXPECT_EQ(store->lifecycle(), PoolLifecycle::IdentityLost);
     EXPECT_FALSE(store->tryRemountOnce());
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASIdentityLost], identity_lost_before + 1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASDisksIdentityLost], identity_lost_before + 1);
     EXPECT_NE(capture.captured().find(why), String::npos) << capture.captured();
     EXPECT_EQ(ops.op.read(l.epochKey("r"), Retry::standard())->bytes, counter_before) << "no epoch was allocated";
     EXPECT_EQ(ops.op.read(l.ownerKey("r"), Retry::standard())->bytes, owner_before) << "the owner was not written";
@@ -3948,7 +4000,7 @@ TEST(CASListMounts, TerminalSlotOfATombstonedOwnerIsRetired)
     {
         for (const MountInfo & m : listMounts(ops.op, l, /*now_ms=*/0, /*skew_margin_ms=*/0))
             if (m.srid == srid)
-                return m.state + (m.retirement_verified ? "+verified" : "");
+                return stateWord(m.state) + (m.retirement_verified ? "+verified" : "");
         return "absent";
     };
     auto b = std::make_shared<InMemoryBackend>();
@@ -3983,7 +4035,7 @@ TEST(CASListMounts, TerminalSlotWithAnUndecodableOwnerIsCorrupt)
     mustCommit(ops.op.create(l.mountKey("other"), encodeMountLease(liveBody(UInt128(1), 4)), Retry::standard()), "live slot of other");
     std::map<String, String> by_srid;
     for (const MountInfo & m : listMounts(ops.op, l, /*now_ms=*/0, /*skew_margin_ms=*/0))
-        by_srid[m.srid] = m.state;
+        by_srid[m.srid] = stateWord(m.state);
     EXPECT_EQ(by_srid.size(), 2u);
     EXPECT_EQ(by_srid["r"], "corrupt");
     EXPECT_EQ(by_srid["other"], "live");
@@ -4118,4 +4170,119 @@ TEST(CASMountSlotOwnership, RenewerRecordsItsStartAndEveryCommittedRenewal)
     MountLease late_copy = decodeMountLease(previous.bytes);
     ++late_copy.seq;
     EXPECT_FALSE(ownership->holds(putSlotBody(ops, key, late_copy))) << "the attempt ended";
+}
+
+/// Each way `claimMount` decides writes one typed row naming the decision and the holder it was about.
+TEST(CASMountClaim, EveryDecisionWritesItsTypedRow)
+{
+    struct Case
+    {
+        String name;
+        std::optional<MountLease> slot;
+        UInt128 our_uuid;
+        bool prove_dead = false;
+        bool owner_is_ours = false;
+        CasEventStatus status;
+        CasReasonCode reason_code;
+        uint64_t holder_writer_epoch;
+        int error_code = 0;
+    };
+    MountLease fenced_older = liveBody(UInt128(1), 7);
+    fenced_older.gc_fenced = true;
+    MountLease farewell_older = liveBody(UInt128(1), 7);
+    farewell_older.min_active_build_sequence = std::numeric_limits<uint64_t>::max();
+    MountLease fenced_own = liveBody(UInt128(1), 8);
+    fenced_own.gc_fenced = true;
+    MountLease fenced_foreign = liveBody(UInt128(2), 7);
+    fenced_foreign.gc_fenced = true;
+    const std::vector<Case> cases{
+        {"absent slot", std::nullopt, UInt128(1), false, false, CasEventStatus::Ok, CasReasonCode::SlotAbsent, 0},
+        {"live foreign holder", liveBody(UInt128(2), 6), UInt128(1), false, false,
+         CasEventStatus::Conflict, CasReasonCode::HolderForeign, 6},
+        {"newer epoch of ours", liveBody(UInt128(1), 9), UInt128(1), false, false,
+         CasEventStatus::Conflict, CasReasonCode::HolderEpochNewer, 9, DB::ErrorCodes::ABORTED},
+        {"our pair fenced", fenced_own, UInt128(1), false, false, CasEventStatus::Conflict, CasReasonCode::SlotFenced, 8},
+        {"our pair written by another process", liveBody(UInt128(1), 8), UInt128(1), false, false,
+         CasEventStatus::Conflict, CasReasonCode::HolderEpochSame, 8},
+        {"older epoch fenced", fenced_older, UInt128(1), false, false, CasEventStatus::Ok, CasReasonCode::HolderFenced, 7},
+        {"older epoch farewell", farewell_older, UInt128(1), false, false, CasEventStatus::Ok, CasReasonCode::HolderShutDown, 7},
+        {"older epoch observed dead", liveBody(UInt128(1), 7), UInt128(1), true, false,
+         CasEventStatus::Ok, CasReasonCode::HolderObservedDead, 7},
+        {"older epoch maybe alive", liveBody(UInt128(1), 7), UInt128(1), false, false,
+         CasEventStatus::Deferred, CasReasonCode::HolderMaybeAlive, 7},
+        {"retired member we own", fenced_foreign, UInt128(1), false, true, CasEventStatus::Ok, CasReasonCode::HolderRetired, 7},
+    };
+    for (const Case & c : cases)
+    {
+        SCOPED_TRACE(c.name);
+        auto b = std::make_shared<InMemoryBackend>();
+        Layout l("p");
+        Ops ops(b);
+        std::optional<OwnerExpectation> owner;
+        if (c.owner_is_ours)
+        {
+            seedOwner(ops, l, OwnerObject{.server_uuid = c.our_uuid, .retired_at_ms = std::nullopt, .owner_life = 1,
+                                          .retirement_verified = false});
+            owner = OwnerExpectation{.server_uuid = c.our_uuid, .owner_life = 1, .retired = RetiredOwnerPolicy::Refuse};
+        }
+        std::optional<Etag> proven_dead;
+        if (c.slot)
+        {
+            mustCommit(ops.op.create(l.mountKey("r"), encodeMountLease(*c.slot), Retry::standard()), "slot");
+            if (c.prove_dead)
+                proven_dead = ops.op.read(l.mountKey("r"), Retry::standard())->etag;
+        }
+
+        std::vector<CasEvent> events;
+        const auto claim = [&]
+        {
+            (void)claimMount(ops.op, l, "r", c.our_uuid, 8, 1000, 30000, proven_dead,
+                             [&](CasEvent e) { events.push_back(std::move(e)); }, {}, owner);
+        };
+        if (c.error_code != 0)
+            DB::Cas::tests::expectThrowsCode(c.error_code, claim);
+        else
+            claim();
+
+        ASSERT_EQ(events.size(), 1u);
+        const CasEvent & e = events[0];
+        EXPECT_EQ(e.event_type, CasLogEventType::MountClaim);
+        EXPECT_EQ(e.status, c.status);
+        EXPECT_EQ(e.reason, c.reason_code);
+        EXPECT_EQ(e.writer_epoch, 8u);
+        EXPECT_EQ(e.old_writer_epoch, c.holder_writer_epoch);
+        EXPECT_EQ(e.error_code, c.error_code);
+        EXPECT_FALSE(e.attempts.has_value()) << "claims are not counted";
+        /// A refusal names the holder; a claim that took the slot says nothing more.
+        if (c.status == CasEventStatus::Ok)
+            EXPECT_TRUE(e.error.empty()) << e.error;
+        else
+            EXPECT_NE(e.error.find("server_uuid=" + u128ToHex(c.slot->server_uuid)), String::npos) << e.error;
+    }
+}
+
+/// A claim refused by the owner recheck fences its own body and says so.
+TEST(CASMount, RecheckSelfFenceWritesARelease)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    Layout l("p");
+    Ops ops(b);
+    seedOwner(ops, l, OwnerObject{.server_uuid = UInt128(1), .retired_at_ms = std::nullopt, .owner_life = 2,
+                                  .retirement_verified = false});
+    mustCommit(ops.op.create(l.mountKey("r"), encodeMountLease(liveBody(UInt128(1), 7)), Retry::standard()), "slot");
+
+    std::vector<CasEvent> events;
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, "owner moved from life 1 to life 2", [&]
+    {
+        recheckOwnerAfterClaim(ops.op, l, "r",
+            OwnerExpectation{.server_uuid = UInt128(1), .owner_life = 1, .retired = RetiredOwnerPolicy::Refuse}, 7,
+            [&](CasEvent e) { events.push_back(std::move(e)); });
+    });
+    EXPECT_TRUE(decodeMountLease(ops.op.read(l.mountKey("r"), Retry::standard())->bytes).gc_fenced);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].event_type, CasLogEventType::MountRelease);
+    EXPECT_EQ(events[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(events[0].reason, CasReasonCode::None);
+    EXPECT_EQ(events[0].writer_epoch, 7u);
+    EXPECT_EQ(events[0].attempts, std::optional<UInt64>(1));
 }

@@ -459,7 +459,9 @@ background garbage collector reclaims objects once no part references them anymo
 [`SYSTEM CAS GC REBUILD`](/sql-reference/statements/system#system-cas-gc-rebuild),
 [`SYSTEM CAS DROP POOL MEMBER`](/sql-reference/statements/system#system-cas-drop-pool-member),
 and the [`system.cas_gc_log`](/operations/system-tables/cas_gc_log),
-[`system.cas_mounts`](/operations/system-tables/cas_mounts), and
+[`system.cas_gc`](/operations/system-tables/cas_gc),
+[`system.cas_disks`](/operations/system-tables/cas_disks),
+[`system.cas_pool_members`](/operations/system-tables/cas_pool_members), and
 [`system.cas_log`](/operations/system-tables/cas_log) system tables. See the
 [content-addressed storage documentation](/antalya/cas) for the architecture, operations
 runbooks, and a live-validated quick start.
@@ -551,7 +553,7 @@ disk-level and server-level settings surface.
   that run in parallel. It covers:
   - the fold's read-ahead of checkpoints, ref logs, manifest bodies, and the `HEAD`s of untouched `pending` rows at zero and of spared rows;
   - the planning reads of the orphan-manifest sweep and the read-ahead of `SYSTEM CAS GC REBUILD`;
-  - the `pending_deletes` phase, which runs one `HEAD` and one conditional `DELETE` (`If-Match`) per blob;
+  - the `DeleteScheduledBlobs` phase, which runs one `HEAD` and one conditional `DELETE` (`If-Match`) per blob;
   - the `HEAD` and the conditional `PUT` that creates the deletion intent of each blob that reached zero and has no row, which run as one job inside the fold;
   - the conditional `PUT` that creates the deletion intent of a row whose decision is a create, also a job inside the fold;
   - the namespace janitor's batch deletes of dead ref logs and snapshots.
@@ -564,7 +566,7 @@ disk-level and server-level settings surface.
   the jobs were sent. Above `1`, up to four times this value of jobs are sent and not yet applied; at most this
   value of them run at once; the round thread adds its open stream of the previous run and one inline request. Each
   `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. Events of one blob keep their order. Events of different blobs have no fixed order: an
-  event of a later blob can precede the `IndegZero` event of an earlier blob whose job has not answered. An entry is
+  event of a later blob can precede the `BlobCondemn` event of an earlier blob whose job has not answered. An entry is
   recorded as deleted only if its own `HEAD` and `DELETE` ran; entries whose request failed, or that were
   not submitted, stay pending and are retried in the next round. `1` runs the covered requests one at a time.
   `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead.

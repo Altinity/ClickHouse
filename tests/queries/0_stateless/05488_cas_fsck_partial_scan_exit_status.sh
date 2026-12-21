@@ -43,14 +43,14 @@ SQL
 
 cp -r "${POOL_DIR}/." "${COPY_DIR}/" || { echo "pool copy failed: leaving the pool directory in place"; exit 1; }
 
-# Prints "<label> <exit code> <summary lines> <summary lines with partial=1> <stderr lines with TIMEOUT_EXCEEDED>".
+# Prints "<label> <exit code> <summary lines> <summary lines with is_partial=1> <stderr lines with TIMEOUT_EXCEEDED>".
 function fsck()
 {
     local label="$1"
     shift
     clickhouse-disks -C "$config" --disk cas_ro_05488 --query "cas-fsck $*" > "$OUT" 2> "$ERR"
     local rc=$?
-    echo "$label $rc $(grep -c 'reachable=' "$OUT") $(grep -c 'partial=1' "$OUT") $(grep -c 'TIMEOUT_EXCEEDED' "$ERR")"
+    echo "$label $rc $(grep -c '^status=' "$OUT") $(grep -c 'is_partial=1' "$OUT") $(grep -c 'TIMEOUT_EXCEEDED' "$ERR")"
 }
 
 fsck complete
@@ -68,9 +68,9 @@ ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed: leaving the pool directory in place"; exit 1; }
 LIFECYCLE=$(${CLICKHOUSE_CLIENT} --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'") || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'") || {
     echo "lifecycle query failed: leaving the pool directory in place"; exit 1; }
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 rm -rf "${POOL_DIR:?}"

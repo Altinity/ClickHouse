@@ -4,19 +4,11 @@
 
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadGroupSwitcher.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
 
 #include <chrono>
-
-namespace ProfileEvents
-{
-    extern const Event CASGCReadAheadHit;
-    extern const Event CASGCReadAheadMiss;
-    extern const Event CASGCReadAheadWasted;
-}
 
 namespace DB::ErrorCodes
 {
@@ -55,19 +47,10 @@ GcReadAhead::~GcReadAhead()
     abandonJobs();
     for (const auto & [id, job] : jobs)
         job.wait();
-    size_t wasted = 0;
     for (auto & [key, slot] : reads)
-    {
         slot->future.wait();
-        ++wasted;
-    }
     for (auto & [key, slot] : heads)
-    {
         slot->future.wait();
-        ++wasted;
-    }
-    if (wasted != 0)
-        ProfileEvents::increment(ProfileEvents::CASGCReadAheadWasted, wasted);
 }
 
 template <typename T, typename Request>
@@ -83,8 +66,8 @@ void GcReadAhead::hint(Slots<T> & slots, const String & key, Request request, Re
         ++head_slots_by_family[static_cast<size_t>(family)];
     try
     {
-        /// The worker joins a manual round's query, so the query's stop vetoes the worker's retry of a failed request.
-        /// A scheduled round has no query group, and the switch does nothing.
+        /// The worker joins the round's thread group, so its requests are counted in the round's rows and a manual
+        /// round's query stop vetoes the worker's retry of a failed request.
         pool.scheduleOrThrowOnError([slot, key, requests_ptr = &requests, gen = generation, request,
                                      group = CurrentThread::getGroup()]
         {
@@ -137,11 +120,6 @@ std::optional<T> GcReadAhead::take(Slots<T> & slots, const String & key, Inline 
         slots.erase(it);
         if constexpr (std::is_same_v<T, Meta>)
             --head_slots_by_family[static_cast<size_t>(slot->family)];
-        ProfileEvents::increment(ProfileEvents::CASGCReadAheadHit);
-    }
-    else
-    {
-        ProfileEvents::increment(ProfileEvents::CASGCReadAheadMiss);
     }
 
     if (!tracked)
@@ -159,6 +137,7 @@ std::optional<T> GcReadAhead::take(Slots<T> & slots, const String & key, Inline 
     {
         ++family_stats->issued;
         ++family_stats->awaited;
+        ++family_stats->unhinted;
     }
     else
     {
@@ -217,7 +196,6 @@ void GcReadAhead::discard(Slots<T> & slots, const String & key)
     slot->future.wait();
     if (timed)
         addWait(stats[static_cast<size_t>(slot->family)].wait_ns, wait_from_ns);
-    ProfileEvents::increment(ProfileEvents::CASGCReadAheadWasted);
 }
 
 void GcReadAhead::discardRead(const String & key)
