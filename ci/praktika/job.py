@@ -94,7 +94,7 @@ class Job:
         # GitHub Actions engine only: post this job as a commit status.
         # Ignored (no-op) on the Praktika engine, which always publishes
         # workflow/job status via the GitHub Checks API.
-        enable_commit_status: bool = False
+        enable_commit_status: bool = True
 
         enable_gh_auth: bool = False
 

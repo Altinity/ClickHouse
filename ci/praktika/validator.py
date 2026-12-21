@@ -173,13 +173,15 @@ class Validator:
                 f"Invalid engine [{workflow.engine}], must be one of {_VALID_ENGINES}",
                 workflow.name,
             )
-            if workflow.enable_report and not Settings.GH_AUTH_LAMBDA_NAME:
-                secret = workflow.get_secret(Settings.SECRET_GH_APP)
-                cls.evaluate_check(
-                    bool(secret),
-                    f"Secret [{Settings.SECRET_GH_APP}] must be configured for workflow",
-                    workflow.name,
-                )
+            # NOTE (strtgbb): the fork has no GitHub App and no auth lambda; reports
+            # are published with the job's own GH_TOKEN, so don't require the app secret.
+            # if workflow.enable_report and not Settings.GH_AUTH_LAMBDA_NAME:
+            #     secret = workflow.get_secret(Settings.SECRET_GH_APP)
+            #     cls.evaluate_check(
+            #         bool(secret),
+            #         f"Secret [{Settings.SECRET_GH_APP}] must be configured for workflow",
+            #         workflow.name,
+            #     )
 
             for job in workflow.jobs:
                 cls.evaluate_check(
@@ -274,10 +276,11 @@ class Validator:
                         f"Must be Artifact.Config type, not {type(artifact)}: [{artifact}]",
                         workflow.name,
                     )
-                    if artifact.is_s3_artifact():
-                        assert (
-                            Settings.S3_ARTIFACT_BUCKET
-                        ), "Provide S3_ARTIFACT_BUCKET setting in any .py file in ./ci/settings/* to be able to use s3 for artifacts"
+                    # NOTE (strtgbb): S3_ARTIFACT_BUCKET is set on the job, not when workflows are generated
+                    # if artifact.is_s3_artifact():
+                    #     assert (
+                    #         Settings.S3_ARTIFACT_BUCKET
+                    #     ), "Provide S3_ARTIFACT_BUCKET setting in any .py file in ./ci/settings/* to be able to use s3 for artifacts"
 
             for job in workflow.jobs:
                 if job.requires and workflow.artifacts:
@@ -295,9 +298,10 @@ class Validator:
                     Settings.CI_CONFIG_RUNS_ON
                 ), f"Runner label to run workflow config job must be provided via CACHE_CONFIG_RUNS_ON setting if enable_cache=True, workflow [{workflow.name}]"
 
-                assert (
-                    Settings.CACHE_S3_PATH
-                ), f"CACHE_S3_PATH Setting must be defined if enable_cache=True, workflow [{workflow.name}]"
+                # NOTE (strtgbb): S3_ARTIFACT_BUCKET is set on the job, not when workflows are generated
+                # assert (
+                #     Settings.CACHE_S3_PATH
+                # ), f"CACHE_S3_PATH Setting must be defined if enable_cache=True, workflow [{workflow.name}]"
 
             if workflow.dockers:
                 if not Settings.ENABLE_MULTIPLATFORM_DOCKER_IN_ONE_JOB:
@@ -331,22 +335,23 @@ class Validator:
                 )
 
             if workflow.enable_report:
+                # NOTE (strtgbb): S3_ARTIFACT_BUCKET is set on the job, not when workflows are generated
+                # assert (
+                #     Settings.S3_REPORT_BUCKET
+                # ), f"S3_REPORT_BUCKET Setting must be defined if enable_html=True, workflow [{workflow.name}]"
+                report_bucket = Settings.S3_REPORT_BUCKET.split("/")[0]
+                http_endpoint = (
+                    (Settings.S3_EXTERNAL_BUCKETS or {}).get(report_bucket) or {}
+                ).get("http_endpoint")
                 assert (
-                    Settings.S3_REPORT_BUCKET
-                ), f"S3_REPORT_BUCKET Setting must be defined if enable_html=True, workflow [{workflow.name}]"
-                assert (
-                    Settings.S3_BUCKET_TO_HTTP_ENDPOINT
-                ), f"S3_BUCKET_TO_HTTP_ENDPOINT Setting must be defined if enable_html=True, workflow [{workflow.name}]"
-                assert (
-                    Settings.S3_REPORT_BUCKET.split("/")[0]
-                    in Settings.S3_BUCKET_TO_HTTP_ENDPOINT
-                ), f"S3_BUCKET_TO_HTTP_ENDPOINT Setting must include bucket name [{Settings.S3_REPORT_BUCKET}] from S3_REPORT_BUCKET, workflow [{workflow.name}]"
+                    http_endpoint
+                ), f"S3_EXTERNAL_BUCKETS Setting must include http_endpoint for bucket [{report_bucket}] from S3_REPORT_BUCKET, workflow [{workflow.name}]"
 
             if workflow.enable_cache:
                 for artifact in workflow.artifacts or []:
                     assert (
-                        artifact.is_s3_artifact()
-                    ), f"All artifacts must be of S3 type if enable_cache|enable_html=True, artifact [{artifact.name}], type [{artifact.type}], workflow [{workflow.name}]"
+                        artifact.is_s3_artifact() or artifact.type == Artifact.Type.GH
+                    ), f"All artifacts must be of S3 or GH type if enable_cache|enable_html=True, artifact [{artifact.name}], type [{artifact.type}], workflow [{workflow.name}]"
 
             if workflow.dockers and not workflow.disable_dockers_build:
                 assert Settings.SECRET_DOCKER_REGISTRY, (

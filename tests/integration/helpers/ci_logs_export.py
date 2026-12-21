@@ -184,7 +184,7 @@ BACKFILL_SETTINGS = {**_sender_profile_settings(), "max_execution_time": "0"}
 
 
 # The images whose instances run the binary under test: the base integration
-# test image, and the images derived from it (`FROM clickhouse/integration-test`
+# test image, and the images derived from it (`FROM altinityinfra/integration-test`
 # in ci/docker/integration/*/Dockerfile), each with the environment variable
 # that carries its tag. An instance of any other image
 # (`clickhouse/clickhouse-server` at an old release tag,
@@ -194,8 +194,8 @@ BACKFILL_SETTINGS = {**_sender_profile_settings(), "max_execution_time": "0"}
 # ci/jobs/scripts/integration_tests_configs.py; both the map and the derived
 # images are checked by ci/tests/test_ci_logs_export_images.py.
 CURRENT_BINARY_IMAGE_TAG_ENV = {
-    "clickhouse/integration-test": "DOCKER_BASE_TAG",
-    "clickhouse/integration-test-with-unity-catalog": "DOCKER_BASE_WITH_UNITY_CATALOG_TAG",
+    "altinityinfra/integration-test": "DOCKER_BASE_TAG",
+    "altinityinfra/integration-test-with-unity-catalog": "DOCKER_BASE_WITH_UNITY_CATALOG_TAG",
 }
 
 CLUSTER_CONFIG_TEMPLATE = """<clickhouse>

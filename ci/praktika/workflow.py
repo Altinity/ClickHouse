@@ -50,8 +50,11 @@ class Workflow:
         event: str
         jobs: List[Job.Config]
         engine: str = "praktika"
+        additional_jobs: List[str] = field(default_factory=list)
+        if_condition: str = ""
         branches: List[str] = field(default_factory=list)
         base_branches: List[str] = field(default_factory=list)
+        tags: List[str] = field(default_factory=list)
         artifacts: List[Artifact.Config] = field(default_factory=list)
         dockers: List[Docker.Config] = field(default_factory=list)
         secrets: List[Secret.Config] = field(default_factory=list)
@@ -175,12 +178,25 @@ class Workflow:
             return res
 
         def get_secret(self, name) -> Optional[Secret.Config]:
+            from .settings import Settings
+
             name = str(name)
             names = []
             for secret in self.secrets:
                 if secret.name == name:
                     return secret
                 names.append(secret.name)
+            # NOTE (strtgbb): the fork keeps the CI DB connection as the
+            # `CLICKHOUSE_TEST_STAT_*` trio and the registry password in the
+            # plaintext `DOCKER_PASSWORD`, and never declares the upstream JSON
+            # secrets for these roles; materialize the config here so every
+            # consumer of the lookup is upstream verbatim, and
+            # Secret.Config.get_value composes the JSON from those env vars.
+            if name in (
+                Settings.SECRET_CI_DB_CONNECTION,
+                Settings.SECRET_DOCKER_REGISTRY,
+            ):
+                return Secret.Config(name=name, type=Secret.Type.GH_SECRET)
             message = (
                 f"Failed to find secret [{name}] in workflow [{self.name}]. "
                 f"Available workflow secrets: [{names}]"

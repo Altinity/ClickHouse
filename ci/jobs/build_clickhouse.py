@@ -193,6 +193,73 @@ class JobStages(metaclass=MetaClasses.WithIter):
     UPLOAD_PROFILE_DATA = "profile"
 
 
+def check_ppc64le_build(build_root):
+    asm_path = os.path.join(
+        current_directory,
+        "contrib/llvm-project/libunwind/src/UnwindRegistersSave.S",
+    )
+    ninja_path = os.path.join(build_root, "build.ninja")
+
+    try:
+        with open(asm_path, encoding="utf-8") as asm_file:
+            asm = asm_file.read()
+    except OSError as error:
+        print(f"Could not read libunwind source {asm_path}: {error}")
+        return False
+
+    restored = (
+        "  xxswapd n, n            ;\\\n"
+        "  stxvd2x n, 0, 4         ;\\\n"
+        "  xxswapd n, n            ;\\"
+    )
+    if restored not in asm:
+        print(f"ppc64le unw_getcontext fix is missing from {asm_path}")
+        return False
+
+    # CMAKE_CXX_FLAGS in CMakeCache.txt stays empty. The real flags are on the ninja FLAGS lines.
+    frame_flag = "-Wframe-larger-than=131072"
+    asm_input = "libunwind/src/UnwindRegistersSave.S"
+    found_frame = False
+    found_asm = False
+    found_altivec = False
+    found_sse2 = False
+    try:
+        with open(ninja_path, encoding="utf-8", errors="replace") as ninja:
+            for line in ninja:
+                if "FLAGS" not in line and asm_input not in line:
+                    continue
+                if not found_frame and frame_flag in line:
+                    found_frame = True
+                if not found_asm and asm_input in line:
+                    found_asm = True
+                if "FLAGS" in line:
+                    if "-maltivec" in line and (
+                        "-mcpu=power8" in line or "-mcpu=power9" in line
+                    ):
+                        found_altivec = True
+                    if "-D__SSE2__" in line or "-DNO_WARN_X86_INTRINSICS" in line:
+                        found_sse2 = True
+    except OSError as error:
+        print(f"Could not read {ninja_path}: {error}")
+        return False
+    if not found_altivec:
+        print(f"{ninja_path} FLAGS lines are missing ppc64le AltiVec flags")
+        return False
+    if found_sse2:
+        print(
+            f"{ninja_path} FLAGS lines still define __SSE2__ or NO_WARN_X86_INTRINSICS"
+        )
+        return False
+    if not found_frame:
+        print(f"{frame_flag} is not in {ninja_path}")
+        return False
+    if not found_asm:
+        print(f"{asm_input} is not a build input in {ninja_path}")
+        return False
+    print("ppc64le build checks passed")
+    return True
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="ClickHouse Build Job")
     parser.add_argument(
@@ -350,15 +417,24 @@ def setup_build_caches_env(info):
             os.environ["SCCACHE_S3_NO_CREDENTIALS"] = "true"
     os.makedirs(build_dir, exist_ok=True)
 
-    if info.is_local_run:
+    if info.is_local_run or info.is_community_pr:
         if os.environ.get("SCCACHE_ENDPOINT"):
             print(f"NOTE: Using custom sccache endpoint: {os.environ['SCCACHE_ENDPOINT']}")
-        if os.environ.get("AWS_ACCESS_KEY_ID"):
+        if os.environ.get("AWS_ACCESS_KEY_ID") and not info.is_community_pr:
             print("NOTE: Using custom AWS credentials for sccache")
             # Explicit credentials and anonymous access are mutually exclusive.
             os.environ.pop("SCCACHE_S3_NO_CREDENTIALS", None)
         else:
             os.environ["SCCACHE_S3_NO_CREDENTIALS"] = "true"
+            if not os.environ.get("SCCACHE_BUCKET"):
+                # NOTE (strtgbb): fork PRs and local runs have no S3_ARTIFACT_BUCKET
+                print("NOTE: sccache bucket unset, reading altinity-build-artifacts read-only")
+                os.environ["SCCACHE_BUCKET"] = "altinity-build-artifacts"
+                os.environ["SCCACHE_S3_READ_ONLY"] = "true"
+        # NOTE (strtgbb): sccache will throw an error if AWS credentials are present with SCCACHE_S3_NO_CREDENTIALS=1
+        os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+        os.environ.pop("AWS_ACCESS_KEY_ID", None)
+
     else:
         # Default timeout (10min), can be too low, we run this in docker
         # anyway, will be terminated once the build is finished
@@ -548,6 +624,15 @@ def main():
         official=official,
         is_private=is_private,
     )
+
+    # Link `clickhouse` and `clickhouse-keeper` concurrently. Each ThinLTO link
+    # spends most of its time in a single-threaded thin-link phase, so the two
+    # overlap almost entirely: measured on a 16-core, 62 GB builder with zram,
+    # 114.5 -> 83 min cold and 65.5 -> 48.5 min warm. The memory-derived
+    # default in limit_jobs.cmake budgets ~100 GB per `-g` link and would
+    # allow only one; the real peak of both links together was ~48 GB.
+    if "ENABLE_THINLTO=1" in cmake_cmd:
+        cmake_cmd += " -DPARALLEL_LINK_JOBS=2"
 
     # PGO/BOLT profile integration for release builds.
     pgo_profile = PGO_PROFILE

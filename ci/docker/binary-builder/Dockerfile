@@ -1,8 +1,8 @@
-# docker build -t clickhouse/binary-builder .
+# docker build -t altinityinfra/binary-builder .
 ARG CCTOOLS_TAG
 ARG FROM_TAG
 FROM clickhouse/cctools:${CCTOOLS_TAG} AS cctools
-FROM clickhouse/fasttest:$FROM_TAG
+FROM altinityinfra/fasttest:$FROM_TAG
 ARG TARGETARCH
 ENV CC=clang-${LLVM_VERSION}
 ENV CXX=clang++-${LLVM_VERSION}

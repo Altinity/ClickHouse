@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
 from ci.jobs.scripts.clickhouse_proc import ClickHouseProc
+from ci.praktika.settings import Settings
 from ci.jobs.scripts.coverage_selection import (
     build_candidate_query,
     build_selector_smoke_seed_query,
@@ -24,6 +25,7 @@ class CoverageExporter:
         src: ClickHouseProc,
         dest: CIDBCluster,
         job_name: str,
+        branch: str,
         check_start_time="",
         to_file=False,
     ):
@@ -31,24 +33,31 @@ class CoverageExporter:
         self.dest = dest
         assert to_file or self.dest.is_ready(), "Destination cluster is not ready"
         self.job_name = job_name
+        self.branch = branch
         self.check_start_time = check_start_time or Utils.timestamp_to_str(
             Utils.timestamp()
         )
         self.to_file = to_file
 
     def _query(self, query):
+        # `--param_cidb_password` carries the secret; do not echo the command.
+        # The SQL text uses `{cidb_password:String}` and does not.
+        param = ""
+        if self.dest.pwd:
+            param = f"--param_cidb_password={shlex.quote(self.dest.pwd)} "
         command = (
             f"cd {shlex.quote(self.src.run_path0)} && clickhouse local {self.LOGS_SAVER_CLIENT_OPTIONS} "
             "--only-system-tables --stacktrace --config-file=/etc/clickhouse-server/config.xml "
-            f"--path {shlex.quote(self.src.run_path0)} --query {shlex.quote(query)} "
+            f"--path {shlex.quote(self.src.run_path0)} {param}--query {shlex.quote(query)} "
             "-- --zookeeper.implementation=testkeeper"
         )
         rc, stdout, stderr = Shell.get_res_stdout_stderr(command, verbose=False)
         if rc:
-            # Remote insertion queries contain credentials; do not echo the command.
-            raise RuntimeError(
-                f"Coverage query failed (exit {rc}); inspect the local server log"
-            )
+            detail = stderr
+            if self.dest.pwd:
+                detail = detail.replace(self.dest.pwd, "SECRET[CLICKHOUSE_TEST_STAT_PASSWORD]")
+            head = " ".join(detail.split())[:500]
+            raise RuntimeError(f"Coverage query failed (exit {rc}): {head}")
         return stdout
 
     def do(self):
@@ -73,15 +82,21 @@ class CoverageExporter:
                 f"FROM {source} INTO OUTFILE {sql_string(str(directory / 'coverage_log.tsv'))} FORMAT TSVWithNamesAndTypes"
             )
         else:
+            # NOTE (strtgbb): one shared CIDB table, so tag rows with branch.
+            # Password is `{cidb_password:String}` via `--param_cidb_password`.
+            # `${VAR}` is not expanded in SQL, so that literal fails authentication.
             remote = (
-                f"remoteSecure({sql_string(self.dest.url.removeprefix('https://'))}, "
-                f"'default.checks_coverage_lines', {sql_string(self.dest.user)}, {sql_string(self.dest.pwd)})"
+                f"remoteSecure({sql_string(self.dest.url.removeprefix('https://').split(':')[0])}, "
+                f"{sql_string(f'{Settings.CI_DB_DB_NAME}.checks_coverage_lines')}, "
+                f"{sql_string(self.dest.user)}, "
+                "{cidb_password:String})"
             )
             # The legacy table already accepts second-resolution timestamps. Do
             # not round new exports to an hour or conflate different attempts.
             self._query(
                 f"INSERT INTO FUNCTION {remote} "
-                "SELECT file, line_start, line_end, "
+                "(branch, file, line_start, line_end, check_start_time, check_name, test_name, min_depth, branch_flag) "
+                f"SELECT {sql_string(self.branch)} AS branch, file, line_start, line_end, "
                 f"toDateTime({sql_string(self.check_start_time)}, 'UTC'), {sql_string(self.job_name)}, "
                 f"test_name, min_depth, branch_flag FROM {source}"
             )
@@ -108,12 +123,13 @@ class CoverageExporter:
             )
             if indirect_rows:
                 remote_indirect = remote.replace(
-                    "default.checks_coverage_lines",
-                    "default.checks_coverage_indirect_calls",
+                    "checks_coverage_lines",
+                    "checks_coverage_indirect_calls",
                 )
                 self._query(
                     f"INSERT INTO FUNCTION {remote_indirect} "
-                    f"SELECT toDateTime({sql_string(self.check_start_time)}, 'UTC'), {sql_string(self.job_name)}, "
+                    "(branch, check_start_time, check_name, test_name, caller_name_hash, caller_func_hash, callee_offset, call_count) "
+                    f"SELECT {sql_string(self.branch)} AS branch, toDateTime({sql_string(self.check_start_time)}, 'UTC'), {sql_string(self.job_name)}, "
                     "test_name, caller_name_hash, caller_func_hash, callee_offset, call_count "
                     "FROM system.coverage_indirect_calls FINAL WHERE notEmpty(test_name)"
                 )

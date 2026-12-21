@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import PurePosixPath
 
@@ -21,6 +22,8 @@ from ci.jobs.scripts.workflow_hooks.review_threads import (
 )
 from ci.jobs.scripts.workflow_hooks.store_data import PRODUCT_CODE_PATHS
 from ci.praktika.info import Info
+from ci.praktika.runtime import RunConfig
+from ci.praktika.settings import Settings
 from ci.praktika.utils import Shell
 
 
@@ -45,7 +48,7 @@ DO_NOT_TEST_JOBS = [
 ]
 
 PRELIMINARY_JOBS = [
-    JobNames.STYLE_CHECK,
+    # JobNames.STYLE_CHECK,
     JobNames.FAST_TEST,
 ]
 
@@ -144,13 +147,33 @@ assert (
     f"{JobNames.BUILD} ({BuildTypes.AMD_RELEASE})" in FUNCTIONAL_TEST_FLAKY_CHECK_JOBS
 ), "LLVM_COVERAGE_ONLY_JOBS no longer keeps the amd_release build"
 assert all(
-    j.requires == [ArtifactNames.CH_AMD_RELEASE]
+    # The fork consumes the GH copy of the release build (see `*_GH` artifacts).
+    j.requires == [ArtifactNames.CH_AMD_RELEASE_GH]
     for j in JobConfigs.functional_test_excluded_from_llvm_job
     + JobConfigs.integration_test_excluded_from_llvm_job
 ), "the excluded_from_llvm jobs need a build that LLVM_COVERAGE_ONLY_JOBS does not keep"
 
+# The aarch64/arm exclude tags are meant to skip arm *tests*, but the arm release
+# build and its docker jobs are release artifacts, not tests, so they must keep
+# running even when arm tests are excluded.
+DOCKER_REQUIRED_ARM_JOBS = {
+    "Build (arm_release)",
+    Settings.DOCKER_BUILD_ARM_LINUX_JOB_NAME,
+    Settings.DOCKER_BUILD_MANIFEST_JOB_NAME,
+}
+
+
+def is_ci_excluded_by_tag(job_name, tag):
+    if tag in ("aarch64", "arm") and job_name in DOCKER_REQUIRED_ARM_JOBS:
+        return False
+
+    return tag in job_name.lower()
+
+
 # Must match ci.workflows.pull_request.KEEPER_STRESS_PR_NAME
 KEEPER_STRESS_PR_NAME = "Keeper Stress Tests (PR)"
+# Provides CH_ARM_RELEASE_GH required by the Keeper stress job
+KEEPER_STRESS_BUILD_NAME = "Build (arm_release)"
 
 # What the Keeper stress test exercises: Keeper, its TCP handler, the wire protocol,
 # the Raft library, the `keeper-bench` client and the test itself.
@@ -920,6 +943,12 @@ def _small_pr_skip_decision(job_name, changed_files):
 
     return None
 
+def _is_coverage_family_job(job_name):
+    return (
+        "llvm_coverage" in job_name
+        or "excluded_from_llvm" in job_name
+        or job_name == JobNames.LLVM_COVERAGE
+    )
 
 def should_skip_job(job_name):
     global _info_cache
@@ -938,6 +967,13 @@ def should_skip_job(job_name):
         or Labels.RELEASE_LTS in _info_cache.pr_labels
     ):
         return True, "Skipped for release PR"
+
+    # Coverage rows are keyed by git branch for PR test selection. A tag push
+    # would store GITHUB_REF_NAME (the tag) in that column. Check before the
+    # empty-changed-files return: MasterCI tag runs have no PR file list.
+    if _is_coverage_family_job(job_name) and os.getenv("GITHUB_REF_TYPE") == "tag":
+        return True, "Skipped: coverage is not collected on tag pushes"
+
 
     # A draft is work in progress: the fast test gives the author quick feedback, and the
     # full CI starts when the PR is marked ready for review (the PR workflow also runs on
@@ -1196,6 +1232,21 @@ def should_skip_job(job_name):
         and _amd_performance_skipped(_info_cache)
     ):
         return True, "Skipped, not labeled with 'pr-performance'"
+
+    # The CI tags live in workflow_config.custom_data (see parse_ci_tags.py),
+    # which runs as a pre-hook, so the value is present by the time this runs.
+    ci_exclude_tags = (
+        RunConfig.from_fs(_info_cache.workflow_name).custom_data.get("ci_exclude_tags")
+        or []
+    )
+    for tag in ci_exclude_tags:
+        if is_ci_excluded_by_tag(job_name, tag):
+            # The Keeper stress job is not affected by exclude tags, so keep its binary build
+            if job_name == KEEPER_STRESS_BUILD_NAME and _has_keeper_stress_changes(
+                changed_files
+            ):
+                continue
+            return True, f"Skipped, job name includes excluded tag '{tag}'"
 
     # If only CI scripts changed (no product code), run a minimal set of tests
     # to validate the CI pipeline: stateless batch 1 and amd_asan_ubsan integration batch 1.

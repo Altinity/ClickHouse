@@ -9,16 +9,24 @@ S3_BUCKET_HTTP_ENDPOINT = "clickhouse-builds.s3.amazonaws.com"
 S3_REPORT_BUCKET_HTTP_ENDPOINT = "s3.amazonaws.com/clickhouse-test-reports"
 
 class RunnerLabels:
-    AMD_TINY = ["self-hosted", "amd-tiny"]
-    ARM_TINY = ["self-hosted", "arm-tiny"]
-    AMD_SMALL_CI_SERVICE = ["self-hosted", "amd-small-ci-service"]
-    ARM_SMALL_CI_SERVICE = ["self-hosted", "arm-small-ci-service"]
+    STYLE_CHECK_AMD = ["self-hosted", "altinity-on-demand", "altinity-style-checker"]
+    STYLE_CHECK_ARM = [
+        "self-hosted",
+        "altinity-on-demand",
+        "altinity-style-checker-aarch64",
+    ]
+    # The fork has no tiny pool; upstream's small runners map onto the style-checkers.
+    AMD_TINY = STYLE_CHECK_AMD
+    ARM_TINY = STYLE_CHECK_ARM
+    AMD_SMALL_CI_SERVICE = STYLE_CHECK_AMD
+    ARM_SMALL_CI_SERVICE = STYLE_CHECK_ARM
 
 
 MAIN_BRANCH = "master"
 S3_ARTIFACT_BUCKET = S3_BUCKET_NAME
 S3_REPORT_BUCKET = S3_REPORT_BUCKET_NAME
-CI_CONFIG_RUNS_ON = RunnerLabels.ARM_TINY
+# NOTE (strtgbb): the fork runs the config job on AMD, not upstream's ARM.
+CI_CONFIG_RUNS_ON = RunnerLabels.AMD_TINY
 
 ENABLE_MULTIPLATFORM_DOCKER_IN_ONE_JOB = False
 DOCKER_MERGE_RUNS_ON = RunnerLabels.AMD_SMALL_CI_SERVICE
@@ -33,6 +41,10 @@ S3_REPORT_BUCKET = S3_REPORT_BUCKET_NAME
 S3_BUCKET_TO_HTTP_ENDPOINT = {
     S3_BUCKET_NAME: S3_BUCKET_HTTP_ENDPOINT,
     S3_REPORT_BUCKET_NAME: S3_REPORT_BUCKET_HTTP_ENDPOINT,
+}
+S3_EXTERNAL_BUCKETS = {
+    S3_BUCKET_NAME: {"http_endpoint": S3_BUCKET_HTTP_ENDPOINT},
+    S3_REPORT_BUCKET_NAME: {"http_endpoint": S3_REPORT_BUCKET_HTTP_ENDPOINT},
 }
 COMPRESS_THRESHOLD_MB = 32
 TEXT_CONTENT_EXTENSIONS = [
@@ -54,6 +66,9 @@ CI_DB_TABLE_NAME = "checks"
 # Single JSON connection secret used by praktika CIDB:
 # {"url": ..., "user": ..., "password": ...}
 SECRET_CI_DB_CONNECTION = "clickhouse-test-stat-connection"
+SECRET_CI_DB_URL = "CLICKHOUSE_TEST_STAT_URL"
+SECRET_CI_DB_USER = "CLICKHOUSE_TEST_STAT_LOGIN"
+SECRET_CI_DB_PASSWORD = "CLICKHOUSE_TEST_STAT_PASSWORD"
 
 GH_AUTH_LAMBDA_NAME = f"{PROJECT_SLUG}-gh-token-min"
 GH_AUTH_LAMBDA_REGION: str = "us-east-1"

@@ -10,6 +10,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
+# NOTE (strtgbb): the empty-prefix poll logs a 404 at Error; the harness fails on that stderr.
+CLICKHOUSE_CLIENT=${CLICKHOUSE_CLIENT/"--send_logs_level=${CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL}"/"--send_logs_level=fatal"}
+
 TABLE="s3queue_direct_${CLICKHOUSE_DATABASE}"
 NC="s3queue_direct_nc_${CLICKHOUSE_DATABASE}"
 

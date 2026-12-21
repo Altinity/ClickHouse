@@ -1,9 +1,9 @@
 # rebuild in #33610
-# docker build -t clickhouse/integration-test .
+# docker build -t altinityinfra/integration-test .
 ARG CCTOOLS_TAG
 ARG FROM_TAG=latest
 FROM clickhouse/cctools:${CCTOOLS_TAG} AS cctools
-FROM clickhouse/test-base:$FROM_TAG
+FROM altinityinfra/test-base:$FROM_TAG
 
 SHELL ["/bin/bash", "-c"]
 

@@ -24,6 +24,10 @@ from ci.defs.defs import (
     RunnerLabels,
 )
 LIMITED_MEM = Utils.physical_memory() - 2 * 1024**3
+
+# NOTE (strtgbb): We use ZRAM, so it's okay to use more memory than is physically available
+LIMITED_MEM = LIMITED_MEM * 2
+
 # Keeper stress spins nested Docker inside the integration-tests-runner container.
 # Using nearly all host RAM for the outer container can starve the host runner
 # and lead to "runner lost communication". Reserve a larger margin on the host
@@ -145,10 +149,16 @@ PERF_SELECT_TESTS_HOOK = "python3 ./ci/jobs/scripts/job_hooks/perf_select_tests_
 SELECT_TESTS_HOOK = "python3 ./ci/jobs/scripts/job_hooks/select_tests_hook.py"
 
 BINARY_DOCKER_COMMAND = (
-    f"clickhouse/binary-builder{HOST_NETWORK}"
+    f"altinityinfra/binary-builder{HOST_NETWORK}"
     f"+--memory={BINARY_DOCKER_MEM * 95 // 100}"
     f"+--memory-reservation={BINARY_DOCKER_MEM * 9 // 10}"
     f"+--volume=.:/ClickHouse"
+    '+--env=AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID"+--env=AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY"+--env=S3_ARTIFACT_BUCKET="$S3_ARTIFACT_BUCKET"'
+    # Writes to the ThinLTO cache in Hetzner Object Storage; jobs without them read anonymously
+    '+--env=HETZNER_S3_ACCESS_KEY="$HETZNER_S3_ACCESS_KEY"+--env=HETZNER_S3_SECRET_KEY="$HETZNER_S3_SECRET_KEY"+--env=HETZNER_CACHE_BUCKET="$HETZNER_CACHE_BUCKET"'
+)
+BINARY_DOCKER_COMMAND_SANITIZER = (
+    BINARY_DOCKER_COMMAND + "+--security-opt seccomp=unconfined"
 )
 
 if Utils.is_arm():
@@ -271,6 +281,19 @@ common_build_job_config = Job.Config(
     needs_submodules=True,
 )
 
+# TSan and MSan builds need seccomp disabled so the sanitizer runtimes can manage
+# their address-space layout inside the build container.
+common_sanitizer_build_job_config = Job.Config(
+    name=JobNames.BUILD,
+    runs_on=[],  # from parametrize()
+    requires=[],
+    command='python3 ./ci/jobs/build_clickhouse.py --build-type "{PARAMETER}"',
+    run_in_docker=BINARY_DOCKER_COMMAND_SANITIZER,
+    timeout=3600 * 4,
+    digest_config=build_digest_config,
+    needs_submodules=True,
+)
+
 common_ft_job_config = Job.Config(
     pre_hooks=[CI_LOGS_CREDENTIALS_HOOK, SELECT_TESTS_HOOK],
     name=JobNames.STATELESS,
@@ -281,9 +304,10 @@ common_ft_job_config = Job.Config(
     # --root/--privileged/--cgroupns=host is required for clickhouse-test --memory-limit
     # --ulimit nofile is raised so that azurite-rs (the in-process Azure Blob
     # Storage emulator) does not run out of file descriptors under parallel load
-    run_in_docker=f"clickhouse/stateless-test+--memory={LIMITED_MEM}+--cgroupns=host+--cap-add=SYS_PTRACE+--privileged+--security-opt seccomp=unconfined+--ulimit nofile=1048576:1048576+--tmpfs /tmp/clickhouse:mode=1777+--volume=./ci/tmp/var/lib/clickhouse:/var/lib/clickhouse+--volume=./ci/tmp/etc/clickhouse-client:/etc/clickhouse-client+--volume=./ci/tmp/etc/clickhouse-server:/etc/clickhouse-server+--volume=./ci/tmp/etc/clickhouse-server1:/etc/clickhouse-server1+--volume=./ci/tmp/etc/clickhouse-server2:/etc/clickhouse-server2+--volume=./ci/tmp/var/log:/var/log+root",
+    run_in_docker=f"altinityinfra/stateless-test+--memory={LIMITED_MEM}+--cgroupns=host+--cap-add=SYS_PTRACE+--privileged+--dns-search='.'+--security-opt seccomp=unconfined+--ulimit nofile=1048576:1048576+--tmpfs /tmp/clickhouse:mode=1777+--volume=./ci/tmp/var/lib/clickhouse:/var/lib/clickhouse+--volume=./ci/tmp/etc/clickhouse-client:/etc/clickhouse-client+--volume=./ci/tmp/etc/clickhouse-server:/etc/clickhouse-server+--volume=./ci/tmp/etc/clickhouse-server1:/etc/clickhouse-server1+--volume=./ci/tmp/etc/clickhouse-server2:/etc/clickhouse-server2+--volume=./ci/tmp/var/log:/var/log+root+--env=AZURE_STORAGE_KEY=$AZURE_STORAGE_KEY+--env=AZURE_ACCOUNT_NAME=$AZURE_ACCOUNT_NAME+--env=AZURE_CONTAINER_NAME=$AZURE_CONTAINER_NAME+--env=AZURE_STORAGE_ACCOUNT_URL=$AZURE_STORAGE_ACCOUNT_URL+--env=CLICKHOUSE_TEST_STAT_URL=$CLICKHOUSE_TEST_STAT_URL+--env=CLICKHOUSE_TEST_STAT_LOGIN=$CLICKHOUSE_TEST_STAT_LOGIN+--env=CLICKHOUSE_TEST_STAT_PASSWORD=$CLICKHOUSE_TEST_STAT_PASSWORD",
     digest_config=Job.CacheDigestConfig(
         include_paths=[
+            "./ci/jobs/scripts/pick_endpoint.py",
             "./ci/jobs/functional_tests.py",
             "./ci/jobs/scripts/clickhouse_proc.py",
             "./ci/jobs/scripts/seaweedfs_service.py",
@@ -320,18 +344,29 @@ common_ft_job_config = Job.Config(
             "./tests/config",
             "./tests/*.txt",
             "./ci/docker/stateless-test",
+            "./tests/broken_tests.yaml",
             "./ci/jobs/scripts/functional_tests/setup_seaweedfs.sh",
         ],
     ),
     result_name_for_cidb="Tests",
-    timeout=int(3600 * 2.5),
+    timeout=int(3600 * 3.5),
 )
 
 common_unit_test_job_config = Job.Config(
     name=JobNames.UNITTEST,
     runs_on=[],  # from parametrize()
-    command="python3 ./ci/jobs/unit_tests_job.py --gtest_filter=-FunctionsStress.*",
-    run_in_docker="clickhouse/test-base+--privileged",
+    # Silk's scheduler aborts, and the run writes no gtest.json, when io_uring lacks
+    # IORING_FEAT_CQE_SKIP. Silk* is the silk suites. The other names start that scheduler too.
+    command=(
+        "python3 ./ci/jobs/unit_tests_job.py --gtest_filter=-FunctionsStress.*:Silk*"
+        ":ConnectionPoolTest.TransportsDoNotShareConnectionsButShareGroupMetrics"
+        ":ConnectionPoolTest.FiberAwareHTTPSThroughTunnelingProxyIsRejected"
+        ":IOTestAwsS3Client.RequestsFromConcurrentFibersDoNotBlockSchedulerThreads"
+        ":GCPOAuthInFibers.ConcurrentFibersWaitForOneTokenRefresh"
+        ":QueryCancellationBlocker.BlockersOfConcurrentFibersDoNotMix"
+        ":HTTPConnectionInfo.ScopesOfConcurrentFibersDoNotMix"
+    ),
+    run_in_docker="altinityinfra/test-base+--privileged",
     digest_config=Job.CacheDigestConfig(
         include_paths=[
             "./ci/jobs/unit_tests_job.py",
@@ -347,6 +382,7 @@ common_stress_job_config = Job.Config(
     command="python3 ./ci/jobs/stress_job.py",
     digest_config=Job.CacheDigestConfig(
         include_paths=[
+            "./ci/jobs/scripts/pick_endpoint.py",
             "./tests/queries/0_stateless/",
             "./ci/jobs/stress_job.py",
             # stress_runner.sh drives the log export through clickhouse_proc.py
@@ -362,6 +398,7 @@ common_stress_job_config = Job.Config(
             "./tests/config",
             "./tests/*.txt",
             "./tests/docker_scripts/",
+            "./tests/integration/",  # NOTE (strtgbb): integration tests are gated by fast test, so need to include them
             "./ci/docker/stress-test",
             "./ci/jobs/scripts/log_parser.py",
             # `stress_runner.sh` exports the system logs through
@@ -415,7 +452,7 @@ common_integration_test_job_config = Job.Config(
     # Under `--cgroupns=host` the nested daemon parents its containers at the host's `/docker`,
     # a sibling of this cgroup, so `--memory` bounds only the harness. Explicit because the
     # daemon default is configurable and `host` would silently restore that leak.
-    run_in_docker=f"clickhouse/integration-tests-runner+root+--memory={LIMITED_MEM}+--privileged+--dns-search='.'+--security-opt seccomp=unconfined+--cap-add=SYS_PTRACE+{docker_sock_mount}+--volume=clickhouse_integration_tests_volume:/var/lib/docker+--cgroupns=private+--ulimit nofile=262144:262144{integration_dind_env}",
+    run_in_docker=f"altinityinfra/integration-tests-runner+root+--memory={LIMITED_MEM}+--privileged+--dns-search='.'+--security-opt seccomp=unconfined+--cap-add=SYS_PTRACE+{docker_sock_mount}+--volume=clickhouse_integration_tests_volume:/var/lib/docker+--cgroupns=private+--ulimit nofile=262144:262144+--env=CLICKHOUSE_TEST_STAT_URL=$CLICKHOUSE_TEST_STAT_URL+--env=CLICKHOUSE_TEST_STAT_LOGIN=$CLICKHOUSE_TEST_STAT_LOGIN+--env=CLICKHOUSE_TEST_STAT_PASSWORD=$CLICKHOUSE_TEST_STAT_PASSWORD{integration_dind_env}",
     post_hooks=[
         "python3 ci/jobs/scripts/job_hooks/docker_volume_clean_up_hook.py",
         "python3 ci/jobs/scripts/job_hooks/promql_compliance_upload_hook.py",
@@ -447,7 +484,8 @@ class JobConfigs:
         name=JobNames.STYLE_CHECK,
         runs_on=RunnerLabels.ARM_TINY,
         command="python3 ./ci/jobs/check_style.py",
-        run_in_docker="clickhouse/style-test",
+                run_in_docker="altinityinfra/style-test",
+        enable_commit_status=True,
         enable_gh_auth=True,
     )
     code_review = Job.Config(
@@ -467,7 +505,7 @@ class JobConfigs:
         name=JobNames.FAST_TEST,
         runs_on=RunnerLabels.ARM_LARGE,
         command="python3 ./ci/jobs/fast_test.py",
-        run_in_docker=f"clickhouse/fasttest{HOST_NETWORK}+--volume=./ci/tmp/var/lib/clickhouse:/var/lib/clickhouse+--volume=./ci/tmp/etc/clickhouse-client:/etc/clickhouse-client+--volume=./ci/tmp/etc/clickhouse-server:/etc/clickhouse-server+--volume=./ci/tmp/var/log:/var/log+--volume=.:/ClickHouse",
+        run_in_docker=f"altinityinfra/fasttest{HOST_NETWORK}+--volume=./ci/tmp/var/lib/clickhouse:/var/lib/clickhouse+--volume=./ci/tmp/etc/clickhouse-client:/etc/clickhouse-client+--volume=./ci/tmp/etc/clickhouse-server:/etc/clickhouse-server+--volume=./ci/tmp/var/log:/var/log+--volume=.:/ClickHouse+--env=AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID+--env=AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY+--env=S3_ARTIFACT_BUCKET=$S3_ARTIFACT_BUCKET",
         digest_config=fast_test_digest_config,
         result_name_for_cidb="Tests",
         needs_submodules=True,
@@ -496,7 +534,7 @@ class JobConfigs:
                 parameter=f"{BuildTypes.ARM_TIDY}, {i}/{TIDY_SHARDS}",
                 command=f'python3 ./ci/jobs/build_clickhouse.py --build-type "{BuildTypes.ARM_TIDY}" --shard {i}/{TIDY_SHARDS}',
                 provides=[],
-                runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+                runs_on=RunnerLabels.FUNC_TESTER_AMD,
             )
             for i in range(1, TIDY_SHARDS + 1)
         ]
@@ -505,7 +543,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter=BuildTypes.AMD_TIDY,
             provides=[],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
         ),
     )
     # The merge queue's clang-tidy gate. The full tidy build above walks the whole
@@ -529,31 +567,23 @@ class JobConfigs:
     )
     build_jobs = common_build_job_config.set_post_hooks(
         post_hooks=[
-            "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
-            "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
         ],
     ).parametrize(
         Job.ParamSet(
             parameter=BuildTypes.AMD_DEBUG,
-            provides=[ArtifactNames.CH_AMD_DEBUG],
+            provides=[
+                ArtifactNames.CH_AMD_DEBUG,
+                ArtifactNames.CH_AMD_DEBUG_GH,
+            ],
             runs_on=RunnerLabels.ARM_MEDIUM_CPU,
         ),
         Job.ParamSet(
             parameter=BuildTypes.AMD_ASAN_UBSAN,
-            provides=[ArtifactNames.CH_AMD_ASAN_UBSAN],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
-        ),
-        Job.ParamSet(
-            parameter=BuildTypes.AMD_TSAN,
-            provides=[ArtifactNames.CH_AMD_TSAN],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
-        ),
-        Job.ParamSet(
-            parameter=BuildTypes.AMD_MSAN,
             provides=[
-                ArtifactNames.CH_AMD_MSAN,
-                ArtifactNames.UNITTEST_AMD_MSAN,
-                ArtifactNames.WYRD_UNITTEST_AMD_MSAN,
+                ArtifactNames.CH_AMD_ASAN_UBSAN,
+                ArtifactNames.CH_AMD_ASAN_UBSAN_GH,
             ],
             runs_on=RunnerLabels.ARM_MEDIUM_CPU,
         ),
@@ -561,6 +591,7 @@ class JobConfigs:
             parameter=BuildTypes.ARM_DEBUG,
             provides=[
                 ArtifactNames.CH_ARM_DEBUG,
+                ArtifactNames.CH_ARM_DEBUG_GH,
                 ArtifactNames.UNITTEST_ARM_DEBUG,
                 ArtifactNames.WYRD_UNITTEST_ARM_DEBUG,
             ],
@@ -570,24 +601,53 @@ class JobConfigs:
             parameter=BuildTypes.ARM_ASAN_UBSAN,
             provides=[
                 ArtifactNames.CH_ARM_ASAN_UBSAN,
+                ArtifactNames.CH_ARM_ASAN_UBSAN_GH,
                 ArtifactNames.UNITTEST_ARM_ASAN_UBSAN,
                 ArtifactNames.WYRD_UNITTEST_ARM_ASAN_UBSAN,
             ],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
+        ),
+    ) + common_sanitizer_build_job_config.set_post_hooks(
+        post_hooks=[
+            # "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
+        ],
+    ).parametrize(
+        Job.ParamSet(
+            parameter=BuildTypes.AMD_TSAN,
+            provides=[
+                ArtifactNames.CH_AMD_TSAN,
+                ArtifactNames.CH_AMD_TSAN_GH,
+            ],
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
+        ),
+        Job.ParamSet(
+            parameter=BuildTypes.AMD_MSAN,
+            provides=[
+                ArtifactNames.CH_AMD_MSAN,
+                ArtifactNames.CH_AMD_MSAN_GH,
+                ArtifactNames.UNITTEST_AMD_MSAN,
+                ArtifactNames.WYRD_UNITTEST_AMD_MSAN,
+            ],
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
         ),
         Job.ParamSet(
             parameter=BuildTypes.ARM_TSAN,
             provides=[
                 ArtifactNames.CH_ARM_TSAN,
+                ArtifactNames.CH_ARM_TSAN_GH,
                 ArtifactNames.UNITTEST_ARM_TSAN,
                 ArtifactNames.WYRD_UNITTEST_ARM_TSAN,
             ],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
         ),
         Job.ParamSet(
             parameter=BuildTypes.ARM_MSAN,
-            provides=[ArtifactNames.CH_ARM_MSAN],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            provides=[
+                ArtifactNames.CH_ARM_MSAN,
+                ArtifactNames.CH_ARM_MSAN_GH,
+            ],
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
         ),
     )
     # `clickhouse-examples` (the parser and storage memory profilers of the memory checks) is
@@ -610,49 +670,53 @@ class JobConfigs:
             provides=[
                 ArtifactNames.CH_AMD_LLVM_COVERAGE_BUILD,
             ],
-            runs_on=RunnerLabels.AMD_MEDIUM_CPU,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
         ),
         Job.ParamSet(
             parameter=BuildTypes.PER_TEST_COVERAGE,
             provides=[
                 ArtifactNames.CH_AMD_PER_TEST_COVERAGE_BUILD,
             ],
-            runs_on=RunnerLabels.AMD_MEDIUM_CPU,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
         ),
     )
     release_build_jobs = common_build_job_config.set_post_hooks(
         post_hooks=[
-            "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
-            "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
         ],
     ).parametrize(
         Job.ParamSet(
             parameter=BuildTypes.AMD_RELEASE,
             provides=[
                 ArtifactNames.CH_AMD_RELEASE,
+                ArtifactNames.CH_AMD_RELEASE_GH,
+                ArtifactNames.CH_AMD_RELEASE_STRIPPED,
                 ArtifactNames.DEB_AMD_RELEASE,
                 ArtifactNames.RPM_AMD_RELEASE,
                 ArtifactNames.TGZ_AMD_RELEASE,
             ],
-            runs_on=RunnerLabels.AMD_LARGE,
+            runs_on=RunnerLabels.BUILDER_AMD,
             timeout=3 * 3600,
         ),
         Job.ParamSet(
             parameter=BuildTypes.ARM_RELEASE,
             provides=[
                 ArtifactNames.CH_ARM_RELEASE,
+                ArtifactNames.CH_ARM_RELEASE_GH,
+                ArtifactNames.CH_ARM_RELEASE_STRIPPED,
                 ArtifactNames.DEB_ARM_RELEASE,
                 ArtifactNames.RPM_ARM_RELEASE,
                 ArtifactNames.TGZ_ARM_RELEASE,
             ],
-            runs_on=RunnerLabels.ARM_LARGE,
+            runs_on=RunnerLabels.BUILDER_ARM,
         ),
     )
     cfi_build_job = common_build_job_config.parametrize(
         Job.ParamSet(
             parameter=BuildTypes.AMD_CFI,
             provides=[ArtifactNames.CH_AMD_CFI],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            runs_on=RunnerLabels.ARM_LARGE,
             timeout=4 * 3600,
         ),
     )
@@ -699,8 +763,8 @@ class JobConfigs:
     )
     extra_validation_build_jobs = common_build_job_config.set_post_hooks(
         post_hooks=[
-            "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
-            "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
         ],
     ).parametrize(
         # Job.ParamSet(
@@ -713,8 +777,8 @@ class JobConfigs:
     )
     special_build_jobs = common_build_job_config.set_post_hooks(
         post_hooks=[
-            "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
-            "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
         ],
     ).parametrize(
         Job.ParamSet(
@@ -750,8 +814,11 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter=BuildTypes.PPC64LE,
-            provides=[ArtifactNames.CH_PPC64LE],
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            provides=[
+                ArtifactNames.CH_PPC64LE,
+                ArtifactNames.CH_PPC64LE_GH,
+            ],
+            runs_on=RunnerLabels.BUILDER_AMD,
         ),
         Job.ParamSet(
             parameter=BuildTypes.AMD_COMPAT,
@@ -854,7 +921,7 @@ class JobConfigs:
         name=JobNames.BUILD,
         runs_on=[],  # from parametrize()
         command="python3 ./ci/jobs/build_wasm_parser.py",
-        run_in_docker="clickhouse/wasm-builder",
+        run_in_docker="altinityinfra/wasm-builder",
         timeout=2 * 3600,
         digest_config=Job.CacheDigestConfig(
             include_paths=[
@@ -878,6 +945,18 @@ class JobConfigs:
             provides=[ArtifactNames.CH_WASM_PARSER],
             runs_on=RunnerLabels.ARM_MEDIUM_CPU,
         ),
+    )
+    smoke_test_ppc64le = Job.Config(
+        name=JobNames.SMOKE_TEST_PPC64LE,
+        runs_on=RunnerLabels.FUNC_TESTER_AMD,
+        command="python3 ./ci/jobs/smoke_test_ppc64le.py",
+        digest_config=Job.CacheDigestConfig(
+            include_paths=[
+                "./ci/jobs/smoke_test_ppc64le.py",
+            ],
+        ),
+        requires=[ArtifactNames.CH_PPC64LE_GH],
+        timeout=900,
     )
     install_check_jobs = Job.Config(
         name=JobNames.INSTALL_TEST,
@@ -904,7 +983,7 @@ class JobConfigs:
         # container installing one of them. `CH_*` is needed only where a binary test runs.
         Job.ParamSet(
             parameter="amd_release, deb",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-rpm --no-tgz",
             requires=[
                 ArtifactNames.DEB_AMD_RELEASE,
@@ -913,7 +992,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="amd_release, rpm",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-tgz",
             requires=[
                 ArtifactNames.RPM_AMD_RELEASE,
@@ -922,7 +1001,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="amd_release, tgz",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-rpm",
             requires=[
                 ArtifactNames.TGZ_AMD_RELEASE,
@@ -930,7 +1009,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="arm_release, deb",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-rpm --no-tgz",
             requires=[
                 ArtifactNames.DEB_ARM_RELEASE,
@@ -939,7 +1018,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="arm_release, rpm",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-tgz",
             requires=[
                 ArtifactNames.RPM_ARM_RELEASE,
@@ -948,7 +1027,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="arm_release, tgz",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-rpm",
             requires=[
                 ArtifactNames.TGZ_ARM_RELEASE,
@@ -974,7 +1053,7 @@ class JobConfigs:
     ).parametrize(
         Job.ParamSet(
             parameter="amd_release, deb",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-rpm --no-tgz",
             requires=[
                 ArtifactNames.DEB_AMD_RELEASE,
@@ -983,7 +1062,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="amd_release, rpm",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-tgz",
             requires=[
                 ArtifactNames.RPM_AMD_RELEASE,
@@ -992,7 +1071,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="amd_release, tgz",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-rpm",
             requires=[
                 ArtifactNames.TGZ_AMD_RELEASE,
@@ -1000,7 +1079,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="arm_release, deb",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-rpm --no-tgz",
             requires=[
                 ArtifactNames.DEB_ARM_RELEASE,
@@ -1009,7 +1088,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="arm_release, rpm",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-tgz",
             requires=[
                 ArtifactNames.RPM_ARM_RELEASE,
@@ -1018,7 +1097,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="arm_release, tgz",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             command="python3 ./ci/jobs/install_check.py --no-deb --no-rpm",
             requires=[
                 ArtifactNames.TGZ_ARM_RELEASE,
@@ -1029,17 +1108,17 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_asan_ubsan, flaky check",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
+            requires=[ArtifactNames.CH_AMD_ASAN_UBSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_tsan, flaky check",
             runs_on=RunnerLabels.AMD_LARGE,
-            requires=[ArtifactNames.CH_AMD_TSAN],
+            requires=[ArtifactNames.CH_AMD_TSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_msan, flaky check",
             runs_on=RunnerLabels.AMD_LARGE,
-            requires=[ArtifactNames.CH_AMD_MSAN],
+            requires=[ArtifactNames.CH_AMD_MSAN_GH],
         ),
         # The `amd_debug` flaky check runs in the configuration of the `amd_debug, ParallelReplicas, s3 storage`
         # jobs, always with the plain profile and never with the automatic one (see `functional_tests.py`).
@@ -1051,7 +1130,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_debug, ParallelReplicas, s3 storage, flaky check",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
     )
     # The non-sanitizer (`amd_release`) stateless flaky check. Runs only in the
@@ -1062,7 +1141,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_release, flaky check",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_RELEASE],
+            requires=[ArtifactNames.CH_AMD_RELEASE_GH],
         ),
     )
     # The merge queue reruns the targeted selection (the changed tests and the tests
@@ -1082,7 +1161,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="arm_asan_ubsan, targeted",
             runs_on=RunnerLabels.ARM_LARGE,
-            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
+            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
         ),
     )
     # --root/--privileged/--cgroupns=host is required for clickhouse-test --memory-limit
@@ -1114,7 +1193,7 @@ class JobConfigs:
         runs_on=None,  # set per ParamSet
         command="python3 ./ci/jobs/functional_tests.py --options BugfixValidation",
         # some tests can be flaky due to very slow disks - use tmpfs for temporary ClickHouse files
-        run_in_docker="clickhouse/stateless-test+--privileged+--cgroupns=host+root+--security-opt seccomp=unconfined+--ulimit nofile=1048576:1048576+--tmpfs /tmp/clickhouse:mode=1777",
+        run_in_docker="altinityinfra/stateless-test+--privileged+--cgroupns=host+root+--security-opt seccomp=unconfined+--ulimit nofile=1048576:1048576+--tmpfs /tmp/clickhouse:mode=1777",
         # No digest_config: the Bugfix Validation verdict is intentionally NOT
         # cacheable. Its inputs are not captured by any set of repository files -
         # it depends on (1) the PR's source fix and (2) the master-HEAD binary
@@ -1142,19 +1221,23 @@ class JobConfigs:
         ),
     )
     functional_tests_jobs = common_ft_job_config.parametrize(
-        Job.ParamSet(
-            parameter="amd_asan_ubsan, distributed plan, parallel",
-            # `--distributed-plan` fans each query across local parallel replicas,
-            # multiplying the server-side memory of every in-flight query, so the
-            # aggregate RSS of the parallel suite's co-scheduled queries is heavier
-            # than a normal ASan run and overruns the sanitizer memory cap on the
-            # default 64 GiB runner. Use a LARGE runner (same 32 vCPU as MEDIUM_CPU,
-            # but 128 GiB instead of 64 GiB RAM) so the suite keeps full concurrency
-            # and the default timeout instead of cutting workers - which barely
-            # moved peak RSS and only made the job slower.
-            runs_on=RunnerLabels.AMD_LARGE,
-            requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
-        ),
+        *[
+            Job.ParamSet(
+                parameter=f"amd_asan_ubsan, distributed plan, parallel, {batch}/{total_batches}",
+                # `--distributed-plan` fans each query across local parallel replicas,
+                # multiplying the server-side memory of every in-flight query, so the
+                # aggregate RSS of the parallel suite's co-scheduled queries is heavier
+                # than a normal ASan run and overruns the sanitizer memory cap on the
+                # default 64 GiB runner. Use a LARGE runner (same 32 vCPU as MEDIUM_CPU,
+                # but 128 GiB instead of 64 GiB RAM) so the suite keeps full concurrency
+                # and the default timeout instead of cutting workers - which barely
+                # moved peak RSS and only made the job slower.
+                runs_on=RunnerLabels.AMD_LARGE,
+                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
+            )
+            for total_batches in (2,)
+            for batch in range(1, total_batches + 1)
+        ],
         *[
             Job.ParamSet(
                 parameter=f"amd_asan_ubsan, db disk, distributed plan, sequential, {batch}/{total_batches}",
@@ -1204,7 +1287,7 @@ class JobConfigs:
         ],
         Job.ParamSet(
             parameter="amd_llvm_coverage, ParallelReplicas, s3 storage, sequential",
-            runs_on=RunnerLabels.AMD_SMALL,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
             requires=[ArtifactNames.CH_AMD_LLVM_COVERAGE_BUILD],
             provides=[ArtifactNames.LLVM_COVERAGE_FILE + "_ft_s3_sequential"],
         ),
@@ -1222,67 +1305,74 @@ class JobConfigs:
         ],
         Job.ParamSet(
             parameter="amd_llvm_coverage, AsyncInsert, s3 storage, sequential",
-            runs_on=RunnerLabels.AMD_SMALL,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
             requires=[ArtifactNames.CH_AMD_LLVM_COVERAGE_BUILD],
             provides=[ArtifactNames.LLVM_COVERAGE_FILE + "_ft_s3_async_sequential"],
         ),
         Job.ParamSet(
             parameter="amd_debug, parallel",
             runs_on=RunnerLabels.AMD_MEDIUM_CPU,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="amd_debug, sequential",
             runs_on=RunnerLabels.AMD_SMALL,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
-        Job.ParamSet(
-            parameter="amd_tsan, parallel",
-            runs_on=RunnerLabels.AMD_LARGE,
-            requires=[ArtifactNames.CH_AMD_TSAN],
-        ),
+        *[
+            Job.ParamSet(
+                parameter=f"amd_tsan, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_LARGE,
+                requires=[ArtifactNames.CH_AMD_TSAN_GH],
+            )
+            for total_batches in (4,)
+            for batch in range(1, total_batches + 1)
+        ],
         *[
             Job.ParamSet(
                 parameter=f"amd_tsan, sequential, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_SMALL,
-                requires=[ArtifactNames.CH_AMD_TSAN],
+                requires=[ArtifactNames.CH_AMD_TSAN_GH],
             )
             for total_batches in (2,)
             for batch in range(1, total_batches + 1)
         ],
+        # NOTE (strtgbb): 64g keeps MSan at 6 workers, lower mem can cause workers to be killed
         *[
             Job.ParamSet(
                 parameter=f"amd_msan, parallel, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_LARGE,
-                requires=[ArtifactNames.CH_AMD_MSAN],
+                requires=[ArtifactNames.CH_AMD_MSAN_GH],
+                timeout=3600 * 4,
             )
-            for total_batches in (3,)
+            for total_batches in (6,)
             for batch in range(1, total_batches + 1)
         ],
+        # NOTE (strtgbb): 2/2 was ~3.3h of sequential work and overran 3.5h in teardown.
         *[
             Job.ParamSet(
                 parameter=f"amd_msan, sequential, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_SMALL_MEM,
-                requires=[ArtifactNames.CH_AMD_MSAN],
+                requires=[ArtifactNames.CH_AMD_MSAN_GH],
             )
-            for total_batches in (2,)
+            for total_batches in (4,)
             for batch in range(1, total_batches + 1)
         ],
         Job.ParamSet(
             parameter="amd_debug, distributed plan, s3 storage, parallel",
             runs_on=RunnerLabels.AMD_MEDIUM,  # large machine - no boost, why?
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="amd_debug, distributed plan, s3 storage, sequential",
             runs_on=RunnerLabels.AMD_SMALL,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         *[
             Job.ParamSet(
                 parameter=f"amd_tsan, s3 storage, parallel, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_MEDIUM,
-                requires=[ArtifactNames.CH_AMD_TSAN],
+                requires=[ArtifactNames.CH_AMD_TSAN_GH],
             )
             for total_batches in (3,)
             for batch in range(1, total_batches + 1)
@@ -1291,7 +1381,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"amd_tsan, s3 storage, sequential, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_SMALL_MEM,
-                requires=[ArtifactNames.CH_AMD_TSAN],
+                requires=[ArtifactNames.CH_AMD_TSAN_GH],
             )
             for total_batches in (2,)
             for batch in range(1, total_batches + 1)
@@ -1299,7 +1389,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="arm_release, parallel",
             runs_on=RunnerLabels.ARM_MEDIUM_CPU,
-            requires=[ArtifactNames.CH_ARM_RELEASE],
+            requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         ),
         # The sequential tests take about 48 minutes in total, so a single job ended about 25
         # minutes after the rest of `CORE_BLOCKING_JOB_NAMES` in `ci/workflows/pull_request.py`
@@ -1308,7 +1398,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"arm_release, sequential, {batch}/{total_batches}",
                 runs_on=RunnerLabels.ARM_SMALL,
-                requires=[ArtifactNames.CH_ARM_RELEASE],
+                requires=[ArtifactNames.CH_ARM_RELEASE_GH],
             )
             for total_batches in (2,)
             for batch in range(1, total_batches + 1)
@@ -1345,24 +1435,33 @@ class JobConfigs:
                 parameter=f"{BuildTypes.PER_TEST_COVERAGE}, per_test_coverage, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_SMALL,
                 requires=[ArtifactNames.CH_AMD_PER_TEST_COVERAGE_BUILD],
+                timeout=3600 * 5,
             )
             for total_batches in (SELECTION_CONFIG.coverage_shards,)
             for batch in range(1, total_batches + 1)
         ]
     )
+    # Eight batches: shard 2/4 regularly hits the 3.5h Praktika timeout on
+    # ARM ASan + Azure (e.g. runs 34863139502, 35023807366).
     functional_tests_jobs_azure = common_ft_job_config.set_allow_failure(
         True
     ).parametrize(
-        Job.ParamSet(
-            parameter="arm_asan_ubsan, azure, parallel",
-            runs_on=RunnerLabels.ARM_LARGE,  # ~2h on medium
-            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
-        ),
+        *[
+            Job.ParamSet(
+                parameter=f"arm_asan_ubsan, azure, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.ARM_LARGE,
+                requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
+                timeout=3600 * 4,
+            )
+            for total_batches in (8,)
+            for batch in range(1, total_batches + 1)
+        ],
         *[
             Job.ParamSet(
                 parameter=f"arm_asan_ubsan, azure, sequential, {batch}/{total_batches}",
                 runs_on=RunnerLabels.ARM_SMALL_MEM,
-                requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
+                requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
+                timeout=3600 * 4,
             )
             for total_batches in (2,)
             for batch in range(1, total_batches + 1)
@@ -1628,7 +1727,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"amd_asan_ubsan, db disk, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_MEDIUM,
-                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
+                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN_GH],
             )
             for total_batches in (ASAN_IT_NUM_BATCHES,)
             for batch in range(1, total_batches + 1)
@@ -1637,7 +1736,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"arm_release, distributed plan, {batch}/{total_batches}",
                 runs_on=RunnerLabels.ARM_MEDIUM,
-                requires=[ArtifactNames.CH_ARM_RELEASE],
+                requires=[ArtifactNames.CH_ARM_RELEASE_GH],
             )
             for total_batches in (4,)
             for batch in range(1, total_batches + 1)
@@ -1648,7 +1747,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"amd_tsan, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_MEDIUM,
-                requires=[ArtifactNames.CH_AMD_TSAN],
+                requires=[ArtifactNames.CH_AMD_TSAN_GH],
             )
             for total_batches in (8,)
             for batch in range(1, total_batches + 1)
@@ -1657,9 +1756,9 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"amd_msan, {batch}/{total_batches}",
                 runs_on=RunnerLabels.AMD_MEDIUM,
-                requires=[ArtifactNames.CH_AMD_MSAN],
+                requires=[ArtifactNames.CH_AMD_MSAN_GH],
             )
-            for total_batches in (8,)
+            for total_batches in (10,)
             for batch in range(1, total_batches + 1)
         ],
     )
@@ -1676,15 +1775,15 @@ class JobConfigs:
             Job.ParamSet(
                 parameter="amd_asan_ubsan, flaky",
                 runs_on=RunnerLabels.AMD_MEDIUM,
-                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN],
+                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN_GH],
             )
         )
     )
 
     build_llvm_coverage_job = common_build_job_config.set_post_hooks(
         post_hooks=[
-            "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
-            "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_master_head_hook.py",
+            # "python3 ./ci/jobs/scripts/job_hooks/build_profile_hook.py",
         ],
     ).parametrize(
         Job.ParamSet(
@@ -1761,7 +1860,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_release_excluded_from_llvm",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_RELEASE],
+            requires=[ArtifactNames.CH_AMD_RELEASE_GH],
         ),
     )
 
@@ -1770,7 +1869,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter="amd_release_excluded_from_llvm",
                 runs_on=RunnerLabels.AMD_MEDIUM,
-                requires=[ArtifactNames.CH_AMD_RELEASE],
+                requires=[ArtifactNames.CH_AMD_RELEASE_GH],
             ),
         )
     )
@@ -1791,7 +1890,7 @@ class JobConfigs:
             Job.ParamSet(
                 parameter=f"arm_release, s3 storage, DBReplicated, parallel, {batch}/{total_batches}",
                 runs_on=RunnerLabels.ARM_MEDIUM,
-                requires=[ArtifactNames.CH_ARM_RELEASE],
+                requires=[ArtifactNames.CH_ARM_RELEASE_GH],
             )
             for total_batches in (2,)
             for batch in range(1, total_batches + 1)
@@ -1799,27 +1898,27 @@ class JobConfigs:
         Job.ParamSet(
             parameter="arm_release, s3 storage, DBReplicated, sequential",
             runs_on=RunnerLabels.ARM_SMALL,
-            requires=[ArtifactNames.CH_ARM_RELEASE],
+            requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         ),
         Job.ParamSet(
             parameter="amd_debug, ParallelReplicas, s3 storage, parallel",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="amd_debug, ParallelReplicas, s3 storage, sequential",
             runs_on=RunnerLabels.AMD_SMALL,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="arm_release, AsyncInsert, s3 storage, parallel",
             runs_on=RunnerLabels.ARM_MEDIUM,
-            requires=[ArtifactNames.CH_ARM_RELEASE],
+            requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         ),
         Job.ParamSet(
             parameter="arm_release, AsyncInsert, s3 storage, sequential",
             runs_on=RunnerLabels.ARM_SMALL,
-            requires=[ArtifactNames.CH_ARM_RELEASE],
+            requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         ),
     )
     # The `ParallelReplicas` configuration with `parallel_replicas_plan_based` enabled. Not a coverage
@@ -1829,12 +1928,12 @@ class JobConfigs:
         Job.ParamSet(
             parameter="arm_release, ParallelReplicas, plan-based, s3 storage, parallel",
             runs_on=RunnerLabels.ARM_MEDIUM,
-            requires=[ArtifactNames.CH_ARM_RELEASE],
+            requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         ),
         Job.ParamSet(
             parameter="arm_release, ParallelReplicas, plan-based, s3 storage, sequential",
             runs_on=RunnerLabels.ARM_SMALL,
-            requires=[ArtifactNames.CH_ARM_RELEASE],
+            requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         ),
     )
     # The stateless suite with the clocks of every process shifted to a random time between 2038 and 2080
@@ -1868,7 +1967,7 @@ class JobConfigs:
                 Job.ParamSet(
                     parameter=f"arm_release, {batch}/{total_batches}",
                     runs_on=RunnerLabels.ARM_MEDIUM,
-                    requires=[ArtifactNames.CH_ARM_RELEASE],
+                    requires=[ArtifactNames.CH_ARM_RELEASE_GH],
                 )
                 # With 4 batches a batch took about 93 minutes and was the last job of a third
                 # of the PR runs.
@@ -1903,7 +2002,7 @@ class JobConfigs:
         runs_on=RunnerLabels.ARM_LARGE,
         command="python3 ./ci/jobs/keeper_stress_job.py",
         run_in_docker=(
-            f"clickhouse/integration-tests-runner+root+--memory={KEEPER_DIND_MEM}+--privileged+--dns-search='.'+"
+            f"altinityinfra/integration-tests-runner+root+--memory={KEEPER_DIND_MEM}+--privileged+--dns-search='.'+"
             f"--security-opt seccomp=unconfined+--cap-add=SYS_PTRACE+{docker_sock_mount}+--volume=clickhouse_integration_tests_volume:/var/lib/docker+--cgroupns=private+--ulimit nofile=262144:262144"
             f"{dind_containment_env(KEEPER_DIND_MEM)}"
         ),
@@ -1916,7 +2015,7 @@ class JobConfigs:
                 "./src/Coordination/",
             ],
         ),
-        requires=[ArtifactNames.CH_ARM_RELEASE],
+        requires=[ArtifactNames.CH_ARM_RELEASE_GH],
         result_name_for_cidb="Keeper Stress",
         timeout=24 * 3600,
         post_hooks=["python3 ./ci/jobs/scripts/ingest_keeper_metrics.py"],
@@ -1936,12 +2035,12 @@ class JobConfigs:
     ).parametrize(
         Job.ParamSet(
             parameter="amd_release",
-            runs_on=RunnerLabels.AMD_TINY,
+            runs_on=RunnerLabels.AMD_SMALL,
             requires=[ArtifactNames.DEB_AMD_RELEASE],
         ),
         Job.ParamSet(
             parameter="arm_release",
-            runs_on=RunnerLabels.ARM_TINY,
+            runs_on=RunnerLabels.ARM_SMALL,
             requires=[ArtifactNames.DEB_ARM_RELEASE],
         ),
     )
@@ -1988,22 +2087,22 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_debug",
             runs_on=RunnerLabels.FUNC_TESTER_AMD,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="arm_asan_ubsan",
             runs_on=RunnerLabels.FUNC_TESTER_ARM,
-            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
+            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_tsan",
             runs_on=RunnerLabels.FUNC_TESTER_AMD,
-            requires=[ArtifactNames.CH_AMD_TSAN],
+            requires=[ArtifactNames.CH_AMD_TSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_msan",
             runs_on=RunnerLabels.FUNC_TESTER_AMD,
-            requires=[ArtifactNames.CH_AMD_MSAN],
+            requires=[ArtifactNames.CH_AMD_MSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_release, oracle",
@@ -2056,12 +2155,12 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_debug, targeted",
             runs_on=RunnerLabels.FUNC_TESTER_AMD,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="amd_debug, targeted, old_compatibility",
             runs_on=RunnerLabels.FUNC_TESTER_AMD,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
     )
     lacasadeldolor_jobs = Job.Config(
@@ -2106,7 +2205,7 @@ class JobConfigs:
         # are nested containers too, so without `--cgroupns=private` and the `CI_DIND_*` budgets
         # `docker_in_docker.sh` starts an uncontained daemon, `--memory` bounds only the harness,
         # and a nested OOM spills onto the runner instead of being classified here.
-        run_in_docker=f"clickhouse/integration-tests-runner+root+--memory={LIMITED_MEM}+--privileged+--dns-search='.'+--security-opt seccomp=unconfined+--cap-add=SYS_PTRACE+{docker_sock_mount}+--volume=clickhouse_integration_tests_volume:/var/lib/docker+--cgroupns=private+--ulimit nofile=262144:262144{integration_dind_env}",
+        run_in_docker=f"altinityinfra/integration-tests-runner+root+--memory={LIMITED_MEM}+--privileged+--dns-search='.'+--security-opt seccomp=unconfined+--cap-add=SYS_PTRACE+{docker_sock_mount}+--volume=clickhouse_integration_tests_volume:/var/lib/docker+--cgroupns=private+--ulimit nofile=262144:262144{integration_dind_env}",
         # Dolor shares `clickhouse_integration_tests_volume` with the other DinD jobs, so without
         # this its containers, images and volumes outlive the run and the next job on the runner
         # inherits them. Same hook the other integration-tests-runner jobs register.
@@ -2115,22 +2214,22 @@ class JobConfigs:
         Job.ParamSet(
             parameter="amd_debug",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_DEBUG],
+            requires=[ArtifactNames.CH_AMD_DEBUG_GH],
         ),
         Job.ParamSet(
             parameter="arm_asan_ubsan",
             runs_on=RunnerLabels.ARM_MEDIUM,
-            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
+            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_tsan",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_TSAN],
+            requires=[ArtifactNames.CH_AMD_TSAN_GH],
         ),
         Job.ParamSet(
             parameter="amd_msan",
             runs_on=RunnerLabels.AMD_MEDIUM,
-            requires=[ArtifactNames.CH_AMD_MSAN],
+            requires=[ArtifactNames.CH_AMD_MSAN_GH],
         ),
     )
     # Separate instrumented run: no timings, comparison, sampling, or PR gate.
@@ -2140,7 +2239,7 @@ class JobConfigs:
         name=JobNames.PERFORMANCE,
         runs_on=RunnerLabels.FUNC_TESTER_AMD,
         command='python3 ./ci/jobs/performance_coverage.py --test-options "{PARAMETER}"',
-        run_in_docker="clickhouse/performance-comparison+--security-opt seccomp=unconfined",
+        run_in_docker="altinityinfra/performance-comparison+--security-opt seccomp=unconfined",
         # Whole instrumented XML files can exceed six hours even when placed
         # alone. Allow the balanced collector twelve hours, including export.
         timeout=12 * 3600,
@@ -2163,7 +2262,7 @@ class JobConfigs:
         command='python3 ./ci/jobs/performance_tests.py --test-options "{PARAMETER}"',
         # TODO: switch to stateless-test image
         # Default seccomp blocks `io_uring` (`io_uring.xml`)
-        run_in_docker="clickhouse/performance-comparison+--security-opt seccomp=unconfined",
+        run_in_docker="altinityinfra/performance-comparison+--security-opt seccomp=unconfined",
         digest_config=Job.CacheDigestConfig(
             include_paths=[
                 "./tests/performance/",
@@ -2237,7 +2336,7 @@ class JobConfigs:
         runs_on=RunnerLabels.FUNC_TESTER_ARM,
         command='python3 ./ci/jobs/performance_tests.py --test-options "{PARAMETER}"',
         # Default seccomp blocks `io_uring` (`io_uring.xml`)
-        run_in_docker="clickhouse/performance-comparison+--security-opt seccomp=unconfined",
+        run_in_docker="altinityinfra/performance-comparison+--security-opt seccomp=unconfined",
         digest_config=Job.CacheDigestConfig(
             include_paths=[
                 "./tests/performance/",
@@ -2277,7 +2376,7 @@ class JobConfigs:
         command='python3 ./ci/jobs/performance_tests.py --test-options "{PARAMETER}"',
         # TODO: switch to stateless-test image
         # Default seccomp blocks `io_uring` (`io_uring.xml`)
-        run_in_docker="clickhouse/performance-comparison+--security-opt seccomp=unconfined",
+        run_in_docker="altinityinfra/performance-comparison+--security-opt seccomp=unconfined",
         digest_config=Job.CacheDigestConfig(
             include_paths=[
                 "./tests/performance/",
@@ -2330,7 +2429,7 @@ class JobConfigs:
                 "./tests/config/users.d/ci_logs_sender.yaml",
             ],
         ),
-        run_in_docker="clickhouse/stateless-test+--shm-size=16g",
+        run_in_docker="altinityinfra/stateless-test+--shm-size=16g",
     ).parametrize(
         Job.ParamSet(
             parameter=BuildTypes.AMD_RELEASE,
@@ -2351,7 +2450,7 @@ class JobConfigs:
         runs_on=RunnerLabels.ARM_MEDIUM_STORAGE,
         command='python3 ./ci/jobs/nightly_extended_performance.py --test-options "{PARAMETER}"',
         # Default seccomp blocks `io_uring` (`io_uring.xml`)
-        run_in_docker="clickhouse/performance-comparison+--security-opt seccomp=unconfined",
+        run_in_docker="altinityinfra/performance-comparison+--security-opt seccomp=unconfined",
         timeout=16 * 3600,
         result_name_for_cidb="Tests",
     ).parametrize(
@@ -2367,7 +2466,7 @@ class JobConfigs:
         name=JobNames.PERFORMANCE,
         runs_on=RunnerLabels.ARM_MEDIUM_STORAGE,
         command='python3 ./ci/jobs/nightly_extended_performance.py --test-options "{PARAMETER}"',
-        run_in_docker="clickhouse/performance-comparison+--security-opt seccomp=unconfined",
+        run_in_docker="altinityinfra/performance-comparison+--security-opt seccomp=unconfined",
         timeout=16 * 3600,
         result_name_for_cidb="Tests",
     ).parametrize(
@@ -2403,14 +2502,12 @@ class JobConfigs:
                 "./docs/changelogs/",
             ],
         ),
-        run_in_docker="clickhouse/docs-builder",
+        run_in_docker="altinityinfra/docs-builder",
     )
     docker_server = Job.Config(
         name=JobNames.DOCKER_SERVER,
         runs_on=RunnerLabels.AMD_SMALL_CI_SERVICE,
-        # --apt-mirror-region points apt at the in-region AWS Ubuntu mirror; the
-        # runners are in us-east-1, where Canonical's mirrors are often unreachable.
-        command="python3 ./ci/jobs/docker_server.py --tag-type head --allow-build-reuse --apt-mirror-region us-east-1",
+        command="python3 ./ci/jobs/docker_server.py --tag-type head --allow-build-reuse --push --no-scratch",
         digest_config=Job.CacheDigestConfig(
             include_paths=[
                 "./ci/jobs/docker_server.py",
@@ -2418,17 +2515,22 @@ class JobConfigs:
                 "./ci/jobs/scripts/buildx.py",
                 "./docker/server",
                 "./docker/keeper",
+                ".github/grype",
+                ".github/workflows/grype_scan.yml",
             ],
         ),
-        requires=["Build (amd_release)", "Build (arm_release)"],
+        requires=[
+            ArtifactNames.DEB_AMD_RELEASE,
+            ArtifactNames.DEB_ARM_RELEASE,
+            ArtifactNames.TGZ_AMD_RELEASE,
+            ArtifactNames.TGZ_ARM_RELEASE,
+        ],
         post_hooks=["python3 ./ci/jobs/scripts/job_hooks/docker_clean_up_hook.py"],
     )
     docker_keeper = Job.Config(
         name=JobNames.DOCKER_KEEPER,
         runs_on=RunnerLabels.AMD_SMALL_CI_SERVICE,
-        # --apt-mirror-region points apt at the in-region AWS Ubuntu mirror; the
-        # runners are in us-east-1, where Canonical's mirrors are often unreachable.
-        command="python3 ./ci/jobs/docker_server.py --tag-type head --allow-build-reuse --apt-mirror-region us-east-1",
+        command="python3 ./ci/jobs/docker_server.py --tag-type head --allow-build-reuse --push --no-scratch",
         digest_config=Job.CacheDigestConfig(
             include_paths=[
                 "./ci/jobs/docker_server.py",
@@ -2436,9 +2538,14 @@ class JobConfigs:
                 "./ci/jobs/scripts/buildx.py",
                 "./docker/server",
                 "./docker/keeper",
+                ".github/grype",
+                ".github/workflows/grype_scan.yml",
             ],
         ),
-        requires=["Build (amd_release)", "Build (arm_release)"],
+        requires=[
+            ArtifactNames.TGZ_AMD_RELEASE,
+            ArtifactNames.TGZ_ARM_RELEASE,
+        ],
         post_hooks=["python3 ./ci/jobs/scripts/job_hooks/docker_clean_up_hook.py"],
     )
     # Both fuzzers run against two builds. The release build is the wrong-result
@@ -2462,7 +2569,7 @@ class JobConfigs:
                 "./ci/docker/sqlancer-test",
             ],
         ),
-        run_in_docker="clickhouse/sqlancer-test+-e SLACK_WEBHOOK_CORE_QA",
+        run_in_docker="altinityinfra/sqlancer-test+-e SLACK_WEBHOOK_CORE_QA",
         # 5h sqlancer run (set in sqlancer_job.sh) plus server start/teardown.
         timeout=3600 * 5 + 1800,
     ).parametrize(
@@ -2474,7 +2581,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="arm_asan_ubsan",
             runs_on=RunnerLabels.FUNC_TESTER_ARM,
-            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
+            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
         ),
     )
     sqlancer_pp_jobs = Job.Config(
@@ -2488,7 +2595,7 @@ class JobConfigs:
                 "./ci/docker/sqlancer-test",
             ],
         ),
-        run_in_docker="clickhouse/sqlancer-test",
+        run_in_docker="altinityinfra/sqlancer-test",
         timeout=3600,
     ).parametrize(
         Job.ParamSet(
@@ -2499,7 +2606,7 @@ class JobConfigs:
         Job.ParamSet(
             parameter="arm_asan_ubsan",
             runs_on=RunnerLabels.FUNC_TESTER_ARM,
-            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN],
+            requires=[ArtifactNames.CH_ARM_ASAN_UBSAN_GH],
         ),
     )
     # The data lake foreign-writer fuzzer (`tests/datalake_fuzzer`) on the integration test
@@ -2538,7 +2645,7 @@ class JobConfigs:
             ],
         ),
         requires=[ArtifactNames.CH_ARM_RELEASE],
-        run_in_docker="clickhouse/stateless-test",
+        run_in_docker="altinityinfra/stateless-test",
         timeout=10800,
     )
     sqllogic_test_master_job = Job.Config(
@@ -2553,7 +2660,7 @@ class JobConfigs:
             ],
         ),
         requires=[ArtifactNames.CH_ARM_RELEASE],
-        run_in_docker="clickhouse/stateless-test",
+        run_in_docker="altinityinfra/stateless-test",
         timeout=10800,
     )
     docs_examples_job = Job.Config(
@@ -2579,7 +2686,7 @@ class JobConfigs:
             + build_digest_config.include_paths,
         ),
         requires=[ArtifactNames.CH_ARM_RELEASE],
-        run_in_docker="clickhouse/stateless-test",
+        run_in_docker="altinityinfra/stateless-test",
         timeout=3600,
     )
     # The merge-queue copy of `docs_examples_job`, which reruns the examples
@@ -2617,7 +2724,7 @@ class JobConfigs:
             ],
         ),
         requires=[ArtifactNames.CH_ARM_RELEASE],
-        run_in_docker="clickhouse/stateless-test",
+        run_in_docker="altinityinfra/stateless-test",
         timeout=10800,
     )
     jepsen_keeper = Job.Config(
@@ -2714,7 +2821,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="aarch64",
-            runs_on=RunnerLabels.ARM_LARGE,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
             provides=[
                 ArtifactNames.CLICKHOUSE_PGO_PROFILE_ARM,
                 ArtifactNames.CLICKHOUSE_BOLT_PROFILE_ARM,
@@ -2724,7 +2831,7 @@ class JobConfigs:
     parser_memory_check_job = Job.Config(
         name=JobNames.PARSER_MEMORY_CHECK,
         runs_on=RunnerLabels.ARM_SMALL,
-        run_in_docker="clickhouse/test-base",
+        run_in_docker="altinityinfra/test-base",
         command="python3 ./ci/jobs/parser_memory_check.py",
         requires=[ArtifactNames.CLICKHOUSE_EXAMPLES],
         result_name_for_cidb="Tests",
@@ -2738,7 +2845,7 @@ class JobConfigs:
     storage_memory_check_job = Job.Config(
         name=JobNames.STORAGE_MEMORY_CHECK,
         runs_on=RunnerLabels.ARM_SMALL,
-        run_in_docker="clickhouse/test-base",
+        run_in_docker="altinityinfra/test-base",
         command="python3 ./ci/jobs/storage_memory_check.py",
         requires=[ArtifactNames.CLICKHOUSE_EXAMPLES],
         result_name_for_cidb="Tests",
@@ -2767,7 +2874,7 @@ class JobConfigs:
         ),
         Job.ParamSet(
             parameter="aarch64",
-            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            runs_on=RunnerLabels.FUNC_TESTER_AMD,
             provides=[ArtifactNames.TOOLCHAIN_PGO_BOLT_ARM],
         ),
     )
@@ -2780,7 +2887,7 @@ class JobConfigs:
     vector_search_stress_job = Job.Config(
         name="Vector Search Stress",
         runs_on=RunnerLabels.ARM_LARGE_STORAGE,
-        run_in_docker="clickhouse/performance-comparison",
+        run_in_docker="altinityinfra/performance-comparison",
         command="python3 ./ci/jobs/vector_search_stress_tests.py",
         timeout=6 * 3600,
     )
@@ -2791,7 +2898,7 @@ class JobConfigs:
     build_profile_diff_job = Job.Config(
         name=JobNames.BUILD_PROFILE_DIFF,
         runs_on=RunnerLabels.ARM_SMALL,
-        run_in_docker="clickhouse/stateless-test",
+        run_in_docker="altinityinfra/stateless-test",
         requires=["Build (arm_release)"],
         command="python3 ./ci/jobs/build_profile_diff_job.py",
         pre_hooks=[CI_LOGS_CREDENTIALS_HOOK],
@@ -2808,7 +2915,7 @@ class JobConfigs:
     llvm_coverage_job = Job.Config(
         name=JobNames.LLVM_COVERAGE,
         runs_on=RunnerLabels.AMD_SMALL,
-        run_in_docker="clickhouse/test-base",
+        run_in_docker="altinityinfra/test-base",
         requires=[
             ArtifactNames.CH_AMD_LLVM_COVERAGE_BUILD,
             ArtifactNames.UNITTEST_LLVM_COVERAGE,
@@ -2842,7 +2949,7 @@ class JobConfigs:
     promql_compliance_job = Job.Config(
         name=JobNames.PROMQL_COMPLIANCE,
         runs_on=RunnerLabels.ARM_TINY,
-        run_in_docker="clickhouse/test-base",
+        run_in_docker="altinityinfra/test-base",
         # Wait for integration upload post-hooks, including failed integration jobs.
         run_after=[
             j.name
@@ -2865,7 +2972,7 @@ class JobConfigs:
         name=JobNames.SIGN_MACOS,
         runs_on=RunnerLabels.RELEASE_RUNNER,
         command="python3 ./ci/jobs/sign_macos_binary.py --build-type {PARAMETER}",
-        run_in_docker="clickhouse/utils+--network=host+root",
+        run_in_docker="altinityinfra/utils+--network=host+root",
         timeout=3600,
         digest_config=Job.CacheDigestConfig(
             include_paths=build_digest_config.include_paths

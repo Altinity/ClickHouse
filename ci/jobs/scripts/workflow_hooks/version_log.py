@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import List
 
 from praktika.info import Info
+from praktika.runtime import RunConfig
 from praktika.utils import Shell
 
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
@@ -103,15 +104,20 @@ def _add_build_to_version_history():
         f"git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow --prune --no-recurse-submodules --filter=tree:0 origin {info.git_branch} ||:"
     )
     version = CHVersion.get_current_version(no_strict=True)
-    cidb = CIDBCluster()
 
-    _backfill_skipped_commits(info, cidb)
+    # NOTE (strtgbb): Altinity CI has no version_history table
+    # cidb = CIDBCluster()
 
-    data = _version_history_row(info, info.sha, version)
-    print(f"Update version log: [{data}]")
-    cidb.insert_json(table="version_history", json_str=data)
+    # _backfill_skipped_commits(info, cidb)
+
+    # data = _version_history_row(info, info.sha, version)
+    # print(f"Update version log: [{data}]")
+    # cidb.insert_json(table="version_history", json_str=data)
     # stores actual version data in pipline storage, to be used by jobs that need it
     version.store_version_data_in_ci_pipeline()
+    workflow_config = RunConfig.from_fs(info.workflow_name)
+    workflow_config.custom_data["version"] = version.to_dict()
+    workflow_config.dump()
 
 
 if __name__ == "__main__":
