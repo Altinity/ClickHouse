@@ -1497,7 +1497,7 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     /// A merge removes its temporary projection parts through this transaction because the part destructor removes through
     /// the disk in another one, which has none of these staged files. Only staging changes, so this runs before the gate;
     /// a private staging payload is removed best effort once its last owner is gone.
-    if (!committed && !failed)
+    if (!committed && failure == Failure::None)
     {
         if (auto r = routeOf(path); r && !r->ref.empty())
         {
