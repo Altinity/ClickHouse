@@ -882,16 +882,16 @@ void IcebergMetadata::truncate(ContextPtr context, std::shared_ptr<DataLake::ICa
     // non-transactional catalogs are handled uniformly.
     const auto & resolver = persistent_components.path_resolver;
 
-    bool is_transactional = (catalog != nullptr && catalog->isTransactional());
-
+    /// Like every other writer: tables with a catalog get `<N>-<uuid>.metadata.json` names,
+    /// derived from the base metadata file, so the base must be set before generating the name.
     FileNamesGenerator filename_generator(
         resolver.getTableLocation(),
-        is_transactional,
+        /* use_uuid_in_metadata */ catalog != nullptr,
         persistent_components.metadata_compression_method,
         write_format);
 
-    Int32 new_metadata_version = actual_table_state_snapshot.metadata_version + 1;
-    filename_generator.setVersion(new_metadata_version);
+    filename_generator.setBaseMetadataFile(
+        actual_table_state_snapshot.metadata_version, actual_table_state_snapshot.metadata_file_path);
 
     auto metadata_info = filename_generator.generateMetadataPathWithInfo();
 
