@@ -50,8 +50,9 @@ request atomically before its body is read, and disarms itself):
   at `rate_bytes_per_s` (default 128 KiB/s). A complete body is forwarded; a short one is never forwarded.
   Optional `pause_after_bytes` stops the reader once, until `POST /resume_paced {request_id}` resumes it at the
   same rate. `/stats` lists active `paused_ids` and traces `paused`, `resumed` and the store's `upstream_result`
-  (HTTP status or null with a transport error) for that request. `{"unpace": {"request_id"}}` makes the
-  claimed request read the rest at full speed and traces an `unpaced` event with the byte count at that moment.
+  (HTTP status or null with a transport error) for that request.
+  `{"unpace": {"request_id": ...}}` removes the rate limit. A paused reader still waits for `/resume_paced`
+  before reading at full speed. The `unpaced` event records the byte count when the reader applies the change.
   `/stats` carries `paced_trace`: records with `event` `began` (request id, method, key, upload id, part number,
   content length, receive buffer), `progress` (bytes read, about once a second), `unpaced` and `ended` (bytes read,
   `outcome`).
@@ -145,6 +146,8 @@ _generation = [0]
 _unpaced_ids = set()
 _paused_ids = set()
 _paced_condition = threading.Condition(_cfg_lock)
+# If the test never resumes the PUT, the proxy should report the timeout well before the client's
+# `request_timeout_ms` expires (300 s in `storage_conf_cut.xml`).
 PACED_PAUSE_TIMEOUT_S = 120
 PACED_DEFAULT_RATE = 128 * 1024
 PACED_TICK_S = 0.1
@@ -394,6 +397,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return True
 
     def _paced_event(self, claim, **fields):
+        """Append the event. Return False if a reset invalidated the claim."""
         with _cfg_lock:
             return self._paced_event_locked(claim, **fields)
 

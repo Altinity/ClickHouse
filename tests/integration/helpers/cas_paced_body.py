@@ -55,7 +55,7 @@ def now_mono_ms(control_url):
 
 
 def release_pace(control_url, record):
-    """Makes the proxy read the rest of the claimed request at full speed."""
+    """Remove the rate limit. A paused reader still needs an explicit `/resume_paced`."""
     control_call(control_url, "/config", {"unpace": {"request_id": record["request_id"]}})
 
 

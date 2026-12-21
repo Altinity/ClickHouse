@@ -2180,6 +2180,8 @@ def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     with resume_paced_on_exit(cluster.proxy_url, record):
         assert fetches_of(node_cut, name) == 1
         in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
+        # Even an empty table has `format_version.txt`, so a missing directory must fail this check.
+        # A part appears only once its ref is published. Neither `tmp-fetch_*` nor the final name should appear yet.
         assert in_flight == ["format_version.txt"], in_flight
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
