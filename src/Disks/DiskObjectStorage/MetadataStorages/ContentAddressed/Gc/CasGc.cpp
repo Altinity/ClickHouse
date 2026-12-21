@@ -1315,10 +1315,12 @@ void Gc::redeleteBlobs(
                 queue_changed.notify_all();
             });
 
-            /// Counted right after the answer, before the bookkeeping that can fail the round. The event and the report
-            /// are counted together, so `CASBlobsDeleted` and `blobs_deleted` of `system.cas_gc_log` count the same deletes.
-            const auto count_answered_delete = [&](size_t row, Removal removal)
+            /// Record each answer under the queue lock before later bookkeeping can fail the round.
+            /// Update the event and report together so `CASBlobsDeleted` and `system.cas_gc_log.blobs_deleted` count the same deletes.
+            const auto record_row_answer = [&](size_t row, Removal removal)
             {
+                rows[row] = Row::Answered;
+                removals[row] = removal;
                 ++ctx.report.bodies_deleted;
                 switch (removal)
                 {
@@ -1400,24 +1402,15 @@ void Gc::redeleteBlobs(
                 {
                     chassert(answer.size() == chunk_rows.size());
                     for (size_t i = 0; i < chunk_rows.size(); ++i)
-                    {
-                        rows[chunk_rows[i]] = Row::Answered;
-                        removals[chunk_rows[i]] = answer[i];
-                        count_answered_delete(chunk_rows[i], answer[i]);
-                    }
+                        record_row_answer(chunk_rows[i], answer[i]);
                     blob_chunk_size.onAnswered(chunk, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), attempt_timeout_ms);
                     released = true;
                 }
                 else
                 {
                     for (size_t i = 0; i < answered.size(); ++i)
-                    {
-                        if (!answered[i])
-                            continue;
-                        rows[chunk_rows[i]] = Row::Answered;
-                        removals[chunk_rows[i]] = *answered[i];
-                        count_answered_delete(chunk_rows[i], *answered[i]);
-                    }
+                        if (answered[i])
+                            record_row_answer(chunk_rows[i], *answered[i]);
                     if (failure == ChunkFailure::Requeue && !unanswered.empty())
                     {
                         /// A partial answer says the store is up: only its unanswered keys go back, at the same size.

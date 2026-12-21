@@ -4553,6 +4553,72 @@ TEST(CASGCRedeleteConcurrency, DeleteMarkerKeepsTheOtherAnswersOfItsReply)
     }
 }
 
+/// Both keys in the last request were removed. A marker on an unrequested key still fails the round,
+/// so the diagnostic uses the first row of that request even though it has no unanswered row.
+TEST(CASGCRedeleteConcurrency, ForeignDeleteMarkerKeepsAllAnswersAndFailsTheRound)
+{
+    constexpr size_t chunk_size = 2;
+    auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    std::vector<String> applied;
+    auto store = openPoolWithIoConcurrency(backend, 1, 1, 0, {}, std::nullopt, chunk_size);
+    Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
+    gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
+    ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+    ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+    const auto pending = previewPendingDeletes(gc);
+    ASSERT_EQ(pending.size(), kBlobs);
+    const size_t first_row = pending.size() - chunk_size;
+
+    OperationForTest op(*backend);
+    const auto read_state = [&] { return decodeGcState((*op).read(store->layout().gcStateKey(), Retry::once()).value().bytes); };
+    const auto before = read_state();
+    store->setEventSink([&applied](const CasEvent & event)
+    {
+        if (event.event_type == CasLogEventType::BlobDelete && event.status == CasEventStatus::Ok && event.reason == CasReasonCode::None)
+            applied.push_back(event.blob_hash);
+    });
+    backend->takeRequests();
+    backend->reply = [&backend, first_key = pending[first_row].key](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        auto answers = backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        if (removals.front().key == first_key)
+            throw Backend::BatchDeleteMarker(
+                DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "delete marker on 'foreign'"), std::move(answers));
+        return answers;
+    };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    gc.setPhaseSink(recordPendingDeletes(rows));
+    ScopedLogCapture capture("CasGc", "warning");
+    RoundReport progress;
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'foreign'", [&]
+    {
+        gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+    });
+
+    const auto requests = backend->takeRequests();
+    ASSERT_EQ(requests.size(), pending.size() / chunk_size);
+    for (size_t i = 0; i < requests.size(); ++i)
+        EXPECT_EQ(requests[i], (std::vector<String>{pending[i * chunk_size].key, pending[i * chunk_size + 1].key}));
+    EXPECT_TRUE(allBlobsAbsent(*backend, *store));
+    EXPECT_EQ(progress.bodies_deleted, kBlobs);
+    EXPECT_EQ(progress.deleted, kBlobs);
+    EXPECT_EQ(progress.body_delete_failed, 0u);
+    ASSERT_EQ(rows->rows.size(), 1u);
+    EXPECT_EQ(rows->rows.front().at("delete_chunk_jobs_failed"), 1u);
+    EXPECT_EQ(capture.count(fmt::format("shard 0, row {}, 0 keys, first key '{}'", first_row, pending[first_row].key)), 1u);
+    std::vector<String> expected_applied;
+    for (const auto & entry : pending)
+        expected_applied.push_back(blobIdOf(entry.ref));
+    EXPECT_EQ(applied, expected_applied);
+
+    const auto after = read_state();
+    EXPECT_EQ(after.round, before.round);
+    EXPECT_EQ(after.snap_generation, before.snap_generation);
+    EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+}
+
 /// Recording the answer that came with a delete marker fails: the round still fails with the marker.
 TEST(CASGCRedeleteConcurrency, FailureToRecordAnAnswerDoesNotHideADeleteMarker)
 {
