@@ -559,6 +559,7 @@ public:
     /// Bad answers that set or lowered the ceiling.
     uint64_t lowerings() const { return ceiling_lowerings; }
     bool trialRunning() const { return larger.keys || single.keys; }
+    size_t trialLargerSlotsForTest() const { return in_flight[static_cast<size_t>(Kind::TrialLarger)]; }
 
     /// Bounds the size by `limit` and by `max_keys_in_flight / workers`. A wave runs trial rounds only when it starts
     /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
@@ -883,6 +884,26 @@ public:
     {
         std::lock_guard lock(blob_chunk_mutex);
         blob_chunk_hook = std::move(hook);
+    }
+
+    enum class BlobDeleteWorkerPoint : uint8_t
+    {
+        BeforeUnansweredReserve,
+        BeforeRetryInsert,
+        WaitForWork,
+        ExitWorker,
+    };
+
+    /// Set between rounds. The worker holds the queue mutex except at BeforeUnansweredReserve.
+    /// WaitForWork and ExitWorker report the number of requests still in flight and must not throw.
+    /// The two fault sites pass no count. No hook may wait for another worker.
+    using BlobDeleteWorkerHook = std::function<void(BlobDeleteWorkerPoint, std::optional<size_t> in_flight)>;
+    void setBlobDeleteWorkerHookForTest(BlobDeleteWorkerHook hook) { blob_delete_worker_hook = std::move(hook); }
+
+    size_t blobDeleteTrialLargerSlotsForTest() const
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        return blob_chunk_size.trialLargerSlotsForTest();
     }
 
     enum class BlobDeleteWaveFaultPoint : uint8_t
@@ -1227,6 +1248,8 @@ private:
         std::exception_ptr exception;
     };
 
+    class BlobDeleteWave;
+
     struct IoJobsResult
     {
         /// Jobs enqueued on the pool.
@@ -1502,6 +1525,7 @@ private:
     std::function<uint64_t()> mono_us_fn;
     std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook;
     std::function<void(BlobDeleteWaveFaultPoint)> blob_delete_wave_fault_hook;
+    BlobDeleteWorkerHook blob_delete_worker_hook;
 
     /// The successor of a fold cursor, remembered from this process's own fold that ended at an absent
     /// key. In-process only: nothing is persisted and `cas_fold_seal` does not change.

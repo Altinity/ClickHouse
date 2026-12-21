@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -4929,6 +4930,200 @@ std::exception_ptr slowDown()
 {
     return std::make_exception_ptr(DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "Please reduce your request rate."));
 }
+
+using WorkerPoint = Gc::BlobDeleteWorkerPoint;
+
+class ChunkCompletionFaultTest : public ::testing::TestWithParam<WorkerPoint> {};
+
+TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
+{
+    constexpr size_t workers = kBlobTrialMinWorkers;
+    /// At one key per regular request, 64 rows admit two concurrent four-key trials.
+    constexpr size_t blob_count = 64;
+    ChunkSizeFixture fixture(workers);
+    auto & gc = *fixture.gc;
+    auto & backend = *fixture.backend;
+    auto & store = *fixture.store;
+    ASSERT_NO_FATAL_FAILURE(publishThenDrop(backend, fixture.store, gc, blob_count));
+    size_t pending = 0;
+    for (size_t i = 0; i < 8 && pending != blob_count; ++i)
+    {
+        ASSERT_EQ(runRegularRoundReclaiming(gc).bodies_deleted, 0u);
+        store.renewWatermarkOnce();
+        pending = previewPendingDeletes(gc).size();
+    }
+    ASSERT_EQ(pending, blob_count);
+    gc.setConditionalDeleteKeysPerChunkForTest(1);
+    ASSERT_TRUE(backend.takeRequests().empty());
+    OperationForTest op(backend);
+    const auto read_state = [&] { return decodeGcState((*op).read(store.layout().gcStateKey(), Retry::once()).value().bytes); };
+    const auto before = read_state();
+    auto metrics = std::make_shared<PendingDeletesRows>();
+    gc.setPhaseSink(recordPendingDeletes(metrics));
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread::id faulted_worker;
+    std::thread::id held_worker;
+    std::array<std::thread::id, workers> waiting_workers{};
+    std::thread::id last_waiter;
+    size_t waiters_entered = 0;
+    size_t waiters_exited = 0;
+    size_t trials_taken = 0;
+    size_t faulted_ends = 0;
+    size_t held_ends = 0;
+    size_t fault_hits = 0;
+    bool held_reply_ready = false;
+    std::optional<size_t> in_flight_before_fault;
+    std::optional<size_t> in_flight_after_fault;
+    std::optional<size_t> in_flight_at_held_exit;
+    std::vector<String> faulted_keys;
+    const auto fault_point = GetParam();
+
+    gc.setBlobChunkHookForTest([&](const BlobChunkSize::Chunk & chunk, bool ended)
+    {
+        if (chunk.kind != BlobChunkSize::Kind::TrialLarger)
+            return;
+        std::lock_guard lock(mutex);
+        const auto worker = std::this_thread::get_id();
+        if (!ended)
+        {
+            if (trials_taken++ == 0)
+                faulted_worker = worker;
+            else
+                held_worker = worker;
+        }
+        else if (worker == faulted_worker)
+            ++faulted_ends;
+        else if (worker == held_worker)
+            ++held_ends;
+    });
+    gc.setBlobDeleteWorkerHookForTest([&](WorkerPoint point, std::optional<size_t> in_flight)
+    {
+        std::lock_guard lock(mutex);
+        const auto worker = std::this_thread::get_id();
+        if (point == fault_point && worker == faulted_worker)
+        {
+            ++fault_hits;
+            throw DB::Exception(DB::ErrorCodes::LIMIT_EXCEEDED, "injected trial completion failure");
+        }
+        const auto waiter = std::ranges::find(waiting_workers, worker);
+        if (point == WorkerPoint::WaitForWork)
+        {
+            if (waiter == waiting_workers.end() && waiters_entered < waiting_workers.size())
+            {
+                waiting_workers[waiters_entered++] = worker;
+                if (waiters_entered == workers - 2)
+                {
+                    last_waiter = worker;
+                    in_flight_before_fault = in_flight;
+                }
+            }
+        }
+        else if (point == WorkerPoint::ExitWorker && worker == held_worker)
+            in_flight_at_held_exit = in_flight;
+        else if (point == WorkerPoint::ExitWorker && waiter != waiting_workers.end())
+        {
+            *waiter = {};
+            ++waiters_exited;
+            if (worker == last_waiter)
+                in_flight_after_fault = in_flight;
+        }
+        changed.notify_all();
+    });
+    backend.reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        std::unique_lock lock(mutex);
+        const auto worker = std::this_thread::get_id();
+        if (worker == faulted_worker)
+        {
+            /// The last worker to enter the queue wait starts waiting after every ordinary completion notification.
+            /// An earlier waiter could still be reacquiring the queue mutex after such a notification.
+            EXPECT_TRUE(changed.wait_for(lock, std::chrono::seconds(30),
+                [&] { return held_reply_ready && last_waiter != std::thread::id{}; }));
+            for (const auto & removal : removals)
+                faulted_keys.push_back(removal.key);
+            lock.unlock();
+            EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 2u);
+            std::vector<Backend::RawBatchRemoveResult> reply(removals.size(), std::unexpected(slowDown()));
+            reply.front() = backend.remove(removals.front().key, removals.front().expected_token, access);
+            EXPECT_EQ(reply.front().value(), Backend::RawRemoval::Removed);
+            return reply;
+        }
+        if (worker == held_worker)
+        {
+            held_reply_ready = true;
+            changed.notify_all();
+            EXPECT_TRUE(changed.wait_for(lock, std::chrono::seconds(30), [&] { return in_flight_after_fault.has_value(); }));
+            lock.unlock();
+            EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 1u);
+        }
+        else
+            lock.unlock();
+        return backend.InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    };
+
+    RoundReport progress;
+    expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "injected trial completion failure", [&]
+    {
+        gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+    });
+    backend.reply = {};
+    gc.setBlobDeleteWorkerHookForTest({});
+    gc.setBlobChunkHookForTest({});
+
+    EXPECT_EQ(trials_taken, 2u);
+    EXPECT_EQ(fault_hits, 1u);
+    EXPECT_EQ(waiters_entered, workers - 2);
+    EXPECT_EQ(waiters_exited, waiters_entered);
+    EXPECT_EQ(faulted_ends, 1u);
+    EXPECT_EQ(held_ends, 1u);
+    EXPECT_EQ(in_flight_before_fault, 2u);
+    EXPECT_EQ(in_flight_after_fault, 1u);
+    EXPECT_EQ(in_flight_at_held_exit, 0u);
+    EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 0u);
+    ASSERT_GE(faulted_keys.size(), 2u);
+    const size_t expected_recorded_deletes = blob_count - faulted_keys.size() + (fault_point == WorkerPoint::BeforeRetryInsert);
+    EXPECT_EQ(progress.deleted, expected_recorded_deletes);
+    EXPECT_EQ(progress.bodies_deleted, expected_recorded_deletes);
+    ASSERT_EQ(metrics->rows.size(), 1u);
+    EXPECT_EQ(metrics->total("delete_blob_throttle_answers"), 0u);
+    EXPECT_EQ(metrics->total("delete_blob_keys_resent"), 0u);
+    std::map<String, size_t> sends;
+    for (const auto & request : backend.takeRequests())
+        for (const String & key : request)
+            ++sends[key];
+    for (const String & key : faulted_keys)
+        EXPECT_EQ(sends[key], 1u) << key;
+    EXPECT_FALSE(objectPresent(backend, faulted_keys.front()));
+    std::map<String, size_t> expected_recovery_sends;
+    for (size_t i = 1; i < faulted_keys.size(); ++i)
+    {
+        EXPECT_TRUE(objectPresent(backend, faulted_keys[i]));
+        expected_recovery_sends.emplace(faulted_keys[i], 1u);
+    }
+    const auto after = read_state();
+    EXPECT_EQ(after.round, before.round);
+    EXPECT_EQ(after.snap_generation, before.snap_generation);
+    EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+
+    store.renewWatermarkOnce();
+    EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, expected_recovery_sends.size());
+    sends.clear();
+    for (const auto & request : backend.takeRequests())
+        for (const String & key : request)
+            ++sends[key];
+    EXPECT_EQ(sends, expected_recovery_sends);
+    EXPECT_TRUE(allBlobsAbsent(backend, store, blob_count));
+    EXPECT_EQ(read_state().round, before.round + 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(CASGCRedeleteConcurrency, ChunkCompletionFaultTest,
+    ::testing::Values(WorkerPoint::BeforeUnansweredReserve, WorkerPoint::BeforeRetryInsert),
+    [](const ::testing::TestParamInfo<WorkerPoint> & fault_case)
+    {
+        return fault_case.param == WorkerPoint::BeforeUnansweredReserve ? "BeforeUnansweredReserve" : "BeforeRetryInsert";
+    });
 
 }
 
