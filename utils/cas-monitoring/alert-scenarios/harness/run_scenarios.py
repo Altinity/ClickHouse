@@ -70,6 +70,8 @@ def precondition(m, row):
         else:
             if len(lib.instances("ClickHouseAsyncMetrics_CASGCIsLeader_cas == 1")) != 1:
                 problems.append("expected one GC leader")
+            if not lib.query("ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas == 3"):
+                problems.append("waiting for three live roots")
             if lib.instances('up{job="clickhouse"} offset 2m == 1') != set(lib.SERVERS):
                 problems.append("waiting for two minutes of scrape history")
         if time.monotonic() >= deadline:

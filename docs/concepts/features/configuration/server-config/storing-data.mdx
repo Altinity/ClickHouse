@@ -553,7 +553,7 @@ disk-level and server-level settings surface.
   that run in parallel. It covers:
   - the fold's read-ahead of checkpoints, ref logs, manifest bodies, and the `HEAD`s of untouched `pending` rows at zero and of spared rows;
   - the planning reads of the orphan-manifest sweep and the read-ahead of `SYSTEM CAS GC REBUILD`;
-  - the `DeleteScheduledBlobs` phase, which runs one `HEAD` and one conditional `DELETE` (`If-Match`) per blob;
+  - the `DeleteScheduledBlobs` phase, which sends conditional batch deletes (`If-Match` with the token the fold observed); the `HEAD` of a blob happens earlier, in the fold;
   - the `HEAD` and the conditional `PUT` that creates the deletion intent of each blob that reached zero and has no row, which run as one job inside the fold;
   - the conditional `PUT` that creates the deletion intent of a row whose decision is a create, also a job inside the fold;
   - the namespace janitor's batch deletes of dead ref logs and snapshots.
@@ -565,7 +565,7 @@ disk-level and server-level settings surface.
   and has no row decides from its own `HEAD`, and the round thread applies the answers in the order
   the jobs were sent. Above `1`, up to four times this value of jobs are sent and not yet applied; at most this
   value of them run at once; the round thread adds its open stream of the previous run and one inline request. Each
-  `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. Events of one blob keep their order. Events of different blobs have no fixed order: an
+  `content_addressed` disk keeps its own pool of up to this many threads; `SYSTEM CAS GC REBUILD` runs as a GC round and uses the same pool. Events of one blob keep their order. Events of different blobs have no fixed order: an
   event of a later blob can precede the `BlobCondemn` event of an earlier blob whose job has not answered. An entry is
   recorded as deleted only if its own `HEAD` and `DELETE` ran; entries whose request failed, or that were
   not submitted, stay pending and are retried in the next round. `1` runs the covered requests one at a time.

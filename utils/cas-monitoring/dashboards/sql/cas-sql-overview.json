@@ -1861,6 +1861,85 @@
    "id": 23
   },
   {
+   "type": "stat",
+   "title": "Oldest garbage",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot delete. Empty when no blob is condemned.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT max(rounds) AS rounds FROM (SELECT disk_name, argMax(tuple(blobs_condemned_oldest_age_rounds), statistics_generation).1 AS rounds FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL GROUP BY disk_name)",
+     "rawQuery": "SELECT max(rounds) AS rounds FROM (SELECT disk_name, argMax(tuple(blobs_condemned_oldest_age_rounds), statistics_generation).1 AS rounds FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL GROUP BY disk_name)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 5
+       },
+       {
+        "color": "red",
+        "value": 20
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 18,
+    "y": 9
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 24
+  },
+  {
    "type": "row",
    "title": "State per server",
    "collapsed": false,
@@ -2385,6 +2464,149 @@
     "w": 12,
     "x": 12,
     "y": 22
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Garbage now: bytes, blobs, age",
+   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds (x cas_gc_interval_sec for seconds). Live bytes are not published, so a garbage share needs the last fsck (storage dashboard). Statistics come from the freshest adopted fold.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT disk_name,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS garbage_bytes,\n       argMax(blobs_condemned, statistics_generation) AS garbage_blobs,\n       argMax(tuple(blobs_condemned_oldest_age_rounds), statistics_generation).1 AS oldest_candidate_age_rounds,\n       dateDiff('second', max(statistics_time), now()) AS statistics_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
+     "rawQuery": "SELECT disk_name,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS garbage_bytes,\n       argMax(blobs_condemned, statistics_generation) AS garbage_blobs,\n       argMax(tuple(blobs_condemned_oldest_age_rounds), statistics_generation).1 AS oldest_candidate_age_rounds,\n       dateDiff('second', max(statistics_time), now()) AS statistics_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "garbage_bytes"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_candidate_age_rounds"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "green",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 60
+          },
+          {
+           "color": "red",
+           "value": 120
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "statistics_age_s"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "green",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 1800
+          },
+          {
+           "color": "red",
+           "value": 3600
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background"
+        }
+       },
+       {
+        "id": "unit",
+        "value": "s"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 30,
+   "gridPos": {
+    "h": 5,
+    "w": 24,
+    "x": 0,
+    "y": 28
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",

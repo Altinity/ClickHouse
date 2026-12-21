@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcStatistics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcOutcomesFormat.h>
@@ -17,6 +18,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/Logger.h>
+#include <base/defines.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -120,17 +122,18 @@ struct RoundAnomaly
     String reason;
 };
 
-/// Outcome of `Gc::rebuildBaseline`: either a live-conservative baseline was published, with its minted
-/// numbering and coverage counters, or the rebuild was refused. Refusal is fail-closed: `refusal` says
-/// why and no partial baseline is committed. A lease the rebuild claimed over a never-held one is given back.
+/// Outcome of `Gc::runRebuildRound`: either a live-conservative baseline was published,
+/// with its minted numbering and coverage counters, or the rebuild was refused. Refusal is fail-closed: `refusal`
+/// says why and no partial baseline is committed.
 struct RebuildReport
 {
     bool performed = false;
     bool is_forced = false;
+    /// Refused because another server holds the GC lease: the round ends as `NotLeader`, like a regular round.
+    bool is_lease_held_elsewhere = false;
+    /// Refused before the round took the GC lease: `gc/state` is readable and the request has no `FORCE`.
+    bool is_refused_before_lease = false;
     String refusal;
-    /// How the `GCStateRebuild` row classifies a returned refusal.
-    CasEventStatus refusal_status = CasEventStatus::Failed;
-    CasReasonCode refusal_reason = CasReasonCode::None;
     uint64_t round = 0;
     uint64_t generation = 0;
     uint64_t namespaces = 0;
@@ -138,20 +141,54 @@ struct RebuildReport
     uint64_t gc_shards = 0;
     uint64_t committed_refs = 0;
     uint64_t live_precommits = 0;
-    /// Trimmed-but-live manifests kept over-protected because ownership could not be proved.
-    uint64_t unowned_alive_manifests = 0;
     uint64_t edges = 0;
     /// This rebuild concluded FROM ENUMERATION ALONE that the pool had never sealed a baseline, and so
     /// carried NO durable hold forward. It is the single route by which a hold can still be dropped
-    /// silently, so the hand-run disaster command REPORTS it rather than leaving it to a log line: on a
-    /// pool that has ever completed a GC round, a 1 here means the enumeration lied.
+    /// silently, so the rebuild's `ReplayOwners` phase reports it as `is_baseline_absent`: on a pool that has ever
+    /// completed a GC round, a 1 here means the enumeration lied.
     bool virgin_by_enumeration = false;
-    /// WHICH generation's fold seal this rebuild carried holds from; 0 when it carried none. The two
-    /// verdicts this command reaches about the pool's history are then both on its own row — whether a
-    /// baseline was found at all, and which one it was. Grepping that out of the logs is the thing an
-    /// operator should not have to do in the middle of a disaster, and it is also how a step-down past
-    /// a crashed newest generation becomes visible rather than invisible.
+    /// WHICH generation's fold seal this rebuild carried holds from; 0 when it carried none.
     uint64_t adopted_seal_generation = 0;
+};
+
+/// The `(generation, attempt)` a `gc/state` adopts: its fold seal and the statistics object beside it.
+struct AdoptedFold
+{
+    uint64_t generation = 0;
+    uint64_t attempt = 0;
+
+    bool operator==(const AdoptedFold &) const = default;
+};
+
+/// The adopted fold as a round that did not fold saw it, with the revision of this server's statistics slot then.
+struct AdoptedFoldSighting
+{
+    AdoptedFold fold;
+    uint64_t statistics_revision = 0;
+};
+
+/// The pool statistics head this server shows, from a fold it led or from the adopted object it read as a
+/// follower. Thread-safe: every method copies under a short lock and does no I/O.
+class PoolStatisticsSlot
+{
+public:
+    std::optional<FoldStatsHead> head() const;
+    /// Whether the head shown describes `fold`.
+    bool holds(AdoptedFold fold) const;
+    /// Advances with every change of the slot, so a follower can tell that its read was overtaken.
+    uint64_t revision() const;
+    /// The leader's head after its commit adopted it; replaces any head.
+    void publish(FoldStatsHead head);
+    /// The leader committed a fold with no statistics.
+    void clear();
+    /// A follower's result for a fold it saw at `seen_revision`: `head`, or nothing shown when it is empty. Applied only
+    /// when the slot did not change since; returns whether it was.
+    bool settleFollowed(std::optional<FoldStatsHead> head, uint64_t seen_revision);
+
+private:
+    mutable std::mutex mutex;
+    std::optional<FoldStatsHead> current TSA_GUARDED_BY(mutex);
+    uint64_t current_revision TSA_GUARDED_BY(mutex) = 0;
 };
 
 /// Counters and diagnostics returned by one `runRegularRound`. These values describe work attempted or
@@ -193,8 +230,9 @@ struct RoundReport
     uint64_t namespaces_proven = 0;
     /// `pending` and `standing` rows of the seal the fold proposed; durable only once the round commits.
     uint64_t blobs_pending_delete = 0;
-    /// Every condemned row of the seal this round committed: candidates, `pending` and `standing` rows. 0 until it commits.
-    uint64_t pending_condemned = 0;
+
+    /// The fold the `gc/state` adopted, as a round that did not fold saw it: deferred, or not leading.
+    std::optional<AdoptedFoldSighting> adopted_fold_seen;
 
     /// Set by the scheduler: the attempt's id in `system.cas_gc_log` and its duration.
     String round_attempt_id;
@@ -219,10 +257,13 @@ struct RoundReport
 /// The `system.cas_gc_log` status of a round that returned.
 GcRoundLogRecord::Status roundVerdict(const RoundReport & report);
 
+/// The `system.cas_gc_log` status of a rebuild round that returned: `NotLeader` when another leader held the lease,
+/// `Ok` when the baseline was installed, `Failed` when the rebuild refused.
+GcRoundLogRecord::Status rebuildRoundVerdict(const RebuildReport & rebuild);
+
 /// Columns of `SYSTEM CAS GC RUN` (after `disk_name`). The gauges of a round
 /// are `NULL` unless the round led and folded.
 std::span<const ReportField<RoundReport>> roundReportFields();
-std::span<const ReportField<RebuildReport>> rebuildReportFields();
 
 /// One phase of one GC round. Pure data with no Interpreters dependency -- the same discipline
 /// `GcRoundLogRecord` follows, so the round engine can be instrumented without linking the system-log
@@ -240,6 +281,7 @@ std::span<const ReportField<RebuildReport>> rebuildReportFields();
 struct GcPhaseRecord
 {
     GcPhase kind = GcPhase::AcquireLease;
+    GcRoundKind round_kind = GcRoundKind::Folding;
     /// `gcPhaseName(kind)`; `GcPhaseTimer` is the only writer of a record, so the two cannot disagree.
     String phase;
     UInt64 duration_us = 0;
@@ -261,7 +303,7 @@ class GcLivePublisher
 {
 public:
     virtual ~GcLivePublisher() = default;
-    virtual void phaseStarted(GcPhase phase) = 0;
+    virtual void phaseStarted(GcPhase phase, GcRoundKind round_kind) = 0;
     virtual void phaseEnded() noexcept = 0;
     /// The round number the round works toward, once the lease is held.
     virtual void roundNumberKnown(UInt64 round) noexcept = 0;
@@ -278,6 +320,8 @@ struct GcPhaseHooks
 {
     GcPhaseSink sink;
     GcLivePublisher * live = nullptr;
+    /// The kind of the round whose phases run now; set by the round entry points.
+    GcRoundKind round_kind = GcRoundKind::Folding;
 };
 
 /// The round attempt a GC row of `system.cas_log` belongs to. Built once per `runRegularRound` and passed by
@@ -833,11 +877,22 @@ public:
     /// it). The {preview} ⊆ {genuinely-unreachable} guarantee holds ONLY at quiescence. No CAS/delete.
     DeletePreview previewDeletes();
 
-    /// Raw baseline rebuild — the `gc/state` disaster-recovery command. Recomputes
-    /// the in-degree snapshot from raw owner state (committed refs + live precommits + the unowned
-    /// not-provably-dead over-protection), mints round/generation above every surviving ack/number,
-    /// publishes EMPTY retired lists, and CASes gc/state. Live-conservative; fail-closed refusals.
-    RebuildReport rebuildBaseline(bool force);
+    /// The baseline rebuild. Recomputes the in-degree snapshot from raw owner state (committed refs and live
+    /// precommits), mints round/generation above every surviving ack/number, publishes EMPTY retired lists, and
+    /// CASes gc/state. Live-conservative; fail-closed refusals. A readable `gc/state` is replaced only with `force`.
+    /// With an adopted seal, a life without a hold is counted at its cursor and keeps it, so the next fold applies the
+    /// records after it; a life new since that seal has a zero cursor and no owners there. A held life, one whose
+    /// records after the cursor cannot be read or name a removed manifest the next fold would hold or throw on, and
+    /// every life without an adopted seal are counted at the end of the chain; what was removed before that end and
+    /// after the life's last fold is never reclaimed. A committed owner at the end with a missing manifest refuses.
+    /// Throws a retry-later error when a round committed after the rebuild read the adopted seal.
+    ///
+    /// It runs as a round of the scheduler that holds the GC lease: the lease is this instance's and is
+    /// never stolen, and `on_lease_acquired` runs once it is renewed, as in `runRegularRound`. The round shares the
+    /// phases of a regular round and the pool statistics object, and sends no delete. A true stop signal ends it with
+    /// nothing committed. `progress` receives the lease verdict, the mounts fenced and, once committed, the round.
+    RebuildReport runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
+                                  const String & round_attempt_id);
 
     /// Install (or clear) the per-phase sink for the round that is about to run. `CasGcScheduler`
     /// installs it around one `runRegularRound` and clears it afterwards, so the sink never outlives the
@@ -850,13 +905,19 @@ public:
 
     /// Install (or clear) the stop signal of the rounds that follow, like `setPhaseSink`. The drain, the pre-listing
     /// poll and the pages of the mount-slot and ref listings throw `ABORTED` and set `roundStopObserved`. During
-    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold cursor
-    /// resolution do not poll. The callback may run under a CAS mutex, so it must be lock-free or take only a leaf lock.
+    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold cursor resolution of a regular round do not poll; a rebuild
+    /// polls before each checkpoint read and ends the retries of its reads at the stop. The callback may run
+    /// under a CAS mutex and on the read-ahead workers of a rebuild, so it must be thread-safe and lock-free or take
+    /// only a leaf lock.
     void setStopSignal(std::function<bool()> signal) { stop_signal = std::move(signal); }
 
-    /// Whether the current or last `runRegularRound` found the stop signal true before or during its hot listing.
-    bool roundStopObserved() const { return round_stop_observed; }
+    /// Whether the stop signal ended the current or last round: a regular round that found it true before or during its hot listing,
+    /// or a rebuild that observed it at a check, in a worker, or as the cause of a transient failure.
+    bool roundStopObserved() const { return round_stop_observed.load(); }
 
+    /// The pool statistics head this server shows. The only member of `Gc` other threads may use.
+    PoolStatisticsSlot & poolStatistics() { return pool_statistics; }
+    const PoolStatisticsSlot & poolStatistics() const { return pool_statistics; }
 
     /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
     /// limit, clamped to [1, `kBulkDeleteMaxKeys`] because an empty request would never advance.
@@ -892,6 +953,9 @@ public:
 
     void setRebuildEdgeBudgetForTest(uint64_t n) { rebuild_edge_budget_override = n; }
 
+    /// TEST SEAM: the object cap a fold seal is written against; 0 keeps the format's cap.
+    void setFoldSealObjectCapForTest(uint64_t cap) { fold_seal_object_cap_for_test = cap; }
+
     /// TEST SEAM: disable the round's journal trim so a folded event stays in the journal
     /// across rounds — exactly the lazy-trim / partial-trim-after-crash condition under which the
     /// next round's fold MUST recover the exact sealed cursor (else it re-folds the event and double-counts
@@ -920,6 +984,8 @@ public:
         AfterNamespaceWalk,
         /// After the last intake read and the `gc/state` validation, before the intent sweep and the reduce.
         AfterIntake,
+        /// After the fold seal is written, before the statistics object.
+        AfterFoldSeal,
         /// After the round's deletes, before its `gc/state` commit.
         AfterRequestsBeforeCommit,
     };
@@ -942,9 +1008,40 @@ public:
         round_point_hook_for_test = std::move(hook);
     }
 
+    /// Pool statistics steps a test can make fail, to show that no statistics failure ends a round.
+    enum class StatisticsStepForTest : uint8_t
+    {
+        /// The checksum of the bytes of a fold seal.
+        SealChecksum,
+        /// One GC shard's input to the statistics of a fold.
+        ShardInput,
+        /// The counts of the `WritePoolStatistics` row.
+        PhaseMetrics,
+        /// The log line of a statistics failure.
+        FailureReport,
+        /// One step of the pool payload sums: a log's manifest figures, a shard's blob figures, or the composition.
+        SealSums,
+    };
+
+    /// Runs `hook` on the round thread at every `StatisticsStepForTest` of every later round, inside the step, so an
+    /// exception it throws is a failure of that step. Empty in production.
+    void setStatisticsStepHookForTest(std::function<void(StatisticsStepForTest)> hook)
+    {
+        statistics_step_hook_for_test = std::move(hook);
+    }
+
     /// Runs `hook` on the round thread where a round records the counts of its `ReconcileNamespaceCatalog` row, so an
     /// exception it throws is a failure of that record. Empty in production.
     void setReconcileMetricsHookForTest(std::function<void()> hook) { reconcile_metrics_hook_for_test = std::move(hook); }
+
+    /// Where the next round's intent creates and redeletes resume.
+    std::pair<std::optional<RotatingBudget::RunPosition>, std::optional<RotatingBudget::RunPosition>> resumePositionsForTest() const
+    {
+        return {creates_resume_after_, redeletes_resume_after_};
+    }
+
+    /// How many lives the fold remembers the successor of its cursor for.
+    size_t refFoldMemoSizeForTest() const { return ref_fold_memo.size(); }
 
     /// Replaces the clock of the fold's intake family accounting, so a test can assert exact durations.
     void setIntakeClockForTest(UInt64 (*clock)() noexcept) { intake_clock_ns = clock; }
@@ -967,23 +1064,30 @@ private:
     /// Lease acquire/renew/steal per the documented observation protocol. On success `state` holds the
     /// committed gc/state (with our lease) and `state_etag` the etag that write created.
     /// `allow_steal=false` suppresses only the steal (see runRegularRound's doc comment) — acquiring a
-    /// free lease and renewing our own are unaffected. `claimed_never_held`, when given, says whether the
-    /// committed write claimed a lease nobody held (or created an absent `gc/state`).
-    bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal,
-                             bool * claimed_never_held = nullptr);
+    /// free lease and renewing our own are unaffected.
+    bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal);
 
-    /// `rebuildBaseline` without its row. `state_decode_error` receives the error of an undecodable `gc/state`.
-    RebuildReport rebuildBaselineUnlogged(bool force, std::optional<String> & state_decode_error);
+    /// What `runRebuildRound` passes to the rebuild.
+    struct RebuildAsRound
+    {
+        std::function<void()> on_lease_acquired;
+        RoundReport * progress = nullptr;
+        String round_attempt_id;
+    };
+
+    /// The rebuild, with the stop it saw latched and the `gc/state` decode error added to an exception that does not
+    /// already carry it.
+    RebuildReport rebuildBaselineGuarded(bool force, const RebuildAsRound & as_round);
+
+    /// The rebuild. `state_decode_error` receives the error of an undecodable `gc/state`.
+    RebuildReport rebuildBaselineBody(bool force, std::optional<String> & state_decode_error,
+                                      const RebuildAsRound & as_round);
 
     /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one
-    /// `MountFence` row each. Adds the fenced mounts to `report`.
+    /// `MountFence` row each. Adds the fenced mounts to `report` and the mount counts to `head`.
     /// `throw_if_stopped` runs before each page of the slot listing after the first; it throws to end the round.
-    void checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report,
+    void checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report, FoldStatsHead & head,
                           const std::function<void()> & throw_if_stopped);
-
-    /// Restores the never-held lease over this rebuild's own claim, with one conditional write. Never
-    /// throws: a lost or unanswered write is logged, and the caller's refusal stands.
-    void giveBackRebuildLease(CasOperation & op, const GcState & claimed, const Etag & claim_etag) noexcept;
 
     /// Called when the round finds an object it reads missing or corrupt: a newer leader's retention removes what a
     /// deposed leader reads. Throws `ABORTED`, as a lost commit does, when a `HEAD` of `gc/state` shows another
@@ -1021,7 +1125,7 @@ private:
     IntentCreateResult createIntentOnWorker(CasOperation & worker, const Layout & layout, const BlobRef & ref,
                                             const CanonicalIdentity & identity) const;
 
-    /// Returns the number of lives it warned about.
+    /// Warns about every life whose removal is stuck. The published count is `countStuckRemovals`.
     void reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
 
     /// What one fold produced. The blob deltas are sealed
@@ -1043,6 +1147,13 @@ private:
         /// Ack-floor one-pass round: the retired-cursor outcome per gc-shard (settled entries, new
         /// condemnations, floor-passed pendings, and the prior pendings to delete pre-CAS).
         std::vector<RetiredMergeResult> retired_merge;
+        /// What the reduce did to each GC shard, in shard order, for the pool statistics.
+        FoldStatsShardInputs shard_statistics;
+        /// `foldSealChecksum` of the seal the fold wrote; unset when it could not be computed.
+        std::optional<UInt128> seal_checksum;
+        /// The seal's sums as written, with the causes of unknown groups, and the parent's, for the log after the commit.
+        ComposedSums sealed_sums;
+        PoolPayloadSums parent_sums;
         /// The round's one global ref LIST, grouped per table. Reused post-CAS for
         /// ref-object cleanup (covered logs / superseded snapshots) so a second LIST is never issued.
         std::map<String, RefTableListing> ref_tables;
@@ -1309,9 +1420,11 @@ private:
         /// (`HoldReason::CheckpointUndecodable`) and folds every other namespace normally.
         std::map<String, String> undecodable;
     };
+    /// `throw_if_stopped` runs before each checkpoint is taken; it throws to end the reads.
     CheckpointWitnesses readCheckpointWitnesses(GcReadAhead & reads,
                                                 const std::map<String, RefTableListing> & ref_tables,
-                                                const CasRefCatalog::Snapshot & catalog_cut);
+                                                const CasRefCatalog::Snapshot & catalog_cut,
+                                                const std::function<void()> & throw_if_stopped = {});
 
     /// What ONE generation's prefix says about itself: whether the generation exists at all, and the
     /// greatest attempt under it whose key is one `foldSealKey` would have produced.
@@ -1320,7 +1433,7 @@ private:
         bool generation_exists = false;
         std::optional<uint64_t> seal_attempt;
     };
-    GenerationSealProbe probeGenerationForSeal(uint64_t generation);
+    GenerationSealProbe probeGenerationForSeal(uint64_t generation, const std::function<void()> & throw_if_stopped);
 
     /// The newest fold-seal OBJECT in the pool by `(generation, attempt)`, or absent when the pool has
     /// never sealed a baseline. Used whenever `gc/state` names no adopted baseline: holds live in the
@@ -1339,22 +1452,40 @@ private:
     /// number with no arithmetic successor to point-read.
     ///
     /// THROWS `CORRUPTED_DATA` on that refusal, and on a pool whose enumeration yielded no seal but
-    /// which is not provably new. Returning `nullopt` is the VIRGIN verdict — logged at WARNING with
-    /// its evidence enumerated, because it rests on enumeration alone and no point read can prove it.
-    std::optional<std::pair<uint64_t, uint64_t>> newestFoldSealRef();
+    /// which is not provably new, unless `unsealed_generations_are_debris`. Returning `nullopt` is the VIRGIN
+    /// verdict — logged at WARNING with its evidence enumerated, because it rests on enumeration alone and no
+    /// point read can prove it.
+    ///
+    /// `unsealed_generations_are_debris`: `gc/state` is absent or does not decode. Generation objects without
+    /// any seal are then runs of rounds that stopped before their seal: the retention prune never deletes
+    /// the adopted generation, so a pool that adopted a seal still lists one.
+    ///
+    /// `throw_if_stopped` runs before each request; it throws to end the search.
+    std::optional<std::pair<uint64_t, uint64_t>> newestFoldSealRef(bool unsealed_generations_are_debris,
+                                                                   const std::function<void()> & throw_if_stopped);
 
     /// Read ONE part manifest named by `id`, validate it, and append sign*(+1) blob deltas for each
-    /// blob entry to `deltas`. On sign<0 queue (id -> incarnation) into mf_cleanup. Returns whether a body was
-    /// read+validated: false => ABSENT body (404; the caller decides per the 404 rule). A body that is
+    /// blob entry to `deltas`. On sign<0 queue (id -> incarnation) into mf_cleanup. Returns the figures of the body
+    /// read+validated: `nullopt` => ABSENT body (404; the caller decides per the 404 rule). A body that is
     /// PRESENT but fails refMatchesBody / manifestNamespaceMatches throws CORRUPTED_DATA.
     /// `txn_ordinal` stamps every delta this call pushes with the round-local ordinal of the ref
     /// transaction that emitted it (probe B2 — see `TxnApplyLedger`).
     /// `staged_events`, when set and the store has an event sink, gets the manifest's `ManifestActivate` or
     /// `ManifestRelease` event with what the body alone tells; the caller completes and emits it once the
     /// transaction merges.
-    bool foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
+    std::optional<ManifestFigures> foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
                            std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
                            std::vector<CasEvent> * staged_events = nullptr);
+    /// `foldManifestEdges` over a body already read.
+    ManifestFigures foldManifestBody(const ManifestId & id, const Object & got, int sign, std::vector<BlobDelta> & deltas,
+                                     std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                                     std::vector<CasEvent> * staged_events = nullptr);
+    /// The decode step of `foldManifestBody`: sends no store request, and throws only for the bytes of `got`.
+    PartManifest decodeFoldedManifest(const ManifestId & id, const Object & got) const;
+    /// The rest of `foldManifestBody`. Its algorithm admission check may read the pool meta.
+    ManifestFigures foldDecodedManifest(const ManifestId & id, const Object & got, const PartManifest & body, int sign,
+                                        std::vector<BlobDelta> & deltas, std::map<ManifestId, Etag> & mf_cleanup,
+                                        uint32_t txn_ordinal, std::vector<CasEvent> * staged_events = nullptr);
 
 
 
@@ -1390,7 +1521,7 @@ private:
     /// name a DEAD incarnation of the same namespace name. Fresh pool (no catalog entries yet) => empty
     /// result.
     ///
-    /// Used by the fold (as the R11-guarded frontier universe) and by `rebuildBaseline`'s
+    /// Used by the fold (as the R11-guarded frontier universe) and by the rebuild's
     /// disaster-recovery scan. The pool-wide ref LIST (`enumerateRefPrefix`/`groupRefKeys`) remains the
     /// INTRA-namespace hint -- what a namespace this call already named has listed -- never the
     /// discovery source for WHICH namespaces exist.
@@ -1451,11 +1582,59 @@ private:
                                     bool suppress_destructive, GcRoundWorkBudget & work_budget, GcPhaseTimer & progress);
 
     /// Read the fold seal for (generation, attempt) (nullopt when absent). Used by resume + parent-cursor reads.
-    std::optional<CasFoldSeal> readFoldSeal(uint64_t generation, uint64_t attempt);
+    /// `checksum`, when given, receives `statisticsSealChecksum` of the bytes read.
+    std::optional<CasFoldSeal> readFoldSeal(uint64_t generation, uint64_t attempt, std::optional<UInt128> * checksum = nullptr);
+
+    struct StatisticsCandidate
+    {
+        FoldStats stats;
+        /// The object is at its key: written now, or found with the same bytes.
+        bool is_written = false;
+    };
+
+    /// Phase `WritePoolStatistics`: the statistics of the fold just sealed, continued from the snapshot this leader holds
+    /// when it is bound to the adopted seal, and written once next to the seal. Reads nothing. Nothing when they are unknown: when `head`,
+    /// `seal_checksum` or an input of `shard_statistics` is missing because its collection failed. Throws only as
+    /// `tryStatisticsStep` does. `seal_checksum` is `statisticsSealChecksum` of the seal just written.
+    std::optional<StatisticsCandidate> writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
+        const std::optional<UInt128> & seal_checksum, AdoptedFold parent, const std::optional<UInt128> & parent_seal_checksum,
+        AdoptedFold sealed, const PoolPayloadSums & sealed_sums, std::optional<FoldStatsHead> head);
+
+    /// The object cap fold seals are written against.
+    uint64_t foldSealObjectCapForWrite() const;
+
+    /// Encodes `seal` under the object cap. Sums that do not fit are dropped from `seal`, and `composed` then says
+    /// `SealOverCap` for each group that was known. Rounds and rebuilds share it.
+    String encodeSealFittingSums(CasFoldSeal & seal, ComposedSums & composed);
+
+    /// Compares the figures of the adopted seal with the rebuilt ones only when both seals have the same ref log
+    /// positions: a difference then is real, one warning per figure. Otherwise one line says nothing was compared.
+    void reportRebuildSumsDrift(const CasFoldSeal & adopted, const CasFoldSeal & rebuilt) noexcept;
+
+    /// Called after the commit of the seal of `generation`. Warns once per group that is unknown although this `Gc`
+    /// last logged it known or the `parent` seal had it known; logs when a group becomes known.
+    void reportSumsTransitions(const ComposedSums & composed, const PoolPayloadSums & parent, uint64_t generation) noexcept;
+
+    /// Runs one statistics step. A failure returns false after `reportStatisticsFailure`. It propagates only while the
+    /// round's owner asked to stop or the pool's teardown began: a statistics failure alone never ends a round.
+    template <typename Step>
+    bool tryStatisticsStep(std::string_view what, Step && step);
+
+    /// `foldSealChecksum` of `stored_bytes`; unset when computing it failed. Throws only as `tryStatisticsStep` does.
+    std::optional<UInt128> statisticsSealChecksum(std::string_view stored_bytes);
+
+    /// Appends one shard's input; a failed append drops all of them. Throws only as `tryStatisticsStep` does.
+    void addShardStatistics(FoldStatsShardInputs & into, const FoldStatsShardInput & input);
+
+    /// One rate-limited log line saying that `what` failed and its `consequence`. A failure to log is dropped.
+    void reportStatisticsFailure(std::string_view what, std::string_view consequence) const noexcept;
 
     /// The counts of the `ReconcileNamespaceCatalog` row. Called from a scope guard, also while an exception unwinds, so a
     /// failure is logged and the row lacks the counts.
     void recordReconcileMetrics(GcPhaseTimer & t, uint64_t completed_erases, uint64_t cancelled_creating) const noexcept;
+
+    /// After the commit adopted the fold: the candidate becomes the held snapshot, and its head is shown when written.
+    void adoptStatistics(std::optional<StatisticsCandidate> candidate) noexcept;
 
     /// Update the remembered observation (steal protocol step 3/4).
     void rememberObservation(const GcLease & lease);
@@ -1471,12 +1650,17 @@ private:
     GcPhaseHooks phase_hooks;
     /// See `setStopSignal`. Empty: the intake is never stopped.
     std::function<bool()> stop_signal;
-    bool round_stop_observed = false;
+    /// Atomic: a read-ahead worker of a rebuild runs the round's stop check too.
+    std::atomic<bool> round_stop_observed = false;
     UInt128 gc_id{};   /// this leader's identity (random u128, never 0)
     /// Every round-engine log line goes through this logger (see the constructor's `log_` doc
     /// comment) so multi-disk processes can attribute GC logs to the disk/srid that produced them.
     LoggerPtr logger;
     uint64_t rebuild_edge_budget_override = 0;   /// tests force tiny batches
+    uint64_t fold_seal_object_cap_for_test = 0;
+    /// What `reportSumsTransitions` last logged for each group.
+    bool blob_sums_logged_known = true;
+    bool manifest_sums_logged_known = true;
     std::function<uint64_t()> now_ms_fn;   /// wall-clock ms; injected (tests), defaults to system_clock
     /// The heartbeat gate's own observation clock —
     /// monotonic on this process, injected (tests), defaults to `Pool::bootMs()`. Never compared
@@ -1502,6 +1686,13 @@ private:
     std::function<void()> post_hot_scan_catalog_read_hook_for_test;
     /// TEST SEAM ONLY: see setRoundPointHookForTest. Empty in production.
     std::function<void(const RoundPointSiteForTest &)> round_point_hook_for_test;
+    /// TEST SEAM ONLY: see setStatisticsStepHookForTest. Empty in production.
+    std::function<void(StatisticsStepForTest)> statistics_step_hook_for_test;
+    void runStatisticsStepHookForTest(StatisticsStepForTest step) const
+    {
+        if (statistics_step_hook_for_test)
+            statistics_step_hook_for_test(step);
+    }
     /// TEST SEAM ONLY: see setReconcileMetricsHookForTest.
     std::function<void()> reconcile_metrics_hook_for_test;
     /// TEST SEAM ONLY: see setIntakeClockForTest.
@@ -1549,6 +1740,12 @@ private:
     /// only when the remembered hb owner matches; an owner change counts as movement (alive).
     UInt128 last_seen_hb_owner{};
     uint64_t last_seen_hb_seq = 0;
+
+    /// The complete statistics of the last fold this server committed as leader. Round thread only.
+    std::optional<FoldStats> held_statistics;
+    PoolStatisticsSlot pool_statistics;
+    /// The fold `gc/state` adopted, as the last lease read that decoded it saw.
+    std::optional<AdoptedFold> lease_read_adopted_fold;
 
     /// The lease owner as `system.cas_gc` shows it. Kept apart from the steal observations above: every lease read
     /// updates it, a manual round's included, and nothing reads it to decide.
@@ -1633,6 +1830,22 @@ public:
         return scan;
     }
 
+};
+
+/// Shows the head of the adopted statistics object on a server that does not lead. Not thread-safe: one caller.
+class PoolStatisticsFollower
+{
+public:
+    /// Nothing when the fold of `adopted` was settled before or `slot` shows it. Otherwise one `GET` of the object, and
+    /// when the object names the fold, one `GET` of its seal to check the checksum: one attempt each, after a check of
+    /// the owner's stop, so a slow store or a stop delays the caller by at most one attempt. A head is shown only after
+    /// both match; an absent, undecodable or unbound object shows none and is not read again for that fold. Nothing is
+    /// applied when `slot` changed since `adopted` was seen. A failed read keeps the older head and is tried again at
+    /// the next call. Logs failures and never throws.
+    void refresh(Pool & store, PoolStatisticsSlot & slot, AdoptedFoldSighting adopted) noexcept;
+
+private:
+    std::optional<AdoptedFold> settled;
 };
 
 }

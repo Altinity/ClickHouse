@@ -167,9 +167,9 @@ The refusals below fail a round with `CORRUPTED_DATA`, and each message except t
 | ``CAS source-edge run `<key>` of GC shard <n>: the row of blob <b> source <s>`` | A run the adopted fold seal inherits breaks a row rule (a blob of another shard, rows out of order, a sentinel row or an active edge at the wrong key, a condemned row stamped after the parent round); the key, shard and row name what to inspect with `cas-inspect` |
 | ``CAS GC shard <n> (source-edge run `<key>`): its rows hold``, ``CAS GC shard <n> (no source-edge run): its rows hold`` | The condemned rows the adopted fold seal inherits for a shard differ from the seal's summary of that shard; the message gives both counts. A shard with several runs lists them as `` `<key>`, `<key>` `` |
 
-[`SYSTEM CAS GC REBUILD`](#sql-gc-rebuild) does not repair such a pool. It never takes a GC lease over, so it is
-refused with `another GC leader holds the lease` on a pool whose GC has run. When the adopted fold seal is missing or
-does not decode, as in the first row, the rebuild says the pool must be recreated.
+[`SYSTEM CAS GC REBUILD FORCE`](#sql-gc-rebuild) on the server that holds the GC lease writes a new baseline. It reads
+the holds of the adopted fold seal and none of its runs. When that seal is missing or does not decode, as in the first
+row, the rebuild fails too and says the pool must be recreated.
 
 Collect what [What to collect before filing a bug](#filing-a-bug) lists before you change anything on the pool.
 
@@ -310,7 +310,7 @@ While the scan runs, the disk's lifecycle lock is held on this server:
 - To bound the scan, set `max_execution_time` on the statement.
 - For `--partial` output, use the offline `cas-fsck` (see [offline tools](#offline-tools)).
 
-After a scan, the `CASFsck*` gauges exist only on the server that ran it and reset at a restart; see [the last `fsck`](/antalya/cas/operations/monitoring#disk-metrics-fsck).
+After a scan, the `CASFsck*` gauges exist only on the server that ran it and reset at a restart; see [the last `fsck`](/antalya/cas/operations/monitoring#pool-statistics-fsck).
 
 ### Reading the unreferenced counters {#fsck-unreferenced}
 
@@ -389,8 +389,8 @@ never held, and a manual run takes it at once. A manual run never takes a lease 
 lease and takes a free or never-held one, also on a stopped scheduler. It creates an absent `gc/state` only if this scheduler has no earlier observation of it; otherwise it fails with `CORRUPTED_DATA`. A manual run that returns `NotLeader` records no such observation, so it does not protect against a later loss of `gc/state`. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
 
 One row per disk it ran on; the columns are in [command output](#output-gc-run). `status` is `Ok`, `NotLeader` or `TooFewChanges`; a failed round raises its exception.
-`gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` and `blobs_in_pipeline` describe the pipeline after the
-round and are `NULL` unless `status = 'Ok'`. `blobs_in_pipeline = 0` over several rounds in a row, with `blobs_awaiting_fold = 0` in a complete `cas-fsck --detail` scan, shows that the pipeline is empty. `status` is part of the node-local
+`gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` describes the pipeline after the
+round and is `NULL` unless `status = 'Ok'`. To see a drain end, wait for `blobs_condemned = 0` in `system.cas_gc` after an `Ok` round. `status` is part of the node-local
 result only, not of the status an `ON CLUSTER` run returns. Omitting
 the disk name runs one round on each content-addressed disk of the node in turn. A read-only or `GC`-disabled disk throws, possibly after earlier disks already ran. Name the disk, and read its log before you repeat. A manual run executes
 regardless of `SYSTEM CAS GC STOP` — `STOP` pauses only the background scheduler. The run is synchronous, and on a large backlog its ref intake
@@ -400,7 +400,7 @@ disconnects but the round continues and may delete: run it with a larger `receiv
 ### `SYSTEM CAS GC STOP` / `START` {#sql-gc-stop-start}
 
 Pause the background scheduler of one server while investigating a suspect object, then resume it. One
-stop does not protect the object. Other servers can take over `GC` leadership, and a manual `SYSTEM CAS GC RUN` still runs on a stopped scheduler. A restarted server starts its scheduler again.
+stop does not protect the object. Other servers can take over `GC` leadership, and a manual `SYSTEM CAS GC RUN` still runs on a stopped scheduler. A restarted server starts its scheduler again. `SYSTEM CAS GC REBUILD` is refused on a stopped scheduler.
 
 To keep an object from being condemned or deleted during an investigation:
 
@@ -429,60 +429,104 @@ table for the full command list.
 ### `SYSTEM CAS GC REBUILD` {#sql-gc-rebuild}
 
 Rebuilds the reference accounting of the GC from the ref logs, the ref snapshots and the part manifests they name.
-Run it when `gc/state` is lost. Run it before any GC round runs on the pool without `gc/state`: a round on a server
-that never saw `gc/state` creates a new one and takes its lease, and a rebuild never takes that lease over. Until the
-rebuild commits, stop GC with `SYSTEM CAS GC STOP` on every server of the pool, do not restart servers and do not run
-`SYSTEM CAS GC RUN`. It does not repair a pool that [GC refuses](#gc-bookkeeping-corrupt) for a missing fold seal, nor a
-`gc/state` that does not decode.
+Run it when regular rounds fail on their own bookkeeping: `gc/state` does not decode, `gc/state is absent on a pool
+with GC history; run SYSTEM CAS GC REBUILD`, or a refusal from [GC refuses its bookkeeping](#gc-bookkeeping-corrupt).
 
 ```sql
 SYSTEM CAS GC REBUILD FORCE cas;
 ```
 
-- **Where.** On a server that mounts the pool writable with GC enabled. The command never takes a lease over. It runs
-  when `gc/state` is absent or its lease is free (owner and sequence `0`). A held lease refuses it, also the lease of a
-  stopped local scheduler and on the leader server: with `FORCE` by `another GC leader holds the lease`; without
-  `FORCE`, on a healthy baseline, by the healthy refusal first. With `ON CLUSTER` the command returns the distributed
-  DDL status, so run it once, on one server.
-- **Answer.** The command runs the rebuild on the server that received it and returns one row when it is done. The
-  columns are in [command output](#output-gc-rebuild). A refusal raises an exception and returns no row.
-- **Time.** The rebuild has no time limit.
-- **The pool stays in service.** Reads, inserts and merges go on. A concurrent `SYSTEM CAS FORGET` of the disk waits
-  until the rebuild ends.
-- **Outcome.** The rebuild writes one `GCStateRebuild` row to `system.cas_log`, with the refusal or the error in
-  `error`. It writes no row to `system.cas_gc_log`.
+- **Where.** On the server that holds the GC lease (`is_leader = 1` in `system.cas_gc`). When `gc/state` is absent or
+  does not decode, no server holds the lease: run it on any one server. Two servers that rebuild a lost state at once
+  write the same generation and attempt, and the slower one can fail with `CORRUPTED_DATA`. With `ON CLUSTER` the command returns the distributed DDL status, so run it once, on one server.
+- **Answer.** One row with `status = 'Queued'`; the columns are in [command output](#output-gc-rebuild). The command
+  does not wait. The scheduler runs the rebuild as its next round, with `trigger = 'Rebuild'`.
+- **The pool stays in service.** Reads, inserts and merges go on. No regular round runs on the pool until the
+  rebuild round ends.
+- **Progress.** `system.cas_gc` shows `trigger = 'Rebuild'` and the live `phase`. The outcome is the `RoundFinish` row
+  with `trigger = 'Rebuild'` in `system.cas_gc_log`. The figures of the new baseline are in `phase_metrics` of that
+  round's `ReplayOwners` row.
+- **Not kept.** A queued request is one attempt. It is lost on `SYSTEM CAS GC STOP`, on a restart and when its round
+  fails; the server log then says `the request is dropped`. Run the command again. A stopped round commits nothing.
+
+The `phase_metrics` keys of the rebuild's `ReplayOwners` row:
+
+| Key | Meaning |
+|---|---|
+| `namespaces_read` | Tables whose ref chain the rebuild replayed. |
+| `gc_shards` | GC shards of the pool. |
+| `refs_committed` | Committed parts counted. |
+| `precommits_live` | Unfinished parts counted. |
+| `blob_references` | References from those parts to blobs. |
+| `adopted_seal_generation` | Generation of the fold seal the rebuild read holds from. Absent when it read none. |
+| `is_forced` | `1` when the command ran with `FORCE`. |
+| `is_baseline_absent` | `1` when the rebuild found no earlier fold seal and carried no hold forward. |
 
 When `FORCE` is needed:
 
 | `gc/state` | Without `FORCE` | With `FORCE` |
 |---|---|---|
-| Absent | runs | runs |
-| Does not decode | fails with `CORRUPTED_DATA` | fails with `CORRUPTED_DATA` |
-| Readable, its lease free | refused if its adopted baseline is healthy, else runs | runs |
-| Readable, its lease held by a GC leader | refused | refused |
+| Absent | queued | queued |
+| Does not decode | queued | queued |
+| Readable, its lease free or held by this server | refused | queued |
+| Readable, its lease held by another server | refused | refused |
 | Of a newer format, or below generation 4 | refused | refused |
 
 What the rebuild does:
 
-- It counts a reference for every committed part and every unfinished part, from the manifests they name.
-- It also counts a reference for every manifest that no ref log names, unless its build is provably retired. Such a
-  blob stays held, and `cas-fsck` counts it in `blobs_awaiting_fold`. Once the build is retired, the
-  [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) takes over the manifest.
-- It carries the holds of the fold seal `gc/state` adopts. When `gc/state` names none, it carries the holds of the
-  newest fold seal.
-- It resets the cursor of the intent sweep, so the sweep adopts every intent of the pool again.
-- It deletes no blob and no manifest and condemns nothing. It can erase catalog rows of lives whose removal is complete.
+- It reads each table's ref log up to the end it found when it started reading that table, then commits.
+- When `gc/state` is readable and names a fold seal, written by a regular round or by an earlier rebuild, it counts
+  each table at the position that seal folded it to: the parts at the end, minus the changes written after that
+  position. The table keeps that position, so the next regular round folds the records after it as it would without
+  the rebuild: it releases the parts removed there and counts the parts added there. A table created after that seal
+  has no position: the rebuild counts none of its parts, and the next round folds it from its first record, removals
+  included.
+- It counts a table at the end of its chain instead, and moves its position there, in these cases:
+  - `gc/state` is absent, does not decode, or names no fold seal yet;
+  - the last regular round held the table;
+  - a record after the table's position does not decode, or the records after it do not lead to the end the replay found;
+  - the manifest of a part removed after that position does not decode, or is absent and the part was committed, so
+    the next round could not release the part. A missing manifest of an unfinished part that never landed is skipped,
+    as a regular round skips it.
+
+  Each case logs a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the
+  reason at its end. In the first two cases it is logged only for a table that the fold seal names and that has
+  records after the seal's position.
+- A failed store read does not move a table to the end of its chain: the rebuild fails with the store's error, and the
+  operator runs the command again. The same holds for a record, manifest or fold seal in a newer format, until the
+  server is upgraded.
+- It reads the manifest of every committed part at the end of the chain, also one added after the table's position.
+  A missing one refuses the rebuild; see the errors below.
+- It counts a reference for every committed and unfinished part it counts, from the manifests they name.
+- It does not count a manifest that no ref log names. The
+  [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) deletes such a manifest only
+  after the table's writer epoch has moved past the manifest's build, and a blob only that manifest names is then
+  reclaimed. Until then `cas-fsck` counts the manifest in `manifests_unreferenced` and that blob in
+  `blobs_unaccounted`.
+- It carries the holds of the newest fold seal that lie past the end of the chain it replayed. A hold at or below
+  that end is resolved: the rebuild counted the parts of the table after that position.
+- It drops every condemned row, so no blob is pending deletion afterwards. Deletion intents stay. The intent sweep
+  and the orphan manifest sweep start from the beginning.
+- It deletes nothing and condemns nothing.
 
 What it does not do:
 
 - It does not reclaim a blob body that no reference names after it. `cas-fsck` counts such a body in
   `blobs_unaccounted`.
+- For a table it counts at the end of its chain, it does not reclaim a part removed after the table's last regular
+  round: no later round sees the removal. Without a fold seal in `gc/state` this is every removal the lost state had
+  not folded. The part's manifest and the blobs only it names stay; `cas-fsck` counts them in
+  `manifests_unreferenced` and `blobs_unaccounted`. The orphan-manifest sweep deletes such a manifest only once its
+  build is below the watermark of its writer's mount lease, and keeps it while that lease is missing, for example
+  after the writer's server root is unmounted.
+- When the first regular round after the rebuild ends its ref intake at the time slice, it deletes no manifest body,
+  and a manifest whose removal it folded stays. Its `RoundFinish` row has `is_deletion_suppressed = 1`, `cas-fsck`
+  counts the manifest in `manifests_unreferenced`, and the orphan-manifest sweep deletes it under the rule above. The
+  blobs of that part are still reclaimed by later rounds.
 - It does not free the body of a `blobs_with_stale_references` blob. It drops the stale edge from the accounting; the bytes stay.
 
-While `gc/state` does not decode, every regular round fails with `CORRUPTED_DATA`. A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.
-`SYSTEM CAS GC REBUILD` does not repair this: it fails with the same error, with or without `FORCE`. Keep a copy of the
-object and its error text, and follow [what to collect](#filing-a-bug). A rebuild that stops before its commit leaves the
-adopted baseline as it was.
+While `gc/state` does not parse, every regular round fails with `CORRUPTED_DATA`, `CANNOT_PARSE_ESCAPE_SEQUENCE` or `TOO_DEEP_RECURSION`. The rebuild treats all three as damaged state and replaces it; a `gc/state` of a newer format is refused (`UNKNOWN_FORMAT_VERSION`). A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.
+Rounds work again once the rebuild commits. A rebuild that stops before its commit leaves the adopted baseline as it was.
 
 The command refuses with an exception and returns no row:
 
@@ -490,15 +534,21 @@ The command refuses with an exception and returns no row:
 |---|---|
 | `Garbage collection is not enabled on this content-addressed disk` | `cas_gc_enabled` is off on this server |
 | `Content-addressed disk is opened read-only: GC rebuild is rejected` | The disk has `<readonly>true</readonly>` |
-| `CAS GC rebuild refused: gc/state and every referenced artifact are healthy` ... `re-run with FORCE to rebuild deliberately` | `FORCE` was not given |
-| `CAS GC rebuild refused: another GC leader holds the lease` | Another server leads GC |
-| `CAS GC rebuild refused: committed ref '<ns>/<ref>' names a missing or invalid part manifest` ... | A committed part has no readable manifest: data loss. Run `SYSTEM CAS FSCK` and collect what [filing a bug](#filing-a-bug) lists |
-| `CAS GC rebuild refused: live precommit '<ns>/<ref>' names part manifest <key>, which cannot be read` ... | A writer is still uploading the manifest, or stopped before it did. Run the command again after the writer finishes, or after its server mounts the table again |
-| `CAS GC rebuild refused: gc/state changed under the rebuild (a competing writer) — re-run` | Another writer replaced `gc/state` before the commit. Run the command again |
+| `CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first` | `SYSTEM CAS GC STOP` ran on this server |
+| `CAS GC rebuild refused: gc/state is readable; FORCE replaces a readable baseline` | `FORCE` was not given |
+| `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; either another server holds it (run the command there) or this server restarted and another server won the lease (read is_leader in system.cas_gc on each server and run the command where it is 1)` | Another server leads GC, or this server restarted and another server won the lease. Run the command on the server where `is_leader = 1` in `system.cas_gc`. The server root is named only when this server shows pool statistics that leader wrote |
 | An `UNKNOWN_FORMAT_VERSION` error | `gc/state` was written by a newer build (also: it holds a mandatory field this build does not know) or is below generation 4; it is never replaced |
-| A `CORRUPTED_DATA` error with `this pool must be recreated` | The fold seal that `gc/state` adopts, or the newest fold seal: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |
 
-A refusal the rebuild itself returns raises `BAD_ARGUMENTS` with the prefix `CAS GC rebuild refused:`.
+The round fails, and its `RoundFinish` row carries the error:
+
+| Error starts with | Cause | What to do |
+|---|---|---|
+| `committed ref '<ns>/<ref>' names a missing or invalid part manifest` | A committed part has no readable manifest: data loss. This includes a part committed after the table's last regular round | Run `SYSTEM CAS FSCK` and collect what [filing a bug](#filing-a-bug) lists |
+| `live precommit '<ns>/<ref>' names part manifest <key>, which cannot be read` | A writer is still uploading the manifest, or stopped before it did | Run the command again after the writer finishes, or after its server mounts the table again |
+| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal that `gc/state` adopts is missing or its bytes do not decode | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means the bytes were read and do not decode. Keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help. A failed read of the seal (access denied, timeout, `SlowDown`) or a seal in a newer format does not give this error: the rebuild fails with the store's error or `UNKNOWN_FORMAT_VERSION`; fix store access or upgrade the server and run the command again |
+| `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The bytes of the newest fold seal do not decode, or it vanished | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means the bytes were read and do not decode. Keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help. A failed read of the seal (access denied, timeout, `SlowDown`) or a seal in a newer format does not give this error: the rebuild fails with the store's error or `UNKNOWN_FORMAT_VERSION`; fix store access or upgrade the server and run the command again |
+| `gc/state changed under the rebuild (a competing writer) — re-run` | Another writer replaced `gc/state` before the commit | Run the command again |
+| `CAS request did not complete (CAS GC rebuild: a GC round committed after the rebuild read the adopted fold seal` | A regular round committed between the rebuild's read of the fold seal and its lease | Run the command again |
 
 The rebuild writes `gc/state`, the fold seal and the runs in the format of a regular round. Any server that opens the
 pool can lead GC after it. A 26.6 build does not open a pool of this build at all: `_pool_meta` names
@@ -530,10 +580,6 @@ mount. `cas-fsck` and the other tools of this build refuse a pool below generati
 build that writes it, or [migrate it](/antalya/cas/operations/migration#migrate-generation-4) first. Two instances of
 the local object-storage backend on one path are not supported, so an offline tool must not run against the
 data directory of a server that is running on the local backend.
-
-`cas-gc-rebuild [--force]` writes pool metadata through the read-only disk: it claims a GC lease, writes the rebuilt
-runs, the fold seal and `gc/state`, and can erase catalog rows. Run it only when no server of the pool leads GC, with
-the same preconditions as [`SYSTEM CAS GC REBUILD`](#sql-gc-rebuild). On a local object storage it cannot complete.
 
 | Command | Use it for |
 |---|---|
@@ -572,11 +618,11 @@ decommissioning a pool member is a migration/scale-down operation, not an incide
 
 ## Command output {#command-output}
 
-Columns of `SYSTEM CAS GC RUN`, `GC REBUILD`, `FSCK` and `DROP POOL MEMBER`, and keys of the offline tools `cas-fsck`, `cas-gc-rebuild`, `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
+Columns of `SYSTEM CAS GC RUN`, `GC REBUILD`, `FSCK` and `DROP POOL MEMBER`, and keys of the offline tools `cas-fsck`, `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
 
 Rules that hold for all of them:
 
-- A SQL row starts with `disk_name`. `status` is the verdict. For `FSCK`, `status` (`Ok` or `Failed`), `first_failure_reason` and `is_partial` follow `disk_name`. `GC RUN` uses the `status` values of `system.cas_gc_log`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
+- A SQL row starts with `disk_name`. `status` is the verdict. For `FSCK`, `status` (`Ok` or `Failed`), `first_failure_reason` and `is_partial` follow `disk_name`. `GC RUN` uses the `status` values of `system.cas_gc_log`; `GC REBUILD` returns `Queued`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
 - A name is the name of the same fact in `system.cas_gc_log` and `system.cas_log` where one exists.
 - Counts are `UInt64`. A flag is a `UInt8` that starts with `is_`. A byte count ends in `_bytes` and says `stored` (bytes as stored, envelope included) or `payload`. A duration ends in `_microseconds`.
 - Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
@@ -594,7 +640,7 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `disk_name` | `String` | Disk the round ran on. |
 | `gc_round_attempt_id` | `String` | Id of the attempt. Joins the row to `gc_round_attempt_id` of the round's rows in `system.cas_gc_log` and `system.cas_log`. |
 | `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
-| `status` | `LowCardinality(String)` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
+| `status` | `LowCardinality(String)` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and does not occur here. |
 | `duration_microseconds` | `UInt64` | Duration of the round. |
 | `blobs_newly_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
@@ -608,26 +654,18 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `mounts_fenced` | `UInt64` | Mounts with an expired lease that the round fenced. |
 | `anomalies` | `UInt64` | Fold anomalies the round recorded. |
 | `blobs_pending_delete` | `Nullable(UInt64)` | Blobs with a confirmed deletion intent in the `gc/state` the round committed, including `standing` rows, whose body is already gone while their intent remains. `NULL` unless `status` is `Ok`. |
-| `blobs_in_pipeline` | `Nullable(UInt64)` | Condemned rows in the `gc/state` the round committed: candidates, `pending` rows and `standing` rows. `0` means the pipeline holds no row. It does not cover drops no round has folded, manifests a rebuild kept protected, or intents the sweep has not reached. `NULL` unless `status` is `Ok`. |
 
-### `SYSTEM CAS GC REBUILD` and `cas-gc-rebuild` {#output-gc-rebuild}
+### `SYSTEM CAS GC REBUILD` {#output-gc-rebuild}
 
-One row, or one line. A refusal raises an exception and returns no row. The columns describe the rebuilt baseline.
+One row. The command queues the rebuild and returns without waiting: the GC scheduler runs it as its next round, with
+`trigger = 'Rebuild'` in `system.cas_gc` and `system.cas_gc_log`. A refusal raises an exception and returns no row.
 
 | Column | Type | Meaning |
 |---|---|---|
-| `disk_name` | `String` | SQL result only. Disk the rebuild ran on. |
-| `round_number` | `UInt64` | Round number minted for the rebuild, above every surviving round. |
-| `gc_generation` | `UInt64` | Generation of the rebuilt baseline. |
-| `namespaces_read` | `UInt64` | Distinct namespaces the rebuild found. |
-| `gc_shards` | `UInt64` | GC shards of the rebuilt `gc/state`. |
-| `refs_committed` | `UInt64` | Committed refs counted into the baseline. |
-| `precommits_live` | `UInt64` | Live precommits counted into the baseline. |
-| `manifests_unowned` | `UInt64` | Manifests no ref owns that the rebuild could not prove dead and kept protected. |
-| `blob_references` | `UInt64` | Blob references emitted into the baseline. |
-| `is_baseline_absent` | `UInt8` | `1` when no fold seal was found and no hold was carried forward. On a pool that completed a round this means the object listing lied. |
-| `adopted_gc_generation` | `UInt64` | Generation of the fold seal the holds were carried from. `0` when none was carried. |
-| `is_forced` | `UInt8` | `1` when the command ran with `FORCE`, or with `--force` offline. |
+| `disk_name` | `String` | Disk the rebuild is queued on. |
+| `gc_id` | `String` | GC identity of this server's scheduler, which runs the round. |
+| `status` | `LowCardinality(String)` | `Queued`: the request is accepted, not done. |
+| `is_forced` | `UInt8` | `1` when the command ran with `FORCE`. |
 
 ### `SYSTEM CAS FSCK` and `cas-fsck` {#output-fsck}
 

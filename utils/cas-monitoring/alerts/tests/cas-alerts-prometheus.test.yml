@@ -194,6 +194,41 @@ tests:
               description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the GC dashboard."
               runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
   - interval: 15s
+    # a stale reporter shows 2 live roots, the newest statistics show 3. Does not fire
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-1"}'
+        values: '2x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-2"}'
+        values: '3x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '6x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasPoolMemberMissing
+        exp_alerts: []
+  - interval: 15s
+    # the newest statistics show 2 live roots while a stale reporter shows 3: fires
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-1"}'
+        values: '3x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-1"}'
+        values: '5x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas{instance="server-2"}'
+        values: '2x20'
+      - series: 'ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas{instance="server-2"}'
+        values: '6x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasPoolMemberMissing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Fewer than 3 live CAS pool members"
+              description: "The newest GC statistics count fewer than 3 live server roots: a server of the pool lost its lease or stopped. Change 3 to your pool size, writable members only. It stays on after SYSTEM CAS DROP POOL MEMBER, until the pool size or this rule changes. First check: SELECT * FROM system.cas_pool_members."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
+  - interval: 15s
     # an old scan on server 1 found 2 missing blobs, a newer scan on server 2 is clean. Does not fire
     input_series:
       - series: 'ClickHouseAsyncMetrics_CASFsckAgeSeconds_cas{instance="server-1"}'
@@ -952,7 +987,7 @@ tests:
           - exp_labels: {severity: ticket, instance: a1}
             exp_annotations:
               summary: "CAS GC is stopped on this server"
-              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC: measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASPoolBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
               runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # GC stopped on one server only (1 to 5 min): CasGcStoppedEverywhere stays silent. The other two stop at 5 min; it is pending at 6 min and fires after 1 min.
@@ -979,7 +1014,7 @@ tests:
           - exp_labels: {severity: page}
             exp_annotations:
               summary: "CAS GC is stopped on every server"
-              description: "Every server reports GC stopped, so no garbage is collected anywhere. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
+              description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
               runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # a failed FSCK run (the counter grows once): CasFsckRunFailed fires, then clears after 10 minutes

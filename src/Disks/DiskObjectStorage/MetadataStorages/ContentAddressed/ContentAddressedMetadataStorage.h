@@ -238,11 +238,10 @@ public:
     /// no running scheduler, the normal operator-visible retry path remains unchanged.
     void requestGcRoundSoon();
 
-    /// Rebuilds the GC baseline for the `SYSTEM` disaster-recovery command. Each invocation uses a
-    /// fresh GC identity because `rebuildBaseline` performs its own lease check. A refused rebuild
-    /// (`report.performed == false`) installs no baseline; the `SYSTEM` interpreter surfaces the refusal.
-    /// Throws `BAD_ARGUMENTS` when GC is disabled by read-only mode or configuration.
-    Cas::RebuildReport runGcRebuildNow(bool force) const;
+    /// The `SYSTEM CAS GC REBUILD` handler: queues the rebuild on this disk's GC scheduler, which runs it as its next
+    /// round, and returns without waiting for it. Throws `BAD_ARGUMENTS` when GC is disabled by read-only mode or
+    /// configuration, when the scheduler is stopped, and with every refusal of `CasGcScheduler::queueRebuild`.
+    Cas::RebuildRequestReport queueGcRebuild(bool force);
 
     /// The `SYSTEM CAS FSCK` handler: a read-only, independent reachability audit.
     ///
@@ -271,7 +270,11 @@ public:
     /// stop and does no store I/O.
     std::optional<Cas::GcLiveState> gcLiveState() const;
 
-    /// The wedged namespaces, the duration of the last GC round this server led and the last `fsck` of this server as
+    /// The pool statistics head this server shows for `system.cas_gc`; nullopt when the disk has no scheduler or
+    /// no longer holds its pool identity (`holdsMountedPoolIdentity`). Same locking as `gcLiveState`.
+    std::optional<Cas::CasGcScheduler::PoolStatisticsView> poolStatisticsView() const;
+
+    /// The pool statistics, the duration of the last GC round this server led and the last `fsck` of this server as
     /// asynchronous metrics of this disk. An unknown value is left out. A disk that no longer holds its pool
     /// identity has none and forgets its `fsck` report. Same locking as `gcLiveState`, plus the short
     /// `last_fsck_mutex`; no store I/O.
@@ -282,8 +285,9 @@ public:
     /// no store I/O.
     std::vector<Cas::DiskMetric> stateMetrics() const;
 
-    /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). The `fsck` report
-    /// describes one mounted identity and is not shown past it.
+    /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). Statistics of the
+    /// pool and the `fsck` report describe one mounted identity and are not shown past it. Forget and shutdown
+    /// also destroy the scheduler that holds the statistics head.
     bool holdsMountedPoolIdentity() const;
 
     /// The local state of this disk for `system.cas_disks`. Not gated by `checkOpAdmitted`, reachable in every
@@ -626,7 +630,7 @@ public:
     /// can deterministically interleave a concurrent FORGET. For the round verbs
     /// (`runOneGcRoundForTest`/`runGarbageCollectionRoundNow`) it fires PRE-lock, in the admission->lock
     /// TOCTOU window (I-1: the call is admitted while `Live`, parks here until FORGET drives the pool
-    /// `Vanished`, then hits the under-lock re-check). For `runGcRebuildNow` it fires WHILE the rebuild HOLDS
+    /// `Vanished`, then hits the under-lock re-check). For `queueGcRebuild` it fires WHILE the queueing HOLDS
     /// `gc_scheduler_mutex` (I-2: the in-flight window a concurrent FORGET must serialize behind). Empty by
     /// default; production installs none.
     void setGcVerbAdmitWindowHookForTest(std::function<void()> fn) { gc_verb_admit_window_hook_for_test = std::move(fn); }

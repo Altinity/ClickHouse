@@ -72,6 +72,15 @@ Healthy:
 - `Terminated` is a server that stopped cleanly. Check that you expect it to be stopped.
 - `Retired` is a `server_root_id` that was removed from the pool. A `is_retirement_verified` of `1` means the removal is complete. A `0` means it is not. See [bad state C](#member-gone).
 
+Prometheus: `ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas` counts the live members. Read it with these limits:
+
+- It is only as fresh as the newest GC statistics.
+- A dead server still counts as live until GC has observed it long enough.
+- The value freezes while GC is stopped.
+- The rule `CasPoolMemberMissing` reads it from the server with the newest statistics generation. The pool does not store how many members to expect: the rule has the number written in.
+
+The query above lists the bucket and is the live view.
+
 `Expired` means the wall time is strictly past the lease expiry plus half of the observer's `cas_mount_lease_ttl_ms`. The server may be dead or only slow. `Fenced` means the lease was durably revoked, by `GC` or by the server itself. It does not prove that the process is dead.
 
 ## Check 3. One server leads GC, compared across the pool {#check-gc-leader}
@@ -125,23 +134,27 @@ Prometheus: the events `ClickHouseProfileEvents_CASGCRoundsFailed` and `ClickHou
 ## Check 5. Garbage does not pile up, on the leader {#check-garbage}
 
 ```sql
-SELECT event_time, blobs_pending_delete
-FROM system.cas_gc_log
-WHERE disk_name = 'cas' AND event_type = 'RoundFinish' AND gc_generation IS NOT NULL
-ORDER BY event_time_microseconds DESC
-LIMIT 5;
+SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_stored_bytes, blobs_condemned_oldest_age_rounds
+FROM system.cas_gc;
 ```
+
+Read `statistics_time` first. The other columns are as of that time.
 
 Healthy:
 
-- Rounds succeed (check 4).
-- `blobs_pending_delete` does not keep growing over rounds. A growing value means `GC` does not keep up with reclaim.
+- Rounds succeed (check 4). A quiet pool does not publish new statistics on every round, so an old `statistics_time` alone is not a failure.
+- `blobs_condemned_oldest_age_rounds` is `NULL` or small, and it does not keep growing.
 
-Prometheus: `ClickHouseAsyncMetrics_CASGCPendingReclaim_cas`: blobs condemned minus blobs whose delete the store answered (removed, absent or replaced), in the `GC` rounds this server led since it started. It is not a pool-wide count.
+A `NULL` age means that no candidate waits, or that the statistics are not available. Other blobs can still wait for a delete.
+
+Prometheus: `ClickHouseAsyncMetrics_CASPoolBlobsCondemned_cas`, `..._CASPoolBlobsCondemnedStoredBytes_cas`, `..._CASPoolBlobsCondemnedOldestAgeRounds_cas` and `..._CASPoolStatisticsAgeSeconds_cas`. A value that is unknown has no metric, so it is never reported as `0`. This is a different case from frozen statistics, below.
+
+While `GC` is stopped on every server, no round writes new statistics. `blobs_condemned` and the `CASPoolBlobsCondemned` metrics then keep their last values (often `0`) and `CASPoolStatisticsAgeSeconds` keeps growing, while garbage piles up in the bucket. Use `SYSTEM CAS FSCK` to measure it.
 
 Warnings:
 
 - The `GC` leader writes these numbers. When `GC` stops, they stop changing. They can show `0` while garbage grows.
+- Servers can show different numbers for a short time. Each server shows the last `GC` result it has read.
 - For an estimate of the garbage, run `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`. The default client format prints one row without column names. Run it twice under a quiet workload. Use the result only if the scan was complete and successful. The estimate is `blobs_listed_stored_bytes` minus `blobs_reachable_stored_bytes`. Blobs of work in flight are included, so it is not a guaranteed saving, and `GC` is not promised to reclaim all of it. The command lists the whole pool and reads the manifest of every committed part, so run it rarely on a big pool, and not during an incident (see [how long it runs](/antalya/cas/operations/debugging#fsck-duration)). For the meaning of the counters, see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
 
 ## Bad state A. Writes are paused {#writes-paused}
@@ -208,7 +221,7 @@ The full table of messages, and what a retry does in each case, is in [troublesh
 - `system.cas_gc`: `state` = `Stopped`, or no server has `is_leader` = `1`.
 - Prometheus: `CASGCIsStopped_cas` = `1` on a stopped server. `CASGCIsLeader_cas` sums to `0` over the pool.
 - `last_success_time` gets older. `CASGCLastSuccessAgeSeconds_cas` grows or is absent.
-- The numbers of check 5 do not change. Space in the bucket keeps growing.
+- The pool numbers of check 5 do not change. Space in the bucket keeps growing.
 
 **Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool is forgotten or unusable, or the disk has no `GC` scheduler.
 
