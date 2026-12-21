@@ -1329,7 +1329,8 @@ std::optional<RecoveryResult> CasRefLedger::runRecoveryWalkOnce(
         .open_transition = std::nullopt,
         .ckpt_token = accepted.etag,
         .confirm_base_after_end = false,
-        .old_frontier = grounding.committed_through};
+        .old_frontier = grounding.committed_through,
+        .fixed_end = std::nullopt};
 
     size_t slot_attempts_this_epoch = 0;
     for (;;)
@@ -1455,7 +1456,8 @@ std::optional<RecoveryResult> CasRefLedger::runRecoveryWalkOnce(
                 .open_transition = transition,
                 .ckpt_token = accepted.etag,
                 .confirm_base_after_end = false,
-                .old_frontier = std::nullopt};
+                .old_frontier = std::nullopt,
+                .fixed_end = std::nullopt};
             continue;
         }
 

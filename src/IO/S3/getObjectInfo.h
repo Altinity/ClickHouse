@@ -27,6 +27,7 @@ struct ObjectInfo
 /// (see ObjectStorageRequestMode); the client's HTTP layer decides whether it actually takes effect.
 /// `attempt_seed`, when nonzero, is set as the HEAD's `clickhouse-request` attempt number (see
 /// `S3::seededAttemptNumber`); 0 leaves the request unseeded.
+/// `missing_object_is_expected` declares the HEAD's 404 an expected answer, see `S3::ExpectedAnswers`.
 ObjectInfo getObjectInfoIfExists(
     const S3::Client & client,
     const String & bucket,
@@ -35,7 +36,8 @@ ObjectInfo getObjectInfoIfExists(
     bool with_metadata = false,
     bool with_tags = false,
     ObjectStorageRequestMode request_mode = ObjectStorageRequestMode::Default,
-    size_t attempt_seed = 0);
+    size_t attempt_seed = 0,
+    bool missing_object_is_expected = false);
 
 ObjectInfo getObjectInfo(
     const S3::Client & client,

@@ -1059,7 +1059,7 @@ TEST(CASGCLog, PhaseNumberCountsThePhasesOfTheRound)
     }
     std::vector<UInt8> expected(numbers.size());
     std::iota(expected.begin(), expected.end(), UInt8{1});
-    EXPECT_EQ(numbers.size(), magic_enum::enum_count<GcPhase>());
+    EXPECT_EQ(numbers.size(), magic_enum::enum_count<GcPhase>() - 1) << "a folding round runs every phase but `ReplayOwners`";
     EXPECT_EQ(numbers, expected);
 }
 
@@ -1266,7 +1266,7 @@ TEST(CASGCLog, FoldingRoundEmitsEveryPhaseInOrder)
     const std::vector<String> expected = {
         gcPhaseName(GcPhase::AcquireLease), gcPhaseName(GcPhase::ReconcileNamespaceCatalog), gcPhaseName(GcPhase::CheckMountLeases), gcPhaseName(GcPhase::PlanFold), gcPhaseName(GcPhase::LoadParentRuns),
         gcPhaseName(GcPhase::GroupRefObjects), gcPhaseName(GcPhase::LoadFoldState), gcPhaseName(GcPhase::ReadRefChanges), gcPhaseName(GcPhase::ListDeletionIntents),
-        gcPhaseName(GcPhase::ReduceBlobReferences), gcPhaseName(GcPhase::WriteFoldSeal),
+        gcPhaseName(GcPhase::ReduceBlobReferences), gcPhaseName(GcPhase::WriteFoldSeal), gcPhaseName(GcPhase::WritePoolStatistics),
         gcPhaseName(GcPhase::DeleteScheduledBlobs), gcPhaseName(GcPhase::CommitRound), gcPhaseName(GcPhase::ReclaimUnusedGenerations),
         gcPhaseName(GcPhase::DeleteRemovedPartManifests), gcPhaseName(GcPhase::DeleteOrphanManifests), gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects), gcPhaseName(GcPhase::DeleteFoldedRefObjects)};
     EXPECT_EQ(phaseNames(rows, 0), expected);
@@ -1333,8 +1333,8 @@ TEST(CASGCLog, NotALeaderRoundEmitsOnlyTheLeasePhase)
 
 /// B3: the scheduler exposes per-disk GC health for the asynchronous metrics (the process-
 /// global CurrentMetrics gauges were clobbered with >= 2 CAS disks). Drive one leader round and
-/// assert the health snapshot reflects leadership, the pending-reclaim backlog and a fresh success.
-TEST(CASGCHealth, ReflectsLeadershipAndPendingReclaim)
+/// assert the health snapshot reflects leadership and a fresh success.
+TEST(CASGCHealth, ReflectsLeadership)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = Pool::open(backend,
@@ -1349,7 +1349,6 @@ TEST(CASGCHealth, ReflectsLeadershipAndPendingReclaim)
     const auto h0 = sched.gcHealth();
     EXPECT_FALSE(h0.is_leader);
     EXPECT_FALSE(h0.ever_succeeded);
-    EXPECT_EQ(h0.pending_reclaim, 0);
 
     const RoundReport rep = sched.runOneRoundNow(Rec::Trigger::Manual);
     ASSERT_TRUE(rep.acquired_lease);
@@ -1357,8 +1356,6 @@ TEST(CASGCHealth, ReflectsLeadershipAndPendingReclaim)
     const auto h1 = sched.gcHealth();
     EXPECT_TRUE(h1.is_leader);
     EXPECT_TRUE(h1.ever_succeeded);
-    EXPECT_EQ(h1.pending_reclaim,
-              static_cast<Int64>(rep.condemned) - static_cast<Int64>(rep.bodies_deleted));
     EXPECT_LT(h1.last_success_age_seconds, 60u);
 }
 
@@ -1528,6 +1525,34 @@ TEST(CASGcIntents, IntentSweepListIsMeasuredInItsOwnPhaseOnly)
             if (const auto it = r.profile_events.find("S3ListObjects"); it != r.profile_events.end())
                 lists_by_phase[r.phase] += it->second;
     EXPECT_EQ(lists_by_phase, (std::map<String, UInt64>{{gcPhaseName(GcPhase::ListDeletionIntents), 1}}));
+}
+
+/// The engine names the kind of round each phase ran in: a rebuild between two folding rounds numbers its phases by
+/// the rebuild's list, whoever started it.
+TEST(CASGCLog, PhaseRecordsNameTheRoundKindTheyRanIn)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    publishPart(store, "srv1/tbl", "all_0_0_0", "hello-cas-gc-round-kind");
+    store->renewWatermarkOnce();
+
+    std::vector<GcRoundKind> kinds;
+    Gc gc(store, DB::UInt128{80});
+    gc.setPhaseSink([&](const GcPhaseRecord & rec) { kinds.push_back(rec.round_kind); });
+    ASSERT_TRUE(gc.runRegularRound().acquired_lease);
+    const size_t folding = kinds.size();
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    const size_t rebuild_end = kinds.size();
+    store->renewWatermarkOnce();
+    ASSERT_TRUE(gc.runRegularRound().acquired_lease);
+
+    ASSERT_GT(folding, 0u);
+    ASSERT_GT(rebuild_end, folding);
+    ASSERT_GT(kinds.size(), rebuild_end);
+    for (size_t i = 0; i < kinds.size(); ++i)
+        EXPECT_EQ(kinds[i], i >= folding && i < rebuild_end ? GcRoundKind::Rebuild : GcRoundKind::Folding) << i;
 }
 
 /// A one-page `blob-intents/` prefix is swept whole in one round, so the next round starts again from the first key.
@@ -2131,7 +2156,8 @@ TEST(CASGCLog, StopDuringAScheduledRoundReleasesTheGroupAfterTheWorkers)
         EXPECT_TRUE(ungrouped) << "the scheduler thread failed its tick inside the attempt's group";
 }
 
-/// The phase names, in the order a folding round runs them. A rename here renames a published value.
+/// The phase names, in the order a folding round runs them, then the rebuild's own. A rename here renames a published
+/// value.
 TEST(CASGCPhaseNames, PhasesInRunOrder)
 {
     std::vector<String> names;
@@ -2143,8 +2169,8 @@ TEST(CASGCPhaseNames, PhasesInRunOrder)
     EXPECT_EQ(names, (std::vector<String>{
         "AcquireLease", "ReconcileNamespaceCatalog", "CheckMountLeases", "PlanFold", "LoadParentRuns", "GroupRefObjects",
         "LoadFoldState", "ReadRefChanges", "ListDeletionIntents", "ReduceBlobReferences", "WriteFoldSeal",
-        "DeleteScheduledBlobs", "CommitRound", "ReclaimUnusedGenerations", "DeleteRemovedPartManifests",
-        "DeleteOrphanManifests", "DeleteRemovedNamespaceObjects", "DeleteFoldedRefObjects"}));
+        "WritePoolStatistics", "DeleteScheduledBlobs", "CommitRound", "ReclaimUnusedGenerations", "DeleteRemovedPartManifests",
+        "DeleteOrphanManifests", "DeleteRemovedNamespaceObjects", "DeleteFoldedRefObjects", "ReplayOwners"}));
 }
 
 namespace
@@ -2162,8 +2188,9 @@ const std::map<String, std::set<String>> kPublishedPhaseKeys = {
     {"LoadFoldState", {}},
     {"ReadRefChanges", {"ref_logs_applied", "namespaces_with_folded_logs", "namespaces_newly_held", "namespace_removals_folded", "checkpoint_reads_ahead", "checkpoint_reads_ahead_used", "checkpoint_reads_inline", "checkpoint_wait_microseconds", "ref_log_reads_ahead", "ref_log_reads_ahead_used", "ref_log_reads_inline", "ref_log_wait_microseconds", "manifest_reads_ahead", "manifest_reads_ahead_used", "manifest_reads_inline", "manifest_wait_microseconds"}},
     {"ListDeletionIntents", {"intent_keys_listed", "blobs_nominated", "intent_keys_unparsed"}},
-    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_microseconds"}},
+    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_microseconds", "retirements_matched"}},
     {"WriteFoldSeal", {"seal_bytes"}},
+    {"WritePoolStatistics", {"statistics_bytes", "is_statistics_written", "gc_shards_without_counts", "is_blob_sums_known", "is_manifest_sums_known"}},
     {"DeleteScheduledBlobs", {"blob_delete_jobs_scheduled", "blob_delete_errors", "delete_chunks", "delete_chunk_jobs_failed", "delete_chunk_job_schedule_failures", "delete_blob_attempts_no_response", "delete_blob_keys_resent", "delete_blob_keys_per_chunk", "delete_blob_keys_ceiling", "delete_blob_throttle_answers", "delete_blob_wave_microseconds", "outcome_rows_dropped"}},
     {"CommitRound", {}},
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted"}},
@@ -2171,6 +2198,7 @@ const std::map<String, std::set<String>> kPublishedPhaseKeys = {
     {"DeleteOrphanManifests", {"manifest_keys_listed", "orphan_manifests_deleted", "manifests_undecodable", "orphan_manifests_retained"}},
     {"DeleteRemovedNamespaceObjects", {"namespaces_with_cleanup_evidence", "removed_namespace_pages", "removed_namespace_objects_listed", "removed_namespace_objects_deleted", "removed_namespace_objects_leaked", "is_time_budget_exhausted"}},
     {"DeleteFoldedRefObjects", {"ref_objects_planned", "ref_objects_deleted", "namespaces_skipped", "is_stopped_by_lease_move", "is_stopped_by_unverified_authority"}},
+    {"ReplayOwners", {"namespaces_read", "gc_shards", "refs_committed", "precommits_live", "blob_references", "adopted_seal_generation", "is_forced", "is_baseline_absent"}},
 };
 
 /// The keys each phase records, published or not.
@@ -2184,8 +2212,9 @@ const std::map<String, std::set<String>> kRecordedPhaseKeys = {
     {"LoadFoldState", {"parent_namespaces"}},
     {"ReadRefChanges", {"ref_logs_applied", "namespaces_with_folded_logs", "namespaces_newly_held", "namespace_removals_folded", "checkpoint_reads_ahead", "checkpoint_reads_ahead_used", "checkpoint_reads_inline", "checkpoint_wait_microseconds", "ref_log_reads_ahead", "ref_log_reads_ahead_used", "ref_log_reads_inline", "ref_log_wait_microseconds", "manifest_reads_ahead", "manifest_reads_ahead_used", "manifest_reads_inline", "manifest_wait_microseconds", "ref_logs_accounted", "deltas_emitted", "held_namespaces_not_listed", "namespaces_tail_advanced", "namespaces_tail_unchanged", "namespaces_tail_below_cursor", "catalog_rows", "is_catalog_empty", "quiet_namespaces_probed", "namespaces_unprobed_over_budget", "ref_log_absent_reads", "tombstones_crossed", "checkpoint_takes_waited", "checkpoint_between_takes_microseconds", "ref_log_takes_waited", "ref_log_between_takes_microseconds", "manifest_takes_waited", "manifest_between_takes_microseconds", "cold_cursor_resolves", "cold_cursor_resolve_microseconds"}},
     {"ListDeletionIntents", {"intent_keys_listed", "blobs_nominated", "intent_keys_unparsed", "is_intent_sweep_wrapped"}},
-    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_microseconds", "gc_shards_carried", "intent_nominations_waiting", "read_ahead_blobs", "seal_blobs_condemned"}},
+    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_microseconds", "retirements_matched", "gc_shards_carried", "intent_nominations_waiting", "read_ahead_blobs", "seal_blobs_condemned"}},
     {"WriteFoldSeal", {"seal_bytes", "seal_runs", "seal_namespaces"}},
+    {"WritePoolStatistics", {"statistics_bytes", "is_statistics_written", "gc_shards_without_counts", "is_blob_sums_known", "is_manifest_sums_known", "is_parent_statistics_loaded"}},
     {"DeleteScheduledBlobs", {"blob_delete_jobs_scheduled", "blob_delete_errors", "delete_chunks", "delete_chunk_jobs_failed", "delete_chunk_job_schedule_failures", "delete_blob_attempts_no_response", "delete_blob_keys_resent", "delete_blob_keys_per_chunk", "delete_blob_keys_ceiling", "delete_blob_throttle_answers", "delete_blob_wave_microseconds", "outcome_rows_dropped"}},
     {"CommitRound", {"generations_visited", "retention_cursor_generation"}},
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted", "is_deletion_suppressed"}},
@@ -2193,6 +2222,7 @@ const std::map<String, std::set<String>> kRecordedPhaseKeys = {
     {"DeleteOrphanManifests", {"manifest_keys_listed", "orphan_manifests_deleted", "manifests_undecodable", "is_manifest_page_listed", "is_manifest_sweep_wrapped", "is_deletion_suppressed", "orphan_manifests_skipped", "retained_no_coverage", "retained_hold", "retained_unconsumed_seal", "retained_tail_removal", "retained_work_budget"}},
     {"DeleteRemovedNamespaceObjects", {"namespaces_with_cleanup_evidence", "removed_namespace_objects_listed", "removed_namespace_objects_deleted", "removed_namespace_objects_leaked", "is_time_budget_exhausted", "is_deletion_suppressed", "removed_namespace_pages", "delete_requests"}},
     {"DeleteFoldedRefObjects", {"ref_objects_planned", "ref_objects_deleted", "namespaces_skipped", "is_stopped_by_lease_move", "is_stopped_by_unverified_authority", "is_deletion_suppressed"}},
+    {"ReplayOwners", {"namespaces_read", "gc_shards", "refs_committed", "precommits_live", "blob_references", "adopted_seal_generation", "is_forced", "is_baseline_absent"}},
 };
 
 std::map<String, std::set<String>> declaredKeys(std::span<const char * const> (*keys_of)(GcPhase))
@@ -2247,7 +2277,8 @@ TEST(CASGCPhaseNames, PublishedKeysAreTheDocumentedOnes)
     EXPECT_EQ(documented, declaredKeys(&gcPublishedPhaseKeys));
 }
 
-/// A folding round records every key declared for each phase it runs, and nothing else.
+/// A folding round records every key declared for each phase it runs, and nothing else. A folding round runs every
+/// phase but the rebuild's `ReplayOwners`.
 TEST(CASGCLog, RecordedPhaseKeysAreTheDeclaredOnes)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -2279,7 +2310,7 @@ TEST(CASGCLog, RecordedPhaseKeysAreTheDeclaredOnes)
             recorded.insert(key);
         EXPECT_EQ(recorded, declared) << rec.phase;
     }
-    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>());
+    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>() - 1);
 }
 
 /// A `system.cas_gc_log` row carries exactly the published keys of its phase: every one, and no key recorded only for
@@ -2323,5 +2354,6 @@ TEST(CASGCLog, EmittedPhaseKeysAreTheDeclaredOnes)
         }
         EXPECT_EQ(emitted, published) << r.phase;
     }
-    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>());
+    EXPECT_FALSE(phases_seen.contains(gcPhaseName(GcPhase::ReplayOwners)));
+    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>() - 1);
 }

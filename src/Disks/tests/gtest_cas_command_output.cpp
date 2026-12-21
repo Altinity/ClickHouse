@@ -3,6 +3,7 @@
 #include <Columns/ColumnNullable.h>
 #include <Core/Block.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasDecommission.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasMigratePool.h>
@@ -72,7 +73,6 @@ RoundReport ledRound()
     report.body_delete_failed = 10;
     report.fence_outs = 11;
     report.blobs_pending_delete = 1;
-    report.pending_condemned = 12;
     return report;
 }
 
@@ -98,7 +98,6 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "mounts_fenced UInt64",
         "anomalies UInt64",
         "blobs_pending_delete Nullable(UInt64)",
-        "blobs_in_pipeline Nullable(UInt64)",
     };
     EXPECT_EQ(columnList<RoundReport>(roundReportFields()), expected);
 }
@@ -140,7 +139,6 @@ TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
     EXPECT_EQ(row.at("blob_delete_failures").safeGet<UInt64>(), 10u);
     EXPECT_EQ(row.at("mounts_fenced").safeGet<UInt64>(), 11u);
     EXPECT_EQ(row.at("blobs_pending_delete").safeGet<UInt64>(), 1u);
-    EXPECT_EQ(row.at("blobs_in_pipeline").safeGet<UInt64>(), 12u);
 }
 
 /// A drained pool reports a 0 gauge, which is a measurement and not `NULL`.
@@ -151,8 +149,6 @@ TEST(CASCommandOutput, GcRunLeaderWithEmptyPipelineReportsZeroNotNull)
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
     ASSERT_FALSE(row.at("blobs_pending_delete").isNull());
     EXPECT_EQ(row.at("blobs_pending_delete").safeGet<UInt64>(), 0u);
-    ASSERT_FALSE(row.at("blobs_in_pipeline").isNull());
-    EXPECT_EQ(row.at("blobs_in_pipeline").safeGet<UInt64>(), 0u);
 }
 
 /// A round that did not take the lease established no round number.
@@ -161,13 +157,11 @@ TEST(CASCommandOutput, GcRunNotLeaderRowHasNullRoundNumberAndGauges)
     RoundReport report;
     report.round_attempt_id = "attempt-2";
     report.blobs_pending_delete = 99;
-    report.pending_condemned = 99;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
     EXPECT_EQ(row.at("status"), Field("NotLeader"));
     EXPECT_TRUE(row.at("gc_round_number").isNull());
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-2");
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
-    EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
 }
 
 TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
@@ -180,58 +174,26 @@ TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
     EXPECT_EQ(row.at("status"), Field("TooFewChanges"));
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 5u);
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
-    EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
 }
 
-TEST(CASCommandOutput, GcRebuildColumnsAreGoldenAndHaveNoDeadColumns)
+TEST(CASCommandOutput, GcRebuildColumnsAreGolden)
 {
     const std::vector<String> expected{
         "disk_name String",
-        "round_number UInt64",
-        "gc_generation UInt64",
-        "namespaces_read UInt64",
-        "gc_shards UInt64",
-        "refs_committed UInt64",
-        "precommits_live UInt64",
-        "manifests_unowned UInt64",
-        "blob_references UInt64",
-        "is_baseline_absent UInt8",
-        "adopted_gc_generation UInt64",
+        "gc_id String",
+        "status LowCardinality(String)",
         "is_forced UInt8",
     };
-    EXPECT_EQ(columnList<RebuildReport>(rebuildReportFields()), expected);
+    EXPECT_EQ(columnList<RebuildRequestReport>(rebuildRequestReportFields()), expected);
 }
 
-TEST(CASCommandOutput, GcRebuildRowCarriesIsForced)
+TEST(CASCommandOutput, GcRebuildRowIsQueued)
 {
-    RebuildReport report;
-    report.performed = true;
-    report.is_forced = true;
-    report.round = 3;
-    report.generation = 4;
-    report.namespaces = 5;
-    report.gc_shards = 6;
-    report.committed_refs = 7;
-    report.live_precommits = 8;
-    report.unowned_alive_manifests = 9;
-    report.edges = 10;
-    report.virgin_by_enumeration = true;
-    report.adopted_seal_generation = 2;
-    const auto row = rowOf<RebuildReport>(rebuildReportFields(), report);
-    EXPECT_EQ(row.at("round_number").safeGet<UInt64>(), 3u);
-    EXPECT_EQ(row.at("gc_generation").safeGet<UInt64>(), 4u);
-    EXPECT_EQ(row.at("namespaces_read").safeGet<UInt64>(), 5u);
-    EXPECT_EQ(row.at("gc_shards").safeGet<UInt64>(), 6u);
-    EXPECT_EQ(row.at("refs_committed").safeGet<UInt64>(), 7u);
-    EXPECT_EQ(row.at("precommits_live").safeGet<UInt64>(), 8u);
-    EXPECT_EQ(row.at("manifests_unowned").safeGet<UInt64>(), 9u);
-    EXPECT_EQ(row.at("blob_references").safeGet<UInt64>(), 10u);
-    EXPECT_EQ(row.at("is_baseline_absent").safeGet<UInt64>(), 1u);
-    EXPECT_EQ(row.at("adopted_gc_generation").safeGet<UInt64>(), 2u);
+    const auto row = rowOf<RebuildRequestReport>(rebuildRequestReportFields(), RebuildRequestReport{.gc_id = "0123", .is_forced = true});
+    EXPECT_EQ(row.at("disk_name").safeGet<String>(), "disk_a");
+    EXPECT_EQ(row.at("status").safeGet<String>(), "Queued");
+    EXPECT_EQ(row.at("gc_id").safeGet<String>(), "0123");
     EXPECT_EQ(row.at("is_forced").safeGet<UInt64>(), 1u);
-
-    report.is_forced = false;
-    EXPECT_EQ(rowOf<RebuildReport>(rebuildReportFields(), report).at("is_forced").safeGet<UInt64>(), 0u);
 }
 
 TEST(CASCommandOutput, DropPoolMemberColumnsAreGolden)
@@ -316,13 +278,6 @@ TEST(CASCommandOutput, OfflineLinesUseTheSqlNamesInTheSqlOrder)
         return names;
     };
 
-    {
-        const auto pairs = reportKeyValues<RebuildReport>(rebuildReportFields(), RebuildReport{});
-        std::vector<String> names;
-        for (const auto & [name, value] : pairs)
-            names.push_back(name);
-        EXPECT_EQ(names, sql_names(casReportColumns<RebuildReport>(rebuildReportFields())));
-    }
     {
         const auto pairs = reportKeyValues<DecommissionReport>(decommissionReportFields(), decommissionReport(true));
         std::vector<String> names;
@@ -836,7 +791,7 @@ void expectDocsMatch(const String & anchor, const std::vector<ExpectedDocRow> & 
 TEST(CASCommandOutputDocs, EveryCommandTableMatchesItsFieldTable)
 {
     expectDocsMatch("output-gc-run", expectedRows<RoundReport>(roundReportFields(), {}, true, false));
-    expectDocsMatch("output-gc-rebuild", expectedRows<RebuildReport>(rebuildReportFields(), {}, true, true));
+    expectDocsMatch("output-gc-rebuild", expectedRows<RebuildRequestReport>(rebuildRequestReportFields(), {}, true, false));
     expectDocsMatch("output-fsck", expectedRows<FsckReport>(fsckReportFields(), fsckSqlFields(), true, true));
     expectDocsMatch("output-drop-pool-member", expectedRows<DecommissionReport>(decommissionReportFields(), {}, true, true));
     expectDocsMatch("output-gc-dryrun-header", expectedRows<Gc::PreviewHeader>(Gc::previewHeaderFields(), {}, false, false));

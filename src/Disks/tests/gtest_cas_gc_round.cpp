@@ -1659,6 +1659,44 @@ TEST(CASGCSnapRetention, WholesalePruneReclaimsAllAttemptsIncludingRetiredOutcom
     EXPECT_FALSE(manifestExists(*backend, store->layout(), ManifestId{ns, r}));
 }
 
+/// A `fold_stats` object under a generation prefix is neither read by the rounds that follow (a foreign
+/// body at that key must not disturb them) nor left behind: the wholesale prune reclaims it with the
+/// generation, whether it sits under the adopted attempt or another one.
+TEST(CASGCSnapRetention, FoldStatsObjectIsIgnoredByRoundsAndPrunedWithItsGeneration)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_snapshot_generations_to_keep = 3, .gc_fold_max_defer_rounds = 0});
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xAA);
+
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+
+    Gc gc(store, kGc);
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    const GcState st1 = readState(*backend, *store);
+    const uint64_t old_gen = st1.snap_generation;
+
+    const String adopted_stats = store->layout().foldStatsKey(old_gen, st1.snap_attempt);
+    const String other_stats = store->layout().foldStatsKey(old_gen, st1.snap_attempt + 777);
+    createRaw(*backend, adopted_stats, "not a statistics object");
+    createRaw(*backend, other_stats, "not a statistics object");
+
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    EXPECT_TRUE(headExists(*backend, adopted_stats)) << "the object of a retained generation is not touched";
+
+    dropRefTransition(*backend, store->layout(), ns, "tbl", r);
+    for (int i = 0; i < 8; ++i)
+        ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+
+    const GcState st = readState(*backend, *store);
+    ASSERT_GT(st.snap_generation, old_gen + 3) << "the generation must be below the retention floor";
+    EXPECT_FALSE(headExists(*backend, adopted_stats));
+    EXPECT_FALSE(headExists(*backend, other_stats));
+    EXPECT_TRUE(listOf(*backend, store->layout().gcGenPrefix(old_gen), "", 1000).keys.empty());
+}
+
 /// `deletePrefixWholesale`'s callers now draw from the round's shared
 /// object-count budget instead of `UINT64_MAX`, and `snap_pruned_through` must advance only past a
 /// FULLY drained generation -- never past one the budget cut short, or its undeleted remainder would
@@ -1923,7 +1961,7 @@ struct PhaseStartThrowingPublisher final : GcLivePublisher
     const char * throw_at = nullptr;
     int thrown = 0;
 
-    void phaseStarted(GcPhase phase) override
+    void phaseStarted(GcPhase phase, GcRoundKind) override
     {
         if (std::string_view(gcPhaseName(phase)) == throw_at)
         {

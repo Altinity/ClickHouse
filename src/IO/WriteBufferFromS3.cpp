@@ -702,7 +702,8 @@ bool WriteBufferFromS3::completeMultipartUpload()
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
     req.setExpectedAnswers(
         {.missing_key = write_settings.object_storage_write_condition_failure_is_expected,
-         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected});
+         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected,
+         .conflict = write_settings.object_storage_write_condition_failure_is_expected});
 
     Aws::S3::Model::CompletedMultipartUpload multipart_upload;
     for (size_t i = 0; i < multipart_tags.size(); ++i)
@@ -817,7 +818,8 @@ S3::PutObjectRequest WriteBufferFromS3::getPutRequest(PartData & data)
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
     req.setExpectedAnswers(
         {.missing_key = write_settings.object_storage_write_condition_failure_is_expected,
-         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected});
+         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected,
+         .conflict = write_settings.object_storage_write_condition_failure_is_expected});
 
     return req;
 }

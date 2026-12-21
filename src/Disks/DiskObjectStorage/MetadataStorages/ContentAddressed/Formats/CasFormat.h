@@ -74,6 +74,7 @@ enum class FormatId : uint16_t
     RefCatalog = 24,      /// cas_ref_catalog — the whole-pool namespace catalog (INV-3)
     GcMaintenanceState = 25, /// cas_gc_maintenance_state — leak-only namespace-janitor cursor
     BlobIntent = 26,      /// cas_blob_intent — constant record of a blob deletion intent
+    FoldStats = 27,       /// cas_fold_stats — advisory pool statistics of one GC fold
 };
 
 /// Returns the writer generation stamped on newly written objects. The current pre-roster writer

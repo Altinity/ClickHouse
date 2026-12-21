@@ -15,11 +15,13 @@
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
+#include <base/getThreadId.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -108,6 +110,17 @@ std::shared_ptr<DB::ContentAddressedMetadataStorage> openTestStorage()
         DB::Cas::tests::makeLocalObjectStorageForTest(), "pool", "srv1", "", nullptr, settings);
     storage->startup();
     return DB::Cas::tests::ownedByDirectory(std::move(storage), scratch);
+}
+
+/// Whether thread `tid` of this process is sleeping, from its `/proc` stat line.
+bool threadSleeps(uint64_t tid)
+{
+    std::ifstream stat(fmt::format("/proc/self/task/{}/stat", tid));
+    std::string line;
+    if (!std::getline(stat, line))
+        return false;
+    const size_t name_end = line.rfind(')');
+    return name_end != std::string::npos && name_end + 2 < line.size() && line[name_end + 2] == 'S';
 }
 
 /// Completes the first read of `key`, then withholds its return until released, so the round that
@@ -490,4 +503,66 @@ TEST(CASGCTeardownStop, AStopInsideTheJanitorPageIsSwallowedAsDeferred)
     EXPECT_NO_THROW(rep = gc.runRegularRound()) << "the janitor page swallows the refusal";
     EXPECT_TRUE(store->teardownBegun()) << "sanity: the arm landed inside the round";
     EXPECT_TRUE(rep.deferred) << "an idle second round defers; the stop inside its janitor page is advisory";
+}
+
+/// `SYSTEM CAS GC STOP` ends a running rebuild although a `SYSTEM CAS GC RUN` waits behind it while holding
+/// `gc_scheduler_mutex`: the stop reaches the scheduler before STOP waits for that mutex, the rebuild ends at its next
+/// stop check, the manual round runs, and STOP returns.
+TEST(CASGCTeardownStop, StopEndsARebuildThatAManualRoundWaitsBehind)
+{
+    auto storage = openTestStorage();
+    auto parked = std::make_shared<Gate>();
+    auto release = std::make_shared<Gate>();
+    GateOpenedOnExit opener(*release);
+    std::mutex rows_mutex;
+    std::vector<GcRoundLogRecord> rows;
+    storage->setGcRoundRowHookForTest([&](const GcRoundLogRecord & r)
+    {
+        {
+            std::lock_guard lock(rows_mutex);
+            rows.push_back(r);
+        }
+        if (r.trigger == GcRoundLogRecord::Trigger::Rebuild && r.event_type == GcRoundLogRecord::EventType::RoundStart)
+        {
+            parked->open();
+            release->wait("release");
+        }
+    });
+    storage->gcStart();
+    (void)storage->queueGcRebuild(/*force*/ false);
+    parked->wait("parked");
+
+    std::atomic<uint64_t> run_tid{0};
+    storage->setGcVerbAdmitWindowHookForTest([&run_tid] { run_tid = getThreadId(); });
+    auto run = std::async(std::launch::async, [&storage] { return storage->runGarbageCollectionRoundNow(); });
+    /// The manual round sleeps once it holds `gc_scheduler_mutex`, on the round mutex the parked rebuild holds.
+    const auto run_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((run_tid == 0 || !threadSleeps(run_tid)) && std::chrono::steady_clock::now() < run_deadline)
+        std::this_thread::yield();
+    ASSERT_NE(run_tid.load(), 0u);
+    ASSERT_TRUE(threadSleeps(run_tid)) << "the manual round did not block behind the rebuild";
+
+    auto stop = std::async(std::launch::async, [&storage] { storage->gcStop(); });
+    const auto stopped = [&storage]
+    {
+        const auto live = storage->gcLiveState();
+        return live && live->gc_stopped_since.has_value();
+    };
+    const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!stopped() && std::chrono::steady_clock::now() < stop_deadline)
+        std::this_thread::yield();
+    EXPECT_TRUE(stopped()) << "STOP waited for the manual round instead of stopping the rebuild first";
+
+    release->open();
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_NO_THROW((void)run.get());
+    std::optional<GcRoundLogRecord> rebuild_finish;
+    {
+        std::lock_guard lock(rows_mutex);
+        for (const auto & r : rows)
+            if (r.trigger == GcRoundLogRecord::Trigger::Rebuild && r.event_type == GcRoundLogRecord::EventType::RoundFinish)
+                rebuild_finish = r;
+    }
+    ASSERT_TRUE(rebuild_finish.has_value());
+    EXPECT_EQ(rebuild_finish->status, GcRoundLogRecord::Status::Cancelled) << rebuild_finish->error;
 }

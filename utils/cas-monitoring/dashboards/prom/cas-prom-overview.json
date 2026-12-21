@@ -29,12 +29,28 @@
     "iconColor": "rgba(0, 211, 255, 1)",
     "name": "Annotations & Alerts",
     "type": "dashboard"
+   },
+   {
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${datasource}"
+    },
+    "enable": true,
+    "iconColor": "orange",
+    "name": "Server restarts",
+    "expr": "1000 * (time() - (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} < 120))",
+    "step": "15s",
+    "titleFormat": "Server restart",
+    "textFormat": "{{hostname}} started",
+    "tagKeys": "hostname",
+    "useValueForTime": true,
+    "hide": true
    }
   ]
  },
  "links": [
   {
-   "asDropdown": false,
+   "asDropdown": true,
    "icon": "external link",
    "includeVars": true,
    "keepTime": true,
@@ -45,6 +61,18 @@
    "targetBlank": false,
    "title": "CAS dashboards",
    "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "SQL version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-sql-overview"
   }
  ],
  "templating": {
@@ -89,7 +117,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".+"
    },
    {
     "name": "chi",
@@ -119,7 +148,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".+"
    },
    {
     "name": "hostname",
@@ -149,11 +179,12 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".+"
    },
    {
     "name": "disk",
-    "label": "CAS disk (sanitized name)",
+    "label": "Disk",
     "type": "query",
     "datasource": {
      "type": "prometheus",
@@ -179,14 +210,54 @@
     },
     "options": [],
     "regex": "/chi_clickhouse_metric_CASDiskIsLive_(.*)/",
-    "hide": 0
+    "hide": 0,
+    "description": "CAS disk name as it appears in the metric names."
+   },
+   {
+    "name": "header_len",
+    "label": "Blob header bytes (blob_header_len)",
+    "type": "textbox",
+    "query": "256",
+    "current": {
+     "selected": false,
+     "text": "256",
+     "value": "256"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "256",
+      "value": "256"
+     }
+    ],
+    "hide": 2
+   },
+   {
+    "name": "gc_interval_sec",
+    "label": "GC interval, s",
+    "type": "textbox",
+    "query": "60",
+    "current": {
+     "selected": false,
+     "text": "60",
+     "value": "60"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "60",
+      "value": "60"
+     }
+    ],
+    "hide": 0,
+    "description": "The `cas_gc_interval_sec` setting of the disk."
    }
   ]
  },
  "panels": [
   {
    "type": "row",
-   "title": "Right now: is the pool healthy? (red or orange = look at the dashboards below)",
+   "title": "Right now: is the pool healthy? (red or orange = look below)",
    "collapsed": false,
    "panels": [],
    "gridPos": {
@@ -199,13 +270,13 @@
   },
   {
    "type": "stat",
-   "title": "Disks not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0). Red above 0. The state name is in `system.cas_disks`.",
+   "title": "Not live",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Down`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports the disk metric and no scrape fails.",
    "targets": [
     {
      "refId": "A",
-     "expr": "count({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0) or vector(0)",
-     "legendFormat": "",
+     "expr": "sum by (namespace, chi) (label_replace(sum by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASDiskIsLive_(.*)\") == bool 0), \"src\", \"disk\", \"\", \"\") or label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\"))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -226,21 +297,39 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
+    "w": 4,
     "x": 0,
     "y": 1
    },
@@ -262,13 +351,13 @@
   },
   {
    "type": "stat",
-   "title": "Writes paused",
-   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Counts 0 for a disk that holds no lease: see `Disks not live`.",
+   "title": "Paused",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Absent outside the `Live` and `WritesPaused` states: see `Not live`. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports it.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASDiskWritesPaused_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or vector(0)",
-     "legendFormat": "",
+     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASDiskWritesPaused_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -289,22 +378,40 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
+    "w": 4,
+    "x": 4,
     "y": 1
    },
    "options": {
@@ -325,13 +432,13 @@
   },
   {
    "type": "stat",
-   "title": "Write time left",
-   "description": "Lowest number of seconds any server can still admit writes without a lease renewal. Falls and jumps back at each renewal; stays low when renewals fail. Empty when no server holds a lease.",
+   "title": "Write left",
+   "description": "Lowest number of seconds any server can still admit writes without a lease renewal. Falls and jumps back at each renewal; stays low when renewals fail. Shows `no value` when no server holds a lease or none is scraped. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "min({__name__=~\"chi_clickhouse_metric_CASWriteAdmissionRemainingSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
-     "legendFormat": "",
+     "expr": "min by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASWriteAdmissionRemainingSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -352,8 +459,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "red",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "red",
+        "value": 0
        },
        {
         "color": "orange",
@@ -364,14 +475,28 @@
         "value": 10
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
+    "w": 4,
+    "x": 8,
     "y": 1
    },
    "options": {
@@ -392,13 +517,13 @@
   },
   {
    "type": "stat",
-   "title": "No mounted pool",
-   "description": "Hosts that report no mounted CAS pool. The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. The exact disk state is in `system.cas_disks`. Counts hosts that lack every selected disk. Assumes every selected host has a CAS disk.",
+   "title": "No pool",
+   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Down`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `no value` when no server of the selection is scraped.",
    "targets": [
     {
      "refId": "A",
-     "expr": "count(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) - (count(count by (chi, namespace, hostname)({__name__=~\"chi_clickhouse_metric_CASNamespacesWedged_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})) or vector(0))",
-     "legendFormat": "__auto",
+     "expr": "(sum by (namespace, chi) (label_replace(count by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}), \"src\", \"servers\", \"\", \"\") or label_replace(-1 * count by (namespace, chi) (count by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASNamespacesWedged_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})), \"src\", \"mounted\", \"\", \"\") or label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\")) or on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) * 0)",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -415,15 +540,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -444,8 +587,8 @@
    "id": 5,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
+    "w": 4,
+    "x": 12,
     "y": 1
    },
    "datasource": {
@@ -455,13 +598,13 @@
   },
   {
    "type": "stat",
-   "title": "GC stopped (disks)",
-   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0.",
+   "title": "GC off",
+   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports GC for the disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASGCIsStopped_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or vector(0)",
-     "legendFormat": "",
+     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCIsStopped_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -482,22 +625,40 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 12,
+    "w": 4,
+    "x": 16,
     "y": 1
    },
    "options": {
@@ -518,13 +679,13 @@
   },
   {
    "type": "stat",
-   "title": "Last good GC",
-   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round.",
+   "title": "Last GC",
+   "description": "Time since the last good GC round, taken from the freshest server. Orange at 120 s, red at 600 s. Absent until a server has led a first good round. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because the freshest server decides. Shows `no recorded success` on blue while no server has led a good round since it started; check `GC leaders` for the leader count.",
    "targets": [
     {
      "refId": "A",
-     "expr": "min by (__name__) ({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
-     "legendFormat": "{{__name__}}",
+     "expr": "min by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})",
+     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -541,8 +702,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -553,7 +718,21 @@
         "value": 600
        }
       ]
-     }
+     },
+     "noValue": "no recorded success",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no recorded success",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -574,8 +753,8 @@
    "id": 7,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 15,
+    "w": 4,
+    "x": 20,
     "y": 1
    },
    "datasource": {
@@ -585,13 +764,13 @@
   },
   {
    "type": "stat",
-   "title": "Longest GC round",
-   "description": "Longest time a GC round on any server has been running now, in seconds; 0 when none runs. A value that keeps growing is a stuck round: see the GC dashboard.",
+   "title": "GC running",
+   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a stuck round: see the GC dashboard. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports GC for the disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or vector(0)",
-     "legendFormat": "",
+     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -612,8 +791,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -624,15 +807,29 @@
         "value": 900
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 18,
-    "y": 1
+    "w": 4,
+    "x": 0,
+    "y": 5
    },
    "options": {
     "colorMode": "background",
@@ -653,12 +850,12 @@
   {
    "type": "stat",
    "title": "GC leaders",
-   "description": "Exactly 1 expected. The value is what each server last reported, so a hand-over can show 0 or 2 for a few ticks. 0 for several minutes means no GC runs.",
+   "description": "Exactly 1 expected. The value is what each server last reported, so a hand-over can show 0 or 2 for a few ticks. 0 for several minutes means no GC runs. One tile per pool (`namespace`, `chi`). Pool-wide: ignores the `hostname` filter, because leadership is a property of the pool, and a follower filter would show a healthy pool as 0 leaders. Shows `no value` when no server reports a GC scheduler for the disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (__name__) ({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
-     "legendFormat": "{{__name__}}",
+     "expr": "sum by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})",
+     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -675,8 +872,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "red",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "red",
+        "value": 0
        },
        {
         "color": "green",
@@ -687,7 +888,21 @@
         "value": 2
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -708,9 +923,9 @@
    "id": 9,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 21,
-    "y": 1
+    "w": 4,
+    "x": 4,
+    "y": 5
    },
    "datasource": {
     "type": "prometheus",
@@ -719,13 +934,13 @@
   },
   {
    "type": "stat",
-   "title": "Lease losses",
-   "description": "Mount leases lost in the last hour. Mount lease Live-to-not-Live generations. Several per hour on one host is flapping.",
+   "title": "Lease lost",
+   "description": "Mount leases lost in the last hour. Mount lease Live-to-not-Live generations. Several per hour on one host is flapping. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(increase(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) (increase(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -742,8 +957,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -754,7 +973,21 @@
         "value": 3
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -775,8 +1008,8 @@
    "id": 10,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 0,
+    "w": 4,
+    "x": 8,
     "y": 5
    },
    "datasource": {
@@ -787,12 +1020,12 @@
   {
    "type": "stat",
    "title": "Remount fail",
-   "description": "Failed remounts in the last hour.",
+   "description": "Failed remounts in the last hour. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(increase(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) (increase(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -809,15 +1042,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -838,8 +1089,8 @@
    "id": 11,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
+    "w": 4,
+    "x": 12,
     "y": 5
    },
    "datasource": {
@@ -849,13 +1100,13 @@
   },
   {
    "type": "stat",
-   "title": "Wedged tables",
-   "description": "Ref appends stopped until an uncertain write resolves.",
+   "title": "Wedged",
+   "description": "Ref appends stopped until an uncertain write resolves. One tile per pool (`namespace`, `chi`). Shows `no value` when no server reports a mounted pool.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASNamespacesWedged_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASNamespacesWedged_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -872,15 +1123,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -901,8 +1170,8 @@
    "id": 12,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
+    "w": 4,
+    "x": 16,
     "y": 5
    },
    "datasource": {
@@ -913,12 +1182,12 @@
   {
    "type": "stat",
    "title": "Disks lost",
-   "description": "Disks lost or vanished in the last hour. Pool identity lost or replaced/forgotten in the last hour.",
+   "description": "Disks lost or vanished in the last hour. Pool identity lost or replaced/forgotten in the last hour. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(label_replace(increase(chi_clickhouse_event_CASDisksIdentityLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASDisksIdentityLost\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASDisksVanished{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASDisksVanished\", \"__name__\", \".*\"))",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) (label_replace(increase(chi_clickhouse_event_CASDisksIdentityLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASDisksIdentityLost\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASDisksVanished{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASDisksVanished\", \"__name__\", \".*\"))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -935,15 +1204,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -964,8 +1251,8 @@
    "id": 13,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
+    "w": 4,
+    "x": 20,
     "y": 5
    },
    "datasource": {
@@ -975,13 +1262,13 @@
   },
   {
    "type": "stat",
-   "title": "Exclusivity",
-   "description": "Exclusivity violations in the last hour. Single-writer guarantee breached. Page at once.",
+   "title": "Exclusive",
+   "description": "Exclusivity violations in the last hour. Single-writer guarantee breached. Page at once. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(increase(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) (increase(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -998,15 +1285,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1027,9 +1332,9 @@
    "id": 14,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 12,
-    "y": 5
+    "w": 4,
+    "x": 0,
+    "y": 9
    },
    "datasource": {
     "type": "prometheus",
@@ -1038,13 +1343,13 @@
   },
   {
    "type": "stat",
-   "title": "Fsck findings",
-   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck status` and `Fsck partial`. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk.",
+   "title": "Fsck finds",
+   "description": "Hard findings of the newest fsck scan: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so per disk the server with the newest scan decides; the tile adds the disks up. More in `utils/cas-monitoring/README.md`, section Panel notes. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(min({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$2\", \"__name__\", \"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1061,15 +1366,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1090,9 +1413,9 @@
    "id": 15,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 15,
-    "y": 5
+    "w": 4,
+    "x": 4,
+    "y": 9
    },
    "datasource": {
     "type": "prometheus",
@@ -1102,12 +1425,12 @@
   {
    "type": "stat",
    "title": "Last fsck",
-   "description": "Time since the newest fsck scan on any server finished. No data means no scan ran since the servers started.",
+   "description": "Time since the newest fsck scan on any server finished. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "min({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
-     "legendFormat": "__auto",
+     "expr": "min by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"})",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1128,8 +1451,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1140,15 +1467,29 @@
         "value": 2592000
        }
       ]
-     }
+     },
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 18,
-    "y": 5
+    "w": 4,
+    "x": 8,
+    "y": 9
    },
    "options": {
     "colorMode": "background",
@@ -1168,13 +1509,13 @@
   },
   {
    "type": "stat",
-   "title": "Fsck status",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk.",
+   "title": "Fsck result",
+   "description": "Result of the newest fsck scan of each selected disk, the worst shown: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASFsckStatus_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(min({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "",
+     "expr": "max by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckStatus_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckStatus_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1195,36 +1536,52 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
      "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
       {
        "type": "value",
        "options": {
         "1": {
          "text": "Ok",
          "color": "green",
-         "index": 0
+         "index": 1
         },
         "5": {
          "text": "Failed",
          "color": "red",
-         "index": 1
+         "index": 2
         }
        }
       }
-     ]
+     ],
+     "noValue": "no fsck result yet"
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 21,
-    "y": 5
+    "w": 4,
+    "x": 12,
+    "y": 9
    },
    "options": {
     "colorMode": "background",
@@ -1244,13 +1601,13 @@
   },
   {
    "type": "stat",
-   "title": "Fsck partial",
-   "description": "`Partial` when the newest fsck scan did not cover the pool: it hit its deadline under `--partial` or left namespaces unchecked. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk.",
+   "title": "Fsck scan",
+   "description": "`Partial` when the newest stored fsck scan of a selected disk did not cover the pool: it left namespaces unchecked. One tile per pool (`namespace`, `chi`). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASFsckIsPartial_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(min({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "",
+     "expr": "max by (namespace, chi) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckIsPartial_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckIsPartial_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1271,35 +1628,51 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        }
       ]
      },
      "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
       {
        "type": "value",
        "options": {
         "0": {
          "text": "Complete",
          "color": "green",
-         "index": 0
+         "index": 1
         },
         "1": {
          "text": "Partial",
          "color": "orange",
-         "index": 1
+         "index": 2
         }
        }
       }
-     ]
+     ],
+     "noValue": "no fsck result yet"
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 0,
+    "w": 4,
+    "x": 16,
     "y": 9
    },
    "options": {
@@ -1320,13 +1693,13 @@
   },
   {
    "type": "stat",
-   "title": "Safety events",
-   "description": "Digest mismatches and GC safety events in the last hour. Corrupted source, standing-row anomaly, unapplied folded transactions, undecodable body.",
+   "title": "Safety",
+   "description": "Digest mismatches and GC safety events in the last hour. Corrupted source, standing-row anomaly, unapplied folded transactions, undecodable body. One tile per pool (`namespace`, `chi`). Shows `no value` when no server exports the counter, for example without `system_events_show_zero_values = 1` (see `utils/cas-monitoring/README.md`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(label_replace(increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASBlobPublishDigestMismatch\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCIntentStandingAnomaly{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCIntentStandingAnomaly\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCUnappliedFoldedTransactions{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCUnappliedFoldedTransactions\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCUndecodableBlobBody{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCUndecodableBlobBody\", \"__name__\", \".*\"))",
-     "legendFormat": "__auto",
+     "expr": "sum by (namespace, chi) (label_replace(increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASBlobPublishDigestMismatch\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCIntentStandingAnomaly{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCIntentStandingAnomaly\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCUnappliedFoldedTransactions{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCUnappliedFoldedTransactions\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCUndecodableBlobBody{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCUndecodableBlobBody\", \"__name__\", \".*\"))",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1343,15 +1716,33 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "red",
         "value": 1
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1372,8 +1763,8 @@
    "id": 19,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 3,
+    "w": 4,
+    "x": 20,
     "y": 9
    },
    "datasource": {
@@ -1383,13 +1774,13 @@
   },
   {
    "type": "stat",
-   "title": "GC busy share",
-   "description": "Share of the last hour in which any server was running a GC round, sampled every 15 s from `CASGCRoundRunningSeconds`. Near 1 means rounds run back to back and GC falls behind. A round shorter than the sampling step can be missed.",
+   "title": "GC busy",
+   "description": "Share of the last hour in which any server was running a GC round, sampled every 15 s from `CASGCRoundRunningSeconds`. Near 1 means rounds run back to back and GC falls behind. A round shorter than the sampling step can be missed. One tile per pool (`namespace`, `chi`). Shows `no value` when no server reports a GC scheduler for the disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "avg_over_time((max({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) > bool 0)[1h:15s])",
-     "legendFormat": "__auto",
+     "expr": "avg_over_time((max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) > bool 0)[1h:15s])",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1410,8 +1801,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
        },
        {
         "color": "orange",
@@ -1422,15 +1817,29 @@
         "value": 0.9
        }
       ]
-     }
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 6,
-    "y": 9
+    "w": 4,
+    "x": 0,
+    "y": 13
    },
    "options": {
     "colorMode": "background",
@@ -1450,13 +1859,13 @@
   },
   {
    "type": "stat",
-   "title": "GC round time",
-   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 300 s, red at 900 s.",
+   "title": "Round",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s. Pool-wide: ignores the `hostname` filter, because the leader decides, whatever server is selected. Shows `leader duration unavailable` on blue while no server leads GC or the leader has not finished a good round since it started; check `GC leaders` for the leader count.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))",
-     "legendFormat": "{{disk}}",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1473,19 +1882,37 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
        },
        {
+        "color": "green",
+        "value": 0
+       },
+       {
         "color": "orange",
-        "value": 300
+        "value": 60
        },
        {
         "color": "red",
         "value": 900
        }
       ]
-     }
+     },
+     "noValue": "leader duration unavailable",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "leader duration unavailable",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -1506,13 +1933,1012 @@
    "id": 21,
    "gridPos": {
     "h": 4,
-    "w": 3,
-    "x": 9,
-    "y": 9
+    "w": 4,
+    "x": 4,
+    "y": 13
    },
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Garbage",
+   "description": "Bytes of garbage waiting for deletion (condemned) in the newest GC statistics of the pool. One tile per disk of each pool (`namespace`, `chi`, disk). Shows `unknown` when the pool shows no statistics.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 22,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 13
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Fsck %",
+   "description": "Condemned bytes of the newest GC statistics divided by the bytes the newest fsck scan listed. Approximation: the listed bytes are a snapshot of the scan, and the scan counts bodies that are not condemned. The share from the GC statistics alone, which needs no scan, is the tile `Garbage %`. One tile per disk of each pool (`namespace`, `chi`, disk). A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. The tile says `unknown` on blue, not healthy, while no server holds a result, while the pool shows no statistics, and when the scan listed no bytes. Pool-wide: ignores the `hostname` filter, because the server with the newest scan decides.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) / (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckBlobsListedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckBlobsListedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\") == on (namespace, chi, disk) group_left () min by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASFsckAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckAgeSeconds_(.*)\")))) > 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 0.2
+       },
+       {
+        "color": "red",
+        "value": 0.4
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 23,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 13
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Stats age",
+   "description": "Age of the GC statistics on the server whose figures are the oldest. One server that stopped adopting folds shows here even when the others are fresh. The age also grows on a quiet pool, where GC has nothing to fold. The newest age over all servers is the `stats age` column of the SQL overview table `Garbage now: bytes, blobs, age`. One tile per pool (`namespace`, `chi`). Shows `unknown` when no server shows statistics.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, __name__) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1800
+       },
+       {
+        "color": "red",
+        "value": 3600
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 24,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 13
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Down",
+   "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `no value` when no server of the selection is scraped.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(sum by (namespace, chi) (label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\")) or on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) * 0)",
+     "legendFormat": "{{namespace}}/{{chi}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 13
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 46
+  },
+  {
+   "type": "row",
+   "title": "Pool size, garbage and deduplication (newest GC statistics; select one disk per pool)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 17
+   },
+   "id": 38
+  },
+  {
+   "type": "stat",
+   "title": "Live data",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 39,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 0,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Garbage %",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) / ((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) + max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) > 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 0.2
+       },
+       {
+        "color": "red",
+        "value": 0.4
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 40,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 6,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Refs/byte",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) / (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) > 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "decimals": 2,
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 41,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 12,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Drop rounds",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or the pool shows no statistics.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) or on (namespace, chi, disk) ((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) == 0) - 1",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "suffix: rounds",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 42,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 18,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Drops",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 47,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 0,
+    "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Drop age",
+   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last good round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round or the leader's round length is unknown, or the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) * (max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))) + $gc_interval_sec)) or on (namespace, chi, disk) ((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) == 0) - 1",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 48,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 6,
+    "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Garbage age",
+   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a confirmed deletion intent: a blob whose intent GC confirmed, or whose body is already deleted, does not count. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "suffix: rounds",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 5
+       },
+       {
+        "color": "red",
+        "value": 120
+       }
+      ]
+     },
+     "noValue": "none waiting, or unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "none waiting, or unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 43,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 12,
+    "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Unknown sums",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0 + ((((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferences_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))))) * 0 + 1) or max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0) + 2 * ((((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwned_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlineFiles_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlineFiles_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))))) * 0 + 1) or max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "all known",
+         "color": "green",
+         "index": 1
+        },
+        "1": {
+         "text": "blob sums unknown",
+         "color": "orange",
+         "index": 2
+        },
+        "2": {
+         "text": "manifest sums unknown",
+         "color": "orange",
+         "index": 3
+        },
+        "3": {
+         "text": "blob and manifest sums unknown",
+         "color": "orange",
+         "index": 4
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 44,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 18,
+    "y": 22
    }
   },
   {
@@ -1524,7 +2950,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 13
+    "y": 26
    },
    "id": 25
   },
@@ -1535,7 +2961,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsThrottling\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsThrottling\", \"__name__\", \".*\"))",
+     "expr": "sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsThrottling\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsThrottling\", \"__name__\", \".*\"))",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -1582,12 +3008,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -1596,10 +3022,10 @@
    },
    "id": 26,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 0,
-    "y": 14
+    "y": 27
    },
    "datasource": {
     "type": "prometheus",
@@ -1608,12 +3034,12 @@
   },
   {
    "type": "timeseries",
-   "title": "Object-store error ratio",
-   "description": "Non-throttling errors over all S3 requests, server-wide. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts.",
+   "title": "Object-store error ratio (5 min)",
+   "description": "Non-throttling errors over all S3 requests, server-wide, over 5 minutes. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. Throttling (429, 503) is not counted here: the panel `Failed or throttled share of S3 requests (5 min)` counts both, as the rule `CasStoreErrorRatioHigh` does.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
+     "expr": "sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) / sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -1660,12 +3086,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -1674,10 +3100,10 @@
    },
    "id": 27,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 8,
-    "y": 14
+    "y": 27
    },
    "datasource": {
     "type": "prometheus",
@@ -1691,7 +3117,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRequestGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRequestGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "gave up {{hostname}}",
      "instant": false,
      "range": true,
@@ -1703,7 +3129,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRequestRefused{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRequestRefused{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "refused {{hostname}}",
      "instant": false,
      "range": true,
@@ -1715,7 +3141,7 @@
     },
     {
      "refId": "C",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRetryLater{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRetryLater{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "retry later {{hostname}}",
      "instant": false,
      "range": true,
@@ -1755,12 +3181,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -1769,10 +3195,10 @@
    },
    "id": 28,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 16,
-    "y": 14
+    "y": 27
    },
    "datasource": {
     "type": "prometheus",
@@ -1826,12 +3252,15 @@
     "h": 8,
     "w": 8,
     "x": 0,
-    "y": 22
+    "y": 37
    },
    "options": {
     "legend": {
      "displayMode": "list",
      "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
      "showLegend": true
     },
     "tooltip": {
@@ -1848,7 +3277,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_InsertQuery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_InsertQuery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "inserts {{hostname}}",
      "instant": false,
      "range": true,
@@ -1860,7 +3289,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_FailedInsertQuery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_FailedInsertQuery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "failed {{hostname}}",
      "instant": false,
      "range": true,
@@ -1900,12 +3329,15 @@
     "h": 8,
     "w": 8,
     "x": 8,
-    "y": 22
+    "y": 37
    },
    "options": {
     "legend": {
      "displayMode": "list",
      "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
      "showLegend": true
     },
     "tooltip": {
@@ -1922,7 +3354,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_InsertQueryTimeMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (hostname) (rate(chi_clickhouse_event_InsertQuery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1000",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_InsertQueryTimeMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_InsertQuery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1000",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -1962,12 +3394,15 @@
     "h": 8,
     "w": 8,
     "x": 16,
-    "y": 22
+    "y": 37
    },
    "options": {
     "legend": {
      "displayMode": "list",
      "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
      "showLegend": true
     },
     "tooltip": {
@@ -1980,12 +3415,12 @@
   {
    "type": "timeseries",
    "title": "Blob bytes uploaded, reused and inline per second",
-   "description": "",
+   "description": "Blob payload bytes uploaded, bytes reused by deduplication, and inline file bytes written, per second (`CASBlobsWrittenBytes`, `CASBlobsReusedBytes`, `CASInlineFilesWrittenBytes`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(rate(chi_clickhouse_event_CASBlobsWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "uploaded",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} uploaded",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1996,8 +3431,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(chi_clickhouse_event_CASBlobsReusedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "reused (dedup)",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsReusedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} reused (dedup)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2008,8 +3443,8 @@
     },
     {
      "refId": "C",
-     "expr": "sum(rate(chi_clickhouse_event_CASInlineFilesWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "inline",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_CASInlineFilesWrittenBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} inline",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2048,12 +3483,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -2062,10 +3497,10 @@
    },
    "id": 32,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 0,
-    "y": 30
+    "y": 45
    },
    "datasource": {
     "type": "prometheus",
@@ -2075,12 +3510,12 @@
   {
    "type": "timeseries",
    "title": "Manifests and ref mutations per second",
-   "description": "",
+   "description": "Manifests written, batched ref mutations and blobs uploaded, per second (`CASManifestsWritten`, `CASRefBatchedMutations`, `CASBlobsWritten`).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(rate(chi_clickhouse_event_CASManifestsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "manifests",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_CASManifestsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} manifests",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2091,8 +3526,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "ref mutations",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} ref mutations",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2103,8 +3538,8 @@
     },
     {
      "refId": "C",
-     "expr": "sum(rate(chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "blobs uploaded",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} blobs uploaded",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2143,12 +3578,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -2157,14 +3592,87 @@
    },
    "id": 33,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 8,
-    "y": 30
+    "y": 45
    },
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Live data growth per day (range of 6 h or more)",
+   "description": "(estimate) Compares `Live data` near the start of the range with `Live data` near its end: (end - start) / time between them x 1 day. A minute counts a server whose last sample in it has the generation and both measurements. Start: the last known minute in the first 15 minutes of the range; end: the last in the last 15 minutes. No sample outside the range counts. One tile per disk of each pool. More in `utils/cas-monitoring/README.md`, Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(last_over_time((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\"))))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\"))))))[14m:1m]) - last_over_time((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\"))))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\"))))))[14m:1m] @ ${__from:date:seconds} offset -15m)) / (max_over_time(timestamp((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\"))))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")))))))[14m:1m]) - max_over_time(timestamp((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\"))))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")) == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace(last_over_time({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1m]), \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\")))))))[14m:1m] @ ${__from:date:seconds} offset -15m)) * 86400 and on () (vector($__range_s) >= 21600)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "range under 6 h, or no data at one end",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "range under 6 h, or no data at one end",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 45,
+   "gridPos": {
+    "h": 10,
+    "w": 8,
+    "x": 16,
+    "y": 45
    }
   },
   {
@@ -2176,18 +3684,18 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 38
+    "y": 55
    },
    "id": 34
   },
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",
-     "expr": "(increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2235,12 +3743,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -2249,10 +3757,10 @@
    },
    "id": 35,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 0,
-    "y": 39
+    "y": 56
    },
    "datasource": {
     "type": "prometheus",
@@ -2266,7 +3774,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "(increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsThrottling\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsThrottling\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2314,12 +3822,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -2328,10 +3836,10 @@
    },
    "id": 36,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 8,
-    "y": 39
+    "y": 56
    },
    "datasource": {
     "type": "prometheus",
@@ -2345,7 +3853,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s])",
+     "expr": "increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s])",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2393,12 +3901,12 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
+     "displayMode": "list",
      "placement": "bottom",
      "calcs": [
-      "lastNotNull",
-      "max"
-     ]
+      "lastNotNull"
+     ],
+     "showLegend": true
     },
     "tooltip": {
      "mode": "multi",
@@ -2407,15 +3915,172 @@
    },
    "id": 37,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 16,
-    "y": 39
+    "y": 56
    },
    "datasource": {
     "type": "prometheus",
     "uid": "${datasource}"
    }
+  },
+  {
+   "type": "row",
+   "title": "INSERT pressure: delayed, rejected, parts per partition",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 66
+   },
+   "id": 49
+  },
+  {
+   "type": "timeseries",
+   "title": "Delayed and rejected INSERTs per second",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_DelayedInserts{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "delayed {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_RejectedInserts{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "rejected {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true,
+      "axisSoftMax": 1
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 67
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 50
+  },
+  {
+   "type": "timeseries",
+   "title": "Most parts in one partition",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (namespace, chi, hostname) (chi_clickhouse_metric_MaxPartCountForPartition{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 67
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 51
   }
  ]
 }

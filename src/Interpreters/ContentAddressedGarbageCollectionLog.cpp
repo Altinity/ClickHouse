@@ -71,16 +71,17 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"event_type", lc_string,
             "`RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`."},
         {"phase_number", uint8,
-            "Position of the phase in the phase list of a round, from 1; 0 on round rows."},
+            "Position of the phase in the phase list of the round kind (a folding round or the rebuild), from 1; 0 on round rows."},
         {"phase", lc_string, "The phase a `PhaseFinish` row describes; empty on round rows."},
         {"status", statusDataType(),
-            "How the round or phase ended. `Ok`: it returned. `NotLeader`: another server holds the GC lease. "
-            "`TooFewChanges`: too few ref changes to fold and no row decision due. `Failed`: an exception ended it. "
+            "How the round or phase ended. `Ok`: it returned; a rebuild round is `Ok` when it rebuilt the GC state. `NotLeader`: another server holds the GC lease. "
+            "`TooFewChanges`: too few ref changes to fold and no row decision due. `Failed`: an exception ended it, or a rebuild was refused. "
             "`Cancelled`: `SYSTEM CAS GC STOP`, a killed query or the disk's teardown stopped it. "
             "A `RoundStart` row is `Ok`; "
             "a phase row is `Ok` or `Failed`."},
-        {"error_code", std::make_shared<DataTypeInt32>(), "Exception code of a `Failed` or `Cancelled` round; 0 on other rows and on phase rows."},
-        {"error", string, "Why the round failed: the exception message. Empty on phase rows."},
+        {"error_code", std::make_shared<DataTypeInt32>(), "Exception code of a `Failed` or `Cancelled` round; 0 on other rows, on phase rows, and on a refusal that did not throw."},
+        {"error", string, "Why the round failed or was refused: the exception message, or the refusal of a rebuild. A rebuild "
+                          "`NotLeader` row says that another GC leader holds the lease. Empty on phase rows."},
         {"duration_microseconds", uint64, "Duration of the phase or of the round."},
         {"disk_name", lc_string, "Content-addressed disk the round ran on."},
         {"server_root_id", lc_string, "Server root of the server whose GC scheduler ran the round."},
@@ -88,11 +89,12 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"gc_round_attempt_id", string,
             "Id of the round attempt; every row of one attempt carries it, and so do its rows in `system.cas_log`."},
         {"gc_round_number", uint64,
-            "The GC round the attempt works toward; 0 until it holds the GC lease. Attempts that did not commit can share it."},
+            "The GC round the attempt works toward; 0 until the attempt knows it: a folding round once it holds the GC lease, a "
+            "rebuild after reading the owners. Attempts that did not commit can share it."},
         {"gc_generation", std::make_shared<DataTypeNullable>(uint64),
             "On a `RoundFinish` row, the generation the attempt wrote with the GC state; NULL when it wrote none. "
             "A `Failed` or `Cancelled` row can have it: the exception came after the commit."},
-        {"trigger", triggerDataType(), "`Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`)."},
+        {"trigger", triggerDataType(), "`Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`)."},
         {"blobs_newly_condemned", uint64, "Blobs the attempt marked for deletion."},
         {"blobs_scheduled_for_deletion", uint64, "Condemned blobs whose deletion intent the attempt confirmed."},
         {"blobs_deleted", uint64, "Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts."},
