@@ -33,14 +33,31 @@ def load(path):
     return module
 
 
+# Covered by the promtool tests in ../alerts/tests only: the stand cannot produce their conditions in a scenario's time.
+PROMTOOL_ONLY = {
+    "CasWritesPausedRepeatedly",
+    "CasInsertsRejected",
+    "CasPoolBlobSumsUnknown",
+    "CasPoolManifestSumsUnknown",
+    "CasPoolStatisticsMissing",
+    "CasNamespaceBacklogGrowing",
+    "CasNamespaceRemovalStuck",
+    "CasGarbageShareHigh",
+    "CasOldestGarbageAgeHigh",
+}
+
+
 def scenarios(selected):
     rules = Path("../alerts/cas-alerts-prometheus.yml").read_text()
-    names = re.findall(r"^\s*-\s*alert:\s*(\w+)", rules, re.M)
+    all_names = re.findall(r"^\s*-\s*alert:\s*(\w+)", rules, re.M)
+    if not PROMTOOL_ONLY <= set(all_names):
+        raise ValueError(f"PROMTOOL_ONLY names rules that do not exist: {sorted(PROMTOOL_ONLY - set(all_names))}")
+    names = [n for n in all_names if n not in PROMTOOL_ONLY]
     modules = [load(p) for p in sorted(Path("scenarios").glob("[0-9]*.py"))]
     if sorted(names) != sorted(m.RULE for m in modules) or len(names) != len(set(names)):
         raise ValueError(f"expected exactly one scenario per alert: {names}, got {[m.RULE for m in modules]}")
     for m in modules:
-        if not m.EXTRA <= set(names) - {m.RULE}:
+        if not m.EXTRA <= set(all_names) - {m.RULE}:
             raise ValueError(f"invalid companion in {m.RULE}")
     unknown = set(selected) - set(names) - {m.__name__ for m in modules}
     if unknown:
