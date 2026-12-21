@@ -7,6 +7,7 @@
 
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergPath.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Storages/ObjectStorage/DataLakes/Common/AvroForIcebergDeserializer.h>
 #include <Storages/KeyDescription.h>
@@ -15,11 +16,40 @@
 #include <functional>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace DB::Iceberg
 {
 
 class ManifestFilesPruner;
+
+/// A table with a name mapping reads a Parquet file written under an older schema with the current schema
+/// (`IcebergMetadata::getReadSchemaId`): a column of a file without field ids is the field that the current name mapping
+/// gives for its name. The column statistics of the file are keyed by the field ids of the schema it was written with. They
+/// describe the same column as long as the name mapping resolves the name of the field in that schema to the same field,
+/// which a rename or an added column keeps. They do not when a name was given to another field: a column dropped and
+/// added again, or names swapped. A file with field ids is read by them, but which kind a file is, is known only from the
+/// file itself, so such a field is not trusted in either.
+class NameMappingStatisticsFilter
+{
+public:
+    NameMappingStatisticsFilter(
+        const IcebergSchemaProcessor & schema_processor_, Int32 table_schema_id_, MetadataNameMappingPtr name_mapping_);
+
+    /// The fields of the schema `schema_id` whose statistics do not describe the column of the current schema that a file
+    /// without field ids is read as. Empty for the current schema. Thread-safe.
+    std::shared_ptr<const std::unordered_set<Int32>> getUnreliableFields(Int32 schema_id) const;
+
+private:
+    const IcebergSchemaProcessor & schema_processor;
+    const Int32 table_schema_id;
+    const MetadataNameMappingPtr name_mapping;
+    mutable std::mutex mutex;
+    mutable std::unordered_map<Int32, std::shared_ptr<const std::unordered_set<Int32>>> unreliable_fields_by_schema
+        TSA_GUARDED_BY(mutex);
+};
+
+using NameMappingStatisticsFilterPtr = std::shared_ptr<const NameMappingStatisticsFilter>;
 
 /**
  * Manifest file has the following format: '/iceberg_data/db/table_name/metadata/c87bfec7-d36c-4075-ad04-600b6b0f2020-m0.avro'
@@ -96,7 +126,7 @@ public:
         DB::ContextPtr context,
         std::shared_ptr<const ActionsDAG> filter_dag_,
         Int32 table_snapshot_schema_id_,
-        bool parquet_files_read_by_name_mapping_ = false);
+        NameMappingStatisticsFilterPtr name_mapping_statistics_filter_ = nullptr);
 
     ManifestFileEntriesHandle getFilesWithoutDeletedHandle() const;
 
@@ -144,7 +174,7 @@ private:
         size_t total_rows,
         std::shared_ptr<const ActionsDAG> filter_dag,
         Int32 table_snapshot_schema_id,
-        bool parquet_files_read_by_name_mapping);
+        NameMappingStatisticsFilterPtr name_mapping_statistics_filter);
 
     ProcessedManifestFileEntryPtr processRow(size_t row_index);
 
@@ -166,12 +196,9 @@ private:
     /// Total number of fields in the partition spec, including ones skipped from the partition key.
     const size_t partition_spec_fields_count;
     const Int32 table_snapshot_schema_id;
-    /// The table has a name mapping, so a Parquet file written under an older schema is read with the current schema
-    /// (`IcebergMetadata::getReadSchemaId`). The column statistics of such a file are keyed by the field ids of the schema
-    /// it was written with, and do not describe the columns of the current schema that the filter is made of: a column
-    /// renamed, or dropped and added again, takes the name of a column of the file under a new field id.
-    /// So the statistics of such a file are not used for pruning; its partition values are still.
-    const bool parquet_files_read_by_name_mapping;
+    /// Set when the table has a name mapping: the statistics of the fields it gives are not used to prune a Parquet file
+    /// written under an older schema. Its partition values are still used.
+    const NameMappingStatisticsFilterPtr name_mapping_statistics_filter;
 
     /// Iteration state
     const size_t total_rows;

@@ -55,6 +55,7 @@ ClusterFunctionReadTaskResponse::ClusterFunctionReadTaskResponse(ObjectInfoPtr o
         iceberg_info = iceberg_object->info;
         if (iceberg_object->name_mapping.has_value())
             iceberg_name_mapping = *iceberg_object->name_mapping ? (*iceberg_object->name_mapping)->getJSON() : String{};
+        iceberg_name_mapping_required = iceberg_object->isReadWithNameMapping();
     }
 #endif
 
@@ -263,9 +264,11 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
         if (iceberg_name_mapping)
             writeStringBinary(*iceberg_name_mapping, out);
     }
-    else if (iceberg_name_mapping.has_value() && !iceberg_name_mapping->empty())
+    else if (iceberg_name_mapping_required)
     {
-        /// Fail closed: such a worker resolves the columns of a file without field ids by its own metadata, or not at all.
+        /// Fail closed: such a worker reads a Parquet file with the schema it was written with, not with the schema of the
+        /// query through the name mapping, so it would resolve the columns of a file without field ids differently. Any other
+        /// file it reads like the initiator, so the name mapping is not sent for it.
         throw Exception(
             ErrorCodes::PROTOCOL_VERSION_MISMATCH,
             "Iceberg data file {} is read with a name mapping, which a worker of Antalya protocol version {} cannot get "

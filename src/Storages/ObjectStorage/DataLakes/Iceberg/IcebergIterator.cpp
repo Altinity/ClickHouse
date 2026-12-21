@@ -195,6 +195,10 @@ IcebergIterator::IcebergIterator(
 {
     chassert(local_context);
 
+    if (data_snapshot && data_snapshot->name_mapping && data_snapshot->name_mapping_schema_id == table_schema_id)
+        name_mapping_statistics_filter = std::make_shared<const Iceberg::NameMappingStatisticsFilter>(
+            *persistent_components.schema_processor, table_schema_id, data_snapshot->name_mapping);
+
     /// Every manifest entry is logged when the trace is requested, so the manifests cannot be skipped then.
     const bool per_entry_trace_requested
         = getIcebergMetadataLogLevel(local_context) >= DB::IcebergMetadataLogLevel::ManifestFileEntry;
@@ -378,8 +382,7 @@ Iceberg::ManifestIteratorPtr IcebergIterator::createManifestIterator(
         local_context,
         manifest_filter_dag,
         table_state_snapshot->schema_id,
-        /* parquet_files_read_by_name_mapping */ data_snapshot && data_snapshot->name_mapping
-            && data_snapshot->name_mapping_schema_id == table_schema_id);
+        name_mapping_statistics_filter);
 }
 
 Iceberg::ProcessedManifestFileEntryPtr IcebergIterator::nextDataFileEntry()
@@ -641,13 +644,14 @@ ObjectInfoPtr IcebergIterator::next(size_t)
         }
 
         /// A Parquet file of a table with a name mapping is read with the current schema (`IcebergMetadata::getReadSchemaId`).
-        /// Its statistics are keyed by the field ids of the schema it was written with, which do not tell the columns of the
-        /// current schema it has (a column dropped and added again has a new field id, but a file without field ids has it by
-        /// name), so the read optimization must not take a column without statistics for absent and read it as NULL.
-        const bool read_with_current_schema = manifest_file_entry->resolved_schema_id != table_schema_id
-            && Poco::toLower(manifest_file_entry->parsed_entry->file_format) == "parquet"
-            && *object_info->name_mapping;
-        if (!read_with_current_schema)
+        /// Its statistics are keyed by the field ids of the schema it was written with. When the name mapping gives a name
+        /// of that schema to another field (a column dropped and added again), they do not tell which columns of the current
+        /// schema a file without field ids has, so the read optimization must not take a column without statistics for
+        /// absent and read it as NULL.
+        const bool statistics_describe_current_columns = manifest_file_entry->resolved_schema_id == table_schema_id
+            || Poco::toLower(manifest_file_entry->parsed_entry->file_format) != "parquet" || !name_mapping_statistics_filter
+            || name_mapping_statistics_filter->getUnreliableFields(manifest_file_entry->resolved_schema_id)->empty();
+        if (statistics_describe_current_columns)
             object_info->relative_path_with_metadata.setFileMetaInfo(std::make_shared<DataFileMetaInfo>(
                                         *persistent_components.schema_processor,
                                         table_schema_id, /// current schema id to use current column names

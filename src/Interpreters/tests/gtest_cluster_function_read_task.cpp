@@ -581,6 +581,7 @@ TEST(ClusterFunctionReadTaskResponse, RejectsIcebergNameMappingBeforeAntalyaProt
     ClusterFunctionReadTaskResponse response;
     response.path = "data/file.parquet";
     response.iceberg_name_mapping = R"([{"field-id":1,"names":["a"]}])";
+    response.iceberg_name_mapping_required = true;
 
     String serialized;
     WriteBufferFromString out(serialized);
@@ -593,4 +594,22 @@ TEST(ClusterFunctionReadTaskResponse, RejectsIcebergNameMappingBeforeAntalyaProt
     {
         EXPECT_EQ(e.code(), ErrorCodes::PROTOCOL_VERSION_MISMATCH);
     }
+}
+
+TEST(ClusterFunctionReadTaskResponse, OmitsIcebergNameMappingNotRequiredBeforeAntalyaProtocolWithIt)
+{
+    ClusterFunctionReadTaskResponse response;
+    response.path = "data/file.parquet";
+    response.iceberg_name_mapping = R"([{"field-id":1,"names":["a"]}])";
+
+    String serialized;
+    WriteBufferFromString out(serialized);
+    response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION_WITH_READ_TASK_EXTENSIONS);
+    out.finalize();
+
+    ReadBufferFromString in(serialized);
+    ClusterFunctionReadTaskResponse deserialized;
+    deserialized.deserialize(in, DBMS_ANTALYA_PROTOCOL_VERSION_WITH_READ_TASK_EXTENSIONS);
+    EXPECT_EQ(deserialized.path, response.path);
+    EXPECT_TRUE(in.eof());
 }

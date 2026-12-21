@@ -137,6 +137,11 @@ struct IcebergDataObjectInfo : public ObjectInfo, std::enable_shared_from_this<I
     /// cluster function (`ClusterFunctionReadTaskResponse`). Unset in object infos that are not read.
     std::optional<Iceberg::MetadataNameMappingPtr> name_mapping;
 
+    /// Whether the file is a Parquet file read with the schema of the query through the name mapping instead of the schema it
+    /// was written with: the condition of `IcebergMetadata::getReadSchemaId`. Only then does a replica of a cluster function
+    /// need the name mapping to read the file like the initiator.
+    bool isReadWithNameMapping() const;
+
 private:
     ObjectStoragePtr resolved_storage;
 };
