@@ -30,6 +30,13 @@ void serializeDataLakeTableStateSnapshot(DataLakeTableStateSnapshot state, Write
         writeVarInt(ICEBERG_TABLE_STATE_SNAPSHOT, out);
         std::get<Iceberg::TableStateSnapshot>(state).serialize(out);
     }
+#if USE_PARQUET
+    else if (std::holds_alternative<DeltaLakeNativeTableStateSnapshot>(state))
+    {
+        writeVarInt(DELTA_LAKE_NATIVE_TABLE_STATE_SNAPSHOT, out);
+        std::get<DeltaLakeNativeTableStateSnapshot>(state).serialize(out);
+    }
+#endif
 #if USE_PARQUET && USE_DELTA_KERNEL_RS
     else if (std::holds_alternative<DeltaLake::TableStateSnapshot>(state))
     {
@@ -68,6 +75,12 @@ DataLakeTableStateSnapshot deserializeDataLakeTableStateSnapshot(ReadBuffer & in
         {
             return Iceberg::TableStateSnapshot::deserialize(in, protocol_version);
         }
+#if USE_PARQUET
+        else if (type == DELTA_LAKE_NATIVE_TABLE_STATE_SNAPSHOT)
+        {
+            return DeltaLakeNativeTableStateSnapshot::deserialize(in);
+        }
+#endif
 #if USE_PARQUET && USE_DELTA_KERNEL_RS
         else if (type == DELTA_LAKE_TABLE_STATE_SNAPSHOT)
         {
