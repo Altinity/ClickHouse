@@ -585,8 +585,8 @@ What the rebuild does:
   - the last regular round held the table;
   - a record after the table's position does not decode, or the records after it do not lead to the end the replay found;
   - the manifest of a part removed after that position does not decode, or is absent and the part was committed, so
-    the next round could not release the part. A missing manifest of an unfinished part that never landed is skipped,
-    as a regular round skips it.
+    the next round could not release the part. A missing manifest of an unfinished part is skipped, as a regular round
+    skips it.
 
   Each case logs a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the
   reason at its end. In the first two cases it is logged only for a table that the fold seal names and that has

@@ -205,7 +205,7 @@ The limits are the table settings `parts_to_delay_insert` and `parts_to_throw_in
 **What to do.**
 
 - Make fewer, larger `INSERT`s: batch on the client, or use `async_insert`.
-- Cut the object count of a small part: see [one object per small part](/antalya/cas/tuning#one-object-per-part).
+- Cut the object count of a small part: see [one object per small part](/antalya/cas/tuning#compact-parts).
 - Raising `parts_to_throw_insert` only moves the failure later while merges stay behind.
 - A pool with hot data and a high change rate is a poor fit: see the table in the [overview](/antalya/cas).
 

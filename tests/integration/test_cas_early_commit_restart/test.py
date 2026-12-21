@@ -50,7 +50,7 @@ def _assert_fsck_clean(node):
     # Same shape as tests/queries/0_stateless/04290_cas_no_leftovers.sh: the dropped temporary ref leaves unreachable
     # blobs that GC retires over later rounds, so run rounds until FSCK finds nothing left. The wait reads FSCK, not
     # the row of a manual round: rounds share one deferral counter, so the scheduled round may do every fold while
-    # each manual one is deferred and reports no gauge.
+    # each manual one is deferred.
     last = []
 
     def clean():

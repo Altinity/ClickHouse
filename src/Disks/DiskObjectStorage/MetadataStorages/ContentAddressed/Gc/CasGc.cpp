@@ -7537,7 +7537,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                         return rep;
                     }
                     /// The next fold holds on the removal of a committed owner whose body is absent. A removed
-                    /// precommit whose body never landed is skipped by the fold, so it is not counted here either.
+                    /// precommit whose body is absent is skipped by the fold, so it is not counted here either.
                     if (window->at(owner.id).removed_committed)
                         unusable = fmt::format("the manifest {} of a part removed after the cursor is absent",
                                                layout.manifestKey(owner.id));

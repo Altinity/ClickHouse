@@ -39,7 +39,6 @@ extern const int NO_REPLICA_HAS_PART;
 extern const int LOGICAL_ERROR;
 extern const int CORRUPTED_DATA;
 extern const int FILE_DOESNT_EXIST;
-extern const int NETWORK_ERROR;
 }
 
 /// A new part's files become visible at commit. Renaming a committed base can move its ref

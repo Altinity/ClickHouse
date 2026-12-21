@@ -77,7 +77,7 @@ In these documentation file all mandatory positional arguments are referred as `
 
 ## CAS commands {#cas-commands}
 
-In Altinity Antalya builds, these commands work on a `CAS` (content-addressed) disk. Five of them need the disk opened with `<readonly>true</readonly>`: they open the pool without claiming a mount lease, and some perform administrative writes, as the list says. `cas-migrate-pool` does not use that flag. It defers the ordinary pool open. Use a writable disk configuration for conversion on local object storage.
+In Altinity Antalya builds, these commands work on a `CAS` (content-addressed) disk. Four of them need the disk opened with `<readonly>true</readonly>`: they open the pool without claiming a mount lease, and some perform administrative writes, as the list says. `cas-migrate-pool` does not use that flag. It defers the ordinary pool open. Use a writable disk configuration for conversion on local object storage.
 
 * `cas-fsck`
   Scan the pool for consistency findings. `--fix legacy-markers` deletes legacy `.meta` markers and requires a whole-pool scan on a backend that permits the deletes. The fix is refused on local object storage. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
@@ -85,8 +85,6 @@ In Altinity Antalya builds, these commands work on a `CAS` (content-addressed) d
   Print JSON for a supported raw object-storage key; for a blob body, only the envelope header is printed. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
 * `cas-gc-dryrun`
   Preview deletes from the adopted GC state without acquiring a lease or writing. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
-* `cas-gc-rebuild`
-  Rebuild and write a GC baseline from owner state. See [offline tools](/antalya/cas/operations/debugging#offline-tools).
 * `cas-drop-member`
   Decommission a stopped pool member, remove its table namespaces, and drain its debris. It exits `0` also when the retirement is unverified: require `status=Ok`, read every `warnings=` line, and expect `GC` to delete the namespaces counted in `namespaces_pending_gc`. To finish a `status=RetirementUnverified` run, follow the [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule). See [removing a pool member](/antalya/cas/operations/migration#decommission).
 * `cas-migrate-pool`
