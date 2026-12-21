@@ -231,9 +231,9 @@ TEST(ExportPartitionSourceBlock, RoundTripEmptyBlock)
     EXPECT_EQ(ExportPartitionUtils::deserializePartitionSourceBlock(serialized).columns(), 0u);
 }
 
-TEST(ExportPartitionSourceBlock, ReadsValueWithoutDisplay)
+TEST(ExportPartitionSourceBlock, ReadsSerializedValue)
 {
-    /// `display` is only there to make the manifest readable, the value alone decides. UInt64 1 is `01 01`.
+    /// The binary encoding of the `Field` UInt64 1 is `01 01`.
     const auto block = ExportPartitionUtils::deserializePartitionSourceBlock(R"([{"name":"a","type":"UInt64","value":"AQE="}])");
     ASSERT_EQ(block.columns(), 1u);
     EXPECT_EQ((*block.getByPosition(0).column)[0].safeGet<UInt64>(), 1u);

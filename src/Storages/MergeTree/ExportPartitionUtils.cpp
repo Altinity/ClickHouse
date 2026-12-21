@@ -286,8 +286,6 @@ namespace ExportPartitionUtils
             entry->set("name", column.name);
             entry->set("type", column.type->getName());
             entry->set("value", base64Encode(value_buf.str()));
-            /// Informational only, to make the manifest readable. `value` is the source of truth.
-            entry->set("display", value.dump());
             columns->add(entry);
         }
 
