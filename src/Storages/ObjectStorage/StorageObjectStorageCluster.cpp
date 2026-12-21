@@ -464,8 +464,23 @@ std::optional<UInt64> StorageObjectStorageCluster::totalBytes(ContextPtr query_c
     return configuration->totalBytes(query_context);
 }
 
+<<<<<<< HEAD
 bool StorageObjectStorageCluster::canSendToNodes(
     const StorageObjectStorageConfiguration & configuration, const ContextPtr & context, const String & cluster_name)
+=======
+std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorageCluster::getIdentityPartitionFiles(
+    const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
+{
+    /// The initiator's `pure_storage` reads the snapshot once. Shards are not asked.
+    /// `pure_storage` itself returns nullopt when `distributed_processing` is set.
+    /// `storage_metadata` is the cluster snapshot pinned at analysis. `pure_storage` shares this configuration.
+    if (pure_storage)
+        return pure_storage->getIdentityPartitionFiles(storage_metadata, required_columns, query_context);
+    return std::nullopt;
+}
+
+bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr & query, ContextPtr context, bool make_cluster_function)
+>>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
 {
     if (!configuration.isSourceAccessFiltered())
         return true;
