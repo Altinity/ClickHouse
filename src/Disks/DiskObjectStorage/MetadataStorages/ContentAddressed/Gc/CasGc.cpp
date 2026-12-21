@@ -1249,6 +1249,52 @@ void Gc::redeleteBlobs(
     std::exception_ptr ranked_error;
     std::condition_variable queue_changed;
 
+    struct ChunkRequestResult
+    {
+        std::vector<Removal> answers;
+        /// On failure, keep each known answer at its original request position.
+        std::vector<std::optional<Removal>> partial_answers;
+        ConditionalDeleteAttemptStats stats;
+        std::exception_ptr error;
+        ChunkFailure failure = ChunkFailure::Final;
+        uint64_t elapsed_us = 0;
+    };
+
+    const auto send = [this, &entries, &layout, &ranked_error](const std::vector<size_t> & chunk_rows, CasOperation & job_op)
+    {
+        ChunkRequestResult result;
+        try
+        {
+            std::vector<ConditionalRemove> request;
+            request.reserve(chunk_rows.size());
+            for (const size_t row : chunk_rows)
+            {
+                /// The fold authorized this incarnation using this exact raw token.
+                chassert(entries[row].observed);
+                request.push_back({layout.blobKey(entries[row].entry.ref), entries[row].observed->etag});
+            }
+            /// One attempt for a multi-key chunk: what it left unanswered comes back through the queue.
+            const uint64_t started_us = mono_us_fn();
+            result.answers = job_op.removeManyByConditional(
+                request, chunk_rows.size() == 1 ? Retry::standard() : Retry::once(), &result.stats, &result.partial_answers);
+            const uint64_t answered_us = mono_us_fn();
+            result.elapsed_us = answered_us > started_us ? answered_us - started_us : 0;
+        }
+        catch (...)
+        {
+            result.error = std::current_exception();
+            if (const ReportRank rank = reportRank(result.error); rank != ReportRank::Other)
+            {
+                std::lock_guard lock(blob_chunk_mutex);
+                if (!ranked_error || rank < reportRank(ranked_error))
+                    ranked_error = result.error;
+            }
+            /// Classification can call the liveness callback, which locks `blob_chunk_mutex`.
+            result.failure = classifyChunkFailure(result.error, job_op, chunk_rows.size());
+        }
+        return result;
+    };
+
     /// Every worker gets a request even when the wave is smaller than `workers` requests of the current size.
     const size_t workers = std::min(std::max<size_t>(concurrency, 1), entries.size());
     {
@@ -1337,50 +1383,17 @@ void Gc::redeleteBlobs(
                 ProfileEvents::increment(ProfileEvents::CASBlobsDeleted);
                 ProfileEvents::increment(ProfileEvents::CASBlobsDeletedBytes, entries[row].entry.size);
             };
-            std::vector<Removal> answer;
-            /// Filled on a throw too: the keys a reply settled before the request failed.
-            std::vector<std::optional<Removal>> answered;
-            ConditionalDeleteAttemptStats chunk_stats;
-            std::exception_ptr error;
-            ChunkFailure failure = ChunkFailure::Final;
-            uint64_t elapsed_us = 0;
-            try
-            {
-                std::vector<ConditionalRemove> request;
-                request.reserve(chunk.keys);
-                for (const size_t row : chunk_rows)
-                {
-                    /// The fold authorized this incarnation using this exact raw token.
-                    chassert(entries[row].observed);
-                    request.push_back({layout.blobKey(entries[row].entry.ref), entries[row].observed->etag});
-                }
-                /// One attempt for a multi-key chunk: what it left unanswered comes back through the queue.
-                const uint64_t started_us = mono_us_fn();
-                answer = job_op.removeManyByConditional(
-                    request, chunk.keys == 1 ? Retry::standard() : Retry::once(), &chunk_stats, &answered);
-                const uint64_t answered_us = mono_us_fn();
-                elapsed_us = answered_us > started_us ? answered_us - started_us : 0;
-            }
-            catch (...)
-            {
-                error = std::current_exception();
-                if (const ReportRank rank = reportRank(error); rank != ReportRank::Other)
-                {
-                    std::lock_guard lock(blob_chunk_mutex);
-                    if (!ranked_error || rank < reportRank(ranked_error))
-                        ranked_error = error;
-                }
-                failure = classifyChunkFailure(error, job_op, chunk.keys);
-            }
 
+            const auto request_result = send(chunk_rows, job_op);
+            const auto & request_error = request_result.error;
             std::vector<size_t> unanswered;
             bool partly_answered = false;
-            if (error)
+            if (request_error)
             {
                 unanswered.reserve(chunk_rows.size());
                 for (size_t i = 0; i < chunk_rows.size(); ++i)
                 {
-                    if (i < answered.size() && answered[i])
+                    if (i < request_result.partial_answers.size() && request_result.partial_answers[i])
                         partly_answered = true;
                     else
                         unanswered.push_back(chunk_rows[i]);
@@ -1398,20 +1411,21 @@ void Gc::redeleteBlobs(
                 size_before = blob_chunk_size.next(limit);
                 ceiling_before = blob_chunk_size.ceiling();
                 const uint64_t lowerings_before = blob_chunk_size.lowerings();
-                if (!error)
+                if (!request_error)
                 {
-                    chassert(answer.size() == chunk_rows.size());
+                    chassert(request_result.answers.size() == chunk_rows.size());
                     for (size_t i = 0; i < chunk_rows.size(); ++i)
-                        record_row_answer(chunk_rows[i], answer[i]);
-                    blob_chunk_size.onAnswered(chunk, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), attempt_timeout_ms);
+                        record_row_answer(chunk_rows[i], request_result.answers[i]);
+                    blob_chunk_size.onAnswered(
+                        chunk, std::chrono::microseconds(static_cast<int64_t>(request_result.elapsed_us)), attempt_timeout_ms);
                     released = true;
                 }
                 else
                 {
-                    for (size_t i = 0; i < answered.size(); ++i)
-                        if (answered[i])
-                            record_row_answer(chunk_rows[i], *answered[i]);
-                    if (failure == ChunkFailure::Requeue && !unanswered.empty())
+                    for (size_t i = 0; i < request_result.partial_answers.size(); ++i)
+                        if (request_result.partial_answers[i])
+                            record_row_answer(chunk_rows[i], *request_result.partial_answers[i]);
+                    if (request_result.failure == ChunkFailure::Requeue && !unanswered.empty())
                     {
                         /// A partial answer says the store is up: only its unanswered keys go back, at the same size.
                         size_t max_keys = chunk.keys;
@@ -1423,35 +1437,35 @@ void Gc::redeleteBlobs(
                         queued_keys += unanswered.size();
                         queue.push_front(Batch{.rows = std::move(unanswered), .max_keys = max_keys, .resend = true});
                         if (!first_requeue_error)
-                            first_requeue_error = error;
+                            first_requeue_error = request_error;
                         ++chunks_requeued;
                     }
                     else
                     {
-                        if (failure == ChunkFailure::Exhausted)
+                        if (request_result.failure == ChunkFailure::Exhausted)
                             blob_chunk_size.onFailed(chunk);
                         else
                             blob_chunk_size.onAbandoned(chunk);
                         released = true;
                         failed_chunks.push_back(
-                            FailedChunk{unanswered.empty() ? chunk_rows.front() : unanswered.front(), unanswered.size(), error,
-                                reportRank(error)});
+                            FailedChunk{unanswered.empty() ? chunk_rows.front() : unanswered.front(), unanswered.size(), request_error,
+                                reportRank(request_error)});
                         for (const size_t row : unanswered)
                             rows[row] = Row::Failed;
-                        if (failure == ChunkFailure::StopWave)
+                        if (request_result.failure == ChunkFailure::StopWave)
                             stopped = stopped_wave = true;
                     }
                 }
-                attempt_stats.attempts_no_response += chunk_stats.attempts_no_response;
-                attempt_stats.keys_resent += chunk_stats.keys_resent;
-                attempt_stats.throttle_answers += chunk_stats.throttle_answers;
+                attempt_stats.attempts_no_response += request_result.stats.attempts_no_response;
+                attempt_stats.keys_resent += request_result.stats.keys_resent;
+                attempt_stats.throttle_answers += request_result.stats.throttle_answers;
                 size_after = blob_chunk_size.next(limit);
                 ceiling_after = blob_chunk_size.ceiling();
                 if (blob_chunk_size.lowerings() != lowerings_before && !ceiling_lowerings++)
                 {
-                    const String answer_text = !error ? fmt::format("was answered after {} ms", elapsed_us / 1000)
-                        : partly_answered ? fmt::format("left {} keys unanswered: {}", unanswered_keys, getExceptionMessage(error, false))
-                                          : fmt::format("failed: {}", getExceptionMessage(error, false));
+                    const String answer_text = !request_error ? fmt::format("was answered after {} ms", request_result.elapsed_us / 1000)
+                        : partly_answered ? fmt::format("left {} keys unanswered: {}", unanswered_keys, getExceptionMessage(request_error, false))
+                                          : fmt::format("failed: {}", getExceptionMessage(request_error, false));
                     first_ceiling_lowering = fmt::format("a {} of {} keys {}; the ceiling is {} keys for {} answered requests",
                         requestKindName(chunk), chunk.keys, answer_text, ceiling_after, blob_chunk_size.ceilingHold());
                 }
@@ -1465,7 +1479,8 @@ void Gc::redeleteBlobs(
                 hook();
             if (size_after != size_before)
                 LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys after a {} {} (round {}, shard {})", size_before,
-                    size_after, requestKindName(chunk), error ? "that failed" : fmt::format("answered in {} ms", elapsed_us / 1000),
+                    size_after, requestKindName(chunk),
+                    request_error ? "that failed" : fmt::format("answered in {} ms", request_result.elapsed_us / 1000),
                     ctx.event_round.round_number, ctx.shard);
             /// Only a hold that ends removes the ceiling; a bad answer sets or lowers it.
             if (ceiling_before && ceiling_after == 0)

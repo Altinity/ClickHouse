@@ -1754,10 +1754,16 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     ASSERT_FALSE(runs_before.empty());
 
     size_t physical_attempts = 0;
+    size_t replacement_key_retries = 0;
     std::optional<String> replacement_token;
     backend->delete_chunk_hook = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
     {
         ++physical_attempts;
+        if (removals.size() == 1 && removals.front().key == pending[1].key)
+        {
+            ++replacement_key_retries;
+            EXPECT_EQ(removals.front().expected_token, pending[1].token.value);
+        }
         if (removals.front().key != pending[0].key)
             return;
         if (physical_attempts == 1)
@@ -1797,6 +1803,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     backend->delete_chunk_hook = {};
 
     ASSERT_TRUE(replacement_token);
+    EXPECT_EQ(replacement_key_retries, 1u);
     /// The two-key chunk; its keys alone, the first running out of its window; then the other four keys alone, because
     /// the failure set a ceiling of one key. A failed one-key request does not stop the others.
     EXPECT_EQ(physical_attempts, 7u);
