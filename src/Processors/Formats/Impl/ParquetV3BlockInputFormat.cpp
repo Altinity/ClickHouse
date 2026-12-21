@@ -180,6 +180,8 @@ ParquetV3BlockInputFormat::ParquetV3BlockInputFormat(
         ? std::numeric_limits<size_t>::max()
         : min_bytes_for_seek * 4;
     read_options.is_remote_fs = is_remote_fs_;
+    if (object_with_metadata.has_value() && object_with_metadata->footer_size_hint.has_value())
+        read_options.footer_size_hint = *object_with_metadata->footer_size_hint;
 
     if (!format_filter_info)
         format_filter_info = std::make_shared<FormatFilterInfo>();
@@ -232,7 +234,7 @@ void ParquetV3BlockInputFormat::readFileFooterIfNeeded()
         const bool has_bucket_footer = buckets_to_read && buckets_to_read->file_footer;
         auto load_footer = [&]
         {
-            return has_bucket_footer ? buckets_to_read->file_footer : readFileFooter(new_reader->reader.prefetcher);
+            return has_bucket_footer ? buckets_to_read->file_footer : readFileFooter(new_reader->reader.prefetcher, /*retain_tail=*/ true);
         };
         /// Shared with the readers of the other buckets of the file, also when the cache is enabled: the cell
         /// in the cache gets the column chunks only after the initialization of a reader.
@@ -334,16 +336,16 @@ std::optional<ParquetMetadataCacheKey> ParquetV3BlockInputFormat::getMetadataCac
     return std::nullopt;
 }
 
-std::shared_ptr<const Parquet::FileFooter> ParquetV3BlockInputFormat::readFileFooter(Parquet::Prefetcher & prefetcher) const
+std::shared_ptr<const Parquet::FileFooter> ParquetV3BlockInputFormat::readFileFooter(Parquet::Prefetcher & prefetcher, bool retain_tail) const
 {
-    return Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size);
+    return Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size, read_options.footer_size_hint, retain_tail);
 }
 
 std::shared_ptr<const Parquet::FileFooter> ParquetV3BlockInputFormat::getFileFooter(Parquet::Prefetcher & prefetcher) const
 {
     if (auto cache_key = getMetadataCacheKey())
-        return metadata_cache->getOrSetMetadata(*cache_key, [&] { return readFileFooter(prefetcher); }).first->footer;
-    return readFileFooter(prefetcher);
+        return metadata_cache->getOrSetMetadata(*cache_key, [&] { return readFileFooter(prefetcher, /*retain_tail=*/ false); }).first->footer;
+    return readFileFooter(prefetcher, /*retain_tail=*/ false);
 }
 
 void ParquetV3BlockInputFormat::cacheFilterColumnStatistics()
@@ -772,7 +774,7 @@ void NativeParquetSchemaReader::initializeIfNeeded()
         return;
     Parquet::Prefetcher prefetcher;
     prefetcher.init(&in, read_options, /*parser_shared_resources_=*/ nullptr);
-    file_footer = Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size);
+    file_footer = Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size, read_options.footer_size_hint, /*retain_tail=*/ false);
     initialized = true;
 }
 
@@ -902,7 +904,7 @@ VectorWithMemoryTracking<FileBucketInfoPtr> ParquetBucketSplitter::splitToBucket
     Parquet::ReadOptions read_options = convertReadOptions(format_settings_);
     Parquet::Prefetcher prefetcher;
     prefetcher.init(&buf, read_options, /*parser_shared_resources_=*/ nullptr);
-    auto read_footer = [&] { return Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size); };
+    auto read_footer = [&] { return Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size, read_options.footer_size_hint, /*retain_tail=*/ false); };
 
     ParquetMetadataCachePtr metadata_cache;
     if (context->getSettingsRef()[Setting::use_parquet_metadata_cache])
@@ -979,12 +981,12 @@ VectorWithMemoryTracking<FileBucketInfoPtr> ParquetBucketSplitter::splitForParal
     if (cache_key)
     {
         auto cell = metadata_cache->getOrSetMetadata(
-            *cache_key, [&] { return Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size); }).first;
+            *cache_key, [&] { return Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size, read_options.footer_size_hint, /*retain_tail=*/ false); }).first;
         footer = cell->footer;
     }
     else
     {
-        footer = Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size);
+        footer = Parquet::Reader::readFileFooter(prefetcher, read_options.format.parquet.footer_read_size, read_options.footer_size_hint, /*retain_tail=*/ false);
     }
     const auto & metadata = footer->metadata;
 

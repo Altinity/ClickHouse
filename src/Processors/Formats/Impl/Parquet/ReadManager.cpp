@@ -90,7 +90,7 @@ void ReadManager::init(
     parser_shared_resources = parser_shared_resources_;
 
     if (!reader.file_footer)
-        reader.setFileFooter(Reader::readFileFooter(reader.prefetcher, reader.options.format.parquet.footer_read_size));
+        reader.setFileFooter(Reader::readFileFooter(reader.prefetcher, reader.options.format.parquet.footer_read_size, reader.options.footer_size_hint, /*retain_tail=*/ true));
 
     row_groups_to_read = std::move(row_groups_to_read_);
     reader.prefilterAndInitRowGroups(row_groups_to_read);

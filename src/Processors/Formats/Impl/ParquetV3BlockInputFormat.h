@@ -159,7 +159,8 @@ private:
 
     /// nullopt if the metadata cache is not used.
     std::optional<ParquetMetadataCacheKey> getMetadataCacheKey() const;
-    std::shared_ptr<const Parquet::FileFooter> readFileFooter(Parquet::Prefetcher & prefetcher) const;
+    /// `retain_tail`: ranges are going to be registered in `prefetcher`, see `Parquet::Reader::readFileFooter`.
+    std::shared_ptr<const Parquet::FileFooter> readFileFooter(Parquet::Prefetcher & prefetcher, bool retain_tail) const;
     /// For count(), which needs no column chunks.
     std::shared_ptr<const Parquet::FileFooter> getFileFooter(Parquet::Prefetcher & prefetcher) const;
 
