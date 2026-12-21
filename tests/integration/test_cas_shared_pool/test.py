@@ -1,3 +1,4 @@
+import json
 import time
 
 import pytest
@@ -345,3 +346,228 @@ def test_pool_survives_node_crash():
     rounds, deleted = _gc_bookkeeping(node1, node2)
     assert rounds > 0, "no successful GC round ran at all"
     assert deleted > 0, "the shared pool drained but GC's own bookkeeping reports no deletion"
+
+
+DISK = "disk_cas_shared"
+
+# The columns of `system.cas_gc` that carry the pool statistics, with the asynchronous metric that mirrors each.
+STATISTICS_METRICS = {
+    "statistics_generation": "CASPoolStatisticsGeneration",
+    "namespaces_live": "CASPoolNamespacesLive",
+    "namespaces_creating": "CASPoolNamespacesCreating",
+    "namespaces_removing": "CASPoolNamespacesRemoving",
+    "namespaces_stuck_removing": "CASPoolNamespacesStuckRemoving",
+    "namespaces_held": "CASPoolNamespacesHeld",
+    "server_roots_live": "CASPoolServerRootsLive",
+    "server_roots_fenced": "CASPoolServerRootsFenced",
+    "ref_log_objects": "CASPoolRefLogObjects",
+    "blobs_condemned": "CASPoolBlobsCondemned",
+    "blobs_condemned_stored_bytes": "CASPoolBlobsCondemnedStoredBytes",
+    "blobs_referenced": "CASPoolBlobsReferenced",
+    "blob_references": "CASPoolBlobReferences",
+    "blobs_referenced_payload_bytes": "CASPoolBlobsReferencedPayloadBytes",
+    "blob_references_payload_bytes": "CASPoolBlobReferencesPayloadBytes",
+    "manifests_owned": "CASPoolManifestsOwned",
+    "manifests_owned_stored_bytes": "CASPoolManifestsOwnedStoredBytes",
+    "inline_files": "CASPoolInlineFiles",
+    "inline_payload_bytes": "CASPoolInlinePayloadBytes",
+}
+STATISTICS_COLUMNS = ["statistics_time", "blobs_condemned_oldest_age_rounds", "namespaces_removing_oldest_age_rounds"] + list(STATISTICS_METRICS)
+
+# A bounded wait for the background GC to fold and for a follower to read the fold: one tick is 1 s.
+CONVERGE_SECONDS = 90
+# After the leader stops, the follower takes the lease over once the old lease expired and was observed.
+TAKEOVER_SECONDS = 180
+
+
+def wait_until(predicate, seconds, what):
+    deadline = time.time() + seconds
+    last = None
+    while time.time() < deadline:
+        last = predicate()
+        if last:
+            return last
+        time.sleep(1)
+    raise AssertionError("not reached within {} s: {}".format(seconds, what))
+
+
+def json_row(node, query):
+    return json.loads(node.query(query, settings={"default_format": "JSONEachRow"}).strip())
+
+
+def statistics_row(node):
+    return json_row(
+        node,
+        "SELECT is_leader, server_root_id, leader_server_root_id, {} FROM system.cas_gc WHERE disk_name = '{}'".format(
+            ", ".join(STATISTICS_COLUMNS), DISK
+        ),
+    )
+
+
+def statistics_metrics(node):
+    node.query("SYSTEM RELOAD ASYNCHRONOUS METRICS")
+    rows = node.query(
+        "SELECT metric, value FROM system.asynchronous_metrics "
+        "WHERE endsWith(metric, '_{}') AND startsWith(metric, 'CAS')".format(DISK)
+    ).strip().splitlines()
+    suffix = "_" + DISK
+    return {name[: -len(suffix)]: float(value) for name, value in (row.split("\t") for row in rows)}
+
+
+def fsck_counts(node):
+    row = json_row(node, "SYSTEM CAS FSCK {}".format(DISK))
+    assert row["status"] == "Ok", row
+    return int(row["blobs_referenced"]), int(row["blob_references"])
+
+
+def statistics_of_the_pool(node):
+    """The row of `node` once it shows statistics equal to what a scan of the references counts, else None."""
+    row = statistics_row(node)
+    if row["statistics_generation"] is None or row["blob_references"] is None:
+        return None
+    if (int(row["blobs_referenced"]), int(row["blob_references"])) != fsck_counts(node):
+        return None
+    return row
+
+
+def pool_statistics_columns(row):
+    return {name: row[name] for name in STATISTICS_COLUMNS}
+
+
+def set_gc(nodes, verb):
+    for node in nodes:
+        node.query("SYSTEM CAS GC {} {}".format(verb, DISK))
+
+
+def same_statistics(nodes):
+    rows = [statistics_of_the_pool(node) for node in nodes]
+    if all(rows) and all(pool_statistics_columns(row) == pool_statistics_columns(rows[0]) for row in rows):
+        return rows
+    return None
+
+
+def stable_statistics(nodes):
+    """The rows of `nodes` once every row shows the same statistics, equal to what a scan of the references counts, read
+    again with GC stopped on all of them, so that no fold and no read of a fold changes a value between the reads. GC is
+    left stopped when the rows are returned and running otherwise; the caller starts it again."""
+    if not same_statistics(nodes):
+        return None
+    set_gc(nodes, "STOP")
+    rows = same_statistics(nodes)
+    if not rows:
+        set_gc(nodes, "START")
+    return rows
+
+
+def create_statistics_tables(node1, node2):
+    for node, table, tag in ((node1, "stat1", "n1"), (node2, "stat2", "n2")):
+        node.query("DROP TABLE IF EXISTS {} SYNC".format(table))
+        node.query(
+            "CREATE TABLE {} (id Int64, s String) ENGINE = MergeTree ORDER BY id "
+            "SETTINGS storage_policy = '{}'".format(table, STORAGE_POLICY)
+        )
+        node.query(
+            "INSERT INTO {} SELECT number, concat('{}_', toString(number)) FROM numbers(20000)".format(table, tag)
+        )
+
+
+def leader_of(rows):
+    """The index of the row of the server that leads GC, from the leader the statistics name."""
+    leaders = [row["leader_server_root_id"] for row in rows]
+    assert len(set(leaders)) == 1, leaders
+    owners = [i for i, row in enumerate(rows) if row["server_root_id"] == leaders[0]]
+    assert len(owners) == 1, "exactly one server leads GC: {}".format(rows)
+    return owners[0]
+
+
+def test_follower_shows_the_statistics_of_the_leader():
+    node1 = cluster.instances["node1"]
+    node2 = cluster.instances["node2"]
+    create_statistics_tables(node1, node2)
+
+    # The leader folds the inserts and writes the statistics; the follower reads them. Both show what a scan of the
+    # references counts, so the equality is not the comparison of two copies of one number.
+    try:
+        row1, row2 = wait_until(
+            lambda: stable_statistics([node1, node2]),
+            CONVERGE_SECONDS,
+            "both servers show the same statistics, equal to the references of the pool",
+        )
+        assert int(row1["blobs_referenced"]) > 0
+        assert int(row1["blob_references"]) >= int(row1["blobs_referenced"])
+        assert int(row1["namespaces_live"]) >= 2
+        leader_of([row1, row2])
+
+        # Each server's asynchronous metrics are the columns of its own `system.cas_gc`.
+        for node, row in ((node1, row1), (node2, row2)):
+            metrics = statistics_metrics(node)
+            for column, metric in STATISTICS_METRICS.items():
+                assert row[column] is not None, column
+                assert metrics[metric] == float(row[column]), (node.name, metric)
+            assert "CASGCPendingReclaim" not in metrics
+
+        # `fsck` ran on `node1` above: its metrics exist on that server for the scan it ran.
+        fsck_metrics = statistics_metrics(node1)
+        assert (fsck_metrics["CASFsckStatus"], fsck_metrics["CASFsckBlobsMissing"]) == (1.0, 0.0), fsck_metrics
+    finally:
+        set_gc([node1, node2], "START")
+
+
+def test_statistics_continue_after_the_leader_stops():
+    node1 = cluster.instances["node1"]
+    node2 = cluster.instances["node2"]
+    create_statistics_tables(node1, node2)
+    try:
+        rows = wait_until(
+            lambda: stable_statistics([node1, node2]),
+            CONVERGE_SECONDS,
+            "both servers show the same statistics, equal to the references of the pool",
+        )
+    finally:
+        set_gc([node1, node2], "START")
+    leader, follower = (node1, node2) if leader_of(rows) == 0 else (node2, node1)
+    follower_table = "stat1" if follower is node1 else "stat2"
+    before = rows[0]
+
+    leader.stop_clickhouse()
+    try:
+        follower.query(
+            "INSERT INTO {} SELECT number + 1000000, concat('after_', toString(number)) FROM numbers(20000)".format(
+                follower_table
+            )
+        )
+
+        # The follower leads the next fold: a later generation, and counts equal to the references of the pool.
+        def led_a_later_fold():
+            row = statistics_of_the_pool(follower)
+            return (
+                row
+                if row
+                and row["leader_server_root_id"] == row["server_root_id"]
+                and int(row["statistics_generation"]) > int(before["statistics_generation"])
+                and int(row["blob_references"]) > int(before["blob_references"])
+                else None
+            )
+
+        wait_until(led_a_later_fold, TAKEOVER_SECONDS, "the follower leads a fold that counts the new insert")
+    finally:
+        leader.start_clickhouse(start_wait_sec=150)
+
+    # The restarted server has not run `fsck`: the numbers of the scan it ran before the restart are gone.
+    assert not [name for name in statistics_metrics(leader) if name.startswith("CASFsck")]
+
+    # The restarted server reads the adopted fold again and shows what the follower leads.
+    try:
+        restarted, new_leader = wait_until(
+            lambda: stable_statistics([leader, follower]),
+            CONVERGE_SECONDS,
+            "the restarted server shows the statistics of the new leader",
+        )
+        assert new_leader["leader_server_root_id"] == new_leader["server_root_id"]
+        assert restarted["leader_server_root_id"] == new_leader["server_root_id"]
+        assert int(new_leader["blob_references"]) > int(before["blob_references"])
+    finally:
+        set_gc([node1, node2], "START")
+
+    node1.query("DROP TABLE IF EXISTS stat1 SYNC")
+    node2.query("DROP TABLE IF EXISTS stat2 SYNC")

@@ -144,7 +144,7 @@ RefChainOrigin originAt(RefTxnId first, const CkptSample & sample, std::optional
 {
     return RefChainOrigin{
         .first_key = first, .open_transition = std::nullopt, .ckpt_token = sample.etag,
-        .confirm_base_after_end = true, .old_frontier = old_frontier};
+        .confirm_base_after_end = true, .old_frontier = old_frontier, .fixed_end = std::nullopt};
 }
 
 const RefChainVisitor kVisitAll = [](RefLogTxn &&, uint64_t) { return true; };
@@ -323,6 +323,68 @@ TEST(CASRefChainWalk, OtherFailureWithAMovedBasePropagatesUnchanged)
     f.backend->after_read = [&] { f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 1}), 3); };
     expectThrowsCode(DB::ErrorCodes::UNKNOWN_FORMAT_VERSION, [&] { walk(f, originAt({1, 1}, sample)); });
     EXPECT_FALSE(f.backend->after_read) << "the base must have moved under the walk, or this proves nothing";
+}
+
+/// The walk ends at its fixed end without reading it, even when a record has landed there since.
+TEST(CASRefChainWalk, EndsAtItsFixedEndWithoutReadingIt)
+{
+    ScopedReadCeiling c(3);
+    ChainFixture f;
+    const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+    f.putLog(birthAt({1, 1}));
+    f.putLog(ordinaryAt({1, 2}));
+    f.putLog(ordinaryAt({1, 3}));
+    f.backend->resetCounts();
+
+    RefChainOrigin origin = originAt({1, 1}, sample);
+    origin.fixed_end = RefTxnId{1, 3};
+    const RefChainWalk result = walk(f, origin);
+    EXPECT_EQ(result.end, RefChainEnd::AbsentKey);
+    EXPECT_EQ(result.next_key, (RefTxnId{1, 3}));
+    EXPECT_EQ(result.records, 2u);
+    EXPECT_EQ(f.backend->getCount(f.logKey({1, 3})), 0u);
+    EXPECT_EQ(f.backend->getCount(f.ckptKey()), 1u);
+}
+
+/// A key read absent below the fixed end is lost history, not the end of the chain: `CORRUPTED_DATA` under an unchanged
+/// `_ckpt`, a restart once it moved.
+TEST(CASRefChainWalk, AbsentKeyBelowTheFixedEndIsCorruption)
+{
+    ScopedReadCeiling c(3);
+    ChainFixture f;
+    const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+    f.putLog(birthAt({1, 1}));
+    f.putLog(ordinaryAt({1, 3}));
+
+    RefChainOrigin origin = originAt({1, 1}, sample);
+    origin.fixed_end = RefTxnId{1, 4};
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { walk(f, origin); });
+
+    f.backend->watched_key = f.logKey({1, 2});
+    f.backend->after_read = [&] { f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 1}), 3); };
+    EXPECT_EQ(walk(f, origin).end, RefChainEnd::BaseMoved);
+}
+
+/// A walk that leaves the epoch of its fixed end through a seal below that end has passed it: `CORRUPTED_DATA` under an
+/// unchanged `_ckpt`, a restart once it moved.
+TEST(CASRefChainWalk, WalkPassingTheFixedEndIsCorruption)
+{
+    ScopedReadCeiling c(3);
+    ChainFixture f;
+    const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+    f.putLog(birthAt({1, 1}));
+    f.putLog(tombstoneTxn(kWalkNs.string(), {1, 2}, 5));
+    RefLogTxn terminal = terminalAt({5, 1});
+    terminal.prev_epoch_seal = RefTxnId{1, 2};
+    f.putLog(terminal, 3);
+
+    RefChainOrigin origin = originAt({1, 1}, sample);
+    origin.fixed_end = RefTxnId{1, 3};
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { walk(f, origin); });
+
+    f.backend->watched_key = f.logKey({1, 2});
+    f.backend->after_read = [&] { f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 1}), 3); };
+    EXPECT_EQ(walk(f, origin).end, RefChainEnd::BaseMoved);
 }
 
 TEST(CASRefChainWalk, OldFrontierAboveTheEndIsCorruption)

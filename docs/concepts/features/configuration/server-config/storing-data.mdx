@@ -508,15 +508,15 @@ belongs to the object-storage or generic disk layer.
 These are the commonly used settings; see [Configuration](/antalya/cas/configuration) for the full
 disk-level and server-level settings surface.
 
-- `cas_scratch_path` — a real, server-local filesystem directory used to spill the write buffer before it
-  is committed to the pool (never the object-storage key prefix). Defaults to
-  `<clickhouse-path>/disks/<disk_name>/cas_scratch/`. A relative override is anchored to the server
-  data path, not the process's current working directory.
+- `cas_scratch_path` — server-local directory for temporary files. Defaults to
+  `<clickhouse-path>/disks/<disk_name>/cas_scratch/`. Relative paths resolve against the server data path.
+  Even with `cas_staging_backend = s3`, CAS spills an inline candidate here if it grows beyond 1 MiB
+  or its writer cannot reserve the next buffer within the disk transaction's shared 16 MiB payload budget.
+  At commit, CAS can read a spilled file back and store it inline if it fits the 1 MiB per-file
+  limit and the separate 16 MiB limit on inline data per manifest.
 - `cas_staging_backend` — `local` (default) or `s3`. Selects where CAS stages part files that always
   use blob placement, such as column data and marks. A writable disk configured with `s3` requires native
-  same-store copy. Files eligible for inline placement stay in memory up to 1 MiB per file.
-  Crossing that threshold spills the file to local temporary storage with either backend. At commit,
-  CAS can also select smaller files for blob placement to fit the 16 MiB inline budget per manifest.
+  same-store copy.
 - `cas_blob_hash` — `cityhash128` (default), `xxh3-128`, or `sha256`. Selects the pool's blob
   content-hash function. The choice is fixed at pool creation; a reopen whose `cas_blob_hash` disagrees
   with the pool's recorded algorithm fails closed. See
@@ -553,7 +553,7 @@ disk-level and server-level settings surface.
   that run in parallel. It covers:
   - the fold's read-ahead of checkpoints, ref logs, manifest bodies, and the `HEAD`s of untouched `pending` rows at zero and of spared rows;
   - the planning reads of the orphan-manifest sweep and the read-ahead of `SYSTEM CAS GC REBUILD`;
-  - the `DeleteScheduledBlobs` phase, which runs one `HEAD` and one conditional `DELETE` (`If-Match`) per blob;
+  - the `DeleteScheduledBlobs` phase, which sends conditional batch deletes (`If-Match` with the token the fold observed); the `HEAD` of a blob happens earlier, in the fold;
   - the `HEAD` and the conditional `PUT` that creates the deletion intent of each blob that reached zero and has no row, which run as one job inside the fold;
   - the conditional `PUT` that creates the deletion intent of a row whose decision is a create, also a job inside the fold;
   - the namespace janitor's batch deletes of dead ref logs and snapshots.
@@ -565,7 +565,7 @@ disk-level and server-level settings surface.
   and has no row decides from its own `HEAD`, and the round thread applies the answers in the order
   the jobs were sent. Above `1`, up to four times this value of jobs are sent and not yet applied; at most this
   value of them run at once; the round thread adds its open stream of the previous run and one inline request. Each
-  `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. Events of one blob keep their order. Events of different blobs have no fixed order: an
+  `content_addressed` disk keeps its own pool of up to this many threads; `SYSTEM CAS GC REBUILD` runs as a GC round and uses the same pool. Events of one blob keep their order. Events of different blobs have no fixed order: an
   event of a later blob can precede the `BlobCondemn` event of an earlier blob whose job has not answered. An entry is
   recorded as deleted only if its own `HEAD` and `DELETE` ran; entries whose request failed, or that were
   not submitted, stay pending and are retried in the next round. `1` runs the covered requests one at a time.

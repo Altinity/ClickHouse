@@ -41,7 +41,6 @@ enum class CasLogEventType : int8_t
     NamespaceFoldHold = 24,
     PrecommitSkip = 25,
     MountFence = 26,
-    GCStateRebuild = 27,
     MountClaim = 28,
     MountLeaseRenew = 29,
     MountRemount = 30,
@@ -124,9 +123,6 @@ enum class CasReasonCode : int8_t
     VersionUnrecognized = 51,
     WriterDead = 52,
     WriterSuperseded = 53,
-    GcLeaseHeld = 54,
-    GcStateHealthy = 55,
-    GcStateInvalid = 56,
 };
 
 /// Where a manifest file's bytes live; the stored values of `system.cas_log.files.storage`.

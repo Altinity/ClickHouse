@@ -533,6 +533,8 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
     BlobRef cur_blob{};
     bool have_blob = false;
     uint64_t cur_edges = 0;              // surviving edges of cur_blob so far
+    uint64_t prior_edges = 0;            // edges of cur_blob on the prior run
+    std::optional<uint64_t> cur_size;    // the blob size every delta and retirement of cur_blob agreed on
     bool cur_touched = false;            // cur_blob had prior edges or deltas this generation
     std::optional<CondemnedRow> cur_condemned;   // the retired sentinel carried on the prior run for cur_blob
     std::optional<Layout::ParsedBlobIntentKey> cur_nomination;   // the first listed intent of cur_blob, never a touch
@@ -957,6 +959,36 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
     {
         if (!have_blob)
             return;
+        if (cur_edges > 0)
+        {
+            ++rmr.blobs_referenced;
+            rmr.blob_references += cur_edges;
+        }
+        if (prior_edges > 0)
+        {
+            ++rmr.prior_blobs_referenced;
+            rmr.prior_blob_references += prior_edges;
+        }
+        if (cur_edges != prior_edges)
+        {
+            const bool is_added = cur_edges > prior_edges;
+            const uint64_t edge_change = is_added ? cur_edges - prior_edges : prior_edges - cur_edges;
+            uint64_t & reference_bytes = is_added ? rmr.reference_bytes_added : rmr.reference_bytes_removed;
+            uint64_t & distinct_bytes = is_added ? rmr.distinct_bytes_added : rmr.distinct_bytes_removed;
+            /// Every edge change consumes a delta or a retirement, and each offers a size; a missing one never reads as 0.
+            if (!cur_size)
+                rmr.doubt = true;
+            else
+            {
+                uint64_t reference_delta = 0;
+                if (__builtin_mul_overflow(edge_change, *cur_size, &reference_delta)
+                    || __builtin_add_overflow(reference_bytes, reference_delta, &reference_bytes))
+                    rmr.doubt = true;
+                if ((is_added ? prior_edges == 0 : cur_edges == 0)
+                    && __builtin_add_overflow(distinct_bytes, *cur_size, &distinct_bytes))
+                    rmr.doubt = true;
+            }
+        }
 
         const bool fresh_transition = !cur_condemned && cur_edges == 0 && cur_touched;
         if (fresh_transition && options.jobs.start_fresh)
@@ -1002,12 +1034,18 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         if (!have_blob || b != cur_blob)
         {
             closeBlob();
-            cur_blob = b; have_blob = true; cur_edges = 0; cur_touched = false; cur_condemned.reset(); cur_nomination.reset();
+            cur_blob = b; have_blob = true; cur_edges = 0; prior_edges = 0; cur_size.reset(); cur_touched = false; cur_condemned.reset(); cur_nomination.reset();
         }
     };
 
+    size_t steps_since_stop_check = 0;
     while (cursor.valid() || di < scattered.size() || ri < options.source_retirements.size() || ni < options.intent_nominations.size())
     {
+        if (options.throw_if_stopped && ++steps_since_stop_check == kMergeRowsPerStopCheck)
+        {
+            steps_since_stop_check = 0;
+            options.throw_if_stopped();
+        }
         // Pick the smallest row key across the prior-run cursor and this round's deltas; a tie goes to the earlier input.
         std::optional<SourceEdgeKey> key;
         bool from_prior = false;
@@ -1054,7 +1092,15 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         }
 
         bool present = false;
-        if (from_prior && cursor.key() == *key) { present = true; cursor.advance(); cur_touched = true; }
+        if (from_prior && cursor.key() == *key) { present = true; ++prior_edges; cursor.advance(); cur_touched = true; }
+        /// Every delta and retirement of one blob must agree on its size; a disagreement voids the byte figures.
+        auto offerSize = [&](uint64_t size)
+        {
+            if (!cur_size)
+                cur_size = size;
+            else if (*cur_size != size)
+                rmr.doubt = true;
+        };
         while (di < scattered.size()
                && scattered[di].ref == blob_ref && scattered[di].source_id == source_id)
         {
@@ -1077,6 +1123,7 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
             /// rounds. See `Cas::TxnApplyLedger`.
             if (options.out_applied_by_txn_ordinal)
                 (*options.out_applied_by_txn_ordinal)[scattered[di].txn_ordinal] = 1;
+            offerSize(scattered[di].size);
             present = scattered[di].remove ? false : true;   // apply in order; last wins
             cur_touched = true;
             ++di;
@@ -1088,6 +1135,9 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         while (ri < options.source_retirements.size()
                && options.source_retirements[ri].ref == blob_ref && options.source_retirements[ri].source_id == source_id)
         {
+            offerSize(options.source_retirements[ri].size);
+            if (present)
+                ++rmr.retirements_matched;
             present = false;
             cur_touched = true;
             ++ri;

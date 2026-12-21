@@ -28,6 +28,36 @@ FsckReport coveredFsckReport()
     return report;
 }
 
+FoldStatsHead fullHead()
+{
+    FoldStatsHead head;
+    head.generation = 7;
+    head.attempt = 3;
+    head.round = 12;
+    head.written_at_ms = kWrittenAtMs;
+    head.namespaces_live = 5;
+    head.namespaces_creating = 1;
+    head.namespaces_removing = 2;
+    head.namespaces_stuck_removing = 0;
+    head.oldest_removing_round = 9;
+    head.namespaces_held = 1;
+    head.server_roots_live = 3;
+    head.server_roots_fenced = 1;
+    head.ref_log_objects = 40;
+    head.blobs_condemned = 9;
+    head.blobs_condemned_stored_bytes = 123456;
+    head.oldest_candidate_condemn_round = 8;
+    head.blobs_referenced = 100;
+    head.blob_references = 250;
+    head.blobs_referenced_payload_bytes = 4096;
+    head.blob_references_payload_bytes = 9000;
+    head.manifests_owned = 11;
+    head.manifests_owned_stored_bytes = 2200;
+    head.inline_files = 0;
+    head.inline_payload_bytes = 0;
+    return head;
+}
+
 std::map<String, double> byName(const std::vector<DiskMetric> & metrics)
 {
     std::map<String, double> result;
@@ -57,10 +87,92 @@ TEST(CASDiskMetrics, PascalCase)
     EXPECT_EQ(pascalCase("gcs"), "Gcs");
 }
 
+TEST(CASDiskMetrics, PoolStatisticsOfAFullHead)
+{
+    const auto metrics = byName(poolStatisticsMetrics(fullHead(), kWrittenAtMs + 90'500));
+    const std::map<String, double> expected = {
+        {"CASPoolNamespacesLive", 5},
+        {"CASPoolNamespacesCreating", 1},
+        {"CASPoolNamespacesRemoving", 2},
+        {"CASPoolNamespacesStuckRemoving", 0},
+        {"CASPoolNamespacesRemovingOldestAgeRounds", 3},
+        {"CASPoolNamespacesHeld", 1},
+        {"CASPoolServerRootsLive", 3},
+        {"CASPoolServerRootsFenced", 1},
+        {"CASPoolRefLogObjects", 40},
+        {"CASPoolBlobsCondemned", 9},
+        {"CASPoolBlobsCondemnedStoredBytes", 123456},
+        {"CASPoolBlobsCondemnedOldestAgeRounds", 4},
+        {"CASPoolBlobsReferenced", 100},
+        {"CASPoolBlobReferences", 250},
+        {"CASPoolBlobsReferencedPayloadBytes", 4096},
+        {"CASPoolBlobReferencesPayloadBytes", 9000},
+        {"CASPoolManifestsOwned", 11},
+        {"CASPoolManifestsOwnedStoredBytes", 2200},
+        {"CASPoolInlineFiles", 0},
+        {"CASPoolInlinePayloadBytes", 0},
+        {"CASPoolStatisticsGeneration", 7},
+        {"CASPoolStatisticsAgeSeconds", 90},
+    };
+    EXPECT_EQ(metrics, expected);
+}
+
+TEST(CASDiskMetrics, NoHeadNoMetrics)
+{
+    EXPECT_TRUE(poolStatisticsMetrics(std::nullopt, kWrittenAtMs).empty());
+}
+
+/// An unset count yields no metric; the other metrics of the head are not affected.
+TEST(CASDiskMetrics, UnknownCountsHaveNoMetric)
+{
+    FoldStatsHead head;
+    head.generation = 2;
+    head.round = 5;
+    head.written_at_ms = kWrittenAtMs;
+    head.namespaces_live = 0;
+
+    const auto names = namesOf(poolStatisticsMetrics(head, kWrittenAtMs));
+    EXPECT_EQ(names, (std::set<String>{"CASPoolNamespacesLive", "CASPoolStatisticsGeneration", "CASPoolStatisticsAgeSeconds"}));
+}
+
+TEST(CASDiskMetrics, NoCandidateRowMeansNoOldestAge)
+{
+    FoldStatsHead head = fullHead();
+    head.oldest_candidate_condemn_round.reset();
+    const auto names = namesOf(poolStatisticsMetrics(head, kWrittenAtMs));
+    EXPECT_FALSE(names.contains("CASPoolBlobsCondemnedOldestAgeRounds"));
+    EXPECT_TRUE(names.contains("CASPoolBlobsCondemned"));
+}
+
+TEST(CASDiskMetrics, NoRemovingNamespaceMeansNoOldestRemovingAge)
+{
+    FoldStatsHead head = fullHead();
+    head.oldest_removing_round.reset();
+    const auto names = namesOf(poolStatisticsMetrics(head, kWrittenAtMs));
+    EXPECT_FALSE(names.contains("CASPoolNamespacesRemovingOldestAgeRounds"));
+    EXPECT_TRUE(names.contains("CASPoolNamespacesRemoving"));
+}
+
+/// A stamp above the statistics round happens when the rounds restart after a rebuild without `gc/state`; such an entry
+/// shows age 0, as for the condemned blobs.
+TEST(CASDiskMetrics, OldestRemovingAgeIsNeverNegative)
+{
+    FoldStatsHead head = fullHead();
+    head.oldest_removing_round = head.round + 1;
+    EXPECT_EQ(byName(poolStatisticsMetrics(head, kWrittenAtMs)).at("CASPoolNamespacesRemovingOldestAgeRounds"), 0);
+}
+
+TEST(CASDiskMetrics, AgeIsNeverNegative)
+{
+    const auto metrics = byName(poolStatisticsMetrics(fullHead(), kWrittenAtMs - 5000));
+    EXPECT_EQ(metrics.at("CASPoolStatisticsAgeSeconds"), 0);
+}
+
 TEST(CASDiskMetrics, EveryMetricHasADescription)
 {
     const FsckReport report = coveredFsckReport();
     for (const auto & metrics : {
+             poolStatisticsMetrics(fullHead(), kWrittenAtMs),
              fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs),
              lastSuccessfulRoundDurationMetrics(1),
              namespacesWedgedMetrics(0)})
@@ -181,12 +293,13 @@ String monitoringPage()
 
 }
 
-/// Every metric these producers can emit has a table row in the disk metrics section of the monitoring page, and a row names a
+/// Every metric these producers can emit has a table row in the pool statistics section of the monitoring page, and a row names a
 /// metric only if some producer emits it. It does not check what a row says.
-TEST(CASDiskMetricsDocs, EveryMetricHasARowInTheDiskMetricsSection)
+TEST(CASDiskMetricsDocs, EveryMetricHasARowInThePoolStatisticsSection)
 {
     const FsckReport report = coveredFsckReport();
-    std::set<String> emitted = namesOf(lastSuccessfulRoundDurationMetrics(1));
+    std::set<String> emitted = namesOf(poolStatisticsMetrics(fullHead(), kWrittenAtMs));
+    emitted.merge(namesOf(lastSuccessfulRoundDurationMetrics(1)));
     emitted.merge(namesOf(namespacesWedgedMetrics(0)));
     emitted.merge(namesOf(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs)));
 
@@ -197,7 +310,7 @@ TEST(CASDiskMetricsDocs, EveryMetricHasARowInTheDiskMetricsSection)
     while (std::getline(lines, line))
     {
         if (line.starts_with("## "))
-            in_section = line.contains("{#disk-metrics}");
+            in_section = line.contains("{#pool-statistics}");
         if (!in_section || !line.starts_with("| `CAS"))
             continue;
         const size_t cell_end = line.find(" | ");
@@ -213,9 +326,9 @@ TEST(CASDiskMetricsDocs, EveryMetricHasARowInTheDiskMetricsSection)
 
     EXPECT_FALSE(documented.empty());
     for (const String & name : emitted)
-        EXPECT_TRUE(documented.contains(name)) << name << " has no row in the disk metrics section";
+        EXPECT_TRUE(documented.contains(name)) << name << " has no row in the pool statistics section";
     for (const String & name : documented)
-        EXPECT_TRUE(emitted.contains(name)) << name << " is in the disk metrics section and no producer emits it";
+        EXPECT_TRUE(emitted.contains(name)) << name << " is in the pool statistics section and no producer emits it";
 }
 
 TEST(CASDiskMetrics, GcRoundRunningSecondsIsZeroWithoutARoundAndTheAgeOfTheAttemptWithOne)

@@ -409,8 +409,6 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                     {
                         new_values[fmt::format("CASGCIsLeader_{}", name)] = { health->is_leader ? 1 : 0,
                             "1 if the scheduler of this server believes it leads GC of the disk, else 0: it is set when a round takes the lease; cleared on stop, by a round that ends without the lease, and by a scheduled round that fails for a non-transient reason (a failed manual round leaves it unchanged). A hint of this server only; confirm the owner with `leader_gc_id` of `system.cas_gc` on other members." };
-                        new_values[fmt::format("CASGCPendingReclaim_{}", name)] = { health->pending_reclaim,
-                            "Cumulative content-addressed objects condemned minus objects physically deleted by this process while it has held the GC lease on the disk. A persistently growing value indicates GC is not keeping up with reclaim." };
                         /// Absent until the first success: a 0 would read as "just succeeded" for a GC that never ran.
                         if (health->ever_succeeded)
                             new_values[fmt::format("CASGCLastSuccessAgeSeconds_{}", name)] = { health->last_success_age_seconds,

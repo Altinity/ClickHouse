@@ -227,7 +227,7 @@ TEST(CASRebuildCondemnNothing, HiddenLiveManifestBlobIsNotCondemned)
     ASSERT_TRUE(readOf(*backend, hidden_manifest).has_value());
 
     Gc gc(store, kGc);
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_GT(backend->holesServed(), 0u) << "the hidden keys were never actually omitted from a LIST";
     EXPECT_EQ(rep.committed_refs, 2u)
@@ -264,7 +264,7 @@ TEST(CASRebuildCondemnNothing, OrphanBlobIsRetainedNotCondemned)
     writeBlobBody(*backend, layout, DB::UInt128(2));   /// orphan: present, named by nothing
 
     Gc gc(store, kGc);
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     EXPECT_FALSE(condemnedInSealedRuns(*backend, layout, DB::UInt128(2)));
@@ -307,7 +307,7 @@ TEST(CASRebuildCondemnNothing, NonCanonicalLifeKeyDoesNotAbortTheRebuild)
 
     Gc gc(store, kGc);
     RebuildReport rep;
-    ASSERT_NO_THROW(rep = gc.rebuildBaseline(/*force=*/true))
+    ASSERT_NO_THROW(rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {}))
         << "the recovery command must not be taken out by the damage it exists to recover from";
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
@@ -315,16 +315,9 @@ TEST(CASRebuildCondemnNothing, NonCanonicalLifeKeyDoesNotAbortTheRebuild)
     EXPECT_EQ(rep.committed_refs, 1u) << "the malformed key must not hide the live namespace";
 }
 
-/// The SECOND way the same damage can reach the rebuild, and it is a different code path from the one
-/// above: the gen-0 health check LISTs each namespace's own life prefix and groups those keys to decide
-/// whether any table proves cleaned logs. `groupRefKeys` refuses a key that names no life, so a NESTED
-/// shape under the life prefix (`<life_id>/x/_log/<id>.zst`) reaches the refusal there instead of at
-/// `discoverUniverse`, which absorbs it. Same rule, same reason: the recovery command must not be taken
-/// out by the damage it exists to recover from.
-///
-/// A decodable `gc/state` at generation 0 is what makes that branch run at all -- with no state object
-/// the health check never reaches it. The state here comes from one real round (so the lease belongs to
-/// this identity) with `snap_generation` written back to 0.
+/// A NESTED shape under the life prefix (`<life_id>/x/_log/<id>.zst`) names no life either, and does not abort
+/// a rebuild over a readable generation-0 `gc/state`. The state comes from one real round (so the lease belongs
+/// to this identity) with `snap_generation` written back to 0.
 TEST(CASRebuildCondemnNothing, NestedLifelessKeyUnderTheLifePrefixDoesNotAbortTheRebuild)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -358,11 +351,8 @@ TEST(CASRebuildCondemnNothing, NestedLifelessKeyUnderTheLifePrefixDoesNotAbortTh
     }
 
     RebuildReport rep;
-    ASSERT_NO_THROW(rep = gc.rebuildBaseline(/*force=*/false))
+    ASSERT_NO_THROW(rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {}))
         << "the recovery command must not be taken out by the damage it exists to recover from";
-    /// FORCE is deliberately NOT passed: a listing the check could not group proves nothing about the ref
-    /// baseline, so the pool cannot be declared healthy, and the un-forced rebuild must therefore RUN
-    /// rather than refuse.
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.committed_refs, 1u) << "the live namespace must still be folded";
 }
@@ -379,8 +369,7 @@ TEST(CASRebuildCondemnNothing, OneCatalogCutDrivesHealthCheckAndRebuild)
                  RefCkpt{.life_epoch = 1, .committed_through = RefTxnId{1, 1},
                          .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt});
 
-    /// A decoded generation-0 state exercises the health check's namespace walk before the rebuild
-    /// universe is consumed. The backend would erase the authority set on a second catalog GET.
+    /// A decoded generation-0 state. The backend would erase the authority set on a second catalog GET.
     Gc gc(store, kGc);
     ASSERT_TRUE(gc.runRegularRound().acquired_lease);
     {
@@ -394,9 +383,9 @@ TEST(CASRebuildCondemnNothing, OneCatalogCutDrivesHealthCheckAndRebuild)
     }
 
     backend->armCatalogMutation(layout.refCatalogKey());
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     EXPECT_EQ(backend->catalogReads(), 1u)
-        << "REBUILD must use its entry cut for both the generation-0 health check and the rebuild";
+        << "REBUILD must read the catalog once";
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.committed_refs, 1u);
 }
@@ -430,7 +419,7 @@ TEST(CASRebuildCondemnNothing, CarriesHoldsVerbatimWhileCondemningNothing)
                               adopted.snap_generation, adopted.snap_attempt);
     }
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport rep = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     const GcState st = decodeGcState(readOf(*backend, layout.gcStateKey())->bytes);

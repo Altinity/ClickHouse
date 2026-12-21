@@ -18,11 +18,15 @@ tools.
 |---|---|---|
 | A server keeps losing its mount lease and self-remounting | Check `system.cas_disks` for the disk's `state` and `write_admission_remaining_milliseconds` and `system.cas_pool_members` (`WHERE disk_name = '<disk>' AND is_local`) for the slot's `state` and `lease_expiration_time`, then correlate `MountLeaseRenew` and `MountRemount` rows in `system.cas_log`; losing the lease trips a local fence and latches a remount generation | Read the failed renewal's `status` and `reason` before changing anything — they say why (see [the decision flow](#mount-renewal-remount-flow)). Look for object-store latency consuming the confirmed lease or BOOTTIME advancement; see [the mount lease](/antalya/cas/architecture/mounts-and-leases#mount-lease) |
 | `SELECT` fails with code 210 (`NETWORK_ERROR`) and a message that contains `refused until the mount lease renewal is confirmed` | The mount lease has too little time left (at most `cas_lease_safety_margin_ms`), so reads of table refs are refused with no store request. `CASAdmissionRefusedReads` rises, except for a read of a table that is not loaded yet. Another text, `lost or re-armed its lease`, means the lease was lost | Retry after a renewal is confirmed. Check `state` and `last_lease_renewal_error` in `system.cas_disks`. See [bad state A](/antalya/cas/operations/health#writes-paused) |
-| `INSERT` fails with code 210 (`NETWORK_ERROR`) and a message that contains `was not sent: the mount lease has too little time left` | The part-manifest upload was refused before any request was sent, because writes are paused. `CASRequestGaveUp` and `CASRetryLater` rise, and `CASMountWritePauses` rises once per pause that the server sees. `CASAdmissionRefusedWrites` does not count this refusal. Code 210 is `NETWORK_ERROR` for every retry-later refusal, so count these inserts with `exception_code = 210 AND exception LIKE '%was not sent: the mount lease has too little time left%'` in `system.query_log` | Retry after the disk is `Live`. Check `state` and `last_lease_renewal_error` in `system.cas_disks`. See [bad state A](/antalya/cas/operations/health#writes-paused) |
-| Queries fail with code 210 (`NETWORK_ERROR`) right after a hard kill and a quick restart of a server | The restarted server watches its old slot unchanged for 47 s with default settings (40 s lease + 2 s + 5 s poll step), sampling every 5 s: about 50 s plus the start time. It waits longer if the old lease was longer or the slot keeps changing. A server that was down longer can still wait, because it must observe its old slot unchanged first. Startup can block before the server answers any query | Wait. Check `state` in `system.cas_disks`; it returns to `Live` by itself. See [health in five minutes](/antalya/cas/operations/health#member-gone) and [lease TTL costs](/antalya/cas/configuration#mount-lease-costs) |
+| `INSERT` fails with code 210 (`NETWORK_ERROR`) and a message that contains `was not sent: the mount lease has too little time left` | The part-manifest upload was refused before any request was sent, because writes are paused. `CASRequestGaveUp` and `CASRetryLater` rise, and `CASMountWritePauses` rises once per lease deadline that writes were seen paused under; a pause that ends between two observations is not counted. `CASAdmissionRefusedWrites` does not count this refusal. Code 210 is `NETWORK_ERROR` for every retry-later refusal, so count these inserts with `exception_code = 210 AND exception LIKE '%was not sent: the mount lease has too little time left%'` in `system.query_log` | Retry after the disk is `Live`. Check `state` and `last_lease_renewal_error` in `system.cas_disks`. See [bad state A](/antalya/cas/operations/health#writes-paused) |
+| `INSERT` queries fail with code 210 (`NETWORK_ERROR`) in bursts, then work again, and `CasWritesPaused` stays pending | Writes pause for a few seconds each time the mount lease has too little time left, because a lease renewal is slow or fails. A pause shorter than 30 s never fires `CasWritesPaused`. `CasWritesPausedRepeatedly` counts the pauses the server observes; a short one can end unobserved. The object store can answer its own health check meanwhile: the failing calls are the compare-and-swap writes on the server root. `CasServerRootCasErrors` fires on them, and `MountLeaseRenew` rows in `system.cas_log` with `reason = 'AttemptRetried'` show the retried renewals | During a burst, read `last_lease_renewal_error` and `lease_renewal_attempts` in `system.cas_disks`. Afterwards, filter `system.cas_log` on `event_type = 'MountLeaseRenew'`, not on `status != 'Ok'`, and read `cas_requests_total` with `object = 'server_root'`, `request = 'compare_and_swap'` and `outcome = 'error'`. Fix the path to the store for small conditional writes: latency, throttling or timeouts. See [the decision flow](#mount-renewal-remount-flow) |
+| Queries fail with code 210 (`NETWORK_ERROR`) right after a hard kill and a quick restart of a server | The restarted server waits until its old slot has stayed unchanged for `L + L / 20 + P / 2`, with `L` the longer of its own lease and the old slot's lease and `P` the renewal period: 47 s with default settings, so the wait ends at about 50 s, plus the start time. A longer old lease or a changing slot makes it longer, and a restart during the wait starts the count again. Startup can block before the server answers any query | Wait, and do not restart. Read `L` from `system.cas_pool_members` and check `state` in `system.cas_disks`; it returns to `Live` by itself. See [the restart wait](/antalya/cas/operations/health#restart-wait) and [lease TTL costs](/antalya/cas/configuration#mount-lease-costs) |
 | Writes slow down or stall under load, with no exception reaching the client | S3 `SlowDown`/`ServiceUnavailable`/`RequestTimeout`/`InternalError` (5xx) responses are not on the request engine's `isDefinitelyRefusedWrite` definite-failure list (only malformed-request, entity-too-large, and access-denied that no credential refresh can fix are), so they classify as ambiguous and are retried automatically. Confirm with `sum(ProfileEvents['CASRequestReissue'])` rising over `system.query_log` for the affected window (or the sum of `ProfileEvent_CASRequestReissue` over the window in `system.metric_log`, where each row is the change since the previous sample), and check `system.blob_storage_log` for `disk_name = '<cas>'` rows with a nonzero `error_code` around the same window | Nothing to configure per-request: the request engine retries the same `(key, bytes)` with capped-exponential backoff (200ms initial, capped at 5s, full jitter) while attempts keep starting inside the request's window (`cas_request_window_ms`, default 120 s, measured from the start of the request) — for one conditional write there is no separate attempts ceiling, only that window. An update that a busy table keeps refusing is decided at most 100 times, then fails with `NETWORK_ERROR` and a message containing `did not converge after 100 decisions`. A blob body upload is different: it is never resent as is after an ambiguous outcome, and each retry publishes a fresh envelope, up to 8 attempts in total; the request window bounds each `HEAD` and intent `GET`. An attempt already started can run longer: each creating request waits up to the disk's `request_timeout_ms`, and multipart part uploads keep their own retries. `CASBlobPublishAttemptFailed` counts each failed attempt that counts toward the 8, the eighth included, although no attempt follows it; a failure after the query stopped, and a failure that no retry can cure, are not counted. `CASBlobPublishGaveUp` counts uploads with at least one such failed attempt that then ended with an exception, at the attempt cap, or when a `HEAD` or intent `GET` gave up at its own request window. Meanwhile the mount-lease renewer keeps extending the fence across the disruption — this is the "blips, throttling, partial outages" case the write path is built to survive. Confirm the mount lease itself is still renewing (`system.cas_pool_members.lease_expiration_time` moving forward) — if it is, this is expected and self-resolving. If `SlowDown` responses are sustained rather than transient, check the bucket's request-rate limits against the pool's actual PUT/GET rate (see [bucket requirements](/antalya/cas/bucket-requirements)) and consider lowering `cas_blob_upload_pool_size` to reduce concurrent upload traffic; a write surfaces a client-visible `NETWORK_ERROR` when a request's window passes before the store recovers, after 8 failed blob publication attempts, or when an update has not converged after 100 decisions or 100 catalog submissions, however fast each failure was; the ordinary merge/insert backoff retries that error, it is not silently dropped |
 | A write fails with a message containing `CAS ref-log txn`, `is durable but was not acknowledged`, `outcome is unknown`, `nothing is durable` or `CLOSED by a successor's` | The phrase says whether the write can still take effect. A write blocked behind an earlier unresolved transaction (a wedged or needs-recovery lane) was never attempted, and its message names the earlier transaction's outcome with the same phrase. Errors that name no earlier transaction carry no phrase, for example an admission refusal before the write is queued (`the operation is no longer admitted`), a failed ref-table recovery, a lost mount lease, a table superseded by a self-remount, and a lane in a terminal state (`INVALID_STATE`, "terminal lane state") | Read [CAS commit errors](#cas-commit-errors) before retrying: some outcomes can duplicate on retry |
-| The bucket grows while the tables stay the same size | Check, in this order: `state` in `system.cas_gc` (`Stopped` means no garbage is collected; see [bad state B](/antalya/cas/operations/health#gc-not-running)). Then inactive parts: after a merge, the source parts stay in the bucket until `old_parts_lifetime` (default 8 minutes) has passed and the parts are removed. Their blobs become garbage only after that. Then table churn: many inserts, merges and drops produce garbage that later rounds collect | Wait for `old_parts_lifetime` and a few `GC` rounds. To measure, run `SYSTEM CAS FSCK` and read `blobs_listed_stored_bytes` (metric `CASFsckBlobsListedStoredBytes`); see [the last `fsck`](/antalya/cas/operations/monitoring#disk-metrics-fsck) |
+| The bucket grows while the tables stay the same size | Check, in this order: `state` in `system.cas_gc` (`Stopped` means no garbage is collected; see [bad state B](/antalya/cas/operations/health#gc-not-running)). Then inactive parts: after a merge or a mutation, the source parts stay in the bucket until `old_parts_lifetime` (default 8 minutes) has passed and the parts are removed. Removal runs in batches. Their blobs become garbage only after that. A full-table mutation rewrites every part, so frequent ones can hold several times the active size, depending on how much content changes; see [outdated parts](#outdated-parts-hold-bytes). Then table churn: many inserts, merges and drops produce garbage that later rounds collect | Wait for `old_parts_lifetime`, the removal batch and a few `GC` rounds. To measure, run `SYSTEM CAS FSCK` and read `blobs_listed_stored_bytes` (metric `CASFsckBlobsListedStoredBytes`); see [the last `fsck`](/antalya/cas/operations/monitoring#pool-statistics-fsck). If `GC` is stopped, the `CASPoolBlobsCondemned` numbers are frozen: see [check 5](/antalya/cas/operations/health#check-garbage) |
+| `GC` rounds get longer and `system.cas_pool_members` lists many members named like replicas that left; `CasMountsFencedByGC` fires for servers that are not yours | Every mount slot of the pool costs `GC` one `GET` per round, `Terminated` and `Fenced` slots included. Each throw-away or renamed replica leaves a slot behind | See [many departed members](#many-departed-members) |
+| `namespaces_removing` grows while `namespaces_removing_oldest_age_rounds` stays at 1 to 3 | The backlog is about the tables dropped during the last two rounds, so it grows with the drop rate and with the round length. The age stays small as long as every round erases what the previous one sealed | See [the backlog grows](#dropped-tables-growing). Rule: `CasNamespaceBacklogGrowing` |
+| An `INSERT` fails with `TOO_MANY_PARTS` (code 252), or `INSERT` is slow while `DelayedInserts` rises | A limit on parts was reached, and the message names it. The most common one: a partition has more active parts than `parts_to_delay_insert` or `parts_to_throw_insert` allow, because many very small `INSERT`s make one part and one manifest each | See [too many parts](#inserts-too-many-parts). Rule: `CasInsertsRejected` |
 | The log shows `Source ... did not prove it still holds the manifest it offered for part ... by relink; the relink is abandoned and the fetch will be retried later` (`NO_REPLICA_HAS_PART`) | A replica tried to fetch a part by relink and the source could not confirm it still holds the manifest, or the confirm did not arrive. It is an ordinary outcome, logged at information level, not a fault | Nothing: the fetch queue retries it later. If it does not stop, read the `CASRelinkConfirmRefused*` events on the source server named in the message (`Source <host> ...`): the one that rises names the cause. If none rises, the source did not answer: check that server and the network |
 | `GC` never seems to reclaim space after tables are dropped | `SELECT * FROM system.cas_gc_log WHERE event_type='RoundFinish' ORDER BY event_time DESC LIMIT 5` — check `status`; also `SELECT is_leader FROM system.cas_gc` on this node | If `status` is not `Ok` or `TooFewChanges`, see [reading GC health](/antalya/cas/operations/monitoring#gc-health); if this node is not the leader (`is_leader = 0`), it does not reclaim for this disk unless a manual run acquires a free lease — check the peer holding leadership. A manual run cannot take a lease that another server holds. Reclamation also needs later rounds by design: an intent in one round, the body delete in a later one — a single manual `SYSTEM CAS GC RUN` will not finish it |
 | A dangling-access exception or `CORRUPTED_DATA` on read | Run `clickhouse-disks -C <inspection config> --disk <disk> --query 'cas-fsck --detail'` and check `blobs_missing` and `manifests_missing_or_mismatched` specifically — they are the classes that mean data loss, distinct from `blobs_unreferenced` and `blobs_awaiting_fold`. Those two are common classes of blobs that `GC` usually reclaims later. They do not add up to all unreferenced blobs, and they promise no reclamation | A nonzero `blobs_missing` or `manifests_missing_or_mismatched` count (`status = Failed`, `first_failure_reason = BlobMissing` or `ManifestMissingOrMismatched`) is a real incident: collect the `--detail` output (see [what to collect before filing a bug](/antalya/cas/operations/debugging#filing-a-bug)) before taking any destructive action |
@@ -57,6 +61,176 @@ tools.
 | Stale-looking part metadata after an out-of-band change to the pool | The part-folder view cache may be serving a retained (not re-validated) view | Set the disk-level `cas_part_folder_cache_bytes = 0` to disable view retention and `cas_manifest_decode_cache_bytes = 0` to make every manifest read fetch the body, then run `fsck`; both are diagnostic kill switches, not steady-state settings |
 | A wide merge (many thousands of columns) fails with a port-exhaustion error from the network layer | Each column in a wide part can cost a separate object-store operation in one merge, and a very wide part can issue on the order of the column count in requests, exhausting local ephemeral TCP ports under load | Reduce concurrent merge parallelism on that table, or increase the host's ephemeral port range; this is a general high-fan-out-merge limit, not specific to content addressing |
 
+## Dropped tables waiting for cleanup {#dropped-tables-waiting}
+
+A dropped table stays in state `Removing` until GC dismantles it. Ask for the count and the age:
+
+```sql
+SELECT disk_name, statistics_time, namespaces_removing, namespaces_stuck_removing, namespaces_removing_oldest_age_rounds
+FROM system.cas_gc;
+```
+
+- `namespaces_removing` is how many dropped tables wait.
+- `namespaces_removing_oldest_age_rounds` is how many GC rounds the oldest one has waited. It is in rounds, not seconds.
+- `namespaces_stuck_removing` is how many of them wait for 10 rounds (a built-in value, not a setting) or more and have no cleanup evidence yet. The GC leader logs `CAS GC namespace removal is stuck` for each, starting one planning pass after the count includes it.
+- A value is `NULL` when it is unknown: no statistics yet, no namespace in `Removing`, or a drop whose round is unknown.
+- `namespaces_stuck_removing` above 0 with a `NULL` age is possible. A table dropped before the first GC round existed has no drop round, so its age is unknown, but it is still counted as stuck.
+
+The values are those of the last GC round that wrote statistics. They freeze while GC is stopped on every server, so an age that does not grow can mean a stopped GC. Check `state` in `system.cas_gc` first.
+
+Prometheus: `ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_<disk>`, `..._CASPoolNamespacesStuckRemoving_<disk>` and `..._CASPoolNamespacesRemovingOldestAgeRounds_<disk>`. For a row that stays `Removing`, see the stuck removal row in the table above.
+
+### The backlog grows while the age stays small {#dropped-tables-growing}
+
+`namespaces_removing` rises (tile `Drops`, rule `CasNamespaceBacklogGrowing`) while `namespaces_removing_oldest_age_rounds` stays at 1 to 3.
+
+GC erases the catalog row of a dropped table in the round after the one that sealed its cleanup evidence: see [what `GC` does with a `Removing` namespace](/antalya/cas/architecture/namespaces#gc-and-removal). When every round erases what the previous one sealed, the count is about the number of tables dropped during two rounds. It grows with the drop rate and with the round length, and the age does not move. A round is the round length plus `cas_gc_interval_sec`, so an age of 2 can be minutes.
+
+**Will it catch up?** Compare three figures.
+
+Round length and tables erased between good rounds. GC erases finished removals at the start of every attempt, before it decides to fold, so a deferred (`TooFewChanges`) or failed attempt can erase rows too. The query sums `removing_rows_erased` over every `ReconcileNamespaceCatalog` row up to each good folding round, and leaves out `SYSTEM CAS GC REBUILD` rounds, whose length is not that of an ordinary round. The leader writes these rows and the leader can move: on a cluster read `clusterAllReplicas('<cluster>', system.cas_gc_log)` instead of `system.cas_gc_log`.
+
+```sql
+SELECT r.finished AS finished,
+       r.gc_round_number AS gc_round_number,
+       r.round_s AS round_s,
+       sum(e.erased) AS tables_erased
+FROM
+(
+    SELECT disk_name, event_time_microseconds AS t, phase_metrics['removing_rows_erased'] AS erased
+    FROM system.cas_gc_log
+    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
+      AND event_type = 'PhaseFinish' AND phase = 'ReconcileNamespaceCatalog'
+) AS e
+ASOF JOIN
+(
+    SELECT disk_name, event_time_microseconds AS finished, gc_round_number, round(duration_microseconds / 1e6, 1) AS round_s
+    FROM system.cas_gc_log
+    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
+      AND event_type = 'RoundFinish' AND status = 'Ok' AND trigger != 'Rebuild'
+) AS r
+ON e.disk_name = r.disk_name AND e.t <= r.finished
+GROUP BY finished, gc_round_number, round_s
+ORDER BY finished DESC
+LIMIT 20;
+```
+
+Tables dropped per minute, an estimate. Run it on every server that receives drops. Each replica's table is its own namespace, so a drop on every replica counts once per replica. The query also counts tables on other disks, and misses the other operations that remove a namespace:
+
+```sql
+SELECT toStartOfMinute(event_time) AS minute, count() AS drops
+FROM system.query_log
+WHERE type = 'QueryFinish' AND query ILIKE 'DROP TABLE%' AND event_time > now() - INTERVAL 2 HOUR
+GROUP BY minute
+ORDER BY minute;
+```
+
+Drops per round is drops per minute times the minutes between two good rounds: the difference of `finished` between consecutive rows. It includes `cas_gc_interval_sec` and any deferred attempts between them, not `round_s` alone. Read the two together:
+
+- `tables_erased` is close to the drops of the previous round: GC keeps up. The backlog is bounded, follows the round length, and falls to 0 about two rounds after the last drop. To shrink it, shorten the rounds: the panel `Phase time and object-store requests over the range` on the SQL GC dashboard shows which phase grew.
+- `tables_erased` is lower than the drops of a round, round after round: the backlog grows until the drops slow down.
+- `tables_erased` stays 0 for several rounds while the count grows: check `state` in `system.cas_gc` (`CasGcStopped`) and `namespaces_stuck_removing`, then the stuck removal row of the table above.
+
+## Many departed pool members {#many-departed-members}
+
+**What you see:** `GC` rounds get longer without more data, the `CheckMountLeases` phase grows, and `system.cas_pool_members` lists many members that are not your servers now, such as replicas named after pods that no longer exist. `CasMountsFencedByGC` fires each time `GC` fences one of them.
+
+**How to see it.** Count the slots by state. Prometheus cannot: it shows `Live` and `Fenced` only, and a `Terminated` member appears in neither.
+
+```sql
+SELECT disk_name, state, count() AS members
+FROM system.cas_pool_members
+GROUP BY disk_name, state
+ORDER BY disk_name, state;
+```
+
+The SQL overview dashboard has this as `Pool members by state`. To see what the members cost, read the phase time of `CheckMountLeases` and the slots it classified:
+
+```sql
+SELECT toStartOfHour(event_time) AS hour,
+       round(avg(duration_microseconds) / 1e6, 2) AS check_mount_leases_s,
+       round(avg(phase_metrics['mounts_live'])) AS live,
+       round(avg(phase_metrics['mounts_released'])) AS released,
+       round(avg(phase_metrics['mounts_already_fenced'])) AS already_fenced
+FROM system.cas_gc_log
+WHERE event_type = 'PhaseFinish' AND phase = 'CheckMountLeases' AND event_time > now() - INTERVAL 1 DAY
+GROUP BY hour
+ORDER BY hour;
+```
+
+**Why `GC` slows.** Each round reads every slot of the pool: one `GET` per slot, one after another, for `Terminated` and `Fenced` slots too. The phase takes roughly the number of slots times the latency of one `GET`.
+
+**What to do.** Stop adding members. A `cas_server_root_id` macro that changes with every new pod or host adds one slot each time. Use an identity that survives the restart and keep the `uuid` file on a persistent volume, so a restarted server reclaims its own slot.
+
+`SYSTEM CAS DROP POOL MEMBER` does not make the rounds shorter: a retired member keeps its mount slot, and `GC` still reads it every round. The command retires a member for good and discards its data, the tables it owned included. Use it only for that, after the checks in [bad state C](/antalya/cas/operations/health#member-gone).
+
+## `INSERT` fails with `TOO_MANY_PARTS` or is delayed {#inserts-too-many-parts}
+
+**What you see:** clients get code 252 (`TOO_MANY_PARTS`). The event `RejectedInserts` rises; it counts every rejection of every MergeTree table on the server. The panels `Delayed and rejected INSERTs per second` and `Most parts in one partition` show it. The rule is `CasInsertsRejected`.
+
+**How to check.** First read the message: it names the limit.
+
+```sql
+SELECT event_time, query_id, exception
+FROM system.query_log
+WHERE exception_code = 252 AND event_time > now() - INTERVAL 1 HOUR
+ORDER BY event_time DESC
+LIMIT 10;
+```
+
+| Message starts with | Limit |
+|---|---|
+| `Too many parts (N with average size of ...) in table` | Active parts in the largest partition of the table: `parts_to_throw_insert`. `DelayedInserts` (from `parts_to_delay_insert`) can rise first, but a fast burst can be rejected without a delay. Neither applies while the average part size of that partition is above a nonzero `max_avg_part_size_for_too_many_parts`; zero disables that exemption |
+| `Too many parts (N) in all partitions in total` | `max_parts_in_total` |
+| `Too many inactive parts` | `inactive_parts_to_throw_insert`: outdated parts are not removed fast enough |
+| `Too many dead blobs in queue` | Blobs waiting for cleanup on the disks of the table |
+| `Too many partitions for single INSERT block` | `max_partitions_per_insert_block`: one block spans too many partitions |
+
+For the active-parts limit, find the partitions with the most parts. The limit counts the largest partition of the table, whichever partition the `INSERT` writes to:
+
+```sql
+SELECT database, table, partition, count() AS parts, round(avg(rows)) AS avg_rows, round(avg(bytes_on_disk)) AS avg_bytes
+FROM system.parts
+WHERE active
+GROUP BY database, table, partition
+ORDER BY parts DESC
+LIMIT 10;
+```
+
+The limits are the table settings `parts_to_delay_insert` and `parts_to_throw_insert`. A non-zero query or profile setting of the same name overrides them. Read the table values from the table: `system.tables.engine_full` or `SHOW CREATE TABLE`. `system.merge_tree_settings` shows the server default, not the table value.
+
+**Why it hits a `CAS` disk.** Every `INSERT` block makes one part per partition it touches (none if `optimize_on_insert` leaves the block empty), and every part has a manifest in the bucket. Small files are stored inside it. Each part also adds ref-log records that a `GC` round folds. With many tiny `INSERT`s the parts, manifests, inline files and ref-log objects grow, merges fall behind, and `GC` work grows with them. See the panels `Manifests: count and mean size`, `Inline stock: bytes and files`, `Ref-log objects` and `Length of last good round (leader)` on the GC dashboard.
+
+**What to do.**
+
+- Make fewer, larger `INSERT`s: batch on the client, or use `async_insert`.
+- Cut the object count of a small part: see [one object per small part](/antalya/cas/tuning#one-object-per-part).
+- Raising `parts_to_throw_insert` only moves the failure later while merges stay behind.
+- A pool with hot data and a high change rate is a poor fit: see the table in the [overview](/antalya/cas).
+
+## Stored bytes stay high after merges or mutations {#outdated-parts-hold-bytes}
+
+**What you see:** `Live data` and the bucket stay several times the active size of the tables for minutes after a merge or a mutation, then drop in steps.
+
+**Why.** The figure counts everything a manifest references, including outdated parts that are not removed yet. A merge or a mutation leaves its source parts until `old_parts_lifetime` (default 8 minutes) has passed, and the server removes them in batches. Their blobs become garbage after that, and a `GC` round reclaims them later. A mutation that rewrites the whole table, run often, can keep another copy referenced each time; files whose content does not change reuse their blobs and add no bytes.
+
+**How to check.** Bytes held by outdated parts, per table. These are logical part sizes, not stored bytes: a blob shared between parts or tables is stored once, and part sizes leave out blob headers. Use them to find the tables, not to compute the bucket size.
+
+```sql
+SELECT database, table,
+       sumIf(bytes_on_disk, active) AS active_bytes,
+       sumIf(bytes_on_disk, NOT active) AS outdated_bytes,
+       minIf(remove_time, NOT active) AS oldest_outdated_since
+FROM system.parts
+GROUP BY database, table
+ORDER BY outdated_bytes DESC
+LIMIT 10;
+```
+
+Mutations still running: `SELECT database, table, mutation_id, command, parts_to_do FROM system.mutations WHERE NOT is_done`.
+
+**What to do.** Wait for `old_parts_lifetime` plus one removal batch and a few `GC` rounds, then measure with `SYSTEM CAS FSCK`. Run full-table mutations less often. Do not read the figure as a leak before that.
+
 ## Messages that look like errors but are normal {#normal-noise}
 
 A healthy pool shows the lines below in `system.errors`, `system.cas_log` and the server log. Check the last column before you act.
@@ -66,7 +240,7 @@ A healthy pool shows the lines below in `system.errors`, `system.cas_log` and th
 | `system.errors`: `NO_REPLICA_HAS_PART`, `last_error_message` = `Source <host> did not prove it still holds the manifest it offered for part <part> by relink; the relink is abandoned and the fetch will be retried later`. Same text in the log at `Information` level | A replica tried to fetch a part by relink, and the source could not confirm it. The queue retries the fetch later. The row for this case in the table above has the details | The same part keeps failing and never arrives, or `CASRelinkConfirmRefused*` rises on the source on every try |
 | `system.cas_log`: `event_type = 'BuildAbort'`, `status = 'Ok'`, empty `reason`, `thread_name = 'Fetch'`, at the same second as the line above | The part write that the abandoned fetch had started ended without publishing. `reason = 'NamespaceRemoved'` means the table was dropped meanwhile | `status` other than `Ok`. Or `BuildAbort` rows from `INSERT` threads that do not stop, while the same inserts fail for the client |
 | Log, `Warning`, line starting `CAS gc:`: `slow or failed blob delete requests lowered the request ceiling` | A blob delete request was slow or failed with a retryable error, so `GC` sends smaller requests for a while. See [delete requests](/antalya/cas/configuration#gc-blob-delete-request-size) | `phase_metrics['delete_blob_keys_per_chunk']` in `system.cas_gc_log`, on `PhaseFinish` rows of the `DeleteScheduledBlobs` phase with `phase_metrics['delete_chunks'] > 0` (idle rounds publish `0`), stays at `1` or far below `cas_gc_blob_delete_initial_chunk_keys` round after round, or `blob_delete_failures` in `system.cas_gc_log` is above `0` |
-| `last_error_message` of an S3 error ends with `This error is expected for S3 disk.` | The pool asked for a key that may be absent: an `If-Match` write of a deleted key, or a read of a key that is not there yet. The store's `404` is an answer, not a fault | The error is `404` and the message ends with `This error happened for S3 disk.`: a key the pool needs is missing |
+| `last_error_message` of an S3 error ends with `This error is expected for S3 disk.` | The pool asked for a key that may be absent: an `If-Match` write of a deleted key, or a read of a key that is not there yet. The store's `404` is an answer, not a fault | The operation and the S3 error kind before the suffix are not a missing key or a failed precondition that the pool asked about. Inside a delete or a multipart upload the suffix marks the whole call, so a timeout, a `5xx` or `NoSuchBucket` there carries it too and is a real store failure. Also when the error is `404` and the message ends with `This error happened for S3 disk.`: read the error kind. `NoSuchKey` means a key the pool needs is missing. `NoSuchBucket` means a wrong bucket or endpoint. A `404` without an error document, such as the answer to a `HEAD`, does not say which: check the operation and the store logs. A declared missing key covers only a `404` whose parsed code is `NoSuchKey` |
 
 ## CAS commit errors and retries {#cas-commit-errors}
 

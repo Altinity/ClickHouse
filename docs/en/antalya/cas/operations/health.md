@@ -72,6 +72,15 @@ Healthy:
 - `Terminated` is a server that stopped cleanly. Check that you expect it to be stopped.
 - `Retired` is a `server_root_id` that was removed from the pool. A `is_retirement_verified` of `1` means the removal is complete. A `0` means it is not. See [bad state C](#member-gone).
 
+Prometheus: `ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas` counts the live members. Read it with these limits:
+
+- It is only as fresh as the newest GC statistics.
+- A dead server still counts as live until GC has observed it long enough.
+- The value freezes while GC is stopped.
+- The rule `CasPoolMemberMissing` reads it from the server with the newest statistics generation. The pool does not store how many members to expect: the rule has the number written in.
+
+The query above lists the bucket and is the live view.
+
 `Expired` means the wall time is strictly past the lease expiry plus half of the observer's `cas_mount_lease_ttl_ms`. The server may be dead or only slow. `Fenced` means the lease was durably revoked, by `GC` or by the server itself. It does not prove that the process is dead.
 
 ## Check 3. One server leads GC, compared across the pool {#check-gc-leader}
@@ -125,24 +134,33 @@ Prometheus: the events `ClickHouseProfileEvents_CASGCRoundsFailed` and `ClickHou
 ## Check 5. Garbage does not pile up, on the leader {#check-garbage}
 
 ```sql
-SELECT event_time, blobs_pending_delete
-FROM system.cas_gc_log
-WHERE disk_name = 'cas' AND event_type = 'RoundFinish' AND gc_generation IS NOT NULL
-ORDER BY event_time_microseconds DESC
-LIMIT 5;
+SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_stored_bytes, blobs_condemned_oldest_age_rounds,
+       blobs_condemned_stored_bytes / nullIf(blobs_condemned_stored_bytes + blobs_referenced_payload_bytes + blobs_referenced * 256, 0) AS garbage_share
+FROM system.cas_gc;
 ```
+
+Read `statistics_time` first. The other columns are as of that time.
+
+`garbage_share` is the condemned bytes over the condemned bytes plus the stored bytes of the referenced blobs, with a blob header of 256 bytes (`blob_header_len`). It is approximate, and a lower bound: blobs that no part references but GC has not condemned yet are not counted. It is `NULL` while the blob sums are unknown, for example after an upgrade: see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). Run `SYSTEM CAS GC REBUILD FORCE` there, after the candidates are drained. The dashboards show the share as `Garbage %`; see [size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup).
 
 Healthy:
 
-- Rounds succeed (check 4).
-- `blobs_pending_delete` does not keep growing over rounds. A growing value means `GC` does not keep up with reclaim.
+- Rounds succeed (check 4). A quiet pool does not publish new statistics on every round, so an old `statistics_time` alone is not a failure.
+- `blobs_condemned_oldest_age_rounds` is `NULL` or small, and it does not keep growing.
 
-Prometheus: `ClickHouseAsyncMetrics_CASGCPendingReclaim_cas`: blobs condemned minus blobs whose delete the store answered (removed, absent or replaced), in the `GC` rounds this server led since it started. It is not a pool-wide count.
+A `NULL` age means that no candidate waits, or that the statistics are not available. Other blobs can still wait for a delete.
+
+`blobs_condemned` also counts rows whose body GC already deleted and whose deletion intent waits for the next fold; `blobs_condemned_stored_bytes` does not. A count with `0` bytes means the bodies are gone, so "N blobs, 0 bytes" is normal. Such rows can stay for more than one round, for example while deletion is suppressed.
+
+Prometheus: `ClickHouseAsyncMetrics_CASPoolBlobsCondemned_cas`, `..._CASPoolBlobsCondemnedStoredBytes_cas`, `..._CASPoolBlobsCondemnedOldestAgeRounds_cas` and `..._CASPoolStatisticsAgeSeconds_cas`. A value that is unknown has no metric, so it is never reported as `0`. This is a different case from frozen statistics, below.
+
+While `GC` is stopped on every server, no round writes new statistics. `blobs_condemned` and the `CASPoolBlobsCondemned` metrics then keep their last values (often `0`) and `CASPoolStatisticsAgeSeconds` keeps growing, while garbage piles up in the bucket. Use `SYSTEM CAS FSCK` to measure it.
 
 Warnings:
 
 - The `GC` leader writes these numbers. When `GC` stops, they stop changing. They can show `0` while garbage grows.
-- For an estimate of the garbage, run `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`. The default client format prints one row without column names. Run it twice under a quiet workload. Use the result only if the scan was complete and successful. The estimate is `blobs_listed_stored_bytes` minus `blobs_reachable_stored_bytes`. Blobs of work in flight are included, so it is not a guaranteed saving, and `GC` is not promised to reclaim all of it. The command lists the whole pool and reads the manifest of every committed part, so run it rarely on a big pool, and not during an incident (see [how long it runs](/antalya/cas/operations/debugging#fsck-duration)). For the meaning of the counters, see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
+- Servers can show different numbers for a short time. Each server shows the last `GC` result it has read.
+- `SYSTEM CAS FSCK` measures the bucket, which the statistics cannot. For an estimate of the garbage in the bucket, run `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`. The default client format prints one row without column names. Run it twice under a quiet workload. Use the result only if the scan was complete and successful. The estimate is `blobs_listed_stored_bytes` minus `blobs_reachable_stored_bytes`. Blobs of work in flight are included, so it is not a guaranteed saving, and `GC` is not promised to reclaim all of it. The command lists the whole pool and reads the manifest of every committed part, so run it rarely on a big pool, and not during an incident (see [how long it runs](/antalya/cas/operations/debugging#fsck-duration)). For the meaning of the counters, see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
 
 ## Bad state A. Writes are paused {#writes-paused}
 
@@ -208,9 +226,9 @@ The full table of messages, and what a retry does in each case, is in [troublesh
 - `system.cas_gc`: `state` = `Stopped`, or no server has `is_leader` = `1`.
 - Prometheus: `CASGCIsStopped_cas` = `1` on a stopped server. `CASGCIsLeader_cas` sums to `0` over the pool.
 - `last_success_time` gets older. `CASGCLastSuccessAgeSeconds_cas` grows or is absent.
-- The numbers of check 5 do not change. Space in the bucket keeps growing.
+- The pool numbers of check 5 do not change. Space in the bucket keeps growing.
 
-**Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool is forgotten or unusable, or the disk has no `GC` scheduler.
+**Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool was replaced, lost its identity or is being forgotten, or the disk has no `GC` scheduler.
 
 To see since when `GC` is stopped, read `gc_stopped_since` in `system.cas_gc` or the gauge `CASGCStoppedSeconds_cas`. To see who ran `SYSTEM CAS GC STOP`, search `system.query_log` on that server.
 
@@ -247,7 +265,7 @@ A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop. A manual r
 **The server will come back.** Start it.
 
 - After a restart, `system.cas_log` has a new `MountClaim` row with a higher `writer_epoch`; `old_writer_epoch` is the earlier one. The `reason` is `HolderShutDown` after a clean shutdown, and another one after a hard kill, such as `HolderObservedDead` or `HolderFenced`.
-- After a hard kill and a quick restart, the server watches its old slot unchanged for 47 s with default settings (40 s lease + 2 s + 5 s poll step), sampling every 5 s: about 50 s plus the start time. It waits longer if the old lease was longer or the slot keeps changing. Queries can fail with code 210 meanwhile.
+- After a hard kill and a quick restart, the server waits until its old slot has stayed unchanged for `L + L / 20 + P / 2`: 47 s with default settings, so the wait ends at about 50 s, plus the start time. Queries can fail with code 210 meanwhile. Read the formula, how to find `L` and what a restart does to the wait in [the restart wait](#restart-wait).
 - A server that was down for a long time can still wait. With no other server to fence its old slot, it must first observe the slot unchanged.
 
 **The server is gone for good.** Remove it from the pool only after these checks:
@@ -275,11 +293,44 @@ SYSTEM CAS DROP POOL MEMBER 'replica-2' FROM DISK 'cas';
 
 If a server ran under that id after the tombstone time, stop and investigate. A rerun deletes what that server wrote. The full rule and the repair steps are in [removing a pool member](/antalya/cas/operations/migration#rejoin-rerun-rule).
 
+### Restart wait after a hard kill {#restart-wait}
+
+A server that died without releasing its mount waits at its next start until its old slot has stayed unchanged for a fixed time. Until then the disk is not mounted: `INSERT` and `SELECT` on `CAS` tables fail with code 210, and the server may not answer scrapes yet.
+
+**Formula.** The slot must stay unchanged for `L + L / 20 + P / 2`, counted from the first read of the slot by this process. The wait ends at the next sample after that, up to `P / 2` later.
+
+- `L` is the longer of this server's `cas_mount_lease_ttl_ms` and the lease the old slot declared.
+- `P` is `cas_mount_renew_period_ms`. The server samples the old slot every `P / 2`.
+- Defaults: `L` = 40 s and `P` = 10 s give 40 + 2 + 5 = 47 s, so the wait ends at about 50 s, plus the start time. A 600 s lease gives 600 + 30 + 5 = 635 s, plus the start time.
+
+**Find `L`.** Ask a surviving server for the slot of the dead one. The lease length is the expiration minus the last stamp of the writer:
+
+```sql
+SELECT server_root_id, state, lease_renewal_time, lease_expiration_time,
+       dateDiff('millisecond', lease_renewal_time, lease_expiration_time) AS lease_ms
+FROM system.cas_pool_members
+WHERE disk_name = 'cas' AND server_root_id = 'replica-2';
+```
+
+The `GC` leader logs a warning with `declares a lease of <N> ms` when the lease of a slot differs from its own `cas_mount_lease_ttl_ms`, so the log is a second source for `L`. Observers wait for the longer of the two.
+
+**What you see while it waits.**
+
+- The server log of the restarting server has `Attempting to mount content-addressed server root <id> after node change or hard restart; waiting ~<N> ms`. `N` is the computed wait.
+- After the server answers, `system.cas_log` has a `MountClaim` row with `status = 'Deferred'` and `reason = 'HolderMaybeAlive'`. It means the old slot is held by an incarnation that is not proven dead, so the server keeps waiting. It is not an error.
+- The claim that ends the wait has `status = 'Ok'` and a `reason` such as `HolderObservedDead` (the slot stayed unchanged) or `HolderFenced` (a `GC` round fenced it first, which ends the wait at the next sample).
+
+**What resets the wait.**
+
+- The count lives in the starting process. Restarting the server during the wait starts it again from zero. Wait it out.
+- A change of the old slot, for example its holder renewing it, also starts the count again. Three changes are tolerated; at the fourth the start stops waiting and reports a live holder.
+- `cas_unsafe_remount_no_delay` skips the wait for a slot that carries this server's own `server_uuid`. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
+
 ## Bad state D. The store answers 429 or 503 {#store-throttling}
 
 **What you see:**
 
-- Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status. The event `CASRequestReissue` rises too: the request engine retries.
+- Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status, and no other server counter, metric or table column splits them today. The store's access log does. The event `CASRequestReissue` can rise too, when the CAS request engine retries; a throttled answer that the S3 client retries by itself does not reach it.
 - These events count every S3 request of the server, not only CAS. If they rise while `CASRequestReissue` does not, look for other S3 users, for example in `system.query_log`.
 - Timeouts, 500 answers and `RequestTimeout` are not counted as throttling. They show in `CASRequestReissue` and in `S3ReadRequestsErrors` and `S3WriteRequestsErrors`.
 - Dashboard: the panel "Throttling (429 and 503) per second" in `cas-prom-overview` (operator metric names), or "Throttling and object-store errors per second" in `cas-sql-overview`.
@@ -287,7 +338,7 @@ If a server ran under that id after the tombstone time, stop and investigate. A 
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, when lease renewals fail.
 - Writes slow down. See [troubleshooting](/antalya/cas/operations/troubleshooting) for the full symptom.
 
-**`system.cas_log` does not show it.** The table records decisions, not individual store retries. The exception is the mount lease renewal: a renewal that needed a retry is a `MountLeaseRenew` row with `status = 'Ok'`, `reason = 'AttemptRetried'` and `attempts` above `1`. A renewal settled by a read-back is the same row with `reason = 'OutcomeReadBack'`; its `attempts` can be `1`. Any other request that succeeded after retries is an ordinary `Ok` row.
+**`system.cas_log` does not show it.** The table records decisions, not individual store retries. Two exceptions: a mount lease renewal that needed a retry is a `MountLeaseRenew` row with `status = 'Ok'`, `reason = 'AttemptRetried'` and `attempts` above `1`, and a blob `HEAD` before a write that needed more than one attempt is a `BlobProbe` row with the same reason. A renewal settled by a read-back is the same row with `reason = 'OutcomeReadBack'`; its `attempts` can be `1`. Any other request that succeeded after retries is an ordinary `Ok` row.
 
 **Is it over?** Take the rate of the two throttling events over the last minute, for example `rate(ClickHouseProfileEvents_S3ReadRequestsThrottling[1m])`. It is `0` when no answer was throttled. The counters themselves never go down, so a total says nothing about now.
 

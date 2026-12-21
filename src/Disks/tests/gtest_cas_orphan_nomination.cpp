@@ -4,6 +4,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcStatistics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_test_helpers.h"
 
@@ -24,6 +26,8 @@ using namespace DB::Cas::tests;
 
 namespace
 {
+/// Blob sizes of the candidate manifest's entries are `kBlobSizeBase + entry index`.
+constexpr uint64_t kBlobSizeBase = 4000;
 
 constexpr uint64_t kCandidateEpoch = 1;
 constexpr uint64_t kCandidateBuild = 5;
@@ -162,16 +166,18 @@ ReadyFixture makeReadyFixture()
         f.blobs.push_back(blob);
         writeBlobBody(*f.backend, f.store->layout(), digest);
         const String path = "blob-" + std::to_string(i);
-        entries.push_back(blobEntryFor(path, digest));
+        entries.push_back(blobEntryFor(path, digest, kBlobSizeBase + i));
         seeded_edges.push_back(BlobDelta{
             .ref = blob,
             .source_id = sourceEdgeId(f.candidate, path),
-            .remove = false});
+            .remove = false,
+            .size = kBlobSizeBase + i});
         if (i < 4)
             seeded_edges.push_back(BlobDelta{
                 .ref = blob,
                 .source_id = UInt128(0x9000 + i),
-                .remove = false});
+                .remove = false,
+                .size = kBlobSizeBase + i});
     }
     writeManifestRaw(*f.backend, f.store->layout(), f.ns, f.candidate.ref, entries);
 
@@ -193,6 +199,21 @@ ReadyFixture makeReadyFixture()
         seed_op, f.store->layout(), seal.blob_target_runs, foldParent(state.round), new_generation, new_attempt, /*shard=*/0,
         std::move(seeded_edges),
         {.current_round = state.round, .condemn_round = state.round + 1, .out_retired = &retired}));
+    /// The seeded edges belong to the sums too: 6 blobs, 10 references, every size `kBlobSizeBase + i`.
+    if (isBlobSumsKnown(seal.payload_sums))
+    {
+        uint64_t distinct_bytes = 0;
+        uint64_t reference_bytes = 0;
+        for (uint64_t i = 0; i < 6; ++i)
+        {
+            distinct_bytes += kBlobSizeBase + i;
+            reference_bytes += (kBlobSizeBase + i) * (i < 4 ? 2 : 1);
+        }
+        *seal.payload_sums.blobs_referenced += 6;
+        *seal.payload_sums.blob_references += 10;
+        *seal.payload_sums.blobs_referenced_payload_bytes += distinct_bytes;
+        *seal.payload_sums.blob_references_payload_bytes += reference_bytes;
+    }
     seal.parent_generation = state.snap_generation;
     seal.generation = new_generation;
     seal.blob_target_runs = std::move(runs);
@@ -237,6 +258,59 @@ TEST(CASOrphanNomination, RetiresExactManifestSourcesBeforeDelete)
 
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedRemoveDeltas] - unmatched_before, 0u)
         << "the orphan source retirements are exact removes against a present edge, never an unmatched one";
+}
+
+/// The sweep retires edges the adopted run holds: the manifest figures of the pool cannot be kept exact across that,
+/// the blob figures can.
+TEST(CASGCPoolStatistics, MatchedRetirementMakesManifestFiguresNull)
+{
+    ReadyFixture f = makeReadyFixture();
+    const auto adopted_sums = [&]
+    {
+        CasOperation op = f.store->openRequests().admit();
+        const GcState state = decodeGcState(op.read(f.store->layout().gcStateKey(), Retry::standard())->bytes);
+        return decodeFoldSeal(op.read(f.store->layout().foldSealKey(state.snap_generation, state.snap_attempt), Retry::standard())->bytes)
+            .payload_sums;
+    };
+    const PoolPayloadSums seeded = adopted_sums();
+    ASSERT_TRUE(isBlobSumsKnown(seeded)) << "the earlier rounds of the fixture keep the figures known";
+
+    std::map<String, std::map<String, UInt64>> rows;
+    f.gc->setPhaseSink([&](const GcPhaseRecord & record) { rows[record.phase] = record.metrics; });
+    ScopedLogCapture capture("CasGc", "warning");
+    ASSERT_TRUE(runRegularRoundReclaiming(*f.gc).acquired_lease);
+
+    const PoolPayloadSums sums = adopted_sums();
+    /// All six sources go; blobs 4 and 5 had no other source and leave the pool.
+    uint64_t retired_reference_bytes = 0;
+    for (uint64_t i = 0; i < 6; ++i)
+        retired_reference_bytes += kBlobSizeBase + i;
+    const uint64_t left_pool_bytes = (kBlobSizeBase + 4) + (kBlobSizeBase + 5);
+    EXPECT_EQ(sums.blobs_referenced, *seeded.blobs_referenced - 2);
+    EXPECT_EQ(sums.blob_references, *seeded.blob_references - 6);
+    EXPECT_EQ(sums.blobs_referenced_payload_bytes, *seeded.blobs_referenced_payload_bytes - left_pool_bytes);
+    EXPECT_EQ(sums.blob_references_payload_bytes, *seeded.blob_references_payload_bytes - retired_reference_bytes);
+    EXPECT_EQ(sums.manifests_owned, std::nullopt);
+    EXPECT_EQ(sums.manifests_owned_stored_bytes, std::nullopt);
+    EXPECT_EQ(sums.inline_files, std::nullopt);
+    EXPECT_EQ(sums.inline_payload_bytes, std::nullopt);
+    EXPECT_EQ(rows.at(String(gcPhaseName(GcPhase::ReduceBlobReferences))).at(GcKey::retirements_matched), 6u);
+    EXPECT_EQ(rows.at(String(gcPhaseName(GcPhase::WritePoolStatistics))).at(GcKey::is_manifest_sums_known), 0u);
+    EXPECT_EQ(rows.at(String(gcPhaseName(GcPhase::WritePoolStatistics))).at(GcKey::is_blob_sums_known), 1u);
+    EXPECT_EQ(capture.count("`matched_retirement`"), 1u) << capture.captured();
+}
+
+TEST(CASOrphanNomination, RetirementCarriesTheBlobSizeOfItsEntry)
+{
+    ReadyFixture f = makeReadyFixture();
+    const ManifestSweepResult result = planManifestCursorPage(
+        *f.store, "", /*list_budget=*/100, /*nomination_budget=*/100, /*catalog_recovery_authoritative=*/true, nullptr);
+
+    ASSERT_EQ(result.nominations.size(), 1u);
+    const auto & retirements = result.nominations[0].source_retirements;
+    ASSERT_EQ(retirements.size(), 6u);
+    for (size_t i = 0; i < retirements.size(); ++i)
+        EXPECT_EQ(retirements[i].size, kBlobSizeBase + i) << i;
 }
 
 /// A page reads the body of a candidate only. Five live manifests share the namespace with the one

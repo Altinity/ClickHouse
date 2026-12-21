@@ -164,7 +164,7 @@ for i in 1 2 3; do
 done
 echo "cycle_leaks_after_sync_drop ${CYCLE_LEAK_COUNT}"
 
-# ---- (5) drive manual GC to a bounded fixpoint (`blobs_in_pipeline` gauge, not a fixed sleep), then
+# ---- (5) drive manual GC to a bounded fixpoint (`system.cas_gc.blobs_condemned` after a folding round, not a fixed sleep), then
 #      assert every captured namespace's catalog row is gone. ----
 ALL_NS=("${EMPTY_NS}" "${ONE_PART_NS}" "${CYCLE_NS_LIST[@]}")
 
@@ -172,8 +172,11 @@ PENDING=1
 for _ in $(seq 1 60); do
     PENDING=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
         | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["blobs_in_pipeline"] }')
-    [ "${PENDING}" = "0" ] && break
+                      { print $col["status"] }')
+    if [ "${PENDING}" = "Ok" ]; then
+        PENDING=$($CLICKHOUSE_CLIENT --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${DISK_NAME}'")
+        [ "${PENDING}" = "0" ] && break
+    fi
     sleep 0.5
 done
 if [ "${PENDING}" != "0" ]; then

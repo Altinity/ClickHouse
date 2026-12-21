@@ -786,7 +786,7 @@ The server successfully detected this situation and will download merged part fr
     \
     M(S3ReadMicroseconds, "Time of GET and HEAD requests to S3 storage.", ValueType::Microseconds) \
     M(S3ReadRequestsCount, "Number of GET and HEAD requests to S3 storage.", ValueType::Number) \
-    M(S3ReadRequestsErrors, "Number of non-throttling errors in GET and HEAD requests to S3 storage. A 404 for a missing object does not count when the caller declared it an ordinary answer.", ValueType::Number) \
+    M(S3ReadRequestsErrors, "Number of non-throttling errors in GET and HEAD requests to S3 storage. A 404 `NoSuchKey` to a GET, or any 404 to a HEAD, does not count when the caller declared a missing object an ordinary answer.", ValueType::Number) \
     M(S3ReadRequestsThrottling, "Number of 429 and 503 errors in GET and HEAD requests to S3 storage.", ValueType::Number) \
     M(S3ReadRequestsRedirects, "Number of redirects in GET and HEAD requests to S3 storage.", ValueType::Number) \
     M(S3ReadRequestAttempts, "Number of attempts for GET and HEAD requests, including the initial try and any retries, but excluding retries performed internally by the S3 retry strategy", ValueType::Number) \
@@ -802,7 +802,7 @@ The server successfully detected this situation and will download merged part fr
     \
     M(DiskS3ReadMicroseconds, "Time of GET and HEAD requests to DiskS3 storage.", ValueType::Microseconds) \
     M(DiskS3ReadRequestsCount, "Number of GET and HEAD requests to DiskS3 storage.", ValueType::Number) \
-    M(DiskS3ReadRequestsErrors, "Number of non-throttling errors in GET and HEAD requests to DiskS3 storage. A 404 for a missing object does not count when the caller declared it an ordinary answer.", ValueType::Number) \
+    M(DiskS3ReadRequestsErrors, "Number of non-throttling errors in GET and HEAD requests to DiskS3 storage. A 404 `NoSuchKey` to a GET, or any 404 to a HEAD, does not count when the caller declared a missing object an ordinary answer.", ValueType::Number) \
     M(DiskS3ReadRequestsThrottling, "Number of 429 and 503 errors in GET and HEAD requests to DiskS3 storage.", ValueType::Number) \
     M(DiskS3ReadRequestsRedirects, "Number of redirects in GET and HEAD requests to DiskS3 storage.", ValueType::Number) \
     M(DiskS3ReadRequestAttempts, "Number of attempts for GET and HEAD requests to DiskS3 storage, including the initial try and any retries, but excluding retries performed internally by the S3 retry strategy", ValueType::Number) \
@@ -855,7 +855,7 @@ The server successfully detected this situation and will download merged part fr
     M(CASRefSnapshotPutBytes, "Total bytes written to CAS ref-table snapshots. A high value indicates frequent or large snapshot publication.", ValueType::Bytes) \
     M(CASRefSnapshotPublishDispatched, "Number of background CAS ref-table snapshot publications started. High values indicate frequent threshold or read-triggered publishing.", ValueType::Number) \
     M(CASRefCheckpointNotAdvanced, "Number of CAS ref-table snapshot publications whose `_ckpt` checkpoint could not be advanced (fenced out, refused, contended, or failed). The snapshot body is durable but is not yet cleanup-authoritative; a non-zero value means recovery keeps replaying from an older base.", ValueType::Number) \
-    M(CASGCRoundsFailed, "Number of CAS GC round attempts on this server that ended `Failed`: an exception that no stop caused. Healthy value: zero or rare. A failed round is retried at a later tick, so an isolated failure is not damage.", ValueType::Number) \
+    M(CASGCRoundsFailed, "Number of CAS GC round attempts on this server that ended `Failed`: an exception that no stop caused, or a queued rebuild that refuses. Two refusals are not counted: another leader holds the lease, or `gc/state` is readable and the request has no `FORCE`; the second still writes a `Failed` row to `system.cas_gc_log`. Healthy value: zero or rare. A rebuild request refused before any round is queued, such as a rebuild without `FORCE` on a healthy pool, raises `BAD_ARGUMENTS` and is not counted. A failed ordinary round is retried at a later tick, so an isolated failure is not damage.", ValueType::Number) \
     M(CASFsckRunsFailed, "Number of `SYSTEM CAS FSCK` runs on this server that ended with an exception, for example a store error during the scan. The `CASFsck*` metrics still show the previous run, so a failed run is visible only here. A run refused before the scan starts, such as on a disk that is not live, is not counted. Healthy value: zero.", ValueType::Number) \
     M(CASGCRoundsCancelled, "Number of CAS GC round attempts on this server that ended `Cancelled`: `SYSTEM CAS GC STOP`, a killed manual query, or the disk teardown stopped them. Expected after a stop and at shutdown.", ValueType::Number) \
     M(CASGCFoldsSuppressed, "Number of CAS GC folds with blob-body and deletion-intent deletion disabled because of an anomaly, an incomplete reference frontier, a held namespace, an unconfirmed parent, or a stop request seen during intake. In system.cas_gc_log, the RoundFinish row reports is_deletion_suppressed and namespaces_held, and the ReduceBlobReferences phase reports is_frontier_complete and is_parent_unconfirmed when reduction completes; after an intake abort the namespaces_held tally can differ from the holds the seal carries. If the fold seal was written, inspect ref_lives in cas-inspect output for coverage.hold.reason. The suppression log reports when the round was asked to stop.", ValueType::Number) \
@@ -1732,6 +1732,8 @@ The server successfully detected this situation and will download merged part fr
     M(ParquetPrefetcherReadRandomRead, "The total number of reads with ReadMode::RandomRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadSeekAndRead, "The total number of reads with ReadMode::SeekAndRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadEntireFile, "The total number of read with ReadMode::EntireFileIsInMemory by DB::Parquet::Prefetcher", ValueType::Number) \
+    M(ParquetPrefetcherServedFromRetainedTail, "The number of ranges (e.g. Column Index or Offset Index) served from the footer tail retained by DB::Parquet::Prefetcher, without a read", ValueType::Number) \
+    M(ParquetFooterSecondRead, "The number of Parquet files whose footer did not fit into the initial tail read, so the rest of it was read with an additional request", ValueType::Number) \
     M(ParquetRowsFilterExpression, "The total number of rows that were passed through filter", ValueType::Number) \
     M(ParquetColumnsFilterExpression, "The total number of columns that were passed through filter", ValueType::Number) \
     M(FilterTransformPassedRows, "Number of rows that passed the filter in the query", ValueType::Number) \

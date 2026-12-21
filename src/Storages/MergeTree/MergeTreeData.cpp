@@ -11073,8 +11073,8 @@ void MergeTreeData::Transaction::clear()
     precommitted_parts_need_rename.clear();
 }
 
-/// Renames only. The part's storage transaction is committed by the writer before this call, so on a
-/// content-addressed disk the rename is one owner move of an already published part.
+/// The caller controls when the disk transaction commits. A plain `MergeTree` merge commits before
+/// this rename, while a `ReplicatedMergeTree` merge renames the staged part and commits afterwards.
 void MergeTreeData::Transaction::renameParts()
 {
     for (const auto & part_need_rename : precommitted_parts_need_rename)
