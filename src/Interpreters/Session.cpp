@@ -664,7 +664,7 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
                                                                 : (created_with == session_roles_and_profiles);
         if (!same)
         {
-            new_named_session->release();
+            /// The session is released by the `SCOPE_EXIT_SAFE` above; releasing it here too would schedule its closing twice.
             throw Exception(ErrorCodes::ACCESS_DENIED,
                 "Session {} was created with other roles or settings profiles given by the authentication", session_name_);
         }
