@@ -1,0 +1,9 @@
+-- floats with NaN and signed zeros, optimization on
+500	500	500	500	500	1000
+-- optimization off (must be identical)
+500	500	500	500	500	1000
+-- control: the integer column is materialized from its statistics
+42000	1000
+-- float columns are not materialized as constants
+1
+1

@@ -388,6 +388,9 @@ struct FormatSettings
         size_t footer_read_size = 0;
         bool page_filter_push_down = true;
         bool use_offset_index = true;
+        bool use_constant_column_optimization = true;
+        bool use_column_index_for_constant_columns = false;
+        bool fill_constant_pages = false;
 
         bool enable_json_parsing = true;
         bool preserve_order = false;

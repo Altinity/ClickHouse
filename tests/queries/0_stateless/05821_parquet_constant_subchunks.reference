@@ -1,0 +1,24 @@
+-- reference result, the optimization is off
+499500	4500	10	500	2500	4500	279250
+-- subgroups that are constant over their pages: the same result
+499500	4500	10	500	2500	4500	279250
+-- GROUP BY on the constant columns: the same result with and without the optimization
+same
+0	v0	0	100
+1	v1	1	100
+2	v2	2	100
+-- filters on a column with the Column Index loaded for the predicate
+300	110800	3
+300	110800	3
+-- the Column Index is loaded and constant subchunks are materialized
+1
+-- no Column Index is loaded without the setting or a predicate: no constant subchunks
+0
+-- the optimization is off: no constant subchunks
+0
+-- a Float64 column is never materialized from the Column Index
+0
+-- the mixed fill: the same result, and fewer data pages are read
+279250	500
+279250	500
+1
