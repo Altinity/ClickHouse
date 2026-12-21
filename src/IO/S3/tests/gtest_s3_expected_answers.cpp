@@ -1758,14 +1758,21 @@ TEST(S3ExpectedAnswers, UndeclaredMetadataRequestForAMissingObjectIsARequestErro
         /*read=*/1);
 }
 
-/// A CAS HEAD that finds no object, e.g. the HEAD before writing a new blob body. The `CAS` suite prefix puts it in
-/// the CAS gtest gate.
-TEST(CASObjectStorageBackendS3, HeadOfAMissingKeyIsNotARequestError)
+namespace
 {
+
+/// A CAS HEAD that finds no object, e.g. the HEAD before writing a new blob body, through the backend's
+/// default or single-attempt client profile. The single-attempt clone is cached on first use, so its presence
+/// shows which profile the HEAD ran.
+void checkCasHeadOfAMissingKey(bool single_attempt_control_plane)
+{
+    constexpr uint64_t attempt_timeout_ms = 5000;
+    constexpr uint64_t connect_timeout_cap_ms = 3000;
     (void)getContext();
     ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
+    auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true);
     auto backend = std::make_shared<DB::Cas::ObjectStorageBackend>(
-        makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true), DB::Cas::ObjectStorageBackend::Mode::Native);
+        object_storage, DB::Cas::ObjectStorageBackend::Mode::Native, single_attempt_control_plane, attempt_timeout_ms, connect_timeout_cap_ms);
     DB::Cas::tests::OperationForTest op(backend);
 
     const auto before = snapshotS3ErrorCounters();
@@ -1777,6 +1784,21 @@ TEST(CASObjectStorageBackendS3, HeadOfAMissingKeyIsNotARequestError)
     EXPECT_EQ(after.s3_error - before.s3_error, 0u);
     EXPECT_EQ(server.headRequestCount(), 1u);
     EXPECT_TRUE(server.methods().empty());
+    EXPECT_EQ(object_storage->hasSingleAttemptClientForTest(attempt_timeout_ms, connect_timeout_cap_ms), single_attempt_control_plane)
+        << "the HEAD ran the other client profile";
+}
+
+}
+
+/// The `CAS` suite prefix puts these in the CAS gtest gate.
+TEST(CASObjectStorageBackendS3, HeadOfAMissingKeyIsNotARequestError)
+{
+    checkCasHeadOfAMissingKey(/*single_attempt_control_plane=*/false);
+}
+
+TEST(CASObjectStorageBackendS3, HeadOfAMissingKeyIsNotARequestErrorOnTheSingleAttemptClient)
+{
+    checkCasHeadOfAMissingKey(/*single_attempt_control_plane=*/true);
 }
 
 /// The CAS backend reads a conditional delete of a key that is already gone as `Gone`.
