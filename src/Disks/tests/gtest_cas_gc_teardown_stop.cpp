@@ -416,7 +416,7 @@ TEST(CASGCTeardownStop, BackgroundRoundIsCutAtItsNextRequest)
     ASSERT_TRUE(finish.has_value()) << "the parked round never finished";
     EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled] - cancelled_before, 1u);
-    sched.stop();
+    sched.stop("test");
     EXPECT_TRUE(sched.isQuiescent());
     EXPECT_EQ(backend->requestsTotal(), requests_at_arm)
         << "after the arm no request may reach the backend: the round unwinds at the next gate";
@@ -448,7 +448,7 @@ TEST(CASGCTeardownStop, AQueuedScheduledTickEmitsNoStartAfterTeardownBegan)
     release->open();
 
     EXPECT_THROW((void)manual.get(), DB::Exception);
-    sched.stop();
+    sched.stop("test");
     const auto rows = sink.all();
     EXPECT_EQ(countStarts(rows), 1u) << "the queued tick minted a Start row after teardown began";
 }
@@ -565,4 +565,210 @@ TEST(CASGCTeardownStop, StopEndsARebuildThatAManualRoundWaitsBehind)
     }
     ASSERT_TRUE(rebuild_finish.has_value());
     EXPECT_EQ(rebuild_finish->status, GcRoundLogRecord::Status::Cancelled) << rebuild_finish->error;
+}
+
+namespace
+{
+
+/// Parks every rebuild at its `RoundStart` row and records the rows, so a test holds a rebuild in flight and reads
+/// how it ended. The destructor releases the park on every exit from the test. The storage's hook shares the gates and
+/// the rows, so a worker released by a failed test still finds them.
+struct ParkedRebuild
+{
+    struct Rows
+    {
+        std::mutex mutex;
+        std::vector<GcRoundLogRecord> rows;
+    };
+
+    explicit ParkedRebuild(DB::ContentAddressedMetadataStorage & storage)
+    {
+        storage.setGcRoundRowHookForTest([parked_ = parked, release_ = release, rows_ = rows](const GcRoundLogRecord & r)
+        {
+            {
+                std::lock_guard lock(rows_->mutex);
+                rows_->rows.push_back(r);
+            }
+            if (r.trigger == GcRoundLogRecord::Trigger::Rebuild && r.event_type == GcRoundLogRecord::EventType::RoundStart)
+            {
+                parked_->open();
+                release_->wait("release");
+            }
+        });
+    }
+    ParkedRebuild(const ParkedRebuild &) = delete;
+    ParkedRebuild & operator=(const ParkedRebuild &) = delete;
+    ~ParkedRebuild() { release->open(); }
+
+    std::optional<GcRoundLogRecord> lastRebuildFinish()
+    {
+        std::lock_guard lock(rows->mutex);
+        std::optional<GcRoundLogRecord> result;
+        for (const auto & r : rows->rows)
+            if (r.trigger == GcRoundLogRecord::Trigger::Rebuild && r.event_type == GcRoundLogRecord::EventType::RoundFinish)
+                result = r;
+        return result;
+    }
+
+    std::shared_ptr<Gate> parked = std::make_shared<Gate>();
+    std::shared_ptr<Gate> release = std::make_shared<Gate>();
+    std::shared_ptr<Rows> rows = std::make_shared<Rows>();
+};
+
+/// Spins until `predicate` holds or `seconds` pass; returns whether it held.
+template <typename Predicate>
+bool waitUntil(Predicate && predicate, size_t seconds = 10)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!predicate() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return predicate();
+}
+
+bool stopTimeIsShown(const std::shared_ptr<DB::ContentAddressedMetadataStorage> & storage)
+{
+    const auto live = storage->gcLiveState();
+    return live && live->gc_stopped_since.has_value();
+}
+
+/// Whether the thread whose id is stored in `tid` has been recorded and sleeps.
+bool recordedThreadSleeps(const std::atomic<uint64_t> & tid)
+{
+    return tid.load() != 0 && threadSleeps(tid.load());
+}
+
+}
+
+/// A manual round and a START queue behind a running rebuild (the round holds `gc_scheduler_mutex`, START holds
+/// `lifecycle_mutex` while it waits for that). STOP must still signal the rebuild before it waits for either.
+TEST(CASGCTeardownStop, StopEndsARebuildThatARunAndAStartWaitBehind)
+{
+    /// Declared so that an early exit opens the gates, then waits for the commands, then destroys the storage, and
+    /// only then the state the workers write.
+    std::atomic<uint64_t> run_tid{0};
+    std::atomic<uint64_t> start_tid{0};
+    auto storage = openTestStorage();
+    std::future<void> run;
+    std::future<void> start;
+    std::future<void> stop;
+    ParkedRebuild rebuild(*storage);
+    storage->gcStart();
+    (void)storage->queueGcRebuild(/*force*/ false);
+    rebuild.parked->wait("parked");
+
+    storage->setGcVerbAdmitWindowHookForTest([&run_tid] { run_tid = getThreadId(); });
+    run = std::async(std::launch::async, [&storage] { (void)storage->runGarbageCollectionRoundNow(); });
+    ASSERT_TRUE(waitUntil([&] { return recordedThreadSleeps(run_tid); })) << "the manual round did not block behind the rebuild";
+    start = std::async(std::launch::async, [&storage, &start_tid] { start_tid = getThreadId(); storage->gcStart(); });
+    ASSERT_TRUE(waitUntil([&] { return recordedThreadSleeps(start_tid); })) << "START did not block behind the manual round";
+
+    stop = std::async(std::launch::async, [&storage] { storage->gcStop(); });
+    EXPECT_TRUE(waitUntil([&] { return stopTimeIsShown(storage); }))
+        << "STOP waited for the lifecycle commands instead of stopping the rebuild first";
+
+    rebuild.release->open();
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_EQ(start.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_EQ(run.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_NO_THROW(stop.get());
+    EXPECT_NO_THROW(start.get());
+    EXPECT_NO_THROW(run.get());
+    const auto finish = rebuild.lastRebuildFinish();
+    ASSERT_TRUE(finish.has_value());
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled) << finish->error;
+}
+
+/// FSCK holds `lifecycle_mutex` for its whole scan. STOP signals the rebuild at once and returns after the scan.
+TEST(CASGCTeardownStop, StopSignalsWhileFsckHoldsTheLifecycleMutex)
+{
+    /// Declared so that an early exit opens the gates, then waits for the commands, then destroys the storage, and
+    /// only then the state the workers use.
+    std::atomic<bool> first_check{true};
+    auto scan_parked = std::make_shared<Gate>();
+    auto scan_release = std::make_shared<Gate>();
+    auto storage = openTestStorage();
+    std::future<void> fsck;
+    std::future<void> stop;
+    ParkedRebuild rebuild(*storage);
+    GateOpenedOnExit scan_opener(*scan_release);
+    storage->gcStart();
+    (void)storage->queueGcRebuild(/*force*/ false);
+    rebuild.parked->wait("parked");
+
+    fsck = std::async(std::launch::async, [&]
+    {
+        (void)storage->runFsckNow(/*detail=*/false, [&]
+        {
+            if (first_check.exchange(false))
+            {
+                scan_parked->open();
+                scan_release->wait("scan release");
+            }
+        });
+    });
+    scan_parked->wait("scan parked");
+
+    stop = std::async(std::launch::async, [&storage] { storage->gcStop(); });
+    EXPECT_TRUE(waitUntil([&] { return stopTimeIsShown(storage); })) << "STOP waited for the scan before it signalled";
+    EXPECT_NE(stop.wait_for(std::chrono::milliseconds(0)), std::future_status::ready) << "sanity: STOP returned while the scan holds the lock";
+
+    rebuild.release->open();
+    scan_release->open();
+    EXPECT_EQ(fsck.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_NO_THROW(fsck.get());
+    EXPECT_NO_THROW(stop.get());
+    const auto finish = rebuild.lastRebuildFinish();
+    ASSERT_TRUE(finish.has_value());
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled) << finish->error;
+}
+
+/// A restart between STOP's two signals admits a new rebuild. The signal under `lifecycle_mutex` is what cancels it:
+/// STOP then waits behind a manual round that holds `gc_scheduler_mutex`, and the early signal came too soon to reach it.
+TEST(CASGCTeardownStop, SecondStopSignalCancelsARoundAdmittedAfterTheFirst)
+{
+    /// Declared so that an early exit opens the gates, then waits for the commands, then destroys the storage, and
+    /// only then the state the workers use.
+    std::atomic<bool> first_stop{true};
+    std::atomic<uint64_t> run_tid{0};
+    auto seam_entered = std::make_shared<Gate>();
+    auto seam_release = std::make_shared<Gate>();
+    auto storage = openTestStorage();
+    std::future<void> run;
+    std::future<void> stop;
+    ParkedRebuild rebuild(*storage);
+    GateOpenedOnExit seam_opener(*seam_release);
+    storage->gcStart();
+
+    storage->setGcStopAfterEarlySignalHookForTest([&]
+    {
+        if (first_stop.exchange(false))
+        {
+            seam_entered->open();
+            seam_release->wait("seam release");
+        }
+    });
+    stop = std::async(std::launch::async, [&storage] { storage->gcStop(); });
+    seam_entered->wait("seam entered");
+
+    storage->gcStart();
+    (void)storage->queueGcRebuild(/*force*/ false);
+    rebuild.parked->wait("parked");
+    ASSERT_FALSE(stopTimeIsShown(storage)) << "sanity: the restart did not take effect";
+
+    storage->setGcVerbAdmitWindowHookForTest([&run_tid] { run_tid = getThreadId(); });
+    run = std::async(std::launch::async, [&storage] { (void)storage->runGarbageCollectionRoundNow(); });
+    ASSERT_TRUE(waitUntil([&] { return recordedThreadSleeps(run_tid); })) << "the manual round did not block behind the rebuild";
+
+    seam_release->open();
+    EXPECT_TRUE(waitUntil([&] { return stopTimeIsShown(storage); })) << "STOP's second signal did not reach the admitted rebuild";
+
+    rebuild.release->open();
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_EQ(run.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    EXPECT_NO_THROW(stop.get());
+    EXPECT_NO_THROW(run.get());
+    const auto finish = rebuild.lastRebuildFinish();
+    ASSERT_TRUE(finish.has_value());
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled) << finish->error;
 }

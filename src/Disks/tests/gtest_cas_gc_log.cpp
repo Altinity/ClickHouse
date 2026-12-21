@@ -1176,7 +1176,7 @@ TEST(CASGCScheduler, TransientRoundFailureKeepsLeadershipAndHeartbeat)
     EXPECT_TRUE(poll_leader(false)) << "a non-transient round failure must still surrender leadership";
 
     backend->mode.store(ModalThrowingBackend::Off);
-    sched.stop();
+    sched.stop("test");
 }
 
 /// Every row of one round attempt carries the SAME non-empty `gc_round_attempt_id`, and two attempts carry
@@ -1798,7 +1798,7 @@ TEST(CASGCLog, ScheduledRoundCountsPoolWorkInProfileEvents)
     sched.start();
     sched.requestRoundSoon();
     ASSERT_TRUE(sink.waitForFinishRows(1));
-    sched.stop();
+    sched.stop("test");
     const uint64_t round_heads = headsOf(*backend, blob_keys) - heads_before;
     ASSERT_GE(round_heads, kSeededBlobs) << "the round must HEAD every seeded blob";
 
@@ -1846,8 +1846,8 @@ TEST(CASGCLog, TwoSchedulersDoNotMixRoundCounters)
     EXPECT_EQ(sink_a.snapshot().back().event_type, Rec::EventType::PhaseFinish) << "disk A's round must still be open";
     backend_a->releaseHeldGet();
     ASSERT_TRUE(sink_a.waitForFinishRows(1));
-    sched_a.stop();
-    sched_b.stop();
+    sched_a.stop("test");
+    sched_b.stop("test");
 
     const uint64_t heads_a = headsOf(*backend_a, keys_a) - heads_a_before;
     const uint64_t heads_b = headsOf(*backend_b, keys_b) - heads_b_before;
@@ -2003,7 +2003,7 @@ TEST(CASGCLog, ThrowingScheduledRoundKeepsPoolCountersAndLeavesTheGroup)
     const uint64_t heads_after_success = headsOf(*backend, blob_keys);
     sched.requestRoundSoon();
     ASSERT_TRUE(sink.waitForFinishRows(3));
-    sched.stop();
+    sched.stop("test");
 
     {
         std::lock_guard lock(probe.mutex);
@@ -2141,7 +2141,7 @@ TEST(CASGCLog, StopDuringAScheduledRoundReleasesTheGroupAfterTheWorkers)
     ASSERT_NE(held_group.lock(), nullptr) << "the held request must run in the attempt's group";
     EXPECT_NE(held_thread.load(), scheduler_thread.load()) << "the held request must come from an I/O worker";
 
-    std::thread stopper([&] { sched.stop(); });
+    std::thread stopper([&] { sched.stop("test"); });
     /// `stop` flips the state before it joins, so this sees the stop requested while the request is held.
     while (!sched.stopRequested())
         std::this_thread::yield();

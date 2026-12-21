@@ -656,7 +656,7 @@ TEST(CASGcStopRequest, ATickAfterAStopRequestSkipsTheOwnerCleanup)
     ASSERT_EQ(second_tick_began.get_future().wait_for(std::chrono::seconds(60)), std::future_status::ready)
         << "the second tick did not begin";
     /// Returns once the second tick, released by the stop request, has run to its end.
-    sched.stop();
+    sched.stop("test");
 
     std::lock_guard lock(mutex);
     ASSERT_EQ(gets_at_tick.size(), 2u);
