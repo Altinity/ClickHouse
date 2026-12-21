@@ -59,8 +59,7 @@ void emitTestEvent(DB::ContentAddressedMetadataStorage & storage)
         throw std::runtime_error("test storage has no pool");
     EventEmitter{*pool}.emit([](CasEvent & event)
     {
-        event.type = CasEventType::Exception;
-        event.reason = "test event";
+        classifyEvent(event, CasLogEventType::BuildAbort, CasEventStatus::Failed);
     });
 }
 
@@ -71,8 +70,7 @@ void emitTestEventPastTheGate(DB::ContentAddressedMetadataStorage & storage)
     if (!pool)
         throw std::runtime_error("test storage has no pool");
     CasEvent event;
-    event.type = CasEventType::Exception;
-    event.reason = "test event";
+    classifyEvent(event, CasLogEventType::BuildAbort, CasEventStatus::Failed);
     pool->emitEvent(std::move(event));
 }
 

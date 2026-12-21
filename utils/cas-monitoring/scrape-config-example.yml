@@ -1,0 +1,21 @@
+# Scrape the server's built-in endpoint and rename the series to the operator exporter's names, so the
+# dashboards in dashboards/prom/ work. Replace the targets, `chi` and `namespace`.
+scrape_configs:
+  - job_name: clickhouse_chi
+    static_configs:
+      - targets: ['server-1:9363']
+        labels: {hostname: server-1, chi: my-installation, namespace: my-namespace}
+      - targets: ['server-2:9363']
+        labels: {hostname: server-2, chi: my-installation, namespace: my-namespace}
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'ClickHouseProfileEvents_(.+)'
+        target_label: __name__
+        replacement: 'chi_clickhouse_event_$1'
+      - source_labels: [__name__]
+        regex: 'ClickHouse(?:Async)?Metrics_(.+)'
+        target_label: __name__
+        replacement: 'chi_clickhouse_metric_$1'
+      - source_labels: [__name__]
+        regex: 'chi_clickhouse_.*'
+        action: keep

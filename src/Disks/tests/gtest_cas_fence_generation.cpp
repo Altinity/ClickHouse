@@ -17,6 +17,12 @@ namespace DB::ErrorCodes
     extern const int NETWORK_ERROR;
 }
 
+namespace ProfileEvents
+{
+    extern const Event CASBlobsWritten;
+    extern const Event CASBlobsWrittenBytes;
+}
+
 /// Task 4 (spec §1 "Gate lifetime [C2]"): every durable-effect path on the plain-object surface
 /// (`CasPlainObjects::casPutObject`/`casRemoveObject`), the S3-native staging-buffer finalize
 /// (`Cas::CaContentWriteBuffer`), and the part-write condemned-displacement raw writes capture the mount
@@ -309,6 +315,30 @@ TEST(CASFenceGeneration, BlobPublicationFenceLossAfterLandingReturnsNoProof)
             << "a publication that landed before fence loss is safe unreferenced debris";
     }
     EXPECT_EQ(build->dependencyProof(ref), std::nullopt);
+}
+
+/// The body landed and the store said so before the fence check refused the proof: the publication happened.
+TEST(CASObjectEvents, BlobPublishedBeforeALostAdmissionIsCounted)
+{
+    auto backend = std::make_shared<BlobPublicationFenceBackend>();
+    auto store = openTestPool(backend);
+    const String payload = "events-fence-after-publication";
+    const BlobRef ref = DB::Cas::tests::idOf(payload);
+    auto build = precommittedBuildForBlob(store, RootNamespace{"srv1/events-fence-after"}, "part", payload);
+    backend->watched_key = store->layout().blobKey(ref);
+    backend->trip_point = BlobPublicationFenceBackend::TripPoint::AfterPublication;
+    backend->trigger = [&] { store->tripMountLost(); };
+    const uint64_t written_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten];
+    const uint64_t written_bytes_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenBytes];
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&]
+    {
+        build->putBlob(ref, BlobSource::fromString(payload));
+    });
+
+    ASSERT_EQ(backend->publish_calls, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten] - written_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenBytes] - written_bytes_before, payload.size());
 }
 
 /// (a) `casPutObject` (reached via `Pool::putNamespaceFile`) with the fence tripped BETWEEN admission

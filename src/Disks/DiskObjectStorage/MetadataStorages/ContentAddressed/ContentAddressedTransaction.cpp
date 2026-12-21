@@ -25,7 +25,6 @@
 #include <Common/HashTable/Hash.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
@@ -38,13 +37,6 @@
 #include <optional>
 #include <span>
 #include <vector>
-
-namespace ProfileEvents
-{
-    extern const Event CASBlobUploadFanoutBatches;
-    extern const Event CASBlobUploadFanoutTasks;
-    extern const Event CASManifestInlineEntriesSelectedForBlob;
-}
 
 namespace CurrentMetrics
 {
@@ -561,14 +553,12 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
         });
 
     std::vector<Cas::BlobUploadRequest> blob_upload_requests;
-    size_t entries_selected_for_blob = 0;
 
     for (auto * inline_candidate_entry : inline_placement_candidates)
     {
         if (inline_bytes_with_candidates > Cas::kMaxManifestInlineBytesTotal)
         {
             inline_bytes_with_candidates -= inline_candidate_entry->size();
-            ++entries_selected_for_blob;
             if (inline_candidate_entry->placement == Cas::EntryPlacement::Inline)
                 convertInlineEntryToBlob(*inline_candidate_entry, pool->writeAlgo(), blob_upload_requests);
         }
@@ -576,8 +566,6 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
             convertBlobEntryToInline(*inline_candidate_entry, part_staging, pool);
     }
 
-    if (entries_selected_for_blob)
-        ProfileEvents::increment(ProfileEvents::CASManifestInlineEntriesSelectedForBlob, entries_selected_for_blob);
     return blob_upload_requests;
 }
 
@@ -741,8 +729,9 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
     else if (existing_ref_view)
     {
         /// The scratch precommit protects new blobs until repointRef publishes the merged manifest.
+        std::optional<Cas::ManifestRef> scratch_precommit;
         if (st.build)
-            (void)precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
+            scratch_precommit = precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests).ref;
 
         for (auto & entry : st.entries)
             merged_manifest_entries.push_back(std::move(entry));
@@ -754,10 +743,10 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
                 "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
         /// Capture the exact `CommitOutcome` IMMEDIATELY -- into the caller-provided slot, before
-        /// the scratch-build `abandon()` below (which can itself throw), and before the test-only
-        /// after-promote hook (which can run arbitrary test code) -- so a later throw in either
-        /// cannot lose it (publish before any throwable post-commit work).
-        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref);
+        /// the scratch-build cleanup and the test-only after-promote hook below (which can run
+        /// arbitrary test code) -- so a later throw cannot lose it (publish before any throwable
+        /// post-commit work).
+        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
         out_slot = oc;   /// always created=false here: this block only runs once `existing_ref_view` already resolved
         /// Test-only: models a concurrent writer racing in right after this transaction's own
         /// confirm (e.g. repointing `ref` again). A no-op in production.
@@ -765,7 +754,15 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
 
         if (st.build)
         {
-            st.build->abandon();   /// scratch precommit's protecting job is done; the real manifest is live
+            try
+            {
+                st.build->abandon();   /// scratch precommit's protecting job is done; the real manifest is live
+            }
+            catch (...)
+            {
+                tryLogCurrentException(getLogger("ContentAddressedTransaction"),
+                    fmt::format("abandoning the scratch build of {}/{} after its repoint was published", ns.string(), ref));
+            }
             st.build.reset();      /// never re-abandon this build from the destructor
         }
         st.published = true;
@@ -2149,7 +2146,6 @@ void fanOutBlobUploads(
     if (grouped.empty())
         return;
 
-    ProfileEvents::increment(ProfileEvents::CASBlobUploadFanoutBatches);
 
     /// One result slot per unique ref, pre-sized so element addresses are STABLE: each task writes ONLY
     /// its own slot (no data race on the vector) and the vector never reallocates. Declared BEFORE the
@@ -2213,7 +2209,6 @@ void fanOutBlobUploads(
             }));
             if (task_hooks && task_hooks->after_enqueue)
                 task_hooks->after_enqueue(ref);   /// task already tracked ⇒ the drain guard joins it too
-            ProfileEvents::increment(ProfileEvents::CASBlobUploadFanoutTasks);
         }
         /// Drain ALL tasks, then rethrow the FIRST (ascending-ref dispatch order) that failed. A rethrow
         /// bypasses the merge below, so NOTHING is merged: `build` stays at its pre-fan-out pending-dep

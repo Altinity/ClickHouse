@@ -186,7 +186,8 @@ TEST(CASGCAttempt, DeposedFoldAttemptDoesNotWedge)
     EXPECT_FALSE(blobExists(*backend, store->layout(), DB::UInt128(1)))
         << "the dropped blob must be reclaimed (GC drained past the deposed attempt)";
     EXPECT_EQ(inDegreeOf(*backend, store->layout(), DB::UInt128(1)), 0) << "no stranded positive in-degree";
-    EXPECT_EQ(runFsck(*store, /*detail=*/false).unreachable, 0u)
+    const FsckReport after = runFsck(*store, /*detail=*/false);
+    EXPECT_EQ(after.blobs_unreferenced + after.manifests_unreferenced, 0u)
         << "INV-NO-LEAK: the deposed fold attempt did not wedge GC; the pool fully drained";
 
     // GC advanced past the deposed attempt: the adopted (snap_generation, snap_attempt) moved on, and the

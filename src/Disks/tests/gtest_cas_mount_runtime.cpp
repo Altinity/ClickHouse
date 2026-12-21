@@ -5,8 +5,15 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasMountRuntime.h>
 
+#include <Common/ProfileEvents.h>
+
 #include <limits>
 #include <optional>
+
+namespace ProfileEvents
+{
+extern const Event CASMountWritePauses;
+}
 
 using namespace DB::Cas;
 
@@ -174,4 +181,33 @@ TEST(CASMountRuntime, RefAppendFenceOkIsAdmitAtTwoEnvelopesWithANonzeroCap)
     f->setMountDeadline(1'420);   /// exactly 2*200 + 20 left
     EXPECT_FALSE(f->refAppendFenceOk());
     EXPECT_STREQ(admitName(f->admit(f->fenceGeneration(), 400)), "NoBudget");
+}
+
+TEST(CASMountRuntime, WritePausesCountsOnePauseUnderEachLeaseDeadline)
+{
+    RuntimeFixture f(/*lease_safety_margin_ms=*/20, /*attempt_timeout_ms=*/10);
+    f.boot_ms = 1'000;
+    const auto pauses = [] { return ProfileEvents::global_counters[ProfileEvents::CASMountWritePauses]; };
+    const uint64_t before = pauses();
+
+    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'041);
+    f->countWritePause();
+    EXPECT_EQ(pauses() - before, 0u) << "a lease with room left is not a pause";
+
+    f->setMountDeadline(1'040);
+    f->countWritePause();
+    f->countWritePause();
+    EXPECT_EQ(pauses() - before, 1u) << "repeated calls inside one pause count once";
+
+    f->setMountDeadline(100'000);
+    f->countWritePause();
+    EXPECT_EQ(pauses() - before, 1u) << "a renewed lease is not a pause";
+
+    f.boot_ms = 99'990;
+    f->countWritePause();
+    EXPECT_EQ(pauses() - before, 2u) << "the renewed lease running short is a new pause";
+
+    f->setMountDeadline(1'040);
+    f->countWritePause();
+    EXPECT_EQ(pauses() - before, 2u) << "an observation under an older deadline is stale and counts nothing";
 }

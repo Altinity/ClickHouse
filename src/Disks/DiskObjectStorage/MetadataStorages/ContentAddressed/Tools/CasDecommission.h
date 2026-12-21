@@ -2,9 +2,11 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,19 @@ struct DecommissionReport
     std::vector<String> warnings;
 };
 
+/// The `status` of `SYSTEM CAS DROP POOL MEMBER` for a run that returned.
+enum class DropPoolMemberStatus : uint8_t
+{
+    Ok,
+    /// The owner carries no verified retirement; `warnings` say why.
+    RetirementUnverified,
+};
+
+DropPoolMemberStatus dropPoolMemberStatus(const DecommissionReport & report);
+
+/// Columns of `SYSTEM CAS DROP POOL MEMBER` (after `disk_name`) and the lines of `cas-drop-member`.
+std::span<const ReportField<DecommissionReport>> decommissionReportFields();
+
 /// Whether the slot still holds the admin's claim: the victim's uuid, `admin_epoch`, neither fenced nor
 /// farewelled. Renewals change the ETag and `write_attempt_id`, so neither is compared.
 bool adminClaimStillHeld(CasOperation & op, const Layout & layout, const String & srid, UInt128 victim_uuid, uint64_t admin_epoch);
@@ -59,7 +74,8 @@ bool adminClaimStillHeld(CasOperation & op, const Layout & layout, const String 
 /// reports retired again. Catalog rows GC still has to delete count as `namespaces_pending_gc`, not as a
 /// failure. Per-object drain failures are recorded in `DecommissionReport::warnings`; other failures,
 /// including refusal to claim the member, propagate as exceptions. When set, `sink` receives
-/// `MemberDecommission` audit events for the run's begin, per-namespace, and end milestones.
+/// `PoolMemberRemoveStart`, `NamespaceRemove` and `PoolMemberRemove` audit events. A failing `sink` never changes
+/// the outcome of the run: its exceptions are logged and dropped.
 ///
 /// This is a writer operation, not GC: it emits the normal ref-edge deltas and does not invent ref
 /// transitions.
