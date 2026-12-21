@@ -21,6 +21,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int INCORRECT_DATA;
     extern const int LOGICAL_ERROR;
     extern const int QUERY_WAS_CANCELLED;
@@ -152,10 +153,31 @@ void ReadManager::init(
     for (Stage & stage : stages)
         stage.memory_target_fraction /= sum;
 
+    /// Threads are split separately from memory. Decoding (`ColumnData`) is the only CPU-bound stage, so it
+    /// gets `input_format_parquet_decode_thread_fraction` of the parsing threads; the other stages, which
+    /// mostly wait for reads, split the rest in proportion to their memory shares.
+    const double decode_thread_fraction = reader.options.format.parquet.decode_thread_fraction;
+    if (!(decode_thread_fraction >= 0 && decode_thread_fraction <= 1))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "input_format_parquet_decode_thread_fraction must be in [0, 1], got {}", decode_thread_fraction);
+    const double other_memory_fraction = 1. - stages[size_t(ReadStage::ColumnData)].memory_target_fraction;
+    for (size_t i = 0; i < stages.size(); ++i)
+        stages[i].thread_target_fraction = i == size_t(ReadStage::ColumnData)
+            ? decode_thread_fraction
+            : stages[i].memory_target_fraction / other_memory_fraction * (1. - decode_thread_fraction);
+
+    /// Read-ahead of column data (`readAheadColumnData`) charges the compressed bytes it starts to the
+    /// `ColumnData` budget, as decoding does with its output. It may fill only this fraction of the budget,
+    /// so that read-ahead never takes the memory that decoding needs to admit the row groups it read.
+    column_data_read_ahead_memory_fraction = reader.options.format.parquet.prefetch_memory_fraction;
+    if (!(column_data_read_ahead_memory_fraction >= 0 && column_data_read_ahead_memory_fraction <= 1))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "input_format_parquet_prefetch_memory_fraction must be in [0, 1], got {}", column_data_read_ahead_memory_fraction);
+
     MemoryUsageDiff diff(ReadStage::NotStarted);
     if (reader.row_groups_ordered_by_top_k)
     {
-        top_k_admission.min_outstanding = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, 1.).parsing_threads;
+        top_k_admission.min_outstanding = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, 1., 1.).parsing_threads;
         admitTopKRowGroups(diff);
     }
     else
@@ -802,7 +824,7 @@ void ReadManager::flushMemoryUsageDiff(MemoryUsageDiff && diff)
         if (!should_schedule && d < 0)
         {
             const auto & stage = stages[i];
-            auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction);
+            auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction, stage.thread_target_fraction);
             should_schedule = checkTaskSchedulingLimits(
                 stage.memory_usage.load(std::memory_order_relaxed), 0,
                 stage.batches_in_progress.load(std::memory_order_relaxed), 0, limits);
@@ -826,7 +848,7 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
     if (stage_idx == ReadStage::ColumnData && column_data_read_ahead)
         prefetch_lock = std::shared_lock(column_data_prefetch_mutex);
 
-    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction);
+    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction, stage.thread_target_fraction);
     size_t memory_usage = stage.memory_usage.load(std::memory_order_relaxed);
     size_t batches_in_progress = stage.batches_in_progress.load(std::memory_order_relaxed);
 
@@ -967,13 +989,15 @@ void ReadManager::readAheadColumnData()
 {
     size_t depth = parser_shared_resources->getIOThreadsPerReader();
     Stage & stage = stages[size_t(ReadStage::ColumnData)];
-    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction);
+    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction, stage.thread_target_fraction);
     if (depth <= limits.parsing_threads)
         return;
 
-    size_t budget = limits.memory_high_watermark;
+    /// Read-ahead fills at most `column_data_read_ahead_memory_fraction` of the stage's budget; the rest is left to decoding.
+    size_t budget = size_t(static_cast<double>(limits.memory_high_watermark) * column_data_read_ahead_memory_fraction);
     if (auto available = getCurrentQueryAvailableMemory())
-        budget = std::min(budget, size_t(static_cast<double>(*available) * SharedResourcesExt::getMemoryFractionPerReader(*parser_shared_resources, stage.memory_target_fraction)));
+        budget = std::min(budget, size_t(static_cast<double>(*available) * column_data_read_ahead_memory_fraction
+            * SharedResourcesExt::getMemoryFractionPerReader(*parser_shared_resources, stage.memory_target_fraction)));
 
     MemoryUsageDiff diff(ReadStage::ColumnData);
     /// Row groups this pass cannot read ahead. It stops after `depth` of them, so passes do not rescan long runs of them.
@@ -1300,7 +1324,7 @@ PruningMemoryReservation ReadManager::pruningMemoryReservation(const MemoryUsage
     /// reserve the entire watermark, breaking its documented "total across those files" contract and
     /// overshooting the cap before scheduler throttling has a chance to help.
     size_t watermark = SharedResourcesExt::getLimitsPerReader(
-        *parser_shared_resources, stages[idx].memory_target_fraction).memory_high_watermark;
+        *parser_shared_resources, stages[idx].memory_target_fraction, stages[idx].thread_target_fraction).memory_high_watermark;
     /// Never let a tiny per-reader budget round down to 0, which `PruningMemoryReservation` reads as
     /// "unbounded"; a near-zero budget must instead mean "reserve nothing", i.e. skip pruning (full scan).
     watermark = std::max(watermark, size_t(1));
@@ -1387,7 +1411,7 @@ void ReadManager::runTask(Task task, bool last_in_batch, MemoryUsageDiff & diff)
                 chassert(task.row_subgroup_idx != UINT64_MAX);
                 reader.decodePrimitiveColumn(
                     column, column_info, row_subgroup.columns.at(task.column_idx),
-                    row_group, row_subgroup);
+                    row_group, row_subgroup, diff);
 
                 for (size_t i = prev_page_idx; i < column.data_pages_idx; ++i)
                 {

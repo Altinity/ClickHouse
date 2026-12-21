@@ -242,6 +242,14 @@ Schedule prefetches more aggressively if memory usage is below than threshold. P
 Approximate memory limit for Parquet reader v3. Limits how many row groups or columns can be read in parallel. When reading multiple files in one query, the limit is on total memory usage across those files.
 )", 0, \
         {"25.8", 4ul << 30, 4ul << 30, "New setting"}) \
+    DECLARE(Double, input_format_parquet_prefetch_memory_fraction, 0.6, R"(
+Advanced tuning knob for Parquet reader v3. When reading from object storage or a URL, the reader starts reading the column data of upcoming row groups before decoding them (read-ahead). This is the fraction of the column-data memory budget that read-ahead may fill; the rest is left for decoding. A higher value keeps more compressed data in flight to hide read latency (useful on high-latency storage such as S3); a lower value leaves more of the budget for decoded columns. Must be in [0, 1].
+)", 0, \
+        {"26.8", 0.6, 0.6, "New setting to tune the Parquet reader split of the column-data memory budget between compressed read-ahead and decode."}) \
+    DECLARE(Double, input_format_parquet_decode_thread_fraction, 0.375, R"(
+Advanced tuning knob for Parquet reader v3. The fraction of the parsing threads that decode column data; the other reader stages (dictionaries, bloom filters, page indexes), which mostly wait for reads, share the rest. Raise it to give decoding, the CPU-bound part of reading, more parallelism. Must be in [0, 1].
+)", 0, \
+        {"26.8", 0.375, 0.375, "New setting to tune the Parquet reader share of the parsing thread pool given to column decoding."}) \
     DECLARE(Bool, input_format_parquet_page_filter_push_down, true, R"(
 Skip pages using min/max values from column index.
 )", 0, \

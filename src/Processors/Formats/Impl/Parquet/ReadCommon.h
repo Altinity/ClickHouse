@@ -97,7 +97,8 @@ struct SharedResourcesExt
         size_t parsing_threads;
     };
 
-    static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
+    /// `memory_fraction` scales the memory watermarks, `thread_fraction` the parsing threads.
+    static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction);
     static double getMemoryFractionPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
 };
 
@@ -234,6 +235,9 @@ public:
         diff->allocated(amount);
         val += amount;
     }
+
+    /// How much memory this token currently charges.
+    size_t charged() const { return val; }
 
 private:
     ReadStage alloc_stage = ReadStage::Deallocated;

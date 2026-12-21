@@ -109,7 +109,11 @@ private:
         /// Tasks that are either in thread pool's queue or executing.
         std::atomic<size_t> batches_in_progress {0};
 
+        /// Share of the query-global memory budget for this stage, kept separate from the thread
+        /// share so a stage needing parallelism but little memory isn't forced to trade one off.
         double memory_target_fraction = 1;
+        /// Share of the parsing thread pool for this stage, independent of the memory share.
+        double thread_target_fraction = 1;
 
         /// We take advantage of the fact that each <row group, stage> pair can have at most one group
         /// of tasks in flight at a time. E.g. we create tasks to read columns in subgroup n, then
@@ -148,6 +152,8 @@ private:
 
     /// Whether readAheadColumnData starts ColumnData prefetches of schedulable row groups ahead of their decoding.
     bool column_data_read_ahead = false;
+    /// Share of the ColumnData stage's memory budget that read-ahead may fill (input_format_parquet_prefetch_memory_fraction).
+    double column_data_read_ahead_memory_fraction = 1;
     /// Held shared by ColumnData admission rounds and exclusively by readAheadColumnData, which never overlaps them.
     SharedMutex column_data_prefetch_mutex;
     /// Row groups whose current ColumnData prefetches were started by read-ahead and whose decoding
