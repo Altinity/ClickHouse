@@ -172,7 +172,7 @@ void ReadPipeline::needLongConnectionLimit(std::shared_ptr<LongConnectionLimit> 
     long_connection_limit = std::move(limit);
 }
 
-void ReadPipeline::needFileView(String file_name, size_t left_bound, size_t right_bound)
+void ReadPipeline::needFileView(String file_name, size_t left_bound, size_t right_bound, FileViewFactory factory)
 {
     if (right_bound < left_bound)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
@@ -180,7 +180,8 @@ void ReadPipeline::needFileView(String file_name, size_t left_bound, size_t righ
     file_view = FileViewStage{
         .file_name = std::move(file_name),
         .left_bound = left_bound,
-        .right_bound = right_bound};
+        .right_bound = right_bound,
+        .factory = std::move(factory)};
 }
 
 std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::build() const
@@ -795,6 +796,9 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapFileView(std::unique_p
     /// object-storage reader and its range requests stay drainable (connection-pool friendly).
     if (!file_view)
         return impl;
+
+    if (file_view->factory)
+        return file_view->factory(std::move(impl), file_view->file_name, file_view->left_bound, file_view->right_bound);
 
     return std::make_unique<ReadBufferFromFileView>(
         std::move(impl), file_view->file_name, file_view->left_bound, file_view->right_bound);

@@ -9,33 +9,20 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInstrumentedBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
 #include <Common/ProfileEvents.h>
 #include <Poco/Exception.h>
 #include <algorithm>
 #include <atomic>
 #include <memory>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace ProfileEvents
 {
-extern const Event CASGCRetiredCondemned;
-extern const Event CASGCRetireReplaced;
-extern const Event CASMountRenewalAttempts;
-extern const Event CASMountRenewalRetries;
-extern const Event CASMountRenewalResolved;
-extern const Event CASMountRenewalRecovered;
 extern const Event CASMountRenewalDeadlineExceeded;
-extern const Event CASBlobIntentGet;
-extern const Event CASBlobIntentPut;
-extern const Event CASBlobIntentDelete;
-extern const Event CASBlobIntentList;
-extern const Event CASBlobGet;
-extern const Event CASBlobPut;
-extern const Event CASBlobDelete;
-extern const Event CASBlobList;
-extern const Event CASOtherPutDeduplicated;
 }
 
 using namespace DB::Cas;
@@ -96,43 +83,6 @@ CasRequestBudget renewalCounterBudget(uint32_t /*max_attempts*/ = 2)
     };
 }
 
-struct RenewalCounterSnapshot
-{
-    uint64_t attempts;
-    uint64_t retries;
-    uint64_t resolved;
-    uint64_t recovered;
-    uint64_t deadline_exceeded;
-};
-
-RenewalCounterSnapshot renewalCounters()
-{
-    using ProfileEvents::global_counters;
-    return {
-        .attempts = global_counters[ProfileEvents::CASMountRenewalAttempts],
-        .retries = global_counters[ProfileEvents::CASMountRenewalRetries],
-        .resolved = global_counters[ProfileEvents::CASMountRenewalResolved],
-        .recovered = global_counters[ProfileEvents::CASMountRenewalRecovered],
-        .deadline_exceeded = global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded],
-    };
-}
-
-void expectRenewalCounterDelta(
-    const RenewalCounterSnapshot & before,
-    const RenewalCounterSnapshot & after,
-    uint64_t attempts,
-    uint64_t retries,
-    uint64_t resolved,
-    uint64_t recovered,
-    uint64_t deadline_exceeded)
-{
-    EXPECT_EQ(after.attempts - before.attempts, attempts);
-    EXPECT_EQ(after.retries - before.retries, retries);
-    EXPECT_EQ(after.resolved - before.resolved, resolved);
-    EXPECT_EQ(after.recovered - before.recovered, recovered);
-    EXPECT_EQ(after.deadline_exceeded - before.deadline_exceeded, deadline_exceeded);
-}
-
 /// Publish ONE ref naming a single-blob part through the real writer sequence (mirrors
 /// `publishOneBlobPart` in `gtest_cas_gc_leak.cpp`, duplicated here because that helper has internal
 /// linkage in its own translation unit).
@@ -156,9 +106,10 @@ ManifestId publishOneBlobPart(
     return id;
 }
 
-TEST(CASObservability, RenewalCountersHaveExactPhysicalAndLogicalDeltas)
+/// A renewal that committed at once writes no row; one that recovered writes one row saying how.
+TEST(CASObservability, RenewalReportsItsAttemptsAndHowItRecovered)
 {
-    const auto run = [](RenewalCounterBackend::Fault fault, uint64_t attempts, uint64_t retries, uint64_t resolved, uint64_t recovered)
+    const auto run = [](RenewalCounterBackend::Fault fault, uint64_t attempts, std::optional<CasReasonCode> recovered_by)
     {
         auto backend = std::make_shared<RenewalCounterBackend>();
         backend->setAttemptTimeoutMs(renewalCounterBudget().attempt_timeout_ms);
@@ -167,7 +118,7 @@ TEST(CASObservability, RenewalCountersHaveExactPhysicalAndLogicalDeltas)
         /// by-reference capture of a local would dangle.
         const uint64_t boot_ms = 100;
         auto store = Pool::open(backend, PoolConfig{
-            .pool_prefix = "renewal-counter-" + std::to_string(attempts) + "-" + std::to_string(resolved),
+            .pool_prefix = "renewal-counter-" + std::to_string(attempts) + "-" + std::to_string(recovered_by.has_value()),
             .server_root_id = "test",
             .mount_lease_ttl_ms = std::chrono::milliseconds(1000),
             .cas_request_budget = renewalCounterBudget(),
@@ -176,16 +127,31 @@ TEST(CASObservability, RenewalCountersHaveExactPhysicalAndLogicalDeltas)
                 return boot_ms;
             },
         });
+        auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+        store->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
         backend->fault = fault;
-        const RenewalCounterSnapshot before = renewalCounters();
+        const uint64_t deadlines_before = ProfileEvents::global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded];
         EXPECT_NO_THROW(store->renewWatermarkOnce());
-        const RenewalCounterSnapshot after = renewalCounters();
-        expectRenewalCounterDelta(before, after, attempts, retries, resolved, recovered, 0);
+        store->setEventSink(nullptr);
+
+        EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded] - deadlines_before, 0u)
+            << "a renewal that recovers within its deadline must not count a missed deadline";
+        EXPECT_EQ(static_cast<uint64_t>(store->renewalProgress().attempts_sent), attempts);
+        const std::vector<CasEvent> rows = events->typed(CasLogEventType::MountLeaseRenew);
+        if (!recovered_by)
+        {
+            EXPECT_TRUE(rows.empty());
+            return;
+        }
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].status, CasEventStatus::Ok);
+        EXPECT_EQ(rows[0].reason, *recovered_by);
+        EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(attempts));
     };
 
-    run(RenewalCounterBackend::Fault::None, /*attempts=*/1, /*retries=*/0, /*resolved=*/0, /*recovered=*/0);
-    run(RenewalCounterBackend::Fault::ThrowBefore, /*attempts=*/2, /*retries=*/1, /*resolved=*/0, /*recovered=*/1);
-    run(RenewalCounterBackend::Fault::LandThenThrow, /*attempts=*/1, /*retries=*/0, /*resolved=*/1, /*recovered=*/1);
+    run(RenewalCounterBackend::Fault::None, /*attempts=*/1, std::nullopt);
+    run(RenewalCounterBackend::Fault::ThrowBefore, /*attempts=*/2, CasReasonCode::AttemptRetried);
+    run(RenewalCounterBackend::Fault::LandThenThrow, /*attempts=*/1, CasReasonCode::OutcomeReadBack);
 }
 
 TEST(CASObservability, ExternalLeaseDeadlineCountsOnceWithoutReconstructingAttempts)
@@ -212,12 +178,10 @@ TEST(CASObservability, ExternalLeaseDeadlineCountsOnceWithoutReconstructingAttem
     /// however much a single attempt reserves, so nothing can be started and the logical renewal ends
     /// without reconstructing a sent attempt.
     boot_ms->store(1090);
-    const RenewalCounterSnapshot before = renewalCounters();
+    const uint64_t deadlines_before = ProfileEvents::global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded];
     EXPECT_THROW(store->renewWatermarkOnce(), DB::Exception);
-    const RenewalCounterSnapshot after = renewalCounters();
-    expectRenewalCounterDelta(
-        before, after, /*attempts=*/0, /*retries=*/0, /*resolved=*/0, /*recovered=*/0,
-        /*deadline_exceeded=*/1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded] - deadlines_before, 1u);
+    EXPECT_EQ(store->renewalProgress().attempts_sent, 0u);
 }
 
 }
@@ -247,16 +211,12 @@ TEST(CASObservability, StageManifestEmitsManifestPut)
     const ManifestId id = build->stageManifest({e});
     s->setEventSink(nullptr);
 
-    const std::vector<CasEvent> observed = seen->snapshot();
-    EXPECT_EQ(std::count_if(observed.begin(), observed.end(),
-        [](const CasEvent & x){ return x.type == CasEventType::ManifestPut; }), 1);
-
-    const auto it = std::find_if(observed.begin(), observed.end(),
-        [](const CasEvent & x){ return x.type == CasEventType::ManifestPut; });
-    ASSERT_NE(it, observed.end());
-    EXPECT_EQ(it->object_kind, CasEventObjectKind::Manifest);
-    EXPECT_EQ(it->object_hash, manifestRefDebugString(id.ref));
-    EXPECT_FALSE(it->token.empty());
+    const auto writes = seen->typed(CasLogEventType::ManifestWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(writes[0].reason, CasReasonCode::None);
+    EXPECT_EQ(writes[0].manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_FALSE(writes[0].object_version.empty());
 }
 
 /// `PartWriteTxn::abandon` removes a live precommit's owner binding (the correctness-bearing step) but never
@@ -288,17 +248,13 @@ TEST(CASObservability, AbandonEmitsPrecommitRemoved)
     build->abandon();
     s->setEventSink(nullptr);
 
-    const std::vector<CasEvent> observed = seen->snapshot();
-    EXPECT_EQ(std::count_if(observed.begin(), observed.end(),
-        [](const CasEvent & x){ return x.type == CasEventType::PrecommitRemoved; }), 1);
-
-    const auto it = std::find_if(observed.begin(), observed.end(),
-        [](const CasEvent & x){ return x.type == CasEventType::PrecommitRemoved; });
-    ASSERT_NE(it, observed.end());
-    EXPECT_EQ(it->namespace_, ns.string());
-    EXPECT_EQ(it->ref_name, "all_0_0_0");
-    EXPECT_EQ(it->object_kind, CasEventObjectKind::Root);
-    EXPECT_EQ(it->object_hash, manifestRefDebugString(id.ref));
+    const auto removals = seen->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(removals.size(), 1u);
+    EXPECT_EQ(removals[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(removals[0].reason, CasReasonCode::None);
+    EXPECT_EQ(removals[0].namespace_, ns.string());
+    EXPECT_EQ(removals[0].ref_name, "all_0_0_0");
+    EXPECT_EQ(removals[0].manifest_id, manifestRefDebugString(id.ref));
 }
 
 /// A build that never precommitted has nothing to remove: `abandon` must not fabricate a
@@ -328,18 +284,19 @@ TEST(CASObservability, AbandonWithoutPrecommitEmitsNoPrecommitRemoved)
     s->setEventSink(nullptr);
 
     const std::vector<CasEvent> observed = seen->snapshot();
-    EXPECT_EQ(std::count_if(observed.begin(), observed.end(),
-        [](const CasEvent & x){ return x.type == CasEventType::PrecommitRemoved; }), 0);
+    EXPECT_EQ(std::count_if(observed.begin(), observed.end(), [](const CasEvent & x)
+        {
+            return x.event_type == CasLogEventType::PrecommitRemove;
+        }), 0);
 }
 
 /// A republication that supersedes a stale retired entry is one physical condemnation: the supersede branch in
 /// `closeBlob` (`CasBlobInDegree.cpp`) must not also go through the fresh-condemn observation, which would emit
-/// `blob_retire` beside `blob_retire_replaced` and count `CASGCRetiredCondemned` twice. Drives the same condemn-A /
+/// `blob_retire` beside `blob_retire_replaced`. Drives the same condemn-A /
 /// republish-B / drop-B sequence as `CASGCLeak.ResurrectReplacedIncarnationReclaimed`, then isolates the ONE round
 /// that folds B's create+drop and supersedes A's stale retired entry: that round must emit exactly one
 /// `blob_retire_replaced` (carrying the STALE token A in `detail["superseded_token"]`), ZERO
-/// `blob_retire` for this hash, one `CASGCRetireReplaced` increment, and NO `CASGCRetiredCondemned`
-/// double-count.
+/// `blob_retire` for this hash.
 TEST(CASObservability, ResurrectSupersedeEmitsOnlyRetireReplacedWithOldToken)
 {
     std::shared_ptr<InMemoryBackend> b;
@@ -378,11 +335,7 @@ TEST(CASObservability, ResurrectSupersedeEmitsOnlyRetireReplacedWithOldToken)
     s->renewWatermarkOnce();
 
     /// 3. The NEXT round folds r2's create+drop in one pass and must SUPERSEDE A's stale retired entry
-    /// with a fresh condemn of B (peek, not the fresh-transition job). Capture events + the
-    /// counters for exactly THIS round.
-    using ProfileEvents::global_counters;
-    const auto condemned_before = global_counters[ProfileEvents::CASGCRetiredCondemned];
-    const auto replaced_before  = global_counters[ProfileEvents::CASGCRetireReplaced];
+    /// with a fresh condemn of B (peek, not the fresh-transition job). Capture the events of exactly THIS round.
 
     s->setEventSink([seen](const CasEvent & e)
     {
@@ -392,35 +345,24 @@ TEST(CASObservability, ResurrectSupersedeEmitsOnlyRetireReplacedWithOldToken)
     s->setEventSink(nullptr);
     ASSERT_TRUE(rep.acquired_lease);
 
-    const auto condemned_after = global_counters[ProfileEvents::CASGCRetiredCondemned];
-    const auto replaced_after  = global_counters[ProfileEvents::CASGCRetireReplaced];
-
-    /// Phase 3 (mixed-algo pools): event `object_hash` renders are `blobIdOf(ref)` ("<algoName>:<hex>"),
-    /// never a bare hex.
+    /// `blob_hash` renders are `blobIdOf(ref)` ("<algoName>:<hex>"), never a bare hex.
     const String hash_hex = DB::Cas::blobIdOf(DB::Cas::BlobRef{DB::Cas::BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(u128Of(P))});
-    const auto is_this_blob = [&](const CasEvent & e){ return e.object_hash == hash_hex; };
 
-    const std::vector<CasEvent> observed = seen->snapshot();
-    EXPECT_EQ(std::count_if(observed.begin(), observed.end(),
-        [&](const CasEvent & e){ return is_this_blob(e) && e.type == CasEventType::BlobRetire; }), 0)
-        << "supersede must not also emit blob_retire (that is the fresh-condemn hook's event)";
+    std::vector<CasEvent> condemn_events;
+    for (const CasEvent & e : seen->snapshot())
+        if (e.event_type == CasLogEventType::BlobCondemn && e.blob_hash == hash_hex)
+            condemn_events.push_back(e);
+    ASSERT_EQ(condemn_events.size(), 1u) << "exactly one condemnation row for the supersede, none from the fresh-condemn hook";
+    const CasEvent & replaced = condemn_events[0];
+    EXPECT_EQ(replaced.status, CasEventStatus::Ok);
+    EXPECT_EQ(replaced.reason, CasReasonCode::None);
+    /// Version texts are dialect-qualified ("emulated:<value>", matching `Etag::render` and `PersistedEtag`'s wire word).
+    EXPECT_EQ(replaced.object_version, hB->etag.render()) << "the row's own version is the fresh CURRENT token B";
+    EXPECT_EQ(replaced.old_object_version, hA->etag.render())
+        << "old_object_version must name the stale token (A) that republication replaced";
+    EXPECT_EQ(replaced.gc_round_number, rep.round);
+    EXPECT_EQ(replaced.payload_bytes, hB->size - s->poolMeta().blob_header_len);
 
-    std::vector<CasEvent> replaced_events;
-    std::copy_if(observed.begin(), observed.end(), std::back_inserter(replaced_events),
-        [&](const CasEvent & e){ return is_this_blob(e) && e.type == CasEventType::BlobRetireReplaced; });
-    ASSERT_EQ(replaced_events.size(), 1u) << "exactly one blob_retire_replaced for the supersede";
-    /// The event's token text is dialect-qualified ("emulated:<value>", matching `Etag::render`
-    /// and `PersistedEtag`'s wire word).
-    EXPECT_EQ(replaced_events[0].token, hB->etag.render())
-        << "the event's own token is the fresh CURRENT token B";
-    ASSERT_TRUE(replaced_events[0].detail.count("superseded_token"));
-    EXPECT_FALSE(replaced_events[0].detail.at("superseded_token").empty());
-    EXPECT_EQ(replaced_events[0].detail.at("superseded_token"), hA->etag.render())
-        << "superseded_token must name the stale token (A) that republication replaced";
-
-    EXPECT_EQ(replaced_after - replaced_before, 1u) << "CASGCRetireReplaced increments exactly once";
-    EXPECT_EQ(condemned_after - condemned_before, 0u)
-        << "supersede peek must not fresh-condemn -- CASGCRetiredCondemned must not double-count";
 
     /// Size units: supersede-minted and fresh-condemn entries share one persisted `RetiredSet`, so both carry the
     /// payload size, not the physical size `backend.head(...)` reports. The superseded entry (now naming the fresh
@@ -584,15 +526,14 @@ TEST(CASObservability, CaInspectUnknownKeyThrows)
     EXPECT_THROW(caInspectToJson(layout, "p/not/a/ca/object", "xxxx"), DB::Exception);   /// BAD_ARGUMENTS
 }
 
-TEST(CASObservability, IntentKeysClassifyAsBlobIntent)
+TEST(CASObservability, IntentKeysClassifyAsIntent)
 {
     const Layout layout("p");
     const BlobRef ref{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(7))};
     const CanonicalIdentity identity{Dialect::ETag, "616263"};
-    EXPECT_EQ(classifyCasNs(layout.blobIntentKey(ref, identity), layout.poolPrefix()), CasNs::BlobIntent);
-    EXPECT_EQ(classifyCasNs(layout.blobIntentsPrefix(), layout.poolPrefix()), CasNs::BlobIntent);
-    EXPECT_EQ(classifyCasNs(layout.blobKey(ref), layout.poolPrefix()), CasNs::Blob) << "positive control";
-    EXPECT_EQ(CAS_NS_COUNT, 7u);
+    EXPECT_EQ(classifyCasObject(layout.blobIntentKey(ref, identity), layout.poolPrefix()), CasObject::Intent);
+    EXPECT_EQ(classifyCasObject(layout.blobIntentsPrefix(), layout.poolPrefix()), CasObject::Intent);
+    EXPECT_EQ(classifyCasObject(layout.blobKey(ref), layout.poolPrefix()), CasObject::Blob) << "positive control";
 }
 
 /// A pool prefix may contain the name of a key family; only the components after the prefix classify a key.
@@ -602,27 +543,26 @@ TEST(CASObservability, KeysClassifyByTheComponentAfterThePoolPrefix)
     const BlobRef ref{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(7))};
     const CanonicalIdentity identity{Dialect::ETag, "616263"};
     const String & prefix = layout.poolPrefix();
-    EXPECT_EQ(classifyCasNs(layout.blobKey(ref), prefix), CasNs::Blob);
-    EXPECT_EQ(classifyCasNs(layout.blobsPrefix(), prefix), CasNs::Blob);
-    EXPECT_EQ(classifyCasNs(layout.gcStateKey(), prefix), CasNs::Gc);
-    EXPECT_EQ(classifyCasNs(layout.namespaceRootPrefix(), prefix), CasNs::Root);
-    EXPECT_EQ(classifyCasNs(layout.poolMetaKey(), prefix), CasNs::Other);
-    EXPECT_EQ(classifyCasNs(layout.blobIntentKey(ref, identity), prefix), CasNs::BlobIntent) << "positive control";
+    EXPECT_EQ(classifyCasObject(layout.blobKey(ref), prefix), CasObject::Blob);
+    EXPECT_EQ(classifyCasObject(layout.blobsPrefix(), prefix), CasObject::Blob);
+    EXPECT_EQ(classifyCasObject(layout.gcStateKey(), prefix), CasObject::GcState);
+    EXPECT_EQ(classifyCasObject(layout.namespaceRootPrefix(), prefix), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject(layout.poolMetaKey(), prefix), CasObject::Other);
+    EXPECT_EQ(classifyCasObject(layout.blobIntentKey(ref, identity), prefix), CasObject::Intent) << "positive control";
 
     auto instrumented = std::make_shared<InstrumentedBackend>(std::make_shared<InMemoryBackend>(), prefix);
     CasRequests requests = DB::Cas::tests::openRequestsForTest(instrumented);
     CasOperation op = requests.admit();
-    using ProfileEvents::global_counters;
-    const uint64_t blob_put = global_counters[ProfileEvents::CASBlobPut];
-    const uint64_t intent_put = global_counters[ProfileEvents::CASBlobIntentPut];
+    const auto puts = [](CasObject object)
+    {
+        return casRequestCount(object, CasRequest::Put, CasRequestOutcome::Ok)
+            + casRequestCount(object, CasRequest::Put, CasRequestOutcome::Exists);
+    };
+    const double blob_put = puts(CasObject::Blob);
+    const double intent_put = puts(CasObject::Intent);
     ASSERT_TRUE(std::holds_alternative<Committed>(op.create(layout.blobKey(ref), "x", Retry::once())));
-#if !WITH_COVERAGE
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPut] - blob_put, 1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobIntentPut] - intent_put, 0u);
-#else
-    (void)blob_put;
-    (void)intent_put;
-#endif
+    EXPECT_EQ(puts(CasObject::Blob) - blob_put, 1);
+    EXPECT_EQ(puts(CasObject::Intent) - intent_put, 0);
 }
 
 TEST(CASObservability, IntentRequestsCountInTheirOwnClass)
@@ -636,17 +576,26 @@ TEST(CASObservability, IntentRequestsCountInTheirOwnClass)
     const CanonicalIdentity identity{Dialect::ETag, "616263"};
     const String key = layout.blobIntentKey(ref, identity);
 
-    using ProfileEvents::global_counters;
-    const auto count = [](ProfileEvents::Event event) -> uint64_t { return global_counters[event]; };
-    const auto intent_get = count(ProfileEvents::CASBlobIntentGet);
-    const auto intent_put = count(ProfileEvents::CASBlobIntentPut);
-    const auto intent_delete = count(ProfileEvents::CASBlobIntentDelete);
-    const auto intent_list = count(ProfileEvents::CASBlobIntentList);
-    const auto blob_get = count(ProfileEvents::CASBlobGet);
-    const auto blob_put = count(ProfileEvents::CASBlobPut);
-    const auto blob_delete = count(ProfileEvents::CASBlobDelete);
-    const auto blob_list = count(ProfileEvents::CASBlobList);
-    const auto other_put_deduplicated = count(ProfileEvents::CASOtherPutDeduplicated);
+    using Cell = std::tuple<CasObject, CasRequest, CasRequestOutcome>;
+    const std::vector<Cell> cells = {
+        {CasObject::Intent, CasRequest::Put, CasRequestOutcome::Ok},
+        {CasObject::Intent, CasRequest::Put, CasRequestOutcome::Exists},
+        {CasObject::Intent, CasRequest::Get, CasRequestOutcome::Ok},
+        {CasObject::Intent, CasRequest::Get, CasRequestOutcome::Miss},
+        {CasObject::Intent, CasRequest::List, CasRequestOutcome::Ok},
+        {CasObject::Intent, CasRequest::DeleteBatch, CasRequestOutcome::Ok},
+        {CasObject::Other, CasRequest::Put, CasRequestOutcome::Exists},
+        {CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok},
+        {CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok},
+        {CasObject::Blob, CasRequest::List, CasRequestOutcome::Ok},
+        {CasObject::Blob, CasRequest::Get, CasRequestOutcome::Ok},
+        {CasObject::Blob, CasRequest::Get, CasRequestOutcome::Miss},
+        {CasObject::Blob, CasRequest::Put, CasRequestOutcome::Exists},
+    };
+    const auto value = [](const Cell & cell) { return std::apply(casRequestCount, cell); };
+    std::vector<double> before;
+    for (const Cell & cell : cells)
+        before.push_back(value(cell));
 
     ASSERT_TRUE(std::holds_alternative<Committed>(op.create(key, "x", Retry::once())));
     /// An equal-occupant create: a 412 the protocol sends routinely, then the resolve read.
@@ -659,28 +608,15 @@ TEST(CASObservability, IntentRequestsCountInTheirOwnClass)
     op.removeManyWriteOnce({layout.writeOnceBlobIntentKey(ref, identity)}, Retry::once());
     EXPECT_FALSE(op.read(key, Retry::once()).has_value()) << "positive control: the delete happened";
 
-#if !WITH_COVERAGE
-    EXPECT_EQ(count(ProfileEvents::CASBlobIntentPut) - intent_put, 2u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobIntentGet) - intent_get, 3u);
-    EXPECT_EQ(count(ProfileEvents::CASOtherPutDeduplicated) - other_put_deduplicated, 0u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobIntentList) - intent_list, 1u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobIntentDelete) - intent_delete, 1u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobGet) - blob_get, 0u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobPut) - blob_put, 0u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobDelete) - blob_delete, 0u);
-    EXPECT_EQ(count(ProfileEvents::CASBlobList) - blob_list, 0u);
-#else
-    (void)intent_get; (void)intent_put; (void)intent_delete; (void)intent_list;
-    (void)blob_get; (void)blob_put; (void)blob_delete; (void)blob_list; (void)other_put_deduplicated;
-#endif
+    const std::vector<double> expected = {1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t i = 0; i < cells.size(); ++i)
+        EXPECT_EQ(value(cells[i]) - before[i], expected[i]) << "cell " << i;
 }
 
 TEST(CASObservability, IntentCountersAreRegistered)
 {
     const std::vector<std::string_view> names{
-        "CASGCIntentCreated", "CASGCIntentConfirmedExisting", "CASGCIntentUnconfirmedCarry", "CASGCIntentDeleted",
-        "CASGCIntentLeftOnSpare", "CASGCIntentDeletedOnSpare", "CASGCIntentTokenRejected", "CASBlobReuseIntentPresent",
-        "CASBlobReuseTokenRejected"};
+        "CASGCIntentCreatesUnconfirmed", "CASGCIntentTokenRejected", "CASBlobReuseTokenRejected"};
     for (const std::string_view name : names)
     {
         std::optional<ProfileEvents::Event> found;
@@ -771,17 +707,17 @@ FreshTransitionPool prepareFreshTransitions(uint64_t width)
     return pool;
 }
 
-bool isFreshTransitionTrail(CasEventType type)
+bool isFreshTransitionTrail(const CasEvent & e)
 {
-    return type == CasEventType::IndegZero || type == CasEventType::GcRetireObserve || type == CasEventType::BlobRetire
-        || type == CasEventType::CorruptDecode;
+    return e.event_type == CasLogEventType::BlobCondemn || e.event_type == CasLogEventType::BlobHeaderValidate;
 }
+
+using TrailEntry = std::tuple<CasLogEventType, CasEventStatus, CasReasonCode>;
 
 struct FreshTrail
 {
-    /// Per blob, its trail events in order, as `type` or `type:outcome`.
-    std::map<String, std::vector<String>> by_blob;
-    size_t indeg_zero = 0;
+    /// Per blob, its trail events in order.
+    std::map<String, std::vector<TrailEntry>> by_blob;
     std::map<String, UInt64> reduce;
 };
 
@@ -792,7 +728,7 @@ void runFreshTransitionRound(uint64_t width, FreshTrail & trail)
     pool.store->setEventSink([seen](const CasEvent & e) { seen->push(e); });
     pool.gc->setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_reduce")
+        if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             trail.reduce = rec.metrics;
     });
     const RoundReport report = pool.gc->runRegularRound();
@@ -808,14 +744,10 @@ void runFreshTransitionRound(uint64_t width, FreshTrail & trail)
     for (size_t i = 0; i < events.size(); ++i)
     {
         const CasEvent & e = events[i];
-        const auto name = names.find(e.object_hash);
-        if (name == names.end() || !isFreshTransitionTrail(e.type))
+        const auto name = names.find(e.blob_hash);
+        if (name == names.end() || !isFreshTransitionTrail(e))
             continue;
-        trail.indeg_zero += e.type == CasEventType::IndegZero;
-        String entry = toString(e.type);
-        if (e.type == CasEventType::GcRetireObserve)
-            entry += ":" + e.outcome;
-        trail.by_blob[name->second].push_back(entry);
+        trail.by_blob[name->second].push_back({e.event_type, e.status, e.reason});
         positions[name->second].push_back(i);
     }
     for (const auto & [name, at] : positions)
@@ -824,8 +756,8 @@ void runFreshTransitionRound(uint64_t width, FreshTrail & trail)
 
 }
 
-/// Each fresh transition leaves `IndegZero`, `GcRetireObserve`, then `BlobRetire` or `CorruptDecode`, adjacent, and
-/// the same sequence at every width.
+/// Each fresh transition leaves one `BlobCondemn` row, or `BlobHeaderValidate` for an undecodable body, the same at
+/// every width.
 TEST(CASObservability, FreshTransitionTrailIsTheSameAtWidthOneAndEight)
 {
     FreshTrail one;
@@ -833,17 +765,16 @@ TEST(CASObservability, FreshTransitionTrailIsTheSameAtWidthOneAndEight)
     ASSERT_NO_FATAL_FAILURE(runFreshTransitionRound(1, one));
     ASSERT_NO_FATAL_FAILURE(runFreshTransitionRound(8, eight));
 
-    std::map<String, std::vector<String>> expected;
-    expected["blob 0"] = {"indegree_zero", "gc_retire_observe:absent"};
-    expected["blob 1"] = {"indegree_zero", "gc_retire_observe:present", "corrupt_decode"};
+    std::map<String, std::vector<TrailEntry>> expected;
+    expected["blob 0"] = {{CasLogEventType::BlobCondemn, CasEventStatus::Skipped, CasReasonCode::ObjectAbsent}};
+    expected["blob 1"] = {{CasLogEventType::BlobHeaderValidate, CasEventStatus::Failed, CasReasonCode::None}};
     for (size_t i = 2; i < kFreshBlobs; ++i)
-        expected[fmt::format("blob {}", i)] = {"indegree_zero", "gc_retire_observe:present", "blob_retire"};
+        expected[fmt::format("blob {}", i)] = {{CasLogEventType::BlobCondemn, CasEventStatus::Ok, CasReasonCode::None}};
     for (const FreshTrail * trail : {&one, &eight})
     {
         SCOPED_TRACE(trail == &one ? "width 1" : "width 8");
         EXPECT_EQ(trail->by_blob, expected);
-        EXPECT_EQ(trail->indeg_zero, kFreshBlobs);
-        EXPECT_EQ(trail->reduce.at("candidate_head_takes"), trail->indeg_zero);
+        EXPECT_EQ(trail->reduce.at("candidate_head_takes"), kFreshBlobs);
     }
 }
 
@@ -879,7 +810,7 @@ TEST(CASObservability, AFailedFreshTransitionJobLeavesNoTrail)
             const String id = blobIdOf(target);
             const std::vector<CasEvent> events = seen->snapshot();
             for (const CasEvent & e : events)
-                EXPECT_FALSE(isFreshTransitionTrail(e.type) && e.object_hash == id) << toString(e.type) << " names the failed blob";
+                EXPECT_FALSE(isFreshTransitionTrail(e) && e.blob_hash == id) << "a trail row names the failed blob";
         }
     }
 }

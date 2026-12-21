@@ -537,7 +537,7 @@ def _opaque_generation_evidence(node, query):
     generations = [line.strip().strip('"') for line in raw.strip().splitlines() if line.strip()]
     return (
         len(generations),
-        bool(generations) and all(generation.isdigit() for generation in generations),
+        bool(generations) and all(generation.startswith("generation:") and generation[len("generation:"):].isdigit() for generation in generations),
         tuple(hashlib.sha256(generation.encode("utf-8")).hexdigest() for generation in generations),
     )
 
@@ -545,31 +545,27 @@ def _opaque_generation_evidence(node, query):
 def _cas_generation_domain(node, disk):
     """Whether this disk recorded generations and every recorded value belongs to the numeric domain."""
     __tracebackhide__ = True
-    # Only rows about an OBJECT carry an incarnation token. The part-build lifecycle events that carry
-    # a token at all (`build_start`, `precommit`, `build_publish`, `build_abort`) reuse the column for
-    # the 128-bit build id in hex and have `object_kind = 'none'`; seen on live GCS 2026-09-02, where
-    # they were the only non-numeric values and every manifest/blob token was a generation.
     count, all_numeric, _digests = _opaque_generation_evidence(
         node,
-        "SELECT DISTINCT token FROM system.cas_log WHERE disk_name = '{}' AND token != '' AND object_kind != 'none' FORMAT TSV".format(disk),
+        "SELECT DISTINCT object_version FROM system.cas_log WHERE disk_name = '{}' AND object_version != '' FORMAT TSV".format(disk),
     )
     return count > 0, all_numeric
 
 
-def _cas_event_generation_evidence(node, disk, object_hash, event_type, outcome=""):
+def _cas_event_generation_evidence(node, disk, blob_hash, event_type, status=""):
     """Return count, numeric-domain evidence, and an opaque digest for one CAS event generation."""
     __tracebackhide__ = True
     clauses = [
         "disk_name = '{}'".format(disk),
-        "object_hash = '{}'".format(object_hash),
+        "blob_hash = '{}'".format(blob_hash),
         "event_type = '{}'".format(event_type),
-        "token != ''",
+        "object_version != ''",
     ]
-    if outcome:
-        clauses.append("outcome = '{}'".format(outcome))
+    if status:
+        clauses.append("status = '{}'".format(status))
     count, all_numeric, digests = _opaque_generation_evidence(
         node,
-        "SELECT token FROM system.cas_log WHERE {} ORDER BY event_time_microseconds FORMAT TSV".format(" AND ".join(clauses)),
+        "SELECT object_version FROM system.cas_log WHERE {} ORDER BY event_time_microseconds FORMAT TSV".format(" AND ".join(clauses)),
     )
     return count, all_numeric, digests[0] if count == 1 else ""
 
@@ -578,7 +574,7 @@ def _query_id(scenario, auth_mode):
     return "task10_{}_{}_{}".format(scenario, auth_mode, RUN_ID)
 
 
-def _cas_events(node, disk, query_id="", event_types=(), object_hash=""):
+def _cas_events(node, disk, query_id="", event_types=(), blob_hash=""):
     """Return attributable CAS events without ever reading configuration or authentication data."""
     __tracebackhide__ = True
     node.query("SYSTEM FLUSH LOGS")
@@ -587,12 +583,12 @@ def _cas_events(node, disk, query_id="", event_types=(), object_hash=""):
         clauses.append("query_id = '{}'".format(query_id))
     if event_types:
         clauses.append("event_type IN ({})".format(", ".join("'{}'".format(event_type) for event_type in event_types)))
-    if object_hash:
-        clauses.append("object_hash = '{}'".format(object_hash))
-    raw = node.query("SELECT event_type, object_hash, outcome, detail FROM system.cas_log WHERE {} ORDER BY event_time_microseconds FORMAT JSONEachRow".format(" AND ".join(clauses)))
+    if blob_hash:
+        clauses.append("blob_hash = '{}'".format(blob_hash))
+    raw = node.query("SELECT event_type, blob_hash, status, reason, payload_bytes, transport FROM system.cas_log WHERE {} ORDER BY event_time_microseconds FORMAT JSONEachRow".format(" AND ".join(clauses)))
     events = [json.loads(line) for line in raw.splitlines() if line]
     for event in events:
-        event.pop("token", None)
+        event.pop("object_version", None)
     return events
 
 
@@ -615,22 +611,24 @@ def _query_profile_events(node, query_id, names):
     return json.loads(raw)
 
 
-def _assert_one_head_per_blob_task(node, query_id):
+def _assert_every_blob_head_answered(node, query_id):
     profile = _query_profile_events(
         node,
         query_id,
-        ("CASBlobUploadFanoutTasks", "CASBlobHead", "CASBlobHeadMiss"),
+        ("S3HeadObject", "CASBlobsWritten", "CASBlobsReused", "S3GetObject"),
     )
-    tasks = profile["CASBlobUploadFanoutTasks"]
-    assert tasks > 0, profile
-    assert profile["CASBlobHead"] + profile["CASBlobHeadMiss"] == tasks, profile
+    heads = profile["S3HeadObject"]
+    assert heads > 0, profile
+    # The only `HEAD`s of an insert are its blob `HEAD`s. Each blob is written after a `HEAD` miss or reused after
+    # a hit; a failed `HEAD` would be an extra call.
+    assert profile["CASBlobsWritten"] + profile["CASBlobsReused"] == heads, profile
     return profile
 
 
-def _largest_blob_put(events):
-    puts = [event for event in events if event["event_type"] == "blob_put"]
-    assert puts, "the statement emitted no attributable `blob_put` event"
-    return max(puts, key=lambda event: int(event["detail"].get("size", "0")))
+def _largest_blob_write(events):
+    puts = [event for event in events if event["event_type"] == "BlobWrite"]
+    assert puts, "the statement emitted no attributable `BlobWrite` event"
+    return max(puts, key=lambda event: int(event["payload_bytes"] or 0))
 
 
 def _create_payload_table(node, table, disk):
@@ -648,16 +646,16 @@ def _large_payload_insert(table, salt):
     return "INSERT INTO {} SELECT 1, arrayStringConcat(arrayMap(x -> hex(cityHash64(x + {})), range({})))".format(table, salt, LIVE_LARGE_VALUE_ITEMS)
 
 
-def _gc_until(node, disk, object_hash, event_type, outcome="", max_rounds=20):
+def _gc_until(node, disk, blob_hash, event_type, status="", max_rounds=20):
     """Run bounded synchronous GC rounds until one target transition becomes durable in the log."""
     for _ in range(max_rounds):
         node.query("SYSTEM CAS GC RUN '{}'".format(disk))
-        rows = _cas_events(node, disk, event_types=(event_type,), object_hash=object_hash)
-        if outcome:
-            rows = [row for row in rows if row["outcome"] == outcome]
+        rows = _cas_events(node, disk, event_types=(event_type,), blob_hash=blob_hash)
+        if status:
+            rows = [row for row in rows if row["status"] == status]
         if rows:
             return rows[-1]
-    assert False, "{} did not emit {} outcome={!r} in {} manual rounds".format(object_hash, event_type, outcome, max_rounds)
+    assert False, "{} did not emit {} status={!r} in {} manual rounds".format(blob_hash, event_type, status, max_rounds)
 
 
 def _ambiguity_driver_request(path, payload):
@@ -1103,31 +1101,32 @@ def test_live_cas_fresh_streaming_then_duplicate_adoption(auth_mode, stream_disk
 
     fresh_query_id = _query_id("fresh", auth_mode)
     node.query(insert, query_id=fresh_query_id)
-    _assert_one_head_per_blob_task(node, fresh_query_id)
+    _assert_every_blob_head_answered(node, fresh_query_id)
     fresh_events = _cas_events(
         node,
         stream_disk,
         query_id=fresh_query_id,
-        event_types=("blob_put", "blob_reuse_adopt"),
+        event_types=("BlobWrite", "BlobReuse"),
     )
-    target = _largest_blob_put(fresh_events)
-    target_hash = target["object_hash"]
-    assert target["detail"].get("publication_reason") == "absent"
-    assert target["detail"].get("transport") == "streaming"
+    target = _largest_blob_write(fresh_events)
+    target_hash = target["blob_hash"]
+    assert target["reason"] == ""
+    assert target["transport"] == "streaming"
 
     duplicate_query_id = _query_id("duplicate", auth_mode)
     node.query(insert, query_id=duplicate_query_id)
-    duplicate_profile = _assert_one_head_per_blob_task(node, duplicate_query_id)
+    duplicate_profile = _assert_every_blob_head_answered(node, duplicate_query_id)
     duplicate_events = _cas_events(
         node,
         stream_disk,
         query_id=duplicate_query_id,
-        event_types=("blob_put", "blob_reuse_adopt"),
-        object_hash=target_hash,
+        event_types=("BlobWrite", "BlobReuse"),
+        blob_hash=target_hash,
     )
-    assert [event for event in duplicate_events if event["event_type"] == "blob_reuse_adopt"]
-    assert not [event for event in duplicate_events if event["event_type"] == "blob_put"]
-    assert duplicate_profile["CASBlobHead"] > 0, duplicate_profile
+    assert [event for event in duplicate_events if event["event_type"] == "BlobReuse"]
+    assert not [event for event in duplicate_events if event["event_type"] == "BlobWrite"]
+    # Only a `HEAD` that finds a body is followed by an intent `GET`, the only `GET` of an insert.
+    assert duplicate_profile["S3GetObject"] > 0, duplicate_profile
     assert int(node.query("SELECT count() FROM {}".format(table))) == 128
     node.query("DROP TABLE {} SYNC".format(table))
 
@@ -1160,27 +1159,27 @@ def test_live_cas_concurrent_equivalent_publishers(auth_mode, stream_disk):
 
     event_sets = []
     for query_id in query_ids:
-        _assert_one_head_per_blob_task(node, query_id)
+        _assert_every_blob_head_answered(node, query_id)
         event_sets.append(
             _cas_events(
                 node,
                 stream_disk,
                 query_id=query_id,
-                event_types=("blob_put", "blob_reuse_adopt"),
+                event_types=("BlobWrite", "BlobReuse"),
             )
         )
-    common = set(event["object_hash"] for event in event_sets[0]) & set(event["object_hash"] for event in event_sets[1])
+    common = set(event["blob_hash"] for event in event_sets[0]) & set(event["blob_hash"] for event in event_sets[1])
     assert common, "the equivalent writers touched no common content hash"
     target_hash = max(
         common,
-        key=lambda object_hash: max(int(event["detail"].get("size", "0")) for events in event_sets for event in events if event["object_hash"] == object_hash),
+        key=lambda blob_hash: max(int(event["payload_bytes"] or 0) for events in event_sets for event in events if event["blob_hash"] == blob_hash),
     )
-    target_events = [event for events in event_sets for event in events if event["object_hash"] == target_hash]
-    publications = [event for event in target_events if event["event_type"] == "blob_put"]
+    target_events = [event for events in event_sets for event in events if event["blob_hash"] == target_hash]
+    publications = [event for event in target_events if event["event_type"] == "BlobWrite"]
     assert publications, "neither concurrent writer published the shared target"
     for publication in publications:
-        assert publication["detail"].get("publication_reason") == "absent"
-        assert publication["detail"].get("transport") == "streaming"
+        assert publication["reason"] == ""
+        assert publication["transport"] == "streaming"
     for table in tables:
         assert int(node.query("SELECT count() FROM {}".format(table))) == 64
         assert int(node.query("SELECT uniqExact(payload) FROM {}".format(table))) == 64
@@ -1199,11 +1198,11 @@ def test_live_cas_streaming_blob_above_the_former_conditional_cap(auth_mode, str
         query_id=query_id,
         settings={"s3_max_single_part_upload_size": 64 * 1024 * 1024},
     )
-    _assert_one_head_per_blob_task(node, query_id)
-    target = _largest_blob_put(_cas_events(node, stream_disk, query_id=query_id, event_types=("blob_put",)))
-    assert int(target["detail"].get("size", "0")) > FORMER_CONDITIONAL_PUT_CAP
-    assert target["detail"].get("publication_reason") == "absent"
-    assert target["detail"].get("transport") == "streaming"
+    _assert_every_blob_head_answered(node, query_id)
+    target = _largest_blob_write(_cas_events(node, stream_disk, query_id=query_id, event_types=("BlobWrite",)))
+    assert int(target["payload_bytes"] or 0) > FORMER_CONDITIONAL_PUT_CAP
+    assert target["reason"] == ""
+    assert target["transport"] == "streaming"
     multipart = _query_profile_events(node, query_id, ("S3CreateMultipartUpload",))
     assert multipart["S3CreateMultipartUpload"] == 0, multipart
     assert int(node.query("SELECT length(payload) FROM {}".format(table))) > FORMER_CONDITIONAL_PUT_CAP
@@ -1225,10 +1224,10 @@ def test_live_cas_default_blob_publication_uses_multipart(auth_mode, stream_disk
             "s3_min_upload_part_size": FORMER_CONDITIONAL_PUT_CAP,
         },
     )
-    _assert_one_head_per_blob_task(node, query_id)
-    target = _largest_blob_put(_cas_events(node, stream_disk, query_id=query_id, event_types=("blob_put",)))
-    assert int(target["detail"].get("size", "0")) > FORMER_CONDITIONAL_PUT_CAP
-    assert target["detail"].get("transport") == "streaming"
+    _assert_every_blob_head_answered(node, query_id)
+    target = _largest_blob_write(_cas_events(node, stream_disk, query_id=query_id, event_types=("BlobWrite",)))
+    assert int(target["payload_bytes"] or 0) > FORMER_CONDITIONAL_PUT_CAP
+    assert target["transport"] == "streaming"
     multipart = _query_profile_events(
         node,
         query_id,
@@ -1248,13 +1247,13 @@ def test_live_cas_native_staged_copy_is_first_absent_publication(auth_mode, stag
     _create_payload_table(node, table, staged_disk)
     query_id = _query_id("staged", auth_mode)
     node.query(_small_payload_insert(table, auth_mode, "native-staged"), query_id=query_id)
-    _assert_one_head_per_blob_task(node, query_id)
-    put_events = _cas_events(node, staged_disk, query_id=query_id, event_types=("blob_put",))
-    target = _largest_blob_put(put_events)
-    assert target["detail"].get("publication_reason") == "absent"
-    assert target["detail"].get("transport") == "server_side_copy"
+    _assert_every_blob_head_answered(node, query_id)
+    put_events = _cas_events(node, staged_disk, query_id=query_id, event_types=("BlobWrite",))
+    target = _largest_blob_write(put_events)
+    assert target["reason"] == ""
+    assert target["transport"] == "server_side_copy"
     copy_profile = _query_profile_events(node, query_id, ("S3CopyObject",))
-    copy_publications = [event for event in put_events if event["detail"].get("transport") == "server_side_copy"]
+    copy_publications = [event for event in put_events if event["transport"] == "server_side_copy"]
     assert copy_publications, "the staged statement emitted no successful native publication"
     assert copy_profile["S3CopyObject"] == len(copy_publications), (
         copy_profile,
@@ -1296,22 +1295,24 @@ def test_generation_evidence_does_not_cross_the_test_frame_boundary():
     class GenerationEvidenceProbeNode:
         def query(self, query):
             if "FORMAT JSONEachRow" in query:
-                return '{"event_type":"blob_retire","object_hash":"probe-hash","token":"0","outcome":"pending","detail":{}}\n'
-            return '"0"\n'
+                return '{"event_type":"BlobCondemn","blob_hash":"probe-hash","object_version":"generation:0","status":"Ok","reason":"","payload_bytes":null,"transport":""}\n'
+            return '"generation:0"\n'
 
     node = GenerationEvidenceProbeNode()
     events = _cas_events(
         node,
         "probe-disk",
-        event_types=("blob_retire",),
-        object_hash="probe-hash",
+        event_types=("BlobCondemn",),
+        blob_hash="probe-hash",
     )
     assert events == [
         {
-            "event_type": "blob_retire",
-            "object_hash": "probe-hash",
-            "outcome": "pending",
-            "detail": {},
+            "event_type": "BlobCondemn",
+            "blob_hash": "probe-hash",
+            "status": "Ok",
+            "reason": "",
+            "payload_bytes": None,
+            "transport": "",
         }
     ]
 
@@ -1323,14 +1324,14 @@ def test_generation_evidence_does_not_cross_the_test_frame_boundary():
         node,
         "probe-disk",
         "probe-hash",
-        "blob_retire",
-        outcome="pending",
+        "BlobCondemn",
+        status="Ok",
     )
     assert count == 1
     assert numeric is True
     assert len(generation_digest) == 64
     assert all(character in string.hexdigits for character in generation_digest)
-    assert not any(value == "0" or '"token":"0"' in repr(value) for value in locals().values()), "a raw generation reached the focused test frame"
+    assert not any(value == "generation:0" or '"object_version":"generation:0"' in repr(value) for value in locals().values()), "a raw generation reached the focused test frame"
 
 
 @pytest.mark.parametrize("auth_mode,staged_disk", CAS_STAGED_CASES)
@@ -1347,17 +1348,18 @@ def test_live_cas_condemned_staged_source_retags_by_streaming(auth_mode, staged_
         _small_payload_insert(first_table, auth_mode, insert_scenario),
         query_id=first_query_id,
     )
-    target = _largest_blob_put(_cas_events(node, staged_disk, query_id=first_query_id, event_types=("blob_put",)))
-    target_hash = target["object_hash"]
-    assert target["detail"].get("transport") == "server_side_copy"
+    target = _largest_blob_write(_cas_events(node, staged_disk, query_id=first_query_id, event_types=("BlobWrite",)))
+    target_hash = target["blob_hash"]
+    assert target["transport"] == "server_side_copy"
     node.query("DROP TABLE {} SYNC".format(first_table))
 
-    _gc_until(node, staged_disk, target_hash, "blob_retire")
+    _gc_until(node, staged_disk, target_hash, "BlobCondemn", status="Ok")
     retired_count, retired_numeric, retired_generation_digest = _cas_event_generation_evidence(
         node,
         staged_disk,
         target_hash,
-        "blob_retire",
+        "BlobCondemn",
+        status="Ok",
     )
     assert retired_count == 1, "the target did not record exactly one retirement generation"
     assert retired_numeric, "the retired incarnation left the numeric GCS generation domain"
@@ -1373,14 +1375,14 @@ def test_live_cas_condemned_staged_source_retags_by_streaming(auth_mode, staged_
         node,
         staged_disk,
         query_id=retag_query_id,
-        event_types=("blob_put", "blob_reuse_adopt"),
-        object_hash=target_hash,
+        event_types=("BlobWrite", "BlobReuse"),
+        blob_hash=target_hash,
     )
     assert len(target_events) == 1, "the condemned target did not have one publication decision"
     retag = target_events[0]
-    assert retag["event_type"] == "blob_put"
-    assert retag["detail"].get("publication_reason") == "intent_present"
-    assert retag["detail"].get("transport") == "streaming"
+    assert retag["event_type"] == "BlobWrite"
+    assert retag["reason"] == "IntentPresent"
+    assert retag["transport"] == "streaming"
     assert int(node.query("SELECT count() FROM {}".format(second_table))) == 64
     node.query("DROP TABLE {} SYNC".format(second_table))
 
@@ -1408,24 +1410,25 @@ def test_live_cas_queued_old_token_delete_misses_retagged_replacement(auth_mode,
         _small_payload_insert(first_table, auth_mode, insert_scenario),
         query_id=first_query_id,
     )
-    target = _largest_blob_put(
+    target = _largest_blob_write(
         _cas_events(
             node,
             ambiguity_disk,
             query_id=first_query_id,
-            event_types=("blob_put",),
+            event_types=("BlobWrite",),
         )
     )
-    target_hash = target["object_hash"]
-    assert target["detail"].get("transport") == "server_side_copy"
+    target_hash = target["blob_hash"]
+    assert target["transport"] == "server_side_copy"
     node.query("DROP TABLE {} SYNC".format(first_table))
 
-    _gc_until(node, ambiguity_disk, target_hash, "blob_retire")
+    _gc_until(node, ambiguity_disk, target_hash, "BlobCondemn", status="Ok")
     retired_count, retired_numeric, retired_generation_digest = _cas_event_generation_evidence(
         node,
         ambiguity_disk,
         target_hash,
-        "blob_retire",
+        "BlobCondemn",
+        status="Ok",
     )
     assert retired_count == 1, "the queued target did not record exactly one retirement generation"
     assert retired_numeric, "the queued incarnation left the numeric GCS generation domain"
@@ -1434,8 +1437,8 @@ def test_live_cas_queued_old_token_delete_misses_retagged_replacement(auth_mode,
     # round would delete the body before the driver below is armed.
     pending = [
         event
-        for event in _cas_events(node, ambiguity_disk, event_types=("gc_recheck_verdict",), object_hash=target_hash)
-        if event["outcome"] == "pending"
+        for event in _cas_events(node, ambiguity_disk, event_types=("BlobDeleteSchedule",), blob_hash=target_hash)
+        if event["status"] == "Ok"
     ]
     assert len(pending) == 1, "the round that retired the target did not commit it as pending"
     _create_payload_table(node, replacement_table, ambiguity_disk)
@@ -1468,28 +1471,28 @@ def test_live_cas_queued_old_token_delete_misses_retagged_replacement(auth_mode,
         node,
         ambiguity_disk,
         query_id=replacement_query_id,
-        event_types=("blob_put", "blob_reuse_adopt"),
-        object_hash=target_hash,
+        event_types=("BlobWrite", "BlobReuse"),
+        blob_hash=target_hash,
     )
     assert len(retag_events) == 1, "the held-delete target had no single writer decision"
-    assert retag_events[0]["event_type"] == "blob_put"
-    assert retag_events[0]["detail"].get("publication_reason") == "intent_present"
-    assert retag_events[0]["detail"].get("transport") == "streaming"
+    assert retag_events[0]["event_type"] == "BlobWrite"
+    assert retag_events[0]["reason"] == "IntentPresent"
+    assert retag_events[0]["transport"] == "streaming"
 
     delete_events = _cas_events(
         node,
         ambiguity_disk,
-        event_types=("blob_delete",),
-        object_hash=target_hash,
+        event_types=("BlobDelete",),
+        blob_hash=target_hash,
     )
-    replaced = [event for event in delete_events if event["outcome"] == "replaced"]
+    replaced = [event for event in delete_events if event["status"] == "Conflict"]
     assert len(replaced) == 1, "the released old exact delete did not miss the replacement"
     replaced_count, replaced_numeric, replaced_generation_digest = _cas_event_generation_evidence(
         node,
         ambiguity_disk,
         target_hash,
-        "blob_delete",
-        outcome="replaced",
+        "BlobDelete",
+        status="Conflict",
     )
     assert replaced_count == 1, "the replaced delete did not record exactly one generation"
     assert replaced_numeric, "the replaced delete left the numeric GCS generation domain"
@@ -1557,12 +1560,12 @@ def test_live_cas_ambiguous_staged_copy_absent_retry_uses_retagged_replacement(a
         node,
         ambiguity_disk,
         query_id=query_id,
-        event_types=("blob_put",),
-        object_hash=target_hash,
+        event_types=("BlobWrite",),
+        blob_hash=target_hash,
     )
     assert len(events) == 1, "the retried target did not emit one successful publication"
-    assert events[0]["detail"].get("publication_reason") == "absent"
-    assert events[0]["detail"].get("transport") == "streaming"
+    assert events[0]["reason"] == ""
+    assert events[0]["transport"] == "streaming"
     profile = _query_profile_events(node, query_id, ("S3CopyObject", "S3PutObject"))
     assert profile["S3CopyObject"] > 0, profile
     assert profile["S3PutObject"] > 0, profile

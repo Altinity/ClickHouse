@@ -14,6 +14,7 @@ namespace DB
 class Exception;
 class ThreadGroup;
 using ThreadGroupPtr = std::shared_ptr<ThreadGroup>;
+class QueryStatus;
 }
 
 namespace DB::Cas
@@ -46,7 +47,7 @@ namespace DB::Cas
 /// A query is consulted only where stopping leaves the state a storage failure there would leave: after a failed
 /// attempt (its retry, its pause, a catch that would swallow or convert it) and at a scan head. It does not end a first
 /// attempt, a decision after an accepted conflict, a wait, compensation, `abandon`, namespace removal, `FORGET`, or
-/// recovery's first walk. The `SYSTEM CAS FSCK` scan has no scan head.
+/// recovery's first walk. The `SYSTEM CAS FSCK` scan checks its query itself, before each request, with `makeQueryInterruptCheck`.
 ///
 /// What a stop ends with:
 /// - A stopped owner's exception is not a store answer: neither absence, nor a refusal, nor a local fault. A local
@@ -89,6 +90,11 @@ void throwIfBackgroundStopped();
 
 /// Rethrows the query's verdict, except inside `owed` or `shared`. Ignores background owners. For a scan head only.
 void throwIfQueryStopped();
+
+/// A check for a scan that runs inside a statement before any pipeline exists, so nothing else enforces the query's
+/// limits: throws the verdict of `status` when it was killed (`QUERY_WAS_CANCELLED`) or ran past `max_execution_time`
+/// (`TIMEOUT_EXCEEDED`, also when the overflow mode would only break). Null `status`: never throws.
+std::function<void()> makeQueryInterruptCheck(std::shared_ptr<QueryStatus> status);
 
 /// True inside `owed`: owner checks do not throw, and `observe` reports a stopped owner's failed read as not observed.
 bool insideOwed();

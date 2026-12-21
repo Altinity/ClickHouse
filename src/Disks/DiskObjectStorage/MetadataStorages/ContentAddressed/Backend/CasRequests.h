@@ -8,7 +8,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasWriteResult.h>
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <IO/ReadBuffer.h>
 #include <base/types.h>
 
@@ -16,11 +15,6 @@
 #include <exception>
 #include <functional>
 #include <memory>
-
-namespace ProfileEvents
-{
-    extern const Event CASOwnershipConflict;
-}
 
 namespace DB::ErrorCodes
 {
@@ -143,15 +137,10 @@ std::exception_ptr makeCasWriteRetryLaterExceptionPtr(const String & why);
 Exception makeCasWriteRetryLaterException(const String & why);
 
 /// Throw `CAS_OWNERSHIP_CONFLICT`: the committed ref a caller read moved, dropped or changed owner before the
-/// caller's write landed; the caller must re-resolve the part before trying again. Counted in
-/// `ProfileEvents::CASOwnershipConflict`, so every conflict site goes through here. The counter counts
-/// throws on the throwing thread: inside an `appendRefOps` builder that is the append leader, which may be
-/// another query's thread, so per-query attribution in `system.query_log` is best-effort; the global
-/// counter is exact (a builder runs once per append).
+/// caller's write landed; the caller must re-resolve the part before trying again.
 template <typename... Args>
 [[noreturn]] void throwCasOwnershipConflict(FormatStringHelper<Args...> fmt, Args &&... args)
 {
-    ProfileEvents::increment(ProfileEvents::CASOwnershipConflict);
     throw Exception(ErrorCodes::CAS_OWNERSHIP_CONFLICT, std::move(fmt), std::forward<Args>(args)...);
 }
 
@@ -215,10 +204,7 @@ struct RequestObserver
 namespace detail
 {
 /// The engine's per-attempt counters, behind functions so the header need not declare the events.
-void recordAttempt();
 void recordReissue();
-void recordConflictPause();
-void recordFirstAttemptFuse();
 /// For a credential refusal whose retry a stopped query vetoed: the retry-later class carrying it, so the refusal is
 /// not read as damage.
 [[noreturn]] void throwVetoedCredentialRetry(std::string_view verb, const String & subject, const std::exception & e);
@@ -373,6 +359,9 @@ public:
     /// The verdict point: is this operation still admitted? For the sites that guard a decision rather
     /// than a request.
     bool admitted() const { return gate(0) == Gate::Ok; }
+    /// Requests sent by the latest `readLoop` request of this operation, whether it returned or threw;
+    /// overwritten by the next one.
+    uint32_t lastReadAttempts() const { return last_read_attempts; }
     enum class AdmissionLoss : uint8_t { Fence, Lease };
     /// Why this operation is no longer admitted, or nullopt while it is. A loop asks at its count cap: a
     /// fence lost or a lease spent during the last request is the answer, not the count.
@@ -402,9 +391,11 @@ public:
     /// Walks every key under `prefix` exactly once. The policy governs EACH PAGE, not the walk: a walk
     /// is an unbounded number of requests, and a silently truncated enumeration is the error a
     /// coverage record exists to prevent. `on_page_fetched` fires once per page DELIVERED; a page that
-    /// took several reissues still fires once, and `CASRequestAttempt` is the physical count.
+    /// took several reissues still fires once. `before_next_page` runs before each request after the first; it
+    /// throws to end the walk, which a growing prefix would otherwise keep going.
     void forEachListedKey(const String & prefix, const ListedKeyFn & fn, const Retry & per_page,
-                          size_t page_limit = kCasListPageKeys, const std::function<void()> & on_page_fetched = {});
+                          size_t page_limit = kCasListPageKeys, const std::function<void()> & on_page_fetched = {},
+                          const std::function<void()> & before_next_page = {});
     Removal remove(const String & key, const Etag & seen, const Retry & policy);
     /// `head` then `remove` of what it saw, repeating on `Mismatch`. `Gone` when the key is already
     /// absent; never returns `Mismatch` -- under `once`, where there is no reissue to resolve one, a
@@ -582,7 +573,7 @@ private:
     /// The pause between two decisions: admission for the pause, then the policy's explicit lease and outside cap,
     /// then the sleep, then admission, lease and cap again so no `decide` runs past them. It consults
     /// no window: the next decision's requests bind their own when they are sent. With `zero_is_no_pause`, a
-    /// pause of 0 ms runs the checks once and neither records nor sleeps.
+    /// pause of 0 ms runs the checks once and neither records nor sleeps. A null `record` records nothing.
     std::optional<PauseStop> pauseUnderPolicy(uint64_t ms, const Retry & policy, PauseAfter after, void (*record)(),
                                               bool zero_is_no_pause = false);
     /// `pauseUnderPolicy` reported as a give-up. A value means the call ended; nullopt means
@@ -654,6 +645,7 @@ private:
     std::optional<ReadStop> last_read_stop;
     /// The source of the bound the latest read-class request was given, for the same reader.
     GaveUp::Source last_read_source = GaveUp::Source::Policy;
+    uint32_t last_read_attempts = 0;
     RequestObserver observer;
 };
 
@@ -664,6 +656,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
     const Retry::Bound bound = owner.bindPolicy(policy);
     const GaveUp::Source source = bound.source == Retry::Bound::Source::Lease ? GaveUp::Source::Lease : GaveUp::Source::Policy;
     last_read_source = source;
+    last_read_attempts = 0;
     bool refresh_attempted = false;
     uint64_t attempt_started_ms = 0;
     std::exception_ptr last_failure;
@@ -687,9 +680,9 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             }
         }
 
+        last_read_attempts = attempt_no;
         if (policy.attempt_spacing_ms)
             attempt_started_ms = owner.now_ms();
-        detail::recordAttempt();
         try
         {
             return owner.withTransportAccess(attempt_no, [&](auto & access) { return once(access); });
@@ -717,14 +710,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             bool refreshed = false;
             if (refreshAndClassifyReadFault(e, refresh_attempted, refreshed))
                 throw;
-            /// Classified -- and counted -- before the single-attempt check below: `Retry::once` forbids
-            /// the REISSUE, not the observation that this attempt hit the fuse, and the write path
-            /// already counts at classification the same way -- except when `refreshed` is also true: a
-            /// credential answer whose text happens to also match the fuse text is a credential reissue,
-            /// not a fuse one, and must not inflate this count.
             const bool fuse = isFirstAttemptFuseTimeout(e, attempt_no);
-            if (fuse && !refreshed)
-                detail::recordFirstAttemptFuse();
             if (policy.single_attempt)
                 throw;
             last_failure = std::current_exception();

@@ -393,8 +393,9 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 missing_blobs_queue_estimate[name] = static_cast<double>(object_storage_disk->getMissingBlobsQueueEstimate());
             }
 
-            /// Per-disk CAS GC health, for Prometheus scraping. `tryFromDisk` returns nullptr for a
-            /// disk whose metadata storage is not content-addressed (the common case); `gcHealth()`
+            /// Per-disk CAS GC health, for Prometheus scraping. `tryFromOwningDisk` returns nullptr for a
+            /// disk whose metadata storage is not content-addressed (the common case) and for a cache disk
+            /// that reuses the storage of a CAS disk, so each pool is reported once; `gcHealth()`
             /// returns nullopt for a content-addressed disk whose GC scheduler has not started yet
             /// (still opening, read-only, or GC disabled by configuration) -- both are skipped
             /// silently, same as the DiskUsed_/DiskTotal_ metrics above skip disks that don't report
@@ -402,21 +403,23 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
             /// never throw.
             try
             {
-                if (auto * ca_storage = ContentAddressedMetadataStorage::tryFromDisk(disk))
+                if (auto * ca_storage = ContentAddressedMetadataStorage::tryFromOwningDisk(disk))
                 {
                     if (auto health = ca_storage->gcHealth())
                     {
                         new_values[fmt::format("CASGCIsLeader_{}", name)] = { health->is_leader ? 1 : 0,
-                            "Whether this server currently holds the content-addressed garbage-collection lease for the disk (1) or not (0, e.g. another replica is leading)." };
+                            "1 if the scheduler of this server believes it leads GC of the disk, else 0: it is set when a round takes the lease; cleared on stop, by a round that ends without the lease, and by a scheduled round that fails for a non-transient reason (a failed manual round leaves it unchanged). A hint of this server only; confirm the owner with `leader_gc_id` of `system.cas_gc` on other members." };
                         new_values[fmt::format("CASGCPendingReclaim_{}", name)] = { health->pending_reclaim,
                             "Cumulative content-addressed objects condemned minus objects physically deleted by this process while it has held the GC lease on the disk. A persistently growing value indicates GC is not keeping up with reclaim." };
                         /// Absent until the first success: a 0 would read as "just succeeded" for a GC that never ran.
                         if (health->ever_succeeded)
                             new_values[fmt::format("CASGCLastSuccessAgeSeconds_{}", name)] = { health->last_success_age_seconds,
-                                "Seconds since this process last completed a successful content-addressed GC round as leader on the disk. Absent until the first such round." };
-                        new_values[fmt::format("CASGCWedgedNamespaces_{}", name)] = { health->wedged_namespace_count,
-                            "Number of content-addressed namespaces on the disk currently stuck behind a wedged reference lane, unable to make GC progress." };
+                                "Seconds since this process last led a content-addressed GC round on the disk that ended `Ok` or `TooFewChanges`. A `TooFewChanges` round commits no fold. Absent until the first such round." };
                     }
+                    /// An unknown value has no entry: the values of the previous tick are replaced as a whole, so
+                    /// a metric that is no longer known disappears instead of keeping its last value.
+                    for (auto & metric : ca_storage->statisticsMetrics())
+                        new_values[fmt::format("{}_{}", metric.name, name)] = { metric.value, std::move(metric.description) };
                 }
             }
             catch (...) // NOLINT(bugprone-empty-catch)
@@ -424,6 +427,18 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                 /// Sampled on every server tick for every disk; a transient failure here (e.g. a
                 /// store health query hiccup) must never break the rest of asynchronous-metrics
                 /// collection.
+            }
+
+            /// Own `try`: these report the states in which the statistics above are gone, so a failure there must not drop them.
+            try
+            {
+                if (auto * ca_storage = ContentAddressedMetadataStorage::tryFromOwningDisk(disk))
+                    for (auto & metric : ca_storage->stateMetrics())
+                        new_values[fmt::format("{}_{}", metric.name, name)] = { metric.value, std::move(metric.description) };
+            }
+            catch (...) // NOLINT(bugprone-empty-catch)
+            {
+                /// Same contract as above: never break the rest of asynchronous-metrics collection.
             }
         }
 

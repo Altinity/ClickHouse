@@ -10,6 +10,15 @@ namespace DB::Cas
 /// Shared vocabulary and policy registry for persisted content-addressed objects. The registry
 /// supplies the version gate and the per-object text-file traits used by the codecs in this
 /// directory; it does not own object bytes or storage lifecycle state.
+///
+/// Compatibility policy for every persisted format in this directory, starting with release 26.8:
+///  - A pool written by 26.8 or a later release can be opened by every later release. Formats may
+///    evolve, but only in increments that keep older objects readable.
+///  - In rare, exceptional cases an upgrade may require an offline migration of the pool. Such a
+///    release documents the migration and ships the tool for it.
+///  - A release that starts to write a format an older release cannot read must also be able to keep
+///    writing the older format, selected by a setting (a format version setting of the disk, or the
+///    `compatibility` setting), so that a downgrade stays possible until the operator opts in.
 
 /// The highest pool-format generation this build understands: an object is readable iff its
 /// compatibility_version <= G_BUILD. Readers for every lower generation are kept.
