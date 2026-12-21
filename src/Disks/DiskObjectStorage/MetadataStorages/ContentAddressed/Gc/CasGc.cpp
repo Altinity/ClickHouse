@@ -863,12 +863,13 @@ void Gc::redeleteBlobs(
         std::rethrow_exception(ranked_error);
     }
 
-    /// All workers have finished. Apply the answered rows in fold order before propagating a failure.
+    /// All workers have finished. Apply known delete outcomes in fold order before propagating a failure.
     try
     {
-        for (size_t row = 0; row < entries.size(); ++row)
-            if (result.outcomes_by_row[row])
-                applyRedeleteOutcome(ctx, entries[row], *result.outcomes_by_row[row]);
+        for (size_t blob_entry_position_in_wave = 0; blob_entry_position_in_wave < entries.size(); ++blob_entry_position_in_wave)
+            if (result.outcomes_by_blob_entry[blob_entry_position_in_wave])
+                applyRedeleteOutcome(
+                    ctx, entries[blob_entry_position_in_wave], *result.outcomes_by_blob_entry[blob_entry_position_in_wave]);
     }
     catch (...)
     {
