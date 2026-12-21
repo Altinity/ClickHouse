@@ -129,27 +129,7 @@ void SchemaConverter::prepareForReading()
         TraversalNode node;
         node.sibling_names = &top_level_names;
         processSubtree(node);
-        if (node.element->__isset.field_id)
-        {
-            if (top_level_field_ids)
-                top_level_field_ids->insert(node.element->field_id);
-        }
-        else if (node.name_mapping && !node.name_mapping->field_id)
-        {
-            /// A column of a file without field ids that the name mapping lists without a field id: it is not in the
-            /// Iceberg schema, so it says nothing about the columns of the schema that the file has.
-        }
-        else if (node.name_mapping)
-        {
-            /// A column of a file without field ids that the name mapping resolved to a field of the schema.
-            if (top_level_field_ids)
-                top_level_field_ids->insert(*node.name_mapping->field_id);
-        }
-        else
-        {
-            /// A column that the name mapping does not list is matched by its name: which field it is, is unknown.
-            top_level_field_ids.reset();
-        }
+        addIcebergFieldId(node, top_level_field_ids);
     }
 
     /// Check that all requested columns were found.
@@ -229,6 +209,14 @@ DataTypePtr SchemaConverter::resolveAnnotatedType(const String & column_name, co
     return annotated_type;
 }
 
+void SchemaConverter::addIcebergFieldId(const TraversalNode & node, std::optional<UnorderedSetWithMemoryTracking<Int64>> & field_ids)
+{
+    if (node.iceberg_field_unknown)
+        field_ids.reset();
+    else if (field_ids && node.iceberg_field_id)
+        field_ids->insert(*node.iceberg_field_id);
+}
+
 std::unordered_set<String> SchemaConverter::getChildNamesForNameMapping(size_t first_child_idx, size_t num_children) const
 {
     std::unordered_set<String> names;
@@ -298,9 +286,14 @@ NamesAndTypesList SchemaConverter::inferSchema()
 
 std::string_view SchemaConverter::useColumnMapperIfNeeded(
     const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
-    const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const
+    const std::unordered_set<String> * sibling_names, bool & out_not_in_schema,
+    std::optional<Int64> & out_field_id, bool & out_field_unknown) const
 {
     out_not_in_schema = false;
+    out_field_id.reset();
+    out_field_unknown = false;
+    if (element.__isset.field_id)
+        out_field_id = element.field_id;
     const NameMappingNode * parent_mapping_node = mapping_node;
     mapping_node = nullptr;
     if (!column_mapper)
@@ -321,7 +314,22 @@ std::string_view SchemaConverter::useColumnMapperIfNeeded(
         if (parent_mapping_node)
             mapping_node = parent_mapping_node->findField(element.name);
         if (!mapping_node)
+        {
+            if (!column_mapper->getNameMapping())
+            {
+                out_field_unknown = true;
+            }
+            else
+            {
+                /// The name mapping does not list the column, so it is matched by its name: it is the field of the
+                /// schema with that name, if there is one, or else it is not in the schema.
+                const String path = current_path.empty() ? element.name : current_path + "." + element.name;
+                const auto & encoding = column_mapper->getStorageColumnEncoding();
+                if (auto encoding_it = encoding.find(path); encoding_it != encoding.end())
+                    out_field_id = encoding_it->second;
+            }
             return element.name;
+        }
         if (!mapping_node->field_id)
         {
             /// The mapping lists the column without a field id: it is in the file but not in the Iceberg schema.
@@ -375,6 +383,7 @@ std::string_view SchemaConverter::useColumnMapperIfNeeded(
             }
         }
     }
+    out_field_id = field_id;
     auto it = map.find(field_id);
     if (it == map.end())
     {
@@ -453,7 +462,9 @@ void SchemaConverter::processSubtree(TraversalNode & node)
         const NameMappingNode * mapping_node = node.name.empty() && column_mapper ? column_mapper->getNameMapping() : node.name_mapping;
         node.appendNameComponent(
             node.element->name,
-            useColumnMapperIfNeeded(*node.element, node.name, mapping_node, node.sibling_names, not_in_schema));
+            useColumnMapperIfNeeded(
+                *node.element, node.name, mapping_node, node.sibling_names, not_in_schema,
+                node.iceberg_field_id, node.iceberg_field_unknown));
         node.name_mapping = mapping_node;
 
         /// A column that is not in the data lake schema is never requested, and its physical name
@@ -1164,18 +1175,16 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         : std::unordered_set<String>{};
     for (size_t i = 0; i < size_t(node.element->num_children); ++i)
     {
-        if (!file_metadata.schema.at(schema_idx).__isset.field_id)
-            element_field_ids.reset();
-        else if (element_field_ids)
-            element_field_ids->insert(file_metadata.schema.at(schema_idx).field_id);
-
         bool not_in_schema = false;
-        /// The name mapping node of the child is found again when the child is processed; only the name is needed here.
+        /// The name mapping node and the field of the child are found again when the child is processed; only the name
+        /// is needed here.
         const NameMappingNode * unused_mapping_node = node.name_mapping;
+        std::optional<Int64> unused_field_id;
+        bool unused_field_unknown = false;
         const String & element_name = element_names_in_file.emplace_back(
             useColumnMapperIfNeeded(
                 file_metadata.schema.at(schema_idx), node.name, unused_mapping_node,
-                node.name_mapping ? &child_names : nullptr, not_in_schema));
+                node.name_mapping ? &child_names : nullptr, not_in_schema, unused_field_id, unused_field_unknown));
         std::optional<size_t> idx_in_output_tuple = i - skipped_unsupported_columns;
         if (lookup_by_name)
         {
@@ -1206,6 +1215,12 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
 
         processSubtree(subnode);
         auto element_idx = subnode.output_idx;
+        if (subnode.schema_context == SchemaContext::None)
+            addIcebergFieldId(subnode, element_field_ids);
+        else if (!subnode.element->__isset.field_id)
+            element_field_ids.reset();
+        else if (element_field_ids)
+            element_field_ids->insert(subnode.element->field_id);
 
         if (element_requested)
         {
@@ -1244,9 +1259,12 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         }
     }
 
-    /// Only for a struct that is the field of the mapper with its id: one with another id can have the same name.
-    if (column_mapper && column_mapper->hasIcebergInitialDefaults() && node.element->__isset.field_id
-        && column_mapper->getFieldIdToClickHouseName().contains(node.element->field_id))
+    /// Only for a struct that is the field of the mapper with its id: one with another id can have the same name. A file
+    /// without field ids has the id of the struct through the name mapping.
+    const std::optional<Int64> struct_field_id
+        = node.element->__isset.field_id ? std::optional<Int64>(node.element->field_id) : node.iceberg_field_id;
+    if (column_mapper && column_mapper->hasIcebergInitialDefaults() && struct_field_id
+        && column_mapper->getFieldIdToClickHouseName().contains(*struct_field_id))
         struct_field_ids[node.name] = std::move(element_field_ids);
 
     if (!node.requested)

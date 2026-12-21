@@ -99,6 +99,13 @@ private:
         const std::unordered_set<String> * sibling_names = nullptr;
 
         /// These are assigned by the callee.
+        /// The field of the Iceberg schema that the element is: its field id in the file, or the field id that the name
+        /// mapping gives, or the field of the schema with its name when the name mapping does not list it. Unset if the
+        /// element is not a field of the schema.
+        std::optional<Int64> iceberg_field_id;
+        /// Whether it is unknown which field of the schema the element is: the file has no field ids and the table has no
+        /// name mapping.
+        bool iceberg_field_unknown = false;
         const parq::SchemaElement * element = nullptr;
         std::optional<size_t> output_idx; // index in output_columns
 
@@ -137,6 +144,8 @@ private:
             res.element = nullptr;
             res.output_idx.reset();
             res.sibling_names = nullptr;
+            res.iceberg_field_id.reset();
+            res.iceberg_field_unknown = false;
             return res;
         }
     };
@@ -171,7 +180,11 @@ private:
     /// like the files registered by Iceberg `add_files`, then the name mapping gives the field id by name.
     std::string_view useColumnMapperIfNeeded(
         const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
-        const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const;
+        const std::unordered_set<String> * sibling_names, bool & out_not_in_schema,
+        std::optional<Int64> & out_field_id, bool & out_field_unknown) const;
+
+    /// Adds the field of the Iceberg schema that a column or a struct member of the file is to `field_ids`.
+    static void addIcebergFieldId(const TraversalNode & node, std::optional<UnorderedSetWithMemoryTracking<Int64>> & field_ids);
 
     /// Names of the `num_children` elements of the schema that start at `first_child_idx`, if the columns of the file
     /// can be resolved through a name mapping; empty otherwise.
