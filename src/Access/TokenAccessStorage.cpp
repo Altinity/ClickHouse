@@ -274,9 +274,6 @@ TokenAccessStorage::TokenAccessStorage(const String & storage_name_, AccessContr
         auto_user_allowed_hosts = std::move(hosts);
     }
 
-    user_external_roles.clear();
-    users_per_roles.clear();
-    roles_per_users.clear();
     granted_role_names.clear();
     granted_role_ids.clear();
 
@@ -293,26 +290,9 @@ void TokenAccessStorage::applyRoleChangeNoLock(bool grant, const UUID & role_id,
 {
     std::vector<UUID> user_ids;
 
-    // Build a list of ids of the relevant users.
+    // Only the common roles are granted to the users, the mapped roles are given to the sessions.
     if (common_role_names.contains(role_name))
-    {
         user_ids = memory_storage.findAll<User>();
-    }
-    else
-    {
-        const auto it = users_per_roles.find(role_name);
-        if (it != users_per_roles.end())
-        {
-            const auto & user_names = it->second;
-            user_ids.reserve(user_names.size());
-
-            for (const auto & user_name : user_names)
-            {
-                if (const auto user_id = memory_storage.find<User>(user_name))
-                    user_ids.emplace_back(*user_id);
-            }
-        }
-    }
 
     // Update the granted roles of the relevant users.
     if (!user_ids.empty())
@@ -460,12 +440,13 @@ std::optional<std::pair<String, AccessEntityType>> TokenAccessStorage::readNameW
     return memory_storage.readNameWithType(id, throw_if_not_exists);
 }
 
-void TokenAccessStorage::assignRolesNoLock(User & user, const std::set<String> & external_roles) const
+void TokenAccessStorage::assignRolesNoLock(User & user) const
 {
     const auto & user_name = user.getName();
     auto & granted_roles = user.granted_roles;
+    granted_roles = {};
 
-    auto grant_role = [this, &user_name, &granted_roles] (const String & role_name, const bool common)
+    for (const auto & role_name : common_role_names)
     {
         auto it = granted_role_ids.find(role_name);
         if (it == granted_role_ids.end())
@@ -478,105 +459,58 @@ void TokenAccessStorage::assignRolesNoLock(User & user, const std::set<String> &
         }
 
         if (it != granted_role_ids.end())
-        {
-            const auto & role_id = it->second;
-            granted_roles.grant(role_id);
-        }
+            granted_roles.grant(it->second);
         else
-        {
-            LOG_TRACE(getLogger(), "Did not grant {} role '{}' to user '{}': role not found", (common ? "common" : "mapped"), role_name, user_name);
-        }
-    };
-
-    user_external_roles.erase(user_name);
-    granted_roles = {};
-    const auto old_role_names = std::move(roles_per_users[user_name]);
-
-    // Grant the common roles first.
-    for (const auto & role_name : common_role_names)
-    {
-        grant_role(role_name, true /* common */);
+            LOG_TRACE(getLogger(), "Did not grant common role '{}' to user '{}': role not found", role_name, user_name);
     }
-
-    // Grant the mapped external roles and actualize users_per_roles mapping.
-    // external_roles allowed to overlap with common_role_names.
-    for (const auto & role_name : external_roles)
-    {
-        grant_role(role_name, false /* mapped */);
-        users_per_roles[role_name].insert(user_name);
-    }
-
-    // Cleanup users_per_roles and granted_role_* mappings.
-    for (const auto & old_role_name : old_role_names)
-    {
-        if (external_roles.contains(old_role_name))
-            continue;
-
-        const auto rit = users_per_roles.find(old_role_name);
-        if (rit == users_per_roles.end())
-            continue;
-
-        auto & user_names = rit->second;
-        user_names.erase(user_name);
-
-        if (!user_names.empty())
-            continue;
-
-        users_per_roles.erase(rit);
-
-        if (common_role_names.contains(old_role_name))
-            continue;
-
-        const auto iit = granted_role_ids.find(old_role_name);
-        if (iit == granted_role_ids.end())
-            continue;
-
-        const auto old_role_id = iit->second;
-        granted_role_names.erase(old_role_id);
-        granted_role_ids.erase(iit);
-    }
-
-    // Actualize roles_per_users mapping and user_external_roles cache.
-    if (external_roles.empty())
-        roles_per_users.erase(user_name);
-    else
-        roles_per_users[user_name] = external_roles;
-
-    user_external_roles[user_name] = external_roles;
 }
 
-void TokenAccessStorage::assignProfilesNoLock(User & user, const std::set<String> & groups) const
+std::optional<UUID> TokenAccessStorage::findProfile(const String & profile_name, const String & user_name) const
 {
-    const auto & user_name = user.getName();
+    auto profile_id = access_control.find<SettingsProfile>(profile_name);
+    if (profile_id)
+        LOG_TRACE(getLogger(), "Assigned profile '{}' to user '{}'", profile_name, user_name);
+    else
+        LOG_TRACE(getLogger(), "Did not assign profile '{}' to user '{}': profile not found", profile_name, user_name);
+    return profile_id;
+}
 
-    std::vector<String> profile_names;
-    if (!default_profile_name.empty())
-        profile_names.push_back(default_profile_name);
-    for (const auto & [group, profile_name] : profiles_mapping)
+void TokenAccessStorage::assignProfilesNoLock(User & user) const
+{
+    user.settings = {};
+    if (default_profile_name.empty())
+        return;
+
+    if (const auto profile_id = findProfile(default_profile_name, user.getName()))
     {
-        if (groups.contains(group))
-            profile_names.push_back(profile_name);
-    }
-
-    /// The user's settings consist only of the profiles assigned here, so they are rebuilt from scratch:
-    /// a profile of a group the user is no longer in is removed.
-    SettingsProfileElements settings;
-    for (const auto & profile_name : profile_names)
-    {
-        const auto profile_id = access_control.find<SettingsProfile>(profile_name);
-        if (!profile_id)
-        {
-            LOG_TRACE(getLogger(), "Did not assign profile '{}' to user '{}': profile not found", profile_name, user_name);
-            continue;
-        }
-
         SettingsProfileElement profile_element;
         profile_element.parent_profile = *profile_id;
-        settings.push_back(std::move(profile_element));
-        LOG_TRACE(getLogger(), "Assigned profile '{}' to user '{}'", profile_name, user_name);
+        user.settings.push_back(std::move(profile_element));
+    }
+}
+
+SessionRolesAndProfiles TokenAccessStorage::getSessionRolesAndProfiles(
+    const String & user_name, const std::set<String> & external_roles, const std::set<String> & groups) const
+{
+    SessionRolesAndProfiles res;
+
+    for (const auto & role_name : external_roles)
+    {
+        if (const auto role_id = access_control.find<Role>(role_name))
+            res.roles.push_back(*role_id);
+        else
+            LOG_TRACE(getLogger(), "Did not grant mapped role '{}' to user '{}': role not found", role_name, user_name);
     }
 
-    user.settings = std::move(settings);
+    for (const auto & [group, profile_name] : profiles_mapping)
+    {
+        if (!groups.contains(group))
+            continue;
+        if (const auto profile_id = findProfile(profile_name, user_name))
+            res.profiles.push_back(*profile_id);
+    }
+
+    return res;
 }
 
 std::optional<AuthResult> TokenAccessStorage::authenticateImpl(
@@ -641,11 +575,10 @@ std::optional<AuthResult> TokenAccessStorage::authenticateImpl(
     {
         if (new_user)
         {
-            /// TODO: mapped roles from the JWT are not available here without
-            /// the bearer token; grant common roles only. Session applies the
-            /// roles pushed by the initiator.
-            assignRolesNoLock(*new_user, /* external_roles= */ {});
-            assignProfilesNoLock(*new_user, /* groups= */ {});
+            /// Mapped roles from the JWT are not available here without the bearer token.
+            /// Session applies the roles pushed by the initiator.
+            assignRolesNoLock(*new_user);
+            assignProfilesNoLock(*new_user);
             id = memory_storage.insert(new_user);
 
             lock.unlock();
@@ -726,63 +659,31 @@ std::optional<AuthResult> TokenAccessStorage::authenticateImpl(
 
     if (new_user)
     {
-        assignRolesNoLock(*new_user, external_roles);
-        assignProfilesNoLock(*new_user, groups);
+        assignRolesNoLock(*new_user);
+        assignProfilesNoLock(*new_user);
         id = memory_storage.insert(new_user);
     }
     else
     {
-        /// Apply role-set and profile changes atomically under a single
-        /// `memory_storage.update`. Splitting them into two separate updates
-        /// (the prior shape) opened a reader-observable window between
-        /// "new roles, old profile" and "new roles, new profile" -- a query
-        /// from another thread that read the user via `AccessControl::read`
-        /// would observe a mid-state, since `MemoryAccessStorage`'s lock is
-        /// independent of `TokenAccessStorage::mutex` (M-31).
-        ///
-        /// Preserve the existing early-return optimization: skip the update
-        /// when external_roles haven't changed AND the profile is already
-        /// assigned. The `assignRolesNoLock` cleanup still has to run if
-        /// the role set changes, so it lives inside the update lambda.
-        const bool roles_changed = [&]
+        /// The default profile could be created after the user. No-op if the profile is unchanged.
+        memory_storage.update(*id, [this] (const AccessEntityPtr & entity_, const UUID &) -> AccessEntityPtr
         {
-            const auto it = user_external_roles.find(user->getName());
-            return it == user_external_roles.end() || it->second != external_roles;
-        }();
-
-        if (roles_changed)
-        {
-            memory_storage.update(*id, [this, &external_roles, &groups] (const AccessEntityPtr & entity_, const UUID &) -> AccessEntityPtr
+            if (auto user_entity = typeid_cast<std::shared_ptr<const User>>(entity_))
             {
-                if (auto user_entity = typeid_cast<std::shared_ptr<const User>>(entity_))
-                {
-                    auto changed_user = typeid_cast<std::shared_ptr<User>>(user_entity->clone());
-                    assignRolesNoLock(*changed_user, external_roles);
-                    assignProfilesNoLock(*changed_user, groups);
-                    return changed_user;
-                }
-                return entity_;
-            });
-        }
-        else
-        {
-            /// Roles are stable; just refresh the profiles, which depend on the
-            /// groups and on which profiles exist now.
-            memory_storage.update(*id, [this, &groups] (const AccessEntityPtr & entity_, const UUID &) -> AccessEntityPtr
-            {
-                if (auto user_entity = typeid_cast<std::shared_ptr<const User>>(entity_))
-                {
-                    auto changed_user = typeid_cast<std::shared_ptr<User>>(user_entity->clone());
-                    assignProfilesNoLock(*changed_user, groups);
-                    return changed_user;
-                }
-                return entity_;
-            });
-        }
+                auto changed_user = typeid_cast<std::shared_ptr<User>>(user_entity->clone());
+                assignProfilesNoLock(*changed_user);
+                return changed_user;
+            }
+            return entity_;
+        });
     }
 
+    /// The mapped roles and profiles depend on the token, so they are given to the session only. Storing them
+    /// in the user would make them apply to all sessions of the user, including the ones with other tokens.
+    auto session_roles_and_profiles = getSessionRolesAndProfiles(user->getName(), external_roles, groups);
+
     /// Flush queued user-entity events from this storage's `memory_storage` so
-    /// subscribers observe the freshly-resolved roles and profile right away.
+    /// subscribers observe the freshly-created user or its default profile right away.
     ///
     /// `memory_storage.insert` / `update` only enqueue `onEntityAdded` /
     /// `onEntityUpdated` on the shared `AccessChangesNotifier`; without an
@@ -790,8 +691,7 @@ std::optional<AuthResult> TokenAccessStorage::authenticateImpl(
     /// access mutation (a SQL DDL on access entities, a config reload, a
     /// replicated-storage sync) happens to trigger a drain. During that window
     /// any existing `ContextAccess` bound to this user UUID keeps serving its
-    /// previously-cached authorization state -- a freshly-revoked role appears
-    /// "still granted" until the next unrelated trigger.
+    /// previously-cached state.
     ///
     /// Note: `applyRoleChangeNoLock` (the storage's other mutation site) does
     /// NOT need an explicit flush -- it only runs inside `processRoleChange`,
@@ -807,7 +707,11 @@ std::optional<AuthResult> TokenAccessStorage::authenticateImpl(
     access_control.getChangesNotifier().sendNotifications();
 
     if (id)
-        return AuthResult{ .user_id = *id, .authentication_data = AuthenticationData(AuthenticationType::JWT), .user_name = user->getName() };
+        return AuthResult{
+            .user_id = *id,
+            .authentication_data = AuthenticationData(AuthenticationType::JWT),
+            .user_name = user->getName(),
+            .session_roles_and_profiles = std::move(session_roles_and_profiles)};
     return std::nullopt;
 }
 
