@@ -77,6 +77,8 @@ namespace DB
 ///   - `Remove`      — ref/file removal (`removeRecursive`/`removeDirectory`/`unlinkFile`, and an
 ///                     empty/pure-remove `commit`). No-op SUCCESS on `Vanished` so a vanished-disk table's
 ///                     `DROP` completes.
+///                     Exception: `removeRecursive` of a temporary projection directory is not gated while the
+///                     transaction is unfinished and has a staging for the part: it only drops staged entries.
 ///   - `Admin`       — `store()`-reaching admin + GC round entry points.
 enum class CasOpClass : uint8_t
 {
