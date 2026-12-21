@@ -936,6 +936,57 @@ TEST_F(ResolvePoolTest, ErrorResponsePenalizesLatency)
     ASSERT_LT(resolver->getLatencySnapshot().lookupLatencyMs(failing), 2.0);
 }
 
+TEST_F(ResolvePoolTest, ErrorPenaltyKeepsLatencyEwmaBounded)
+{
+    LatencyAwareSelectionScope scope(true);
+    /// Same ceiling as `HostResolver::MAX_LATENCY_MS_EWMA`.
+    constexpr double max_latency_ms = 5000.0;
+
+    /// One measured address: the median is that address's own EWMA, so the median-relative cap
+    /// rises with every penalty. Errors before the first weight recompute see a median of 0.
+    addresses = {"127.0.0.1"};
+    auto single = make_resolver();
+    single->resolve();
+    const Poco::Net::IPAddress only("127.0.0.1");
+    single->reportLatency(only, 10000); /// 10 ms
+    for (size_t i = 0; i < 40; ++i)
+        single->reportErrorResponse(only);
+    ASSERT_LE(single->getLatencySnapshot().lookupLatencyMs(only), max_latency_ms);
+
+    for (size_t i = 0; i < 40; ++i)
+    {
+        single->reportErrorResponse(only);
+        single->resolve();
+    }
+    ASSERT_DOUBLE_EQ(max_latency_ms, single->getLatencySnapshot().lookupLatencyMs(only));
+
+    /// A later success recovers from the ceiling instead of staying at `inf`.
+    for (size_t i = 0; i < 50; ++i)
+        single->reportLatency(only, 10000);
+    ASSERT_LT(single->getLatencySnapshot().lookupLatencyMs(only), 20.0);
+
+    /// A sample above the ceiling is stored as the ceiling.
+    single->reportLatency(only, 60'000'000); /// 60 s
+    ASSERT_LE(single->getLatencySnapshot().lookupLatencyMs(only), max_latency_ms);
+
+    /// Two addresses, both throttled: the median follows both EWMAs.
+    addresses = {"127.0.0.1", "127.0.0.2"};
+    auto both = make_resolver();
+    both->resolve();
+    const Poco::Net::IPAddress first("127.0.0.1");
+    const Poco::Net::IPAddress second("127.0.0.2");
+    both->reportLatency(first, 10000);
+    both->reportLatency(second, 10000);
+    for (size_t i = 0; i < 40; ++i)
+    {
+        both->reportErrorResponse(first);
+        both->reportErrorResponse(second);
+        both->resolve();
+    }
+    ASSERT_LE(both->getLatencySnapshot().lookupLatencyMs(first), max_latency_ms);
+    ASSERT_LE(both->getLatencySnapshot().lookupLatencyMs(second), max_latency_ms);
+}
+
 TEST_F(ResolvePoolTest, FailingAddressLosesNewConnectionsToHealthyOnes)
 {
     LatencyAwareSelectionScope scope(true);

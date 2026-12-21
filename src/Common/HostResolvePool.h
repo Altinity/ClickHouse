@@ -145,7 +145,9 @@ public:
     /// `reportLatency`, but ignoring them would freeze the address's EWMA at the value it had when
     /// it started failing and keep it ranked first. Instead the address gets a penalty sample:
     /// its EWMA becomes `max(2 * ewma, median)`, capped at 4 times the median across measured
-    /// addresses, so it drops in the ranking and still recovers through later successful samples.
+    /// addresses and at `MAX_LATENCY_MS_EWMA`, so it drops in the ranking and still recovers
+    /// through later successful samples. The absolute cap is required because the median includes
+    /// the penalized addresses and is 0 until the first weight recompute.
     /// No-op when the address is unknown or has no measurement yet (there is nothing to penalize).
     void reportErrorResponse(const Poco::Net::IPAddress & address);
 
@@ -299,8 +301,12 @@ protected:
             double penalized = std::max(2 * latency_ms_ewma, median_ms);
             if (median_ms > 0)
                 penalized = std::min(penalized, MAX_PENALTY_MEDIAN_FACTOR * median_ms);
-            /// Never lower the EWMA, even if it is already above the cap.
-            latency_ms_ewma = std::max(latency_ms_ewma, penalized);
+            /// The median includes the addresses being penalized, and it is 0 until the first
+            /// weight recompute, so the median-relative cap alone does not bound the EWMA.
+            penalized = std::min(penalized, MAX_LATENCY_MS_EWMA);
+            /// Never lower the EWMA toward the median-relative cap: a slow address stays slow.
+            /// The absolute ceiling still applies, including to an EWMA that is already above it.
+            latency_ms_ewma = std::min(MAX_LATENCY_MS_EWMA, std::max(latency_ms_ewma, penalized));
         }
 
         void setLatency(UInt64 microseconds)
@@ -312,14 +318,20 @@ protected:
             /// per-object backend-fetch variance) but responsive enough to follow a front-end that
             /// persistently gets slower/faster.
             static constexpr double alpha = 0.2;
-            const double ms = static_cast<double>(microseconds) / 1000.0;
+            const double ms = std::min(static_cast<double>(microseconds) / 1000.0, MAX_LATENCY_MS_EWMA);
             latency_ms_ewma = latency_ms_ewma > 0 ? alpha * ms + (1 - alpha) * latency_ms_ewma : ms;
+            /// Also pulls down an EWMA left above the ceiling, so a later success can recover it.
+            latency_ms_ewma = std::min(latency_ms_ewma, MAX_LATENCY_MS_EWMA);
         }
     };
 
-    /// An error penalty never pushes an EWMA above this multiple of the median, so a long failure
-    /// streak cannot make the recovery take unboundedly many successful samples.
+    /// An error penalty never pushes an EWMA above this multiple of the median. The median itself
+    /// can rise with the penalized addresses, so this is only a relative bound.
     static constexpr double MAX_PENALTY_MEDIAN_FACTOR = 4.0;
+    /// Absolute ceiling of the latency EWMA, in milliseconds. A few seconds is already far above
+    /// a normal object-storage time to first byte, and the ceiling keeps a long error streak or a
+    /// single huge sample from driving the EWMA to `inf`, which later successes cannot recover.
+    static constexpr double MAX_LATENCY_MS_EWMA = 5000.0;
 
     using Records = std::vector<Record>;
 
