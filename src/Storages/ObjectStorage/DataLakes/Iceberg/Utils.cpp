@@ -241,13 +241,28 @@ bool optionalBoolsEqual(const Poco::JSON::Object::Ptr & first, const Poco::JSON:
     return !first_has || first->getValue<bool>(key) == second->getValue<bool>(key);
 }
 
+/// With `allow_relaxed_nested_required`, a flag that is false in `old_object` and true in `new_object`
+/// also matches when it applies to a struct, list or map, i.e. to `nested_type` that is not a string.
+bool requiredFlagsMatch(
+    const Poco::JSON::Object::Ptr & old_object,
+    const Poco::JSON::Object::Ptr & new_object,
+    const char * key,
+    const Poco::Dynamic::Var & nested_type,
+    bool allow_relaxed_nested_required)
+{
+    if (optionalBoolsEqual(old_object, new_object, key))
+        return true;
+    return allow_relaxed_nested_required && old_object->has(key) && new_object->has(key) && !old_object->getValue<bool>(key)
+        && new_object->getValue<bool>(key) && !nested_type.isString();
+}
+
 }
 
 /// Only the properties that define the type are compared. Field ids are ignored because
 /// `getIcebergType` allocates them from a running counter, so a previous attempt may have written
 /// the very same type with lower ids. Other keys (`doc`, defaults, the `required` that
 /// `getIcebergType` puts on a list) are ignored because other writers emit or omit them freely.
-bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type)
+bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type, bool allow_relaxed_nested_required)
 {
     if (old_type.isString() || new_type.isString())
     {
@@ -280,15 +295,19 @@ bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Va
 
     if (kind == Iceberg::f_list)
     {
-        return optionalBoolsEqual(old_object, new_object, Iceberg::f_element_required)
-            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_element), new_object->get(Iceberg::f_element));
+        return requiredFlagsMatch(
+                   old_object, new_object, Iceberg::f_element_required, old_object->get(Iceberg::f_element), allow_relaxed_nested_required)
+            && icebergTypesEqualIgnoringIds(
+                   old_object->get(Iceberg::f_element), new_object->get(Iceberg::f_element), allow_relaxed_nested_required);
     }
 
     if (kind == Iceberg::f_map)
     {
-        return optionalBoolsEqual(old_object, new_object, Iceberg::f_value_required)
-            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_key), new_object->get(Iceberg::f_key))
-            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_value), new_object->get(Iceberg::f_value));
+        return requiredFlagsMatch(
+                   old_object, new_object, Iceberg::f_value_required, old_object->get(Iceberg::f_value), allow_relaxed_nested_required)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_key), new_object->get(Iceberg::f_key), allow_relaxed_nested_required)
+            && icebergTypesEqualIgnoringIds(
+                   old_object->get(Iceberg::f_value), new_object->get(Iceberg::f_value), allow_relaxed_nested_required);
     }
 
     if (kind == Iceberg::f_struct)
@@ -303,8 +322,8 @@ bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Va
             auto new_field = new_fields->getObject(i);
             if (!old_field || !new_field
                 || old_field->getValue<String>(Iceberg::f_name) != new_field->getValue<String>(Iceberg::f_name)
-                || !optionalBoolsEqual(old_field, new_field, Iceberg::f_required)
-                || !icebergTypesEqualIgnoringIds(old_field->get(Iceberg::f_type), new_field->get(Iceberg::f_type)))
+                || !requiredFlagsMatch(old_field, new_field, Iceberg::f_required, old_field->get(Iceberg::f_type), allow_relaxed_nested_required)
+                || !icebergTypesEqualIgnoringIds(old_field->get(Iceberg::f_type), new_field->get(Iceberg::f_type), allow_relaxed_nested_required))
                 return false;
         }
         return true;
@@ -318,9 +337,9 @@ bool clickHouseTypeAnnotationFitsField(const DataTypePtr & annotated_type, const
 {
     Int32 unused_field_id = 0;
     const auto [annotated_iceberg_type, annotated_required] = getIcebergType(annotated_type, unused_field_id, /*format_version=*/ 3);
-    /// An optional struct, list or map is read as a required one, so another engine may make it optional.
+    /// An optional struct, list or map is read as a required one, so another engine may make it optional, at any depth.
     return (annotated_required == required || (annotated_required && !required && !iceberg_type.isString()))
-        && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type);
+        && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type, /*allow_relaxed_nested_required=*/ true);
 }
 
 }

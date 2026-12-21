@@ -13,7 +13,7 @@ TABLE="t_${CLICKHOUSE_DATABASE}_${RANDOM}_edited"
 
 cleanup()
 {
-    for suffix in partition rollback tuple; do
+    for suffix in partition rollback tuple nested; do
         ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS ${TABLE}_${suffix}"
         rm -rf "${USER_FILES_PATH}/${TABLE}_${suffix}/"
     done
@@ -86,3 +86,31 @@ metadata['schemas'].append(schema)
 metadata['current-schema-id'] = 1"
 ${CLIENT} --query "DESCRIBE TABLE ${TABLE}_tuple" | cut -f1,2
 ${CLIENT} --query "SELECT uniqMerge(t.x) FROM ${TABLE}_tuple"
+
+echo "-- annotated nested structs made optional"
+# The same for a list element, a map value and a struct member that are annotated structs.
+TABLE_PATH="${USER_FILES_PATH}/${TABLE}_nested/"
+${CLIENT} --query "
+    CREATE TABLE ${TABLE}_nested (
+        a Array(Tuple(x AggregateFunction(uniq, UInt64))),
+        m Map(String, Tuple(x AggregateFunction(uniq, UInt64))),
+        t Tuple(n Tuple(x AggregateFunction(uniq, UInt64))))
+    ENGINE = IcebergLocal('${TABLE_PATH}')
+    SETTINGS ${SETTING} = 1"
+${CLIENT} --query "
+    INSERT INTO ${TABLE}_nested
+    SELECT [tuple(uniqState(toUInt64(number)))], map('k', tuple(uniqState(toUInt64(number)))), tuple(tuple(uniqState(toUInt64(number))))
+    FROM numbers(5)"
+edit_metadata "${TABLE_PATH}" "
+schema = copy.deepcopy(next(s for s in metadata['schemas'] if s['schema-id'] == metadata['current-schema-id']))
+schema['schema-id'] = 1
+fields = {field['name']: field for field in schema['fields']}
+fields['a']['type']['element-required'] = False
+fields['m']['type']['value-required'] = False
+fields['t']['type']['fields'][0]['required'] = False
+metadata['schemas'].append(schema)
+metadata['current-schema-id'] = 1"
+${CLIENT} --query "DESCRIBE TABLE ${TABLE}_nested" | cut -f1,2
+${CLIENT} --query "SELECT uniqMerge(e.x) FROM ${TABLE}_nested ARRAY JOIN a AS e"
+${CLIENT} --query "SELECT uniqMerge(m['k'].x) FROM ${TABLE}_nested"
+${CLIENT} --query "SELECT uniqMerge(t.n.x) FROM ${TABLE}_nested"

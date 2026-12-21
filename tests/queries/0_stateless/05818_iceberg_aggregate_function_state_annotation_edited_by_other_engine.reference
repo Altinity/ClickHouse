@@ -10,3 +10,10 @@ w	Nullable(Int32)
 -- annotated Tuple made optional
 t	Tuple(\n    x AggregateFunction(uniq, UInt64))
 5
+-- annotated nested structs made optional
+a	Array(Tuple(\n    x AggregateFunction(uniq, UInt64)))
+m	Map(String, Tuple(\n    x AggregateFunction(uniq, UInt64)))
+t	Tuple(\n    n Tuple(\n        x AggregateFunction(uniq, UInt64)))
+5
+5
+5

@@ -27,7 +27,9 @@ namespace DB::Iceberg
 std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version);
 
 /// Whether two Iceberg type descriptors denote the same type, ignoring the ids of nested fields.
-bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type);
+/// With `allow_relaxed_nested_required`, a nested struct, list or map that is optional in `old_type` also matches
+/// a required one in `new_type`.
+bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type, bool allow_relaxed_nested_required = false);
 
 /// Whether a ClickHouse type annotation of type `annotated_type` is valid for a field of Iceberg type `iceberg_type`:
 /// ClickHouse writes that Iceberg type for it, though a struct, list or map may be optional.
