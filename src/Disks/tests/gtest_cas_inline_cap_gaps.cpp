@@ -27,7 +27,6 @@
 namespace ProfileEvents
 {
     extern const Event CASInlineWriteMemoryBudgetSpills;
-    extern const Event CASManifestInlineEntriesSelectedForBlob;
 }
 
 namespace DB::ErrorCodes
@@ -645,9 +644,9 @@ TEST(CASInlineCapGaps, RepointRefusesBaseChangedAfterSpillUpload)
     /// thread, after fan-out has joined and before promotion checks the expected base.
     storage->store()->setEventSink([&](const DB::Cas::CasEvent & event)
     {
-        if (event.type == DB::Cas::CasEventType::BlobPut)
+        if (event.event_type == DB::Cas::CasLogEventType::BlobWrite)
             uploaded = true;
-        if (event.type == DB::Cas::CasEventType::ManifestPut && uploaded && !interposed)
+        if (event.event_type == DB::Cas::CasLogEventType::ManifestWrite && uploaded && !interposed)
         {
             interposed = true;
             auto rival = storage->createTransaction();
@@ -960,9 +959,7 @@ TEST(CASInlineCandidateMemory, ManifestPlacementIsIndependentOfLocalSpillOrder)
         ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
         EXPECT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), disk_files);
         EXPECT_EQ(events[ProfileEvents::CASInlineWriteMemoryBudgetSpills] - spills_before, static_cast<size_t>(disk_files));
-        const auto selected_before = events[ProfileEvents::CASManifestInlineEntriesSelectedForBlob];
         tx->commit(DB::NoCommitOptions{});
-        EXPECT_EQ(events[ProfileEvents::CASManifestInlineEntriesSelectedForBlob] - selected_before, blob_count);
 
         const auto manifest = manifestOf(*storage, uuid, ref);
         ASSERT_EQ(manifest.entries.size(), file_count);

@@ -13,7 +13,11 @@
 #include <IO/WriteBufferFromString.h>
 #include "cas_test_helpers.h"
 
+#include <Poco/JSON/Object.h>
+#include <Poco/JSON/Parser.h>
+
 #include <algorithm>
+#include <map>
 #include <sstream>
 
 using namespace DB::Cas;
@@ -313,7 +317,13 @@ TEST(CASInspect, RendersCoverageClassificationWireWords)
     seal.ref_lives[UInt128{4}].coverage = RefCoverage{
         .classification = CoverageClass::Clamped,
         .hold = RefHold{.reason = HoldReason::GapBelowWitness, .offending_position = RefTxnId{1, 2},
-                        .retry_count = 0, .next_retry_round = 1}};
+                        .retry_count = 3, .next_retry_round = 5}};
+    /// A clamped life can carry a cursor forward: `never_folded` follows the cursor, not the classification.
+    seal.ref_lives[UInt128{5}].coverage = RefCoverage{
+        .classification = CoverageClass::Clamped,
+        .last_folded_ref_id = RefTxnId{2, 7},
+        .hold = RefHold{.reason = HoldReason::WitnessDisappeared, .offending_position = RefTxnId{2, 9},
+                        .retry_count = 1, .next_retry_round = 8}};
 
     const String key = layout.foldSealKey(/*generation*/3, /*attempt*/0);
     const String json = caInspectToJson(layout, key, encodeFoldSeal(seal));
@@ -321,6 +331,53 @@ TEST(CASInspect, RendersCoverageClassificationWireWords)
     EXPECT_NE(json.find(R"("classification":"unchanged")"), String::npos) << json;
     EXPECT_NE(json.find(R"("classification":"folded")"), String::npos) << json;
     EXPECT_NE(json.find(R"("classification":"clamped")"), String::npos) << json;
+
+    Poco::JSON::Parser parser;
+    const auto root = parser.parse(json).extract<Poco::JSON::Object::Ptr>();
+    const auto lives = root->getObject("ref_lives");
+    ASSERT_TRUE(lives) << json;
+
+    /// Slice the raw document per life: the exact wire text of each life's own coverage is asserted.
+    std::vector<std::pair<size_t, UInt64>> starts;
+    for (UInt64 n = 1; n <= 5; ++n)
+    {
+        const String life_key = u128ToHex(UInt128{n});
+        ASSERT_TRUE(lives->has(life_key)) << json;
+        const size_t at = json.find("\"" + life_key + "\"");
+        ASSERT_NE(at, String::npos) << json;
+        starts.emplace_back(at, n);
+    }
+    std::sort(starts.begin(), starts.end());
+    std::map<UInt64, String> slice;
+    for (size_t i = 0; i < starts.size(); ++i)
+    {
+        const size_t end = i + 1 < starts.size() ? starts[i + 1].first : json.size();
+        slice[starts[i].second] = json.substr(starts[i].first, end - starts[i].first);
+    }
+
+    for (UInt64 n : {1, 2, 4})
+    {
+        EXPECT_NE(slice[n].find(R"("last_folded_ref_id":null)"), String::npos) << n << ' ' << slice[n];
+        EXPECT_NE(slice[n].find(R"("never_folded":true)"), String::npos) << n << ' ' << slice[n];
+    }
+    EXPECT_NE(slice[3].find(R"("last_folded_ref_id":{"writer_epoch":1,"ref_sequence":1})"), String::npos) << slice[3];
+    EXPECT_NE(slice[3].find(R"("never_folded":false)"), String::npos) << slice[3];
+    EXPECT_NE(slice[5].find(R"("last_folded_ref_id":{"writer_epoch":2,"ref_sequence":7})"), String::npos) << slice[5];
+    EXPECT_NE(slice[5].find(R"("never_folded":false)"), String::npos) << slice[5];
+
+    size_t never_folded_true = 0;
+    for (size_t at = json.find(R"("never_folded":true)"); at != String::npos; at = json.find(R"("never_folded":true)", at + 1))
+        ++never_folded_true;
+    EXPECT_EQ(never_folded_true, 3u) << json;
+
+    EXPECT_NE(
+        slice[4].find(R"("hold":{"reason":"gap_below_witness","offending_position":{"writer_epoch":1,"ref_sequence":2},"retry_count":3,"next_retry_round":5})"),
+        String::npos) << slice[4];
+    EXPECT_NE(
+        slice[5].find(R"("hold":{"reason":"witness_disappeared","offending_position":{"writer_epoch":2,"ref_sequence":9},"retry_count":1,"next_retry_round":8})"),
+        String::npos) << slice[5];
+    for (UInt64 n : {1, 2, 3})
+        EXPECT_NE(slice[n].find(R"("hold":null)"), String::npos) << n << ' ' << slice[n];
 }
 
 /// A listed physical id cannot supply a namespace. Inspect must receive the unique catalog join, and

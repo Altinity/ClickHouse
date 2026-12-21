@@ -1838,6 +1838,139 @@ std::optional<size_t> IcebergMetadata::totalRows(ContextPtr local_context, const
     return static_cast<size_t>(result);
 }
 
+std::optional<std::vector<IdentityPartitionFile>> IcebergMetadata::getDataFileIdentityPartitions(
+    StorageMetadataPtr storage_metadata, const Names & required_columns, ContextPtr local_context) const
+{
+    /// Same snapshot the scan uses. `getRelevantState` would read the latest metadata file instead.
+    auto table_state = extractIcebergSnapshotIdFromMetadataObject(storage_metadata);
+    if (!table_state)
+        return std::nullopt;
+
+    auto actual_data_snapshot = getRelevantDataSnapshotFromTableStateSnapshot(*table_state, local_context);
+
+    if (!actual_data_snapshot)
+        return std::vector<IdentityPartitionFile>{};
+
+    /// Same fail-closed conditions as `totalRows`: deletes make `record_count` not equal to
+    /// the number of surviving rows, and an unreadable path must not be answered from metadata.
+    if (actual_data_snapshot->total_equality_delete_rows.has_value()
+        && *actual_data_snapshot->total_equality_delete_rows > 0)
+        return std::nullopt;
+
+    if (!persistent_components.schema_processor)
+        return std::nullopt;
+
+    /// Reject early before walking manifests if no partition spec in the snapshot has
+    /// all `required_columns` as `identity` partition fields. This avoids manifest reads
+    /// and per-file `isPathReadable` checks on unpartitioned tables or non-partition queries.
+    if (!required_columns.empty() && !actual_data_snapshot->manifest_list_entries.empty())
+    {
+        std::vector<Int32> required_field_ids;
+        required_field_ids.reserve(required_columns.size());
+        for (const auto & col_name : required_columns)
+        {
+            auto field_id = persistent_components.schema_processor->tryGetColumnIDByName(table_state->schema_id, col_name);
+            if (!field_id.has_value())
+                return std::nullopt;
+            required_field_ids.push_back(*field_id);
+        }
+
+        if (actual_data_snapshot->partition_specs)
+        {
+            bool any_spec_matches = false;
+            for (size_t i = 0; i < actual_data_snapshot->partition_specs->size(); ++i)
+            {
+                auto spec = actual_data_snapshot->partition_specs->getObject(static_cast<UInt32>(i));
+                if (!spec || !spec->has(Iceberg::f_fields))
+                    continue;
+                auto fields = spec->getArray(Iceberg::f_fields);
+                if (!fields)
+                    continue;
+                std::unordered_set<Int32> identity_source_ids;
+                for (size_t j = 0; j < fields->size(); ++j)
+                {
+                    auto field = fields->getObject(static_cast<UInt32>(j));
+                    if (!field || !field->has(Iceberg::f_transform) || !field->has(Iceberg::f_source_id))
+                        continue;
+                    if (Poco::toLower(field->getValue<String>(Iceberg::f_transform)) == "identity")
+                        identity_source_ids.insert(field->getValue<Int32>(Iceberg::f_source_id));
+                }
+                bool all_present = true;
+                for (Int32 field_id : required_field_ids)
+                {
+                    if (!identity_source_ids.contains(field_id))
+                    {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if (all_present)
+                {
+                    any_spec_matches = true;
+                    break;
+                }
+            }
+            if (!any_spec_matches)
+                return std::nullopt;
+        }
+    }
+
+    std::vector<IdentityPartitionFile> result;
+    for (const auto & manifest_list_entry : actual_data_snapshot->manifest_list_entries)
+    {
+        auto manifest_file_ptr = getManifestFileEntriesHandle(
+            object_storage, persistent_components, local_context, log, manifest_list_entry, table_state->schema_id, *external_storages);
+
+        for (const auto & processed : manifest_file_ptr.getFilesWithoutDeleted(FileContentType::DATA))
+            if (!isPathReadable(
+                    persistent_components.table_location,
+                    processed->parsed_entry->file_path_key.serialize(),
+                    object_storage,
+                    local_context))
+                return std::nullopt;
+
+        if (!manifest_file_ptr.getFilesWithoutDeleted(FileContentType::EQUALITY_DELETE).empty()
+            || !manifest_file_ptr.getFilesWithoutDeleted(FileContentType::POSITION_DELETE).empty())
+            return std::nullopt;
+
+        for (const auto & processed : manifest_file_ptr.getFilesWithoutDeleted(FileContentType::DATA))
+        {
+            const auto & entry = *processed->parsed_entry;
+            /// A deletion vector on the data file itself, or a negative count, is not an exact row count.
+            if (entry.isDeletionVector() || entry.record_count < 0)
+                return std::nullopt;
+            /// An empty file contributes no rows and no group.
+            if (entry.record_count == 0)
+                continue;
+            if (!processed->common_partition_specification)
+                return std::nullopt;
+
+            auto partition_values = Iceberg::getIdentityPartitionColumnValues(
+                *processed, *persistent_components.schema_processor, table_state->schema_id);
+
+            IdentityPartitionFile file;
+            file.record_count = static_cast<UInt64>(entry.record_count);
+            for (auto & [column_name, column_value] : partition_values)
+            {
+                auto it = std::find_if(file.identity_values.begin(), file.identity_values.end(), [&](const auto & existing)
+                {
+                    return existing.first == column_name;
+                });
+                if (it != file.identity_values.end())
+                {
+                    if (!(it->second == column_value))
+                        return std::nullopt;
+                    continue;
+                }
+                file.identity_values.emplace_back(std::move(column_name), std::move(column_value));
+            }
+            result.push_back(std::move(file));
+        }
+    }
+
+    return result;
+}
+
 std::optional<size_t> IcebergMetadata::totalBytes(ContextPtr local_context) const
 {
     auto [actual_data_snapshot, actual_table_state_snapshot] = getRelevantState(local_context);

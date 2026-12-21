@@ -1012,7 +1012,15 @@ TEST(CASRefInstallSafety, UncertainPrecommitKeepsItsCleanupOwnerAndItsBody)
 
     /// The cleanup owner survives the uncertainty: this `abandon` resolves the wedge (proving the
     /// precommit durable) and appends the exact removal in the same flush.
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
     build->abandon();
+    store->setEventSink(nullptr);
+    const auto removals = events->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(removals.size(), 1u);
+    EXPECT_EQ(removals[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(removals[0].reason, CasReasonCode::None);
+    EXPECT_TRUE(parseRefTxnId(removals[0].ref_log_id).has_value()) << removals[0].ref_log_id;
 
     EXPECT_TRUE(manifestKeyExists(backend, manifest_key))
         << "abandon writer-deleted the body of a precommit that may be live -- GC's fold barrier would "
@@ -1050,7 +1058,18 @@ TEST(CASRefInstallSafety, UncertainPrecommitThatNeverLandedStillAbandonsCleanly)
     EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Uncertain);
 
     store->setMountDeadline(FENCE_DEADLINE_HEALTHY_MS);
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
     build->abandon();   /// must not throw: there is no binding to remove, and that is not an anomaly here
+    store->setEventSink(nullptr);
+    const auto removals = events->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(removals.size(), 1u);
+    EXPECT_EQ(removals[0].status, CasEventStatus::Skipped);
+    EXPECT_EQ(removals[0].reason, CasReasonCode::ObjectAbsent);
+    EXPECT_EQ(removals[0].namespace_, ns.string());
+    EXPECT_EQ(removals[0].ref_name, "part_a");
+    EXPECT_EQ(removals[0].manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_TRUE(removals[0].ref_log_id.empty()) << "nothing was appended";
     EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
     EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
 }

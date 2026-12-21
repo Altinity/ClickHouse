@@ -33,24 +33,52 @@ UNFREEZE_STRUCTURE='command_type String, partition_id String, part_name String, 
 rm -rf "${PACKED_POOL:?}" "${DISABLED_POOL:?}"
 mkdir -p "${PACKED_POOL}" "${DISABLED_POOL}"
 
+# Runs `SYSTEM CAS GC RUN` until `SYSTEM CAS FSCK` reads zero in every named column, at most 60 rounds; returns 1
+# if it never does. The loop reads FSCK, not the figures of a round: a round that did not fold reports none, and the
+# scheduled round may do the last fold. A column missing from the FSCK header, or a non-numeric value, fails the test
+# instead of reading as 0.
+drain_gc_until_fsck_zero()
+{
+    local disk_name=$1
+    local columns=$2
+    local leftovers=""
+
+    for _ in $(seq 1 60); do
+        ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" > /dev/null
+        leftovers=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
+            | awk -F'\t' -v names="${columns}" '
+                NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                {
+                    n = split(names, wanted, " ")
+                    for (i = 1; i <= n; i++)
+                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
+                    sum = 0
+                    for (i = 1; i <= n; i++)
+                    {
+                        if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
+                        if ($col[wanted[i]] !~ /^[0-9]+$/) { print "nonnumeric " wanted[i] "=" $col[wanted[i]]; exit }
+                        sum += $col[wanted[i]]
+                    }
+                    print sum
+                }')
+        case "${leftovers}" in
+            missing*) echo "SYSTEM CAS FSCK has no column '${leftovers#missing }'" >&2; exit 1 ;;
+            nonnumeric*) echo "SYSTEM CAS FSCK returned a non-numeric value: ${leftovers#nonnumeric }" >&2; exit 1 ;;
+            0) return 0 ;;
+        esac
+        sleep 0.5
+    done
+
+    echo "GC did not drain ${disk_name}: ${columns} read ${leftovers}" >&2
+    return 1
+}
+
 drain_gc()
 {
     local disk_name=$1
     local output_name=$2
-    local pending=1
 
-    for _ in $(seq 1 60); do
-        pending=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" --format TSVWithNames \
-            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["pending_condemned"] }')
-        [ "${pending}" = "0" ] && break
-        sleep 0.5
-    done
-
-    if [ "${pending}" != "0" ]; then
-        echo "GC did not drain for ${disk_name}: pending=${pending}" >&2
-        exit 1
-    fi
-
+    drain_gc_until_fsck_zero "${disk_name}" "blobs_unreferenced manifests_unreferenced blobs_missing manifests_missing_or_mismatched intents_listed" || exit 1
     echo "${output_name}_gc_drained" 1
 }
 
@@ -60,8 +88,9 @@ check_fsck()
     local output_name=$2
 
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
-        | awk -F'\t' -v name="${output_name}" 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-            { print name "_fsck_unreachable", $col["unreachable"]; print name "_fsck_dangling", $col["dangling"] }'
+        | awk -F'\t' -v name="${output_name}" 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
+                                               NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+            { print name "_fsck_status", $col["status"]; print name "_fsck_unreachable", total("blobs_unreferenced", "manifests_unreferenced"); print name "_fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
 }
 
 check_table()
@@ -194,10 +223,10 @@ ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS cas_log"
 ${CLICKHOUSE_CLIENT} --multiquery <<EOF
 SELECT 'compact_blob_put', count()
 FROM system.cas_log
-WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'blob_put' AND query_id = '${COMPACT_QUERY_ID}';
+WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'BlobWrite' AND query_id = '${COMPACT_QUERY_ID}';
 SELECT 'wide_blob_put', count()
 FROM system.cas_log
-WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'blob_put' AND query_id = '${WIDE_QUERY_ID}';
+WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'BlobWrite' AND query_id = '${WIDE_QUERY_ID}';
 EOF
 
 ${CLICKHOUSE_CLIENT} --multiquery <<EOF

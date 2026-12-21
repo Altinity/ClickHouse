@@ -414,7 +414,7 @@ TEST(CASGCRetire, StaleRedeleteAfterSpareDoesNotDeleteLiveReuse)
         *backend, store->layout(), ns,
         RefCkpt{.life_epoch = 1, .committed_through = RefTxnId{1, 3},
                 .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt});
-    EXPECT_EQ(runFsck(*store, /*detail=*/false).dangling, 0u)
+    EXPECT_EQ(runFsck(*store, /*detail=*/false).dangling(), 0u)
         << "no live reference dangles: the stale redelete did not delete the reused body";
 }
 
@@ -833,17 +833,17 @@ void runExpiredMountFenceOutScenario(const PoolConfig & config)
     const MountLease fenced = decodeMountLease(readObj(*backend, layout.mountKey(srid2))->bytes);
     EXPECT_TRUE(fenced.gc_fenced);
 
-    // Exactly one GcFenceOut audit row was emitted, naming srid2 in its detail.
+    // Exactly one `MountFence` row was written, naming srid2.
     size_t fence_out_rows = 0;
     for (const CasEvent & e : events->snapshot())
-        if (e.type == CasEventType::GcFenceOut)
+        if (e.event_type == CasLogEventType::MountFence)
         {
             ++fence_out_rows;
-            EXPECT_EQ(e.outcome, "fenced");
-            EXPECT_FALSE(e.reason.empty());
-            const auto it = e.detail.find("server_root_id");
-            ASSERT_NE(it, e.detail.end());
-            EXPECT_EQ(it->second, srid2);
+            EXPECT_EQ(e.status, CasEventStatus::Ok);
+            EXPECT_EQ(e.reason, CasReasonCode::HolderObservedDead);
+            EXPECT_EQ(e.server_root_id, srid2);
+            EXPECT_GT(e.gc_round_number, 0u);
+            EXPECT_FALSE(e.attempts.has_value()) << "fences are not counted";
         }
     EXPECT_EQ(fence_out_rows, 1u);
 

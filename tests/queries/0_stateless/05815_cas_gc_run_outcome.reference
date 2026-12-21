@@ -1,0 +1,7 @@
+A empty: TooFewChanges \N
+B empty: NotLeader \N \N
+A after insert: Ok 0
+A TooFewChanges: 1
+A Ok: 1
+B NotLeader: 1
+A empty round is the round of its log row: 1

@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include "cas_log_triples.h"
 
 namespace DB::ErrorCodes
 {
@@ -52,17 +53,15 @@ namespace ProfileEvents
 {
 extern const Event CASRefRecoveryEpochSealed;
 extern const Event CASMountExclusivityViolation;
-extern const Event CASMountLeaseLost;
-extern const Event CASMountReleaseSkippedForeignOccupant;
-extern const Event CASRemountAttempts;
-extern const Event CASIdentityLost;
-extern const Event CASRemountSucceeded;
-extern const Event CASRemountFailed;
+extern const Event CASMountLeasesLost;
+extern const Event CASDisksIdentityLost;
+extern const Event CASMountRemountsFailed;
 }
 
 using namespace DB::Cas;
 using DB::Cas::tests::blobEntryFor;
 using DB::Cas::tests::expectThrowsCode;
+using DB::Cas::tests::isTypedEvent;
 using DB::Cas::tests::idOf;
 using DB::Cas::tests::SharedWaitLog;
 using DB::Cas::tests::u128Of;
@@ -576,7 +575,7 @@ TEST(CASPool, BeginPartWriteSwallowsThrowingEventSink)
     /// debug/sanitizer builds instead of behaving like a catchable exception.
     store->setEventSink([](const CasEvent & e)
     {
-        if (e.type == CasEventType::BuildStart)
+        if (e.event_type == CasLogEventType::BuildStart)
             throw DB::Exception(DB::ErrorCodes::UNKNOWN_EXCEPTION, "injected audit sink failure");
     });
 
@@ -872,6 +871,40 @@ TEST(CASPool, ResolveReturnsManifestId)
     EXPECT_THROW(s->locate(*small), DB::Exception);  /// Inline has no location
 }
 
+namespace
+{
+
+/// The one `ManifestRead` row a failed read of `id` writes. `object_version` and `stored_bytes` are those of
+/// the body read, when there is one.
+void expectManifestReadFailure(
+    const DB::Cas::tests::SharedEventLog & events, Backend & backend, const Layout & layout, const ManifestId & id,
+    CasReasonCode reason_code, int error_code)
+{
+    const auto reads = events.typed(CasLogEventType::ManifestRead);
+    ASSERT_EQ(reads.size(), 1u);
+    const CasEvent & e = reads[0];
+    EXPECT_EQ(e.status, CasEventStatus::Failed);
+    EXPECT_EQ(e.reason, reason_code);
+    EXPECT_EQ(e.namespace_, id.root_namespace.string());
+    EXPECT_EQ(e.manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_EQ(e.object_key, layout.manifestKey(id));
+    EXPECT_EQ(e.error_code, error_code);
+    EXPECT_FALSE(e.error.empty());
+    DB::Cas::tests::OperationForTest op(backend);
+    if (const auto stored = (*op).head(layout.manifestKey(id), Retry::once()))
+    {
+        EXPECT_EQ(e.object_version, stored->etag.render());
+        EXPECT_EQ(e.stored_bytes, std::optional<UInt64>(stored->size));
+    }
+    else
+    {
+        EXPECT_TRUE(e.object_version.empty());
+        EXPECT_FALSE(e.stored_bytes.has_value());
+    }
+}
+
+}
+
 /// readManifest fail-closes on a body whose self-described `ref`/`root_namespace_id` does NOT match the
 /// resolved ManifestId — the ref is addressing the wrong object / a cross-namespace dangle. We stage a
 /// body raw (writeManifestRaw, the on-storage write fixture) at a ManifestId, then resolve through a
@@ -898,7 +931,12 @@ TEST(CASPool, ReadManifestValidatesBodyAndFailsClosed)
         body.payload_digest = computePayloadDigest(body);
         createObj(*b, layout.manifestKey(addressed), encodePartManifest(body));
 
+        auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+        s->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
         expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { s->readManifest(addressed); });
+        s->setEventSink(nullptr);
+        expectManifestReadFailure(*events, *b, layout, addressed, CasReasonCode::ManifestNamespaceMismatch,
+            DB::ErrorCodes::CORRUPTED_DATA);
     }
 
     /// (2) ref mismatch: the body self-describes a DIFFERENT ManifestRef than the id addressing it =>
@@ -914,7 +952,25 @@ TEST(CASPool, ReadManifestValidatesBodyAndFailsClosed)
         body.payload_digest = computePayloadDigest(body);
         createObj(*b, layout.manifestKey(addressed), encodePartManifest(body));
 
+        auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+        s->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
         expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { s->readManifest(addressed); });
+        s->setEventSink(nullptr);
+        expectManifestReadFailure(*events, *b, layout, addressed, CasReasonCode::ManifestIdMismatch,
+            DB::ErrorCodes::CORRUPTED_DATA);
+    }
+
+    /// (2b) a body that cannot be decoded at all.
+    {
+        const ManifestId addressed{.root_namespace = ns, .ref = manifestRefFor("undecodable")};
+        createObj(*b, layout.manifestKey(addressed), "not a manifest");
+
+        auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+        s->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { s->readManifest(addressed); });
+        s->setEventSink(nullptr);
+        expectManifestReadFailure(*events, *b, layout, addressed, CasReasonCode::ManifestInvalid,
+            DB::ErrorCodes::CORRUPTED_DATA);
     }
 
     /// (3) a committed ref naming a manifest with NO body present => readManifest throws
@@ -1035,6 +1091,29 @@ TEST(CASPool, ManifestCacheIsKeyedById)
     EXPECT_EQ(b->headCount(key2), 0u);
 }
 
+namespace ProfileEvents
+{
+    extern const Event CASManifestDecodeCacheHits;
+    extern const Event CASManifestDecodeCacheMisses;
+    extern const Event CASManifestDecodeCacheEvictions;
+}
+
+namespace
+{
+
+struct ManifestDecodeCacheCounters
+{
+    uint64_t hits = ProfileEvents::global_counters[ProfileEvents::CASManifestDecodeCacheHits];
+    uint64_t misses = ProfileEvents::global_counters[ProfileEvents::CASManifestDecodeCacheMisses];
+    uint64_t evictions = ProfileEvents::global_counters[ProfileEvents::CASManifestDecodeCacheEvictions];
+
+    uint64_t hitsSince(const ManifestDecodeCacheCounters & before) const { return hits - before.hits; }
+    uint64_t missesSince(const ManifestDecodeCacheCounters & before) const { return misses - before.misses; }
+    uint64_t evictionsSince(const ManifestDecodeCacheCounters & before) const { return evictions - before.evictions; }
+};
+
+}
+
 /// Phase 5 (part-folder cache spec): manifest_cache is now a byte-weighted CacheBase LRU instead of a
 /// count-only bound, since decoded manifests carry inline bytes and can each be megabytes.
 TEST(CASPool, ManifestDecodeCacheIsByteBounded)
@@ -1079,6 +1158,7 @@ TEST(CASPool, ManifestDecodeCacheIsByteBounded)
     auto store = DB::Cas::Pool::open(backend, std::move(config));
 
     uint64_t total_gets = 0;
+    const ManifestDecodeCacheCounters counters_before;
     for (int round = 0; round < 2; ++round)
         for (int i = 0; i < 8; ++i)
         {
@@ -1093,9 +1173,86 @@ TEST(CASPool, ManifestDecodeCacheIsByteBounded)
 
     /// The bound forces re-GETs (16 reads over a 2 MiB window of ~1 MiB decodes cannot all hit),
     /// proving eviction actually happens...
-    EXPECT_GT(total_gets, 8u);
+    EXPECT_EQ(total_gets, 16u);
     /// ...and the cache reports an in-bound retained size.
     EXPECT_LE(store->manifestDecodeCacheBytesForTest(), 2ULL << 20);
+
+    /// One ~1 MiB decode fills the 2 MiB bound, so every read misses and every insert after the
+    /// first evicts its predecessor.
+    const ManifestDecodeCacheCounters counters_after;
+    EXPECT_EQ(counters_after.missesSince(counters_before), 16u);
+    EXPECT_EQ(counters_after.hitsSince(counters_before), 0u);
+    EXPECT_EQ(counters_after.evictionsSince(counters_before), 15u);
+}
+
+TEST(CASPool, ManifestDecodeCacheCountsAHit)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = Pool::open(b, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+    const RootNamespace ns{"srv1/tbl"};
+    const ManifestId id = publishPart(s, ns.string(), "part_1", "payload");
+
+    const ManifestDecodeCacheCounters before;
+    ASSERT_NE(s->readManifestShared(id), nullptr);
+    ASSERT_NE(s->readManifestShared(id), nullptr);
+    const ManifestDecodeCacheCounters after;
+
+    EXPECT_EQ(after.missesSince(before), 1u);
+    EXPECT_EQ(after.hitsSince(before), 1u);
+    EXPECT_EQ(after.evictionsSince(before), 0u);
+}
+
+TEST(CASPool, ManifestDecodeCacheCountsNothingWhenDisabledOrFailed)
+{
+    {
+        auto b = std::make_shared<DB::Cas::tests::CountingBackend>();
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.manifest_decode_cache_bytes = 0;
+        auto s = Pool::open(b, std::move(config));
+        const RootNamespace ns{"srv1/tbl"};
+        const ManifestId id = publishPart(s, ns.string(), "part_1", "payload");
+
+        const ManifestDecodeCacheCounters before;
+        ASSERT_NE(s->readManifestShared(id), nullptr);
+        ASSERT_NE(s->readManifestShared(id), nullptr);
+        const ManifestDecodeCacheCounters after;
+
+        EXPECT_EQ(after.missesSince(before), 0u);
+        EXPECT_EQ(after.hitsSince(before), 0u);
+        EXPECT_EQ(after.evictionsSince(before), 0u);
+    }
+
+    /// A read refused at admission still counts its miss: the miss is counted before any request.
+    {
+        auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.background_watermark = false;
+        auto store = Pool::open(backend, std::move(config));
+        const RootNamespace ns{"srv1/tbl"};
+        const ManifestId id{.root_namespace = ns, .ref = manifestRefFor("never-staged")};
+        const String key = store->layout().manifestKey(id);
+
+        store->tripMountLost();
+        ASSERT_EQ(backend->getCount(key), 0u);
+
+        const ManifestDecodeCacheCounters before;
+        try
+        {
+            store->readManifestShared(id);
+            FAIL() << "readManifestShared must refuse once the mount fence tripped";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            EXPECT_NE(e.message().find("mount fence tripped"), String::npos) << e.message();
+        }
+        const ManifestDecodeCacheCounters after;
+
+        EXPECT_EQ(backend->getCount(key), 0u);
+        EXPECT_EQ(after.missesSince(before), 1u);
+        EXPECT_EQ(after.hitsSince(before), 0u);
+        EXPECT_EQ(after.evictionsSince(before), 0u);
+    }
 }
 
 TEST(CASPool, ResolveDecodeCacheInvalidatesOnWrite)
@@ -1728,8 +1885,16 @@ TEST(CASPoolRemount, ForeignOwnerIsNeverTakenOver)
     foreign.seq += 1;
     ASSERT_TRUE(std::holds_alternative<Committed>(
         (*overwrite_op).replace(mount_key, encodeMountLease(foreign), got->etag, Retry::standard())));
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent event) { events->push(std::move(event)); });
 
     EXPECT_FALSE(store->tryRemountOnce());
+    {
+        const std::vector<CasEvent> remounts = events->typed(CasLogEventType::MountRemount);
+        ASSERT_EQ(remounts.size(), 1u);
+        EXPECT_EQ(remounts[0].status, CasEventStatus::Conflict);
+        EXPECT_EQ(remounts[0].reason, CasReasonCode::HolderForeign);
+    }
     /// The foreign body is untouched (no takeover, ever).
     EXPECT_EQ(decodeMountLease(readObj(*backend, mount_key)->bytes).server_uuid, foreign.server_uuid);
 
@@ -1772,36 +1937,83 @@ TEST(CASPoolRemount, ForeignOwnerIsNeverTakenOver)
         << "the slot must be left byte-for-byte as the foreign owner wrote it";
 }
 
+/// A remount that finds an older epoch of its own server still renewing the slot cannot tell a twin from a
+/// slow predecessor, so the row defers rather than fails.
+TEST(CASPoolRemount, RenewingPredecessorIsDeferredAsHolderMaybeAlive)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto fake_boot = std::make_shared<std::atomic<uint64_t>>(1'000'000);
+    /// Heap-owned: the hook below can outlive this frame together with the pool.
+    auto weak_store = std::make_shared<std::weak_ptr<Pool>>();
+    auto store = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "test",
+        .boot_ms_fn = [fake_boot] { return fake_boot->load(); },
+        .wait_sleep_fn = [fake_boot, backend, weak_store](uint64_t ms)
+        {
+            *fake_boot += ms;
+            /// The holder renews while the remount watches: every poll sees another incarnation of the slot.
+            if (const auto live = weak_store->lock())
+            {
+                const String key = live->layout().mountKey("test");
+                DB::Cas::tests::OperationForTest op(*backend);
+                const auto current = (*op).read(key, Retry::standard());
+                MountLease renewed = decodeMountLease(current->bytes);
+                ++renewed.seq;
+                ASSERT_TRUE(std::holds_alternative<Committed>(
+                    (*op).replace(key, encodeMountLease(renewed), current->etag, Retry::standard())));
+            }
+        }});
+    *weak_store = store;
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent event) { events->push(std::move(event)); });
+
+    EXPECT_FALSE(store->tryRemountOnce());
+
+    const std::vector<CasEvent> remounts = events->typed(CasLogEventType::MountRemount);
+    ASSERT_EQ(remounts.size(), 1u);
+    EXPECT_EQ(remounts[0].status, CasEventStatus::Deferred);
+    EXPECT_EQ(remounts[0].reason, CasReasonCode::HolderMaybeAlive);
+}
+
 /// The background remount loop over a retired owner: one attempt ends in `IdentityLost`, counts one
-/// `CASIdentityLost`, and the worker exits instead of backing off and retrying.
+/// `CASDisksIdentityLost`, and the worker exits instead of backing off and retrying.
 TEST(CASPoolRemount, RemountLoopEndsOverARetiredOwner)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto first_attempt = std::make_shared<std::promise<void>>();
     auto attempts = std::make_shared<std::atomic<uint64_t>>(0);
+    auto first_remount = std::make_shared<std::optional<CasEvent>>();
     auto store = Pool::open(backend, PoolConfig{
         .pool_prefix = "remount-loop-retired-owner",
         .server_root_id = "test",
         .background_watermark = true,
-        .event_sink = [first_attempt, attempts](const CasEvent & event)
+        .event_sink = [first_attempt, attempts, first_remount](const CasEvent & event)
         {
-            if (event.type == CasEventType::MountRemount && attempts->fetch_add(1) == 0)
+            if (isTypedEvent(event, CasLogEventType::MountRemount) && attempts->fetch_add(1) == 0)
+            {
+                *first_remount = event;
                 first_attempt->set_value();
+            }
         },
     });
     const String owner_key = store->layout().ownerKey("test");
     const String mount_key = store->layout().mountKey("test");
-    const uint64_t identity_lost_before = ProfileEvents::global_counters[ProfileEvents::CASIdentityLost];
+    const uint64_t identity_lost_before = ProfileEvents::global_counters[ProfileEvents::CASDisksIdentityLost];
 
     DB::Cas::tests::tombstoneOwnerForTest(*backend, owner_key);
     fenceOutMount(*backend, mount_key);
     ASSERT_TRUE(store->scheduleRemountForTest());
     ASSERT_EQ(first_attempt->get_future().wait_for(std::chrono::seconds(60)), std::future_status::ready);
     EXPECT_EQ(store->lifecycle(), PoolLifecycle::IdentityLost);
+    ASSERT_TRUE(first_remount->has_value());
+    EXPECT_EQ((*first_remount)->status, CasEventStatus::Conflict);
+    EXPECT_EQ((*first_remount)->reason, CasReasonCode::OwnerChanged);
+    EXPECT_TRUE((*first_remount)->error.starts_with("owner_check: ")) << (*first_remount)->error;
+    EXPECT_GT((*first_remount)->remount_number, 0u);
 
     store.reset();   /// joins both workers
     EXPECT_EQ(attempts->load(), 1u) << "the loop did not retry";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASIdentityLost], identity_lost_before + 1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASDisksIdentityLost], identity_lost_before + 1);
 }
 
 TEST(CASPoolRemount, ShutdownGuardRefusesToArmRemount)
@@ -2249,8 +2461,8 @@ void verifyForeignConflictSinkIsNonInterfering(ForeignConflictSinkBehavior behav
     CasMountRuntime * runtime_ptr = nullptr;
     CasEventSink sink = [&](CasEvent event)
     {
-        const bool foreign_conflict
-            = event.type == CasEventType::MountConflict && event.outcome == "foreign_writer";
+        const bool foreign_conflict = isTypedEvent(event, CasLogEventType::MountLeaseRenew, CasEventStatus::Conflict)
+            && event.reason == CasReasonCode::HolderForeign;
         events.push_back(event);
         if (!foreign_conflict)
             return;
@@ -2294,8 +2506,6 @@ void verifyForeignConflictSinkIsNonInterfering(ForeignConflictSinkBehavior behav
     successor.seq += 1;
     ASSERT_TRUE(std::holds_alternative<Committed>(
         (*successor_op).replace(key, encodeMountLease(successor), ours->etag, Retry::standard())));
-    const uint64_t skipped_before
-        = ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant];
     const uint64_t violations_before
         = ProfileEvents::global_counters[ProfileEvents::CASMountExclusivityViolation];
 
@@ -2315,10 +2525,11 @@ void verifyForeignConflictSinkIsNonInterfering(ForeignConflictSinkBehavior behav
     EXPECT_EQ(reentered, behavior == ForeignConflictSinkBehavior::ReenterSameRuntime);
     if (behavior == ForeignConflictSinkBehavior::ReenterSameRuntime)
     {
+        /// The row is written once the renewal has ended, so the sink already sees the lost lease.
         ASSERT_TRUE(reentrant_lifecycle.has_value());
-        EXPECT_EQ(*reentrant_lifecycle, PoolLifecycle::Live);
+        EXPECT_EQ(*reentrant_lifecycle, PoolLifecycle::TransientNotLive);
         ASSERT_TRUE(reentrant_may_mutate.has_value());
-        EXPECT_TRUE(*reentrant_may_mutate);
+        EXPECT_FALSE(*reentrant_may_mutate);
     }
     else
     {
@@ -2329,29 +2540,38 @@ void verifyForeignConflictSinkIsNonInterfering(ForeignConflictSinkBehavior behav
     EXPECT_NE(failure_message.find("held by a foreign server"), String::npos) << failure_message;
     EXPECT_FALSE(runtime.mayMutate());
     EXPECT_EQ(runtime.lifecycle(), PoolLifecycle::TransientNotLive);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant],
-              skipped_before + 1);
+    const auto renewals = std::count_if(events.begin(), events.end(), [](const CasEvent & event)
+    {
+        return isTypedEvent(event, CasLogEventType::MountLeaseRenew);
+    });
+    EXPECT_EQ(renewals, 1);
     const auto failed = std::find_if(events.begin(), events.end(), [](const CasEvent & event)
     {
-        return event.type == CasEventType::WatermarkRenew && event.outcome == "failed";
+        return isTypedEvent(event, CasLogEventType::MountLeaseRenew, CasEventStatus::Conflict);
     });
-    EXPECT_NE(failed, events.end());
-    if (failed != events.end())
-        EXPECT_EQ(failed->detail.at("classification"), "conflict");
+    ASSERT_NE(failed, events.end());
+    EXPECT_EQ(failed->reason, CasReasonCode::HolderForeign);
+    EXPECT_EQ(failed->writer_epoch, 1u);
+    EXPECT_EQ(failed->old_writer_epoch, 9u);
+    EXPECT_EQ(failed->error_code, DB::ErrorCodes::ABORTED);
+    EXPECT_NE(failed->error.find("server_uuid=" + u128ToHex(UInt128{2})), String::npos) << failed->error;
 
     const auto successor_before_teardown = readObj(*backend, key);
     ASSERT_TRUE(successor_before_teardown.has_value());
     const uint64_t heads_before_teardown = backend->headCount(key);
     const uint64_t gets_before_teardown = backend->getCount(key);
     const uint64_t writes_before_teardown = backend->putOverwriteCount(key);
-    const uint64_t skipped_before_teardown
-        = ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant];
+    const auto mount_rows = [&](CasLogEventType type)
+    {
+        return std::count_if(events.begin(), events.end(), [type](const CasEvent & event) { return isTypedEvent(event, type); });
+    };
+    const auto releases_before_teardown = mount_rows(CasLogEventType::MountRelease);
     runtime.finishTeardown(true);
+    EXPECT_EQ(mount_rows(CasLogEventType::MountLeaseRenew), renewals) << "the teardown must not report the foreign successor again";
+    EXPECT_EQ(mount_rows(CasLogEventType::MountRelease), releases_before_teardown) << "the teardown must not release a slot it lost";
     EXPECT_EQ(backend->headCount(key), heads_before_teardown);
     EXPECT_EQ(backend->getCount(key), gets_before_teardown);
     EXPECT_EQ(backend->putOverwriteCount(key), writes_before_teardown);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant],
-              skipped_before_teardown);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountExclusivityViolation], violations_before);
     const auto successor_after_teardown = readObj(*backend, key);
     ASSERT_TRUE(successor_after_teardown.has_value());
@@ -2716,10 +2936,11 @@ TEST(CASMountOpenWaits, UnsafeNoDelayOpensWithoutTheObservationWindow)
     /// itself at the `claimMount` level.
     const std::vector<CasEvent> observed_events = events->snapshot();
     const auto reclaim_event = std::ranges::find_if(observed_events,
-        [](const CasEvent & e) { return e.reason.find("cas_unsafe_remount_no_delay") != String::npos; });
+        [](const CasEvent & e) { return e.reason == CasReasonCode::DelayDisabled; });
     ASSERT_NE(reclaim_event, observed_events.end());
-    EXPECT_EQ(reclaim_event->type, CasEventType::MountClaim);
-    EXPECT_EQ(reclaim_event->outcome, "reclaim");
+    EXPECT_EQ(reclaim_event->event_type, CasLogEventType::MountClaim);
+    EXPECT_EQ(reclaim_event->status, CasEventStatus::Ok);
+    EXPECT_EQ(reclaim_event->writer_epoch, 8u);
     EXPECT_EQ(decodeMountLease((*DB::Cas::tests::OperationForTest(b)).read(l.mountKey("test"), Retry::standard())->bytes).writer_epoch, 8u);
 }
 
@@ -2954,7 +3175,7 @@ TEST(CASPoolRemount, RemountRenewerRedoUsesTheEnvelope)
             .background_watermark = true,
             .event_sink = [committed](const CasEvent & event)
             {
-                if (event.type == CasEventType::MountRemount && event.outcome == "ok")
+                if (isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok))
                     committed->arriveAndWait();
             },
             .mount_lease_ttl_ms = std::chrono::milliseconds(1000),
@@ -3354,8 +3575,8 @@ TEST(CASPool, ReadManifestSharedReturnsSharedDecodeWithoutCopy)
 }
 
 /// A miss whose object is absent is the one dangling-reference case the reader still detects
-/// itself: exactly one GET, no HEAD, one `ReadMissing` event, FILE_DOESNT_EXIST.
-TEST(CASPool, ReadManifestAbsentBodyEmitsReadMissingWithOneGetAndNoHead)
+/// itself: exactly one GET, no HEAD, one failed `ManifestRead` event, FILE_DOESNT_EXIST.
+TEST(CASPool, ReadManifestAbsentBodyEmitsAFailedManifestReadWithOneGetAndNoHead)
 {
     auto b = std::make_shared<DB::Cas::tests::CountingBackend>();
     auto s = Pool::open(b, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
@@ -3379,17 +3600,7 @@ TEST(CASPool, ReadManifestAbsentBodyEmitsReadMissingWithOneGetAndNoHead)
 
     EXPECT_EQ(b->getCount(key), 1u);
     EXPECT_EQ(b->headCount(key), 0u);
-    size_t read_missing = 0;
-    for (const auto & e : events->snapshot())
-    {
-        if (e.type != CasEventType::ReadMissing)
-            continue;
-        ++read_missing;
-        EXPECT_EQ(e.object_kind, CasEventObjectKind::Manifest);
-        EXPECT_EQ(e.detail.at("code"), "FILE_DOESNT_EXIST");
-        EXPECT_EQ(e.detail.at("site"), "readManifest");
-    }
-    EXPECT_EQ(read_missing, 1u);
+    expectManifestReadFailure(*events, *b, layout, id, CasReasonCode::ObjectAbsent, DB::ErrorCodes::FILE_DOESNT_EXIST);
 }
 
 /// A reader holding a decode for a manifest the collector has since removed sees a snapshot-consistent
@@ -3497,7 +3708,7 @@ TEST(CASPool, CachedSourceDecodeLetsAdoptionCommitAnAbsentBlobThatFsckReports)
     /// The documented outcome: a committed ref names an absent blob, and fsck reports it.
     ASSERT_TRUE(s->resolveRef(ns, "part_dst").has_value());
     const FsckReport rep = runFsck(*s, /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u);
+    EXPECT_GE(rep.dangling(), 1u);
     bool blob_reported = false;
     for (const FsckObject & o : rep.objects)
         if (o.key == blob_key && o.cls == FsckClass::Dangling)
@@ -3728,15 +3939,13 @@ TEST(CASMountRuntime, BadAllocInsideTheRenewalStaysTerminal)
     const UInt128 uuid{1};
     ASSERT_EQ(claimMount(*DB::Cas::tests::OperationForTest(backend), layout, "test", uuid, 1, wall_ms, 1000).kind, MountClaimResult::Claimed);
 
-    String outcome;
-    String classification;
+    std::optional<CasEvent> renewal;
     DB::Cas::tests::ManualBarrier reported;
     CasEventSink sink = [&](CasEvent event)
     {
-        if (event.type != CasEventType::WatermarkRenew || !outcome.empty())
+        if (!isTypedEvent(event, CasLogEventType::MountLeaseRenew) || renewal)
             return;
-        outcome = event.outcome;
-        classification = event.detail["classification"];
+        renewal = std::move(event);
         reported.arriveAndWait();
     };
     RuntimeUnderTest runtime_holder(
@@ -3751,17 +3960,19 @@ TEST(CASMountRuntime, BadAllocInsideTheRenewalStaysTerminal)
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
     runtime.armMountFence(uuid, 1, anchor + 1000);
-    const uint64_t leases_lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];
+    const uint64_t leases_lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     backend->fault = RuntimeRenewBackend::Fault::ThrowBadAlloc;
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
 
     reported.waitUntilArrived();
-    EXPECT_EQ(outcome, "failed");
-    EXPECT_EQ(classification, "deterministic_failure");
+    ASSERT_TRUE(renewal.has_value());
+    EXPECT_EQ(renewal->status, CasEventStatus::Failed);
+    EXPECT_EQ(renewal->reason, CasReasonCode::ErrorPermanent);
+    EXPECT_NE(renewal->error_code, 0);
     EXPECT_FALSE(runtime.mayMutate());
     EXPECT_EQ(runtime.lifecycle(), PoolLifecycle::TransientNotLive);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], leases_lost_before + 1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], leases_lost_before + 1);
 
     reported.release();
     runtime.stopBackgroundWorkers();
@@ -3834,18 +4045,18 @@ TEST(CASMountRuntime, GlobalMemoryLimitDoesNotEndTheLeaseThread)
     DB::Cas::tests::ManualBarrier second_admission;
     std::optional<OverLimitAllocation> inside_request;
     std::optional<OverLimitAllocation> while_consumed;
-    String outcome;
-    String attempts_sent;
-    String classification;
+    std::optional<CasEventStatus> status;
+    std::optional<UInt64> attempts;
+    CasReasonCode reason_code = CasReasonCode::None;
     DB::Cas::tests::ManualBarrier reported;
     CasEventSink sink = [&](CasEvent event)
     {
-        if (event.type != CasEventType::WatermarkRenew || while_consumed)
+        if (!isTypedEvent(event, CasLogEventType::MountLeaseRenew) || while_consumed)
             return;
         while_consumed = allocateOverTheGlobalLimit();
-        outcome = event.outcome;
-        attempts_sent = event.detail["attempts_sent"];
-        classification = event.detail["classification"];
+        status = event.status;
+        attempts = event.attempts;
+        reason_code = event.reason;
         reported.arriveAndWait();
     };
 
@@ -3879,7 +4090,7 @@ TEST(CASMountRuntime, GlobalMemoryLimitDoesNotEndTheLeaseThread)
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
     runtime.armMountFence(uuid, 1, anchor + 1000);
-    const uint64_t leases_lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];
+    const uint64_t leases_lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     /// Armed only now: `startRenewer` renews on this thread, and these must run on the lease thread.
     backend->after_commit = [&]
@@ -3891,16 +4102,16 @@ TEST(CASMountRuntime, GlobalMemoryLimitDoesNotEndTheLeaseThread)
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
 
     reported.waitUntilArrived();
-    EXPECT_EQ(outcome, "recovered") << "a memory-limit exception inside the request must be retried";
-    EXPECT_EQ(attempts_sent, "2");
-    EXPECT_EQ(classification, "committed_after_retry");
+    EXPECT_EQ(status, CasEventStatus::Ok) << "a memory-limit exception inside the request must be retried";
+    EXPECT_EQ(attempts, 2u);
+    EXPECT_EQ(reason_code, CasReasonCode::AttemptRetried);
     reported.release();
 
     /// The worker is admitted for its next renewal: the thread outlived the over-limit allocations.
     second_admission.waitUntilArrived();
     EXPECT_TRUE(runtime.mayMutate());
     EXPECT_EQ(runtime.lifecycle(), PoolLifecycle::Live);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], leases_lost_before);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], leases_lost_before);
 
     ASSERT_TRUE(loop_head.has_value());
     EXPECT_EQ(loop_head->failure, "") << "the allocation at the loop head threw";
@@ -4230,7 +4441,7 @@ TEST(CASPoolRemount, ExternalLossDuringRenewalUsesOneRecoveryGeneration)
     runtime.armMountFence(uuid, 1, anchor + 1000);
     backend->barrier = &renewal_barrier;
     backend->fault = RuntimeRenewBackend::Fault::BlockThenDelegate;
-    const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];
+    const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
     renewal_barrier.waitUntilArrived();
     runtime.tripMountLost();
@@ -4240,7 +4451,7 @@ TEST(CASPoolRemount, ExternalLossDuringRenewalUsesOneRecoveryGeneration)
     EXPECT_EQ(remount_calls.load(), 1u);
     EXPECT_EQ(fresh_epochs.load(), 1u);
     EXPECT_EQ(runtime.remountRequestedGenerationForTest(), 1u);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], lost_before + 1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], lost_before + 1);
     remount_barrier.release();
     runtime.stopBackgroundWorkers();
     runtime.finishTeardown(false);
@@ -4566,7 +4777,7 @@ TEST(CASMountRuntime, ALateCommitReportsARecoveredRenewalWithATruthfulReason)
     BackgroundRenewal renewal("until-definitive-late-commit-reason", 1000);
     renewal.sink = [&](CasEvent event)
     {
-        if (event.type != CasEventType::WatermarkRenew || event.outcome != "recovered" || recovered)
+        if (!isTypedEvent(event, CasLogEventType::MountLeaseRenew, CasEventStatus::Ok) || recovered)
             return;
         recovered = std::move(event);
         recovered_reported.arriveAndWait();
@@ -4586,7 +4797,8 @@ TEST(CASMountRuntime, ALateCommitReportsARecoveredRenewalWithATruthfulReason)
     recovered_reported.waitUntilArrived();
     EXPECT_FALSE(may_mutate_at_commit.load()) << "the commit came after the lease expired";
     ASSERT_TRUE(recovered.has_value());
-    EXPECT_EQ(recovered->reason, "CAS mount renewal committed after a retry or a settling read");
+    EXPECT_EQ(recovered->reason, CasReasonCode::AttemptRetried);
+    EXPECT_TRUE(DB::Cas::tests::isKnownCasLogTriple(recovered->event_type, recovered->status, recovered->reason));
     recovered_reported.release();
     renewal.stop();
 }
@@ -4824,7 +5036,7 @@ TEST(CASPoolRemount, StaleRemountAnchorPerformsParkedRedo)
         .background_watermark = true,
         .event_sink = [committed](const CasEvent & event)
         {
-            if (event.type == CasEventType::MountRemount && event.outcome == "ok")
+            if (isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok))
                 committed->arriveAndWait();
         },
         .mount_lease_ttl_ms = std::chrono::milliseconds(1000),
@@ -4870,7 +5082,7 @@ TEST(CASPoolRemount, ParkedRedoRecoveryObservabilityPrecedesRemountResult)
         .background_watermark = true,
         .event_sink = [result_observed, result_published, events](CasEvent event)
         {
-            const bool final_remount = event.type == CasEventType::MountRemount && event.outcome == "ok";
+            const bool final_remount = isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok);
             events->push(std::move(event));
             if (final_remount && !result_published->exchange(true))
                 result_observed->set_value();
@@ -4904,19 +5116,22 @@ TEST(CASPoolRemount, ParkedRedoRecoveryObservabilityPrecedesRemountResult)
     const std::vector<CasEvent> observed = events->snapshot();
     const auto recovered = std::find_if(observed.begin(), observed.end(), [](const CasEvent & event)
     {
-        return event.type == CasEventType::WatermarkRenew && event.outcome == "recovered";
+        return isTypedEvent(event, CasLogEventType::MountLeaseRenew, CasEventStatus::Ok);
     });
     const auto remounted = std::find_if(observed.begin(), observed.end(), [](const CasEvent & event)
     {
-        return event.type == CasEventType::MountRemount && event.outcome == "ok";
+        return isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok);
     });
     ASSERT_NE(recovered, observed.end());
     ASSERT_NE(remounted, observed.end());
     EXPECT_LT(std::distance(observed.begin(), recovered), std::distance(observed.begin(), remounted));
-    EXPECT_EQ(recovered->detail.at("remount_attempt_no"), remounted->detail.at("attempt_no"));
-    EXPECT_EQ(recovered->detail.at("classification"), "committed_after_retry");
+    EXPECT_NE(remounted->remount_number, 0u);
+    EXPECT_EQ(recovered->remount_number, remounted->remount_number);
+    EXPECT_EQ(recovered->reason, CasReasonCode::AttemptRetried);
+    EXPECT_EQ(remounted->reason, CasReasonCode::None);
+    EXPECT_EQ(remounted->writer_epoch, recovered->writer_epoch);
     /// The physical retry itself: the ambiguous attempt and the reissue that committed.
-    EXPECT_EQ(recovered->detail.at("attempts_sent"), "2");
+    EXPECT_EQ(recovered->attempts, 2u);
     EXPECT_NE(renewal_logs.captured().find("CAS mount renewal 'test' recovered"), String::npos);
 
     /// `~Pool` stops and joins both persistent runtime workers. Make that quiescence boundary part of
@@ -4945,7 +5160,7 @@ TEST(CASPoolRemount, ParkedRedoFailureObservabilityPrecedesRemountResult)
         .background_watermark = true,
         .event_sink = [result_observed, result_published, events](CasEvent event)
         {
-            const bool final_remount = event.type == CasEventType::MountRemount && event.outcome == "failed";
+            const bool final_remount = isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Failed);
             events->push(std::move(event));
             if (final_remount && !result_published->exchange(true))
                 result_observed->set_value();
@@ -4981,18 +5196,22 @@ TEST(CASPoolRemount, ParkedRedoFailureObservabilityPrecedesRemountResult)
     const std::vector<CasEvent> observed = events->snapshot();
     const auto failed_renew = std::find_if(observed.begin(), observed.end(), [](const CasEvent & event)
     {
-        return event.type == CasEventType::WatermarkRenew && event.outcome == "failed";
+        return isTypedEvent(event, CasLogEventType::MountLeaseRenew, CasEventStatus::Failed);
     });
     const auto failed_remount = std::find_if(observed.begin(), observed.end(), [](const CasEvent & event)
     {
-        return event.type == CasEventType::MountRemount && event.outcome == "failed";
+        return isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Failed);
     });
     ASSERT_NE(failed_renew, observed.end());
     ASSERT_NE(failed_remount, observed.end());
     EXPECT_LT(std::distance(observed.begin(), failed_renew), std::distance(observed.begin(), failed_remount));
-    EXPECT_EQ(failed_renew->detail.at("remount_attempt_no"), failed_remount->detail.at("attempt_no"));
-    EXPECT_EQ(failed_renew->detail.at("attempts_sent"), "1");
-    EXPECT_EQ(failed_renew->detail.at("classification"), "external_lease_deadline");
+    EXPECT_NE(failed_remount->remount_number, 0u);
+    EXPECT_EQ(failed_renew->remount_number, failed_remount->remount_number);
+    EXPECT_EQ(failed_renew->attempts, 1u);
+    EXPECT_EQ(failed_renew->reason, CasReasonCode::LeaseDeadlineExceeded);
+    EXPECT_EQ(failed_remount->reason, CasReasonCode::None);
+    EXPECT_EQ(failed_remount->error_code, failed_renew->error_code);
+    EXPECT_TRUE(failed_remount->error.starts_with("renewer_redo: ")) << failed_remount->error;
     EXPECT_NE(renewal_logs.captured().find("CAS mount renewal 'test' fenced"), String::npos);
 
     /// A ready final-result future proves publication order; destruction additionally proves the
@@ -5014,7 +5233,7 @@ TEST(CASPoolRemount, ThrowingEventSinkAfterCommitLeavesRuntimeLive)
     auto committed = std::make_shared<DB::Cas::tests::ManualBarrier>();
     store->setEventSink([committed](const CasEvent & event)
     {
-        if (event.type == CasEventType::MountRemount && event.outcome == "ok")
+        if (isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok))
         {
             committed->arriveAndWait();
             throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected remount event sink failure");
@@ -5276,32 +5495,33 @@ TEST(CASPoolRemount, WholeChainResultsAreNumberedAndStepLabelled)
 
     store->tripMountLost();
     backend->failNextRead(store->layout().poolMetaKey());
-    const uint64_t attempts_before = ProfileEvents::global_counters[ProfileEvents::CASRemountAttempts];
-    const uint64_t succeeded_before = ProfileEvents::global_counters[ProfileEvents::CASRemountSucceeded];
-    const uint64_t failed_before = ProfileEvents::global_counters[ProfileEvents::CASRemountFailed];
+    const uint64_t failed_before = ProfileEvents::global_counters[ProfileEvents::CASMountRemountsFailed];
     EXPECT_FALSE(store->tryRemountOnce());
 
     fenceOutMount(*backend, store->layout().mountKey("test"));
     EXPECT_TRUE(store->tryRemountOnce());
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRemountAttempts], attempts_before + 2);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRemountSucceeded], succeeded_before + 1);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRemountFailed], failed_before + 1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRemountsFailed], failed_before + 1);
 
     const std::vector<CasEvent> observed_events = events->snapshot();
     std::vector<CasEvent> remounts;
     std::copy_if(observed_events.begin(), observed_events.end(), std::back_inserter(remounts), [](const CasEvent & event)
     {
-        return event.type == CasEventType::MountRemount;
+        return isTypedEvent(event, CasLogEventType::MountRemount);
     });
     ASSERT_EQ(remounts.size(), 2u);
-    EXPECT_EQ(remounts[0].outcome, "failed");
-    EXPECT_EQ(remounts[0].detail.at("step"), "pool_identity_probe");
-    EXPECT_EQ(remounts[1].outcome, "ok");
-    EXPECT_EQ(remounts[1].detail.at("step"), "publish_live");
-    const uint64_t first_attempt = std::stoull(remounts[0].detail.at("attempt_no"));
-    const uint64_t second_attempt = std::stoull(remounts[1].detail.at("attempt_no"));
-    EXPECT_EQ(second_attempt, first_attempt + 1);
+    /// An unreadable `_pool_meta` proves nothing either way, so the gate defers rather than fails.
+    EXPECT_EQ(remounts[0].status, CasEventStatus::Deferred);
+    EXPECT_EQ(remounts[0].reason, CasReasonCode::PoolStateUnknown);
+    EXPECT_EQ(remounts[0].error_code, 0);
+    EXPECT_TRUE(remounts[0].error.starts_with("pool_identity_probe: ")) << remounts[0].error;
+    EXPECT_EQ(remounts[0].writer_epoch, 0u);
+    EXPECT_EQ(remounts[1].status, CasEventStatus::Ok);
+    EXPECT_EQ(remounts[1].reason, CasReasonCode::None);
+    EXPECT_EQ(remounts[1].error_code, 0);
+    EXPECT_TRUE(remounts[1].error.empty()) << remounts[1].error;
+    EXPECT_EQ(remounts[1].writer_epoch, store->writerEpoch());
+    EXPECT_EQ(remounts[1].remount_number, remounts[0].remount_number + 1);
     EXPECT_EQ(countRemountFinalLogs(logs.captured()), 2u) << logs.captured();
 }
 
@@ -5340,7 +5560,7 @@ TEST(CASPoolRemount, TheRenewerRedoRenewsOnTheOpenPlane)
             .background_watermark = true,
             .event_sink = [committed](const CasEvent & event)
             {
-                if (event.type == CasEventType::MountRemount && event.outcome == "ok")
+                if (isTypedEvent(event, CasLogEventType::MountRemount, CasEventStatus::Ok))
                     committed->arriveAndWait();
             },
             .boot_ms_fn = [fake_boot]
@@ -5381,7 +5601,7 @@ TEST(CASPoolRemount, LeaseLossHasOneOperationalOwner)
         .pool_prefix = "lease-loss-owner",
         .server_root_id = "test",
     });
-    const uint64_t lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];
+    const uint64_t lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     store->tripMountLost();
     store->tripMountLost();
@@ -5390,7 +5610,7 @@ TEST(CASPoolRemount, LeaseLossHasOneOperationalOwner)
     store->beginShutdownForTest();
     store->tripMountLost();
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], lost_before + 1);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], lost_before + 1);
 }
 
 TEST(CASPoolRemount, LiveForgetDoesNotCountOperationalLeaseLoss)
@@ -5401,12 +5621,12 @@ TEST(CASPoolRemount, LiveForgetDoesNotCountOperationalLeaseLoss)
         .server_root_id = "test",
     });
     ASSERT_EQ(store->lifecycle(), PoolLifecycle::Live);
-    const uint64_t lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost];
+    const uint64_t lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     store->forgetDisk([] {}, "deliberate test decommission");
 
     EXPECT_EQ(store->lifecycle(), PoolLifecycle::VanishedForgotten);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeaseLost], lost_before)
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost], lost_before)
         << "a deliberate terminal decommission is not an operational recovery generation";
 }
 
@@ -5431,12 +5651,6 @@ TEST(CASPool, MountpointObjectRoundTrip)
     EXPECT_FALSE(store->mountpointObjectExists(key));
 }
 
-namespace ProfileEvents
-{
-    extern const Event CASHotKeyReadStarts;
-    extern const Event CASRequestResolveRead;
-    extern const Event CASRequestConflictPause;
-}
 
 TEST(CASPool, ConcurrentNamespaceCreationsNeverRaceEachOtherOnTheCatalog)
 {
@@ -5449,27 +5663,26 @@ TEST(CASPool, ConcurrentNamespaceCreationsNeverRaceEachOtherOnTheCatalog)
     /// Drain whatever the pool's own bootstrap touched on the catalog key before measuring.
     (void)pool->namespaceLife(DB::Cas::RootNamespace{"warmup"});
 
+    /// The catalog reads of one creation on its own, to bound the concurrent ones by it.
+    const uint64_t single_reads_before = backend->getCount(key);
+    (void)pool->namespaceLife(DB::Cas::RootNamespace{"single"});
+    const uint64_t reads_per_creation = backend->getCount(key) - single_reads_before;
+
     const uint64_t writes_before = backend->writeCount(key);
-    const auto reads_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts];
-    const auto resolves_before = ProfileEvents::global_counters[ProfileEvents::CASRequestResolveRead];
+    const uint64_t reads_before = backend->getCount(key);
     std::vector<std::thread> threads;
     for (int i = 0; i < N; ++i)
         threads.emplace_back([&, i] { (void)pool->namespaceLife(DB::Cas::RootNamespace{"ns" + std::to_string(i)}); });
     for (auto & t : threads)
         t.join();
 
-    EXPECT_EQ(backend->writeCount(key) - writes_before, 2u * N) << "two catalog steps per creation, each one write";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestResolveRead] - resolves_before, 0u)
-        << "no refused precondition, so no resolve read";
-    EXPECT_LE(ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts] - reads_before, 1u)
-        << "at most one lane read; every later hold started from the cache";
+    EXPECT_EQ(backend->writeCount(key) - writes_before, 2u * N)
+        << "two catalog steps per creation, each one write: no write was refused";
+    EXPECT_LE(backend->getCount(key) - reads_before, N * reads_per_creation + 1)
+        << "a creation that holds the lane starts from the cache and does not read the catalog again per hold";
 
-    /// Another server writes the catalog between two of this pool's mutations: one extra read and one
-    /// retry write, then the cache is current again. Raw `getCount` cannot isolate that cost: a
-    /// `namespaceLife` call on a fresh namespace also issues the ledger's own snapshot reads
-    /// (`CasRefCatalog::read`), which are outside the lane by design and fire the same number of times
-    /// whether or not an external write happened. The lane's own signals are what the external write
-    /// actually moves.
+    /// Another server writes the catalog between two of this pool's mutations: one write is refused and
+    /// retried.
     {
         auto external_requests = DB::Cas::tests::openRequestsForTest(backend);
         auto external = external_requests.admit();
@@ -5477,14 +5690,10 @@ TEST(CASPool, ConcurrentNamespaceCreationsNeverRaceEachOtherOnTheCatalog)
             DB::Cas::CatalogEntry{.ns = DB::Cas::RootNamespace{"zz"}, .state = DB::Cas::NsState::Live, .incarnation = UInt128{99}});
     }
     const uint64_t writes_mid = backend->writeCount(key);
-    const auto resolves_mid = ProfileEvents::global_counters[ProfileEvents::CASRequestResolveRead];
-    const auto lane_reads_mid = ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts];
+    const uint64_t reads_mid = backend->getCount(key);
     (void)pool->namespaceLife(DB::Cas::RootNamespace{"after"});
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestResolveRead] - resolves_mid, 1u)
-        << "one resolve read for the external write";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts] - lane_reads_mid, 0u)
-        << "the next hold starts from what the resolve read saw";
     EXPECT_EQ(backend->writeCount(key) - writes_mid, 3u) << "one refused, two landed";
+    EXPECT_LE(backend->getCount(key) - reads_mid, reads_per_creation + 1) << "the refusal costs one more read, not a read per step";
 }
 
 namespace
