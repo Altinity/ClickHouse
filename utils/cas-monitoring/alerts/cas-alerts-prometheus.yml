@@ -6,17 +6,25 @@
 #   * Disk name: every per-disk metric ends in `_cas`. Replace `_cas` with your CAS disk name; characters outside
 #     [a-zA-Z0-9_:] become `_` (disk `my-disk` gives `_my_disk`). With several CAS disks, copy once per disk only the rules whose
 #     metric name ends in the disk name, and rename the copies. Rules on profile events, dimensional metrics or `up` are per server: keep one copy.
+#   * Pool size: `CasPoolMemberMissing` uses 3. Set it to the number of writable servers in the pool.
+#   * Blob header: `CasGarbageShareHigh` uses 256, the default `blob_header_len` of a pool.
+#   * Backlog: `CasNamespaceBacklogGrowing` uses 50 dropped tables. Set it for the drop rate of your pool.
 #   * Scrape selectors: add `job="..."` or cluster labels to the selectors if another pool has a disk of the same name.
 #     `CasServerDown` expects the scrape job to be named `clickhouse`.
 #   * `runbook_url`: docs paths from the repository root. Replace them with your docs URL.
-#   * Thresholds assume a 15 s scrape interval, the default 60 s GC interval (`cas_gc_interval_sec`)
-#     and 40 s mount lease (`cas_mount_lease_ttl_ms`).
+#   * Scrape every 15 s and evaluate every 15 s: each group sets `interval: 15s`, which overrides the global
+#     `evaluation_interval` (1m by default). The one-minute windows need both. With a 60 s scrape a `[1m]` window holds
+#     one sample, so `CasConnectFailures` cannot fire. With a 1m evaluation, consecutive `[1m]` windows can miss a burst
+#     between them. With a slower scrape the last-minute guard of `CasStoreErrorRatioHigh` (`[1m:15s]`) can reset its
+#     `for`, and one failed sample can fire `CasWritesPaused` and `CasServerDown` (`for: 30s`). Other thresholds assume the default 60 s GC interval
+#     (`cas_gc_interval_sec`) and 40 s mount lease (`cas_mount_lease_ttl_ms`).
 #
 # If GC is disabled on every server, no server reports the GC metrics. `CasNoGcLeader`, `CasGcStopped` and
 # `CasGcSuccessStale` then stay silent (an empty `sum`, `max` or `min` returns no series). `CasGcSchedulerMissing` and
 # `CasGcNoFirstSuccess` cover a pool that is expected to run GC. Remove them for a pool without GC.
 groups:
   - name: cas-write-path
+    interval: 15s
     rules:
       - alert: CasWritesPaused
         expr: min by (instance) (ClickHouseAsyncMetrics_CASDiskIsLive_cas) == 0 or max by (instance) (ClickHouseAsyncMetrics_CASDiskWritesPaused_cas) == 1
@@ -25,9 +33,30 @@ groups:
           severity: page
         annotations:
           summary: "CAS disk cas refuses writes on {{ $labels.instance }}"
-          description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses show in CASMountWritePauses, and can fire CasRequestGaveUp or CasServerRootCasErrors."
+          description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
           runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      # Short pauses never reach the 30 s `for` of CasWritesPaused, so a count of pauses carries them.
+      - alert: CasWritesPausedRepeatedly
+        expr: sum by (instance) (increase(ClickHouseProfileEvents_CASMountWritePauses[10m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CAS writes paused repeatedly on {{ $labels.instance }}"
+          description: "The count of write pauses grew by 3 or more in 10 minutes. A pause is a time when the mount lease has too little time left, and INSERTs into CAS tables fail with code 210 while it lasts. The count grows once per lease deadline that writes were seen paused under: one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts; CasWritesPaused fires on one of 30 s or more. The usual cause is a slow or failing lease renewal. The alert clears once fewer than 3 counts remain in the last 10 minutes. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks. Then the error cells of cas_requests_total for object server_root, request compare_and_swap."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      # A rejected INSERT is a client error. DelayedInserts often rises earlier: see the INSERT pressure panels.
+      - alert: CasInsertsRejected
+        expr: sum by (instance) (increase(ClickHouseProfileEvents_RejectedInserts[10m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "INSERTs rejected with TOO_MANY_PARTS on {{ $labels.instance }}"
+          description: "A MergeTree table rejected an INSERT with TOO_MANY_PARTS (code 252), so a client got an error. The counter covers every MergeTree table of the server and five limits: active parts in a partition, parts in all partitions, inactive parts, dead blobs waiting for cleanup, and partitions in one INSERT block. The message names the limit. Many very small INSERTs that merges cannot keep up with are a common cause. The alert stays true for 10 minutes after the last event. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code = 252 AND event_time > now() - INTERVAL 1 HOUR ORDER BY event_time DESC LIMIT 10, then the limit that the message names."
+          runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
   - name: cas-store
+    interval: 15s
     rules:
       # `error` counts failed attempts, so one retried call adds several. CasServerRootListErrors and CasOtherGetErrors need 5 within a
       # minute, so that a blip that the retry settles does not fire. Like CasServerRootCasErrors, they count a cell that did not exist
@@ -48,7 +77,7 @@ groups:
           severity: page
         annotations:
           summary: "CAS compare-and-swap on server roots fails on {{ $labels.instance }}"
-          description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+          description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
       - alert: CasOtherGetErrors
         expr: sum by (instance) (ClickHouseDimensionalMetrics_cas_requests_total{object="other",request="get",outcome="error"} - (ClickHouseDimensionalMetrics_cas_requests_total{object="other",request="get",outcome="error"} offset 1m or 0 * ClickHouseDimensionalMetrics_cas_requests_total{object="other",request="get",outcome="error"})) >= 5 and on (instance) (up offset 1m == 1)
@@ -66,7 +95,7 @@ groups:
           severity: page
         annotations:
           summary: "{{ $labels.instance }} cannot connect to the object store"
-          description: "More than 2 failed connection attempts in a minute. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+          description: "An estimated more than 2 failed connection attempts in a minute: `increase` extrapolates over the window, so 2 observed failures can fire it. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
       - alert: CasRequestGaveUp
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASRequestGaveUp[5m])) > 0
@@ -75,7 +104,7 @@ groups:
           severity: page
         annotations:
           summary: "A CAS write gave up without a proven outcome on {{ $labels.instance }}"
-          description: "A write to the object store ended without a proven outcome: its deadline passed, the mount fence was lost, the attempt limit was reached, or it was refused before sending because the mount lease or the request window had too little time left. Callers are asked to retry later, so a query or background task can fail. The usual cause is a store outage or lease trouble; a heavy insert burst can also trigger it. The alert stays true for 5 minutes after the last event. First check: errors in system.cas_log and the store's status."
+          description: "A write to the object store ended without a proven outcome: its deadline passed, the mount fence was lost, the attempt limit was reached, or it was refused before sending because the mount lease or the request window had too little time left. Callers are asked to retry later, so a query or background task can fail. The usual cause is a store outage or lease trouble; a heavy insert burst can also trigger it. The alert stays true for 5 minutes after the last event. First check: SELECT event_time, query_id, exception_code, exception FROM system.query_log WHERE exception_code = 210 AND event_time > now() - INTERVAL 10 MINUTE ORDER BY event_time DESC, and SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20. A give-up at a manifest or blob upload writes no cas_log row, and renewal retries are Ok rows with reason AttemptRetried: filter on event_type, not on status. Then the mount lease columns of system.cas_disks (state, last_lease_renewal_error, lease_renewal_attempts) and the error cells of cas_requests_total by object and request."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
       - alert: CasBlobPublishGaveUp
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASBlobPublishGaveUp[5m])) > 0
@@ -94,9 +123,10 @@ groups:
           severity: ticket
         annotations:
           summary: "More than 5% of object-store requests fail or are throttled on {{ $labels.instance }}"
-          description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+          description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. Tune the 5% for your store. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
           runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - name: cas-gc
+    interval: 15s
     rules:
       # `for` of CasNoGcLeader is 3 x `cas_gc_interval_sec` (3m at the default 60 s).
       # After a leader stops, another server takes over only after two observations of the frozen lease at least one
@@ -136,7 +166,7 @@ groups:
           severity: ticket
         annotations:
           summary: "CAS GC is stopped on this server"
-          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC: measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASPoolBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
           runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
       - alert: CasGcStoppedEverywhere
         expr: min(ClickHouseAsyncMetrics_CASGCIsStopped_cas) == 1
@@ -145,7 +175,7 @@ groups:
           severity: page
         annotations:
           summary: "CAS GC is stopped on every server"
-          description: "Every server reports GC stopped, so no garbage is collected anywhere. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
+          description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
           runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
       - alert: CasGcSuccessStale
         expr: min(ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas) > 120
@@ -154,7 +184,7 @@ groups:
           severity: warning
         annotations:
           summary: "No good CAS GC round for over 2 minutes"
-          description: "No server finished a good GC round recently. The age is the freshest over all servers: aggregate with `min`, because a former leader's own age keeps growing. First check: state in system.cas_gc (Stopped means SYSTEM CAS GC STOP; find who in system.query_log), then last_error for failed rounds and the failed rounds table on the GC dashboard. Garbage counters do not advance while GC is stopped: measure with SYSTEM CAS FSCK. A missing scrape of the leader can fire it from a former leader's age: check CasServerDown first."
+          description: "No server finished a good GC round recently. The age is the freshest over all servers: aggregate with `min`, because a former leader's own age keeps growing. A good round that takes over 60 s also fires it for a while, because the age counts from the end of the previous good round. First check: state in system.cas_gc (Stopped: SYSTEM CAS GC STOP, found in system.query_log, or an exited scheduler), then last_error for failed rounds and the Failed and cancelled rounds table on the SQL GC dashboard. Garbage counters do not advance while GC is stopped: measure with SYSTEM CAS FSCK. A missing scrape of the leader can fire it from a former leader's age: check CasServerDown first."
           runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
       - alert: CasGcRoundsFailed
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASGCRoundsFailed[10m])) > 0
@@ -172,7 +202,7 @@ groups:
           severity: warning
         annotations:
           summary: "The last CAS GC round of the leader took over 60 s"
-          description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the GC dashboard."
+          description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the SQL GC dashboard."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
       - alert: CasGcRoundRunningTooLong
         expr: max by (instance) (ClickHouseAsyncMetrics_CASGCRoundRunningSeconds_cas) > 900
@@ -184,6 +214,7 @@ groups:
           description: "The round in flight is stuck in a request or a phase, or the pool is very large. First check: phase and phase_work_done in system.cas_gc, twice a minute apart."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
   - name: cas-members
+    interval: 15s
     rules:
       - alert: CasServerDown
         expr: up{job="clickhouse"} == 0
@@ -192,7 +223,16 @@ groups:
           severity: page
         annotations:
           summary: "{{ $labels.instance }} is not scraped"
-          description: "Prometheus cannot scrape this server: it is down, restarting or unreachable. First check: is the process or pod running."
+          description: "Prometheus cannot scrape this server: it is down, restarting or unreachable. First check: is the process or pod running. A server that runs but waits for its old mount lease after a hard kill is not scraped until the wait ends: its log says `Attempting to mount content-addressed server root`, and after it returns `system.cas_log` has `MountClaim` rows with status `Deferred` and reason `HolderMaybeAlive`. The wait is described under bad state C."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
+      - alert: CasPoolMemberMissing
+        expr: min(ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) < 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Fewer than 3 live CAS pool members"
+          description: "The newest GC statistics count fewer than 3 live server roots: a server of the pool lost its lease or stopped. Change 3 to your pool size, writable members only. It stays on after SYSTEM CAS DROP POOL MEMBER, until the pool size or this rule changes. First check: SELECT * FROM system.cas_pool_members."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
       - alert: CasMountsFencedByGC
         expr: sum(increase(ClickHouseProfileEvents_CASMountsFencedByGC[5m])) > 0
@@ -201,9 +241,10 @@ groups:
           severity: page
         annotations:
           summary: "GC fenced a pool member whose lease expired"
-          description: "GC found a member that missed its lease and fenced it. That server cannot write until it remounts. First check: MountFence rows in system.cas_log (reason tells who was fenced and why) and the state of that server. The alert stays true for 5 minutes after the last event."
+          description: "GC found a member that missed its lease and fenced it. If the member is one of your servers, it cannot write until it remounts. A member that is not a current server (an autoscaled or throw-away replica, a renamed server) needs no repair, but a pool that collects such members slows GC: see docs/en/antalya/cas/operations/troubleshooting.md#many-departed-members. For a pool of throw-away replicas, lower the severity of this rule. First check: MountFence rows in system.cas_log (server_root_id is the fenced member, reason is HolderObservedDead) and the state of that server. The alert stays true for 5 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - name: cas-guards
+    interval: 15s
     rules:
       - alert: CasMountLeaseTrouble
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASMountLeasesLost[10m])) > 0 or sum by (instance) (increase(ClickHouseProfileEvents_CASMountRemountsFailed[10m])) > 0 or sum by (instance) (increase(ClickHouseProfileEvents_CASMountRenewalDeadlineExceeded[10m])) > 0
@@ -250,3 +291,84 @@ groups:
           summary: "A CAS FSCK run failed on {{ $labels.instance }}"
           description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#sql-fsck"
+  - name: cas-pool-statistics
+    interval: 15s
+    rules:
+      # Pool-level, like CasGcNoFirstSuccess: the newest statistics are shown but a blob figure has no series. A lagging
+      # server with an older generation does not count. After an upgrade the figures stay unknown until one rebuild, so
+      # the rule waits an hour.
+      - alert: CasPoolBlobSumsUnknown
+        expr: max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas) and on () (absent(ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolBlobReferences_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))))
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "CAS pool blob statistics are unknown"
+          description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+          runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+      # Same for the four manifest figures. The cause matched_retirement can also make them unknown in normal use.
+      - alert: CasPoolManifestSumsUnknown
+        expr: max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas) and on () (absent(ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolInlineFiles_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))))
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "CAS pool manifest statistics are unknown"
+          description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels that use a missing figure are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+          runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+      # A failed statistics step clears the leader's statistics and the GC round still succeeds. The rule fires only when
+      # no server shows statistics: a server that keeps an older generation silences it. The lease shows that GC runs.
+      - alert: CasPoolStatisticsMissing
+        expr: max(ClickHouseAsyncMetrics_CASGCIsLeader_cas) == 1 and on () absent(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "No server shows CAS pool statistics"
+          description: "A server holds the GC lease, but no server shows pool statistics for 30 minutes, so the other pool-statistics rules and the pool size, garbage and deduplication panels have no data. It sees only statistics absent on every server: a server that keeps an older generation keeps it silent, so also compare statistics_generation across servers. A GC round whose statistics step fails still succeeds, so the GC rules stay silent. First check: statistics_generation and statistics_time in system.cas_gc on the GC leader, then WARNING lines that start with `CAS GC pool statistics:` in its log."
+          runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-alerts"
+      # Count of dropped tables at the newest statistics generation: above 50 and above its value 10 minutes earlier, without a
+      # break for 15 minutes. After a bulk drop the count falls while GC works it off, so within 10 minutes it is no longer
+      # above its earlier value and the rule stays silent. The `for` must stay longer than the comparison for that.
+      - alert: CasNamespaceBacklogGrowing
+        expr: max(ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) > 50 and max(ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) > max(ClickHouseAsyncMetrics_CASPoolNamespacesRemoving_cas offset 10m and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas offset 10m == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas offset 10m))))
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Dropped CAS tables wait faster than GC erases them"
+          description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+          runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
+      # GC logs `CAS GC namespace removal is stuck` for each such namespace on every round; this carries it to an alert.
+      - alert: CasNamespaceRemovalStuck
+        expr: max(ClickHouseAsyncMetrics_CASPoolNamespacesStuckRemoving_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) > 0
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A CAS namespace has waited at least 10 rounds without cleanup evidence"
+          description: "The newest pool statistics count a namespace that has stayed Removing for 10 GC rounds or more without its cleanup evidence. Its objects are not reclaimed, and writes to the table are refused. The GC leader logs `CAS GC namespace removal is stuck` every round, starting one planning pass after the count includes it. The remedy depends on the operation that removed it: DROP TABLE, a table rename that moved the data, SYSTEM UNFREEZE or SYSTEM CAS DROP POOL MEMBER. First check: SELECT disk_name, namespaces_stuck_removing, namespaces_removing_oldest_age_rounds FROM system.cas_gc, then that log line on the GC leader."
+          runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-waiting"
+      # garbage / (garbage + live), per server at the newest generation. Live data = referenced payload bytes + 256 x referenced
+      # blobs (blob_header_len, a pool constant: change 256 if the pool uses another value). The 1 GiB floor keeps small pools
+      # quiet. One half and 6 hours are starting values: dropping a large table raises the share until GC has deleted its blobs.
+      - alert: CasGarbageShareHigh
+        expr: max((ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas / (ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas + ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas + 256 * ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas) > 0.5) and on (instance) (ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas > 1073741824) and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas))))
+        for: 6h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Over half of the CAS pool is garbage"
+          description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are starting values: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+      # 120 rounds is about 2 hours at the default cas_gc_interval_sec of 60 for scheduled rounds (early wakes and manual rounds count sooner), and the red mark of the `Garbage age` tiles.
+      # The age is in rounds, so a longer interval stretches the time.
+      - alert: CasOldestGarbageAgeHigh
+        expr: max(ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) > 120
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A condemned CAS blob has waited over 120 GC rounds"
+          description: "The oldest condemned blob that has no confirmed deletion intent yet has waited over 120 GC rounds (about 2 hours at the default 60 s interval for scheduled rounds; early wakes and manual rounds count sooner). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates are not confirmed (CASGCIntentCreatesUnconfirmed grows), the budget caps them, or folds are suppressed (CASGCFoldsSuppressed grows), which holds the intent creates of older candidates. Garbage is not reclaimed meanwhile. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, the Failed phases table on the SQL GC dashboard, CASGCIntentCreatesUnconfirmed, CASGCFoldsSuppressed, and cas_gc_round_intent_create_budget."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"

@@ -766,6 +766,9 @@ struct RefChainOrigin
     bool confirm_base_after_end = true;
     /// `committed_through` of a generation 1 or 2 `_ckpt`: the chain may not end below it.
     std::optional<RefTxnId> old_frontier;
+    /// A key on this chain read absent after `ckpt_token` was sampled. The walk ends there without reading it, and a
+    /// key read absent below it, or a walk that passes it, fails as one below `old_frontier` does.
+    std::optional<RefTxnId> fixed_end;
 };
 
 enum class RefChainEnd : uint8_t
@@ -909,9 +912,11 @@ struct BoundedRefRecovery
 /// `recoverRefTableDetailedFromAuthority` with a bound for a caller inside a GC round: the chain has no
 /// stored end under generation 3 and the walk follows records appended while it runs. `may_read_next`,
 /// when set, is called after each replayed record; false stops the walk. Reads the reader had already
-/// hinted are discarded, not stopped.
+/// hinted are discarded, not stopped. `fixed_end`, when set, is `RefChainOrigin::fixed_end` of the walk
+/// from `RecoveryGrounding::walk_from`.
 BoundedRefRecovery recoverRefTableDetailedFromAuthorityBounded(
     CasOperation & op, const Layout & layout, const std::optional<CatalogEntry> & catalog_entry,
-    const std::optional<CkptSample> & ckpt, KeyReader * reader, const std::function<bool()> & may_read_next);
+    const std::optional<CkptSample> & ckpt, KeyReader * reader, const std::function<bool()> & may_read_next,
+    const std::optional<RefTxnId> & fixed_end = std::nullopt);
 
 }

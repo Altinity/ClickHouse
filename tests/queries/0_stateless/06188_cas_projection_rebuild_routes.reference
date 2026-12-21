@@ -1,0 +1,17 @@
+t_delete leftovers 0 newest_manifest_has_projection 1
+t_delete projection_matches 1
+t_delete check 1
+t_delete merged_parts_levels 1	0
+t_dedup leftovers 0 newest_manifest_has_projection 1
+t_dedup projection_matches 1
+t_dedup check 1
+t_dedup merged_parts_levels 1	0
+t_packed storage	['Packed']
+t_packed leftovers 0 newest_manifest_has_projection 1
+t_packed projection_matches 1
+t_packed check 1
+t_packed merged_parts_levels 1	0
+t_levels leftovers 0 newest_manifest_has_projection 1
+t_levels projection_matches 1
+t_levels check 1
+t_levels merged_parts_levels 1	1

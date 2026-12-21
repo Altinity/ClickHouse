@@ -1,4 +1,4 @@
-# Test scrape and evaluation intervals are shorter than production (15 s / 1 m).
+# The scrape interval is shorter than production (15 s). Rule groups set their own `interval: 15s`, which overrides `evaluation_interval` below.
 # The rule file is mounted unchanged, so every `for:` duration stays real.
 global:
   scrape_interval: 5s

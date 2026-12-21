@@ -599,8 +599,8 @@ std::optional<RefTableState> walkRefStream(
 
 String staleEdgeNote(uint64_t edges)
 {
-    return "all " + std::to_string(edges) + " source edges name manifests that no longer exist — unreclaimable by the "
-           "incremental GC (needs `cas-gc-rebuild`); NOT expected, investigate";
+    return "all " + std::to_string(edges) + " source edges name manifests that no longer exist, so no GC round reclaims "
+           "the blob; NOT expected, investigate";
 }
 
 /// Counts one check the scan could not make, of an intent or of the GC snapshot, and keeps the first reason, shortened.

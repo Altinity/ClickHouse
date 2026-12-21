@@ -4,7 +4,7 @@ RULE = "CasServerRootCasErrors"
 FAULT = "503 on mount renewal for ch2"
 FIRE_BOUND = 90
 RESOLVE_BOUND = 180
-EXTRA = {"CasWritesPaused", "CasMountLeaseTrouble", "CasRequestGaveUp"}
+EXTRA = {"CasWritesPaused", "CasWritesPausedRepeatedly", "CasMountLeaseTrouble", "CasRequestGaveUp"}
 
 
 def inject():

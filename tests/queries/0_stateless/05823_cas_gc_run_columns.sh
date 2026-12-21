@@ -3,7 +3,7 @@
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
 # `SYSTEM CAS GC RUN` returns the column names and types of `system.cas_gc_log` for the facts they share.
-# Pins the column list, a drain loop on `blobs_in_pipeline`, and the join key `gc_round_attempt_id`.
+# Pins the column list, a drain loop on `system.cas_gc.blobs_condemned`, and the join key `gc_round_attempt_id`.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -44,13 +44,15 @@ for _ in $(seq 1 60)
 do
     ROW=$(${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS GC RUN '${DISK_NAME}'" \
         | awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["blobs_in_pipeline"] "\t" $col["gc_round_attempt_id"] }')
-    PENDING=$(echo "${ROW}" | cut -f1)
+                      { print $col["status"] "\t" $col["gc_round_attempt_id"] }')
     LAST_ATTEMPT=$(echo "${ROW}" | cut -f2)
-    [ "${PENDING}" = "0" ] && break
+    if [ "$(echo "${ROW}" | cut -f1)" = "Ok" ]; then
+        PENDING=$(${CLICKHOUSE_CLIENT} --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${DISK_NAME}'")
+        [ "${PENDING}" = "0" ] && break
+    fi
     sleep 0.5
 done
-echo "blobs_in_pipeline ${PENDING}"
+echo "blobs_condemned ${PENDING}"
 
 echo "--- join key"
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_gc_log"

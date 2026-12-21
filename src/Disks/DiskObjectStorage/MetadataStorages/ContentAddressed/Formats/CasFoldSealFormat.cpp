@@ -48,6 +48,14 @@ namespace FoldSealWire
     constexpr WireKey condemned_total{"condemned"};
     constexpr WireKey pending_total{"pending"};
     constexpr WireKey oldest_round{"oldest_round"};
+    constexpr WireKey blobs_referenced{"blobs_referenced"};
+    constexpr WireKey blob_references{"blob_references"};
+    constexpr WireKey blobs_referenced_payload_bytes{"blobs_referenced_payload_bytes"};
+    constexpr WireKey blob_references_payload_bytes{"blob_references_payload_bytes"};
+    constexpr WireKey manifests_owned{"manifests_owned"};
+    constexpr WireKey manifests_owned_stored_bytes{"manifests_owned_stored_bytes"};
+    constexpr WireKey inline_files{"inline_files"};
+    constexpr WireKey inline_payload_bytes{"inline_payload_bytes"};
 }
 
 constexpr std::string_view kRefLifeTag = "ref_life";
@@ -211,9 +219,11 @@ FoldSealCaps foldSealCaps()
     return FoldSealCaps{.line_cap = t.line_cap, .object_cap = t.object_cap};
 }
 
-void checkFoldSealObjectBytes(uint64_t encoded_bytes)
+namespace
 {
-    const uint64_t object_cap = foldSealCaps().object_cap;
+
+void checkFoldSealObjectBytesAgainst(uint64_t encoded_bytes, uint64_t object_cap)
+{
     if (!fitsObjectCap(encoded_bytes, /*entries_reservation*/0, object_cap))
         throw Exception(ErrorCodes::LIMIT_EXCEEDED,
             "CAS fold seal: the seal encodes to {} bytes, over the {}-byte object cap. Writing it "
@@ -222,7 +232,8 @@ void checkFoldSealObjectBytes(uint64_t encoded_bytes)
             encoded_bytes, object_cap);
 }
 
-String encodeFoldSeal(const CasFoldSeal & seal)
+/// Every check of `encodeFoldSeal` except the whole-object cap, which the callers apply.
+String encodeFoldSealUncapped(const CasFoldSeal & seal)
 {
     const FoldSealCaps caps = foldSealCaps();
     CasJsonWriter out(256);
@@ -258,6 +269,20 @@ String encodeFoldSeal(const CasFoldSeal & seal)
         bool first = true;
         writeU64StringField(out, FoldSealWire::generation, seal.generation, first);
         writeU64StringField(out, FoldSealWire::parent_generation, seal.parent_generation, first);
+        const auto writeSum = [&](WireKey key, const std::optional<uint64_t> & value)
+        {
+            if (value)
+                writeU64StringField(out, key, *value, first);
+        };
+        const PoolPayloadSums & sums = seal.payload_sums;
+        writeSum(FoldSealWire::blobs_referenced, sums.blobs_referenced);
+        writeSum(FoldSealWire::blob_references, sums.blob_references);
+        writeSum(FoldSealWire::blobs_referenced_payload_bytes, sums.blobs_referenced_payload_bytes);
+        writeSum(FoldSealWire::blob_references_payload_bytes, sums.blob_references_payload_bytes);
+        writeSum(FoldSealWire::manifests_owned, sums.manifests_owned);
+        writeSum(FoldSealWire::manifests_owned_stored_bytes, sums.manifests_owned_stored_bytes);
+        writeSum(FoldSealWire::inline_files, sums.inline_files);
+        writeSum(FoldSealWire::inline_payload_bytes, sums.inline_payload_bytes);
         closeObject(out, first);
         closeLine("meta");
     }
@@ -363,9 +388,34 @@ String encodeFoldSeal(const CasFoldSeal & seal)
     writeTrailerLine(out, n);   /// emits its own terminator
     checkLineBytes(out.size() - trailer_start - 1, "trailer");
 
-    String text = std::move(out).take();
+    return std::move(out).take();
+}
+
+}
+
+void checkFoldSealObjectBytes(uint64_t encoded_bytes)
+{
+    checkFoldSealObjectBytesAgainst(encoded_bytes, foldSealCaps().object_cap);
+}
+
+String encodeFoldSeal(const CasFoldSeal & seal)
+{
+    String text = encodeFoldSealUncapped(seal);
     checkFoldSealObjectBytes(text.size());
     return text;
+}
+
+EncodedFoldSeal encodeFoldSealFittingSums(CasFoldSeal & seal, uint64_t object_cap)
+{
+    String text = encodeFoldSealUncapped(seal);
+    if (fitsObjectCap(text.size(), /*entries_reservation*/0, object_cap))
+        return EncodedFoldSeal{.bytes = std::move(text), .is_sums_dropped = false};
+
+    seal.payload_sums = {};
+    String().swap(text);   /// the seal is near the cap: do not hold two encodings at once
+    text = encodeFoldSealUncapped(seal);
+    checkFoldSealObjectBytesAgainst(text.size(), object_cap);
+    return EncodedFoldSeal{.bytes = std::move(text), .is_sums_dropped = true};
 }
 
 CasFoldSeal decodeFoldSeal(std::string_view data, std::optional<uint64_t> expected_generation)
@@ -386,6 +436,17 @@ CasFoldSeal decodeFoldSeal(std::string_view data, std::optional<uint64_t> expect
         {
             if (key == FoldSealWire::generation) seal.generation = r.readU64String();
             else if (key == FoldSealWire::parent_generation) seal.parent_generation = r.readU64String();
+            else if (key == FoldSealWire::blobs_referenced) seal.payload_sums.blobs_referenced = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::blob_references) seal.payload_sums.blob_references = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::blobs_referenced_payload_bytes)
+                seal.payload_sums.blobs_referenced_payload_bytes = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::blob_references_payload_bytes)
+                seal.payload_sums.blob_references_payload_bytes = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::manifests_owned) seal.payload_sums.manifests_owned = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::manifests_owned_stored_bytes)
+                seal.payload_sums.manifests_owned_stored_bytes = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::inline_files) seal.payload_sums.inline_files = r.readU64StringOrUnknown();
+            else if (key == FoldSealWire::inline_payload_bytes) seal.payload_sums.inline_payload_bytes = r.readU64StringOrUnknown();
             else r.skipUnknown(key);
         }
     }

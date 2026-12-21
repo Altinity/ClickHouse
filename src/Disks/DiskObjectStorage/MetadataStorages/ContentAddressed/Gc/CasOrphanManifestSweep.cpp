@@ -315,7 +315,8 @@ NamespaceProtection activeManifestKeys(
             .open_transition = std::nullopt,
             .ckpt_token = sample->etag,
             .confirm_base_after_end = true,
-            .old_frontier = old_frontier};
+            .old_frontier = old_frontier,
+            .fixed_end = std::nullopt};
         if (cursor != RefTxnId{})
         {
             const RefCursorResume resume = resolveRefCursorSuccessor(
@@ -998,7 +999,8 @@ ManifestSweepResult planManifestCursorPage(
             if (entry.placement == EntryPlacement::Blob)
                 nomination.source_retirements.push_back(BlobSourceRetirement{
                     .ref = entry.ref,
-                    .source_id = sourceEdgeId(id, entry.path)});
+                    .source_id = sourceEdgeId(id, entry.path),
+                    .size = entry.blob_size});
         result.nominations.push_back(std::move(nomination));
     }
 
