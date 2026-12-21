@@ -13,6 +13,7 @@
 #include <IO/WriteBufferFromFile.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteSettings.h>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -44,6 +45,9 @@ namespace DB
 /// Inline-eligible files share a transaction-wide memory budget and spill to local staging
 /// when a write exceeds either memory limit. Commit chooses placement per manifest from the
 /// final paths and sizes. Readers and uploads can retain the source after publication.
+///
+/// Writers for distinct part files may finalize concurrently. Other access to staging,
+/// including `commit`, must not overlap with finalization.
 class ContentAddressedTransaction : public IMetadataTransaction
 {
 public:
@@ -65,8 +69,9 @@ public:
     /// Returns no removal list: shared CAS objects are reclaimed only by garbage collection.
     StoredObjects getSubmittedForRemovalBlobs() override;
 
-    /// Resolves a staged entry to its committed-style storage description. Pending blobs return no
-    /// object because their bytes still reside in staging and must be read through the overlay path.
+    /// Inline entries and staged inline candidates return a sized placeholder with an empty remote path.
+    /// A borrowed blob has a real key. Other pending uploads and unstaged paths return `std::nullopt`.
+    /// Use `tryGetInFlightFileSize` to distinguish the two and `tryReadFileInFlight` to read staged bytes.
     std::optional<StoredObjects> tryGetInFlightStorageObjects(const std::string & path) const override;
     /// Opens an inline entry, pending local/S3 staging object, or already uploaded blob for a
     /// read-your-writes operation; returns null when the path is outside this transaction's overlay.
@@ -156,7 +161,10 @@ private:
         ThrottlerPtr remote_throttler;  /// The original writer's bandwidth limiter follows the file through hardlinks and moves.
         bool allow_inline_by_name = false;  /// Set from the original write path, before any hardlink or rename.
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.
+        /// Hardlinks share this flag so only the first publication attempt may copy the staged envelope verbatim.
         mutable std::atomic<bool> publication_attempted{false};
+
+        bool isInlineCandidate(uint64_t size) const noexcept { return allow_inline_by_name && size <= Cas::kMaxManifestInlineEntryBytes; }
 
         ~StagedPartFilePayload();
     };
@@ -173,10 +181,9 @@ private:
         /// Adding, replacing, renaming or removing an entry keeps this map in step with `entries`. A successful commit clears it.
         /// Entries borrowed from one source share one handle (`copy_sources_by_part`).
         std::unordered_map<std::string, std::shared_ptr<Cas::CopySource>> borrowed_blob_sources_by_path;
-        /// The committed manifest this transaction found under the part's name when it first staged a
-        /// write to it; a later commit requires exactly that binding. Empty for a part the transaction
-        /// creates (`tmp_*`), where a committed row at commit time is somebody else's part, not ours,
-        /// and for a staged re-key destination, which has no base by design.
+        /// The committed manifest these edits apply to. A rename that preserves the source
+        /// base records the resulting destination version here. Without a base, publication
+        /// expects a free name except for temporary text-index segments.
         std::optional<Cas::ManifestRef> base_manifest_ref;
         /// Paths removed from a committed part's manifest by this transaction. Publication carries
         /// forward all other committed entries. If `removeDirectory` drops the whole ref in the same
@@ -191,7 +198,10 @@ private:
     };
 
     std::shared_ptr<Cas::InlineWriteMemoryBudget> inline_write_budget;
-    /// Separate writers may finalize concurrently. Commit and other overlay operations follow writer finalization.
+
+    /// `MergeTree` currently finalizes writers sequentially, but the disk transaction interface does not
+    /// require this. Serialize registration so future parallel finalizations cannot race when creating
+    /// a part's build or updating its manifest entries.
     std::mutex file_registration_mutex;
 
     /// Keyed by (namespace string, ref name) — the routed identity, so live/detached/shadow
@@ -201,7 +211,14 @@ private:
     /// A later borrow of the same manifest shares it, so one confirmation covers every borrower.
     std::unordered_map<String, std::shared_ptr<Cas::CopySource>> copy_sources_by_part;
     bool committed = false;
-    bool failed = false;
+    /// Remember which operation may have consumed staged entries, even during exception unwinding.
+    enum class Failure : uint8_t
+    {
+        None,
+        MoveDirectory,
+        Publication,
+    };
+    Failure failure = Failure::None;
     bool fail_next_file_registration = false;
 
     /// Memoizes, per (this transaction, ref), whether `unlinkFile` has already resolved a committed
@@ -210,6 +227,9 @@ private:
     /// retained view; the rest of the burst reads the retained view (`Cas::Freshness::CachedForLoad`).
     /// Cleared in `commit()`'s epilogue.
     std::unordered_set<String> force_fresh_validated_refs;
+
+    void throwIfFailed(std::string_view operation) const;
+    void throwIfFinished(std::string_view operation) const;
 
     void registerFinalizedPartFile(const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size,
                             const std::shared_ptr<StagedPartFilePayload> & staged_payload);
@@ -235,7 +255,11 @@ private:
 
     /// Hardlinks and moves carry the original file or copy source to the destination path. An entry can have at most one.
     static void putEntryForHardLinkOrMove(
-        PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePayloadPtr staged_payload);
+        const ContentAddressedMetadataStorage::Route & dst,
+        PartStaging & part_staging,
+        Cas::ManifestEntry && entry,
+        std::shared_ptr<Cas::CopySource> borrowed_blob_source,
+        StagedPartFilePayloadPtr staged_payload);
 
     static void eraseEntry(PartStaging & st, const std::string & path);
     /// Renames `entry`, an element of `st.entries`, in place; `new_path` must not be staged.
