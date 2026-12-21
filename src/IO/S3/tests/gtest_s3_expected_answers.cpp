@@ -3242,4 +3242,36 @@ TEST(S3ExpectedAnswers, UndeclaredMissingKeyAnswered404WritesAnErrorLineAndCount
 }
 
 
+namespace
+{
+
+/// The error log of one HEAD answered 404 outside an `Expect404ResponseScope`.
+String headAnswered404Log(bool declared)
+{
+    ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{}, {404});
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/true, /*sdk_retries=*/0);
+    DB::S3::HeadObjectRequest request;
+    request.SetBucket(bucket);
+    request.SetKey(key);
+    if (declared)
+        request.setExpectedAnswers({.missing_key = true});
+
+    ScopedAwsClientErrorLogCapture capture;
+    EXPECT_FALSE(client->HeadObject(request).IsSuccess());
+    return capture.captured();
+}
+
+}
+
+TEST(S3ExpectedAnswers, DeclaredHeadAnswered404WritesNoErrorLine)
+{
+    EXPECT_EQ(headAnswered404Log(/*declared=*/true), "");
+}
+
+TEST(S3ExpectedAnswers, UndeclaredHeadAnswered404WritesAnErrorLine)
+{
+    const auto log = headAnswered404Log(/*declared=*/false);
+    EXPECT_NE(log.find("Response status: 404"), std::string::npos) << log;
+}
+
 #endif
