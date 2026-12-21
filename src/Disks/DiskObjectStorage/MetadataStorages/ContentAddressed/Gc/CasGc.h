@@ -500,7 +500,7 @@ struct TxnApplyLedger
 /// (a random u128) is a CALLER obligation — duplicate ids make two leaders indistinguishable.
 class Gc
 {
-    friend class BlobDeleteWave;
+    friend class ShardBlobDeleteCoordinator;
     friend class tests::GcRoundPlanSignatureAccess;
 
 public:

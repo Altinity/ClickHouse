@@ -17,7 +17,7 @@ namespace DB::Cas
 {
 
 /// Coordinates conditional blob deletes for one shard. The runner joins its workers before the round applies their answers.
-class BlobDeleteWave
+class ShardBlobDeleteCoordinator
 {
 public:
     struct WaveResult
@@ -32,9 +32,9 @@ public:
         }
     };
 
-    BlobDeleteWave(
+    ShardBlobDeleteCoordinator(
         Gc & gc, const Gc::RedeleteRoundContext & ctx, const std::vector<BodyDelete> & entries_, size_t concurrency, const Layout & layout_);
-    ~BlobDeleteWave();
+    ~ShardBlobDeleteCoordinator();
 
     size_t workerCount() const { return workers; }
     bool isStopped() const;
@@ -146,8 +146,8 @@ private:
 
     std::optional<InFlightDeleteChunk> waitAndTakeChunk();
     InFlightDeleteChunk takeNextChunk() TSA_REQUIRES(blob_chunk_mutex);
-    ChunkRequestResult send(const InFlightDeleteChunk & chunk, CasOperation & job_op);
-    void complete(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result);
+    ChunkRequestResult sendChunk(const InFlightDeleteChunk & chunk, CasOperation & job_op);
+    void completeChunk(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result);
     void recordKnownDeleteOutcomes(const InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
         TSA_REQUIRES(blob_chunk_mutex);
     /// Returns true only when this request calls for stopping the wave.
