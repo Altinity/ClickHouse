@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Access/SessionRolesAndProfiles.h>
 #include <Interpreters/ClientInfo.h>
 #include <Core/UUID.h>
 #include <optional>
@@ -25,6 +26,7 @@ public:
         bool use_default_roles_,
         const std::shared_ptr<const std::vector<UUID>> & current_roles_,
         const std::shared_ptr<const std::vector<UUID>> & external_roles_,
+        const std::shared_ptr<const SessionRolesAndProfiles> & session_roles_and_profiles_,
         const Settings & settings_,
         const String & current_database_,
         const ClientInfo & client_info_,
@@ -39,6 +41,7 @@ public:
     const bool use_default_roles;
     const std::shared_ptr<const std::vector<UUID>> current_roles;
     const std::shared_ptr<const std::vector<UUID>> external_roles;
+    const std::shared_ptr<const SessionRolesAndProfiles> session_roles_and_profiles;
 
     const UInt64 readonly;
     const bool allow_ddl;

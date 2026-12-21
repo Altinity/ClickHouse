@@ -1732,6 +1732,9 @@ The server successfully detected this situation and will download merged part fr
     M(ParquetPrefetcherReadRandomRead, "The total number of reads with ReadMode::RandomRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadSeekAndRead, "The total number of reads with ReadMode::SeekAndRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadEntireFile, "The total number of read with ReadMode::EntireFileIsInMemory by DB::Parquet::Prefetcher", ValueType::Number) \
+    M(ParquetPrefetcherPartAlignedTasks, "The number of read tasks whose coalescing was cut at a read alignment boundary (input_format_parquet_read_alignment_bytes) by DB::Parquet::Prefetcher", ValueType::Number) \
+    M(ParquetPrefetcherAlignmentWalkLimited, "The number of read tasks in which DB::Parquet::Prefetcher stopped cutting at read alignment boundaries, because the walk over the neighbouring ranges reached its limit on the number of steps or on the depth of the nested decisions (ranges that overlap a lot). It is counted once per task", ValueType::Number) \
+    M(ParquetPrefetcherAlignmentSkippedSmall, "The number of read tasks in which DB::Parquet::Prefetcher did not cut at a read alignment boundary because the part before the boundary of the run of neighbouring ranges that the cut would leave would be smaller than input_format_parquet_read_alignment_min_bytes (anti-fragmentation)", ValueType::Number) \
     M(ParquetPrefetcherServedFromRetainedTail, "The number of ranges (e.g. Column Index or Offset Index) served from the footer tail retained by DB::Parquet::Prefetcher, without a read", ValueType::Number) \
     M(ParquetFooterSecondRead, "The number of Parquet files whose footer did not fit into the initial tail read, so the rest of it was read with an additional request", ValueType::Number) \
     M(ParquetRowsFilterExpression, "The total number of rows that were passed through filter", ValueType::Number) \

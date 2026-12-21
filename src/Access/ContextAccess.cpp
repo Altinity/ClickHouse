@@ -380,7 +380,7 @@ void ContextAccess::initialize()
 
 void ContextAccess::setUser(const UserPtr & user_) const
 {
-    user = user_;
+    user = (user_ && params.session_roles_and_profiles) ? params.session_roles_and_profiles->applyTo(user_) : user_;
 
     if (!user_)
     {
