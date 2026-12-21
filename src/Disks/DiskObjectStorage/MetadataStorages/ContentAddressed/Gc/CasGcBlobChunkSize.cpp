@@ -11,12 +11,12 @@ void BlobChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
     keys += chunk_keys;
 }
 
-void BlobChunkSize::startWave(const size_t limit, const size_t workers, const size_t rows)
+void BlobChunkSize::configureForWave(const size_t limit, const size_t workers, const size_t rows)
 {
     wave_limit = std::max<size_t>(limit, 1);
     wave_workers = std::max<size_t>(workers, 1);
     wave_bound = std::min(wave_limit, std::max<size_t>(1, max_keys_in_flight / wave_workers));
-    wave_trials = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && rows >= trialAdmissionKeys();
+    can_compare_chunk_sizes = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && rows >= trialAdmissionKeys();
 }
 
 size_t BlobChunkSize::current() const
@@ -38,7 +38,7 @@ size_t BlobChunkSize::trialAdmissionKeys() const
 
 void BlobChunkSize::startRoundIfDue(const size_t keys_left)
 {
-    if (trialRunning() || pause_left || !wave_trials || keys_left < trialAdmissionKeys())
+    if (trialRunning() || pause_left || !can_compare_chunk_sizes || keys_left < trialAdmissionKeys())
         return;
     const size_t size = current();
     const auto tried = [&](const size_t trial_keys) -> size_t
@@ -277,7 +277,7 @@ void BlobChunkSize::endHold()
 
 size_t BlobChunkSize::recoveryKeys(const size_t fits) const
 {
-    if (!recovery_due || wave_trials || in_flight[static_cast<size_t>(Kind::Recovery)])
+    if (!recovery_due || can_compare_chunk_sizes || in_flight[static_cast<size_t>(Kind::Recovery)])
         return 0;
     const size_t configured = std::clamp<size_t>(initial_keys, 1, wave_bound);
     return configured > current() && configured <= fits ? configured : 0;

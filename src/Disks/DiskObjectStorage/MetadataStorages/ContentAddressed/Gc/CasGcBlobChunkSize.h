@@ -89,7 +89,7 @@ public:
     /// Bounds the size by `limit` and by `max_keys_in_flight / workers`. A wave runs trial rounds only when it starts
     /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
     /// request after a hold.
-    void startWave(size_t limit, size_t workers, size_t rows);
+    void configureForWave(size_t limit, size_t workers, size_t rows);
     /// Cancels a trial round that is still running.
     void endWave() { endRound(); }
 
@@ -139,7 +139,7 @@ private:
     size_t wave_bound = std::numeric_limits<size_t>::max();
     size_t wave_workers = 1;
     /// Whether the running wave runs trial rounds.
-    bool wave_trials = false;
+    bool can_compare_chunk_sizes = false;
     uint64_t changes = 0;
 
     size_t ceiling_keys = 0;

@@ -2012,7 +2012,7 @@ public:
         , store(std::move(store_))
         , limit(limit_)
     {
-        size.startWave(limit, workers, kManyKeys);
+        size.configureForWave(limit, workers, kManyKeys);
     }
 
     /// Ends the next request and returns it.
@@ -2176,7 +2176,7 @@ void runRound(BlobChunkSize & size, const RoundTimes & times, size_t arms = 2, s
 BlobChunkSize largeWave(size_t initial_keys, size_t workers = 48, size_t limit = kLimit)
 {
     BlobChunkSize size{initial_keys};
-    size.startWave(limit, workers, kManyKeys);
+    size.configureForWave(limit, workers, kManyKeys);
     return size;
 }
 
@@ -2432,7 +2432,7 @@ TEST(CASGCBlobChunkSize, FailedTrialRequestEndsTheRound)
 TEST(CASGCBlobChunkSize, BadAnswerOfARequestTakenBeforeAChangeChangesNothing)
 {
     BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     const BlobChunkSize::Chunk first = size.take(kLimit, kAnyShare, kManyKeys);
     const BlobChunkSize::Chunk late = size.take(kLimit, kAnyShare, kManyKeys);
     size.onAnswered(first, millis(kTimeoutMs / 2 + 1), kTimeoutMs);
@@ -2532,11 +2532,11 @@ TEST(CASGCBlobChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
     }
 
     BlobChunkSize configured_above{1000};
-    configured_above.startWave(kLimit, 48, kManyKeys);
+    configured_above.configureForWave(kLimit, 48, kManyKeys);
     EXPECT_EQ(configured_above.next(kLimit), 64u);
-    configured_above.startWave(16, 1, kManyKeys);
+    configured_above.configureForWave(16, 1, kManyKeys);
     EXPECT_EQ(configured_above.next(16), 16u);
-    configured_above.startWave(kLimit, 1, kManyKeys);
+    configured_above.configureForWave(kLimit, 1, kManyKeys);
     EXPECT_EQ(configured_above.next(kLimit), 1000u) << "clamped at use, not changed";
 }
 
@@ -2544,18 +2544,18 @@ TEST(CASGCBlobChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
 TEST(CASGCBlobChunkSize, KeysInFlightSettingBoundsTheRequestSize)
 {
     BlobChunkSize sixteen_workers{1000, 64};
-    sixteen_workers.startWave(kLimit, 16, kManyKeys);
+    sixteen_workers.configureForWave(kLimit, 16, kManyKeys);
     EXPECT_EQ(sixteen_workers.next(kLimit), 4u);
 
     BlobChunkSize more_workers_than_keys{1000, 64};
-    more_workers_than_keys.startWave(kLimit, 128, kManyKeys);
+    more_workers_than_keys.configureForWave(kLimit, 128, kManyKeys);
     EXPECT_EQ(more_workers_than_keys.next(kLimit), 1u);
 
     /// 100000 / 8 workers leaves the per-request limit as the cap.
     BlobChunkSize large{1000, 100000};
-    large.startWave(500, 8, kManyKeys);
+    large.configureForWave(500, 8, kManyKeys);
     EXPECT_EQ(large.next(500), 500u);
-    large.startWave(kLimit, 8, kManyKeys);
+    large.configureForWave(kLimit, 8, kManyKeys);
     EXPECT_EQ(large.next(kLimit), 1000u);
 }
 
@@ -2571,7 +2571,7 @@ TEST(CASGCBlobChunkSize, FewWorkersOrASmallWaveRunNoRound)
     /// 48 workers at 8 keys, a larger size of 32: 4 * 48 * 8 + 4 * (32 + 1) keys.
     constexpr size_t threshold = 1668;
     BlobChunkSize below{8};
-    below.startWave(kLimit, 48, threshold);
+    below.configureForWave(kLimit, 48, threshold);
     EXPECT_FALSE(below.take(kLimit, kAnyShare, threshold - 1).trial());
     EXPECT_FALSE(below.trialRunning());
     EXPECT_TRUE(below.take(kLimit, kAnyShare, threshold).trial());
@@ -2581,7 +2581,7 @@ TEST(CASGCBlobChunkSize, FewWorkersOrASmallWaveRunNoRound)
     /// 4 * (48 * 2 + 8 + 1) keys, but only a later wave runs a round.
     constexpr size_t rows = 1000;
     BlobChunkSize rejected{8};
-    rejected.startWave(kLimit, 48, rows);
+    rejected.configureForWave(kLimit, 48, rows);
     rejected.onFailed(rejected.take(kLimit, kAnyShare, rows));
     ASSERT_EQ(rejected.next(kLimit), 2u);
     for (size_t i = 0; i < 100; ++i)
@@ -2591,7 +2591,7 @@ TEST(CASGCBlobChunkSize, FewWorkersOrASmallWaveRunNoRound)
         answer(rejected, chunk, 1000);
     }
     rejected.endWave();
-    rejected.startWave(kLimit, 48, rows);
+    rejected.configureForWave(kLimit, 48, rows);
     EXPECT_TRUE(rejected.take(kLimit, kAnyShare, rows).trial());
 }
 
@@ -2673,28 +2673,28 @@ TEST(CASGCBlobChunkSize, BadAnswerLowersTheSizeToAQuarterOfTheRequest)
 {
     {
         BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
         EXPECT_EQ(size.next(kLimit), 16u);
         EXPECT_EQ(size.ceiling(), 16u);
     }
     {
         BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2), kTimeoutMs);
         EXPECT_EQ(size.next(kLimit), 64u) << "exactly half the attempt timeout is not bad";
         EXPECT_EQ(size.ceiling(), 0u);
     }
     {
         BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         EXPECT_EQ(size.onFailed(size.take(kLimit, kAnyShare, kManyKeys)), 32u) << "its keys go back at most half at a time";
         EXPECT_EQ(size.next(kLimit), 16u);
         EXPECT_EQ(size.ceiling(), 16u);
     }
     {
         BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onPartlyAnswered(size.take(kLimit, kAnyShare, kManyKeys));
         EXPECT_EQ(size.next(kLimit), 16u);
         EXPECT_EQ(size.ceiling(), 16u);
@@ -2702,14 +2702,14 @@ TEST(CASGCBlobChunkSize, BadAnswerLowersTheSizeToAQuarterOfTheRequest)
     {
         /// A request cut to 10 keys lowers to a quarter of its own keys.
         BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onFailed(size.take(10, kAnyShare, kManyKeys));
         EXPECT_EQ(size.next(kLimit), 2u);
         EXPECT_EQ(size.ceiling(), 2u);
     }
     {
         BlobChunkSize size{1};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
         EXPECT_EQ(size.next(kLimit), 1u);
         EXPECT_EQ(size.ceiling(), 1u);
@@ -2750,7 +2750,7 @@ TEST(CASGCBlobChunkSize, WaveWithoutTrialsGoesBackToTheConfiguredSizeAfterTheHol
 TEST(CASGCBlobChunkSize, ConfiguredSizeComesBackOnlyAfterItsRequestAnswersWell)
 {
     BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.ceiling(), 2u);
     for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
@@ -2819,7 +2819,7 @@ TEST(CASGCBlobChunkSize, StaleRecoveryRequestChangesNothing)
     {
         SCOPED_TRACE(abandoned);
         BlobChunkSize size{8};
-        size.startWave(kLimit, 4, kManyKeys);
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
         ASSERT_EQ(size.next(kLimit), 2u);
         for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
@@ -2857,7 +2857,7 @@ TEST(CASGCBlobChunkSize, StaleRecoveryRequestChangesNothing)
 TEST(CASGCBlobChunkSize, RecoveryPublishesTheSizeItSent)
 {
     BlobChunkSize size{64};
-    size.startWave(/*limit=*/16, 4, kManyKeys);
+    size.configureForWave(/*limit=*/16, 4, kManyKeys);
     size.onFailed(size.take(16, kAnyShare, kManyKeys));
     ASSERT_EQ(size.next(16), 4u);
     for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
@@ -2868,7 +2868,7 @@ TEST(CASGCBlobChunkSize, RecoveryPublishesTheSizeItSent)
     answer(size, recovery, 1000);
     size.endWave();
 
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     EXPECT_EQ(size.next(kLimit), 16u);
 }
 
@@ -2877,11 +2877,11 @@ TEST(CASGCBlobChunkSize, RecoveryPublishesTheSizeItSent)
 TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
 {
     BlobChunkSize size{64};
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
     answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
     size.endWave();
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     EXPECT_EQ(size.next(kLimit), 16u);
     EXPECT_EQ(size.ceiling(), 16u);
     EXPECT_EQ(size.ceilingHold(), kBlobChunkCeilingHoldMin - 1);
@@ -2902,7 +2902,7 @@ TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
     ASSERT_EQ(old_single.kind, BlobChunkSize::Kind::TrialSingle);
     trials.endWave();
     EXPECT_FALSE(trials.trialRunning());
-    trials.startWave(kLimit, 48, kManyKeys);
+    trials.configureForWave(kLimit, 48, kManyKeys);
     /// Three answers per tried size in the new round; with the answers of the old round as samples, the round would
     /// have its four and a verdict.
     std::vector<BlobChunkSize::Chunk> new_round;
@@ -2946,7 +2946,7 @@ TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
 TEST(CASGCBlobChunkSize, SingleKeyLimitLearnsNothing)
 {
     BlobChunkSize size{8};
-    size.startWave(1, 48, kManyKeys);
+    size.configureForWave(1, 48, kManyKeys);
     for (size_t i = 0; i < 1000; ++i)
     {
         const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
@@ -2966,14 +2966,14 @@ TEST(CASGCBlobChunkSize, SingleKeyLimitLearnsNothing)
 TEST(CASGCBlobChunkSize, SingleKeyLimitStillEndsAHoldFromAnEarlierWave)
 {
     BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
     ASSERT_EQ(size.ceiling(), 2u);
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, kBlobChunkCeilingHoldMin - 1));
     ASSERT_EQ(size.ceilingHold(), 1u);
     size.endWave();
 
-    size.startWave(1, 48, kManyKeys);
+    size.configureForWave(1, 48, kManyKeys);
     answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
     EXPECT_EQ(size.ceiling(), 0u);
     EXPECT_EQ(size.ceilingHold(), 0u);
@@ -3046,14 +3046,14 @@ TEST(CASGCBlobChunkSize, EndOfAHoldEndsTheRunningRound)
 TEST(CASGCBlobChunkSize, CeilingHoldsInALaterWaveWithMoreKeysPerWorker)
 {
     BlobChunkSize size{8};
-    size.startWave(kLimit, 4000, kManyKeys);
+    size.configureForWave(kLimit, 4000, kManyKeys);
     const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
     ASSERT_EQ(chunk.keys, 1u);
     size.onAnswered(chunk, millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.ceiling(), 1u);
     size.endWave();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     EXPECT_EQ(size.next(kLimit), 1u);
     for (size_t i = 0; i < 100; ++i)
     {
@@ -3068,7 +3068,7 @@ TEST(CASGCBlobChunkSize, CeilingHoldsInALaterWaveWithMoreKeysPerWorker)
 TEST(CASGCBlobChunkSize, HoldLengthResetsOnThe256thCleanAnswerAboveTheOldCeiling)
 {
     BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.nextHold(), 4 * kBlobChunkCeilingHoldMin);
     for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
@@ -3193,7 +3193,7 @@ TEST(CASGCBlobChunkSize, EndOfAHoldKeepsTheReversalGuard)
     const RoundTimes larger_wins{.regular_us = 10'000, .larger_us = 5'000, .single_us = 20'000};
     BlobChunkSize size{64};
     /// A failed request of 64 keys, then a failed recovery request: size and ceiling 16, held for 1024 answers.
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, kBlobChunkCeilingHoldMin));
     const BlobChunkSize::Chunk recovery = size.take(kLimit, kAnyShare, kManyKeys);
@@ -3204,25 +3204,25 @@ TEST(CASGCBlobChunkSize, EndOfAHoldKeepsTheReversalGuard)
     ASSERT_EQ(size.ceilingHold(), 4 * kBlobChunkCeilingHoldMin);
     size.endWave();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, singles_win, [&] { return size.next(kLimit) == 1; }));
     size.endWave();
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, size.ceilingHold() - 100));
     size.endWave();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, larger_wins, [&] { return size.next(kLimit) == 4; }));
     ASSERT_EQ(size.ceiling(), 16u);
     const size_t hold = size.ceilingHold();
     ASSERT_GT(hold, 1u);
     size.endWave();
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, hold - 1));
     ASSERT_EQ(size.ceilingHold(), 1u);
     size.endWave();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, singles_win, [&] { return size.ceiling() == 0; }));
     ASSERT_FALSE(size.trialRunning());
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, singles_win, [&] { return size.trialRunning(); }));
@@ -3242,7 +3242,7 @@ TEST(CASGCBlobChunkSize, PausePartlyCountedInOneWaveGoesOnInTheNext)
         if (wave)
         {
             size.endWave();
-            size.startWave(kLimit, 48, kManyKeys);
+            size.configureForWave(kLimit, 48, kManyKeys);
         }
         for (size_t i = 0; i < kBlobTrialPause / 2; ++i)
         {

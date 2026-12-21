@@ -318,7 +318,7 @@ Gc::BlobDeleteWave::BlobDeleteWave(
     queue.push_back(Batch{.rows = std::move(all_rows), .max_keys = limit});
 
     std::lock_guard lock(blob_chunk_mutex);
-    blob_chunk_size.startWave(limit, workers, entries.size());
+    blob_chunk_size.configureForWave(limit, workers, entries.size());
 }
 
 Gc::BlobDeleteWave::~BlobDeleteWave()
