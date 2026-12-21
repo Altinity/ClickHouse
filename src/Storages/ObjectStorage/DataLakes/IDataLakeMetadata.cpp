@@ -115,13 +115,12 @@ DataFileMetaInfo::DataFileMetaInfo(
     /// Names are resolved via the table schema so that the resulting `columns_info`
     /// map is keyed by the current column names that callers know about.
     auto table_name_and_types = schema_processor.tryGetFieldsCharacteristics(table_schema_id, column_ids);
-    std::unordered_map<Int32, std::string> name_by_index;
+    std::unordered_map<Int32, NameAndTypePair> table_column_by_index;
     for (const auto & name_and_type : table_name_and_types)
     {
-        const auto name = name_and_type.getNameInStorage();
-        auto index = schema_processor.tryGetColumnIDByName(table_schema_id, name);
+        auto index = schema_processor.tryGetColumnIDByName(table_schema_id, name_and_type.getNameInStorage());
         if (index.has_value())
-            name_by_index[index.value()] = name;
+            table_column_by_index[index.value()] = name_and_type;
     }
 
     /// Types come from the file's schema because `value_bounds_` are encoded with
@@ -137,8 +136,8 @@ DataFileMetaInfo::DataFileMetaInfo(
 
     for (const auto & column : columns_info_)
     {
-        auto i_name = name_by_index.find(column.first);
-        if (i_name == name_by_index.end())
+        auto i_table_column = table_column_by_index.find(column.first);
+        if (i_table_column == table_column_by_index.end())
             continue;
 
         std::optional<DB::Range> hyperrectangle;
@@ -146,7 +145,10 @@ DataFileMetaInfo::DataFileMetaInfo(
         auto i_bounds = value_bounds_.find(column.first);
         auto i_type = type_by_index.find(column.first);
         /// Bounds use the Iceberg encoding of the field, which an annotated type does not necessarily share.
+        /// The read fills a constant column with the bound as is, so it is used only when the table type
+        /// is the file type. Otherwise the file is read and goes through the schema transformation.
         if (i_bounds != value_bounds_.end() && i_type != type_by_index.end()
+            && i_type->second->equals(*i_table_column->second.type)
             && !schema_processor.hasClickHouseTypeAnnotation(file_schema_id, column.first))
         {
             const auto & type = i_type->second;
@@ -165,7 +167,7 @@ DataFileMetaInfo::DataFileMetaInfo(
             }
         }
 
-        columns_info[i_name->second] = {column.second.rows_count, column.second.nulls_count, hyperrectangle};
+        columns_info[i_table_column->second.getNameInStorage()] = {column.second.rows_count, column.second.nulls_count, hyperrectangle};
     }
 
     /// Missing metrics do not mean the column is absent from the file. Record every column of the
