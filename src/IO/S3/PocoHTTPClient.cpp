@@ -730,12 +730,13 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// headers. This isolates request latency (network RTT + server/backend first-byte
             /// time) from the connect and body-transfer phases, and is fed back per resolved
             /// address to drive latency-aware host selection when it is enabled. Only successful
-            /// (`2xx`) `GET` and `HEAD` responses are fed back: for a request with a body the wait
-            /// also covers the server-side processing of the upload (for example
+            /// (`2xx`) `GET` and `HEAD` responses are fed back as latency samples: for a request with
+            /// a body the wait also covers the server-side processing of the upload (for example
             /// `CompleteMultipartUpload`), and error or fast-fail responses (`4xx`/`5xx`, such as
             /// edge throttling, `404` existence probes, or unhealthy front-ends returning `500`/
             /// `503` without consulting storage) complete much faster than real storage reads and
             /// would otherwise create positive feedback towards failing or misbehaving addresses.
+            /// `5xx` and `429` responses are instead fed back as a penalty (see below).
             Stopwatch first_byte_watch;
             auto & response_body_stream = session->receiveResponse(poco_response);
             const UInt64 first_byte_us = first_byte_watch.elapsedMicroseconds();
@@ -748,7 +749,13 @@ void PocoHTTPClient::makeRequestInternalImpl(
             const bool is_read_request = request.GetMethod() == Aws::Http::HttpMethod::HTTP_GET
                 || request.GetMethod() == Aws::Http::HttpMethod::HTTP_HEAD;
             const bool is_success_status = status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX;
-            if (is_read_request && is_success_status && HostResolver::latencyAwareSelectionEnabled())
+            /// A `5xx` or `429` response (for example `503 SlowDown`) comes from an unhealthy or
+            /// throttling front-end. It is not a latency sample, but it must count against the
+            /// address: otherwise its EWMA stays frozen at the value from before it started failing,
+            /// it stays ranked first, and the retry goes back to the same front-end.
+            const bool is_server_error_status = status_code >= Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR
+                || status_code == Poco::Net::HTTPResponse::HTTP_TOO_MANY_REQUESTS;
+            if (((is_read_request && is_success_status) || is_server_error_status) && HostResolver::latencyAwareSelectionEnabled())
             {
                 /// Requests that go through a proxy are not measured, but they need no separate check:
                 /// a connection to the proxy keeps `_resolved_host` empty (the proxy resolves the
@@ -767,7 +774,12 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     /// dropped (`SYSTEM DROP DNS CACHE`) and DNS is transiently failing, creating
                     /// a resolver here would run DNS and throw.
                     if (auto resolver = HostResolversPool::instance().tryGetResolver(target_uri.getHost()))
-                        resolver->reportLatency(resolved_ip, first_byte_us);
+                    {
+                        if (is_server_error_status)
+                            resolver->reportErrorResponse(resolved_ip);
+                        else
+                            resolver->reportLatency(resolved_ip, first_byte_us);
+                    }
                 }
             }
 

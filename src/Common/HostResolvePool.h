@@ -10,6 +10,7 @@
 
 #include <Poco/Net/IPAddress.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -138,6 +139,15 @@ public:
     /// taken), but it is not declared `noexcept`: the lock and `Poco::Net::IPAddress` comparisons
     /// are not guaranteed not to throw. Callers let such an exception propagate.
     void reportLatency(const Poco::Net::IPAddress & address, UInt64 microseconds);
+
+    /// Report that a front-end answered with a server error or a throttling response (`5xx`,
+    /// `429`). Such responses are fast because they do not reach storage, so they must not feed
+    /// `reportLatency`, but ignoring them would freeze the address's EWMA at the value it had when
+    /// it started failing and keep it ranked first. Instead the address gets a penalty sample:
+    /// its EWMA becomes `max(2 * ewma, median)`, capped at 4 times the median across measured
+    /// addresses, so it drops in the ranking and still recovers through later successful samples.
+    /// No-op when the address is unknown or has no measurement yet (there is nothing to penalize).
+    void reportErrorResponse(const Poco::Net::IPAddress & address);
 
     /// Consistent point-in-time snapshot of per-address latency EWMAs, captured under a single
     /// `mutex` acquisition before `EndpointConnectionPool` takes its own lock. Keeps the resolver
@@ -280,6 +290,19 @@ protected:
             return was_failed;
         }
 
+        /// Penalty sample for a server error or throttling response, see `reportErrorResponse`.
+        void penalizeLatency(double median_ms)
+        {
+            if (latency_ms_ewma <= 0)
+                return;
+
+            double penalized = std::max(2 * latency_ms_ewma, median_ms);
+            if (median_ms > 0)
+                penalized = std::min(penalized, MAX_PENALTY_MEDIAN_FACTOR * median_ms);
+            /// Never lower the EWMA, even if it is already above the cap.
+            latency_ms_ewma = std::max(latency_ms_ewma, penalized);
+        }
+
         void setLatency(UInt64 microseconds)
         {
             if (microseconds == 0)
@@ -293,6 +316,10 @@ protected:
             latency_ms_ewma = latency_ms_ewma > 0 ? alpha * ms + (1 - alpha) * latency_ms_ewma : ms;
         }
     };
+
+    /// An error penalty never pushes an EWMA above this multiple of the median, so a long failure
+    /// streak cannot make the recovery take unboundedly many successful samples.
+    static constexpr double MAX_PENALTY_MEDIAN_FACTOR = 4.0;
 
     using Records = std::vector<Record>;
 
@@ -321,6 +348,9 @@ protected:
     /// Scratch buffer pre-reserved to `records.size()` during `updateImpl` so `updateWeightsImpl`
     /// never heap-allocates or throws under `mutex`.
     std::vector<double> measured_latencies_scratch TSA_GUARDED_BY(mutex);
+    /// Median EWMA across measured addresses as of the last `updateWeightsImpl` (0 if none).
+    /// Used as the floor of the penalty sample in `reportErrorResponse`.
+    double last_median_latency_ms TSA_GUARDED_BY(mutex) = 0;
     /// Set by `reportLatency` instead of recomputing weights on every sample; cleared whenever
     /// `updateWeightsImpl` runs (lazily in `selectBest`, or eagerly on `update`/`setFail`/`setSuccess`).
     bool weights_dirty TSA_GUARDED_BY(mutex) = false;

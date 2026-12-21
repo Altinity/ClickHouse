@@ -887,6 +887,85 @@ TEST_F(ResolvePoolTest, LatencyEwma)
     ASSERT_EQ(reported_before + 3, DB::CurrentThread::getProfileEvents()[ProfileEvents::AddressesLatencyReported]);
 }
 
+TEST_F(ResolvePoolTest, ErrorResponsePenalizesLatency)
+{
+    LatencyAwareSelectionScope scope(true);
+    auto resolver = make_resolver();
+    resolver->resolve(); /// populate the records
+
+    const Poco::Net::IPAddress failing("127.0.0.1");
+    const Poco::Net::IPAddress mid("127.0.0.2");
+    const Poco::Net::IPAddress slow("127.0.0.3");
+    const Poco::Net::IPAddress unknown("127.0.0.9");
+
+    /// Nothing to penalize without a measurement, and an unknown address is ignored.
+    resolver->reportErrorResponse(failing);
+    resolver->reportErrorResponse(unknown);
+    ASSERT_EQ(0.0, resolver->getLatencySnapshot().lookupLatencyMs(failing));
+    ASSERT_EQ(0.0, resolver->getLatencySnapshot().lookupLatencyMs(unknown));
+
+    resolver->reportLatency(failing, 1000);  /// 1 ms
+    resolver->reportLatency(mid, 10000);     /// 10 ms
+    resolver->reportLatency(slow, 20000);    /// 20 ms
+    resolver->resolve(); /// recompute the weights, which refreshes the cached median (10 ms)
+
+    /// The fast address that starts failing: `max(2 * 1, median 10)` = 10 ms, so it no longer ranks first.
+    resolver->reportErrorResponse(failing);
+    ASSERT_DOUBLE_EQ(10.0, resolver->getLatencySnapshot().lookupLatencyMs(failing));
+    ASSERT_DOUBLE_EQ(10.0, resolver->getLatencySnapshot().min_non_failed_ms);
+
+    /// Repeated failures keep growing the EWMA, but it is capped at 4 times the median.
+    for (size_t i = 0; i < 10; ++i)
+    {
+        resolver->reportErrorResponse(failing);
+        resolver->resolve();
+    }
+    const double capped = resolver->getLatencySnapshot().lookupLatencyMs(failing);
+    ASSERT_GT(capped, 10.0);
+    ASSERT_LE(capped, 4 * 20.0);
+
+    /// An address that is already above the cap is never lowered by a penalty.
+    resolver->reportLatency(slow, 1'000'000); /// 1000 ms
+    const double slow_before = resolver->getLatencySnapshot().lookupLatencyMs(slow);
+    resolver->reportErrorResponse(slow);
+    ASSERT_GE(resolver->getLatencySnapshot().lookupLatencyMs(slow), slow_before);
+
+    /// The address recovers through successful samples.
+    for (size_t i = 0; i < 50; ++i)
+        resolver->reportLatency(failing, 1000);
+    ASSERT_LT(resolver->getLatencySnapshot().lookupLatencyMs(failing), 2.0);
+}
+
+TEST_F(ResolvePoolTest, FailingAddressLosesNewConnectionsToHealthyOnes)
+{
+    LatencyAwareSelectionScope scope(true);
+    auto resolver = make_resolver(100000);
+    resolver->resolve(); /// populate the records
+
+    const Poco::Net::IPAddress failing("127.0.0.1");
+    resolver->reportLatency(failing, 1000);
+    resolver->reportLatency(Poco::Net::IPAddress("127.0.0.2"), 10000);
+    resolver->reportLatency(Poco::Net::IPAddress("127.0.0.3"), 10000);
+
+    /// The failing front-end answers with fast `5xx`: no latency samples, only penalties.
+    for (size_t i = 0; i < 5; ++i)
+    {
+        resolver->reportErrorResponse(failing);
+        resolver->resolve();
+    }
+
+    std::map<String, size_t> results;
+    for (size_t i = 0; i < 10000; ++i)
+    {
+        auto entry = resolver->resolve();
+        ++results[*entry];
+    }
+
+    /// Without the penalty the failing address keeps its 1 ms EWMA and gets about 16 times the
+    /// weight of each healthy one.
+    ASSERT_LT(results["127.0.0.1"], results["127.0.0.2"] + results["127.0.0.3"]);
+}
+
 TEST_F(ResolvePoolTest, LatencyAwareSelectionPrefersFastAddress)
 {
     LatencyAwareSelectionScope scope(true);

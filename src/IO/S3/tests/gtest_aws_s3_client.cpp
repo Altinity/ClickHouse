@@ -2231,6 +2231,80 @@ TEST(IOTestAwsS3Client, LatencyAwareSelectionIgnoresNon2xxReadResponses)
     EXPECT_LT(mock_resolver->getLatencySnapshot().lookupLatencyMs(server_ip), ewma_seeded);
 }
 
+/// Regression test: under `http_latency_aware_host_selection`, a `5xx` or `429` response must not
+/// leave the EWMA of the address frozen at its pre-failure value (which keeps it ranked first and
+/// sends the retry back to the same front-end), but a `4xx` response such as `404` must not count
+/// against the address.
+TEST(IOTestAwsS3Client, LatencyAwareSelectionPenalizesServerErrorResponses)
+{
+    DB::HostResolver::setLatencyAwareSelection(true);
+    SCOPE_EXIT({
+        DB::HostResolver::setLatencyAwareSelection(false);
+        DB::HostResolversPool::instance().dropCache();
+        DB::HTTPConnectionPools::instance().dropCache();
+    });
+
+    const std::vector<ScriptedResponse> script{
+        {Poco::Net::HTTPResponse::HTTP_OK, {}},
+        {Poco::Net::HTTPResponse::HTTP_NOT_FOUND, {}},
+        {Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE, {}},
+        {Poco::Net::HTTPResponse::HTTP_TOO_MANY_REQUESTS, {}},
+        {Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR, {}},
+    };
+    ScriptedResponseServer server(script);
+
+    const Poco::URI server_uri(server.getUrl());
+    const String test_host = "latency-penalty-status-test.invalid";
+    const Poco::Net::IPAddress server_ip("127.0.0.1");
+
+    struct ResolveMock : public DB::HostResolver
+    {
+        using ResolveFunction = DB::HostResolver::ResolveFunction;
+        ResolveMock(String h, Poco::Timespan history_, ResolveFunction f)
+            : DB::HostResolver(std::move(f), std::move(h), history_)
+        {}
+    };
+
+    auto mock_resolver = std::make_shared<ResolveMock>(
+        test_host,
+        Poco::Timespan(60 * 1000 * 1000),
+        [server_ip](const String &) -> std::vector<Poco::Net::IPAddress> { return {server_ip}; });
+    DB::HostResolversPool::instance().injectResolverForTest(test_host, mock_resolver);
+
+    const std::string endpoint = "http://" + test_host + ":" + std::to_string(server_uri.getPort());
+    auto client = makeRecordingClient(endpoint, /*max_retries=*/0, /*max_redirects=*/0, /*http_client=*/"");
+
+    auto sendHead = [&]
+    {
+        DB::S3::HeadObjectRequest req;
+        req.SetBucket("bucket");
+        req.SetKey("key");
+        return client->HeadObject(req);
+    };
+
+    auto ewma = [&] { return mock_resolver->getLatencySnapshot().lookupLatencyMs(server_ip); };
+
+    EXPECT_TRUE(sendHead().IsSuccess());
+    const double after_ok = ewma();
+    ASSERT_GT(after_ok, 0.0);
+
+    /// `404` is a normal answer for an existence probe: no effect on the EWMA.
+    EXPECT_FALSE(sendHead().IsSuccess());
+    EXPECT_EQ(after_ok, ewma());
+
+    /// `503` at least doubles the EWMA, `429` and `500` never lower it (the penalty is capped).
+    EXPECT_FALSE(sendHead().IsSuccess());
+    const double after_503 = ewma();
+    EXPECT_GE(after_503, 2 * after_ok);
+
+    EXPECT_FALSE(sendHead().IsSuccess());
+    const double after_429 = ewma();
+    EXPECT_GT(after_429, after_503);
+
+    EXPECT_FALSE(sendHead().IsSuccess());
+    EXPECT_GE(ewma(), after_429);
+}
+
 /// Regression test: with a proxy configured, a request that matches `no_proxy` connects to the
 /// resolved target address directly, so it must feed `HostResolver::reportLatency` like any other
 /// request. A request that really goes through the proxy must not (the proxy, not the target

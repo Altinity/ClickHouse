@@ -219,6 +219,22 @@ void HostResolver::reportLatency(const Poco::Net::IPAddress & address, UInt64 mi
         weights_dirty = true;
 }
 
+void HostResolver::reportErrorResponse(const Poco::Net::IPAddress & address)
+{
+    std::lock_guard lock(mutex);
+
+    auto it = find(address);
+    if (it == records.end() || it->latency_ms_ewma <= 0)
+        return;
+
+    it->penalizeLatency(last_median_latency_ms);
+    ProfileEvents::increment(ProfileEvents::AddressesLatencyReported);
+
+    /// Same lazy recomputation as in `reportLatency`.
+    if (latency_aware_selection.load(std::memory_order_relaxed))
+        weights_dirty = true;
+}
+
 HostResolver::LatencySnapshot::AddressKey HostResolver::LatencySnapshot::AddressKey::from(const Poco::Net::IPAddress & address)
 {
     AddressKey key;
@@ -517,6 +533,7 @@ void HostResolver::updateWeightsImpl()
             std::nth_element(measured_latencies_scratch.begin(), mid, measured_latencies_scratch.end());
             median_latency_ms = *mid;
         }
+        last_median_latency_ms = median_latency_ms;
     }
 
     size_t total_weight_next = 0;
