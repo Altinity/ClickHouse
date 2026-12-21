@@ -152,6 +152,8 @@ private:
 
     /// Whether readAheadColumnData starts ColumnData prefetches of schedulable row groups ahead of their decoding.
     bool column_data_read_ahead = false;
+    /// Share of the ColumnData stage's memory budget that read-ahead may fill (input_format_parquet_prefetch_memory_fraction).
+    double column_data_read_ahead_memory_fraction = 1;
     /// Held shared by ColumnData admission rounds and exclusively by readAheadColumnData, which never overlaps them.
     SharedMutex column_data_prefetch_mutex;
     /// Row groups whose current ColumnData prefetches were started by read-ahead and whose decoding
