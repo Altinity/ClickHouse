@@ -814,12 +814,12 @@ Gc::IoJobsResult Gc::runRedeleteIoJobs(
 }
 
 void Gc::addWaveStatsToRound(
-    RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_sent, size_t failed_requests,
+    RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_assigned, size_t failed_requests,
     const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const
 {
     ctx.delete_blob_wave_microseconds += elapsed_us;
 
-    ctx.delete_chunks += chunks_sent;
+    ctx.delete_chunks += chunks_assigned;
     ctx.delete_jobs_scheduled += jobs.scheduled;
     ctx.delete_attempt_stats.attempts_no_response += attempt_stats.attempts_no_response;
     ctx.delete_attempt_stats.keys_resent += attempt_stats.keys_resent;
@@ -847,10 +847,10 @@ void Gc::redeleteBlobs(
     {
         const uint64_t wave_started_us = mono_us_fn();
         const IoJobsResult jobs = runRedeleteIoJobs(
-            pool, wave.workerCount(), op, is_attempt_allowed_by_wave, [&wave](CasOperation & job_op) { wave.runWorker(job_op); });
+            pool, wave.workerCount(), op, is_attempt_allowed_by_wave, [&wave](CasOperation & job_op) { wave.runWorkerLoop(job_op); });
         const uint64_t wave_ended_us = mono_us_fn();
         const uint64_t elapsed_us = wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
-        addWaveStatsToRound(ctx, elapsed_us, wave.chunksTaken(), wave.failedRequestCount(), jobs, wave.attemptStats());
+        addWaveStatsToRound(ctx, elapsed_us, wave.chunksAssigned(), wave.failedRequestCount(), jobs, wave.attemptStats());
         result = wave.buildWaveResult(jobs, ctx.delete_chunk_job_schedule_failures, ctx.report.body_delete_failed);
     }
     catch (...)

@@ -93,10 +93,10 @@ public:
     /// Cancels a trial round that is still running.
     void endWave() { endRound(); }
 
-    /// Takes the next request when `available` keys can go into one request, a worker's even share of the wave is
-    /// `share` keys and `keys_left` keys wait in the queue. Starts a trial round when one is due. Every chunk taken must
-    /// end in exactly one of the calls below.
-    Chunk take(size_t available, size_t share, size_t keys_left);
+    /// Bound the next request by `max_keys_from_batch` and `max_keys_per_assignment` for this assignment.
+    /// Use `queued_keys` across all batches to decide whether to start a trial round.
+    /// Every chunk taken must end in exactly one of the calls below.
+    Chunk take(size_t max_keys_from_batch, size_t max_keys_per_assignment, size_t queued_keys);
 
     /// The store answered every key after `elapsed`. Over half of `attempt_timeout_ms` is a bad answer.
     void onAnswered(const Chunk & chunk, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);

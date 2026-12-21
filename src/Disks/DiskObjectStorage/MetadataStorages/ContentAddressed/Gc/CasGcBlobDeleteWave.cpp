@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -148,6 +149,44 @@ struct BlobDeleteWave::ChunkRequestResult
     uint64_t elapsed_us = 0;
 };
 
+/// The worker owns exceptional cleanup. Moving a chunk or destroying the moved-from object cannot release a slot.
+struct BlobDeleteWave::InFlightDeleteChunk
+{
+    InFlightDeleteChunk(BlobChunkSize & controller_, const Batch & batch, size_t max_keys_per_assignment, size_t total_queued_keys);
+    InFlightDeleteChunk(InFlightDeleteChunk &&) noexcept = default;
+
+    void onAnswered(uint64_t elapsed_us, uint64_t request_attempt_timeout_ms)
+    {
+        controller.onAnswered(plan, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), request_attempt_timeout_ms);
+        controller_slot_released = true;
+    }
+
+    void onPartlyAnswered()
+    {
+        controller.onPartlyAnswered(plan);
+        controller_slot_released = true;
+    }
+
+    size_t onFailed()
+    {
+        const size_t max_keys = controller.onFailed(plan);
+        controller_slot_released = true;
+        return max_keys;
+    }
+
+    void onAbandoned()
+    {
+        controller.onAbandoned(plan);
+        controller_slot_released = true;
+    }
+
+    BlobChunkSize & controller;
+    BlobChunkSize::Chunk plan;
+    std::vector<size_t> rows;
+    bool controller_slot_released = false;
+    bool settled = false;
+};
+
 size_t BlobDeleteWave::failedRequestCount() const
 {
     return failed_chunks.size();
@@ -217,30 +256,42 @@ std::optional<BlobDeleteWave::InFlightDeleteChunk> BlobDeleteWave::waitAndTakeCh
             blob_delete_worker_hook(Gc::BlobDeleteWorkerPoint::ExitWorker, in_flight);
         return std::nullopt;
     }
+
+    return takeNextChunk();
+}
+
+BlobDeleteWave::InFlightDeleteChunk BlobDeleteWave::takeNextChunk()
+{
     Batch & batch = pending_delete_batches.front();
-    /// Each pass of `workers` takes splits the keys left evenly, so a small wave keeps every worker busy
-    /// for one round trip instead of a few workers for several.
-    const size_t takes_left_in_pass = workers - takes % workers;
-    const size_t share = (queued_keys + takes_left_in_pass - 1) / takes_left_in_pass;
-    const size_t available = std::min(batch.max_keys, batch.rows.size() - batch.next);
-    /// Allocated before `take`: a trial or recovery slot it hands out is freed only by the end of the request.
-    InFlightDeleteChunk chunk(blob_chunk_size);
-    chunk.rows.reserve(available);
-    chunk.plan = blob_chunk_size.take(available, share, queued_keys);
-    const auto first = batch.rows.begin() + static_cast<std::ptrdiff_t>(batch.next);
-    chunk.rows.assign(first, first + static_cast<std::ptrdiff_t>(chunk.plan.keys));
+    /// A pass spans `workers` consecutive chunk assignments. Split the remaining keys evenly across
+    /// the rest of the pass so a small wave can keep all workers busy.
+    const size_t assignments_left_in_pass = workers - chunks_assigned % workers;
+    const size_t max_keys_per_assignment = (queued_keys + assignments_left_in_pass - 1) / assignments_left_in_pass;
+
+    InFlightDeleteChunk chunk(blob_chunk_size, batch, max_keys_per_assignment, queued_keys);
     batch.next += chunk.plan.keys;
     queued_keys -= chunk.plan.keys;
-    ++takes;
+    ++chunks_assigned;
     if (batch.resend)
         attempt_stats.keys_resent += chunk.plan.keys;
     if (batch.next == batch.rows.size())
         pending_delete_batches.pop_front();
     ++in_flight;
-    ++chunks_sent;
     if (blob_chunk_hook)
         blob_chunk_hook(chunk.plan, false);
     return chunk;
+}
+
+BlobDeleteWave::InFlightDeleteChunk::InFlightDeleteChunk(
+    BlobChunkSize & controller_, const Batch & batch, const size_t max_keys_per_assignment, const size_t total_queued_keys)
+    : controller(controller_)
+{
+    const size_t max_keys_from_batch = std::min(batch.max_keys, batch.rows.size() - batch.next);
+    /// Reserve before `take` can claim a trial or recovery slot. The worker installs its cleanup guard after construction.
+    rows.reserve(max_keys_from_batch);
+    plan = controller.take(max_keys_from_batch, max_keys_per_assignment, total_queued_keys);
+    const auto first = batch.rows.begin() + static_cast<std::ptrdiff_t>(batch.next);
+    rows.assign(first, first + static_cast<std::ptrdiff_t>(plan.keys));
 }
 
 BlobDeleteWave::ChunkRequestResult BlobDeleteWave::send(const InFlightDeleteChunk & chunk, CasOperation & job_op)
@@ -278,7 +329,7 @@ BlobDeleteWave::ChunkRequestResult BlobDeleteWave::send(const InFlightDeleteChun
     return result;
 }
 
-void BlobDeleteWave::runWorker(CasOperation & job_op)
+void BlobDeleteWave::runWorkerLoop(CasOperation & job_op)
 {
     while (auto chunk = waitAndTakeChunk())
     {

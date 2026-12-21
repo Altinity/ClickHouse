@@ -1110,7 +1110,7 @@ private:
                                    const std::function<void(CasOperation &)> & job);
 
     void addWaveStatsToRound(
-        RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_sent, size_t failed_requests,
+        RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_assigned, size_t failed_requests,
         const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const;
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);

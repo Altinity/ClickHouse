@@ -66,10 +66,10 @@ void BlobChunkSize::endRound()
     regular_answered = 0;
 }
 
-BlobChunkSize::Chunk BlobChunkSize::take(const size_t available, const size_t share, const size_t keys_left)
+BlobChunkSize::Chunk BlobChunkSize::take(const size_t max_keys_from_batch, const size_t max_keys_per_assignment, const size_t queued_keys)
 {
-    startRoundIfDue(keys_left);
-    const size_t fits = std::min(available, std::max<size_t>(share, 1));
+    startRoundIfDue(queued_keys);
+    const size_t fits = std::min(max_keys_from_batch, std::max<size_t>(max_keys_per_assignment, 1));
     /// The tried size with fewer requests taken goes first, the larger one on a tie.
     Arm * arm = nullptr;
     Kind arm_kind = Kind::Regular;
