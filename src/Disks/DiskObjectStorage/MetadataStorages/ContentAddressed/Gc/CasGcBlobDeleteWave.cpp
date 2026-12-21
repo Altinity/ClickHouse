@@ -259,7 +259,7 @@ private:
     const size_t limit;
     const uint64_t attempt_timeout_ms;
     const size_t workers;
-    BlobChunkSize & blob_chunk_size;
+    BlobChunkSize & blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
     std::mutex & blob_chunk_mutex;
     const LoggerPtr & logger;
     const std::function<uint64_t()> & mono_us_fn;
