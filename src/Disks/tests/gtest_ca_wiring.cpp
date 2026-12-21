@@ -1649,11 +1649,8 @@ TEST(CASWiringInFlight, StagedFilesVisibleBeforeCommit)
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin", "proj-bytes");
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/uuid.txt", "u-9");
 
-    /// B188 precommit-first: content blobs are PENDING (staged locally, not yet uploaded). So
-    /// tryGetInFlightStorageObjects returns {} — the pool object does not exist yet. The caller
-    /// (DataPartStorageOnDiskFull::prepareRead) falls back to tryGetInFlightFileSize to get the size
-    /// and then serves the content via tryReadFileInFlight (local temp file). File sizes and directory
-    /// overlay still work because they are driven by the staged tree entry, not the pool.
+    /// `data.bin` cannot be stored inline. Until upload it has no storage object, but the
+    /// transaction can already report its size and read its bytes from local staging.
     auto objects = tx->tryGetInFlightStorageObjects("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin");
     EXPECT_FALSE(objects.has_value());
     EXPECT_EQ(tx->tryGetInFlightFileSize("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin"), std::optional<uint64_t>(10));

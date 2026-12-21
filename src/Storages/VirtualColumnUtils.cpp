@@ -133,7 +133,7 @@ void buildSetsForDAGExcludingGlobalIn(const ActionsDAG & dag, const ContextPtr &
             if (column_set)
             {
                 auto future_set = column_set->getData();
-                if (!future_set->get())
+                if (future_set && !future_set->get())
                 {
                     if (auto * set_from_subquery = typeid_cast<FutureSetFromSubquery *>(future_set.get()))
                     {

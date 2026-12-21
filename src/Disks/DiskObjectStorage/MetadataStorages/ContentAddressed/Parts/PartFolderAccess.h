@@ -360,8 +360,11 @@ public:
     /// emits the repoint audit signals and invalidates the cached view. Returns the exact `CommitOutcome`;
     /// `created` is false on both paths, and on the no-op path `manifest_ref` names the manifest already
     /// committed, unchanged.
+    /// `protecting_precommit` must be passed whenever `entries` name blobs this call did not upload itself
+    /// (they are kept alive only by that precommit). If it is no longer live at promote time, the repoint is
+    /// refused with write-retry-later and the rewrite must restart.
     CommitOutcome repointRef(const PartRefKey & key, std::vector<Cas::ManifestEntry> entries, Cas::ProvenanceOp op,
-                             const Cas::ManifestRef & expected);
+                             const Cas::ManifestRef & expected, std::optional<Cas::ManifestRef> protecting_precommit = std::nullopt);
     /// Drops a committed ref and invalidates its retained view after the drop succeeds.
     void dropRef(const PartRefKey & key);
     /// Idempotent removal: absent ref is success; a drop racing between resolve and the shard

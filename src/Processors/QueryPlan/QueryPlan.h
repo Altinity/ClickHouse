@@ -129,7 +129,12 @@ public:
     /// complete values is an error, because a `SubqueryPlan` record would make every task re-run
     /// the subquery.
     void serializeForDistributedTask(WriteBuffer & out, size_t max_supported_version, const SizeLimits & sets_transfer_limits) const;
-    static QueryPlanAndSets deserialize(ReadBuffer & in, const ContextPtr & context, size_t max_type_complexity, bool skip_data = false);
+    static QueryPlanAndSets deserialize(
+        ReadBuffer & in,
+        const ContextPtr & context,
+        size_t max_type_complexity,
+        bool skip_data = false,
+        bool from_untrusted_client = false);
     static QueryPlan makeSets(QueryPlanAndSets plan_and_sets, const ContextPtr & context);
 
     /// Serializes the query plan and store the result
@@ -234,6 +239,8 @@ private:
         /// Query-plan serialization version of the stream, set on deserialize from the leading version field.
         UInt64 version = 0;
         bool skip_data = false;
+        /// True when deserializing a QueryPlan packet received from a client over TCP.
+        bool from_untrusted_client = false;
         /// See `serializeForDistributedTask`.
         bool sets_must_be_ready = false;
         SizeLimits sets_transfer_limits = {};
