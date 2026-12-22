@@ -4690,6 +4690,7 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
             if (point != fault_point)
                 return;
             ++fault_hits;
+            EXPECT_EQ(std::this_thread::get_id(), round_thread);
             EXPECT_EQ(inline_chunks_ended.load(), 1u);
             EXPECT_EQ(pooled_chunks_ended.load(), 1u);
             throw DB::Exception(bookkeeping_error, "injected wave bookkeeping");
@@ -4712,7 +4713,10 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
         EXPECT_EQ(progress.deleted, chunk_size);
         EXPECT_EQ(apply_calls, 0u);
         ASSERT_EQ(rows->rows.size(), 1u);
-        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == Gc::BlobDeleteWaveFaultPoint::FinishWave ? 2u : 0u);
+        /// Both requests reached the backend. Only `CollectJobResults` fails before `addWaveStatsToRound` counts the two chunks.
+        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == Gc::BlobDeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
+        /// All three faults precede the count of entries without a delete outcome.
+        EXPECT_EQ(progress.body_delete_failed, 0u);
         const auto after = read_state();
         EXPECT_EQ(after.round, before.round);
         EXPECT_EQ(after.snap_generation, before.snap_generation);
@@ -4730,6 +4734,12 @@ TEST(CASGCRedeleteConcurrency, RunnerResultFailurePreservesErrorPrecedence)
 TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
 {
     checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::FinishWave);
+}
+
+/// The detached failure list is destroyed during unwinding. The coordinator must still have the ranked request error.
+TEST(CASGCRedeleteConcurrency, ResultTransferFailurePreservesErrorPrecedence)
+{
+    checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
 }
 
 TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)

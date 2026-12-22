@@ -41,10 +41,10 @@ public:
     void runWorkerLoop(CasOperation & job_op);
 
     /// Read by the round thread after join, including the runner's exceptional exit.
-    std::exception_ptr rankedRequestError() const noexcept { return request_failures.ranked_error; }
+    std::exception_ptr rankedRequestError() const noexcept;
     uint64_t chunksAssigned() const;
     size_t failedRequestCount() const;
-    const ConditionalDeleteAttemptStats & attemptStats() const { return attempt_stats; }
+    ConditionalDeleteAttemptStats attemptStats() const;
 
     /// Consume the outcomes once after join and statistics collection. Do not retry if this throws.
     /// The caller can still read `rankedRequestError` while handling the exception.
@@ -162,15 +162,15 @@ private:
         size_t first_blob_entry_position, const std::vector<size_t> & unanswered_blob_entry_positions, const std::exception_ptr & error)
         TSA_REQUIRES(blob_chunk_mutex);
 
-    void logFailedChunks(uint64_t failed_chunk_entries) const;
+    void logFailedChunks(const std::vector<FailedChunk> & failed_chunks, uint64_t failed_chunk_entries) const;
     void collectWorkerErrors(const Gc::IoJobsResult & jobs, std::vector<std::exception_ptr> & errors) const;
     void recordSchedulingFailure(
         const Gc::IoJobsResult & jobs,
         uint64_t pending_blob_entries,
         uint64_t & schedule_failures,
         std::vector<std::exception_ptr> & errors) const;
-    void logPendingBlobEntries(uint64_t pending_blob_entries) const;
-    std::exception_ptr selectWaveError(const std::vector<std::exception_ptr> & errors) const;
+    void logPendingBlobEntries(const std::vector<BlobEntryState> & entry_states, uint64_t pending_blob_entries) const;
+    static std::exception_ptr selectWaveError(const std::vector<std::exception_ptr> & errors, const std::exception_ptr & ranked_error);
 
     const std::vector<BodyDelete> & entries;
     const Layout & layout;
@@ -185,13 +185,13 @@ private:
     std::condition_variable queue_changed;
     DeleteQueueState delete_queue TSA_GUARDED_BY(blob_chunk_mutex);
 
-    /// Workers record answers and failures under `blob_chunk_mutex`. The round thread reads them after join.
     const DeleteAnswerCounters answer_counters;
-    std::vector<BlobEntryState> blob_entry_states;
-    std::vector<std::optional<Removal>> outcomes_by_blob_entry;
-    ConditionalDeleteAttemptStats attempt_stats;
-    RequestFailures request_failures;
-    WaveDiagnostics diagnostics;
+    /// After join the round thread takes these values under the lock and processes them after unlocking.
+    std::vector<BlobEntryState> blob_entry_states TSA_GUARDED_BY(blob_chunk_mutex);
+    std::vector<std::optional<Removal>> outcomes_by_blob_entry TSA_GUARDED_BY(blob_chunk_mutex);
+    ConditionalDeleteAttemptStats attempt_stats TSA_GUARDED_BY(blob_chunk_mutex);
+    RequestFailures request_failures TSA_GUARDED_BY(blob_chunk_mutex);
+    WaveDiagnostics diagnostics TSA_GUARDED_BY(blob_chunk_mutex);
 
     const LoggerPtr & logger;
     const std::function<uint64_t()> & mono_us_fn;

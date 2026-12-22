@@ -791,9 +791,11 @@ public:
     {
         CollectJobResults,
         FinishWave,
+        AfterResultStateTransfer,
     };
 
-    /// Test hook on the round thread, after the delete workers join. It may throw at either bookkeeping boundary.
+    /// The round thread may inject a failure after join, before or after transferring the result state.
+    /// All three sites run outside the queue lock.
     void setBlobDeleteWaveFaultHookForTest(std::function<void(BlobDeleteWaveFaultPoint)> hook)
     {
         blob_delete_wave_fault_hook = std::move(hook);
