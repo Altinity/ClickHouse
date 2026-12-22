@@ -1,5 +1,5 @@
 ---
-description: 'CAS status and limits: what CAS does not support and its known limits: refused configurations, statements that behave differently on a CAS disk, and operational hazards, each with what you see and what to do.'
+description: 'CAS status and limits: what CAS does not support and its known limits: refused configurations, statements that behave differently on a CAS disk, and the hazards to read about before production.'
 sidebar_label: 'Status and limits'
 sidebar_position: 9
 slug: /antalya/cas/roadmap
@@ -51,17 +51,14 @@ A pool written by 26.6 must be converted before a newer server uses it: follow [
 
 ## Operational hazards {#hazards}
 
-Each hazard has one page that holds the procedure.
+Read these before production:
 
-| Hazard | What you see | Where to read |
-|---|---|---|
-| A wrong prefix | A writable disk pointed at an empty prefix creates a new pool, so tables look empty | Check the prefix before the first start. See [bucket requirements](/antalya/cas/bucket-requirements#must-not) |
-| Object store outage | After the mount lease lapses, an `INSERT`, a mutation wait or a replica fetch fails with `NETWORK_ERROR`: `mount lease not held; backing may be temporarily unreachable`. Replicas can differ in `count()` until they converge | [Writes are paused](/antalya/cas/operations/health#writes-paused) |
-| A store that loses or damages objects | All replicas share one copy of the data, so another replica does not help. `CAS` cannot repair the loss | [How reliable the store must be](/antalya/cas/bucket-requirements#store-reliability) |
-| A restart during a store outage | A server whose `CAS` disk cannot open its pool does not start. Its tables on local disks are not available either | [Bad state D](/antalya/cas/operations/health#store-throttling) |
-| A failed `ALTER` on a plain `MergeTree` table | The statement returned an error and can still take effect after a restart, or in part | [What to do with a failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter) |
-| A failed `INSERT` | The `INSERT` returned an error, but the part may have committed. A blind retry can duplicate rows or skip rows | [What to do with a failed insert](/antalya/cas/operations/health#failed-insert) |
-| Delayed space reclamation | `DROP TABLE`, `DROP PARTITION` and merges free space only in later `GC` rounds | [Garbage does not pile up](/antalya/cas/operations/health#check-garbage) |
-| More requests than a plain S3 disk | `GC`, leases and logs send extra requests. Unless you set replicas to fetch merged parts, each replica runs each merge and uploads the result | [Merges on replicas](/antalya/cas/deployment#merges), [capacity and cost](/antalya/cas/operations/capacity) |
+- [A failed `INSERT`](/antalya/cas/operations/health#failed-insert): its rows can still appear, and a blind retry can duplicate or lose rows.
+- [A failed `ALTER` on a plain `MergeTree` table](/antalya/cas/operations/troubleshooting#failed-alter): it can still take effect after a restart.
+- [How reliable the store must be](/antalya/cas/bucket-requirements#store-reliability): all replicas share one copy of the data.
+- [A store outage](/antalya/cas/operations/health#store-throttling): writes stop, and a server that you restart does not start until the store answers.
+- [A wrong pool prefix](/antalya/cas/operations/troubleshooting#pool-id-differs): the server creates a new, empty pool, and the tables look empty.
+- [When space returns](/antalya/cas/operations/capacity#space-returns): a drop or a merge frees space only in later `GC` rounds.
+- [Merges on replicas](/antalya/cas/deployment#merges): by default each replica runs each merge and uploads the result.
 
 Back to the [overview](/antalya/cas).

@@ -138,23 +138,9 @@ Who needs what:
 | `LIST` | `s3:ListBucket` | the `GC` leader, `cas-fsck` | |
 | `DELETE` without a condition, single and batch | `s3:DeleteObject` | the `GC` leader | A policy that allows only a delete with `If-Match` refuses it, and every round that must delete an intent fails |
 
-A writable mount and pool creation check these rights before they write, unless the disk sets `skip_access_check`. A read-only open runs no probe. The check uses one scratch object under `<pool prefix>/blob-intents/_probe/<128-bit hex>/intent`:
+A writable mount, pool creation and `cas-migrate-pool` check these rights before they write. The error starts with `CasProbe:` and names the right to grant. With `skip_access_check` the mount does not check.
 
-1. An exact `GET` of the absent key.
-2. A `LIST` of one key of `blob-intents/` itself (the request the `GC` sweep sends). Local object storage has no such grants, so this step is not sent there.
-3. A conditional `PUT`.
-4. A `LIST` of `_probe/`.
-5. A single `DELETE` with no precondition, as `GC` deletes intents.
-6. A second exact `GET`.
-
-Each missing right stops the mount with a message that names the right. The scratch object is removed again, and every reader skips `_probe/`, so debris from a stopped probe does no harm. `cas-migrate-pool` runs the same probe at its start. The probe sends no batch delete: a policy that refuses `DeleteObjects` passes the mount and fails the `GC` rounds.
-
-| Message | Missing right |
-|---|---|
-| `CasProbe: an exact GET of the absent key '<key>' before the create failed (<error>): the credential cannot tell an absent intent from a denied one: grant GET and LIST on '<pool prefix>/blob-intents/'` | `GET` of an absent key, which on S3 needs the list right |
-| `CasProbe: the store refused the conditional create of '<key>' (<error>): grant PUT with If-None-Match on '<pool prefix>/blob-intents/'` | Conditional `PUT` |
-| `CasProbe: a LIST of '<prefix>' failed (<error>): grant LIST on '<pool prefix>/blob-intents/'` | `LIST` |
-| `CasProbe: the delete of '<key>' failed (<error>): grant DELETE on '<pool prefix>/blob-intents/'` | `DELETE` with no precondition |
+**The check sends no batch delete.** A policy that refuses `DeleteObjects` passes the mount and fails the `GC` rounds.
 
 ## Google Cloud Storage {#gcs}
 
@@ -197,23 +183,10 @@ A writable disk refuses to create a pool at a prefix that already holds other ob
 
 ### Abort rule for incomplete uploads {#multipart-rule}
 
-A server that stops during a multipart upload can leave unfinished parts under `<pool-prefix>/blobs/` and, with S3 staging, under `<pool-prefix>/staging/<server id>/<writer_epoch>/`. Listings omit them and S3 bills for them. Add this rule for AWS S3. Change the two marked values.
-
-```xml
-<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Rule>
-    <ID>cas-abort-incomplete-multipart</ID>
-    <Filter><Prefix>cas/</Prefix></Filter> <!-- change: pool prefix followed by / -->
-    <Status>Enabled</Status>
-    <AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload> <!-- change: more days than your longest upload takes -->
-  </Rule>
-</LifecycleConfiguration>
-```
-
-The same rule with the `aws` CLI. The command replaces every lifecycle rule of the bucket: add the rules you already have to the JSON first.
+A server that stops during a multipart upload can leave unfinished parts under `<pool-prefix>/blobs/` and, with S3 staging, under `<pool-prefix>/staging/<server id>/<writer_epoch>/`. Listings omit them and S3 bills for them. Add this rule for AWS S3. The command replaces every lifecycle rule of the bucket: add the rules you already have to the JSON first.
 
 ```bash
-# change: BUCKET, the prefix, the days. A new bucket (aws s3api create-bucket) has versioning off.
+# change: BUCKET, the prefix (with the / at the end), the days (more than your longest upload takes). A new bucket (aws s3api create-bucket) has versioning off.
 aws s3api put-bucket-lifecycle-configuration --bucket BUCKET --lifecycle-configuration '{"Rules":[{"ID":"cas-abort-incomplete-multipart","Filter":{"Prefix":"cas/"},"Status":"Enabled","AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}'
 aws s3api get-bucket-lifecycle-configuration --bucket BUCKET
 ```

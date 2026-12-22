@@ -200,30 +200,51 @@ Background merges and running mutations retry by themselves. Their failures need
 
 ## Mount renewal and remount: match the rows {#mount-renewal-remount-flow}
 
-Read the timeline of renewals, remounts and fences first:
+Run this on the server that has the trouble:
 
 ```sql
-SELECT event_time_microseconds, event_type, status, reason, writer_epoch, attempts, remount_number, error
+SELECT event_time_microseconds, event_type, status, reason, attempts, remount_number,
+       server_root_id, writer_epoch, lease_renewal_number, lease_write_id, error
 FROM system.cas_log
 WHERE disk_name = 'cas' AND event_type IN ('MountLeaseRenew', 'MountRemount', 'MountFence') AND event_time > now() - INTERVAL 1 HOUR
 ORDER BY event_time_microseconds;
 ```
 
-Then match the failed row in the table. A failed remount restarts from the first step with bounded backoff. More columns: [lease renewals and remounts](/antalya/cas/operations/debugging#trace-renewal-remount).
+Match the rows from the oldest to the newest. A renewal that succeeds at the first attempt writes no row.
 
-| What the rows show | Meaning | Do |
+**A `Conflict` or `Failed` renewal closes writes.** A running server then remounts by itself. A server that is starting does not start the disk. **Never delete or rewrite the mount lease object by hand.**
+
+| `event_type`, `status`, `reason` | Meaning | Do |
 |---|---|---|
-| One `Ok` row with `reason` `OutcomeReadBack` or `AttemptRetried`. `CASMountLeasesLost` and `CASMountRemountsFailed` stay flat | A recovered short failure | Nothing, unless sustained. Then look at store throttling and latency |
-| `reason = 'LeaseDeadlineExceeded'`, `CASMountRenewalDeadlineExceeded` rises | A bounded renewal ran out of lease: the start re-anchor, the remount re-anchor, or a pool opened for removal. The server refused to claim authority beyond its last confirmed lease | Check store latency and `BOOTTIME` or suspend history. At start the disk does not start. A remount retries |
-| `reason = 'RequestDeadlineExceeded'` | The request window (`cas_request_window_ms`) ended first | The same |
-| `state = 'WritesPaused'` for a long outage | The background renewal keeps retrying under the same epoch | Fix the store path: [bad state A](/antalya/cas/operations/health#writes-paused) |
-| `reason = 'ServerStopping'` | A shutdown cancelled the renewal. After a sent request the farewell is suppressed, because the request may still land | None. Expected at shutdown |
-| `status = 'Conflict'`, with `reason` `ObjectAbsent`, `HolderForeign`, `HolderEpochNewer`, `SlotFenced` or `SlotStateUncertain` | The mount lease is fenced, gone, or held by another writer epoch. The disk fails closed | Read `server_root_id`, `writer_epoch`, `lease_renewal_number`, `lease_write_id`. Never delete or rewrite the mount lease object by hand |
-| `reason = 'FenceLost'` | Another local loss, a remount request or a terminal state closed admission | Read the next `MountRemount` row |
-| `reason = 'OutcomeUnresolved'` | Every attempt stayed ambiguous and the operation gave up | Check store latency and errors |
-| A `MountRemount` row with `error` | A step of the remount failed. The `error` starts with the step | Repeated failure at the same step is the signal: fix what the step names |
+| `MountLeaseRenew`, `Ok`, `AttemptRetried` or `OutcomeReadBack` | A short failure. The server kept its lease and its `writer_epoch` | Nothing. If such rows go on, check store throttling and latency |
+| No row, but `state` is `WritesPaused` | The renewal is still trying, under the same `writer_epoch` | Fix the path to the store: [bad state A](/antalya/cas/operations/health#writes-paused) |
+| `MountLeaseRenew`, `Conflict`, `SlotFenced` | `GC` fenced this server because its lease ran out | Find out why it did not renew: the store, the network, or a paused host. [Who fenced it](#who-fenced) |
+| `MountLeaseRenew`, `Conflict`, `SlotStateUncertain` or `HolderEpochNewer` | The lease moved past this renewal, or a newer writer epoch of this server holds it | Compare `writer_epoch`, `lease_renewal_number` and `lease_write_id` of the rows |
+| `MountLeaseRenew`, `Conflict`, `HolderForeign` | Another server holds the lease | [Identity errors](/antalya/cas/reference/errors#identity-and-members) |
+| `MountLeaseRenew`, `Conflict`, `ObjectAbsent` | The lease object is gone: the pool prefix was removed or renamed outside `CAS` | Never remove or rename the storage path of a live pool. To remove a server: [remove a member](/antalya/cas/operations/servers#remove) |
+| `MountLeaseRenew`, `Failed`, `LeaseDeadlineExceeded` | A renewal at start, at remount or for a member removal ran out of lease | Check store latency, and whether the host was suspended (`BOOTTIME` moved) |
+| `MountLeaseRenew`, `Failed`, `RequestDeadlineExceeded` | The request window (`cas_request_window_ms`, 120 s by default) ended first | The same |
+| `MountLeaseRenew`, `Failed`, `OutcomeUnresolved` | No attempt got a clear answer | Check store latency and errors |
+| `MountLeaseRenew`, `Failed`, `ErrorPermanent` | A local failure. At start or remount, also a refusal by the store | Read `error` |
+| `MountLeaseRenew`, `Failed`, empty `reason` | The lease object does not decode, or an unclassified failure | Read `error`. [File a bug](/antalya/cas/operations/debugging#filing-a-bug) with the rows around it |
+| `MountLeaseRenew`, `Failed`, `FenceLost` | Writes were already closed: another lease loss, a remount, or `SYSTEM CAS FORGET` | Read the next `MountRemount` row |
+| `MountLeaseRenew`, `Failed`, `ServerStopping` | A shutdown stopped the renewal | Nothing |
+| `MountRemount`, `Failed` | One remount attempt failed. The server tries again from the first step, after a pause | `error` starts with the step. If the same step fails again and again, fix what it names |
+| `MountRemount`, `Ok` | The disk is `Live` again, under a new `writer_epoch` | Nothing |
+| `MountFence` | This server led `GC` and fenced the member in `server_root_id` | Look at that member |
 
-A mounted pool directory that was removed or renamed out of band produces `ObjectAbsent`, `HolderForeign` or the like, and the disk fails closed. Never remove or rename a live pool's storage path. To remove a server, use [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/operations/servers#remove).
+Other `MountRemount` rows: [`system.cas_log`](/operations/system-tables/cas_log#sentences). In the server log, a renewal of the table ends with `recovered after N physical attempts` or `fenced after N physical attempts`.
+
+Three events count the same story for the whole server. Compare how much they grew during the incident:
+
+- `CASMountLeasesLost`: lost leases, one per loss. A retried renewal does not count. Several per hour on one host: the lease is flapping.
+- `CASMountRemountsFailed`: failed remount attempts.
+- `CASMountRenewalDeadlineExceeded`: `LeaseDeadlineExceeded` renewals. The background renewal of a running server never counts here.
+
+### Who fenced this server {#who-fenced}
+
+1. Take `server_root_id` of the fenced server from `system.cas_pool_members` (`is_local = 1`).
+2. On each server that can lead `GC`, search `system.cas_log` for `event_type = 'MountFence'` with that `server_root_id`. The server that has the row did it.
 
 ## `INSERT` fails with `TOO_MANY_PARTS` or is delayed {#inserts-too-many-parts}
 
@@ -324,9 +345,9 @@ A short wait is normal: space returns after it ([when space returns](/antalya/ca
 
 `namespaces_removing` rises (tile `Drops`, rule `CasNamespaceBacklogGrowing`) while `namespaces_removing_oldest_age_rounds` stays at 1 to 3.
 
-`GC` erases the row of a dropped table in the round after the one that sealed its cleanup evidence. So the count is about the tables dropped in the last one or two rounds. It grows with the drop rate and the round length. A round is its length plus `cas_gc_interval_sec`, so an age of 2 can be minutes.
+A table waits one or two rounds, so the count follows the drop rate and the length of a round. An age of 2 rounds can be minutes.
 
-**Will it catch up?** Compare the tables dropped per round with the tables erased per round.
+**Will `GC` catch up?** Compare the tables dropped with the tables erased.
 
 Dropped per minute, an estimate. **Run it on every server and add the results:** each server logs only its own drops, and each replica of a table is a separate drop for `GC`. The query also counts tables on other disks, and misses other operations that remove a table:
 
@@ -340,9 +361,34 @@ GROUP BY minute
 ORDER BY minute;
 ```
 
-Erased per round: `tables_erased` of the query in [catalog and member cost per round](/antalya/cas/operations/debugging#gc-catalog-member-cost). It sums `phase_metrics['removing_rows_erased']` of the `ReconcileNamespaceCatalog` rows up to each good round: the figure the alert names.
+Erased per good round: the query adds up what every attempt erased before it. The `GC` leader can move: on a cluster, read `clusterAllReplicas('<cluster>', system.cas_gc_log)`.
 
-Multiply drops per minute by the minutes between two good rounds. A backlog of one or two such products is normal. Then read:
+```sql
+SELECT r.finished AS finished,
+       r.gc_round_number AS gc_round_number,
+       r.round_s AS round_s,
+       sum(e.erased) AS tables_erased
+FROM
+(
+    SELECT disk_name, event_time_microseconds AS t, phase_metrics['removing_rows_erased'] AS erased
+    FROM system.cas_gc_log
+    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
+      AND event_type = 'PhaseFinish' AND phase = 'ReconcileNamespaceCatalog'
+) AS e
+ASOF JOIN
+(
+    SELECT disk_name, event_time_microseconds AS finished, gc_round_number, round(duration_microseconds / 1e6, 1) AS round_s
+    FROM system.cas_gc_log
+    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
+      AND event_type = 'RoundFinish' AND status = 'Ok' AND trigger != 'Rebuild'
+) AS r
+ON e.disk_name = r.disk_name AND e.t <= r.finished
+GROUP BY finished, gc_round_number, round_s
+ORDER BY finished DESC
+LIMIT 20;
+```
+
+Multiply the drops per minute by the minutes between two `finished` values, and compare with `tables_erased`. A backlog of one or two such products is normal.
 
 - Erased is close to the drops of the previous round: `GC` keeps up. The backlog is bounded and falls to 0 about two rounds after the last drop. To shrink it, shorten the rounds: see the panel `Phase time and object-store requests over the range` on the SQL `GC` dashboard.
 - Erased is lower than drops, round after round: the backlog grows until the drops slow down.
@@ -361,7 +407,19 @@ GROUP BY disk_name, state
 ORDER BY disk_name, state;
 ```
 
-Prometheus cannot show this: it has `Live` and `Fenced` only. The SQL overview dashboard has the panel `Pool members by state`. The phase time of `CheckMountLeases` in `system.cas_gc_log` shows the cost ([investigation](/antalya/cas/operations/debugging#gc-round-detail)).
+Prometheus cannot show this: it has `Live` and `Fenced` only. The SQL overview dashboard has the panel `Pool members by state`. What the phase costs, per hour:
+
+```sql
+SELECT toStartOfHour(event_time) AS hour,
+       round(avg(duration_microseconds) / 1e6, 2) AS check_mount_leases_s,
+       round(avg(phase_metrics['mounts_live'])) AS live,
+       round(avg(phase_metrics['mounts_released'])) AS released,
+       round(avg(phase_metrics['mounts_already_fenced'])) AS already_fenced
+FROM system.cas_gc_log
+WHERE event_type = 'PhaseFinish' AND phase = 'CheckMountLeases' AND event_time > now() - INTERVAL 1 DAY
+GROUP BY hour
+ORDER BY hour;
+```
 
 **What to do.** Stop adding members. A `cas_server_root_id` macro that changes with every new pod or host adds one lease each time. Use an id that survives the restart, and keep the `uuid` file on a persistent volume, so a restarted server reclaims its own lease.
 
@@ -395,19 +453,11 @@ No tool returns the row to `Live`. The fix depends on the operation:
 
 **What you see:** `RENAME TABLE` fails, and the log has `RENAME TABLE move was only partially applied: the table is SPLIT across namespaces '...' and '...'`.
 
-Only a rename that involves an `Ordinary` database moves data: `Ordinary` to `Ordinary`, and between `Ordinary` and `Atomic`. A rename between `Atomic` databases changes names only and cannot split a table.
+**Do not repeat the rename, although the log line says so, and do not drop the table.** [File a bug](/antalya/cas/operations/debugging#filing-a-bug) with the log lines of the failure.
 
-The table stays attached under its old name. The parts that the failed attempt moved are in the new namespace, the others in the old one. A read of a moved part fails.
+The table stays attached under its old name. Some of its parts are already in the new namespace, and a read of these parts fails.
 
-A second `RENAME` does this:
-
-| Rename | The repeat |
-|---|---|
-| `Ordinary` to `Ordinary`, or `Atomic` to `Ordinary` | Refused with `DIRECTORY_ALREADY_EXISTS` (`Target path already exists`). Nothing changes |
-| `Ordinary` to `Atomic` | Runs. It gets a new table `uuid` and moves only the parts left behind. The parts moved earlier stay in a namespace that no table uses |
-| Any, when the failed attempt wrote nothing at the destination | Runs from the start and completes |
-
-The log line says that retrying the same `RENAME` completes the move. That holds only where the table above says so. Do not repeat the rename, and do not drop the table. [File a bug](/antalya/cas/operations/debugging#filing-a-bug) with the log lines of the failure.
+Only a rename that involves an `Ordinary` database can split a table. A rename between `Atomic` databases moves no data.
 
 ## A server died {#server-died}
 
@@ -508,12 +558,7 @@ A stop can leave leftovers:
 - An incomplete multipart upload of a cut blob body. The server aborts it. If the abort fails, the upload stays until the bucket's lifecycle rule removes it ([abort rule](/antalya/cas/bucket-requirements#multipart-rule)).
 - A `tmp-fetch_` or `moving/` directory. A `moving/` directory is removed when the table loads again (`allow_remove_stale_moving_parts`, on by default). `ALTER TABLE ... DROP DETACHED PART` removes a leftover under `detached/` and needs `allow_drop_detached`.
 
-Known limits:
-
-- A shutdown can wait for a fetch blocked in a read, for a running step of `EXPORT PART`, and, with an unreachable store, for the retries of cleanup after a cut.
-- `SYSTEM STOP` followed at once by `SYSTEM START` can miss a running upload.
-
-A metadata write that loses a race after the stop fails with `ABORTED` (236) and "conflict" in the message. If the stop lands after a write whose outcome is unknown, the error is a retry-later `NETWORK_ERROR` that says so: check the table before you repeat the write. A stop does not mean that no more requests are sent, and no bound is promised for how long a stopped call takes to return.
+**A stop does not mean that no more requests are sent**, and a stopped call can take long to return. If the error of a metadata write says that its outcome is unknown, check the table before you repeat the write.
 
 ## A detached part whose name has a prefix {#attach-prefixed-detached-part}
 

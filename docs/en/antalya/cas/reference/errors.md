@@ -51,8 +51,9 @@ The phrase, not the code, says whether the rows of a failed write can still appe
 
 | Message contains | Code | Meaning |
 |---|---|---|
+| `this write was not attempted`, `the part is never published` | usually `NETWORK_ERROR` | This write did not commit, also when the message has a phrase of the next row: that phrase is about an earlier write |
 | `is durable but was not acknowledged`, `outcome is unknown` | usually `NETWORK_ERROR` | **The commit can have landed.** Do not retry before you read [failed insert](/antalya/cas/operations/health#failed-insert) |
-| `this write was not attempted`, `this item was not attempted and can be retried`, `the part is never published`, `nothing was appended`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `CAS store is shutting down`, `the operation is no longer admitted` | usually `NETWORK_ERROR` | A commit step failed or was refused |
+| `this item was not attempted and can be retried`, `nothing was appended`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `CAS store is shutting down`, `the operation is no longer admitted` | usually `NETWORK_ERROR` | A commit step failed or was refused |
 | `nothing is durable, so a retry cannot duplicate this transaction`, `CLOSED by a successor's tombstone` | `INVALID_STATE` or `NETWORK_ERROR` | The same |
 | `nothing was named`, `is UNCERTAIN: ... attempt(s) sent`, `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | The upload of a part manifest failed or was refused |
 | `remained ambiguous after` | `NETWORK_ERROR` | A blob upload used all its attempts |
@@ -86,9 +87,11 @@ The server does not start, or `system.cas_disks.state` is `IdentityLost`. Proced
 | `is actively mounted by another LIVE server` | `ABORTED` | The start waited, but the holder of the mount lease kept renewing it: another process uses this id | Stop that process, or give this server its own id. Do not delete the `mount` or `owner` object, although the message offers it |
 | `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | The id has data but no owner record. Restoring the `uuid` file does not help | [New server id](/antalya/cas/operations/servers#new-id) |
 | `contains '/'` | `BAD_ARGUMENTS` | The server id has a `/`. Such ids are refused | [Id with `/`](/antalya/cas/operations/servers#id-with-slash) |
-| `identity lost — the pool sentinels are absent, or the owner moved to another life; access fails loud` | `INVALID_STATE` | Reads and writes on the disk fail; `system.cas_disks.state` is `IdentityLost`. The log line `entered IdentityLost` gives the cause (next two rows) | Decide first if an empty rejoin is wanted. Then restart the server, or run `SYSTEM CAS FORGET` |
+| `identity lost — the pool sentinels are absent, or the owner moved to another life; access fails loud` | `INVALID_STATE` | Reads and writes on the disk fail; `system.cas_disks.state` is `IdentityLost`. The log line `entered IdentityLost` gives the cause (next four rows) | Decide first if an empty rejoin is wanted. Then restart the server, or run `SYSTEM CAS FORGET` |
 | `was decommissioned while this process was fenced` | log line `entered IdentityLost` | `SYSTEM CAS DROP POOL MEMBER` removed this id while the process was paused or cut off. It writes nothing more | Stop the server. [Bring a removed id back](/antalya/cas/operations/servers#rejoin) |
 | `the owner moved from life ... to life ...` | log line `entered IdentityLost` | A rejoin or a rolled back removal changed the owner while this process was fenced | Restart the server |
+| `pool sentinels (_pool_meta + owner) authoritatively absent` | log line `entered IdentityLost` | The pool prefix was removed or renamed outside `CAS` | Check `endpoint` and the bucket before you restart |
+| `is owned by a different server since this process started` | log line `entered IdentityLost` | Another `uuid` took this server id while this process was fenced | Give each server its own id: [two servers: mistakes](/antalya/cas/two-servers#mistakes) |
 | `data root replaced by a foreign pool (pool_id mismatch)` | `INVALID_STATE` | The pool prefix now holds another pool | Check `endpoint`: [different `pool_id`](/antalya/cas/operations/troubleshooting#pool-id-differs). A restart registers the name again |
 | `decommission is not finished` | `CORRUPTED_DATA` | The id was removed, and the removal is not verified | [Rerun rule](/antalya/cas/operations/servers#rerun-rule), then restart |
 | `was decommissioned (owner tombstoned at` | `CORRUPTED_DATA` | The removal finished. A restart rejoins the id as an empty member | [Bring a removed id back](/antalya/cas/operations/servers#rejoin) |
@@ -123,16 +126,13 @@ The server or the disk stops at start with one of these. Each fix is next to the
 | `both ... and cas_... are set; remove the unprefixed one` | `BAD_ARGUMENTS` | One key in two spellings. Keep the `cas_` one |
 | `is set more than once` | `BAD_ARGUMENTS` | A key repeated in the disk block |
 | `Unknown setting '...'` | `UNKNOWN_SETTING` | A misspelt key, or a key this release does not have |
-| `cas_gc_interval_sec, cas_gc_shards and cas_gc_io_concurrency must be >= 1` | `BAD_ARGUMENTS` | A zero in one of the three |
+| `cas_gc_interval_sec, cas_gc_shards and cas_gc_io_concurrency must be >= 1`; `cas_attempt_timeout_ms must be >= 1`, `cas_mount_lease_ttl_ms must be >= 1`, `cas_mount_renew_period_ms must be >= 1`; `cas_blob_upload_pool_size must not be 0`; `CAS request budget rejected: attempt_timeout_ms must be at least 1` | `BAD_ARGUMENTS` | A zero in the setting that the message names |
 | `cas_gc_snapshot_generations_to_keep = 0 (keep every generation) is no longer accepted` | `BAD_ARGUMENTS` | Set a large number. `1` loads as `2` with a warning |
 | `gc_bulk_delete_chunk_keys must be between`, the same for `gc_blob_delete_initial_chunk_keys`; `gc_blob_delete_max_keys_in_flight must be at least 1`; `cas_intent_sweep_list_budget_keys must be between` | `BAD_ARGUMENTS` | A value outside its range |
-| `cas_attempt_timeout_ms must be >= 1`, `cas_mount_lease_ttl_ms must be >= 1`, `cas_mount_renew_period_ms must be >= 1` | `BAD_ARGUMENTS` | A zero |
-| `cas_blob_upload_pool_size must not be 0` | `BAD_ARGUMENTS` | A zero |
 | `cas_mount_lease_ttl_ms=... exceeds the maximum of` | warning | The lease is cut to 10 minutes |
 | `CAS request budget rejected: request_window_ms (...) must be larger than ...` | `BAD_ARGUMENTS` | Raise `cas_request_window_ms` above twice the attempt envelope (once for a read-only disk), or lower `cas_attempt_timeout_ms` or the disk `connect_timeout_ms` |
 | `CAS request budget rejected: the attempt envelope ... plus lease_safety_margin_ms ... must be strictly less than the mount lease TTL` | `BAD_ARGUMENTS` | A writable disk refuses to open. Lower the timeouts or raise the lease |
 | `CAS mount renewal cadence rejected: mount_renew_period_ms ...` | `BAD_ARGUMENTS` | Lower the renewal period or the timeouts, or raise the lease |
-| `CAS request budget rejected: attempt_timeout_ms must be at least 1` | `BAD_ARGUMENTS` | A zero attempt timeout |
 | `server_root_id '...' is too long`, `uses a relative segment ('.' or '..')`, `uses the reserved segment '_files'` or `'_manifests'`, `server_root_id must be non-empty` | `BAD_ARGUMENTS` | An invalid server id: 1 to 255 bytes. A `/` is in [identity](#identity-and-members) |
 | `CAS pool blob_hash mismatch: pool has ...; config requests ...` | `BAD_ARGUMENTS` | The pool has not admitted the configured hash. Set `cas_blob_hash` to a hash the pool has (the names in `pool has {...}`). Set `cas_blob_hash_allow_new` only to add a second hash on purpose; the pool then keeps both for good: [one-way](/antalya/cas/configuration#settings-identity) |
 | `unknown cas_blob_hash config value` | `BAD_ARGUMENTS` | Use `cityhash128`, `xxh3-128` or `sha256` |

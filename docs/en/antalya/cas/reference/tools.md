@@ -130,7 +130,7 @@ Progress goes to stderr: a `started` line per phase, count lines with their unit
 | `intent-current`, `intent-replaced`, `intent-body-gone` | Intent classes of `--verify-intents` |
 | `intent-malformed` | Not an intent |
 | `intent-unread` | An intent that could not be read |
-| `pending-without-intent`, `pending-intent-absent`, `pending-token-rejected`, `standing-present` | Classes of condemned rows; see [intent classes](/antalya/cas/reference/statements#fsck-intent-classes) |
+| `pending-without-intent`, `pending-intent-absent`, `pending-token-rejected`, `standing-present` | Classes of condemned rows; see [the columns](/antalya/cas/reference/statements#output-fsck) |
 | `legacy-marker` | A `.meta` marker |
 
 Exit status `1`, with the message on stderr, when:

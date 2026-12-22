@@ -100,29 +100,16 @@ A read that hits the query's memory limit is retried until `cas_request_window_m
 
 The last result is kept in memory on the server that ran it, and a restart clears it: see [the last `fsck`](/antalya/cas/operations/monitoring#pool-statistics-fsck).
 
-### Hard findings {#fsck-hard-findings}
-
-A hard finding above `0` means the pool is damaged or the scan could not check it. `status` is then `Failed`. What to do for each: [read the result](/antalya/cas/operations/debugging#output-fsck).
-
-| Column, in `first_failure_reason` order | Means |
-|---|---|
-| `blobs_missing`, `manifests_missing_or_mismatched` | Data loss |
-| `namespaces_chain_broken` | A table's ref log has a hole |
-| `gc_runs_corrupted` | `GC` refuses its own bookkeeping |
-| `keys_unparsable`, `intents_malformed` | Objects that no server writes |
-| `checks_failed` | Reads failed: parts of the pool are not checked |
-| `blobs_pending_without_intent` | `GC` would delete bodies without warning writers |
-| `blobs_with_stale_references` | Blobs no round reclaims. Only `cas-fsck --detail` measures it; `NULL` in SQL. `cas-fsck` exits `0` on it |
-
-**`blobs_pending_without_intent` above `0`: run `SYSTEM CAS GC STOP` on every server of the pool, then scan again.**
-
 ### Output {#output-fsck}
 
 One row. `cas-fsck` prints the same names as one line; names marked "Tool only" are not in the SQL row.
 
-- `status` is `Failed` when a [hard finding](#fsck-hard-findings) is above `0` or the scan is partial, else `Ok`.
+**`blobs_pending_without_intent` above `0`: run `SYSTEM CAS GC STOP` on every server of the pool, then scan again.** What to do for the other findings: [read the result](/antalya/cas/operations/debugging#output-fsck).
+
+- A **hard finding** above `0` means that the pool is damaged, or that the scan could not check it. The table marks these columns.
+- `status` is `Failed` when a hard finding is above `0` or the scan is partial, else `Ok`.
 - `first_failure_reason` names the first hard finding in table order.
-- `blobs_missing` and `manifests_missing_or_mismatched` mean data loss. The scan finds a missing object. It cannot tell who removed it, and it does not restore it.
+- The scan finds a missing object. It cannot tell who removed it, and it does not restore it.
 - Counters come from different moments of the scan. Under writes they are not one snapshot.
 - A count is `NULL` when the scan did not finish the phase that measures it. A nonzero finding from an unfinished phase is shown, as a lower bound.
 
@@ -132,15 +119,15 @@ One row. `cas-fsck` prints the same names as one line; names marked "Tool only" 
 | `status` | `LowCardinality(String)` | `Ok` or `Failed`. `Ok` does not mean that payloads were read. With `--namespace`, a prefix that matches nothing also gives `Ok` |
 | `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent`, `StaleReferences`, or `ScanPartial` for a partial scan with no finding |
 | `is_partial` | `UInt8` | `1` when the scan did not cover the pool: `--partial` hit its deadline, or `namespaces_unchecked` is above `0` |
-| `blobs_missing` | `Nullable(UInt64)` | **Hard finding.** Blobs a live ref names that the pool does not hold, after a recheck |
-| `manifests_missing_or_mismatched` | `Nullable(UInt64)` | **Hard finding.** Committed refs whose manifest is absent or not their own |
+| `blobs_missing` | `Nullable(UInt64)` | **Hard finding.** Data loss: blobs a live ref names that the pool does not hold, after a recheck |
+| `manifests_missing_or_mismatched` | `Nullable(UInt64)` | **Hard finding.** Data loss: committed refs whose manifest is absent or not their own |
 | `namespaces_chain_broken` | `Nullable(UInt64)` | **Hard finding.** Tables whose ref log has a proven hole |
 | `gc_runs_corrupted` | `Nullable(UInt64)` | **Hard finding.** `GC` runs and fold seals that a `GC` round refuses as corrupt |
 | `keys_unparsable` | `Nullable(UInt64)` | **Hard finding.** Keys no server writes, and ambiguous catalog entries. For a `<hash>.publish-<uuid>.tmp` key under `blobs/`, follow [upgrade from 26.6](/antalya/cas/operations/upgrade) |
 | `intents_malformed` | `Nullable(UInt64)` | **Hard finding.** Keys under `blob-intents/` that are no intent key; with `--verify-intents` also intents with wrong bytes |
-| `checks_failed` | `UInt64` | **Hard finding.** Reads that failed: an intent or its body, a manifest for the stale-reference check, the `GC` state, a creator's mount lease object |
-| `blobs_pending_without_intent` | `Nullable(UInt64)` | **Hard finding.** `pending` rows whose intent is absent while the body is present: `GC` would delete it without warning writers. Stop `GC` on every server |
-| `blobs_with_stale_references` | `Nullable(UInt64)` | **Hard finding.** Blobs whose every remaining reference names a manifest that no longer exists: no round reclaims them. `NULL` in SQL; needs `cas-fsck --detail` |
+| `checks_failed` | `UInt64` | **Hard finding.** Reads that failed: an intent or its body, a manifest for the stale-reference check, the `GC` state, a creator's mount lease object. A denied `GET` or `HEAD` counts here. A denied `LIST` of `blob-intents/` fails the whole scan |
+| `blobs_pending_without_intent` | `Nullable(UInt64)` | **Hard finding.** `pending` rows whose intent is absent while the body is present: `GC` would delete it without warning writers |
+| `blobs_with_stale_references` | `Nullable(UInt64)` | **Hard finding.** Blobs whose every remaining reference names a manifest that no longer exists: no round reclaims them. `NULL` in SQL; needs `cas-fsck --detail`, which exits `0` on it |
 | `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates of the previous column that a later read no longer shows. Not a finding |
 | `namespaces_unchecked` | `Nullable(UInt64)` | Tables the scan could prove neither way. Not a finding, but the scan is partial. Rerun; treat a repeat as a finding |
 | `ref_records_walked` | `Nullable(UInt64)` | Ref log records read above the checkpoints. Does not show coverage |
@@ -186,22 +173,6 @@ Three columns count classes of it. A blob counts in at most one of them. They do
 | `blobs_unaccounted` | Outside the `GC` view. Normal for a blob created and dropped between two rounds | Not promised. Investigate if it persists across rounds |
 
 No column gives the bytes of one class. All unreferenced bytes: `blobs_listed_stored_bytes - blobs_reachable_stored_bytes`.
-
-### Intent classes {#fsck-intent-classes}
-
-A [deletion intent](/antalya/cas/how-it-works#glossary) outlives its blob until a later `GC` round. The scan classifies intents from their keys and deletes nothing. `SYSTEM CAS FSCK` reads an intent only to check that a `pending` row has one; `cas-fsck --verify-intents` checks the bytes of every intent.
-
-Findings among the intent classes, and what to do:
-
-| Class | State | Action |
-|---|---|---|
-| `intents_malformed` | Not an intent key, or (with `--verify-intents`) wrong bytes | No server writes such an object. Keep the key from `--detail`, file a bug, do not delete it by hand |
-| `checks_failed` | A read of an intent, its body, the `GC` state or a creator's lease object failed | A denied `GET` or `HEAD` lands here. Fix the store or the rights and run again. A denied `LIST` of `blob-intents/` fails the whole scan |
-| `blobs_pending_without_intent` | A `pending` row, intent absent, body present | See [hard findings](#fsck-hard-findings). Report it with `--detail` |
-
-The other intent columns are not findings: see the [column table](#output-fsck).
-
-For developers: [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete).
 
 ## `SYSTEM CAS GC RUN` {#sql-gc-run}
 
@@ -277,7 +248,7 @@ SYSTEM CAS GC START [ON CLUSTER cluster_name] cas
 
 How to confirm: while a stopped round ends, `system.cas_gc` shows `state = 'Running'` and `gc_stopped_since` `NULL`, and `is_leader` can read `0` or `1`. After it, `state = 'Stopped'`.
 
-**Known limit:** two `START` statements, a rebuild and a manual round issued during one `STOP` can admit a round after the first signal of `STOP`. `STOP` then waits for that round, and a rebuild has no time limit. Any other lifecycle statement between that `START` and the `STOP`, `FSCK` included, delays the second signal of `STOP` the same way. Run `STOP` again to cancel it. A manual round that waits behind a rebuild is not cancelled: it runs once the rebuild ends.
+**`STOP` does not return, and no `FSCK` runs: run `STOP` again.** A `START`, a rebuild or a manual round issued during a `STOP` can let one more round in, and a rebuild has no time limit.
 
 For developers: [the operational surface of `GC`](/antalya/cas/architecture/garbage-collection#operational-surface).
 

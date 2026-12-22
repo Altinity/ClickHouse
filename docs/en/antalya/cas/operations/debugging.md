@@ -28,12 +28,13 @@ This page answers questions about a [`CAS`](/antalya/cas/how-it-works#glossary) 
 | How much does deduplication save? | [Size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup) |
 | Does `GC` keep up? | [`GC` progress](#gc-progress) |
 | What did one `GC` round do? | [One `GC` round](#gc-round-detail) |
-| Dropped tables pile up; departed members slow `GC` | [Catalog and member cost per round](#gc-catalog-member-cost) |
+| Dropped tables pile up | [The backlog grows](/antalya/cas/operations/troubleshooting#dropped-tables-growing) |
+| Departed members slow `GC` | [Departed members](/antalya/cas/operations/troubleshooting#many-departed-members) |
 | What did `GC STOP` or `GC REBUILD` do? | [After a stop or a rebuild](#gc-stop-rebuild-outcome) |
 | A round fails with `GC bookkeeping is corrupt` | [`GC` refuses its bookkeeping](#gc-bookkeeping-corrupt) |
 | `GC` logs `destructive work SUPPRESSED`; `Creating` rows | [`Creating` rows in the catalog](#creating-catalog-rows) |
 | Which servers use the pool? Who holds a mount lease? | [Pool members](#who-holds-mount) |
-| What did the mount lease do at 03:12? | [Lease renewals and remounts](#trace-renewal-remount) |
+| What did the mount lease do at 03:12? | [Renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow) |
 | Why is an insert slow? What did it cost? | [Slow inserts](#slow-inserts-latency) |
 | Is the pool consistent? | [Check the pool](#sql-fsck) |
 | The server cannot answer | [When the server is down](#offline-tools) |
@@ -179,53 +180,6 @@ ORDER BY event_time_microseconds;
 
 Take the `gc_round_attempt_id` from a `RoundFinish` row, from the row of [`SYSTEM CAS GC RUN`](/antalya/cas/reference/statements#sql-gc-run), or from `system.cas_gc` while a round runs. The slowest phase names where the time went. Phase names and their metrics: [`system.cas_gc_log`](/operations/system-tables/cas_gc_log).
 
-## Catalog and member cost per round {#gc-catalog-member-cost}
-
-Dropped tables: how many each good round erased, and how long the round took. `GC` erases finished table removals at the start of every attempt, so a `TooFewChanges` or `Failed` attempt can erase rows too. The query adds them up to each good folding round and leaves out rebuilds. The leader can move: on a cluster, read `clusterAllReplicas('<cluster>', system.cas_gc_log)`.
-
-```sql
-SELECT r.finished AS finished,
-       r.gc_round_number AS gc_round_number,
-       r.round_s AS round_s,
-       sum(e.erased) AS tables_erased
-FROM
-(
-    SELECT disk_name, event_time_microseconds AS t, phase_metrics['removing_rows_erased'] AS erased
-    FROM system.cas_gc_log
-    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
-      AND event_type = 'PhaseFinish' AND phase = 'ReconcileNamespaceCatalog'
-) AS e
-ASOF JOIN
-(
-    SELECT disk_name, event_time_microseconds AS finished, gc_round_number, round(duration_microseconds / 1e6, 1) AS round_s
-    FROM system.cas_gc_log
-    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
-      AND event_type = 'RoundFinish' AND status = 'Ok' AND trigger != 'Rebuild'
-) AS r
-ON e.disk_name = r.disk_name AND e.t <= r.finished
-GROUP BY finished, gc_round_number, round_s
-ORDER BY finished DESC
-LIMIT 20;
-```
-
-Compare `tables_erased` with the tables dropped between two good rounds: drops per minute times the minutes between two `finished` values. That time includes `cas_gc_interval_sec` and deferred attempts. If drops stay ahead, see [dropped tables growing](/antalya/cas/operations/troubleshooting#dropped-tables-growing).
-
-Departed members: time of the `CheckMountLeases` phase per hour, and the mount leases it classified.
-
-```sql
-SELECT toStartOfHour(event_time) AS hour,
-       round(avg(duration_microseconds) / 1e6, 2) AS check_mount_leases_s,
-       round(avg(phase_metrics['mounts_live'])) AS live,
-       round(avg(phase_metrics['mounts_released'])) AS released,
-       round(avg(phase_metrics['mounts_already_fenced'])) AS already_fenced
-FROM system.cas_gc_log
-WHERE event_type = 'PhaseFinish' AND phase = 'CheckMountLeases' AND event_time > now() - INTERVAL 1 DAY
-GROUP BY hour
-ORDER BY hour;
-```
-
-What to do about many departed members: [many departed members](/antalya/cas/operations/troubleshooting#many-departed-members).
-
 ## After a stop or a rebuild {#gc-stop-rebuild-outcome}
 
 `SYSTEM CAS GC STOP` and `SYSTEM CAS GC REBUILD` act on the `GC` scheduler of one server. What they promise is in the [statements reference](/antalya/cas/reference/statements#sql-gc-stop-start). Here is how to see what happened.
@@ -259,44 +213,24 @@ A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Search the
 
 ## `GC` refuses its bookkeeping {#gc-bookkeeping-corrupt}
 
-These refusals fail a `GC` round with `CORRUPTED_DATA`. Every message except the pre-fold drain one ends with `GC bookkeeping is corrupt: GC stops reclaiming on this pool; stored data is not affected. See /antalya/cas/operations/debugging#gc-bookkeeping-corrupt in the CAS documentation`.
+**What you see:** `GC` rounds fail with `CORRUPTED_DATA` and `GC bookkeeping is corrupt`, or with `CAS GC pre-fold drain: adopted parent seal ... is missing`. `GC` found an error in its own records and frees no space. Stored data is not affected.
 
-| Message starts with | What `GC` found |
-|---|---|
-| `CAS GC: the adopted fold seal (generation <g>, attempt <a>) is missing under a live gc/state` | `gc/state` names a fold seal that is absent. `cas-gc-dryrun` fails with the same text. `cas-fsck` counts it in `checks_failed` |
-| `CAS GC pre-fold drain: adopted parent seal (generation <g>, attempt <a>) is missing` | The same absent seal, as a round reports it before its fold |
-| `CAS GC baseline guard: table <ns> has snapshot <id> but no surviving log` | A table has no sealed fold cursor, and its logs at or below its snapshot are gone |
-| `CAS GC fold: namespace <ns> sealed a cursor at <id> that does not close the run it walked` | A sealed cursor disagrees with the logs the round walked |
-| `CAS GC fold: <n> ref transaction(s) folded and merged into the round buffers but NONE of their blob deltas reached a shard reducer` | A folded transaction reached no reducer |
-| `CAS GC fold: the round sealed coverage over <n> ref log(s) but only <m> fully folded` | The round would seal more than it folded |
-| ``CAS source-edge run `<key>` of GC shard <n>: the row of blob <b> source <s>`` | A run the adopted fold seal inherits breaks a row rule. The key, shard and row name what to inspect with [`cas-inspect`](/antalya/cas/reference/tools#cas-inspect) |
-| ``CAS GC shard <n> (source-edge run `<key>`): its rows hold``, ``CAS GC shard <n> (no source-edge run): its rows hold`` | The condemned rows of a shard differ from the seal's summary of that shard. The message gives both counts |
-
-What to do:
-
-1. Collect what [the bug report list](#filing-a-bug) names. Change nothing on the pool before that.
-2. On the server that holds the `GC` lease, run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild). It writes a new baseline.
-3. When the fold seal is missing or does not decode (first row), the rebuild fails too, with `this pool must be recreated`. Keep `GC` stopped and file a bug.
+1. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that.
+2. If the message says that a fold seal is missing (`the adopted fold seal ... is missing`, `adopted parent seal ... is missing`), a rebuild fails too, with `this pool must be recreated`. The same holds for a seal that does not decode. Keep `GC` stopped and file a bug.
+3. Otherwise run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease. It writes new records.
 
 ## `Creating` rows in the catalog {#creating-catalog-rows}
 
-The first write to a new table namespace (`CREATE TABLE`, an `INSERT`, a `FREEZE`, a part move) adds a `Creating` row to the catalog `cas/ref_catalog`. The row turns `Live` once the namespace exists. A row left `Creating` owns no data. But when every table of a pool is dropped, such rows alone keep `GC` from deleting anything: an empty pool is proven empty only by a catalog with no rows.
+The first write to a new table, or a `FREEZE`, adds a `Creating` row to the catalog `cas/ref_catalog`. The row turns `Live` once its namespace exists. A row left `Creating` owns no data, and `GC` normally cancels it. But when every table of a pool is dropped, such rows alone keep `GC` from deleting anything.
 
-`cas-fsck` prints one line per `Creating` row: the namespace, the creator's server id and writer epoch, and the state of the creator's mount lease object. `namespaces_creating_stalled` counts `terminal` rows, `namespaces_creating_unproven` the others.
+`cas-fsck` prints one line per `Creating` row: the namespace, the creator's server id and writer epoch, and the state of the creator's mount lease.
 
-| Creator's mount lease | What the `GC` leader does | Your action |
-|---|---|---|
-| `terminal` | The next round cancels the row | None |
-| `live` | Nothing yet. The row turns `terminal` when the creator mounts again or when `GC` fences its mount lease | None, unless the creator keeps running (see below), or the creator is gone for good: then [remove the member](/antalya/cas/operations/servers#remove-dead) |
-| `absent` | Keeps the row while the mount lease object is absent | None |
-| `undecodable` | Keeps the row and warns once per round | Decode the object: `cas-inspect '<pool prefix>/gc/server-roots/<server id>/mount'` |
-
-A creation that fails on a server that keeps running leaves a `live` row. That server cancels it on a later tick of its `GC` scheduler, leader or not. It does not when the disk is read-only, `GC` is disabled, or `GC` is stopped there: restart that server then. If you still want the namespace, run the statement again on the same server:
-
-- An `INSERT` into the same table, or a `FREEZE` with the same `WITH NAME`, finishes the same namespace.
-- A `CREATE TABLE` without `UUID`, or a `FREEZE` without `WITH NAME`, writes a new namespace and leaves the old row for that cancel.
-
-A table drop or open that meets a `Creating` row names the creator's server id, its writer epoch and the state of its mount lease.
+| Creator's mount lease | Do |
+|---|---|
+| `terminal` | Nothing. The next round of the `GC` leader cancels the row |
+| `live` | If the disk of the creator is read-only, or its `GC` is disabled or stopped: restart the creator. If the creator is gone for good: [remove the member](/antalya/cas/operations/servers#remove-dead). Otherwise nothing: the row is cancelled later |
+| `absent` | Nothing. The row stays |
+| `undecodable` | Decode the object: `cas-inspect '<pool prefix>/gc/server-roots/<server id>/mount'` |
 
 ## Pool members {#who-holds-mount}
 
@@ -314,49 +248,7 @@ ORDER BY is_local DESC, server_root_id;
 
 ## Lease renewals and remounts {#trace-renewal-remount}
 
-A renewal that needed retries, and every remount, writes one row to `system.cas_log`. A smooth renewal writes none. One timeline of both:
-
-```sql
-SELECT event_time_microseconds, event_type, status, reason,
-       server_root_id, writer_epoch, lease_renewal_number, lease_write_id,
-       attempts, remount_number, error
-FROM system.cas_log
-WHERE disk_name = 'cas'
-  AND event_type IN ('MountLeaseRenew', 'MountRemount')
-ORDER BY event_time_microseconds;
-```
-
-`attempts` counts the write attempts of one renewal. Reads that settle an attempt are not counted.
-
-The server log, at the default level, has no line for the first retry. Each retry is logged at `DEBUG`. A renewal that needed retries ends with one `INFO` line `recovered after N physical attempts` or one `WARNING` line `fenced after N physical attempts`. Each remount attempt adds one line.
-
-| `MountLeaseRenew` `status`, `reason` | Meaning |
-|---|---|
-| `Ok`, `OutcomeReadBack` | A read proved that an earlier attempt landed. Same writer epoch |
-| `Ok`, `AttemptRetried` | A later identical attempt landed. Same writer epoch |
-| `Conflict`, `SlotFenced` | `GC` fenced this server's lease |
-| `Conflict`, `SlotStateUncertain` | The same writer epoch moved past this renewal |
-| `Conflict`, `HolderEpochNewer` | A newer writer epoch holds the mount lease |
-| `Conflict`, `HolderForeign` | Another server holds the mount lease |
-| `Conflict`, `ObjectAbsent` | The mount lease object is gone: the pool prefix was removed or renamed outside `CAS` |
-| `Failed`, `LeaseDeadlineExceeded` | A bounded renewal ran out of lease before it landed. Check store latency, and whether the host paused (VM suspend: `BOOTTIME` moved) |
-| `Failed`, `RequestDeadlineExceeded` | The request window (`cas_request_window_ms`, default 120 s) ran out first |
-| `Failed`, `OutcomeUnresolved` | No attempt settled before the renewal gave up |
-| `Failed`, `ServerStopping` | A shutdown cancelled the renewal. Expected during a clean shutdown |
-| `Failed`, `FenceLost` | Writes were closed meanwhile: another lease loss, a remount that parked the server, or `SYSTEM CAS FORGET` |
-| `Failed`, `ErrorPermanent` | A local failure. In a renewal at start or remount, also a refusal by the store. The mount is fenced: a running server remounts, a starting one does not start the disk |
-| `Failed`, empty `reason` | The mount lease object does not decode, or an unclassified failure: `error` says which. The mount is fenced. [File a bug](#filing-a-bug) with the rows around it |
-
-**Who fenced this server.** Take `server_root_id` of the affected server from `system.cas_pool_members` (`is_local = 1`). On each possible `GC` leader, search `system.cas_log` for `event_type = 'MountFence'` with that `server_root_id`: its `hostname` is the server that fenced it. On the fenced server, a `MountRemount` row follows.
-
-Writes resume after an `Ok` renewal only if it left enough lease time; see [writes paused](/antalya/cas/operations/health#writes-paused).
-
-A `MountRemount` row is one whole remount attempt, numbered by `remount_number`. `Ok` restored `Live` under the new `writer_epoch`. For `Failed`, `error` starts with the step where it stopped. Other statuses and reasons: [`system.cas_log` reasons](/operations/system-tables/cas_log#reasons).
-
-Check the rows against the counters in [monitoring](/antalya/cas/operations/monitoring#mount-renewal-remount-counters):
-
-- A recovered blip writes an `Ok` `MountLeaseRenew` row and moves neither `CASMountLeasesLost` nor `CASMountRemountsFailed`.
-- A lost lease adds `1` to `CASMountLeasesLost`. Then each remount attempt writes a `MountRemount` row, and each failed one adds `1` to `CASMountRemountsFailed`.
+The query, the meaning of each row and what to do: [renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow).
 
 ## Slow inserts {#slow-inserts-latency}
 
@@ -504,7 +396,7 @@ Collect these before you change anything on the pool. The live views show only t
 4. The `system.cas_gc_log` rows of the `gc_round_attempt_id` values involved: `RoundStart`, every `PhaseFinish`, `RoundFinish`.
 5. The `system.cas_log` rows of the part name, blob hash or object key involved, around the time of the incident.
 6. `system.cas_disks` and `system.cas_gc` from every server of the pool, and `system.cas_pool_members` (one disk per query) from one of them.
-7. For a store problem: the `system.blob_storage_log` rows of the disk with a nonzero `error_code`. Also the `CAS*` `ProfileEvents`: from `system.query_log` for one query, or from the `ProfileEvent_*` columns of `system.metric_log` for a time window. Which counters matter, and why `system.events` resets at restart: [key metrics](/antalya/cas/operations/monitoring#key-metrics).
+7. For a store problem: the `system.blob_storage_log` rows of the disk with a nonzero `error_code`. Also the `CAS*` `ProfileEvents`: from `system.query_log` for one query, or from the `ProfileEvent_*` columns of `system.metric_log` for a time window. Which counters matter: [key metrics](/antalya/cas/operations/monitoring#key-metrics).
 8. A pool check. The `CASFsck*` metrics hold the last result. Run a new `SYSTEM CAS FSCK cas` once the first actions of the incident are done: it lists the whole pool, and a `SYSTEM CAS GC STOP` on this server waits for it. When the server cannot answer, or you need the list of objects: `cas-fsck --detail` ([offline tools](/antalya/cas/reference/tools#cas-fsck)).
 9. If you can repeat it: the exact `CREATE TABLE`, `INSERT` and `ALTER` statements that trigger it.
 

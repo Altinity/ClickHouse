@@ -112,38 +112,28 @@ First look: the CAS counters of this server that are above `0`. Take two samples
 SELECT event, value FROM system.events WHERE event LIKE 'CAS%' AND value > 0 ORDER BY event;
 ```
 
-A short list for a first pass. The full list of CAS events and metrics is in [Antalya profile events and metrics](/antalya/metrics-and-events). Alert names are in [alert rules](#alert-rules). Metrics marked (async) are asynchronous metrics `<metric>_<disk>`.
+A short list for a first pass: is data at risk, do writes stop, does garbage go away. All events and metrics: [Antalya profile events and metrics](/antalya/metrics-and-events). Metrics marked (async) are asynchronous metrics `<metric>_<disk>`.
 
 | Metric | Healthy | Nonzero or high means |
 |---|---|---|
-| `CASDiskIsLive` (async) | `1` | The disk is not `Live`: writes paused, pool identity lost or replaced, startup, shutdown or a forget. `state` in `system.cas_disks` names it. Exists in every state |
-| `CASDiskWritesPaused` (async) | `0` | The server refuses writes. Absent in other states, so use `CASDiskIsLive` |
+| `CASBlobReadAbsent` | `0` | A read found that a blob is missing from the store: [missing blob](/antalya/cas/operations/troubleshooting#missing-blob) |
+| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody`, `CASBlobPublishDigestMismatch`, `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed` | `0` | An integrity or safety event. `GC` deletes nothing for the blob involved, and the server log names it. Meanings: [Antalya events](/antalya/metrics-and-events#cas) |
+| `CASDiskIsLive` (async) | `1` | `0`: the disk is not `Live`. `state` in `system.cas_disks` says why. The metric exists in every state |
 | `CASWriteAdmissionRemainingSeconds` (async) | well above `0` | Seconds of lease left before writes stop. Absent on a read-only disk or with an unknown lease clock |
 | `CASMountWritePauses` | `0`, or rare | The server paused writes. A pause that ends between two observations is not counted |
-| `CASAdmissionRefusedReads`, `CASAdmissionRefusedWrites` | `0`, or a short burst | Reads or writes of table refs were refused with code 210 for lack of lease time. A write refused at the manifest upload counts in `CASRequestGaveUp` and `CASRetryLater` instead |
-| `CASMountsFencedByGC` | `0` | `GC` fenced an expired mount. Check `system.cas_pool_members` for a member that should have unmounted cleanly |
-| `CASGCIsLeader` (async) | `1` on one server | Sum over the pool is not `1` |
-| `CASGCIsStopped` (async) | `0` | `GC` is stopped on this server |
-| `CASGCLastSuccessAgeSeconds` (async) | small on the leader | Absent until the server's first round as leader. Only the leader keeps it small |
-| `CASGCRoundRunningSeconds` (async) | below your longest round | A growing value is a round stuck in a request or a phase |
-| `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate needs action: read `last_error` in `system.cas_gc` |
-| `CASGCRoundsCancelled` | follows `SYSTEM CAS GC STOP` and shutdown | A rate without these is a finding |
-| `CASRequestReissue` | follows store trouble and write contention | The request engine retried a request. A retry that succeeds raises only this |
 | `CASRequestGaveUp` | `0` | A write ended without a proven outcome, or was refused before any request was sent. It also counts background work, so it can be far above the number of failed statements. It does not count the deletes of `GC`: for them read `CASGCRoundsFailed`. First check: the failed statements, [failed insert](/antalya/cas/operations/health#failed-insert) |
 | `CASBlobPublishGaveUp` | `0` | A data blob upload failed after at least one attempt: the `INSERT`, merge or mutation failed. Not counted in `CASRequestGaveUp`. First check: the exception in `system.query_log` |
 | `CASRequestConnectFailureHint` | `0` | Failed write attempts whose transport error names a failed connection. The server cannot open connections to the store: [bad state A](/antalya/cas/operations/health#writes-paused), step 2 |
-| `CASRefAppendWedged` | `0` | A ref log append ran out of retries after an uncertain `PUT`. Ref log progress of that namespace can stall |
-| `CASRefNeedsRecovery` | `0` | A ref log lane refuses writes until durable replay completes. Check the server log for recovery warnings. `namespaces_wedged` in `system.cas_disks` counts unresolved appends only and can be `0` while recovery is required |
-| `CASNamespacesWedged` (async) | `0` | Namespaces with stopped ref appends |
+| `CASRefAppendWedged`, `CASRefNeedsRecovery`, `CASNamespacesWedged` (async) | `0` | A table refuses writes until its ref log is settled: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
+| `CASMountsFencedByGC` | `0` | `GC` fenced an expired mount. Check `system.cas_pool_members` for a member that should have unmounted cleanly |
+| `CASGCIsLeader`, `CASGCIsStopped` (async) | `1` on one server; `0` on all | No server leads `GC`, or `GC` is stopped: garbage stays |
+| `CASGCLastSuccessAgeSeconds` (async) | small on the leader | Absent until the server's first round as leader. Only the leader keeps it small |
+| `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate needs action: read `last_error` in `system.cas_gc` |
 | `CASGCIntentCreatesUnconfirmed` | `0` | A deletion intent create did not confirm. The blob stays a candidate. Sustained growth means store errors |
-| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody`, `CASBlobPublishDigestMismatch`, `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed` | `0` | An integrity or safety event. `GC` deletes nothing for the blob involved, and the server log names it. Meanings: [Antalya events](/antalya/metrics-and-events#cas) |
-| `CASFsckRunsFailed` | `0` | A `SYSTEM CAS FSCK` run ended with an exception. Run it again and read the exception |
+| `CASRequestReissue` | follows store trouble and write contention | The request engine retried a request. A retry that succeeds raises only this |
 | `cas_requests_total` (dimensional) | follows traffic | A rising `error` or `conflict` rate: see [reading `cas_requests_total`](#reading-cas-requests-total) |
 
-Counter notes that hold for every `system.events` counter:
-
-- A counter that never increased can be absent from `system.events`. Query with `system_events_show_zero_values = 1` to tell "never happened" from "not shown".
-- A restart resets `system.events`. For a total across restarts, sum the per-second deltas in `system.metric_log`.
+A restart resets `system.events`. For a total across restarts, sum the per-second values in `system.metric_log`.
 
 ### Reading `cas_requests_total` {#reading-cas-requests-total}
 
@@ -171,25 +161,6 @@ What it does not count, and why the `S3*` counters differ: [limits](/antalya/met
 **The first burst.** A cell appears at its first count, so a pool with no error has no `error` cell, and the first burst creates it at its final value. `rate` and `increase` miss it. Some rules count a missing cell as `0` to catch it: see the section "First burst" of `utils/cas-monitoring/README.md`.
 
 To find the cause, read `system.errors` (codes such as `S3_ERROR` or `NETWORK_ERROR`) and the `error` column of `system.blob_storage_log`. Neither says which CAS call failed: the labels do. Some rows of `system.errors` are normal on a healthy pool: [messages that look like errors but are normal](/antalya/cas/operations/troubleshooting#normal-noise). A `Delete` row of `system.blob_storage_log` for a CAS blob has `data_size = 18446744073709551615` (size not known): do not sum it.
-
-### Mount renewal and remount counters {#mount-renewal-remount-counters}
-
-These events are process-global. Compare deltas over the incident window and match them with `server_root_id` in `system.cas_log`.
-
-| Event | Counts |
-|---|---|
-| `CASMountLeasesLost` | One per `Live` to `TransientNotLive` recovery generation. Several per hour on one host is flapping |
-| `CASMountRemountsFailed` | One per whole remount attempt that did not restore `Live` |
-| `CASMountRenewalDeadlineExceeded` | One per bounded renewal (startup, remount, member removal) stopped because too little confirmed lease was left. A mount's own background renewal never counts here |
-
-```sql
-SELECT event, value
-FROM system.events
-WHERE event IN ('CASMountRenewalDeadlineExceeded', 'CASMountLeasesLost', 'CASMountRemountsFailed')
-SETTINGS system_events_show_zero_values = 1;
-```
-
-`system.cas_log` records only nontrivial renewals: a `MountLeaseRenew` row after a retry or a settling read, or a terminal `Conflict` or `Failed`. Every whole remount attempt writes one `MountRemount` row. A first-attempt success writes no row. The `reason` values are in [debugging](/antalya/cas/operations/debugging#trace-renewal-remount).
 
 ## Alert rules {#alert-rules}
 

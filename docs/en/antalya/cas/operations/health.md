@@ -190,6 +190,7 @@ SELECT disk_name, state, state_detail, write_admission_remaining_milliseconds, l
 - `system.cas_disks`: `state` = `WritesPaused`, `write_admission_remaining_milliseconds` = `0`.
 - Prometheus: `CASDiskIsLive_cas` = `0`, `CASDiskWritesPaused_cas` = `1`, the event `CASMountWritePauses` rises.
 - `INSERT` fails with code 210 (`NETWORK_ERROR`). A `SELECT` of column data fails the same way, later than writes. `SELECT count()` can still work.
+- Replicas can differ in `count()` until they converge.
 - **Before you retry a failed `INSERT`, read [failed insert](#failed-insert).** The message can hold the refusal text inside a commit phrase.
 - Table refs are refused for the last `cas_lease_safety_margin_ms` before the lease deadline. The message says `reads and writes of this disk are refused until the mount lease renewal is confirmed; retry the query then`.
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, for example `PUT pool/gc/server-roots/node1/mount: ... No route to host`.
