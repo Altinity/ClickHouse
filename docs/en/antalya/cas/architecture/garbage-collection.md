@@ -1,5 +1,5 @@
 ---
-description: 'The CAS garbage collector: leadership, the round phases, suppression, deletion intents and exact-token deletion, sharding, round cost, the rebuild, pool statistics, the checks of fsck, and observability.'
+description: 'The CAS garbage collector: the order of a round and why it matters, leadership, suppression, deletion intents, exact-token deletes, the commit, the rebuild, round cost, pool statistics and fsck.'
 sidebar_label: 'Garbage collection'
 sidebar_position: 8
 slug: /antalya/cas/architecture/garbage-collection
@@ -10,108 +10,93 @@ doc_type: 'reference'
 # CAS architecture — garbage collection {#garbage-collection}
 
 :::note
-This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+This page is for developers who change `Gc/CasGc.cpp`. To run CAS you do not need it: read [how it works](/antalya/cas/how-it-works) or the [overview](/antalya/cas).
 :::
 
 ## GC model {#gc-model}
 
-`GC` is the only place in `CAS` that ever deletes a blob body, and the only reachability-driven
-deleter of manifest bodies (a writer may exact-delete its own never-precommitted staged manifests
-when it abandons a transaction, and `SYSTEM CAS DROP POOL MEMBER` sweeps a dead member's manifest
-debris; neither consults in-degree). It runs as a
-background, lease-paced loop per mount (`Gc::runRegularRound`, `Gc/CasGc.cpp`), folding ref-log
-history into blob in-degree, condemning what reaches zero with a deletion intent, and deleting a
-body only in a later round whose cut still shows no reference. Each call to `Gc::runRegularRound` is one round
-execution. It first processes the `GC` lease by creating, renewing, observing or stealing it, then
-either returns as a follower, defers the fold when no destructive decision is due, or folds ref-log
-history into a new in-degree snapshot and publishes it.
+`GC` is the only code that deletes a blob body. It works in rounds (`Gc::runRegularRound`). A round reads the new ref log
+records, updates the set of references of each blob, and marks a blob without references for deletion. A **later** round
+deletes the body, if its own fresh view still shows no reference.
 
-This page uses the code's names. Map them to the [glossary](/antalya/cas/how-it-works#glossary) terms:
+- **References are a set of source edges, not a counter.** Adding the same edge twice changes nothing.
+- **Evidence is sealed in round `n` and used from round `n + 1`.** A round never deletes on what only it has seen.
+- **`GC` also deletes manifests by reachability.** Two other deleters exist, and neither reads the references: a writer
+  removes its own staged manifests that no precommit names, and `SYSTEM CAS DROP POOL MEMBER` removes the manifests of a
+  dead member.
+
+[`cas_gc_interval_sec`](/antalya/cas/configuration#disk-settings) is the pause between background rounds, not a limit on
+the duration of one.
+
+This page uses the names of the code. The user pages use the terms of the [glossary](/antalya/cas/how-it-works#glossary):
 
 | Code name | User term |
 |---|---|
 | `CAS` on an object (`gc/state`, the catalog, a mount slot) | conditional write (compare-and-swap) |
+| fold | read the new ref log records and update the references |
 | life, `incarnation` | one namespace from its creation to its removal; a re-created table is a new life |
 | mount, mount slot, server root | mount lease, its object `gc/server-roots/<server id>/mount`, server id |
 | body | blob |
 | `candidate`, `pending`, `standing` row | condemned blob in each state |
 | fence-out | fence |
 
-The [`cas_gc_interval_sec`](/antalya/cas/configuration#disk-settings) disk setting controls the
-normal interval between background round executions. It is a scheduler
-cadence, not a limit on the duration of one round execution. Round duration depends on the amount
-of ref-log, manifest, candidate, and cleanup work and on the configured per-round work budgets. A
-manual `SYSTEM CAS GC RUN` can request a round execution without waiting for the interval.
-
-This page covers leadership, the round's phases, condemnation and deletion, sharding,
-round cost, the rebuild, pool statistics, the checks of `fsck`, and observability. Manifest and ref mechanics that `GC` folds are covered on the
-[manifests-and-refs page](/antalya/cas/architecture/manifests-and-refs); the writer-versus-`GC`
-race over one blob is covered on the
-[blob-protocol page](/antalya/cas/architecture/blob-protocol#writer-gc-race).
+What `GC` folds is on [manifests and refs](/antalya/cas/architecture/manifests-and-refs). Why its deletes are safe against
+a concurrent writer is on [the writer-versus-GC race](/antalya/cas/architecture/blob-protocol#writer-gc-race).
 
 ## The round {#the-round}
 
-A folding round execution runs the phases of this table in order, with exactly one commit `CAS` over
-`gc/state` (`Gc::runRegularRound`, `Gc/CasGc.cpp`; the order is `kFoldingRoundPhases` in
-`Gc/CasGcPhaseNames.h`). Every round execution starts with `AcquireLease`, but a follower or a deferred
-round execution returns before that commit.
+The phases run in this order (`kFoldingRoundPhases`, `Gc/CasGcPhaseNames.h`). A folding round publishes its result with
+exactly one conditional write of `gc/state`, in `CommitRound`.
 
 | # | Phase | Runs on | What it does |
 |---|---|---|---|
-| 1 | `AcquireLease` | always | Create, renew, observe or steal the lease inside `gc/state`. The only phase a round that does not lead emits |
-| 2 | `ReconcileNamespaceCatalog` | leader | Resolve catalog `Removing` rows whose cleanup evidence the adopted parent already sealed; drop the completed ones, and cancel `Creating` rows whose creator's mount slot proves it cannot finish, before defer or new fold work |
-| 3 | `CheckMountLeases` | leader | One `LIST` of `gc/server-roots/`, one `GET` per mount slot, fence-out `PUT` for any mount whose write-token has held stable past the threshold |
-| 4 | `PlanFold` | leader | One full `LIST` of `cas/ns/stream/`, build the catalog-keyed ref walk plan; decide `DEFER` (fewer changed rows than the fold threshold, no deletion due, defer limit not reached) or continue to a full fold |
-| 5 | `LoadParentRuns` | fold | Capture the parent fold seal's run references before the fold mutates the in-memory generation/attempt |
-| 6 | `GroupRefObjects` | fold | Regroup the one `LIST` of `PlanFold` into per-namespace listings — no I/O, the keys are already in hand |
-| 7 | `LoadFoldState` | fold | `GET` and decode the adopted fold seal that anchors this fold's coverage |
-| 8 | `ReadRefChanges` | fold | `GET` every new ref-log record and every referenced manifest, extracting blob source edges |
-| 9 | `ListDeletionIntents` | fold; absent from a round whose destruction is suppressed | One `LIST` page of `blob-intents/` from the stored cursor, nominating [deletion intents](#orphan-intents) that have no row |
-| 10 | `ReduceBlobReferences` | fold | Merge prior edges, new deltas, the parent's rows and the nominated intents: create an intent for each blob that reached zero, spare referenced blobs, decide body and intent deletes, adopt orphan intents |
-| 11 | `WriteFoldSeal` | fold | Write the new fold seal once, write-once deterministic, adopting a byte-identical replay instead of rewriting it |
-| 12 | `WritePoolStatistics` | fold | Write the pool statistics object `fold_stats` next to the seal. Advisory: a failure leaves the statistics unknown and never fails the round |
-| 13 | `DeleteScheduledBlobs` | fold | Delete blobs from already committed `pending` rows in conditional chunks using the tokens from `ReduceBlobReferences`, then remove eligible deletion intents and write the outcome logs |
-| 14 | `CommitRound` | fold | Retention-prune old generations, then publish the single `gc/state` `CAS` that adopts the whole round |
-| 15 | `ReclaimUnusedGenerations` | post-`CAS` | Reclaim a generation a ref moved off during this round, which the ordinary retention prune already skipped and will not revisit |
-| 16 | `DeleteRemovedPartManifests` | post-`CAS` | Delete manifest bodies whose owner-removal minus-one edge the `CAS` of `CommitRound` just adopted |
-| 17 | `DeleteOrphanManifests` | post-`CAS`, right after `DeleteRemovedPartManifests` | Exact-token deletion for the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep), after `CommitRound` adopted each candidate's blob-source retirements and the cursor |
-| 18 | `DeleteRemovedNamespaceObjects` | leader; suppressed on `DEFER` | Pages of the perpetual namespace janitor under a time budget, reclaiming dead-life debris |
-| 19 | `DeleteFoldedRefObjects` | post-`CAS` | Prune ref logs and snapshots once both fold coverage and a live snapshot make them safe to delete |
+| 1 | `AcquireLease` | always | Creates, renews, observes or steals the lease in `gc/state`. The only phase of a round that does not lead |
+| 2 | `ReconcileNamespaceCatalog` | leader | Erases catalog rows of removals that the adopted seal proves complete. Cancels `Creating` rows whose creator cannot finish |
+| 3 | `CheckMountLeases` | leader | Fences every mount whose token has not moved for the threshold |
+| 4 | `PlanFold` | leader | Lists `cas/ns/stream/` once, reads the catalog, and decides: fold or defer |
+| 5 | `LoadParentRuns` | fold | Remembers the runs that the adopted seal references |
+| 6 | `GroupRefObjects` | fold | Groups the listed keys by namespace. No request |
+| 7 | `LoadFoldState` | fold | Reads the adopted seal: the base of this fold |
+| 8 | `ReadRefChanges` | fold | Reads every new ref log record and the manifests it names |
+| 9 | `ListDeletionIntents` | fold, not suppressed | Lists one page of `blob-intents/` to find intents without a row |
+| 10 | `ReduceBlobReferences` | fold | Merges the changes per shard. Creates intents and decides every delete |
+| 11 | `WriteFoldSeal` | fold | Writes the new seal once |
+| 12 | `WritePoolStatistics` | fold | Writes `fold_stats` next to the seal. A failure never fails the round |
+| 13 | `DeleteScheduledBlobs` | fold | Deletes bodies, then intents. Writes the outcome logs |
+| 14 | `CommitRound` | fold | Prunes old generations, then writes `gc/state` |
+| 15 | `ReclaimUnusedGenerations` | after the commit | Deletes a generation that a run left in this round |
+| 16 | `DeleteRemovedPartManifests` | after the commit | Deletes the manifests of removed parts |
+| 17 | `DeleteOrphanManifests` | after the commit | Deletes the manifests that the orphan sweep nominated |
+| 18 | `DeleteRemovedNamespaceObjects` | leader | Deletes objects of removed namespaces, page by page |
+| 19 | `DeleteFoldedRefObjects` | after the commit | Deletes ref logs and snapshots that nobody needs |
 
-The numbers are the `phase_number` of a folding round in `system.cas_gc_log` and `system.cas_gc`. A rebuild
-numbers its own, shorter list: see [Rebuild](#rebuild).
+The number is `phase_number` in `system.cas_gc_log` and `system.cas_gc`. A [rebuild](#rebuild) numbers its own, shorter
+list. The metrics of each phase are in [phase metrics](/operations/system-tables/cas_gc_log#phase-metrics).
 
-Each phase writes a `PhaseFinish` row to `system.cas_gc_log`; [its keys](/operations/system-tables/cas_gc_log#phase-metrics)
-are listed there.
+A deferred round runs `DeleteRemovedNamespaceObjects` right after `PlanFold`, with deletes off, and ends. It writes no
+fold artifact and no commit.
 
-`ReconcileNamespaceCatalog`, `CheckMountLeases` and `PlanFold` run on every leader round; a follower returns
-after `AcquireLease`. The later phases run only when `PlanFold` decides to fold, except
-`DeleteRemovedNamespaceObjects`: it runs on every leader round, on a `DEFER` right after `PlanFold`. A `DEFER`
-verdict is therefore not a bare no-op: it still runs one bounded
-namespace-janitor page with `suppress_destructive = true` — listing and classification only, no
-deletes and no cursor advance — and then returns, publishing no fold artifact and no commit `CAS`.
-Its lease `CAS` may already have created or renewed the lease in `AcquireLease`:
+**Orders that must not change:**
 
-```mermaid
-flowchart LR
-    D4{"PlanFold"} -->|"below the fold threshold,<br/>no deletion due"| DEF["DEFER: one suppressed<br/>namespace-janitor page, then return"]
-    D4 -->|"changed namespace rows, or a deletion due"| FOLD["LoadParentRuns and the later phases:<br/>full fold and round commit"]
-```
+- **`ReconcileNamespaceCatalog` before `PlanFold`.** A removal that the adopted seal proves complete is settled before the
+  round takes its catalog cut, and before it can defer.
+- **`PlanFold` lists the stream first and reads the catalog after it.** A listed life that the later catalog does not name
+  is dead: it gives no work.
+- **The stop of every namespace is fixed before any manifest is read.** Otherwise a busy writer keeps the round going.
+- **Suppression is computed after the whole intake and before the merge.** Every destructive step comes later and reads
+  that one value.
+- **Body deletes answer before intent deletes are sent.** The intent must outlive the body.
+- **The prune comes before the commit, so it may use only published state.** It spares what the adopted seal references: if
+  this commit loses, the winner still needs those runs.
+- **Manifests are deleted after the commit.** The commit adopts their minus-one edges. A manifest deleted earlier would be
+  missing when a lost round is folded again.
+- **`DeleteOrphanManifests` comes before the last two phases.** The commit has moved the sweep cursor past its nominations.
+  The last two phases resume by themselves in the next round.
 
-Orderings that are load-bearing:
+### When a round deletes nothing {#suppression}
 
-- **`ReconcileNamespaceCatalog` before `PlanFold`** — a row proved complete by the adopted parent is resolved
-  before `DEFER` or any successor plan can publish.
-- **`DeleteRemovedPartManifests` after `CommitRound`** — manifest bodies are deleted only after the `CAS`
-  adopted their decrements.
-- **The prune of `CommitRound` before its `CAS`** — a pre-`CAS` destructive action may rely only on already-
-  published state.
-
-### Suppression of destructive work {#suppression}
-
-A round whose view of the references may be incomplete still folds, but deletes nothing. The fold computes
-`suppress_destructive` once, after the intake (`Gc/CasGc.cpp`, the end of the fold's intake), and every destructive
-site of the round reads that one value, so the sites cannot disagree:
+A round whose view of the references may be incomplete still folds and commits, but it deletes nothing. The fold computes
+one value, once, and every destructive site reads it. So the sites cannot disagree:
 
 ```text
 suppress_destructive = !anomalies.empty() || !carried_holds.empty() || !frontier_complete
@@ -120,1369 +105,852 @@ suppress_destructive = !anomalies.empty() || !carried_holds.empty() || !frontier
 
 | Term | True when |
 |---|---|
-| `anomalies` | the round recorded an [anomaly](#gc-anomalies) |
-| `carried_holds` | the seal about to be made durable carries a hold |
-| `!frontier_complete` | a namespace of the universe is unproven (`frontier_proven ≠ frontier_namespaces`), the universe is empty but the catalog cut did not prove it empty (a `Creating`-only catalog), or the caller supplied no universe |
-| `stop_seen` | the final intake poll saw a stop request (`ReadRefChanges`) |
-| `parent_unconfirmed` | the [parent check](#reduce-blob-references) after the intake did not show the leased version. It is sent only when the parent holds a `pending` or `standing` row; the metric `is_parent_unconfirmed` is on the `ReduceBlobReferences` row |
-
-Terms of the table:
-
-- The *universe* is the `Live` and `Removing` rows of the round's catalog cut ([`ReadRefChanges`](#read-ref-changes)).
-- A namespace is *proven* when its walk reached its stop or a terminal record. `frontier_namespaces` counts the
-  universe; `frontier_proven` counts its proven part.
-- A *hold* is a per-namespace stop of the fold, recorded in the seal ([GC anomalies](#gc-anomalies)).
-
-Under suppression the round does not:
-
-- delete a blob body or a deletion intent;
-- create the intent of a carried `candidate` row;
-- list or adopt orphan intents (`ListDeletionIntents` does not run);
-- plan the orphan-manifest sweep or adopt its cursor;
-- prune generations or reclaim a hand-off (`CommitRound`, `ReclaimUnusedGenerations`);
-- delete manifests or ref objects (`DeleteRemovedPartManifests`, `DeleteOrphanManifests`,
-  `DeleteFoldedRefObjects`).
-
-The namespace janitor lists and classifies one page, without deletes and without a cursor advance.
-
-The round still creates the intents of fresh condemnations and transitions, writes rows, spares and carries. None of
-these removes anything a writer relies on. A carried `candidate` row waits for an unsuppressed round to create its
-intent.
-
-The `RoundFinish` row shows suppression as `is_deletion_suppressed`, and `CASGCFoldsSuppressed` counts it. The fold
-logs one line with the cause and the frontier deficit: a WARNING for a cause on the pool, an INFO line for a stop
-request alone or a missing universe.
-
-### Fail-closed aborts {#fail-closed-aborts}
-
-A throw before the commit `CAS` means no successor state is adopted. The exact-token deletes and the prune that
-earlier phases justified from *already* published state may have run; they are idempotent. The checks
-that throw: unapplied transactions and a cursor/apply mismatch (both
-`CORRUPTED_DATA`, checked between `ReduceBlobReferences` and `WriteFoldSeal`), a missing adopted seal, a table with a snapshot
-but no surviving log and no cursor, a non-total condemned summary (all `CORRUPTED_DATA`), and an
-observed delete marker (`CAS_DELETE_MARKER`). The per-phase "fails the round
-if" lists below name the protocol checks; an uncaught backend or decode exception fails the round
-execution too.
-
-## `AcquireLease` — lease {#acquire-lease}
-
-Establishes whether this GC may run the round. There is no separate lease object: the lease lives
-inside `gc/state` as `{owner, seq}`, and a round is authorized by winning a token-guarded `CAS` on
-that object.
-
-- **Runs on:** always — the only phase a round that does not lead emits
-- **Reads:** `gc/state`; `gc/hb` (only when another GC owns the lease)
-- **Writes / deletes:** one successful `CAS` on `gc/state` (acquire, renew or steal); a conflict is
-  re-observed and re-decided by the request engine, at most 100 times, each request within its own window
-  (`cas_request_window_ms`); no deletes
-- **Safety:** the lease is *work de-duplication, not mutual exclusion* — see below
-- **Fails the round if** (`CORRUPTED_DATA`): this `Gc` instance saw `gc/state` before and it has since
-  disappeared; `gc/state` is absent and a one-key `LIST` under `gc/gen/` finds a key (`gc/state is absent on a pool
-  with GC history; run SYSTEM CAS GC REBUILD`); `gc/state` does not decode; the `gc_shards` in `gc/state` disagrees
-  with the pool's `_pool_meta` value
-
-```mermaid
-%%{init: {"flowchart": {"curve": "linear", "nodeSpacing": 15, "rankSpacing": 20}, "themeVariables": {"lineColor": "#000000"}}}%%
-flowchart TD
-    READ["GET gc/state"] --> EXISTS{"gc/state exists?"}
-    EXISTS -->|yes| OWNER{"lease.owner = gc_id?"}
-    EXISTS -->|no| OBSERVED{"Observed before, or<br/>keys under gc/gen/?"}
-    OWNER -->|yes| RENEW["Renew"]
-    OWNER -->|no| NEVER{"owner 0 and seq 0?"}
-    NEVER -->|yes| ACQUIRE
-    NEVER -->|no| STEALABLE{"Steal allowed and both<br/>lease and heartbeat frozen?"}
-    OBSERVED -->|yes| CORRUPT["CORRUPTED_DATA"]
-    OBSERVED -->|no| ACQUIRE["Acquire"]
-    STEALABLE -->|yes| STEAL["Steal"]
-    STEALABLE -->|no| FOLLOWER["Follower"]
-```
-
-**Acquire / renew.** If `gc/state` is absent, this `Gc` never saw it and no key exists under `gc/gen/`, this GC
-creates it with `owner = gc_id`, `seq = 1`, and fixes `gc_shards`. The first round creates `gc/state` before its
-first write under `gc/gen/`, so a key there means a lost state. A `LIST` that misses such a key only creates a fresh
-state; a `LIST` never invents a key, so it never refuses a pool without history. If `lease.owner` is already this
-`gc_id`, it increments `seq` with a token-guarded `CAS`. Non-lease fields are always preserved; a conflict causes a
-bounded re-read.
-
-**Follower / steal.** If another GC owns the lease, this GC reads `gc/hb` and normally reports
-`NotLeader`. The leader advances an advisory `gc/hb` object; the heartbeat proves activity but
-grants no authority. A candidate compares `(lease.owner, lease.seq)` and the `gc/hb` writer/sequence
-against what it recorded on its *previous* scheduled round. If either signal moved, the owner is
-live and the candidate records a fresh observation and backs off. A steal is allowed only when both
-signals stayed frozen across two paced observations; the candidate then rewrites `lease.owner`,
-increments `seq`, and `CAS`es. A conflict is re-observed and re-decided; if the refreshed state
-shows a live incumbent the steal declines and the round finishes `NotLeader`. A new process has no
-recorded observations, so it can never steal on first sight. A pool is therefore without a leader for one to two
-`cas_gc_interval_sec` after its leader stops, and during the first interval after start. A manual `SYSTEM CAS GC RUN` may
-acquire or renew but never steals. It shows the foreign lease it reads in `system.cas_gc` but does not record it as an observation: only a round that acquires or renews the lease, or a scheduled round that sees a live incumbent, does. A manual run that returns `NotLeader` therefore does not arm a steal and does not make a later vanished `gc/state` a `CORRUPTED_DATA` error.
-
-**A lease that was never held.** A `gc/state` whose lease reads `owner = 0` and `seq = 0` was written by no GC:
-`cas-migrate-pool` creates it so on a pool that never ran GC. Any caller takes it with the conditional write at once,
-a manual run included, because `gc_id` `0` is reserved and no incumbent can be alive. A lease that has ever been held
-is never taken that way.
-
-**The `CAS` token.** Acquire / renew / steal return the `gc/state` version's backend token; the
-`CAS` of `CommitRound` uses it, so any intervening write to `gc/state` rejects a stale leader's commit. The
-resulting `lease.seq` is the folding round's attempt id.
-
-**Safety after leadership changes.** A deposed leader may keep running; correctness does not need
-exclusive execution:
-
-1. a folding round is published by exactly one commit `CAS` — a deposed leader's commit fails and
-   its candidate generation is never adopted;
-2. every fold artifact is written under that leader's own attempt number, invisible to readers and
-   reclaimed by generation pruning;
-3. destructive pre-`CAS` actions are justified only by already published durable state, so they
-   are replay-idempotent;
-4. deletes are exact-token, so a stale leader can never delete a newer incarnation.
-
-## `ReconcileNamespaceCatalog` — pre-fold ref drain {#reconcile-namespace-catalog}
-
-Finishes namespace removals that the last committed fold already proved safe: removes the matching
-`Removing` row from the ref catalog. Removal is split across rounds — one fold writes
-`cleanup_evidence` into its seal, this phase of a *later* round acts on it — so it never trusts
-evidence from the fold running now.
-
-- **Runs on:** always (leader), including on a round that later returns `TooFewChanges`
-- **Reads:** the adopted fold seal (`ref_lives` coverage + `cleanup_evidence` only); the ref
-  catalog; `gc/state` (leadership re-check around every write); one mount slot `GET` per creator of a `Creating`
-  row, to decide whether that row can still finish (see [creation](/antalya/cas/architecture/namespaces#creation))
-- **Writes / deletes:** rewrites the ref catalog via `CAS` to drop each eligible row (not a backend
-  `DELETE`); no blob, manifest or namespace-object deletes
-- **Safety:** a row is dropped only if the adopted parent seal carries `cleanup_evidence` for the
-  *same* `incarnation` and that life has no coverage hold; each write is token-guarded and checked
-  against `gc/state` around the write
-- **Fails the round if:** `gc/state` points at a missing parent seal (`CORRUPTED_DATA`, or `ABORTED` when a `HEAD`
-  of `gc/state` then shows another version or no object: the leadership was lost); leadership changes mid-drain (`NETWORK_ERROR`; the round ends `Failed`, or `Cancelled` after a stop, and the next round retries — a write
-  already sent stays safe, authorized by the parent seal and the catalog token)
-- **Retry order:** when an erase is refused because the catalog changed, the drain pauses first
-  (full-jitter backoff, growing to 5 s), then re-reads the catalog, then sends the next erase against
-  that fresh read. A catalog write that lands during the pause therefore cannot refuse the next erase.
-  A permanently contended catalog ends the drain with `NETWORK_ERROR` after
-  100 erases on one row, with no pause after the last. Each erase request has its own window.
-
-On a fresh pool (`snap_generation = 0`) the phase is a no-op that still emits its phase row; it can
-first remove a row only in a leader round *after* some earlier fold committed a generation. The phase is a
-barrier: `CheckMountLeases` starts only once every parent-authorized removal has been resolved.
-`DeleteRemovedNamespaceObjects` later deletes the old namespace's physical `_log` / `_snap` / `_ckpt` / `_files`
-objects.
-
-## `CheckMountLeases` — mount lease check {#check-mount-leases}
-
-Checks each mounted writer for liveness and fences any writer incarnation that stopped renewing its
-mount lease. It watches the backend token of each `mount` object. The GC heartbeat `gc/hb` belongs to `AcquireLease`.
-
-- **Runs on:** always (leader), fold and deferred paths
-- **Reads:** `LIST` of `gc/server-roots/`, then a `GET` of each `<server_root_id>/mount`
-- **Writes / deletes:** a token-guarded `PUT` per fenced mount (`gc_fenced = true`, `seq + 1`); no
-  deletes
-- **Safety:** fences only after this leader's own clock has watched the mount's write-token unchanged for the
-  [observation threshold](/antalya/cas/architecture/mounts-and-leases#observation). The
-  write is guarded by that exact token. A completed fence-out stays valid even if this GC later loses
-  leadership. `expires_at_ms` (another host's wall clock) is never trusted.
-- **Fails the round if:** a store request, or the decoding of a mount slot, throws. A per-mount `PUT` conflict is
-  re-observed and re-classified within the standard write policy, and a mount whose incarnation moved is classified
-  `live`. A stop request ends the phase
-
-The first observation of any mount is always `live`. A mount with
-`min_active = UINT64_MAX` is a clean farewell (`terminated`). Results feed metrics and events only —
-`PlanFold` takes no input from them.
-
-## `PlanFold` — defer decision {#plan-fold}
-
-Builds the round's one ref-stream work plan and decides `fold` vs `defer`. `fold` continues to
-`LoadParentRuns` and builds a new in-degree snapshot; `defer` skips generation construction and the commit.
-
-- **Runs on:** always (leader)
-- **Reads:** one full `LIST` of `cas/ns/stream/` (key names only); the ref catalog; the adopted fold
-  seal (twice, on an adopted generation)
-- **Writes / deletes:** none
-- **Safety:** a missing / invalid / incomplete adopted seal cannot produce a quiet defer — the
-  deletion-due check refuses to defer and the plan read surfaces the bad state
-- **Fails the round if:** the plan-building seal read reports an invalid adopted seal. When the adopted seal is
-  missing and a `HEAD` of `gc/state` shows another version, a newer leader's retention removed it; when it shows no
-  object, the state itself is gone, and this leader's next lease fails with `CORRUPTED_DATA`. Either way the round ends with
-  `ABORTED` ("gc/state moved during the round"), as a lost commit does
-
-The plan has one row per admitted catalog life (`Live` or `Removing`; `Creating` excluded), joining
-its last folded position, its greatest listed `_log` position, and the keys later phases need. A row
-is *changed* when the listed `_log` is newer than the last folded position. `PlanFold` chooses `fold`
-if any of: changed rows ≥ `gc_fold_threshold` (default 1); an adopted shard has a published pending
-delete; an adopted shard has a `candidate` row condemned before this round
-(`oldest_nonpending_condemn_round < round + 1`); or `gc_fold_max_defer_rounds` (default 8)
-consecutive defers were reached (`shouldDeferRound`, `Gc/CasGc.cpp`). Both thresholds are internal `PoolConfig`
-fields, not disk settings. The count of consecutive defers lives in the memory of the `Gc` instance. On `defer`, one
-suppressed namespace-janitor page runs (the work of `DeleteRemovedNamespaceObjects`) and the round returns without a commit. On `fold`,
-`GroupRefObjects` reuses this plan and the same `LIST`.
-
-Planning also counts each `Removing` namespace that has stayed `Removing` for `gc_stuck_removal_rounds` rounds
-(default 10, a `PoolConfig` field) without cleanup evidence, once per planning pass, in `CASGCStuckRemovals`. The
-count is diagnostic only: it changes no decision of the round.
-
-`PlanFold` also decides whether the orphan-manifest sweep may take a page in this fold: see
-[the sweep schedule](#orphan-sweep-schedule).
-
-## `LoadParentRuns` — parent seal read {#load-parent-runs}
-
-Copies the adopted fold seal's run references into memory before the new fold can
-overwrite them. "Parent" is the prior GC state the new one builds on, not a key-hierarchy parent.
-
-- **Runs on:** fold path only
-- **Reads:** the adopted fold seal (its run-reference list only, never the run objects)
-- **Writes / deletes:** none
-- **Safety:** read-only; a stale leader's saved list only feeds decisions its own commit `CAS` gates
-- **Fails the round if:** the seal is unreadable — a seal that vanished after `PlanFold` yields an
-  empty list here, and `LoadFoldState` re-checks and reports `CORRUPTED_DATA` before the commit
-
-An adopted seal can reference a run stored under an older generation, and the new fold may replace
-that run and stop referencing its old generation. Keeping the parent's references lets `CommitRound`
-shield those generations from retention pruning if the commit loses, and lets `ReclaimUnusedGenerations` reclaim a
-generation the parent referenced but the new seal does not. Empty on a fresh pool.
-
-## `GroupRefObjects` — fold ref group {#group-ref-objects}
-
-Regroups the flat key list of `PlanFold` into per-namespace listings against the catalog cut it read.
-No backend I/O.
-
-- **Runs on:** fold path only
-- **Reads:** nothing (keys already in memory from `PlanFold`)
-- **Writes / deletes:** none
-- **Safety:** the fold is catalog-authoritative — a namespace exists iff the catalog cut names its
-  incarnation; the `LIST` is only a per-namespace hint
-- **Fails the round if:** a ref-object key under the stream prefix is unparseable — the round aborts
-  the ref walk, produces no ref delta, advances no cursor, records the `ref_folding_aborted`
-  anomaly, and forces [suppression](#suppression) for the whole round (not re-raised)
-
-Also computes an empty-universe proof (catalog snapshot has a token and zero entries of any state)
-used by the [destructive gate](#suppression). A malformed key does not skip the `_ckpt` reads of `ReadRefChanges`.
-
-## `LoadFoldState` — fold seal read {#load-fold-state}
-
-Reads the adopted fold seal that anchors this fold's coverage and sets up the fold's base state (the
-prior coverage view, the mutable successor, the new generation / attempt numbers).
-
-- **Runs on:** fold path only
-- **Reads:** the adopted fold seal, twice at the same address. The first read serves only the
-  missing-seal check below; the second supplies the parent run references and the condemned
-  summary. The second read repeats the first: same generation, attempt and bytes
-- **Writes / deletes:** none
-- **Safety:** read-only
-- **Fails the round if:** the adopted seal is absent while `snap_generation > 0` — `gc/state` points
-  at a missing artifact (`CORRUPTED_DATA`), and GC stops reclaiming on this pool (see
-  [GC refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt)). When a `HEAD` of
-  `gc/state` then shows another version or no object, the round ends with `ABORTED` instead
-
-The fold's writes land under `attempt = lease.seq` and `new_generation = snap_generation + 1`, while
-reads of the parent generation keep using `snap_attempt`. On a fresh pool both reads return nothing
-and the fold starts from an empty baseline.
-
-## `ReadRefChanges` — fold ref intake {#read-ref-changes}
-
-Reads every new ref-log record of every walkable namespace and the manifests it references,
-extracting blob source edges. Usually the dominant read phase on ref-log- and manifest-heavy rounds.
-
-- **Runs on:** fold path only
-- **Reads:** one `_ckpt` per namespace in the universe; `_log` records from the successor of each
-  namespace's cursor to the stop the round fixes for that namespace before it reads any manifest (see
-  *The stop* below), or to a terminal record; one manifest body per folded owner edge; extra `_log`
-  reads to find the successor of a cursor this GC process does not remember
-- **Writes / deletes:** none (the successor seal's `cleanup_evidence` rows are written between this
-  phase's timer and the timer of `ReduceBlobReferences`)
-- **Safety:** per-namespace failures stay per-namespace — a *hold*, never a whole-round abort. A
-  concurrent writer appending mid-round changes nothing: the round fixes where each namespace's walk
-  ends before it reads any manifest. A record appended after that is not folded this round, and the
-  next round folds it. Transactions apply atomically; the durable cursor advances once per fully
-  folded record.
-- **Fails the round if** (`CORRUPTED_DATA`): a manifest body whose ref / namespace disagrees with its
-  key; a table with no sealed cursor whose baseline logs are already gone; a sealed cursor that does
-  not close the run the walk produced; a `RemoveNamespace` for a namespace absent from the catalog
-  cut
-- **Log lines:** one `INFO` line per folding round when planning ends, `CAS GC ref intake planned`, and
-  while the walk is in its second pass at most one `CAS GC ref intake progress` line per minute. Neither
-  changes any decision
-
-**The universe** is exactly the `Live` and `Removing` rows of the frozen catalog cut. A namespace
-the hint of `PlanFold` omitted, with no carried hold and no `_ckpt`, is walked only while
-`gc_frontier_probe_budget` lasts (a `PoolConfig` field, not a disk setting; unbounded by default); once spent, the rest ride their cursors verbatim and the round is
-suppressed. **The walk** starts at the successor of the cursor (or at the namespace's first key,
-`{life_epoch, 1}`, when nothing is folded yet) and follows the chain by exact `GET`.
-
-**The stop.** Before it reads any manifest, the round fixes each namespace's stop with exact `GET`s:
-
-- It reads the first key, then the greatest key the listing names in that epoch, if that one is higher.
-- From the higher present key it probes in doubling steps to the first absent key, then bisects back.
-- The stop is the absent key right after the last present one. For a quiet namespace it is the first key.
-- A seal sends planning to the epoch the seal names. A terminal record, a malformed ref record or
-  more than 64 seal crossings leave the namespace without a stop.
-
-The walk applies records up to the stop and ends there. A record appended at or above the stop after
-planning is left to the next round. A key at or below the greatest key planning read present in its epoch
-must hold a record. If the walk reads it absent, a record was lost: the namespace is held, not proven. Most
-such keys are ones planning skipped between two probes. A body planning read is applied without a second
-read, for at most 64 MiB of such bodies per round; beyond that the walk reads the body again.
-
-A namespace is *proven* only when its walk reaches the stop or a terminal record. Any other exit — a
-hold, an unusable checkpoint, the probe budget, the time slice, a stop request, or a key past what
-planning observed — leaves it unproven and [suppresses](#suppression) the round.
-
-**The time slice.** The ref intake of one round has a slice of 30 minutes. Planning time counts against
-it. The slice never cuts pass 1, which gives every namespace its start and one read window, so a round
-that is not stopped proves every quiet namespace. Pass 2 continues the unfinished walks from
-`round mod n` and starts no read after the slice ends. A namespace whose walk does not reach its stop
-inside the slice stays unproven. That round folds, seals and keeps the cursor it reached, but deletes
-nothing. The next round continues from that cursor.
-
-**A stop request** (`SYSTEM CAS GC STOP`, `SYSTEM CAS FORGET`) ends a background round's ref intake at its next
-step: before the next planning probe of a namespace, before the next record of the walk (in either pass), and
-between two cancellations of the mount's own unfinished table creations. Every namespace not finished then stays
-unproven, as at the end of the slice. The intake polls once more after its last walk. A stop request seen by
-that final intake poll suppresses the round's destructive work, even when every namespace finished or the
-catalog is empty. After the intake the round deletes no blob bodies, deletion intents, ref logs, manifests or
-snapshot generations. Catalog rows cleaned up before the fold may already be erased. The next round continues.
-
-A stop request also ends `ReconcileNamespaceCatalog` and `CheckMountLeases` at their next step,
-and the round ends `Cancelled`. An erase or fence already sent still completes. A stop request does not interrupt:
-
-- requests already sent;
-- the reads of checkpoints at the start of the intake;
-- the resolution of a namespace's starting position when it has no remembered one, which can follow one link per epoch;
-- a round past its final intake poll: it finishes, deletes included;
-- a manual `SYSTEM CAS GC RUN`: `SYSTEM CAS GC STOP` waits until that round ends.
-
-The slice bounds only pass 2, so on a large backlog the intake can run longer than the slice. A manual
-[`SYSTEM CAS GC RUN`](/antalya/cas/reference/statements#sql-gc-run) is synchronous: when the client's
-`receive_timeout` expires first, the round goes on and may delete.
-
-**What a quiet namespace costs.** One `_ckpt` `GET` and one probe of the cursor's successor, which is the
-proof that nothing was appended. When the GC process does not remember the cursor's successor, resolving it
-can issue additional `GET`s: none in some cases, several when it follows links across epochs.
-
-**Read-ahead.** The checkpoint, walk-position and manifest reads of the intake, and the `HEAD`s of untouched `pending` rows at zero and of spared rows in
-`ReduceBlobReferences`, are hinted ahead onto a [bounded pool](#round-budgets). The walk takes them at the sites and in
-the order of the inline reads. Every decision, decode, counter and event therefore stays on the round thread, and the
-result does not depend on `cas_gc_io_concurrency`. The two kinds of `HEAD` each keep a window of their own, so a run of
-one kind cannot hold the look-ahead of the other. A hinted key the walk never takes is a wasted request, for example
-past a hold, the end of the time slice or a stop request.
-
-The profile events are `CASGCReadAheadHits`, `CASGCReadAheadMisses` and `CASGCReadAheadWasted`
-([events](/antalya/metrics-and-events)). A low share of hits or a high wasted count points at `cas_gc_io_concurrency`
-or at walks that stop early; the [phase metrics](/operations/system-tables/cas_gc_log#phase-metrics) name the family of
-reads.
-
-## `ListDeletionIntents` — intent sweep list {#list-deletion-intents}
-
-Lists one page of `blob-intents/` so that a [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent)
-with no row gets one. See [orphan intents](#orphan-intents).
-
-- **Runs on:** fold path, in a round whose destruction is not suppressed. A suppressed round lists
-  nothing and emits no row for this phase
-- **Reads:** one `LIST` page of up to `cas_intent_sweep_list_budget_keys` keys, resuming from
-  `intent_sweep_cursor` in `gc/state`. It is sent after the round's reference cut
-- **Writes / deletes:** none
-- **Safety:** a listed key only nominates. The state of the blob comes from a `HEAD` in
-  `ReduceBlobReferences`, and nothing is deleted in the round that adopts an intent. A nomination alone does not
-  make a shard merge: see [orphan intents](#orphan-intents)
-
-## `ReduceBlobReferences` — fold reduce {#reduce-blob-references}
-
-Recomputes the per-shard in-degree snapshot and computes the round's single destructive gate.
-
-- **Runs on:** fold path only
-- **Reads:** streaming `GET` of each referenced parent run segment; one `HEAD` per blob that needs
-  the body's current token (a blob that reached zero, a `pending` row at zero, an adopted orphan). The `HEAD` of a
-  blob that reached zero in the round and has no row is sent in the same job as its intent create. The `HEAD`s of
-  untouched `pending` rows at zero and of spared rows are read ahead when `cas_gc_io_concurrency` is above 1. The
-  `HEAD` of a touched row at zero, whatever its state, and of an orphan adoption runs inline on the round thread.
-  One `GET` for an intent that already exists. When
-  orphan-sweep planning runs: a `LIST` page of `cas/manifests/`, a `GET` per candidate, plus
-  `gc/state`, the adopted seal, the catalog, and per namespace the mount slot, the recovery base (`_ckpt`,
-  `_snap` and its logs) and the tail `_log`.
-- **Writes / deletes:** one `PUT` per rewritten run segment; one conditional `PUT` (`If-None-Match`)
-  per [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent) it creates, sent in the
-  fold and answered before the row is written. For a blob that reached zero in the round and has no row, the `HEAD`
-  and the create run as one job on the GC I/O pool: `HEAD`, then the create when the `HEAD` shows a body to
-  condemn. A create for a row runs as a job too. No deletes: the decided deletes run in
-  `DeleteScheduledBlobs`. The fold takes
-  answers in send order, and each row is written only after its own answer. Three separate bounds apply:
-  - requests in flight on the GC I/O pool: at most `cas_gc_io_concurrency`, the pool's threads, shared with the
-    read-ahead. The round thread adds its open stream of the previous run and one inline request;
-  - jobs sent whose answer the fold has not taken: at most `4 × cas_gc_io_concurrency`. Answers are taken in send
-    order, so a window equal to the width would leave threads idle behind one slow request. At `cas_gc_io_concurrency` 1 each job runs on the round
-    thread and is answered before the next one is sent;
-  - run records held behind the oldest answer not taken: 16 384 per shard after each drain.
-- **Safety:** [`suppress_destructive`](#suppression) is computed once, before the merge, and read at every
-  destructive site of the round; a *pure carry* shard (no delta, no orphan retirement, no parent condemned rows) copies the
-  parent's run references with zero run I/O
-- **Fails the round if:**
-  - a job failed: the store refuses an intent create for a reason a retry cannot cure (access denied, a read-only
-    store), a create is cancelled, the lease fence is lost, or a `HEAD` fails. The error is the store's own. A job
-    that starts after the failure sends nothing; a job already running, for example in its `HEAD`, may still send
-    its create;
-  - the round failed on the round thread, for example on a corrupt run record or a refused pool submission: jobs that
-    have not started when the fold fails do not run, and jobs already running finish. `HEAD`s and reads already
-    hinted are still sent;
-  - a create has no answer in the request window: this does not fail the round, the blob stays a `candidate`
-- **Fails the round if** (`CORRUPTED_DATA`): during orphan-sweep planning, a candidate manifest whose
-  decoded identity disagrees with its key. Two invariant checks then run after this phase's timer
-  and before the timer of `WriteFoldSeal`: `transactions_unapplied` (a folded transaction whose deltas reached no
-  shard reducer) and `logs_accounted ≠ logs_applied` (the round sealed coverage over more logs than
-  it fully folded); either is `CORRUPTED_DATA`
-- **Fails the round if** (`CORRUPTED_DATA`): a source-edge run the adopted fold seal inherits does not match the
-  seal's checksum, or has a row that breaks a rule: a blob of another shard, rows out of order, an active edge at the
-  sentinel source id or a sentinel row at another key, a second sentinel row of one blob, or a condemned row stamped
-  after the parent round; or its condemned rows differ from the seal's summary of the shard in count, pending count
-  or oldest non-pending round. Every round reads the same run, so the refusal stops reclamation on the pool; the
-  message names the run and the shard, and the row when a row breaks a rule
-- **Ends the round with `ABORTED`** ("gc/state moved during the round") instead of `CORRUPTED_DATA` when the merge
-  reports `CORRUPTED_DATA` and a `HEAD` of `gc/state` then shows another version or no object: the round cannot
-  commit, and a newer leader's retention removes the parent runs a deposed leader reads
-- **Observability:** `CASGCUnmatchedRemoveDeltas` counts removal deltas that matched no source edge
-  (`Gc/CasBlobInDegree.cpp`). In-degree is a set, so such a delta changes nothing and never causes a delete; a
-  persistent rate means removals reach the reducer without their matching activation
-
-**The parent check.** The last term of [suppression](#suppression) is one uncached `HEAD` of `gc/state`, sent
-after the intake when the adopted state holds a `pending` or `standing` row. The seal's per-shard summary decides
-that before the merge; the merge reads the whole run of every shard it merges, and refuses one whose rows differ
-from the summary, before any body or intent delete of the round. A round already suppressed by the intake skips the
-check. The check must show the version the round leased. Another version, an absent object or no answer
-(`NETWORK_ERROR`) means a newer leader may have removed ref-log records this round read as absent, so the round
-deletes no body and no intent. Such an answer does not fail the round; any other error of the `HEAD` does. The
-round's `gc/state` commit fails when the state moved or is absent: it is refused with `ABORTED`. The reason is the
-`is_parent_unconfirmed` metric of the `ReduceBlobReferences` row and a WARNING in the server log.
-
-Per blob the merge decides one of the steps described in
-[condemnation and deletion](#condemn-delete): create the intent (`candidate` when it cannot be
-confirmed, else `pending`), delete the body (→ `standing`, the delete itself runs in `DeleteScheduledBlobs`),
-delete the intent, move the row to a replaced body, adopt an orphan intent, `spare` (drop the row),
-or `carry`. The round-wide `GcRoundWorkBudget` (one struct, fed from the `cas_gc_round_*` settings)
-caps intent creates and body deletes here; their overflow is carried unchanged. It also caps the sweep
-planning, the outcome-log entries (their overflow is not logged), the prefix deletes of `CommitRound` and
-`ReclaimUnusedGenerations`, and `DeleteFoldedRefObjects` (recomputed next round). The volume of
-`DeleteOrphanManifests` is bounded by `cas_manifest_sweep_delete_budget_keys` through the planning here.
-
-## `WriteFoldSeal` — fold seal write {#write-fold-seal}
-
-Validates, encodes and writes the new fold seal with one write-once `PUT`.
-
-- **Runs on:** fold path only
-- **Reads:** one byte-compare `GET` only on a deterministic replay
-- **Writes / deletes:** one write-once `PUT` of the new `fold_seal`; no `CAS`, no deletes
-- **Safety:** the seal is deterministic — the same fold inputs produce byte-identical bytes. A
-  byte-equal occupant is this leader's own crash / replay and is adopted with no rewrite; a deposed
-  leader writes under its own unadopted attempt and never collides with the adopted seal.
-- **Fails the round if:** a divergent-bytes occupant (impossible under correct operation)
-  (`CORRUPTED_DATA`)
-
-The seal's existence marks the fold complete; `snap_generation` / `snap_attempt` are advanced *in
-memory* here and made durable only by the `CAS` of `CommitRound`.
-
-## `WritePoolStatistics` — pool statistics {#write-pool-statistics}
-
-Writes the pool statistics with one write-once `PUT` of
-`gc/gen/<generation>/attempt/<attempt>/fold_stats.zst`, next to the seal (`Gc::writePoolStatistics`). It sends
-nothing when the fold has no statistics to write.
-A failure of any statistics step, here or while the fold collects its inputs, is logged and leaves the statistics
-unknown. It ends the round only when the round was asked to stop or the disk's teardown began. What the figures
-count: [pool statistics](#pool-statistics).
-
-## `DeleteScheduledBlobs` — pending deletes {#delete-scheduled-blobs}
-
-The round's single blob-body delete site, before the commit `CAS`: sends the exact-token body
-deletes the fold decided for `pending` rows, then the deletion-intent deletes, and writes the
-forensic outcome logs. Body deletes, and the `HEAD`s of `ReduceBlobReferences` that decide them, are bounded by
-`cas_gc_round_redelete_budget` (the excess is carried unchanged; see [condemnation and deletion](#condemn-delete)).
-
-- **Runs on:** fold path only
-- **Reads:** none here, except one byte-compare `GET` per outcome log on a replay. The `HEAD` that names the
-  body's current token was sent in `ReduceBlobReferences`, after the
-  round's reference cut; it also settles the absent case without spending a conditional delete. On S3
-  the delete carries the `ETag` of that `HEAD` response
-- **Writes / deletes:** a `DELETE` conditional on the token that `HEAD` observed, for each body the fold
-  found still at the row's token, in requests of up to the current request size; then the intent
-  deletes of the round, sent only after every body delete answered; one write-once outcome log per
-  shard with settled entries
-- **Safety:** a body is deletable only because an earlier committed fold recorded its row `pending`,
-  which means its intent was confirmed in an earlier round, and because this round's cut still shows no
-  reference. Exact token means a stale leader cannot delete a fresh incarnation, and a body a writer
-  republished survives; `Removed`, `Gone` and `Mismatch` each show that the incarnation the row names
-  is not at the key now. An intent delete never shares a job with the delete of its body. A delete
-  without a usable answer fails the round before its commit and the row keeps its state
-- **Fails the round if:** a `pending` row's `HEAD` failed; a body-delete request failed for good or left
-  rows unsent; an intent delete is refused or unanswered (the affected rows stay as they were); a
-  backend delete marker appears in a response — object versioning on a mis-provisioned pool
-  (`CAS_DELETE_MARKER`). A store that refuses the intent deletes, for example a credential without
-  `DELETE` on `blob-intents/`, fails every round that must delete an intent
-
-### Body-delete requests {#body-delete-requests}
-
-Within each GC shard, `min(cas_gc_io_concurrency, rows)` workers take requests from one queue of the
-shard's rows; one worker runs on the round thread. A request carries the current
-[request size](#gc-blob-delete-request-size) of keys. S3 receives one `DeleteObjects` request with an `ETag` per key
-for a multi-key request, or one conditional `DeleteObject` for a single key. A mount without a successful
-[conditional-batch probe](#conditional-batch-delete) uses one-key requests. GC reads the S3 disk's
-`objects_chunk_size_to_delete` limit when it starts the blob deletes of a shard. If the limit falls below the keys
-of a prepared request before GC sends it, the request fails with `LIMIT_EXCEEDED` and the round fails; the next
-round uses the new limit.
-
-After every body delete has answered, GC removes the deletion intents selected by the fold.
-It groups their keys across all shards and sends ordinary write-once deletes in separate
-requests, bounded by `cas_gc_bulk_delete_chunk_keys` and the backend's ordinary batch limit.
-GC then writes one outcome log per shard with budget-admitted outcomes.
+| `anomalies` | The round recorded an [anomaly](#gc-anomalies) |
+| `carried_holds` | The new seal carries a hold: a position where the fold of one namespace stopped |
+| `!frontier_complete` | The walk of a namespace did not reach its stop or a terminal record. Or no namespace exists to prove and the catalog is not empty, for example it has only `Creating` rows. Or the caller gave no universe |
+| `stop_seen` | The intake saw a stop request |
+| `parent_unconfirmed` | `gc/state` did not show the leased version after the intake: see [the parent check](#parent-check) |
+
+The namespaces to prove are the `Live` and `Removing` rows of the round's catalog cut. An **empty** catalog is a proof by
+itself: no namespace can hold a reference.
+
+A suppressed round does not:
+
+- delete a body, an intent, a manifest, a ref object or a generation;
+- create the intent of a `candidate` row from an earlier round;
+- list `blob-intents/` or plan the orphan-manifest sweep;
+- move the cursors of the two sweeps, of the prune or of the namespace janitor.
+
+It still creates the intents of blobs that reach zero or got a new body in this round, and writes, spares and carries
+rows. None of this removes a thing that a writer relies on.
+
+**Suppression postpones the work, with one exception.** `ReclaimUnusedGenerations` compares the old seal with the new one.
+The fold has already moved the run, so no later round sees the difference, and the generation stays in the bucket.
+
+The manifests of parts whose removal a suppressed round folds stay for the orphan-manifest sweep. No later round finds
+them by their removal.
+
+`is_deletion_suppressed` on the `RoundFinish` row and `CASGCFoldsSuppressed` show it. The fold logs one line with the
+cause: a WARNING for a cause in the pool, INFO for a stop request alone or a missing universe.
+
+### Fail-closed checks {#fail-closed-aborts}
+
+An exception before the commit adopts nothing. Deletes that already ran were justified by published state and are safe to
+repeat. These checks throw `CORRUPTED_DATA`:
+
+- the adopted seal is missing, or its summary does not cover every shard;
+- `gc/state` is absent on a pool with `GC` history, does not decode, or has another `gc_shards` than `_pool_meta`;
+- a namespace has a snapshot, no log at or below it, no checkpoint and no cursor: `gc/state` was lost after a cleanup;
+- a manifest that a ref log record names does not decode, or a manifest does not match its key;
+- a folded transaction reached no shard (`transactions_unapplied`), or the sealed cursors cover more logs than the round
+  applied;
+- a terminal record belongs to a namespace that the catalog cut does not name;
+- a run that the adopted seal references fails its checksum, breaks a row rule or differs from the summary of its shard;
+- another body is already at the key of the new seal.
+
+A delete marker in a response throws `CAS_DELETE_MARKER`: the bucket has versioning. What an operator does is on
+[`GC` refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
+
+**`ABORTED` instead of `CORRUPTED_DATA`.** When the seal or a parent run is missing or wrong, the round sends a `HEAD` of
+`gc/state`. Another version or no object means that a newer leader may have pruned what this round reads. The error is
+then "gc/state moved during the round": a lost leadership, not damage.
+
+## Leadership {#acquire-lease}
+
+The lease lives inside `gc/state` as `{owner, seq}` (`Gc::acquireOrRenewLease`). `seq` grows with every acquire, renew and
+steal, and is the attempt number under which the round writes its artifacts.
+
+**The lease removes double work. It does not give mutual exclusion, and safety does not depend on it.** A leader that lost
+the lease may still run:
+
+1. Its commit is conditional on the `gc/state` version of its own `AcquireLease`, so the commit fails.
+2. It writes under its own attempt number. No reader sees those objects, and the prune removes them later.
+3. Its deletes before the commit rest on published state, so a repeat is safe.
+4. Its deletes name an exact token, so they cannot remove a newer body.
+
+| `gc/state` | Result |
+|---|---|
+| Absent, never seen by this `Gc`, and no key under `gc/gen/` | Create it. The value of `gc_shards` is fixed here |
+| Absent otherwise | `CORRUPTED_DATA`: the state was lost, and a fresh one would drop its holds |
+| Owned by this `gc_id` | Renew |
+| Owner `0`, `seq` `0` | Take it at once. `cas-migrate-pool` creates it so, and no incumbent can be alive |
+| Owned by another `gc_id` | Follow, or steal |
+
+A `LIST` of `gc/gen/` that misses a key only creates a fresh state. It never invents a key, so it never refuses a new pool.
+
+**A steal needs two signals that do not move between two looks.** The signals are the lease `{owner, seq}` and the
+heartbeat object `gc/hb`, which the leader updates between its writes of `gc/state`. The candidate compares both with what
+it recorded on its *previous scheduled* round:
+
+- If one of them moved, the leader is alive. The candidate records the new values and returns `NotLeader`.
+- A new process has no record, so it never steals on first sight.
+- A pool therefore has no leader for one to two `cas_gc_interval_sec` after its leader stops. A restarted server that
+  finds another owner also waits at least one interval.
+- The heartbeat gives no authority. It only covers a round that is longer than the interval, so it starts right after
+  `AcquireLease` and before the fold.
+
+A manual `SYSTEM CAS GC RUN` never steals. It also does not record what it saw. Otherwise a manual run just before a
+scheduled one would count as the first of the two observations, without the interval between them.
+
+## Start of a round {#round-start}
+
+### Finished removals {#reconcile-namespace-catalog}
+
+`ReconcileNamespaceCatalog` erases the `Removing` rows of removed tables from the catalog. The removal is split over two
+rounds: a fold writes `cleanup_evidence` into its seal, and a **later** round erases the row.
+
+- A row goes only when the *adopted* seal has the evidence for the same `incarnation`, without a hold.
+- The leader reads `gc/state` again before every erase, so a deposed leader stops between two erases. An erase already
+  sent stays safe: the adopted seal and the catalog token authorize it.
+- When the catalog changed under an erase, the drain waits first (up to 5 s), then reads the catalog, then tries again. A
+  write that lands during the pause cannot refuse the next erase. After 100 erases of one row it gives up with
+  `NETWORK_ERROR`.
+- It also cancels a `Creating` row whose [creator cannot finish](/antalya/cas/architecture/namespaces#creation).
+- Before the first fold of a pool there is no seal, and the phase does nothing.
+
+The objects of the removed table go later, in [`DeleteRemovedNamespaceObjects`](#delete-removed-namespace-objects).
+
+### Dead mounts {#check-mount-leases}
+
+`CheckMountLeases` fences a server that stopped renewing its mount lease. It lists `gc/server-roots/` and reads every
+slot. It fences with a conditional write (`gc_fenced = true`, `seq + 1`).
+
+- **Only the leader's own clock counts.** The token must stay unchanged for the
+  [observation threshold](/antalya/cas/architecture/mounts-and-leases#observation). `expires_at_ms` comes from another
+  host's clock and is never trusted.
+- The first observation of a mount is always "live".
+- A conflict means that the server is alive, or changed: the slot is read and classified again.
+- A fence stays valid when this leader loses the lease later.
+- No delete waits for this phase, and `PlanFold` takes nothing from it.
+
+### Fold or defer {#plan-fold}
+
+`PlanFold` builds one plan: a row per `Live` or `Removing` life, with its cursor and its greatest listed log. A row is
+*changed* when that log is above the cursor. The round folds when one of these holds (`shouldDeferRound`):
+
+- a shard has a `pending` or `standing` row, or a `candidate` from an earlier round;
+- at least `gc_fold_threshold` rows are changed (1 by default);
+- `gc_fold_max_defer_rounds` rounds in a row were deferred (8 by default). The count is in the memory of the `Gc` instance.
+
+Otherwise it defers, because a fold of an idle pool only rewrites the same state. A seal that is missing, does not decode
+or does not cover every shard never defers: the round must fail on it, not hide it.
+
+`gc_fold_threshold`, `gc_fold_max_defer_rounds`, `gc_frontier_probe_budget` and `gc_stuck_removal_rounds` are fields of
+`PoolConfig`, not disk settings.
+
+The phase also decides whether the [orphan-manifest sweep](#orphan-sweep-schedule) takes a page in this round, and counts
+removals without `cleanup_evidence` for `gc_stuck_removal_rounds` rounds (10 by default) in `CASGCStuckRemovals`. The count
+changes no decision.
+
+## Parent state {#parent-state}
+
+"Parent" is the adopted state that the new one builds on. `LoadParentRuns`, `GroupRefObjects` and `LoadFoldState` prepare
+it.
+
+- **The runs of the parent seal are remembered before the fold changes the state in memory.** The seal can reference a run
+  in an older generation, and the new fold may replace that run. `CommitRound` needs the old list to spare those
+  generations. `ReclaimUnusedGenerations` needs it to find the ones that became free.
+- The new seal is `snap_generation + 1`, under the attempt `lease.seq`. Reads of the parent use `snap_attempt`.
+- **The catalog decides which namespaces exist.** The `LIST` is only a hint about each of them.
+- A key under the stream prefix that does not parse belongs to no namespace. It stops the whole ref walk: no cursor moves,
+  the round records `ref_folding_aborted` and is suppressed. It does not throw, because `GC` is the only code that could
+  remove the key, and every later round would fail on it.
+
+## Ref intake {#read-ref-changes}
+
+`ReadRefChanges` reads every new ref log record and one manifest per folded owner edge. It is usually the most expensive
+phase.
+
+**The walk reads exact keys, never the listing.** It starts after the cursor, or at `{life_epoch, 1}` in a new namespace,
+and each record names the next key. A record that a `LIST` left out is still found. The listing helps in two ways: planning
+starts its probes there, and a listed key above an absent one proves that a record was lost.
+
+**The stop is fixed before any manifest is read** (`planRefStops`). Without it, a writer that appends as fast as `GC` reads
+would keep the round going.
+
+1. Read the first key. If it is absent, it is the stop: the namespace is quiet.
+2. Read the greatest listed key of that epoch.
+3. Probe above it in doubling steps until a key is absent, then bisect.
+4. The stop is the absent key right after the last present one. A record that lands there later belongs to the next round.
+5. At a seal, continue in the epoch it names, up to 64 times.
+
+A terminal record, a malformed record or the 64 seals leave the namespace without a stop. Planning keeps up to 64 MiB of
+the bodies it read, so the walk does not read them again.
+
+**A namespace is proven when its walk reaches the stop or a terminal record.** Any other exit leaves it unproven, and the
+round is [suppressed](#suppression). A quiet table costs two `GET`s here: its `_ckpt` and one absent probe. The absent probe
+*is* the proof. A key that planning saw present, or one below it in the same epoch, must have a record: if the walk reads
+it absent, the namespace is held.
+
+**A record is applied completely or not at all.** The cursor moves over a record only after all its manifests are folded. A
+failure of one namespace holds only that namespace, and the others go on.
+
+**The time slice is 30 minutes** (`kRefIntakeBudgetMs`), planning included.
+
+- Pass 1 gives every namespace one window of reads. The slice never cuts it, so every quiet namespace is proven, unless
+  the round was asked to stop.
+- Pass 2 continues the others, from a start that rotates with the round number. It starts no read after the slice.
+- A namespace that is cut keeps the cursor it reached. The round folds and commits, but deletes nothing. The next round
+  goes on from there.
+- Pass 1 can be longer than the slice on a large backlog. A client's `receive_timeout` can then end a manual
+  [`SYSTEM CAS GC RUN`](/antalya/cas/reference/statements#sql-gc-run) while the round goes on.
+
+**A stop request** (`SYSTEM CAS GC STOP`, `SYSTEM CAS FORGET`) is seen before each planning probe and before each record.
+What is not finished stays unproven.
+
+- The intake polls once more at its end. A stop seen there suppresses the round, even when every namespace is proven.
+- After that poll the round finishes, deletes included.
+- Before the intake, a stop ends the round as `Cancelled` at the next step.
+- It does not interrupt a request already sent, the checkpoint reads at the start of the intake, or a manual round:
+  `STOP` waits for a manual round.
+
+**Reads are hinted ahead, decisions are not.** A [bounded pool](#round-budgets) fetches checkpoints, walk positions and
+manifests early. The walk takes each answer where the inline read would be, in the same order. So every decision stays on
+the round thread, and does not depend on which request answers first. A hint that nobody takes is a wasted request: see
+`CASGCReadAheadHits`, `CASGCReadAheadMisses` and `CASGCReadAheadWasted` in [events](/antalya/metrics-and-events).
+
+Each folding round logs `CAS GC ref intake planned` after planning, and in pass 2 at most one
+`CAS GC ref intake progress` line per minute.
+
+## Reduce {#reduce-blob-references}
+
+`ReduceBlobReferences` merges the previous run of each shard with the new edges, and decides what happens to each blob.
+The rules are pure functions in `Gc/CasIntentRules.h`; the outcome of each is in
+[condemnation and deletion](#condemn-delete).
+
+A round that is not suppressed first runs `ListDeletionIntents`: one page of `blob-intents/`, listed after the reference
+cut. A listed key only nominates a blob; see [orphan intents](#orphan-intents). It also plans one page of the
+[orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) when the schedule asks for it.
+
+**A shard without work is a pure carry.** The new seal copies the run references of the parent, and nothing is read or
+written. A shard has work when it has a new edge, a retired orphan edge or a condemned row. With one shard, any folded
+record is work. In some rounds a nominated intent is work too: see [orphan intents](#orphan-intents).
+
+**A row is written only after its own requests answered.** A blob that reached zero needs a `HEAD` and an intent create.
+Both run as one job on the I/O pool. The row can say `pending` only if the create was confirmed. Three limits apply:
+
+| Limit | Value | Why |
+|---|---|---|
+| Requests in flight | `cas_gc_io_concurrency` | The threads of the pool, shared with the read-ahead. The round thread adds the stream of the previous run and one inline request |
+| Jobs whose answer is not taken | `4 × cas_gc_io_concurrency` | Answers are taken in send order. A window equal to the pool would leave threads idle behind one slow request |
+| Run records held behind an answer | 16 384 per shard | Memory |
+
+With `cas_gc_io_concurrency = 1` each job runs on the round thread, and the next one starts after its answer.
+
+**A failed request fails the round before its commit**, and every row keeps its state. That is a failed `HEAD`, a refused
+create (access denied, a read-only store) or a lost fence. Jobs that have not started send nothing. A create that gets
+**no answer** in its window does not fail the round: the blob stays a `candidate`.
+
+A removal edge that matches no source edge changes nothing, because references are a set. `CASGCUnmatchedRemoveDeltas`
+counts them. A steady rate means that removals arrive without their additions.
+
+### The parent check {#parent-check}
+
+After the intake, a round with a `pending` or `standing` row in its parent sends one `HEAD` of `gc/state`. It must show the
+version that the round leased.
+
+**Why:** a newer leader may have cleaned ref logs that this round then read as absent. The round would see a false zero,
+and a `pending` row on a false zero is a delete of a live body. Ref logs are cleaned only after a commit, so an unchanged
+`gc/state` proves that no newer leader did it.
+
+Another version, no object or no answer (`NETWORK_ERROR`) suppresses the round; any other error fails it. The check is
+skipped when the intake already suppressed the round. `is_parent_unconfirmed` on the `ReduceBlobReferences` row and a
+WARNING show it.
+
+## Fold seal and statistics {#write-fold-seal}
+
+`WriteFoldSeal` writes the seal once, under the attempt of this leader. The seal is deterministic. If the same bytes are
+already there, this leader wrote them before, and they are adopted. Other bytes are `CORRUPTED_DATA`. The seal means that
+the fold is complete; only `CommitRound` makes it current.
+
+`WritePoolStatistics` writes `gc/gen/<generation>/attempt/<attempt>/fold_stats.zst` next to it. A failure of a statistics
+step is logged, and the figures become unknown. It ends the round only when the round was asked to stop or the disk shuts
+down. See [pool statistics](#pool-statistics).
+
+## Body deletes {#delete-scheduled-blobs}
+
+`DeleteScheduledBlobs` is the only place that deletes blob bodies. It runs before the commit, because it acts only on rows
+that an earlier round committed as `pending`.
+
+**A body is deleted only when all of this is true:**
+
+- an earlier commit made the row `pending`, so its intent was confirmed before;
+- this round's cut shows no reference, and the round folded no record of the blob;
+- a `HEAD` sent after the cut, in `ReduceBlobReferences`, showed the token of the row;
+- the round is not suppressed.
+
+**The delete names the exact token of that `HEAD`.** So a leader that lost the lease cannot remove a newer body, and a body
+that a writer published again survives. Three answers settle a row: `Removed`, `Gone` (nothing at the key) and `Mismatch`
+(another body). Each shows that the old body is not there any more.
+
+Then the phase deletes the intents that the fold selected, and writes one outcome log per shard. The delete of an intent
+never shares a job with the delete of its body.
+
+**A delete without a usable answer fails the round before its commit.** The rows keep their state, and the next round
+reads them again. So a credential without `DELETE` on `blob-intents/` fails every round that must delete an intent.
+
+### Batch requests {#conditional-batch-delete}
+
+Per shard, up to `cas_gc_io_concurrency` workers take keys from one queue. On S3, a request with several keys is one
+`DeleteObjects` with an `ETag` per key; a request with one key is a conditional `DeleteObject`. `GC` sends batches only
+when the [mount probe](/antalya/cas/architecture/backend#probe-batch-delete) passed. The result holds until the next mount.
+On Google Cloud Storage every body is a request of its own with `x-goog-if-generation-match`, because the XML
+`DeleteObjects` has no condition per object.
+
+**A request with several keys is sent once, by a client without retries.** The store may already have run a request whose
+reply was lost. What then happens to its keys:
+
+| The request got | Keys |
+|---|---|
+| No reply | All go back to the queue, in requests of at most half the size |
+| A complete reply with retryable errors on some keys | Only these keys go back, with their original `ETag` |
+| A reply that omits, repeats or adds a key | **It counts as a lost reply** (`S3_ERROR`). All go back |
+| A failure that a resend cannot fix: access denied, credentials, `NotImplemented`, `LIMIT_EXCEEDED`, a local error | Final for these keys. The other requests go on |
+| A delete marker, a stop, a lost admission or a `LOGICAL_ERROR` | Final. No new request is sent |
+
+A request with one key is retried within `cas_request_window_ms`. After that its row fails, and so does the round.
+
+**Only the S3 error `NoSuchKey` means `Gone`.** `NoSuchBucket` is a `404` too
+([S3 error codes](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html#ErrorCodeList)). If every
+`404` meant `Gone`, a request to a wrong bucket would leave the body in place, while a later round removes its intent and
+its row. A `404` without an S3 error code is retried with the same `ETag`.
+
+**A delete marker fails the round with `CAS_DELETE_MARKER`**, also when only one key of a batch reports it. With versioning
+on, the store keeps the old version. With versioning suspended, it can write a marker and remove the version `null` in one
+operation.
+
+The round waits for every worker, records the answered rows, and only then fails. A delete marker is reported before a
+`LOGICAL_ERROR`, and that before any other failure. For the failed requests the log has one warning per shard with the
+first key and the counts.
+
+`GC` reads the disk setting `objects_chunk_size_to_delete` again for each shard. A lower value fails a request that was
+already prepared with `LIMIT_EXCEEDED`, and the next round uses it.
 
 ### Blob-delete request size {#gc-blob-delete-request-size}
 
-The request size adapts to the store. A slow, partly failed or throttled answer lowers it and sets a ceiling that
-holds for a while; each further bad answer holds longer, up to a limit. When a delete wave has enough workers and
-keys, `GC` tries a larger size and one key beside the current size, and moves only on a clear win per key. A failure
-that a retry would repeat, such as a refusal, is not a bad answer. A `Gc` instance keeps the size and the ceiling
-between rounds.
+The request size adapts to the store. A slow, partly failed or throttled answer lowers it and sets a ceiling that holds for
+a while; each further bad answer holds longer, up to a limit. With enough workers and keys, `GC` tries a larger size and
+one key beside the current size, and moves only on a clear win per key. A failure that a retry would repeat is not a bad
+answer. A `Gc` instance keeps the size between rounds.
 
-Two limits to know:
+- `cas_gc_blob_delete_max_keys_in_flight` is a target for one wave, not a hard cap: each worker gets at least one key.
+- The trial figures are fitted to AWS S3 and RustFS. Another store may keep a size that is not its best.
 
-- `cas_gc_blob_delete_max_keys_in_flight` is a target for one wave, not a hard cap. Other traffic on the store is not
-  counted, and each worker gets at least one key.
-- The trial figures are fitted to AWS S3 and RustFS, so another store may keep a size that is not its best.
-
-The rules and figures are at `BlobChunkSize` in `Gc/CasGc.h`. Settings:
-[blob-delete size](/antalya/cas/configuration#gc-blob-delete-request-size). Metrics:
-[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#phase-metrics).
-
-### Failed body-delete requests {#failed-body-delete-requests}
-
-A multi-key request is sent once. When the store or the transport fails it, the keys it left
-unanswered go back to the queue: all of them in requests of at most half its keys when no reply came, only
-the keys with a retryable per-key error when the reply answered the others. A failure that a
-resend cannot fix, such as a failed one-key request, a refusal (`AccessDenied`), a credential error,
-`LIMIT_EXCEEDED` or a local error, is final for its rows; the other
-rows are still sent. A delete marker, a stop of the round, a refused admission and an internal error
-(`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request and waits for the requests in flight.
-GC counts every row not deleted as failed.
-
-`Removed`, `Gone` and `Mismatch` all settle a body delete. A failed request can have partially
-deleted its blobs. GC waits for every worker in that shard and records the answered rows'
-outcomes in memory before propagating a failure. A body or intent delete
-that fails leaves the previous state committed, so the next round rechecks those rows.
-GC orders the failed requests by kind: a delete marker, then an internal error, then any other failure, and by row
-within a kind. The round fails with the first failure in that order; a failed request comes before a failed worker
-of the same kind. A failure to record the answered rows comes after both of the same kind, and GC logs it when it
-does not fail the round.
-For the body-delete requests that failed for good, GC logs one warning per shard with the round, shard,
-zero-based position of the first request's first row, its key count, first key and exception, and the
-number of other failed requests and their keys. A per-key
-storage error can name a different key in the exception. One more warning counts the rows not
-sent after a delete marker, an internal error, a stop, a refused admission or a failed worker. When the pool refuses every worker, one warning names the first key and the
-number of rows left unsubmitted. When it refuses only some, the started workers send every row and the round still fails.
-If a successful `DeleteObject` reports `x-amz-delete-marker: true`, GC fails the round with
-`CAS_DELETE_MARKER` and names the key. The same rule applies to a `Deleted` entry with
-`DeleteMarker=true` in a complete `DeleteObjects` response, even if another key reports `SlowDown`.
-GC records the outcomes the response gives the other requested keys, also when the marker names a key the request did not.
-With versioning enabled, S3 retains the previous version. With versioning suspended, S3 can create a marker and remove
-the version whose `VersionId` is `null` in the same operation.
-
-### Conditional batch delete {#conditional-batch-delete}
-
-`GC` sends conditional batches only when the [mount probe](/antalya/cas/architecture/backend#probe-batch-delete)
-passed. Otherwise it sends one conditional `DeleteObject` per blob. The result is pinned until the next mount.
-
-A batch request error during GC does not change the pinned capability. A
-`NotImplemented` answer is final for the request's rows, so every later round fails the same way until a
-remount runs the probe again. Only a one-key request retries under the standard request policy, with new
-attempts starting within `cas_request_window_ms`. If those retries are exhausted or
-access remains denied, its row fails and so does the round. If a response that omits, repeats or adds a
-key also reports a delete marker, GC fails the round with `CAS_DELETE_MARKER` and does not resend.
-
-The batch request goes through a client that sends it once, with the adaptive timeouts of the S3 disk
-off. A resent multi-key delete may already have run on the store.
-
-When S3 returns exactly one result per requested key, CAS keeps completed outcomes. If all
-remaining errors are retryable, CAS resends only those keys with their original `ETag` values.
-A single remaining key uses conditional `DeleteObject`. For this operation, only the S3 error
-`NoSuchKey` means `Gone`. The [Amazon S3 error code list](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html#ErrorCodeList)
-maps both `NoSuchKey` and `NoSuchBucket` to HTTP `404`. AWS recommends using the
-[S3 error code](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorBestPractices.html#UsingErrorsIsolate).
-If GC treated every `404` as `Gone`, a misdirected delete could leave the blob in its bucket
-while a later GC round removes its deletion intent and drops the row that tracks it.
-If the `404` response has no body and supplies no S3 error code, CAS retries that key with the
-original `ETag` in `If-Match`. If the retry budget runs out, the round fails.
-
-If a response is lost, CAS retries the keys from that attempt because their outcomes are unknown.
-If a `DeleteObjects` response omits a requested key,
-repeats a key or includes an unrequested key, CAS treats it as a lost response: the error is `S3_ERROR`
-with the counts in its message, and CAS resends all keys of that request. The mount probe sends its
-four-key batch once and requires all four expected outcomes in that one response, so a resend cannot turn
-`Removed` into `Gone`.
-
-CAS skips the optional conditional batch delete check on Google Cloud Storage in generation-token
-mode. The [S3-compatible XML `DeleteObjects` API](https://docs.cloud.google.com/storage/docs/object-deletion-overview)
-rejects per-object `ETag` conditions. The [GCS JSON batch API](https://docs.cloud.google.com/storage/docs/batch)
-can group individual `DELETE` requests, each with its own
-[`ifGenerationMatch` condition](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete#parameters).
-CAS uses the XML API. The mount verifies single-object conditional deletion and GC sends a separate
-`DELETE` for each blob body with
-[`x-goog-if-generation-match`](https://docs.cloud.google.com/storage/docs/xml-api/delete-object#request-headers).
+The rules and figures are at `BlobChunkSize` in `Gc/CasGc.h`. The settings are in
+[blob-delete size](/antalya/cas/configuration#gc-blob-delete-request-size).
 
 ### Outcome logs {#outcome-logs}
 
-An outcome log is written only for a shard that collected at least one budget-admitted delete or spare outcome. Two
-caps apply: `cas_gc_round_outcome_entry_budget`, and a size limit for the log of one shard in a round
-(`kDefaultMaxOutcomeLogBytes`, `Gc/CasBlobInDegree.h`). A warning names the shard and the dropped count. At either cap
-only audit rows are dropped; deletes go on. The `RoundReport` counters `deleted`, `absent`, `replaced` and `spared`
-count the decisions of this attempt, with or without an audit row.
+An outcome log is an audit record of the deletes and spares of one shard. `cas_gc_round_outcome_entry_budget` caps its rows
+in a round, and `kDefaultMaxOutcomeLogBytes` the size of one log. At a cap only audit rows are dropped, with a warning for
+the size; the deletes go on.
 
-## `CommitRound` — round commit {#commit-round}
+## The commit and after it {#commit-round}
 
-The commit boundary: a pre-`CAS` retention prune of old generations, then the single commit `CAS`
-over `gc/state`. One phase because the prune is only safe as a pre-`CAS` action.
+`CommitRound` first prunes old generations, then writes `gc/state` once, conditional on the version from `AcquireLease`.
 
-- **Runs on:** fold path only
-- **Reads / writes:** `LIST` + wholesale `DELETE` of pruned generation prefixes; exactly one `CAS`
-  on `gc/state`
-- **Safety:** the prune skips any generation still referenced by the parent seal (`LoadParentRuns`) or the
-  new seal — this is what stops a losing leader's prune from destroying what the winner's seal still
-  points at. `snap_pruned_through` still advances past a skipped generation (`ReclaimUnusedGenerations` reclaims it
-  later). `suppress_destructive` skips the prune entirely. The commit `CAS` uses the token of `AcquireLease`, so
-  a stale leader's commit is rejected.
-- **Fails the round if:** the commit `CAS` is not `Committed` — a precondition conflict is
-  `ABORTED` ("gc/state moved during the round"; the refused write did not apply), a backend or deadline failure keeps its own code
-  and can leave the write unresolved: a sent write may still land, and the row then has no `gc_generation`. A transient code ends the round `Failed`
-  (`Cancelled` after a stop), keeping leadership (see [round outcomes](#round-outcomes))
+**The prune** keeps the last `cas_gc_snapshot_generations_to_keep` generations. It deletes everything under the prefix of an
+older one, objects of leaders that lost included. It is limited to 64 generations and
+`cas_gc_round_prefix_wholesale_budget` objects per round.
 
-The prune keeps the last `cas_gc_snapshot_generations_to_keep` generations, and deletes at most 64 prefixes and
-`cas_gc_round_prefix_wholesale_budget` objects a round. It is wholesale: it lists the generation prefix and deletes
-everything under it, the debris of deposed leaders and the outcome logs included. See
-[the one-pass commit](#gc-state) for the fold seal's role as the coverage record.
+- It spares a generation that the adopted seal or the new seal references. Its cursor `snap_pruned_through` moves past it.
+- The cursor does not move past a generation that the budget cut. The next round goes on there.
 
-### Post-commit failures {#post-commit-failures}
+**A failed commit:** a conflict is `ABORTED` ("gc/state moved during the round"), and nothing was written. After a store
+failure or a timeout the write may still land. The round then fails without a `gc_generation`, and the next round reads
+the state again.
 
-After a `Committed` result the round is committed — an exception in a later phase does not un-commit
-it. A stop request does not skip `ReclaimUnusedGenerations` and `DeleteRemovedPartManifests`: nothing revisits what they
-reclaim. Those phases tolerate the object outcomes they name (`NotFound`, `TokenMismatch`).
-`DeleteRemovedNamespaceObjects` logs any other failure and goes on, unless the round was asked to stop. A backend or
-decode exception in any other phase after the commit propagates. `DeleteOrphanManifests` runs before
-`DeleteRemovedNamespaceObjects` and `DeleteFoldedRefObjects`, so its exception also skips
-them for that round. A propagated exception makes `system.cas_gc_log` record a `Failed` or `Cancelled`
-finish (see [round outcomes](#round-outcomes)) for a round whose new `gc/state` is already durable. A
-manual round whose query is killed or timed out in these phases is recorded as `Cancelled`. Read such a
-row as "committed round, failed tail": the next round starts from the committed state.
+### Failures after the commit {#post-commit-failures}
+
+**An exception in a later phase does not undo the round.** `system.cas_gc_log` then shows `Failed` or `Cancelled`, with
+`gc_generation` set: read it as "committed round, failed tail". A killed manual query gives the same `Cancelled`.
 
 | Phase that did not finish | What picks up the rest |
 |---|---|
-| `ReclaimUnusedGenerations` | Nothing: the rest is not reclaimed |
+| `ReclaimUnusedGenerations` | **Nothing.** The rest stays in the bucket |
 | `DeleteRemovedPartManifests` | The orphan-manifest sweep |
-| `DeleteOrphanManifests` | The sweep, once its cursor, which the commit already advanced, wraps around the manifest keyspace |
-| `DeleteFoldedRefObjects` | The same phase of a later round, which computes its plan again |
+| `DeleteOrphanManifests` | The sweep, when its cursor comes round to the same keys again |
+| `DeleteRemovedNamespaceObjects` | The same phase of a later round, page by page |
+| `DeleteFoldedRefObjects` | The same phase of a later round, with a new plan |
 
-## `ReclaimUnusedGenerations` — handoff reclaim {#reclaim-unused-generations}
+- A stop request does not skip the first two phases, because nothing repeats their work.
+- `DeleteRemovedNamespaceObjects` logs its failures and the round goes on, unless the round was asked to stop. An
+  exception in another phase also skips the phases after it.
 
-First phase of the post-`CAS` tail, which runs only after a successful commit. Deletes, up to
-its own object budget (`cas_gc_round_handoff_prefix_wholesale_budget`), a generation prefix that the retention prune
-already reached and skipped (still referenced) while its cursor advanced past it, now that a ref has moved off it this
-round.
+### Unused generations {#reclaim-unused-generations}
 
-- **Runs on:** post-`CAS` (fold path)
-- **Reads / writes:** paginated `LIST` + one `DELETE` per listed object, per handed-off generation
-  prefix
-- **Safety:** reclaims only when the parent seal referenced the generation, the new seal does not,
-  it is already behind `snap_pruned_through`, `suppress_destructive` is false, and the phase's own
-  budget (separate from the one of the prune) is not exhausted
-- **Fails the round if:** no protocol check of its own; a backend `LIST` / `HEAD` / `DELETE`
-  exception propagates (see [post-commit failures](#post-commit-failures))
+The prune passed a generation that a seal still referenced. In the round where the last run leaves it,
+`ReclaimUnusedGenerations` deletes the whole prefix. It acts when the old seal references the generation, the new one does
+not, and the prune cursor is past it.
 
-Unlike every other gated site, suppression here *loses* the reclaim rather than postponing it: the
-ref moved off this round, nothing revisits, and nothing reclaims the prefix. A crash in this
-window, or a budget that runs out before the prefix is fully drained, leaks the same way
-(`generations_reclaim_attempted` counts the generation even when only part of it was deleted).
+This is a one-time event. Suppression, a crash or an exhausted
+`cas_gc_round_handoff_prefix_wholesale_budget` leaves the rest for good. So this budget is separate from the prune, and its
+default is `0`, no limit.
 
-## `DeleteRemovedPartManifests` — manifest deletes {#delete-removed-part-manifests}
+### Manifests of removed parts {#delete-removed-part-manifests}
 
-Deletes owner-removed manifest bodies, now that the `CAS` of `CommitRound` adopted their minus-one decrements.
+`DeleteRemovedPartManifests` deletes the manifests whose minus-one edge the commit adopted. The keys are write-once, so a
+batch needs no token per key. On Google Cloud Storage it sends one request per key.
 
-- **Runs on:** post-`CAS` (fold path)
-- **Reads / writes:** batch `DELETE` of the manifest keys collected by the fold of `-1` owner
-  edges in `ReadRefChanges`, in chunks of `cas_gc_bulk_delete_chunk_keys`. A manifest
-  key is write-once, so the delete carries no per-key precondition; an absent key is simply gone. On a
-  backend without a batch-delete verb (GCS) the bulk call is refused and one admitted `DELETE` per key follows.
-- **Safety:** each body is unreachable from any live ref (its owner-removal was folded and
-  committed) and is never re-derived — the intake cursor that found the `-1` edge is now committed,
-  so a folded log is never revisited. Hence the phase is unbudgeted by design and drains the whole
-  set each run.
-- **Fails the round if:** no protocol check of its own; a chunk that exhausts its retry policy
-  throws (see [post-commit failures](#post-commit-failures)). Deletion and recording are
-  all-or-nothing per request: the chunks before the failing one are recorded, the failing chunk's
-  keys are not, and a key one of its attempts did delete shows up as already gone in the next fold
+**The phase has no budget, on purpose.** The commit moved the cursor past the removal record, so no later round finds these
+manifests again. A cap would leave the rest to the slow orphan sweep.
 
-Only a crash, `suppress_destructive` or a chunk that exhausted its retries leaves an entry — it is
-then picked up by the orphan-manifest sweep (`DeleteOrphanManifests`).
+### Orphan manifests {#delete-orphan-manifests}
 
-## `DeleteOrphanManifests` — orphan sweep {#delete-orphan-manifests}
+`DeleteOrphanManifests` deletes the manifests that the sweep nominated in `ReduceBlobReferences`. The
+[rules](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) are checked there. The commit has adopted the removal of
+their source edges together with the new cursor, so no edge points to a deleted manifest.
 
-Runs right after `DeleteRemovedPartManifests`, before the janitor and the ref object cleanup, because the committed
-cursor has already moved past its nominations. Executes the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep)
-planned in `ReduceBlobReferences` and adopted by the `CAS` of `CommitRound`. Planning runs only when the
-[schedule](#orphan-sweep-schedule) requests it and the [destructive gate](#suppression) permits it.
+It sends a `HEAD` per manifest and deletes it only with the nominated token. Another token fails the round with
+`CORRUPTED_DATA`: a manifest never changes, so this is damage.
 
-- **Runs on:** post-`CAS` (fold path)
-- **Reads / writes:** one `HEAD` per nomination, then a `DELETE` conditional on the observed etag
-  when it matches the nominated token (the planning paid the `LIST` / `GET` cost); an absent
-  body sends no `DELETE`
-- **Safety:** the planning exact-read and identity-validated each candidate and computed its source-edge
-  retirements; the `CAS` of `CommitRound` adopted both those retirements and the sweep cursor, so a post-`CAS`
-  body delete cannot orphan a still-reachable edge. Every nominated manifest has passed the mount-floor
-  check. For a namespace in the catalog, the sealed fold cursor must also be in a strictly higher
-  epoch than the build and no tail record above the cursor may name the manifest as a removal.
-  For a namespace absent from the initial catalog read, the sweep verifies that it is still absent
-  after the floor check. See the [nomination rules](/antalya/cas/architecture/manifests-and-refs#orphan-sweep).
-- **Fails the round if:** a `TokenMismatch` — an immutable manifest identity must never change token
-  (illegal ABA); stricter than every other post-`CAS` delete (`CORRUPTED_DATA`)
+### Objects of removed namespaces {#delete-removed-namespace-objects}
 
-Under suppression nothing was planned, so the nomination list is empty and the cursor does not move.
+The namespace janitor lists `cas/ns/` in pages of at most 999 keys. It deletes the objects of each life that a **fresh**
+catalog does not name.
 
-## `DeleteRemovedNamespaceObjects` — namespace cleanup {#delete-removed-namespace-objects}
+- It takes the next page as long as pages find something to delete, for up to 20 s. A pool without such objects costs one
+  page per round.
+- It reads `gc/state` once per page. A lost lease ends the phase, and the cursor stays.
+- The key of each object contains the `incarnation`. So the objects of an old life cannot be mistaken for those of a new
+  table with the same name. A missed key only leaks storage.
+- A failed delete is logged and counted in `CASGCNamespaceCleanupLeaks`, and the cursor moves on.
+- With deletes off it lists one page and the cursor stays.
 
-Pages of the perpetual namespace janitor: deletes the physical objects of namespace lives
-absent from the catalog (dead-life debris). The phase takes the next page while the previous one
-deleted something and published its cursor, until a 20 s soft budget: no page starts after it, the
-page in progress finishes. After the last page of `cas/ns/` the next one starts from its beginning, so
-a pass that began mid-stream also reaches the debris before its cursor; the first page that deletes
-nothing ends the pass. A pool without debris costs one `LIST` per round.
+### Ref logs and snapshots {#delete-folded-ref-objects}
 
-- **Runs on:** fold path here; also on the deferred path right after `PlanFold` with
-  `suppress_destructive` forced on
-- **Reads:** per page: the durable `janitor_cursor`; one `LIST` page (≤ 999 keys) of `cas/ns/`; a
-  fresh ref-catalog snapshot; `gc/state` for the fence re-check
-- **Writes / deletes:** per page: batch `DELETE`s of the dead-life `_log` / `_snap` objects, which
-  are write-once and need no token; one request per `cas_gc_bulk_delete_chunk_keys` keys, capped by
-  the storage's batch-delete limit (`objects_chunk_size_to_delete` on S3; one key on a storage
-  without a batch delete), run as jobs on the GC I/O pool (`cas_gc_io_concurrency`); exact-token `DELETE` per
-  dead-life `_ckpt` / `_files` object; one `CAS` on the maintenance state when the page is decided
-- **Safety:** each request is under a GC fence re-check (`lease.owner` / `lease.seq`), read once per
-  page and checked again before the cursor is published; the incarnation segment in every key makes an old life's objects structurally
-  unreachable from a reborn same-name namespace, so a missed key can only leak storage, never expose
-  it
-- **Fails the round if:** the round was asked to stop and a request of the phase fails or leaves its
-  cursor write's outcome unknown. Any other failure is logged ("namespace janitor stopped this round")
-  and the round goes on. A failed batch `DELETE` leaks its keys and the cursor still advances. A failed
-  `LIST` resets the cursor to the stream start only on the first page of the phase; on a later page
-  the cursor the previous page published stays
-- **Observability:** `CASGCNamespaceCleanupLeaks` counts
-  the objects whose reclaim the janitor could not confirm; each is logged with its key, or the first key of the
-  batch. A leak neither suppresses destructive work nor blocks the catalog lifecycle
+`DeleteFoldedRefObjects` cleans the ref objects of **live** namespaces.
 
-The cursor advances only when the whole page was decided under a held fence and an unambiguous
-catalog; under suppression it lists and classifies but deletes nothing and does not advance.
-
-## `DeleteFoldedRefObjects` — ref object cleanup {#delete-folded-ref-objects}
-
-Deletes the `_log` / `_snap` objects of **live** namespace lives once fold coverage and a
-checkpoint-named recovery triple make them safe. Lives absent from the catalog belong to
-`DeleteRemovedNamespaceObjects`.
-
-- **Runs on:** post-`CAS` (fold path)
-- **Reads:** per namespace, the checkpoint-named recovery triple (same-id `_log`, predecessor seal,
-  `_snap`) to validate deletion authority; then, before *every chunk*, a fresh ref catalog and
-  `gc/state` (authority re-validation). No `HEAD`: `_log` / `_snap` keys are write-once, there is
-  nothing to re-observe
-- **Writes / deletes:** batch `DELETE` of the planned `_log` / `_snap` keys in chunks of
-  `cas_gc_bulk_delete_chunk_keys` (one admitted `DELETE` per key on a backend without batch
-  delete). A log is deletable only when the durable fold cursor covers it and it is older than the checkpoint, and
-  it is not the retained predecessor seal. A snapshot is deletable only when it is strictly older than the
-  checkpoint-named one, which is always kept
-- **Safety:** before each chunk, re-reads the catalog and, only if the namespace's row and life check
-  passes, `gc/state`. The namespace's own catalog row is unchanged from the fold's cut and resolves to
-  the same life. The GC lease (owner and sequence) is the one this round adopted. Other namespaces'
-  rows matter only through the ambiguity check; the catalog `etag` does not matter: the keys carry the
-  life's incarnation and are never rewritten. A changed row or life skips that namespace for the rest
-  of the pass; its plan is rebuilt next round. A moved lease stops the whole pass. So does an absent
-  `gc/state`, a failed read of the catalog or `gc/state`, or an ambiguous catalog. A chunk that passed
-  this check completes even if the row or lease moves during its delete request. The per-round
-  `cas_gc_round_ref_cleanup_budget` cap counts objects
-  and cuts a chunk to what remains; on exhaustion the pass returns and the same candidates are
-  recomputed next round.
-- **Fails the round if:** no protocol check of its own — `suppress_destructive` returns immediately
-  (a clamp could leave a covered log whose delta is not yet durable). A namespace whose recovery
-  triple does not validate is skipped, and the refusals in **Safety** skip a namespace or stop the
-  pass without failing the round. A chunk delete that exhausts its retry policy propagates (see
-  [post-commit failures](#post-commit-failures))
-- **Observability:** a pass cut by the budget sets no `is_stopped_*` flag: `ref_objects_planned` then exceeds
-  `ref_objects_deleted`
+- A log goes only when the durable cursor covers it and it is older than the snapshot that the checkpoint names. The seal
+  record that this snapshot names as its predecessor also stays. A snapshot goes only when it is older than the named one.
+- The phase first checks that the named snapshot and its logs can be read. If not, it skips the namespace: recovery needs
+  them.
+- **Before every chunk of keys it reads the catalog, then `gc/state`.** A changed row skips the namespace. A lost lease,
+  an absent `gc/state`, a failed read or an ambiguous catalog stops the phase. None of them fails the round.
+- `cas_gc_round_ref_cleanup_budget` caps the objects per round. The next round plans the rest again.
 
 ## GC anomalies {#gc-anomalies}
 
-A GC round records *anomalies* and per-namespace *holds* instead of failing, unless a fail-closed
-check fires. Any anomaly or hold in the seal about to be made durable [suppresses](#suppression) the
-destructive work of the whole round. A hold clears only when a later
-walk folds through the offending position. Each hold is recorded in `system.cas_log` as a
-`NamespaceFoldHold` row whose `reason` names it; the round's aggregate anomaly count rides the
-`RoundFinish` row of `system.cas_gc_log`. There are no per-anomaly rows.
+A problem with one namespace does not fail the round. The round records an *anomaly* and usually a *hold*. Both
+[suppress](#suppression) every delete in the pool.
 
-**Durable per-namespace holds** — persisted in the fold seal under these wire names. The `NamespaceFoldHold` row in
-`system.cas_log` carries a `reason` of its own. For a hold in this table it is `RefLogGap`, `RefLogSealUnconsumed`,
-`RefLogWitnessLost`, `RefLogInvalid`, `HeldManifestMissing` or `CheckpointInvalid`. `HeldManifestMissing` is a hold carried
-from an earlier round. A manifest found missing in the fold itself is reported as `ReleasedManifestMissing`,
-`PrecommitManifestPending` or `ManifestMissing`. Each holds one namespace
-(all from `ReadRefChanges`):
+**A hold** is a position in the ref log where the fold of a namespace stopped. It is kept in the seal. Each round tries the
+position again. A hold ends only when a walk folds through its position. An absent key never ends it: a store that hides a
+record looks the same.
 
-| Hold | Meaning | Effect |
-|---|---|---|
-| `gap_below_witness` | the next record on the chain is absent while a same-epoch witness at or above it exists: a listed log, a carried hold position, the frontier of a generation 1 or 2 `_ckpt`, or a key of the same epoch that planning read present | held |
-| `unconsumed_seal_crossing` | the chain ends below a later epoch's records, or the successor of the sealed cursor cannot be proved from the chain | held |
-| `witness_disappeared` | an epoch-crossing chase resolves back to the absent position | held |
-| `body_undecodable` | a ref-log record exists at the walk position but its body cannot be decoded | held at that position |
-| `manifest_body_missing` | a folded owner edge's manifest body is absent | held below that record; re-read next round |
-| `checkpoint_undecodable` | a live/removing life's `_ckpt` is undecodable, absent, or lacks `life_epoch` | folds nothing; held at `cursor + 1` when the life has a sealed cursor |
+| Hold | Meaning |
+|---|---|
+| `gap_below_witness` | A record is absent, but something of the same epoch proves that it existed: a listed log, a record that planning saw, an older hold, or the checkpoint |
+| `unconsumed_seal_crossing` | The chain ends below records of a later epoch, or the record after the cursor cannot be proved |
+| `body_undecodable` | A record exists but does not decode, or does not link to the one before it |
+| `manifest_body_missing` | A manifest that a record names is absent |
+| `checkpoint_undecodable` | The `_ckpt` is absent, does not decode, or has no `life_epoch`. Nothing of the namespace is folded |
+| `witness_disappeared` | No round creates it. A round only carries it from an existing seal |
 
-A `PrecommitManifestPending` hold ends in a later round once the manifest is readable again, or once the durable floor
-of the writing server passes the part's build: the write has ended and no older build of that server is still in
-flight. `SYSTEM CAS DROP POOL MEMBER` also ends it but drops every table of that member; see the
-[decommission preconditions](/antalya/cas/operations/servers#remove-checks).
+Every held round writes a `NamespaceFoldHold` row to [`system.cas_log`](/operations/system-tables/cas_log). Its `reason`
+is `RefLogGap`, `RefLogSealUnconsumed`, `RefLogInvalid`, `CheckpointInvalid` or `RefLogWitnessLost`. For a missing manifest
+it is `ReleasedManifestMissing`, `PrecommitManifestPending` or `ManifestMissing` in a round that reads the record, and
+`HeldManifestMissing` when a round only carries the hold.
 
-**Per-round suppression signals** — not persisted; they force `suppress_destructive` for the
-round. The checkpoint, slice and discovery states are counted only in the suppression log line's frontier-deficit breakdown; a stop request is
-named in that line:
+**When a `PrecommitManifestPending` hold ends.** The manifest of an unfinished part was written and then lost. The hold ends
+when the manifest can be read again, or when the build floor of the writing server passes this build: the write has ended.
+`SYSTEM CAS DROP POOL MEMBER` ends it too, but it drops every table of that member: see
+[the checks before a removal](/antalya/cas/operations/servers#remove-checks).
 
-| Signal | Phase | Meaning |
-|---|---|---|
-| `ref_folding_aborted` | `GroupRefObjects` | a ref-object key under the stream prefix is unparseable: no ref delta, no cursor advance |
-| `CheckpointUnusable` | `ReadRefChanges` | in-memory frontier state for a `_ckpt` that could not be used, recorded even when there is no cursor position to hold at |
-| `IntakeSliceCut` | `ReadRefChanges` | the 30-minute ref-intake slice ended, or the round was asked to stop, before the namespace's walk reached its stop: namespace unproven |
-| `DiscoveryIncomplete` | `ReadRefChanges` | the walk reached a key past what planning observed, such as an epoch beyond planning's 64 seal crossings. The namespace is unproven and nothing is read there. Records applied before it are kept; nothing is deleted on its account. The round logs the first such namespace |
-| `frontier_unprobed_budget` | `ReadRefChanges` | `gc_frontier_probe_budget` ran out before every hint-less namespace was walked |
-| stop request | `ReadRefChanges` | a stop request was seen before the round's final intake poll: the round deletes nothing, even with a complete frontier |
+**Signals of one round.** They suppress the round and are not kept:
 
-## The one-pass commit {#gc-state}
+| Signal | Meaning |
+|---|---|
+| `ref_folding_aborted` | A key under the stream prefix does not parse. No cursor moves |
+| `CheckpointUnusable` | As `checkpoint_undecodable`, but also for a namespace without a cursor, which has no position to hold |
+| `IntakeSliceCut` | The time slice or a stop request ended the intake before the walk reached its stop |
+| `DiscoveryIncomplete` | The walk came to a key that planning had not seen, for example after 64 seals. The records before it count |
+| `frontier_unprobed_budget` | `gc_frontier_probe_budget` ran out. It has no limit by default |
+| A stop request | Seen before the end of the intake |
 
-`<pool_prefix>/gc/state` is the durable safety and round-adoption state: `round`, `gc_shards`,
-`snap_generation`, `snap_pruned_through`, `snap_attempt`, `manifest_sweep_cursor`,
-`orphan_manifest_sweep_completed_at_ms`, `intent_sweep_cursor`, and the lease. A
-folding round publishes it with exactly one commit `CAS` in `CommitRound`; the fold
-itself performs no `CAS` of its own, and within a round execution the lease `CAS` of `AcquireLease` over the
-same object is the only other writer. The rebuild round that `SYSTEM CAS GC REBUILD` queues renews the lease
-before each flush of its runs and replaces the baseline with one commit `CAS`. Over an absent or undecodable
-`gc/state` it holds no lease and writes `gc/state` only at that commit.
+The number of anomalies is in the `RoundFinish` row. The line `destructive work SUPPRESSED` counts the unproven namespaces
+by cause.
 
-**The fold seal *is* the coverage record**: generation, parent generation, one `ref_lives` row per
-catalog-admitted opaque life (coverage plus optional cleanup evidence), references to the
-source-edge run segments, and a per-shard condemned summary. It is encoded deterministically, so a
-replayed round produces byte-identical bytes and adopts its own output through
-`putDeterministicArtifact` (see the [blob-protocol page](/antalya/cas/architecture/blob-protocol#deterministic-artifacts)).
-Condemned rows live in the source-edge runs, as sentinel rows at `source_id = 0`. The seal's references are the
-only list of runs: runs are resolved *through* them, never by key construction.
+## `gc/state` and the fold seal {#gc-state}
+
+`gc/state` has the round number, `gc_shards`, the adopted generation and attempt, the prune cursor, the cursors of both
+sweeps, the completion time of the manifest sweep, and the lease. In a round only two steps write it: `AcquireLease` and
+`CommitRound`.
+
+**The fold seal is the record of what was folded.** It has a row per life (cursor, hold, cleanup evidence), the references
+to the runs, and a summary of the condemned rows per shard.
+
+- **The seal is the only list of runs.** A pure carry keeps a run in the generation where it was written. So never build
+  the key of a run: take it from the seal.
+- The condemned rows are part of the runs, at `source_id = 0`.
+- The seal is deterministic: see [deterministic artifacts](/antalya/cas/architecture/blob-protocol#deterministic-artifacts).
 
 ### Orphan-manifest sweep schedule {#orphan-sweep-schedule}
 
-`manifest_sweep_cursor` and `orphan_manifest_sweep_completed_at_ms` in `gc/state` pace the
-[orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep). They give no deletion
-authority. `PlanFold` decides, before the fold (`orphanManifestSweepDecisionOf`,
-`Gc/CasOrphanManifestSweepSchedule.cpp`):
+The sweep walks `cas/manifests/` in pages, one page per folding round (`Gc/CasOrphanManifestSweepSchedule.cpp`). The cursor
+and the completion time in `gc/state` only pace it. **They give no right to delete.**
 
-| State | Decision |
-|---|---|
-| `cas_manifest_sweep_list_budget_keys = 0` | no page; the cursor stays |
-| cursor nonempty (a traversal is active) | continue: one page, no interval wait |
-| `cas_orphan_manifest_sweep_interval_sec = 0`, or completion time `0` (unknown or never recorded) | start a traversal |
-| leader's clock at least one interval past the completion time | start a traversal |
-| leader's clock behind the completion time by more than one interval | start a traversal |
-| otherwise, including a zero clock sample while the completion time is known | wait |
+- With a cursor, the next fold takes the next page. At the end of the key space the round records the completion time. The
+  next traversal starts `cas_orphan_manifest_sweep_interval_sec` later.
+- A time that is missing, or lies more than one interval in the future, starts a traversal at once.
+- An idle pool defers, so it takes a page only once per `gc_fold_max_defer_rounds + 1` rounds.
+- The page counts only when the round commits. Suppression or a lost commit keeps the old cursor.
+- A [rebuild](#rebuild) resets both values.
 
-- A page runs only inside an ordinary fold, so fold timing paces the sweep too. An idle pool defers
-  `gc_fold_max_defer_rounds` invocations before each fold, including folds that start or continue a traversal.
-- At the end of the key space the round records a completion time sampled near commit, in UTC milliseconds.
-  Completion means the end of the key space, not that every nominated body was deleted.
-- A zero clock sample near commit keeps the previous completion time, including an unknown `0`; the round still
-  adopts the page's cursor. A traversal that ends with an unknown time lets the next one start on the next ordinary
-  fold. A later end with a positive sample restores interval pacing.
-- Cursor and time become authoritative only through the round's state `CAS`. Suppression, an exception (while
-  planning the page, writing the seal or pruning) and a conflicting state `CAS` keep the accepted cursor and time.
-  After an unknown write outcome, the next round reads `gc/state` to learn the accepted cursor.
-- Lease renewal and takeover keep the cursor and time. A rebuild resets both.
-- `SYSTEM CAS GC RUN` follows the same schedule.
-
-A manifest can stay in storage longer than the interval. The sweep may pass a manifest while its writer's build is
-still active. If the writer then stops before `precommitAdd` records an owner, the sweep reaches the key again only in
-the next traversal, after the current one ends and the interval passes. The intent sweep (`ListDeletionIntents`) has
-its own cursor and runs while the manifest sweep waits.
+A manifest can stay much longer than the interval. When the sweep passes a manifest whose writer is still active, and that
+writer dies before its precommit, the manifest waits for the next traversal.
 
 ## Finding orphans {#finding-orphans}
 
-In-degree is a set of source edges, not a refcount. A blob becomes a candidate when its edge set
-becomes empty and it was touched this pass: one `HEAD` captures the exact incarnation token and
-size that a future delete will name. A blob merely carried from the parent run pays no `HEAD`.
+A blob is a candidate when its set of source edges becomes empty **and** the round touched it. One `HEAD` then reads the
+token that a later delete will name. A blob that the round only carries costs no request.
 
-**Rounds pace the deletion:** a body is deleted in a round later than the one that condemned it (see
-[condemnation and deletion](#condemn-delete)). `CheckMountLeases` only fences; it never gates a
-delete.
-
-**The 404 rule for manifest edges.** When the fold reads a manifest for an owner edge, a body that is
-present but invalid (bad encoding, or a ref / namespace that disagrees with its key) is
-`CORRUPTED_DATA`, hard. A body that is missing is **never** a throw there — the fold records and
-continues, and the caller decides by position: a precommit activation clamps as a barrier; a
-committed or removal fold clamps only that table. Prunes and post-`CAS` deletes are likewise
-fail-open on 404. Other objects have their own policy: an undecodable ref-log body or checkpoint
-holds one namespace (`body_undecodable`, `checkpoint_undecodable`), an undecodable orphan-manifest
-candidate is retained and counted, and a missing adopted fold seal fails the round (`ReconcileNamespaceCatalog`,
-`LoadFoldState`).
+**A `404` on a manifest is recorded, and the round goes on.** The missing manifest holds one namespace, or is skipped when
+its unfinished part is provably dead. If a `404` threw, one lost object would stop `GC` for the whole pool. A manifest that
+is present but wrong is `CORRUPTED_DATA`, and the round fails. A missing object is also fine in the prune and in the
+deletes after the commit.
 
 ## Condemnation and deletion {#condemn-delete}
 
-`GC` reclaims a blob over three rounds. Each round decides from a reference cut taken in that round.
-Every row lives in the condemned sentinel rows of the source-edge run, at `source_id = 0`, with the
-exact token, the condemn round, and the state flags `delete_pending` and `standing`.
+`GC` needs at least three rounds to reclaim a blob, and each round decides from its own fresh cut. A blob that reaches zero
+in round `n` gets its intent in round `n`, loses its body in round `n + 1` at the earliest, and loses the intent in round
+`n + 2` at the earliest. A reference that is folded in between spares it.
 
-| Round | Cut shows | `GC` sends | The row afterwards |
+| Row | The cut shows | `GC` sends | The row afterwards |
 |---|---|---|---|
-| `n` | blob reached zero | `HEAD` of the body; intent `PUT` with `If-None-Match` | `pending(t)` if the create was confirmed, else `candidate(t)`. Nothing is deleted |
-| after `n` (`candidate`) | still zero | the intent `PUT` again | `pending(t)` or still `candidate(t)` |
-| after `n` (`pending`) | still zero, and the round did not touch the blob | `HEAD`; `DELETE` of the body with `If-Match` on the token the `HEAD` showed, or no body request when the `HEAD` finds no body | `standing(t)` |
-| after `n` (`pending`) | zero, but the round touched the blob (it folded an edge or a delta of it, or retired an orphan source edge) | `HEAD` | `pending(t)` and the intent stay when the body still has token `t`; `standing(t)` when the body is absent; a transition when it has another token |
-| after the body delete (`standing`) | still zero, in a cut taken after the `standing` commit | `DELETE` of the intent | dropped |
-| `candidate` | a reference | nothing | dropped; an intent stays |
-| `pending` or `standing` | a reference | `HEAD`; intent `DELETE` for `t` when it shows another token `u` | dropped; the intent stays otherwise |
-| any, the `HEAD` shows another token `u` | still zero | intent `PUT` for `u`, intent `DELETE` for `t` | `pending(u)` or `candidate(u)`, in one commit |
+| none | The blob reached zero | `HEAD`, then the intent `PUT` with `If-None-Match` | `pending(t)` if the create was confirmed, else `candidate(t)` |
+| `candidate(t)` | Zero | The intent `PUT` again | `pending(t)`, or still `candidate(t)` |
+| `pending(t)` | Zero, and the round did **not** touch the blob | `HEAD`; if it shows `t`, `DELETE` of the body | `standing(t)` |
+| `pending(t)` | Zero, but the round touched the blob | `HEAD` | Unchanged if it shows `t`; `standing(t)` if the body is absent |
+| `standing(t)` | Zero, in a cut after the commit of `standing` | `DELETE` of the intent | Dropped |
+| any | Zero, and the `HEAD` shows another token `u` | Intent `PUT` for `u`, intent `DELETE` for `t` | `pending(u)` or `candidate(u)` |
+| `candidate(t)` | A reference | Nothing | Dropped. An intent stays |
+| `pending(t)`, `standing(t)` | A reference | `HEAD`; if it shows another token, `DELETE` of the intent for `t` | Dropped. Otherwise the intent stays |
 
-A create is **confirmed** when it answered success, or when the intent was already there with exactly
-the record `GC` would write (a leader that died after the create, or a retry after an unanswered
-request). A create with no answer inside the request window, or whose follow-up read found other bytes, does not
-confirm: the blob stays a `candidate`, counted in `CASGCIntentCreatesUnconfirmed`, and is retried in a later round. A
-store that refuses the create outright (access denied, a read-only store) does not leave a `candidate`: it fails the
-round with the store's error, and the rows of the round are not committed.
+A round *touches* a blob when it folds a record of it or retires an orphan edge of it. The proof against a concurrent
+writer is on [the writer-versus-GC race](/antalya/cas/architecture/blob-protocol#writer-gc-race).
 
-The creates of one round run concurrently as jobs, at most `cas_gc_io_concurrency` at a time, and each row is written
-after its own create was answered. `cas_gc_round_intent_create_budget` bounds the creates of one round (`0` is
-unbounded); a blob over the budget is a `candidate` too. A blob with no row takes its slot when its `HEAD` is sent
-with a create admitted, and keeps it when the `HEAD` shows no body to condemn. A row takes its slot when its create
-starts, whatever the row's state. When a round uses the whole budget, the next round resumes after the last key that took a slot,
-so a key that never confirms (other bytes at its intent key) cannot take every slot and starve the keys behind it.
-With cap `B` and `N` candidates and one leader throughout, every candidate gets a create within `ceil(N / B) + 1` committed rounds.
-A round that leaves a slot unused starts the next one from the first key. After a change of GC leader the order
-starts again from the first key.
+**A body is deleted only on an untouched zero.** When the round folded any record of the blob, the row waits, even if the
+additions and removals give zero. The reason is a copy of a part into another table, which adds a reference without reading
+the body:
 
-`cas_gc_round_redelete_budget` bounds the untouched `pending` rows at zero whose body `HEAD` a round sends (`0` is
-unbounded). Such a row takes its slot with the `HEAD` and keeps it whether the body is deleted, moves to `standing` or
-is carried (a body GC cannot decode, or a token with no canonical form). A touched `pending` row is always read and
-takes a slot only when it moves to `standing`. When a round uses its whole budget, the next round resumes after the
-last row that took a slot, so a row carried in every round cannot starve the rows behind it. A round that uses less
-starts the next one from the first row; a round whose destructive work is suppressed takes no slot and keeps the
-position. After a change of GC leader the order starts
-again from the first row.
+1. `GC` reads the target table before the copy lands there.
+2. `GC` reads the source table after the source part was dropped.
+3. The cut shows zero, but a committed part uses the blob.
 
-A `candidate` whose decision `HEAD` shows no body is dropped without a create: there is nothing to protect, and
-an intent that an earlier attempt left over is an [orphan](#orphan-intents).
+A round that folded no record of the blob cannot be in this case. A blob that is added and dropped in every round keeps its
+body as long as that goes on.
 
-Why each step is safe against a concurrent writer is shown in
-[the writer-versus-GC race](/antalya/cas/architecture/blob-protocol#writer-gc-race).
+**The intent outlives the body, and an absent body never removes the intent.** A writer may have seen the body before the
+delete and not have read the intent yet. Without the intent, it would adopt a body that is gone. The intent goes only after
+a later cut still shows zero, or after a `HEAD` shows another token: a token never comes back, so `t` is gone for good.
 
-A blob referenced again loses its row. For a `pending` or `standing` row the round sends a `HEAD` of the body after
-its cut, on the I/O pool, up to `cas_gc_io_concurrency` at a time:
+**A create is confirmed** when the store answered success, or when the intent already has exactly the bytes that `GC` would
+write, for example from a leader that died. No answer, or other bytes, leaves a `candidate` for a later round
+(`CASGCIntentCreatesUnconfirmed`). A `candidate` whose `HEAD` shows no body is dropped: there is nothing to protect.
 
-- Another token `u`: a writer that met the intent replaced `t`, so `t` cannot come back. The intent of `t` is
-  deleted with the round's other intent deletes.
-- The token `t`, an absent body, a token with no canonical form, or a body `GC` cannot decode: the intent stays,
-  and is handled as an [orphan](#orphan-intents) when the blob reaches zero
-  again. An absent body never removes the intent: a writer that saw `t` may not have read the intent yet.
+**Both budgets rotate.** `cas_gc_round_intent_create_budget` caps the creates, and `cas_gc_round_redelete_budget` the
+`HEAD`s before a body delete. When a round uses a whole budget, the next round starts after the last row that took a slot.
+So rows that never succeed cannot block the rows behind them: with a cap `B`, `N` candidates and one leader, each gets a
+create within `ceil(N / B) + 1` committed rounds. The position is in memory; a new leader starts from the first row. A
+blob over the create budget becomes a `candidate`.
 
-A `candidate` row, a row whose token has no canonical form, and any row in a round that suppresses destruction get
-no `HEAD`. A `HEAD` or intent `DELETE` without an answer fails the round before its commit, and the row keeps its
-state.
-
-A blob whose in-degree reaches zero in round `n` gets its intent in round `n`, loses its body in round
-`n+1` at the earliest, and loses its intent in round `n+2` at the earliest. A reference folded in any of
-these rounds spares the blob.
-
-**A body is deleted only on an untouched zero.** A `pending` row is carried, not deleted, when the round folded any
-record of the blob, even if the cut shows zero because an addition and a removal cancel. The reason: a no-bytes
-copy of a part into another table adds a reference without reading the body, and the copy's table can be read
-before the copy lands and the source's table after the source part is dropped. The cut then shows zero for a blob
-that a committed part names. A round
-that read the catalog after its lease and folded no record of the blob shows that nothing owned it. A carried row is
-decided again in the next round. A blob that is added and dropped in every round keeps its body while that lasts.
-
-A token that has no canonical form (see [token identity](/antalya/cas/architecture/blob-protocol#token-identity))
-gets no intent and no row: `GC` records nothing for it and never deletes it, and
-`CASGCIntentTokenRejected` counts the observation.
+**A token that names no version** ([token identity](/antalya/cas/architecture/blob-protocol#token-identity)) gets no intent
+and no row. `GC` never deletes such a body, and counts it in `CASGCIntentTokenRejected`. An existing row waits, unchanged,
+while its blob is at zero and the body shows such a token.
 
 ### Orphan intents {#orphan-intents}
 
-An intent can exist with no row: a leader died between the create and its commit, a blob was
-referenced again after a round condemned it (the row was dropped and the intent kept), or a rebuild
-cleared the state. Each round that does not suppress destruction lists one page of `blob-intents/` from
-`intent_sweep_cursor` (`ListDeletionIntents`) and gives the nominated blobs a row:
+An intent can exist without a row: a leader died before its commit, a referenced blob dropped its row and kept the intent,
+or a rebuild cleared the rows. Every round that is not suppressed lists one page of `blob-intents/`
+(`cas_intent_sweep_list_budget_keys` keys) and can give these blobs a row again.
 
-- A key is adopted only if its blob has no row in the adopted state, gets none from this round's own
-  decision, and shows in-degree zero in the round's cut. A referenced blob is skipped and met again
-  by a later sweep. At most one intent per blob is adopted per round.
-- The adopting round sends one `HEAD` of the body, after the listing and the cut. A body showing the
-  intent's token becomes `candidate(t)`: the next round creates (confirms) the intent and the usual
-  three rounds follow. An absent body, or a body with another token, becomes `standing(t)`: the next
-  round deletes the intent.
-- Nothing is deleted in the round that adopts.
-- A nomination alone does not make a shard merge. A shard with no delta, no orphan-manifest retirement and no
-  condemned rows stays a pure carry and keeps the nominations of its intents for later: the sweep cursor does not
-  move past them, and the next fold lists the same page again. They are consumed by a merge the shard runs anyway,
-  or by the periodic forced merge: every `gc_fold_max_defer_rounds + 1`th round
-  merges every shard that holds a nomination. An idle pool therefore does
-  no run I/O in the other rounds. Each page of `cas_intent_sweep_list_budget_keys` keys waits up to that period of
-  folds, and the cursor reaches page k only after the k − 1 pages before it. A page nominates only the first key of each blob,
-  so the intent of a second incarnation of the same blob becomes eligible on a later visit of its page, once the
-  preceding key of that blob is gone.
-- The cursor is stored in the round's commit and restarts after the last key. `SYSTEM CAS GC REBUILD`
-  resets it, so the sweep starts again from the first key and reaches every intent of the pool at the pace
-  described above.
-  `cas_intent_sweep_list_budget_keys` sets the page size.
+- An intent is adopted only when its blob has no row and the cut shows zero. A referenced blob is skipped.
+- The round sends one `HEAD`. When the body has the token of the intent, the row is `candidate(t)`, and the usual rounds
+  follow. When the body is absent or has another token, the row is `standing(t)`, and the next round deletes the intent.
+- **The round that adopts an intent deletes nothing.**
+- A page takes only the first intent of each blob. The next one waits for a later visit.
+
+**A listed intent alone does not make a shard merge.** Otherwise an idle pool with one old intent would rewrite a run in
+every round. The nominations wait for a merge that the shard needs anyway, or for a round whose number is a multiple of
+`gc_fold_max_defer_rounds + 1`. Until then the cursor stays on the page. So a full pass over many intents can take long, for
+example after a rebuild, which resets the cursor.
 
 ### A body `GC` cannot decode {#undecodable-body}
 
-A blob body shorter than the pool's blob envelope cannot be read for its size. `GC` does not
-let one such object stop every round:
+A body that is shorter than the blob header of the pool cannot be a blob. One such object must not stop every round, so
+`GC` takes no decision on it:
 
-- at a key with no row, it creates none and takes no decision;
-- at a key with a row, it carries the row unchanged and deletes nothing; a row of a blob referenced again is
-  dropped, as every such row is, and its intent stays;
-- under an orphan intent, it adopts nothing, and the sweep cursor moves on.
+- without a row, it creates none;
+- with a row, it keeps the row unchanged and deletes nothing. When the blob is referenced again, the row is dropped as
+  always, and the intent stays;
+- under an orphan intent, it adopts nothing.
 
-Each one is counted in `CASGCUndecodableBlobBody`, logged as an error naming the blob's key (the first key of the
-round and the count), and written to `system.cas_log` as a `BlobHeaderValidate` row with `status` `Failed`, the
-body's `object_version` and its size in `stored_bytes`. At a row of a blob referenced again, the `reason` is
-`BlobReferencedAgain` and the error line says the rows were dropped. `GC` never reclaims such an object: it stays
-until an operator removes it, and the key is in the log line and in the row.
+**`GC` never reclaims such an object.** It stays until an operator removes it. It is counted in `CASGCUndecodableBlobBody`,
+logged as an error with the first key and the count, and written to `system.cas_log` as `BlobHeaderValidate` with `status`
+`Failed`.
 
 ## Sharding {#sharding}
 
-`cas_gc_shards` is fixed at pool creation and stored in `_pool_meta`; the first lease acquire copies
-that authoritative value into `gc/state`, every later lease read throws `CORRUPTED_DATA` if the two
-disagree, and decoders reject `0`. A blob routes by the **high** 64 bits of its digest, read
-big-endian.
+`cas_gc_shards` is fixed when the pool is created. A blob belongs to the shard given by the high 64 bits of its digest, read
+as big-endian.
 
-The **coordinator** — the lease holder — owns discovery, round visibility, the single global fence, and the
-generation advance. A publish into *one* namespace can protect a blob owned by *any* shard, so these span the whole
-universe and are not sharded. **Reducers** own only their disjoint shard, and their run keys never collide. All
-shard reducers run one after another on the lease holder's fold thread; the transaction-apply ledger relies on that
-order.
+**Shards split the reduce, never the checks.** The lease, the intake, suppression, the fences and the commit are for the
+whole pool: a change in one namespace can protect a blob of any shard. One round thread reduces the shards one after
+another, and the check that every folded transaction was applied relies on that.
 
-A shard with an empty delta bucket, no orphan-sweep retirement routed to it, and no condemned
-entries in the parent summary copies the parent's run references verbatim — zero run I/O, a "pure
-carry" (see [`ReduceBlobReferences`](#reduce-blob-references)). A missing parent summary entry on a non-fresh pool is
-`CORRUPTED_DATA`, never silently treated as zero. A pure carry shard that holds only intent nominations stays a
-pure carry; see [orphan intents](#orphan-intents) for when such nominations are consumed.
+The summary in the seal covers every shard. A missing entry is `CORRUPTED_DATA`, never zero.
 
 ## Rebuild {#rebuild}
 
-`SYSTEM CAS GC REBUILD` replaces the `GC` reference accounting with one recounted from the ref logs, the ref
-snapshots and the part manifests they name (`Gc::runRebuildRound`, `Gc/CasGc.cpp`). Where to run it, `FORCE`, the
-queue, the refusals and the errors are on [`SYSTEM CAS GC REBUILD`](/antalya/cas/reference/statements#sql-gc-rebuild).
+A rebuild replaces the reference accounting with a new count from the ref logs, the snapshots and the manifests they name
+(`Gc::runRebuildRound`). How to run it, `FORCE`, the refusals and the errors are on
+[`SYSTEM CAS GC REBUILD`](/antalya/cas/reference/statements#sql-gc-rebuild).
 
-**Phases.** A rebuild round runs `AcquireLease`, `ReconcileNamespaceCatalog`, `ReplayOwners`, `CheckMountLeases`,
-`WriteFoldSeal`, `WritePoolStatistics` and `CommitRound`, in this order (`kRebuildRoundPhases`). Their
-`phase_number` is the position in this list, not the number in [the phase table](#the-round). It skips
-`AcquireLease` when it runs without a lease.
+Its phases are `AcquireLease`, `ReconcileNamespaceCatalog`, `ReplayOwners`, `CheckMountLeases`, `WriteFoldSeal`,
+`WritePoolStatistics` and `CommitRound` (`kRebuildRoundPhases`). Their `phase_number` is the position in this list.
 
-An `ABORTED` commit conflict, or `CAS_DELETE_MARKER` from a delete request, is not a reason to rebuild.
+**It deletes no blob and no manifest, and it condemns nothing.** A part that is added after its table was read looks like
+garbage to the rebuild. So it cannot tell which unreferenced body is safe to delete. Like every round, it erases the
+catalog rows of finished removals.
 
-**Lease.** On a readable `gc/state` the lease holder runs the rebuild under its own lease and heartbeat, and renews
-the lease before each flush of its runs. It runs without a lease when `gc/state` does not decode, or is absent and
-either this `Gc` saw it before or a key exists under `gc/gen/`. Without a lease it writes `gc/state` once, at its
-commit, conditional on the object it read. Two servers that rebuild a lost state at once write the same generation
-and attempt, and the slower one can fail with `CORRUPTED_DATA`.
+**The lease.** On a readable `gc/state` the lease holder runs it, and renews the lease before each write of a run. When
+`gc/state` does not decode, or is absent on a pool with history, no lease exists. The rebuild then writes `gc/state` once,
+at its commit, conditional on what it read. Two servers that do this at once write the same generation, and the slower one
+can fail with `CORRUPTED_DATA`.
 
-**Where each table is counted.**
+**Where a table is counted:**
 
-- The replay of a table ends at the stop that planning fixes, as the walk of `ReadRefChanges` does, so a
-  writer that appends as fast as the replay reads cannot keep it going. Epoch crossings are not capped: only a stop
-  or a shutdown ends the planning of a table. The next regular round folds the records after the stop.
-- When `gc/state` names a fold seal, written by a regular round or by an earlier rebuild, an unheld table is counted
-  at the position that seal folded it to: the parts at the end of the chain, minus the changes written after that
-  position. The table keeps that position, so the next regular round folds the records after it as it would without
-  the rebuild: it releases the parts removed there and counts the parts added there.
-- A table created after that seal has no position. The rebuild counts none of its parts, and the next round folds
-  it from its first record, removals included.
-- A table is counted at the end of its chain, and its position moves there, when:
-  - `gc/state` is absent, does not decode, or names no fold seal yet;
-  - the last regular round held the table;
-  - the table has no checkpoint;
-  - a record after the table's position does not decode, or the records after it do not lead to the end the replay
-    found;
-  - the manifest of a part removed after that position does not decode, or is absent and the part was committed, so
-    the next round could not release the part. A missing manifest of an unfinished part is skipped, as a regular
-    round skips it.
+| Table | Counted at | Its cursor |
+|---|---|---|
+| Has a position in the adopted seal, no hold | That position: the parts at the end of the chain, minus the changes after the position | Stays. The next round folds these changes as usual |
+| Created after that seal | Nothing is counted | None. The next round folds it from its first record |
+| Any other case, see below | The end of its chain | Moves to the end |
 
-  Each case logs a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain, so the parts
-  removed after its fold cursor <epoch>-<sequence> are not reclaimed: <reason>``.
-- A failed store read does not move a table to the end of its chain: the rebuild fails with the store's error. The
-  same holds for a record, manifest or fold seal in a newer format.
-- The rebuild reads the manifest of every committed part at the end of the chain, also one added after the
-  table's position. A missing one refuses the rebuild (`committed ref '<ns>/<ref>' names a missing or invalid part
-  manifest`).
-- It counts a reference for every committed and unfinished part it counts, from the manifests they name. A
-  manifest that no ref log names is not counted; the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep)
-  deletes it once the table's writer epoch has moved past the manifest's build.
+The end of the chain is used when:
 
-**What the new state holds.**
+- `gc/state` is lost or names no seal;
+- the last round held the table;
+- the table has no checkpoint;
+- a record after the position does not decode, or these records do not lead to the end that the replay found;
+- the manifest of a part removed after the position does not decode, or is absent and the part was committed. The next
+  round could not release that part.
 
-- The holds of the newest fold seal that lie past the end the replay reached. A hold at or below that end is
-  resolved: the rebuild counted the table's parts after that position.
-- No condemned row: no blob is pending deletion afterwards. Deletion intents stay. `intent_sweep_cursor`,
-  `manifest_sweep_cursor` and the sweep's completion time are reset, so both sweeps start from the beginning and the
-  intent sweep re-adopts every intent of the pool.
-- `snap_pruned_through` moves back below the earliest generation that holds a run of the replaced seal. Every run
-  moves to the new generation and no hand-off reclaim follows the commit, so ordinary pruning takes those generations
-  once they age out.
-- `gc/state`, the fold seal and the runs in the format of a regular round. Any server that opens the pool can lead
-  `GC` after it.
+**This has a cost: a part removed between the old position and the end is never released**, because no round reads its removal
+again. For each table with a known position the log has a WARNING with the reason:
+``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``.
 
-The rebuild deletes no blob and no manifest and condemns nothing. Its `ReconcileNamespaceCatalog` phase erases the
-catalog rows of finished removals, as every round does.
+- The end of each chain is fixed first, as in the [intake](#read-ref-changes), so a busy writer does not keep the replay
+  going. But the number of seals has no limit here: only a stop or a shutdown ends the planning.
+- **The rebuild needs the end of every chain**, also for a table that keeps its position: the owners at the position are
+  computed back from the owners at the end. It reads the manifest of every part at the end. A missing manifest is data
+  loss, or a lost write in progress, and refuses the rebuild. It must not bless that.
+- A failed read, or an object in a newer format, fails the rebuild. It does not move a table to the end of its chain.
 
-**What it does not reclaim.**
+**The new state:**
 
-- A blob body that no reference names after the rebuild. `cas-fsck` counts it in `blobs_unaccounted`. A blob that still has a deletion intent is the exception: the rebuild resets the intent sweep cursor, and the sweep adopts that intent again.
-- For a table counted at the end of its chain, a part removed after the table's last regular round: no later round
-  sees the removal. Without a fold seal in `gc/state` this is every removal the lost state had not folded. The part's
-  manifest and the blobs only it names stay, counted in `manifests_unreferenced` and `blobs_unaccounted`. The
-  orphan-manifest sweep deletes such a manifest only once its build is below the watermark of its writer's mount
-  lease, and keeps it while that lease is missing.
-- A `candidate` row's blob. The row is dropped, and neither sweep finds a condemned blob without an intent. Its body
-  stays until a later part references the blob and its references drop to zero again. Candidates exist when
-  `cas_gc_round_intent_create_budget` caps the creates or a create did not confirm. Before a planned rebuild, let
-  regular rounds run until `CASPoolBlobsCondemnedOldestAgeRounds` has no value.
-- The body of a `blobs_with_stale_references` blob: the rebuild drops the stale edge from the accounting; the bytes
-  stay.
+- Holds that lie past the end of the replay stay. The others are resolved, because the parts after them were counted.
+- There are no condemned rows. The intents stay, and both sweep cursors start again.
+- `snap_pruned_through` goes back below the oldest generation of the replaced seal. So the prune removes the old runs.
 
-When the first regular round after the rebuild ends its ref intake at the time slice, it is suppressed and deletes no
-manifest body: a manifest whose removal it folded stays, until the orphan-manifest sweep takes it. The blobs of that
-part are still reclaimed by later rounds.
+**What it does not reclaim:**
 
-**The figures.** The rebuild recounts the eight [pool statistics](#pool-statistics) sums from the parts it counts and
-writes them into its seal. They do not depend on the earlier figures. When `gc/state` is readable, it compares them
-with those of the adopted fold seal (`Gc::reportRebuildSumsDrift`):
+- A body that no reference names, except when its intent is still there: the sweep adopts that one again. `cas-fsck` counts
+  the others in `blobs_unaccounted`.
+- The parts removed before the end of the chain, as above: their blobs and manifests, counted in `blobs_unaccounted` and
+  `manifests_unreferenced`. The orphan sweep deletes such a manifest only when its build is below the watermark in the
+  mount lease of its writer. A missing lease keeps it.
+- The blob of a `candidate` row: the row is gone, and no intent leads to the blob. **Before a planned rebuild, let rounds run
+  until `CASPoolBlobsCondemnedOldestAgeRounds` has no value.**
+- The body of a blob in `blobs_with_stale_references`. The rebuild drops the stale edge, the bytes stay.
 
-- Equal cut (the same ref-log lives, each at the same last folded reference), and a figure known in both seals
-  differs: one WARNING per figure, ``CAS GC rebuild: `<figure>` was <n> in the adopted fold seal and is <m> after the
-  rebuild over the same ref logs``. The running sum had drifted, and the rebuild corrected it.
-- Different cut, and the adopted seal has a known figure: one INFO line, `CAS GC rebuild: the figures of the adopted
-  fold seal were not compared with the rebuilt ones: the pool changed since that seal`. The cut differs when a table
-  was created or drained since that seal, or when the rebuild counted a table at the end of its chain past its
-  position in the seal.
-- A figure unknown in the adopted seal is not compared. Without a fold seal nothing is compared.
-
-The `phase_metrics` keys of the `ReplayOwners` row are listed in
-[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#phase-metrics).
+**The figures.** The rebuild recounts the eight sums of the [pool statistics](#pool-statistics). It compares them with the
+adopted seal when both end at the same ref logs (`Gc::reportRebuildSumsDrift`). A difference is a WARNING: the running sum
+had drifted, and the rebuild corrected it.
 
 ## What a round costs {#round-cost}
 
-Per **folding** round, with `N` live mounts, `S` ref tables and `S_changed` tables carrying new
-logs:
+A **folding** round without conflicts:
 
 | Operation | Count |
 |---|---|
+| Lease, by result | `Acquire` and `Renew`: 1 `GET` and 1 `CAS` of `gc/state`. `Follower`: 1 `GET` of `gc/state` and 1 of `gc/hb`. `Steal`: the same 2 `GET`s and 1 `CAS`. An absent `gc/state` adds a one-key `LIST` |
 | `LIST cas/ns/stream/` | 1 full enumeration |
 | `LIST gc/server-roots/` | 1, plus 1 `GET` per mount and 1 `PUT` per fence |
-| `GET` the adopted fold seal | 6 on the fold path of an established pool: 1 in `ReconcileNamespaceCatalog`, 2 in `PlanFold`, 1 in `LoadParentRuns`, 2 in `LoadFoldState`. The planning of the orphan sweep adds one more |
+| `GET` of the adopted seal | 6: 1 in `ReconcileNamespaceCatalog`, 2 in `PlanFold`, 1 in `LoadParentRuns`, 2 in `LoadFoldState`. The planning of the orphan sweep adds 1 |
 | `cas/ref_catalog` | 1 `GET` in `ReconcileNamespaceCatalog`, plus 1 `GET` and 1 `CAS` per erased row; 1 `GET` in `PlanFold`. The sweep planning, the janitor and `DeleteFoldedRefObjects` read it too |
-| `GET` ref logs | 1 per new log record, one successor probe per walked namespace, plus `_ckpt` reads |
-| `GET` manifests | 1 per folded owner (manifest) edge — a manifest emits many blob edges but is read once per edge event; no manifest-body cache within a round |
-| `PUT` run segments | 1 per non-pure-carry shard, plus 1 fold seal and 1 `fold_stats` |
-| `HEAD` blobs | 1 per blob that reached zero, per touched row at zero, per `pending` row whose body delete may run, per adopted orphan, and per `pending` or `standing` row of a blob referenced again. Under suppression only for the blobs that reached zero and the touched rows at zero |
-| Intent `PUT` (`If-None-Match`) | 1 per blob condemned, per `candidate` retried and per transition, up to `cas_gc_round_intent_create_budget`; plus 1 `GET` when the intent already exists |
-| Blob body `DELETE` | 1 conditional request per group of keys of the current request size in each GC shard; a failed multi-key request is resent as smaller requests. Each key comes from a `pending` row whose `HEAD` still shows its token |
-| Intent `DELETE` | 1 per `standing` row at zero, per transition, and per row of a blob referenced again whose `HEAD` shows another token, in batch requests of up to `cas_gc_bulk_delete_chunk_keys` keys |
-| `LIST blob-intents/` | 1 page per round whose destruction is not suppressed |
-| `HEAD gc/state` | 1 when the adopted state holds a `pending` or `standing` row and the intake did not suppress destruction; 1 more when the adopted seal is missing or the merge reports `CORRUPTED_DATA` |
-| Lease, by result | `Acquire` and `Renew`: 1 `GET` and 1 `CAS` of `gc/state`. `Follower`: 1 `GET` of `gc/state` and 1 of `gc/hb`. `Steal`: the same 2 `GET`s and 1 `CAS`. An absent `gc/state` adds a one-key `LIST` |
+| `GET` of ref logs | 1 per new record and 1 absent probe per namespace, plus 1 `_ckpt` per namespace |
+| `GET` of a snapshot base | 1 or 2 per namespace with a checkpoint snapshot, in `DeleteFoldedRefObjects` |
+| `GET` of manifests | 1 per folded owner edge. No cache within a round |
+| `PUT` of runs | 1 per shard that is not a pure carry, plus 1 seal and 1 `fold_stats` |
+| `HEAD` of blobs | 1 per blob that reached zero, per touched row at zero, per `pending` row that may lose its body, per adopted orphan, and per `pending` or `standing` row of a blob referenced again. A suppressed round sends only the first two |
+| Intent `PUT` | 1 per condemned blob, per `candidate` retried and per change of token, up to `cas_gc_round_intent_create_budget`. Plus 1 `GET` when the intent exists |
+| Body `DELETE` | 1 request per group of keys of the current [request size](#gc-blob-delete-request-size) |
+| Intent `DELETE` | Batches of up to `cas_gc_bulk_delete_chunk_keys` keys |
+| `LIST blob-intents/` | 1 page |
+| `HEAD gc/state` | 1 for the [parent check](#parent-check) |
 | Commit `CAS gc/state` | 1 |
-| Namespace janitor, per page | 1 `LIST`, 3 `GET`s (cursor, catalog, `gc/state`), the deletes, and 1 `CAS` of the cursor when the page is decided |
+| Namespace janitor, per page | 1 `LIST`, 3 `GET`s (cursor, catalog, `gc/state`), the deletes, and 1 `CAS` of the cursor |
 
-- The counts are for a round without conflicts. A `LIST` counts as one here and sends one request per 999 keys.
-- A store whose `LIST` returns no token adds one `HEAD` per key before an exact-token delete.
-- Fixing the stop of a namespace costs one absent probe when it is quiet, and up to about `2 × (1 + log2(m + 1))` requests when it
-  is `m` records past the listed tail.
-- A heartbeat pulse runs outside the round: 1 `GET` and 1 `CAS` of `gc/hb`.
+- A `LIST` counts as one here and sends one request per 999 keys. A store whose `LIST` returns no token adds one `HEAD` per
+  key before an exact-token delete.
+- The stop of a namespace costs one absent probe when it is quiet, and up to about `2 × (1 + log2(m + 1))` requests when it
+  is `m` records past the listed tail. After a change of leader, finding the record after the cursor can add `GET`s.
+- The heartbeat adds 1 `GET` and 1 `CAS` of `gc/hb` per pulse.
 
-The body reads of `ReadRefChanges` are one ref-log `GET` per consumed record plus one manifest `GET` per owner
-edge; that is the dominant variable term, not the whole-round `GET` total, which also includes the
-state, seal, catalog, checkpoint, mount, parent-run and cleanup reads. An idle
-folding round costs 2 `GET`s per table (its `_ckpt` and one absent probe) and a fixed part: the listings, one `GET`
-per mount, the seal, catalog and `gc/state` reads, the lease `CAS`, the `PUT`s of the seal and of the statistics, one
-page of `blob-intents/`, one janitor page and the commit `CAS`. When the adopted state holds a `pending` or `standing` row and the intake did not suppress destruction,
-the round also sends one `HEAD` of `gc/state`, even when nothing else changed. A deferred round execution is
-cheaper: the same `LIST`, the mount lease check, the
-seal / catalog / `gc/state` reads of `ReconcileNamespaceCatalog`, the two seal reads and the catalog read of
-`PlanFold`, the lease `GET`/`CAS`,
-and one suppressed namespace-janitor page (its own `LIST` page and reads, no deletes) — no commit
-`CAS` at all.
+**An idle folding round costs 2 `GET`s per table** (its `_ckpt` and one absent probe), 1 or 2 more for
+a table with a checkpoint snapshot when destruction is not suppressed (`DeleteFoldedRefObjects`), and a fixed part: the listings, one
+`GET` per mount, the seal, catalog and `gc/state` reads, the lease `CAS`, the `PUT`s of the seal and of the statistics, one
+page of `blob-intents/`, one janitor page and the commit `CAS`. The parent check adds its `HEAD` when a `pending` or
+`standing` row exists.
+
+**A deferred round** sends the lease requests, the listings of the stream and of the mounts, the reads of
+`ReconcileNamespaceCatalog` and `PlanFold`, and one janitor page without deletes. It sends no `GET` per table and no commit.
+
+**On a busy pool** the ref logs and the manifests are the largest part.
 
 ### Budgets and the I/O pool {#round-budgets}
 
-The round's work is self-regulated: what a pass cannot finish within its budgets is carried and retried by the next
-round's cursors. The hand-off reclaim of `ReclaimUnusedGenerations` is the one exception: it is one-shot and leaves its
-remainder unreclaimed. The budgets are disk settings: see the
-[settings reference](/antalya/cas/configuration#advanced-gc-pacing-settings).
+The [budgets](/antalya/cas/configuration#advanced-gc-pacing-settings) are disk settings. A cap carries the rest to the next
+round, with one exception: **keep `cas_gc_round_handoff_prefix_wholesale_budget` at `0`**, because
+[no later round](#reclaim-unused-generations) reclaims what it cuts. Without caps, a round with a backlog is long. It then
+delays the fence of a dead server, which happens only at the start of a round.
 
-- With no cap, a phase processes its whole eligible cohort in one round. A round with a backlog then runs long and
-  sends many requests, and it delays the fence of a dead member, which runs only at the start of a round.
-- One round does not clear a backlog even so: a blob that gets its intent in a round loses its body in a later
-  round, and the sweep and prune caps stay finite.
+These requests run on the I/O pool of the disk (`cas_gc_io_concurrency` threads):
 
-**What runs on the GC I/O pool** (`cas_gc_io_concurrency`): the fold's read-ahead of checkpoints, ref logs,
-manifests and the `HEAD`s of untouched `pending` rows at zero and of spared rows; the `HEAD` and
-intent create of each blob that reached zero and has no row, and the create of each row whose decision is a create;
-the orphan-sweep planning reads; the rebuild read-ahead; the conditional blob deletes; the namespace janitor's batch
-deletes. Every other GC request runs on the round thread.
+- the read-ahead: checkpoints, ref logs, manifests, and the `HEAD`s of untouched `pending` rows and of rows referenced
+  again;
+- the `HEAD` and the create of a blob that reached zero, and the create for a row;
+- the body deletes, and the batch deletes of the janitor;
+- the reads of the orphan-sweep planning and of a rebuild.
 
-- `1` runs the covered requests one at a time. The bounds above `1` are at
-  [`ReduceBlobReferences`](#reduce-blob-references).
-- Each `content_addressed` disk keeps its own pool. `SYSTEM CAS GC REBUILD` runs as a GC round and uses the same pool.
-- On a store with a network round trip the pool limits a GC round, so a larger value drains a backlog faster. On a
-  store bound by its own write rate a larger value does not raise throughput. A changed value takes effect after a
-  restart.
+Everything else runs on the round thread. With `1` the requests run one at a time.
 
 ## Pool statistics {#pool-statistics}
 
-The leader counts pool-wide figures while it folds, and [`WritePoolStatistics`](#write-pool-statistics) writes them
-(`Gc/CasGcStatistics.cpp`). The eight
-byte and count sums are running sums stored in the fold seal; a rebuild recounts them. No GC decision reads the
-statistics. What each figure means: [`system.cas_gc`](/operations/system-tables/cas_gc#pool-statistics). How an operator reads it: [pool statistics](/antalya/cas/operations/monitoring#pool-statistics).
+The leader counts figures of the whole pool while it folds (`Gc/CasGcStatistics.cpp`). Eight sums are running sums in the
+fold seal; a rebuild recounts them. **No `GC` decision reads the statistics.** What each figure means:
+[`system.cas_gc`](/operations/system-tables/cas_gc#pool-statistics). How an operator reads it:
+[pool statistics](/antalya/cas/operations/monitoring#pool-statistics).
 
-**How ownership changes move the manifest sums** (`manifests_owned`, `manifests_owned_stored_bytes`,
-`inline_files`, `inline_payload_bytes`):
+**How the manifest sums move** (`manifests_owned`, `manifests_owned_stored_bytes`, `inline_files`, `inline_payload_bytes`):
 
 | Change the fold applies | Effect |
 |---|---|
-| An unfinished part is registered and its manifest is readable | The manifest is added |
-| An unfinished part is registered, its manifest is missing and its build is provably dead | Nothing: the fold skips the part |
-| An unfinished part becomes committed, or a part moves to another owner | Nothing: the manifest keeps its owner |
-| A part is removed, committed or unfinished, and its manifest is readable | The manifest is subtracted |
-| An unfinished part is removed and its manifest is missing | Nothing: an add that was counted stays counted |
-| A table is dropped and its namespace removed | The manifest of every owner of the table is subtracted |
-| An unfinished part is skipped as dead because its manifest was lost after it was written, the manifest reappears, and its removal then folds | The removal subtracts what was never added. The manifest sums read low by that part's share until a rebuild. The blob sums stay right |
+| An unfinished part is registered, its manifest is readable | Added |
+| An unfinished part is registered, its manifest is missing and its build is provably dead | Nothing |
+| An unfinished part becomes committed, or a part moves to another owner | Nothing: the manifest keeps an owner |
+| A part is removed, its manifest is readable | Subtracted |
+| An unfinished part is removed, its manifest is missing | Nothing: an add that was counted stays counted |
+| A table is dropped | The manifest of every owner is subtracted |
+| A part was skipped as dead, then its manifest reappears and its removal folds | Subtracted, although never added. The manifest sums read low by that part until a rebuild |
 
-Payload bytes exclude the blob header. Whether a file is stored inline or as a blob is fixed when the part is
-written.
+**Unknown sums.** The sums form two groups, blob and manifest. One can be unknown while the other is known. An unknown sum
+stays unknown until a rebuild, because a fold only adds to it. The leader logs each change of a group once
+(`Gc::reportSumsTransitions`). A new `Gc` instance starts as if both groups were known, so a new leader logs an unknown group
+again, with the cause `parent_seal_without_sums`.
 
-**Unknown sums.** The sums form two groups, blob and manifest, and a group can be unknown while the other is known.
-A sum stays unknown across later folds until a rebuild: a fold adds to a figure it does not have. The causes are in the table below. The leader logs a
-transition of a group once (`Gc::reportSumsTransitions`):
-
-- known to unknown: a WARNING ``CAS GC: the <group> sums of the pool are unknown from generation <n> on, cause
-  `<cause>`; `SYSTEM CAS GC REBUILD FORCE` restores them``;
-- unknown to known: an INFO line ``CAS GC: the <group> sums of the pool are known again from generation <n> on``.
-
-A `Gc` instance starts as if it had logged both groups known. A new leader over an unknown group therefore logs the
-WARNING once, with the cause `parent_seal_without_sums`. A group that is already unknown logs nothing more.
-
-What sets each cause (`SumsUnknownCause`, `Gc/CasGcStatistics.h`):
+All causes (`SumsUnknownCause`, `Gc/CasGcStatistics.h`):
 
 | Cause | Group | Trigger |
 |---|---|---|
-| `parent_seal_without_sums` | either | The parent fold seal has no value for the figure |
-| `size_doubt` | blob | The reducer saw no size, or two sizes, for a blob whose references changed, or a size overflowed. Only the two byte sums turn unknown; the counts stay known |
-| `matched_retirement` | manifest | The orphan-manifest sweep retired a manifest whose references the fold still counted; its release cannot be subtracted |
-| `seal_over_cap` | both | The seal with the figures exceeded the 256 MiB fold-seal limit, so the fold wrote it without figures. A rebuild writes a seal of the same size and drops them again |
-| `step_failed` | either | A statistics step threw; the fold goes on and logs ``CAS GC pool statistics: ... failed, the statistics of this fold are unknown``. A failed blob step makes the manifest group unknown too |
-| `arithmetic` | either | A figure overflowed or fell below `0`, or a bound between figures broke: referenced blobs above references, or the payload bytes of distinct blobs above those of references. Both figures of the broken pair turn unknown |
+| `parent_seal_without_sums` | either | The parent seal has no value for the figure |
+| `size_doubt` | blob | No size, or two sizes, for a blob whose references changed, or a size overflowed. Only the two byte sums turn unknown |
+| `matched_retirement` | manifest | The orphan sweep retired a manifest whose references the fold still counted |
+| `seal_over_cap` | both | The seal with the figures exceeded 256 MiB, so it was written without them. A rebuild writes a seal of the same size and drops them again |
+| `step_failed` | either | A statistics step threw, and the fold went on. The log has ``CAS GC pool statistics: ... failed``. A failed blob step makes the manifest group unknown too |
+| `arithmetic` | either | A figure overflowed or fell below `0`, or two figures contradict each other: more referenced blobs than references, or more payload bytes in distinct blobs than in references |
 
 ## Checks by `fsck` {#fsck-checks}
 
-`SYSTEM CAS FSCK` and `cas-fsck` recompute reachability from the refs, never from the `GC` state, and then check the
-`GC` state against the bucket (`Tools/CasFsck.cpp`). The columns, the hard findings and the options are on
-[`SYSTEM CAS FSCK`](/antalya/cas/reference/statements#sql-fsck) and [`cas-fsck`](/antalya/cas/reference/tools#cas-fsck).
-This section says what the scan reads from the `GC` state and when a count is `NULL`.
+`SYSTEM CAS FSCK` and `cas-fsck` compute reachability from the refs, never from the `GC` state. Then they compare the `GC`
+state with the bucket (`Tools/CasFsck.cpp`). The columns are on
+[`SYSTEM CAS FSCK`](/antalya/cas/reference/statements#sql-fsck), the options on
+[`cas-fsck`](/antalya/cas/reference/tools#cas-fsck).
 
-**Intents.** A scan of the whole pool lists `blob-intents/` and classifies each intent from its key alone: it counts
-the keys that parse (`intents_listed`) and flags the others (`intents_malformed`). It sends no request per intent,
-deletes nothing, and decides nothing from an absent body: an intent outlives its body until a later round. A scan
-with `--namespace` lists no intents. `cas-fsck --verify-intents` sends a `GET` for every intent and a `HEAD` of the
-body for each valid record. `GC` does not accept an intent with other bytes as a confirmation, so only that mode sees
-an intent whose bytes are not the intent record, or an intent over a replaced or absent body.
-On `blob-intents/` the tool needs `LIST` and `GET` (`s3:ListBucket`, `s3:GetObject`) and `HEAD` of the body. It never writes or deletes there.
+**`pending` rows.** `GC` deletes the body of a `pending` row without reading the intent again. So the scan checks the intent of
+each such row (`checkPendingRow`):
 
-**`pending` rows.** A `pending` row is the one state from which `GC` deletes a body without reading the intent again
-(`DeleteScheduledBlobs`), so the scan reads the intent of each `pending` row whose token has a canonical identity
-(`checkPendingRow`):
+1. The intent is present: normal.
+2. The intent is absent, and the body is gone or replaced: `blobs_pending_intent_absent`, not a finding.
+3. The intent is absent, and the body has the token of the row: a suspect. The scan reads the `GC` snapshot a second time.
+   Still `pending` there: `blobs_pending_without_intent`. An incomplete second read, or one of an older generation, counts
+   in `checks_failed`.
 
-1. `GET` of the intent. Present: the row is in the normal pipeline.
-2. Absent: `HEAD` of the body. A body gone or replaced is `blobs_pending_intent_absent`, not a finding.
-3. Body present with the row's token: a suspect. The scan reads the `GC` snapshot a second time, and only a complete
-   second read settles it. A row still `pending` there is `blobs_pending_without_intent`; a row that moved on is not.
-   A second read that is incomplete or went back to an older generation counts the row in `checks_failed` as
-   `inconclusive`.
+A row whose token names no version has no intent key: `blobs_pending_token_rejected`.
 
-A row whose token has no canonical identity has no intent key: `blobs_pending_token_rejected`.
+**Intents.** The scan classifies an intent from its key alone and sends no request for it. It decides nothing from an absent
+body, because an intent outlives its body. Only `--verify-intents` reads each intent and its body. `GC` does not accept an
+intent with other bytes as a confirmation, so only this mode finds one.
 
-**Reading the snapshot.** The first read of the `GC` snapshot is repeated, up to 3 attempts, when the fold seal
-`gc/state` names is absent, or when a seal or run is refused and `gc/state` moved since: a newer round may have pruned
-it. Under a `gc/state` that did not move, an absent seal counts in `checks_failed` and a refused seal or run in
-`gc_runs_corrupted`. A `gc/state` that moved at every read counts in `checks_failed`. A `gc/state` below
-generation 4, which every round refuses, also counts there, and its `pending` rows are not checked.
+**The snapshot is read up to 3 times.** A newer round may have pruned the seal or a run meanwhile. When `gc/state` did not
+move, an absent seal counts in `checks_failed`, and a refused seal or run in `gc_runs_corrupted`. A `gc/state` that
+moved at every read, or one below generation 4, which every round refuses, counts in `checks_failed`. The `pending` rows
+are then not checked.
 
-**Unchecked objects.** An unreferenced blob whose shard rows were not read is not examined; under `--detail` its row
-is `unchecked`. While a namespace is unchecked or chain-broken, an object that looks unreferenced is `unchecked`
-too: that namespace may reference it. A referenced body is not counted in the backlog classes.
+**When a count is `NULL`.** `NULL` means "not measured", never `0`. A nonzero finding of an unfinished phase is shown as a
+lower bound.
 
-**When a count is `NULL`.**
+| Case | `NULL` counts |
+|---|---|
+| `--namespace` | Everything from the listings of `blobs/`, of the namespace tree and of the intents |
+| The deadline stopped the scan | Every unfinished phase |
+| The rows of the snapshot could not be read | The `GC` classes |
+| The intent of a `pending` row was not read, or a suspect was not settled | `blobs_unreferenced_scheduled_for_deletion`, `blobs_pending_intent_absent`, `blobs_pending_token_rejected`: the row can belong to any of them |
+| `blobs_with_stale_references` | Unless `--detail` scanned the whole pool, decoded every manifest and read the snapshot twice |
 
-- A scan scoped with `--namespace` lists neither `blobs/` nor the namespace tree nor the intents: their counts are
-  `NULL`.
-- A scan stopped by its deadline leaves the counts of every unfinished phase `NULL`. A nonzero hard finding is shown
-  even from an unfinished phase, as a lower bound. `legacy_markers_deleted` and `legacy_markers_changed` count what
-  the fix did before the stop.
-- When the `GC` snapshot rows could not be read, the counts of the `GC` classes are `NULL`. `gc_runs_corrupted` and
-  `blobs_pending_without_intent` are findings: they are `NULL` unless nonzero, and a nonzero value is a lower bound.
-- When the intent of a `pending` row could not be read, or the second read did not settle every suspect,
-  `blobs_unreferenced_scheduled_for_deletion`, `blobs_pending_intent_absent` and `blobs_pending_token_rejected` are
-  `NULL`: such a row can belong to any of them. `blobs_pending_without_intent` is `NULL` unless nonzero. When the
-  second read was inconclusive, `checks_failed` counts each such row; when the deadline stopped it, the scan is
-  partial and `checks_failed` can stay `0`.
-- `blobs_with_stale_references` is measured only with `--detail` over the whole pool, a snapshot read in full, every
-  manifest body decoded and a conclusive second snapshot read. Otherwise it is `NULL` unless nonzero, and a nonzero
-  value is a lower bound.
+While a namespace is unchecked, an object that looks unreferenced is reported as `unchecked`: that namespace may use it.
 
-## Observability {#observability}
+## Round outcomes {#round-outcomes}
 
-### Round outcomes {#round-outcomes}
+The statuses are in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#statuses). What the code does:
 
-A `RoundFinish` row of `system.cas_gc_log` carries a `status`: `Ok` (folded and committed), `TooFewChanges` (`PlanFold`
-chose not to fold), `NotLeader` (returned after `AcquireLease`), `Failed` or `Cancelled`. `Cancelled`: a round that ended with `QUERY_WAS_CANCELLED`, or with a transient error while a query stop, `SYSTEM CAS GC STOP` or
-the disk's teardown was observed. `Failed`: any other exception, with its code in `error_code`, or a refused
-rebuild, with the refusal in `error` (`error_code` is `0` unless the refusal threw). After a transient code (the object
-storage refused or timed out, another leader moved `gc/state`, or a manual round hit its memory limit; the list is
-`isTransientGcRoundError` in `CasGcScheduler.cpp`), this `Gc` keeps its leadership and heartbeat; after
-any other code it drops leadership. Either way the next scheduled round folds again. A refused rebuild consumes its
-request and is not retried. A failed round, repeated ones included, may
-already have committed its `gc/state` (`gc_generation` is set): see [post-commit failures](#post-commit-failures).
+- **A failed round can be a committed one.** `gc_generation` is then set: see
+  [failures after the commit](#post-commit-failures).
+- After a transient error (`isTransientGcRoundError`) the scheduler keeps its leadership and heartbeat. After any other
+  error it drops them. The next scheduled round folds again in both cases.
+- A refused rebuild is not retried.
+- `Cancelled` needs a stop that was seen: a killed query, `SYSTEM CAS GC STOP` or the shutdown of the disk.
 
-The rows of one round share a `gc_round_attempt_id`. Phase rows carry no verb columns: per-phase operation counts ride
-the row's own `ProfileEvents`, so grouping by phase over an S3 event attributes the LIST/GET/PUT/DELETE budget.
-A request read ahead counts in the phase during which it ran, which can be a later one.
-`phase_metrics` carries the counts no counter can supply. Every `GC`-related `ProfileEvent` has the `CAS` or `CASGC`
-prefix: see [events](/antalya/metrics-and-events). Requests on `blob-intents/` are counted with `object` `intent` in
-[`cas_requests_total`](/antalya/metrics-and-events#cas-requests-total).
+**Requests per phase** are in the `ProfileEvents` of each phase row. A request read ahead counts in the phase during which it
+ran, which can be a later one.
 
-Alongside it, `system.cas_log` carries the audit trail: condemnation (`BlobCondemn`, `BlobDeleteSchedule`,
-`BlobSpare`, `BlobDelete`), fence-outs (`MountFence`), per-namespace holds (`NamespaceFoldHold`) and manifest
-deletes (`ManifestDelete`). The condemnation events of one blob keep their order and are written together. Above `1`
-in `cas_gc_io_concurrency`, events of a later blob can precede those of an earlier blob whose job has not answered.
-Their `event_time` is the time the round thread takes the blob's answer, and a failed job leaves no event. The
-decisions on deletion intents have their own rows: `BlobIntentAdopt`,
-`BlobIntentDelete`, `BlobDelete` with `status` `Skipped`, and `BlobHeaderValidate` for a body `GC` cannot decode (see
-[GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events)).
+**Events of single blobs** are in `system.cas_log`, see
+[GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events). The events of one blob keep their
+order. With a pool of more than one thread, events of a later blob can come before those of an earlier one. The time of an
+event is when the round thread took the answer.
 
-`is_leader` in `system.cas_gc` turns `1` when `AcquireLease` takes the lease, before the round's outcome is known, so a
-leader can exist with no successful round yet.
-
-The queues of `system.cas_log` and `system.cas_gc_log` are process-wide and are created when the first `CAS` disk
-mounts, before the logs start. A queue keeps its settings until restart.
+Each log queue is process-wide and is created when the first `CAS` disk mounts.
 
 ## Operational surface {#operational-surface}
 
-The behaviour, the refusals and the output of each command are in [statements](/antalya/cas/reference/statements) and
+The commands are described in [statements](/antalya/cas/reference/statements) and
 [offline tools](/antalya/cas/reference/tools). What matters for the code:
 
-- `SYSTEM CAS GC RUN` never steals a lease, and it runs on a stopped scheduler too.
-- `SYSTEM CAS GC STOP` keeps the scheduler, its `gc_id` and its lease observations. It signals the running round first
-  and then waits for it and for the other lifecycle statements on the disk, so a running rebuild ends at its next stop
-  check even while those wait.
-- `SYSTEM CAS GC REBUILD` queues a [rebuild](#rebuild). The scheduler runs it as its next round.
-- `cas-gc-dryrun` (`Gc::previewDeletes`) previews the adopted state and folds no new owner events. It reads each shard as
-  a round reads it, and refuses what a round would refuse. Its output must never feed a real delete.
-- `SYSTEM CAS DROP POOL MEMBER` is not part of ordinary `GC`: see
-  [mounts and leases](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle).
-- `SYSTEM CAS FSCK` and `cas-fsck` are not part of the `GC` protocol either: see [checks by `fsck`](#fsck-checks).
+- `SYSTEM CAS GC RUN` never steals a lease, and also runs when the scheduler is stopped.
+- `SYSTEM CAS GC STOP` keeps the scheduler, its `gc_id` and what it observed of the lease. It signals the running round
+  first and waits afterwards, so a running rebuild ends even while other statements wait.
+- **Known race of `STOP`.** Two `START` statements, a rebuild and a manual round issued during one `STOP` can admit a round
+  after the first signal of `STOP`. `STOP` then waits for that round. Another lifecycle statement between that `START` and
+  the `STOP`, `FSCK` included, delays the second signal in the same way. Another `STOP` cancels the round. A manual round
+  that waits behind a rebuild is not cancelled: it runs when the rebuild ends.
+- `SYSTEM CAS GC REBUILD` only queues a request. The scheduler runs it as its next round.
+- `cas-gc-dryrun` (`Gc::previewDeletes`) shows the adopted state and folds nothing new. **Never use its output for a real
+  delete.**
+
+### Bookkeeping refusals {#bookkeeping-refusals}
+
+These refusals fail a round with `CORRUPTED_DATA`. A later round reads the same state and refuses again, so `GC` reclaims
+nothing on this pool. Every message except the pre-fold drain one ends with `GC bookkeeping is corrupt: GC stops reclaiming on this pool;
+stored data is not affected`, and a pointer to [what to do](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
+
+| Message starts with | What `GC` found |
+|---|---|
+| `CAS GC: the adopted fold seal (generation <g>, attempt <a>) is missing under a live gc/state` | `gc/state` names a fold seal that is absent. `cas-gc-dryrun` fails with the same start. `cas-fsck` counts it in `checks_failed` |
+| `CAS GC pre-fold drain: adopted parent seal (generation <g>, attempt <a>) is missing` | The same absent seal, found before the fold. A round normally stops here |
+| `CAS GC baseline guard: table <ns> has snapshot <id> but no surviving log` | A table has no sealed fold cursor, and its logs at or below its snapshot are gone |
+| `CAS GC fold: namespace <ns> sealed a cursor at <id> that does not close the run it walked` | A sealed cursor disagrees with the logs the round walked |
+| `CAS GC fold: <n> ref transaction(s) folded and merged into the round buffers but NONE of their blob deltas reached a shard reducer` | A folded transaction reached no shard |
+| `CAS GC fold: the round sealed coverage over <n> ref log(s) but only <m> fully folded` | The round would seal more than it folded |
+| ``CAS source-edge run `<key>` of GC shard <n>: the row of blob <b> source <s>`` | A run that the adopted seal references breaks a row rule. The key, shard and row name what to inspect with [`cas-inspect`](/antalya/cas/reference/tools#cas-inspect) |
+| ``CAS GC shard <n> (source-edge run `<key>`): its rows hold``, ``CAS GC shard <n> (no source-edge run): its rows hold`` | The condemned rows of a shard differ from the summary of that shard in the seal. The message gives both counts |

@@ -215,7 +215,7 @@ A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Search the
 
 **What you see:** `GC` rounds fail with `CORRUPTED_DATA` and `GC bookkeeping is corrupt`, or with `CAS GC pre-fold drain: adopted parent seal ... is missing`. `GC` found an error in its own records and frees no space. Stored data is not affected.
 
-1. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that.
+1. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that. What each message means: [bookkeeping refusals](/antalya/cas/architecture/garbage-collection#bookkeeping-refusals).
 2. If the message says that a fold seal is missing (`the adopted fold seal ... is missing`, `adopted parent seal ... is missing`), a rebuild fails too, with `this pool must be recreated`. The same holds for a seal that does not decode. Keep `GC` stopped and file a bug.
 3. Otherwise run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease. It writes new records.
 
