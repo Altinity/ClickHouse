@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — design history {#design-history}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 This page is a condensed record of the roads not taken: what was tried, why it was abandoned, and
 the sequence of pivots that produced the architecture described elsewhere in this section.
 

@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # Backend abstraction {#backend-abstraction}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 Every protocol described elsewhere in this set — blobs, manifests, refs, mounts, GC — is written
 against one interface, `Cas::Backend` (`Backend/CasBackend.h`). It is a token-aware storage seam:
 every present key has exactly one current incarnation identified by an opaque `Token`, and

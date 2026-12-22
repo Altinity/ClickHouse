@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — manifests and refs {#manifests-and-refs}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 A part manifest is the immutable file list of one `MergeTree` part; a ref is the mutable pointer
 from a part name to the manifest that currently backs it. Together they are the two object kinds
 that make a CAS pool's state machine: manifests never change, refs are the only place anything

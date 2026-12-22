@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — correctness {#correctness}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 `CAS` treats formal modelling as a pre-implementation gate, not after-the-fact documentation. No
 change to safety-relevant behavior starts until the relevant `TLA+` model is green, and
 "green" means every safety and liveness stage holds **and** every deliberately sabotaged variant

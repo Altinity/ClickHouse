@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — blob protocol {#blob-protocol}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 A blob is the unit of content-addressed storage: one part file's bytes, keyed by a hash of its
 own content. This page covers how a blob is published or reused, what a deletion intent is, and
 how a writer and a `GC` round racing over the same blob are kept safe without ever comparing
@@ -17,8 +21,8 @@ multi-gigabyte bodies. Object layout and the durable object kinds are covered on
 [GC page](/antalya/cas/architecture/garbage-collection).
 
 The protocol is generation 4 of the pool format. A pool below generation 4 is refused at every open
-and is converted once, offline, by `clickhouse-disks --query 'cas-migrate-pool'`
-(see [migrating a pool to generation 4](/antalya/cas/operations/migration)). Servers of different
+and a pool written by 26.6 is converted once, offline: see
+[upgrade from 26.6](/antalya/cas/operations/upgrade). Servers of different
 protocol versions never share a pool.
 
 ## Publishing and reusing a blob {#conditional-write-sequence}

@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — storage layout {#storage-layout}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 Every key in a pool is built by one class, `Cas::Layout` (`Formats/CasLayout.h`), which owns
 exactly the pool prefix. Every persisted object has a one-line JSON envelope header. Decode by type:
 control-plane bodies are JSON Lines — one JSON object per line, sorted where the object is a log

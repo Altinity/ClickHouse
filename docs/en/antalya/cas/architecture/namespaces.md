@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — namespaces {#namespaces}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 A namespace (`Cas::RootNamespace`) is the opaque, per-table, per-server-root string under which one
 table's part manifests and one ref table live — in practice something the wiring layer composes,
 such as `srv1/store/<u3>/<uuid>@cas@` for a table of an `Atomic` database (`srv1/data/<db>/<tbl>@cas@`

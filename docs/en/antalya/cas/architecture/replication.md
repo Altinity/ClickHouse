@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — replication {#replication}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 When two `ReplicatedMergeTree` replicas share a `CAS` pool, a fetch by relink moves **no blob payloads**: the
 receiver already has access to the same blobs the sender does. A fetch that does not relink transfers them. The sender still sends the part manifest, which
 includes the small inline files, and the receiver sends a confirm request before it promotes. The mechanism is a three-phase

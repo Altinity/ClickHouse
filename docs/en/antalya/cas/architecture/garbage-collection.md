@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — garbage collection {#garbage-collection}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 ## GC model {#gc-model}
 
 `GC` is the only place in `CAS` that ever deletes a blob body, and the only reachability-driven

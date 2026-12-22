@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — read path {#read-path}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 A `CAS` read never touches a classical local-metadata path: there is no local directory listing to
 consult, only a ref resolve followed by object-store reads. This page covers the three ways a file
 access is served, the full chain for the common case, the two caches that sit on that chain, and

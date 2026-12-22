@@ -7,6 +7,12 @@ title: 'CAS Architecture — Mounts and Leases'
 doc_type: 'reference'
 ---
 
+# CAS architecture — mounts and leases {#mounts-and-leases}
+
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 Page 4 of 4 in the CAS architecture set. Covers server identity, the mount lease that fences
 writers, and the server-scoped control-plane objects. No external coordinator is involved: there
 is no ZooKeeper/Keeper client anywhere in this protocol — `MountLeaseRenewer` is a local lease
@@ -198,12 +204,10 @@ anchor plus the TTL, and wall-clock `now` stays audit-only.
 
 `cas_mount_lease_ttl_ms` is local to each server. It is the lease length. A server admits a write only while
 more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with
-defaults); every other server waits at least the TTL before fencing or reclaiming its slot. A configured value above 10 minutes (600000 ms) is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease. When every server of the pool runs a build with this rule, mixed
-values are safe, and so is changing the value one server at a time in any order. A longer
+defaults); every other server waits at least the TTL before fencing or reclaiming its slot. A configured value above 10 minutes (600000 ms) is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease. Mixed
+values on one pool are safe, and so is changing the value one server at a time in any order. A longer
 lease on one server delays recovery after that server's crash, and the GC leader logs one `WARNING` per
-slot whose declared lease differs from its own. A server built without the rule waits only its own
-lease and can fence a longer-lease holder that can still write; such a pool must pin equal values, see
-[upgrading to the 40 s lease](/antalya/cas/configuration#upgrading-lease-defaults).
+slot whose declared lease differs from its own.
 
 With the defaults (TTL 40 s, period 10 s, margin 2 s), `TTL − margin − period − 2 × envelope = 14 s` is the scheduling-lateness budget before
 the first renewal attempt of a period can begin, where `envelope = attempt_timeout + 2 × cap` and

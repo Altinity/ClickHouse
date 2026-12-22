@@ -9,6 +9,10 @@ doc_type: 'reference'
 
 # CAS architecture — part lifecycle {#part-lifecycle}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 Publishing a `MergeTree` part on a `CAS` disk is one durable protocol,
 `stageManifest → precommitAdd → putBlob → promote`, driven by `Cas::PartWriteTxn`
 (`Pool/CasPartWriteTxn.cpp`). This page walks that protocol end to end: local build, the durable
