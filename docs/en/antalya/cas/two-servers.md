@@ -118,7 +118,7 @@ What must match and what must differ:
 
 | Item | Rule |
 |---|---|
-| `endpoint` after macro expansion | The same on every replica of the shard. It is the pool prefix. On AWS S3 it looks like `https://<bucket>.s3.amazonaws.com/<prefix>/{shard}/`. |
+| `endpoint` after macro expansion | The same on every replica of the shard. It is the pool prefix. On AWS S3 it looks like `https://<bucket>.s3.amazonaws.com/<prefix>/{shard}/`. On a store with path-style addresses: `http://<host>:<port>/<bucket>/<prefix>/{shard}/`. |
 | `{shard}` in `endpoint` | One pool per shard. A second shard has `<shard>02</shard>` and so a second pool. |
 | `cas_server_root_id` | The server id. Unique per server and never changed after the first start. `{replica}` expands as in `endpoint`, so each server needs its own `replica` macro. A literal value works too. |
 | Policy and volume names | The same on every server: the table refers to them by name. |
@@ -134,6 +134,12 @@ Restart both servers. A change of a `CAS` disk setting needs a restart; `SYSTEM 
 
 ```bash
 sudo systemctl restart clickhouse-server
+```
+
+Without `systemd`, stop the server and start it as the user that owns the data directory:
+
+```bash
+sudo -u clickhouse clickhouse-server --config-file=/etc/clickhouse-server/config.xml --daemon
 ```
 
 On each server, check the disk. Both servers must show the same `pool_id`. The expected output follows the query:

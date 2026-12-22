@@ -2032,7 +2032,7 @@ tests:
             exp_annotations:
               summary: "A CAS namespace has waited at least 10 rounds without cleanup evidence"
               description: "The newest pool statistics count a namespace that has stayed Removing for 10 GC rounds or more without its cleanup evidence. Its objects are not reclaimed, and writes to the table are refused. The GC leader logs `CAS GC namespace removal is stuck` every round, starting one planning pass after the count includes it. The remedy depends on the operation that removed it: DROP TABLE, a table rename that moved the data, SYSTEM UNFREEZE or SYSTEM CAS DROP POOL MEMBER. First check: SELECT disk_name, namespaces_stuck_removing, namespaces_removing_oldest_age_rounds FROM system.cas_gc, then that log line on the GC leader."
-              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-waiting"
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#stuck-removal"
   - interval: 15s
     # CasNamespaceRemovalStuck: a lagging server shows 2, the newest generation shows 0: silent
     input_series:

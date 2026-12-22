@@ -66,7 +66,7 @@ Every character outside `[a-zA-Z0-9_:]` becomes `_`: the disk `my-disk` gives `.
 
 ### Enable the log tables {#enable-logs}
 
-`system.cas_log` and `system.cas_gc_log` need these sections in the server config. The shipped `config.xml` has them. A minimal config does not, and queries on the tables fail with `UNKNOWN_TABLE`. Restart the server after you add them.
+`system.cas_log` and `system.cas_gc_log` need these sections in the server config. The shipped `config.xml` has them. A minimal config does not, and queries on the tables fail with `UNKNOWN_TABLE`. Save the sections as a file, for example `/etc/clickhouse-server/config.d/cas_logs.xml`. Restart the server after you add them.
 
 ```xml
 <clickhouse>
@@ -129,7 +129,7 @@ A short list for a first pass. The full list of CAS events and metrics is in [An
 | `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate means no progress: read `last_error` in `system.cas_gc` |
 | `CASGCRoundsCancelled` | follows `SYSTEM CAS GC STOP` and shutdown | A rate without these is a finding |
 | `CASRequestReissue` | follows store trouble and write contention | The request engine retried a request. A retry that succeeds raises only this |
-| `CASRequestGaveUp` | `0` | A write ended without a proven outcome, or was refused before any request was sent. First check: the failed statements, [failed insert](/antalya/cas/operations/health#failed-insert) |
+| `CASRequestGaveUp` | `0` | A write ended without a proven outcome, or was refused before any request was sent. It also counts background work, so it can be far above the number of failed statements. It does not count the deletes of `GC`: for them read `CASGCRoundsFailed`. First check: the failed statements, [failed insert](/antalya/cas/operations/health#failed-insert) |
 | `CASBlobPublishGaveUp` | `0` | A data blob upload failed after at least one attempt: the `INSERT`, merge or mutation failed. Not counted in `CASRequestGaveUp`. First check: the exception in `system.query_log` |
 | `CASRequestConnectFailureHint` | `0` | Failed write attempts whose transport error names a failed connection. The server cannot open connections to the store: [bad state A](/antalya/cas/operations/health#writes-paused), step 2 |
 | `CASRefAppendWedged` | `0` | A ref log append ran out of retries after an uncertain `PUT`. Ref log progress of that namespace can stall |
@@ -317,7 +317,7 @@ FROM system.cas_gc;
 | `CasPoolBlobSumsUnknown` | The newest statistics are shown and a blob figure has no value | 1 h | [Unknown sums](#pool-statistics-unknown-sums) |
 | `CasPoolManifestSumsUnknown` | The same for a manifest figure | 1 h | [Unknown sums](#pool-statistics-unknown-sums) |
 | `CasNamespaceBacklogGrowing` | Over 50 dropped tables wait, and more than 10 min earlier | 15 min | [The backlog grows](/antalya/cas/operations/troubleshooting#dropped-tables-growing) |
-| `CasNamespaceRemovalStuck` | A namespace has stayed `Removing` for at least 10 rounds without cleanup evidence | 15 min | [Dropped tables waiting](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) |
+| `CasNamespaceRemovalStuck` | A namespace has stayed `Removing` for at least 10 rounds without cleanup evidence | 15 min | [Stuck removal](/antalya/cas/operations/troubleshooting#stuck-removal) |
 | `CasGarbageShareHigh` | Garbage is over half of garbage plus live data, and over 1 GiB | 6 h | [Check 3](/antalya/cas/operations/health#check-garbage) |
 | `CasOldestGarbageAgeHigh` | The oldest condemned blob without a deletion intent has waited over 120 rounds | 15 min | [Check 3](/antalya/cas/operations/health#check-garbage) |
 
@@ -421,6 +421,8 @@ The rebuild runs as the next `GC` round with `trigger = 'Rebuild'`: [`SYSTEM CAS
 - `CASNamespacesWedged`: namespaces whose ref appends are stopped until an uncertain write resolves (`namespaces_wedged` in `system.cas_disks`). Absent when the disk does not hold its pool.
 
 #### The last `FSCK` {#pool-statistics-fsck}
+
+`SYSTEM CAS FSCK` only reads. You can run it while `GC` rounds fail or the store refuses deletes, and it is then the way to see the real size of the bucket.
 
 The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. They are absent until it runs one, lost at a restart, and never shown by other servers. A scan that fails with an exception keeps the previous numbers and raises `CASFsckRunsFailed`. A scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. Each metric is `CASFsck` plus a field of the result in PascalCase, with `gc` written `GC`: `CASFsckAgeSeconds`, `CASFsckStatus` (`Ok` = 1, `Failed` = 5), `CASFsckIsPartial`, the hard findings `CASFsckBlobsMissing`, `CASFsckManifestsMissingOrMismatched`, `CASFsckNamespacesChainBroken` and `CASFsckGCRunsCorrupted`, and `CASFsckBlobsUnaccounted`, `CASFsckBlobsUnreferenced`, `CASFsckBlobsListedStoredBytes`. The fields are in [`SYSTEM CAS FSCK` output](/antalya/cas/reference/statements#output-fsck).
 

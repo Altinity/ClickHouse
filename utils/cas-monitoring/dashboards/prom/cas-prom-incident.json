@@ -232,7 +232,7 @@
   {
    "type": "timeseries",
    "title": "S3 requests, errors and throttling per second",
-   "description": "Server-wide. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
+   "description": "Server-wide. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md).",
    "targets": [
     {
      "refId": "A",
@@ -680,7 +680,7 @@
   {
    "type": "timeseries",
    "title": "CAS requests per second by object kind (every scraped native endpoint)",
-   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Series with `namespace` and `chi` follow those filters. Series of a server's own endpoint carry only `instance`: they add up over every scraped native endpoint, whatever the filters, under `no installation label`. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Series with `namespace` and `chi` follow those filters. Series of a server's own endpoint carry only `instance`: they add up over every scraped native endpoint, whatever the filters, under `no installation label`. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
    "targets": [
     {
      "refId": "A",

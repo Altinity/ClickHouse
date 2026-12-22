@@ -46,7 +46,7 @@ Run every query on each server of the pool, unless the check says otherwise. Rep
 
 | Check | Healthy | Metric | Alert |
 |---|---|---|---|
-| [1. The disk accepts writes](#check-disk) | `Live`, `is_read_only` `0`, write time left above `0` | `CASDiskIsLive_cas` | `CasWritesPaused` |
+| [1. The disk accepts writes](#check-disk) | `Live`, `is_read_only` `0`, write time left above `0` | `CASDiskIsLive_cas` | `CasWritesPaused`; for short pauses `CasWritesPausedRepeatedly` |
 | [2. One server leads `GC`](#check-gc-leader) | One `is_leader` = `1` in the pool; `last_success_time` recent | `CASGCIsLeader_cas` | `CasNoGcLeader` |
 | [3. Garbage does not pile up](#check-garbage) | Age `NULL`, or below 120 rounds and not growing | `CASPoolBlobsCondemnedOldestAgeRounds_cas` | `CasOldestGarbageAgeHigh`, `CasGarbageShareHigh` |
 | [4. `GC` rounds succeed](#check-gc-rounds) | `Ok` or `TooFewChanges` on the leader | `CASGCRoundsFailed` (event) | `CasGcRoundsFailed`, `CasGcNoFirstSuccess` |
@@ -57,7 +57,7 @@ Run every query on each server of the pool, unless the check says otherwise. Rep
 Notes for all checks:
 
 - `system.cas_log` and `system.cas_gc_log` exist only if the server config has the `cas_log` and `cas_gc_log` sections: [enable the log tables](/antalya/cas/operations/monitoring#enable-logs).
-- `system.cas_disks` and `system.cas_gc` answer from memory, also during a store outage. `system.cas_pool_members` lists the bucket and fails during an outage.
+- `system.cas_disks` and `system.cas_gc` answer from memory, also during a store outage. `system.cas_pool_members` lists the bucket: during an outage it can hang for minutes, so set `max_execution_time` or run the client under `timeout 30`.
 - Counters such as `system.errors` and `ProfileEvents` never go down. To see whether a problem is over, compare two samples or use `rate`.
 - All alert rules and their first actions are in [monitoring](/antalya/cas/operations/monitoring#alert-rules). Metrics are in [key metrics](/antalya/cas/operations/monitoring#key-metrics). The `SYSTEM CAS` statements need [separate privileges](/antalya/cas/reference/statements).
 
@@ -205,7 +205,7 @@ SELECT disk_name, state, state_detail, write_admission_remaining_milliseconds, l
 
 **What to do:**
 
-1. Read `state_detail` and `last_lease_renewal_error`.
+1. Read `state_detail` and `last_lease_renewal_error`. Take several samples: the error is empty between attempts. If every server of the pool is paused at once, the cause is the store or the network, not a server.
 2. Fix the path to the store: network, DNS, credentials, endpoint, throttling. The endpoint is the `<endpoint>` key of the disk in the config the server loaded. A full network link has the same effect as a slow store. If short pauses repeat in every cycle, see [pauses in every cycle](/antalya/cas/operations/troubleshooting#code-210).
 3. For the first two causes, wait. The disk returns to `Live` by itself.
 4. Decide about each failed `INSERT` from its message: [failed insert](#failed-insert).

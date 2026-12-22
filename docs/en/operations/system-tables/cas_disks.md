@@ -74,7 +74,7 @@ Reads that resolve table refs fail the same way, but only from about one attempt
 | `DirectCall` | A renewal called directly, not by the background worker. |
 | `RemountCall` | The renewal that re-anchors the lease during a remount. |
 | `WorkerIdle` | The background worker waits for its next renewal. |
-| `WorkerCall` | The background worker renews now. |
+| `WorkerCall` | The background worker renews now. Short on a healthy disk. If most samples show it and `lease_renewal_attempts` is above `1`, renewals are slow. |
 | `ParkRequested` | A remount asked the worker to stop renewing. A renewal in flight finishes first. |
 | `Parked` | Renewal is paused while a remount runs. |
 | `Stopping` | The renewal and remount workers are being stopped. |

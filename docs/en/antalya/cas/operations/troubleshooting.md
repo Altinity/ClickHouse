@@ -104,6 +104,7 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 |---|---|---|
 | `refused until the mount lease renewal is confirmed` | The lease has too little time left. A read of table refs is refused with no store request. `CASAdmissionRefusedReads` rises | Retry after the renewal. A failed `INSERT` into a table that deduplicates inserts: [reconcile](/antalya/cas/operations/health#failed-insert-mergetree) instead |
 | `lost or re-armed its lease` | The lease was lost and the server is remounting | Wait for `Live`. A failed `INSERT` into a table that deduplicates inserts: [reconcile](/antalya/cas/operations/health#failed-insert-mergetree) instead |
+| `gave up at the lease deadline after zero attempt(s)`, for example from `CREATE TABLE` | Writes are paused. This step sent nothing | Repeat the statement when the disk is `Live`. A failed `INSERT`: [reconcile](/antalya/cas/operations/health#failed-insert) instead |
 | `was not sent: the mount lease has too little time left` | Writes are paused. The manifest upload was refused before any request. `CASRequestGaveUp`, `CASRetryLater` and `CASMountWritePauses` rise; `CASAdmissionRefusedWrites` does not | Retry when the disk is `Live`: the part was not written |
 
 1. Read `state`, `state_detail` and `last_lease_renewal_error` in `system.cas_disks`. [Bad state A](/antalya/cas/operations/health#writes-paused) lists the causes.
@@ -242,6 +243,8 @@ WHERE exception_code = 252 AND event_time > now() - INTERVAL 1 HOUR
 ORDER BY event_time DESC
 LIMIT 10;
 ```
+
+**Read and change the limit on every replica.** `ALTER TABLE ... MODIFY SETTING` is local, also on a `ReplicatedMergeTree` table. `DelayedInserts` rises before the first refusal: it is the early sign.
 
 The message names the limit; see [error messages](/antalya/cas/reference/errors#limits) for the list.
 
@@ -486,7 +489,9 @@ A healthy pool shows these in `system.errors`, `system.cas_log` and the server l
 | `system.errors`: `NO_REPLICA_HAS_PART`, `last_error_message` = `Source <host> did not prove it still holds the manifest it offered for part <part> by relink; the relink is abandoned and the fetch will be retried later`. The log line is at `Information` level | A replica tried a relink fetch and the source could not confirm it. The queue retries later | The same part keeps failing and never arrives. Then read the `CASRelinkConfirmRefused*` events on the source server named in the message: the one that rises names the cause. If none rises, the source did not answer: check that server and the network |
 | `system.cas_log`: `event_type = 'BuildAbort'`, `status = 'Ok'`, empty `reason`, `thread_name = 'Fetch'`, in the same second as the line above | The part write of the abandoned fetch ended without publishing. `reason = 'NamespaceRemoved'` means the table was dropped meanwhile | `status` other than `Ok`, or `BuildAbort` rows from `INSERT` threads that do not stop while the inserts fail |
 | Log, `Warning`: `CAS gc: ... slow or failed blob delete requests lowered the request ceiling` | A delete request was slow or failed with a retryable error, so `GC` sends smaller requests for a while. See [delete requests](/antalya/cas/configuration#gc-blob-delete-request-size) | `phase_metrics['delete_blob_keys_per_chunk']` stays at `1` or far below `cas_gc_blob_delete_initial_chunk_keys` round after round on `PhaseFinish` rows of `DeleteScheduledBlobs` with `phase_metrics['delete_chunks'] > 0`, or `blob_delete_failures` in `system.cas_gc_log` is above `0` |
-| `last_error_message` of an S3 error ends with `This error is expected for S3 disk.` | The pool asked for a key that may be absent (an `If-Match` write of a deleted key, a read of a key not there yet). The store's `404` is an answer | Not normal when the error kind before the suffix is not a missing key or a failed precondition that the pool asked about. A timeout or 5xx inside a delete or a multipart upload also carries the suffix. With `This error happened for S3 disk.`: `NoSuchKey` means a key the pool needs is missing; `NoSuchBucket` means a wrong bucket or endpoint |
+| Log, `Error`: many `Source replica does not have part` lines in the seconds after a server restarts | Replicas ask it for parts before its tables are loaded. The queue retries | The lines go on for minutes, or `system.replication_queue` does not get shorter |
+| `CasMountsFencedByGC` fires for a server that you stopped by force | `GC` closed the lease of the dead server | You did not stop that server |
+| `last_error_message` of an S3 error ends with `This error is expected for S3 disk.` | The pool asked for a key that may be absent (an `If-Match` write of a deleted key, a read of a key not there yet). The store's `404` is an answer | Not normal when the error kind before the suffix is not a missing key or a failed precondition that the pool asked about. A timeout or 5xx inside a delete, a multipart upload or a request on the mount lease also carries the suffix. With `This error happened for S3 disk.`: `NoSuchKey` means a key the pool needs is missing; `NoSuchBucket` means a wrong bucket or endpoint |
 
 ## Stopping `CAS` work {#stopping-cas-work}
 

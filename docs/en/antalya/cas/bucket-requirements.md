@@ -13,7 +13,7 @@ A `CAS` pool needs a bucket that enforces conditional writes, never had versioni
 
 ## Checklist {#checklist}
 
-Quick checks: the first command must print nothing; the second must show no rule for the pool prefix except the [abort rule](#multipart-rule). Then start the disk writable: its probe tests the first two rows.
+Quick checks: the first command must print nothing; the second must show no rule for the pool prefix except the [abort rule](#multipart-rule). Then start the disk writable: its probe tests the rows about conditional writes and consistency.
 
 ```bash
 aws s3api get-bucket-versioning --bucket BUCKET            # change: BUCKET
