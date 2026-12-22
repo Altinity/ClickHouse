@@ -186,6 +186,13 @@ void IcebergDataObjectInfo::addPositionDeleteObject(Iceberg::ProcessedManifestFi
         position_delete_object->sequence_number);
 }
 
+bool IcebergDataObjectInfo::isReadWithNameMapping() const
+{
+    return name_mapping.has_value() && *name_mapping
+        && info.underlying_format_read_schema_id != info.schema_id_relevant_to_iterator
+        && Poco::toLower(info.file_format) == "parquet";
+}
+
 void IcebergDataObjectInfo::addEqualityDeleteObject(const Iceberg::ProcessedManifestFileEntryPtr & equality_delete_object, const String & resolved_storage_path)
 {
     info.equality_deletes_objects.emplace_back(

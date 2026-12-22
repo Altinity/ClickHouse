@@ -1,0 +1,16 @@
+-- extremes with constant-column optimization on
+7
+7
+42
+42
+
+7
+42
+-- extremes with constant-column optimization off
+7
+7
+42
+42
+
+7
+42

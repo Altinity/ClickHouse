@@ -142,6 +142,59 @@ namespace DB::Iceberg
 
 using namespace DB;
 
+namespace
+{
+
+/// The node of the name mapping for the path of `traverseSchema` (names joined by dots, with the `element`, `key` and `value`
+/// components of lists and maps). A name can have dots too, so each way to split the path is tried.
+const NameMappingNode * findNameMappingNode(const NameMappingNode & node, std::string_view path)
+{
+    if (const auto * field = node.findField(String(path)))
+        return field;
+    for (size_t dot = path.find('.'); dot != std::string_view::npos; dot = path.find('.', dot + 1))
+    {
+        const auto * field = node.findField(String(path.substr(0, dot)));
+        if (!field)
+            continue;
+        if (const auto * nested = findNameMappingNode(*field, path.substr(dot + 1)))
+            return nested;
+    }
+    return nullptr;
+}
+
+}
+
+NameMappingStatisticsFilter::NameMappingStatisticsFilter(
+    const IcebergSchemaProcessor & schema_processor_, Int32 table_schema_id_, MetadataNameMappingPtr name_mapping_)
+    : schema_processor(schema_processor_)
+    , table_schema_id(table_schema_id_)
+    , name_mapping(std::move(name_mapping_))
+{
+}
+
+std::shared_ptr<const std::unordered_set<Int32>> NameMappingStatisticsFilter::getUnreliableFields(Int32 schema_id) const
+{
+    std::lock_guard lock(mutex);
+    auto & result = unreliable_fields_by_schema[schema_id];
+    if (result)
+        return result;
+
+    auto unreliable_fields = std::make_shared<std::unordered_set<Int32>>();
+    if (schema_id != table_schema_id)
+    {
+        const auto schema = schema_processor.getIcebergTableSchemaById(schema_id);
+        const auto mapping = name_mapping->get();
+        for (const auto & [path, field_id] : IcebergSchemaProcessor::traverseSchema(schema->getArray(f_fields)))
+        {
+            const auto * node = findNameMappingNode(*mapping, path);
+            if (!node || node->field_id != field_id)
+                unreliable_fields->insert(static_cast<Int32>(field_id));
+        }
+    }
+    result = std::move(unreliable_fields);
+    return result;
+}
+
 const std::vector<ProcessedManifestFileEntryPtr> &
 ManifestFileIterator::ManifestFileEntriesHandle::getFilesWithoutDeleted(FileContentType content_type) const
 {
@@ -238,7 +291,8 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
     std::optional<UInt64> inherited_first_row_id_,
     DB::ContextPtr context_,
     std::shared_ptr<const ActionsDAG> filter_dag_,
-    Int32 table_snapshot_schema_id_)
+    Int32 table_snapshot_schema_id_,
+    NameMappingStatisticsFilterPtr name_mapping_statistics_filter_)
 {
     auto dump_metadata = [&]()->String { return manifest_file_deserializer_->getMetadataContent(); };
     insertRowToLogTable(
@@ -336,7 +390,8 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
         partition_key.partition_spec_fields_count,
         total_rows,
         std::move(filter_dag_),
-        table_snapshot_schema_id_));
+        table_snapshot_schema_id_,
+        std::move(name_mapping_statistics_filter_)));
 }
 
 ManifestFileIterator::ManifestFileIterator(
@@ -356,7 +411,8 @@ ManifestFileIterator::ManifestFileIterator(
     size_t partition_spec_fields_count_,
     size_t total_rows_,
     std::shared_ptr<const ActionsDAG> filter_dag_,
-    Int32 table_snapshot_schema_id_)
+    Int32 table_snapshot_schema_id_,
+    NameMappingStatisticsFilterPtr name_mapping_statistics_filter_)
     : manifest_file_deserializer(std::move(manifest_file_deserializer_))
     , path_to_manifest_file(path_to_manifest_file_)
     , format_version(format_version_)
@@ -370,6 +426,7 @@ ManifestFileIterator::ManifestFileIterator(
     , partition_key_spec_positions(std::move(partition_key_spec_positions_))
     , partition_spec_fields_count(partition_spec_fields_count_)
     , table_snapshot_schema_id(table_snapshot_schema_id_)
+    , name_mapping_statistics_filter(std::move(name_mapping_statistics_filter_))
     , total_rows(total_rows_)
     , data_files_without_deleted(std::make_shared<std::vector<ProcessedManifestFileEntryPtr>>())
     , position_deletes_files_without_deleted(std::make_shared<std::vector<ProcessedManifestFileEntryPtr>>())
@@ -507,8 +564,14 @@ ProcessedManifestFileEntryPtr ManifestFileIterator::processRow(size_t row_index)
         std::unordered_map<Int32, DB::Range> hyperrectangles;
         if (parsed_entry->content_type == FileContentType::DATA)
         {
+            std::shared_ptr<const std::unordered_set<Int32>> unreliable_fields;
+            if (name_mapping_statistics_filter && entry->resolved_schema_id != table_snapshot_schema_id
+                && Poco::toLower(parsed_entry->file_format) == "parquet")
+                unreliable_fields = name_mapping_statistics_filter->getUnreliableFields(entry->resolved_schema_id);
             for (const auto & [column_id, column_type] : current_pruner->getMinMaxColumnTypes())
             {
+                if (unreliable_fields && unreliable_fields->contains(column_id))
+                    continue;
                 auto bounds_it = parsed_entry->value_bounds.find(column_id);
                 if (bounds_it == parsed_entry->value_bounds.end())
                     continue;
