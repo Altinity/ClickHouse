@@ -66,10 +66,11 @@ void BlobChunkSize::endRound()
     regular_answered = 0;
 }
 
-BlobChunkSize::Chunk BlobChunkSize::take(const size_t max_keys_from_batch, const size_t max_keys_per_assignment, const size_t queued_keys)
+BlobChunkSize::ChunkParams BlobChunkSize::take(
+    const size_t max_keys_allowed_for_chunk, const size_t max_keys_per_assignment, const size_t queued_keys)
 {
     startRoundIfDue(queued_keys);
-    const size_t fits = std::min(max_keys_from_batch, std::max<size_t>(max_keys_per_assignment, 1));
+    const size_t fits = std::min(max_keys_allowed_for_chunk, std::max<size_t>(max_keys_per_assignment, 1));
     /// The tried size with fewer requests taken goes first, the larger one on a tie.
     Arm * arm = nullptr;
     Kind arm_kind = Kind::Regular;
@@ -88,20 +89,21 @@ BlobChunkSize::Chunk BlobChunkSize::take(const size_t max_keys_from_batch, const
     {
         ++arm->taken;
         ++inFlight(arm_kind);
-        return Chunk{.keys = arm->keys, .kind = arm_kind, .changes_at_take = changes, .round_at_take = rounds};
+        return ChunkParams{.keys = arm->keys, .kind = arm_kind, .changes_at_take = changes, .round_at_take = rounds};
     }
     if (const size_t recovery_keys = recoveryKeys(fits))
     {
         recovery_due = false;
         ++inFlight(Kind::Recovery);
-        return Chunk{.keys = recovery_keys, .kind = Kind::Recovery, .changes_at_take = changes, .round_at_take = rounds};
+        return ChunkParams{.keys = recovery_keys, .kind = Kind::Recovery, .changes_at_take = changes, .round_at_take = rounds};
     }
     const size_t size = next(wave_limit);
     const size_t keys_now = std::min(size, fits);
-    return Chunk{.keys = keys_now, .kind = Kind::Regular, .full = keys_now == size, .changes_at_take = changes, .round_at_take = rounds};
+    return ChunkParams{
+        .keys = keys_now, .kind = Kind::Regular, .full = keys_now == size, .changes_at_take = changes, .round_at_take = rounds};
 }
 
-void BlobChunkSize::release(const Chunk & chunk)
+void BlobChunkSize::release(const ChunkParams & chunk)
 {
     if (chunk.kind == Kind::Regular)
         return;
@@ -111,7 +113,7 @@ void BlobChunkSize::release(const Chunk & chunk)
         --slots;
 }
 
-void BlobChunkSize::onAnswered(const Chunk & chunk, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
+void BlobChunkSize::onAnswered(const ChunkParams & chunk, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
 {
     release(chunk);
     if (!fresh(chunk))
@@ -128,7 +130,7 @@ void BlobChunkSize::onAnswered(const Chunk & chunk, const std::chrono::microseco
         countTrialAnswer(chunk, elapsed_us);
 }
 
-size_t BlobChunkSize::onFailed(const Chunk & chunk)
+size_t BlobChunkSize::onFailed(const ChunkParams & chunk)
 {
     release(chunk);
     if (fresh(chunk))
@@ -136,14 +138,14 @@ size_t BlobChunkSize::onFailed(const Chunk & chunk)
     return std::max<size_t>(1, chunk.keys / 2);
 }
 
-void BlobChunkSize::onPartlyAnswered(const Chunk & chunk)
+void BlobChunkSize::onPartlyAnswered(const ChunkParams & chunk)
 {
     release(chunk);
     if (fresh(chunk))
         onBadAnswer(chunk);
 }
 
-void BlobChunkSize::onAbandoned(const Chunk & chunk)
+void BlobChunkSize::onAbandoned(const ChunkParams & chunk)
 {
     release(chunk);
     /// Another worker may take the request the round still needs.
@@ -154,7 +156,7 @@ void BlobChunkSize::onAbandoned(const Chunk & chunk)
         hold_left = hold_length;
 }
 
-void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elapsed_us)
+void BlobChunkSize::countRegularAnswer(const ChunkParams & chunk, const uint64_t elapsed_us)
 {
     const bool sample = chunk.full && inRunningRound(chunk);
     if (sample)
@@ -179,7 +181,7 @@ void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elaps
         decideRound();
 }
 
-void BlobChunkSize::countTrialAnswer(const Chunk & chunk, const uint64_t elapsed_us)
+void BlobChunkSize::countTrialAnswer(const ChunkParams & chunk, const uint64_t elapsed_us)
 {
     Arm & arm = armOf(chunk);
     arm.sums.add(elapsed_us, chunk.keys);
@@ -241,7 +243,7 @@ void BlobChunkSize::change(const size_t new_keys, const size_t new_ceiling, cons
     endRound();
 }
 
-void BlobChunkSize::onBadAnswer(const Chunk & chunk)
+void BlobChunkSize::onBadAnswer(const ChunkParams & chunk)
 {
     if (wave_limit <= 1)
         return;
@@ -283,7 +285,7 @@ size_t BlobChunkSize::recoveryKeys(const size_t fits) const
     return configured > current() && configured <= fits ? configured : 0;
 }
 
-void BlobChunkSize::onRecoveryAnswered(const Chunk & chunk)
+void BlobChunkSize::onRecoveryAnswered(const ChunkParams & chunk)
 {
     change(chunk.keys, ceiling_keys);
 }

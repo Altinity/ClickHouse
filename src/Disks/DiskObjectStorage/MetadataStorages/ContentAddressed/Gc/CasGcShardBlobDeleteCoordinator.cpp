@@ -100,7 +100,7 @@ enum class ReportRank : uint8_t
     Other,
 };
 
-const char * requestKindName(const BlobChunkSize::Chunk & chunk)
+const char * requestKindName(const BlobChunkSize::ChunkParams & chunk)
 {
     if (chunk.trial())
         return "trial request";
@@ -173,35 +173,36 @@ struct ShardBlobDeleteCoordinator::ChunkRequestResult
 /// The worker owns exceptional cleanup. Moving a chunk or destroying the moved-from object cannot release a slot.
 struct ShardBlobDeleteCoordinator::InFlightDeleteChunk
 {
-    InFlightDeleteChunk(BlobChunkSize & controller, const Batch & batch, size_t max_keys_per_assignment, size_t total_queued_keys);
+    InFlightDeleteChunk(
+        BlobChunkSize & controller, const PendingDeleteWork & work_item, size_t max_keys_per_assignment, size_t total_queued_keys);
     InFlightDeleteChunk(InFlightDeleteChunk &&) noexcept = default;
 
     void onAnswered(BlobChunkSize & controller, uint64_t elapsed_us, uint64_t request_attempt_timeout_ms)
     {
-        controller.onAnswered(plan, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), request_attempt_timeout_ms);
+        controller.onAnswered(chunk_params, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), request_attempt_timeout_ms);
         controller_slot_released = true;
     }
 
     void onPartlyAnswered(BlobChunkSize & controller)
     {
-        controller.onPartlyAnswered(plan);
+        controller.onPartlyAnswered(chunk_params);
         controller_slot_released = true;
     }
 
     size_t onFailed(BlobChunkSize & controller)
     {
-        const size_t max_keys = controller.onFailed(plan);
+        const size_t max_keys_per_chunk = controller.onFailed(chunk_params);
         controller_slot_released = true;
-        return max_keys;
+        return max_keys_per_chunk;
     }
 
     void onAbandoned(BlobChunkSize & controller)
     {
-        controller.onAbandoned(plan);
+        controller.onAbandoned(chunk_params);
         controller_slot_released = true;
     }
 
-    BlobChunkSize::Chunk plan;
+    BlobChunkSize::ChunkParams chunk_params;
     std::vector<size_t> blob_entry_positions;
     bool controller_slot_released = false;
     bool settled = false;
@@ -215,7 +216,7 @@ void ShardBlobDeleteCoordinator::WaveDiagnostics::recordRequeue(const std::excep
 }
 
 void ShardBlobDeleteCoordinator::WaveDiagnostics::recordCeilingLowering(
-    const BlobChunkSize::Chunk & plan,
+    const BlobChunkSize::ChunkParams & chunk_params,
     const ChunkRequestResult & request_result,
     bool partly_answered,
     size_t unanswered_keys,
@@ -231,7 +232,7 @@ void ShardBlobDeleteCoordinator::WaveDiagnostics::recordCeilingLowering(
         : partly_answered ? fmt::format("left {} keys unanswered: {}", unanswered_keys, getExceptionMessage(request_error, false))
                           : fmt::format("failed: {}", getExceptionMessage(request_error, false));
     first_ceiling_lowering = fmt::format("a {} of {} keys {}; the ceiling is {} keys for {} answered requests",
-        requestKindName(plan), plan.keys, answer_text, ceiling_keys, ceiling_hold_requests);
+        requestKindName(chunk_params), chunk_params.keys, answer_text, ceiling_keys, ceiling_hold_requests);
 }
 
 void ShardBlobDeleteCoordinator::WaveDiagnostics::logWarnings(
@@ -275,7 +276,7 @@ ShardBlobDeleteCoordinator::ShardBlobDeleteCoordinator(
     , workers(std::min(std::max<size_t>(concurrency, 1), entries.size()))
     , blob_chunk_size(dependencies.blob_chunk_size)
     , blob_chunk_mutex(dependencies.blob_chunk_mutex)
-    , delete_queue{.pending_batches = {}, .queued_keys = entries.size()}
+    , delete_queue{.pending_work = {}, .queued_keys = entries.size()}
     , wave_stats(stats_)
     , blob_entry_states(entries.size(), BlobEntryState::Pending)
     , outcomes_by_blob_entry(entries.size())
@@ -288,7 +289,8 @@ ShardBlobDeleteCoordinator::ShardBlobDeleteCoordinator(
 
     std::vector<size_t> all_blob_entry_positions(entries.size());
     std::iota(all_blob_entry_positions.begin(), all_blob_entry_positions.end(), size_t{0});
-    delete_queue.pending_batches.push_back(Batch{.blob_entry_positions = std::move(all_blob_entry_positions), .max_keys = limit});
+    delete_queue.pending_work.push_back(
+        PendingDeleteWork{.blob_entry_positions = std::move(all_blob_entry_positions), .max_keys_per_chunk = limit});
 
     std::lock_guard lock(blob_chunk_mutex);
     blob_chunk_size.configureForWave(limit, workers, entries.size());
@@ -317,7 +319,7 @@ std::optional<ShardBlobDeleteCoordinator::InFlightDeleteChunk> ShardBlobDeleteCo
                 BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
         return !should_wait;
     });
-    if (delete_queue.stopped || delete_queue.pending_batches.empty())
+    if (delete_queue.stopped || delete_queue.pending_work.empty())
     {
         if (test_hooks.worker_hook)
             test_hooks.worker_hook(BlobDeleteWorkerPoint::ExitWorker,
@@ -330,30 +332,31 @@ std::optional<ShardBlobDeleteCoordinator::InFlightDeleteChunk> ShardBlobDeleteCo
 
 ShardBlobDeleteCoordinator::InFlightDeleteChunk ShardBlobDeleteCoordinator::takeNextChunk()
 {
-    Batch & batch = delete_queue.pending_batches.front();
-    InFlightDeleteChunk chunk(blob_chunk_size, batch, delete_queue.maxKeysPerAssignment(workers), delete_queue.queued_keys);
-    batch.next += chunk.plan.keys;
-    delete_queue.queued_keys -= chunk.plan.keys;
+    PendingDeleteWork & work_item = delete_queue.pending_work.front();
+    InFlightDeleteChunk chunk(blob_chunk_size, work_item, delete_queue.maxKeysPerAssignment(workers), delete_queue.queued_keys);
+    work_item.next_unassigned_index += chunk.chunk_params.keys;
+    delete_queue.queued_keys -= chunk.chunk_params.keys;
     ++delete_queue.chunks_assigned;
-    if (batch.resend)
-        attempt_stats.keys_resent += chunk.plan.keys;
-    if (batch.next == batch.blob_entry_positions.size())
-        delete_queue.pending_batches.pop_front();
+    if (work_item.is_retry)
+        attempt_stats.keys_resent += chunk.chunk_params.keys;
+    if (work_item.next_unassigned_index == work_item.blob_entry_positions.size())
+        delete_queue.pending_work.pop_front();
     ++delete_queue.in_flight;
     if (test_hooks.blob_chunk_hook)
-        test_hooks.blob_chunk_hook(chunk.plan, false);
+        test_hooks.blob_chunk_hook(chunk.chunk_params, false);
     return chunk;
 }
 
 ShardBlobDeleteCoordinator::InFlightDeleteChunk::InFlightDeleteChunk(
-    BlobChunkSize & controller, const Batch & batch, const size_t max_keys_per_assignment, const size_t total_queued_keys)
+    BlobChunkSize & controller, const PendingDeleteWork & work_item, const size_t max_keys_per_assignment, const size_t total_queued_keys)
 {
-    const size_t max_keys_from_batch = std::min(batch.max_keys, batch.blob_entry_positions.size() - batch.next);
+    const size_t max_keys_allowed_for_chunk = std::min(
+        work_item.max_keys_per_chunk, work_item.blob_entry_positions.size() - work_item.next_unassigned_index);
     /// Reserve before `take` can claim a trial or recovery slot. The worker installs its cleanup guard after construction.
-    blob_entry_positions.reserve(max_keys_from_batch);
-    plan = controller.take(max_keys_from_batch, max_keys_per_assignment, total_queued_keys);
-    const auto first = batch.blob_entry_positions.begin() + static_cast<std::ptrdiff_t>(batch.next);
-    blob_entry_positions.assign(first, first + static_cast<std::ptrdiff_t>(plan.keys));
+    blob_entry_positions.reserve(max_keys_allowed_for_chunk);
+    chunk_params = controller.take(max_keys_allowed_for_chunk, max_keys_per_assignment, total_queued_keys);
+    const auto first = work_item.blob_entry_positions.begin() + static_cast<std::ptrdiff_t>(work_item.next_unassigned_index);
+    blob_entry_positions.assign(first, first + static_cast<std::ptrdiff_t>(chunk_params.keys));
 }
 
 ShardBlobDeleteCoordinator::ChunkRequestResult ShardBlobDeleteCoordinator::sendChunk(
@@ -407,7 +410,7 @@ void ShardBlobDeleteCoordinator::runWorkerLoop(CasOperation & job_op)
                 if (!chunk->controller_slot_released)
                     chunk->onAbandoned(blob_chunk_size);
                 if (test_hooks.blob_chunk_hook)
-                    test_hooks.blob_chunk_hook(chunk->plan, true);
+                    test_hooks.blob_chunk_hook(chunk->chunk_params, true);
                 delete_queue.stopped = true;
             }
             queue_changed.notify_all();
@@ -482,17 +485,20 @@ bool ShardBlobDeleteCoordinator::requeueOrRecordFailure(
     auto & unanswered_blob_entry_positions = partial_results.unanswered_blob_entry_positions;
     if (request_result.failure == ChunkFailure::Requeue && !unanswered_blob_entry_positions.empty())
     {
-        /// A partial answer says the store is up: only its unanswered keys go back, at the same size.
-        size_t max_keys = chunk.plan.keys;
+        /// A partial answer keeps the original chunk size as the limit for this retry.
+        /// The controller can still choose a smaller chunk for the unanswered keys.
+        size_t max_keys_per_chunk = chunk.chunk_params.keys;
         if (partial_results.has_known_answers)
             chunk.onPartlyAnswered(blob_chunk_size);
         else
-            max_keys = chunk.onFailed(blob_chunk_size);
+            max_keys_per_chunk = chunk.onFailed(blob_chunk_size);
         const size_t keys_to_requeue = unanswered_blob_entry_positions.size();
         if (test_hooks.worker_hook)
             test_hooks.worker_hook(BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
-        delete_queue.pending_batches.push_front(
-            Batch{.blob_entry_positions = std::move(unanswered_blob_entry_positions), .max_keys = max_keys, .resend = true});
+        delete_queue.pending_work.push_front(PendingDeleteWork{
+            .blob_entry_positions = std::move(unanswered_blob_entry_positions),
+            .max_keys_per_chunk = max_keys_per_chunk,
+            .is_retry = true});
         delete_queue.queued_keys += keys_to_requeue;
         diagnostics.recordRequeue(request_result.error);
         return false;
@@ -551,9 +557,9 @@ void ShardBlobDeleteCoordinator::completeChunk(InFlightDeleteChunk & chunk, cons
         ceiling_after = blob_chunk_size.ceiling();
         if (blob_chunk_size.lowerings() != lowerings_before)
             diagnostics.recordCeilingLowering(
-                chunk.plan, request_result, has_known_answers, unanswered_keys, ceiling_after, blob_chunk_size.ceilingHold());
+                chunk.chunk_params, request_result, has_known_answers, unanswered_keys, ceiling_after, blob_chunk_size.ceilingHold());
         if (test_hooks.blob_chunk_hook)
-            test_hooks.blob_chunk_hook(chunk.plan, true);
+            test_hooks.blob_chunk_hook(chunk.chunk_params, true);
         --delete_queue.in_flight;
         chunk.settled = true;
     }
@@ -562,7 +568,7 @@ void ShardBlobDeleteCoordinator::completeChunk(InFlightDeleteChunk & chunk, cons
         test_hooks.wave_stopped_hook();
     if (size_after != size_before)
         LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys after a {} {} (round {}, shard {})", size_before,
-            size_after, requestKindName(chunk.plan),
+            size_after, requestKindName(chunk.chunk_params),
             request_error ? "that failed" : fmt::format("answered in {} ms", request_result.elapsed_us / 1000),
             round_number, shard);
     /// Only a hold that ends removes the ceiling; a bad answer sets or lowers it.

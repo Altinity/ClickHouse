@@ -54,7 +54,7 @@ struct BlobDeleteTestHooks
 {
     /// Called under the queue mutex on assignment (`ended` false) and completion (`ended` true).
     /// Must not throw or wait for another worker.
-    std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook = {};
+    std::function<void(const BlobChunkSize::ChunkParams &, bool ended)> blob_chunk_hook = {};
     /// Called by the worker that stopped the wave after unlocking and notifying waiters.
     std::function<void()> wave_stopped_hook = {};
     /// The round thread may throw here after join, outside the queue lock.

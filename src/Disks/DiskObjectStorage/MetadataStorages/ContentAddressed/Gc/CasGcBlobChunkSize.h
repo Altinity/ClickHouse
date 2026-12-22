@@ -53,7 +53,7 @@ public:
         Recovery,
     };
 
-    struct Chunk
+    struct ChunkParams
     {
         size_t keys = 0;
         Kind kind = Kind::Regular;
@@ -93,21 +93,21 @@ public:
     /// Discard incomplete trial samples. The learned size, ceiling and remaining hold carry over to the next wave.
     void discardIncompleteChunkSizeComparison() { endRound(); }
 
-    /// Bound the next request by `max_keys_from_batch` and `max_keys_per_assignment` for this assignment.
-    /// Use `queued_keys` across all batches to decide whether to start a trial round.
+    /// `max_keys_allowed_for_chunk` accounts for the current work item's limit and unassigned keys.
+    /// `max_keys_per_assignment` spreads work across a pass. Trial admission uses `queued_keys` from the entire queue.
     /// Every chunk taken must end in exactly one of the calls below.
-    Chunk take(size_t max_keys_from_batch, size_t max_keys_per_assignment, size_t queued_keys);
+    ChunkParams take(size_t max_keys_allowed_for_chunk, size_t max_keys_per_assignment, size_t queued_keys);
 
     /// The store answered every key after `elapsed`. Over half of `attempt_timeout_ms` is a bad answer.
-    void onAnswered(const Chunk & chunk, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);
+    void onAnswered(const ChunkParams & chunk, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);
     /// The whole request failed in the store or the transport: a bad answer. Returns the most keys a request may carry
     /// when the chunk's keys are sent again.
-    size_t onFailed(const Chunk & chunk);
+    size_t onFailed(const ChunkParams & chunk);
     /// The store answered some keys and returned a retryable error for the others: a bad answer.
-    void onPartlyAnswered(const Chunk & chunk);
+    void onPartlyAnswered(const ChunkParams & chunk);
     /// The chunk ended without telling anything about the size: a final failure that a retry would repeat, or its
     /// worker failed. After a recovery request the next one waits for the end of a hold.
-    void onAbandoned(const Chunk & chunk);
+    void onAbandoned(const ChunkParams & chunk);
 
 private:
     /// Elapsed time and keys of the answers a trial round measured for one size. A sample counts at most `kMaxSampleUs`
@@ -167,9 +167,9 @@ private:
     size_t regular_answered = 0;
 
     size_t current() const;
-    bool fresh(const Chunk & chunk) const { return chunk.changes_at_take == changes; }
-    bool inRunningRound(const Chunk & chunk) const { return trialRunning() && chunk.round_at_take == rounds; }
-    Arm & armOf(const Chunk & chunk) { return chunk.kind == Kind::TrialLarger ? larger : single; }
+    bool fresh(const ChunkParams & chunk) const { return chunk.changes_at_take == changes; }
+    bool inRunningRound(const ChunkParams & chunk) const { return trialRunning() && chunk.round_at_take == rounds; }
+    Arm & armOf(const ChunkParams & chunk) { return chunk.kind == Kind::TrialLarger ? larger : single; }
     size_t & inFlight(Kind kind) { return in_flight[static_cast<size_t>(kind)]; }
     size_t largerTrialKeys() const;
     /// Keys a wave must still hold to admit a trial round around the current size.
@@ -177,22 +177,22 @@ private:
     void startRoundIfDue(size_t keys_left);
     void endRound();
     /// Frees the slot of a trial or recovery request; every end of a request calls it once.
-    void release(const Chunk & chunk);
-    void countRegularAnswer(const Chunk & chunk, uint64_t elapsed_us);
-    void countTrialAnswer(const Chunk & chunk, uint64_t elapsed_us);
+    void release(const ChunkParams & chunk);
+    void countRegularAnswer(const ChunkParams & chunk, uint64_t elapsed_us);
+    void countTrialAnswer(const ChunkParams & chunk, uint64_t elapsed_us);
     bool roundComplete() const;
     void decideRound();
     /// The only writer of `keys` and `ceiling_keys`. Ends the running round and makes every request in flight stale.
     /// `verdict_from` is the size a verdict moves from, 0 for any other change; a change of the ceiling alone keeps the
     /// last verdict.
     void change(size_t new_keys, size_t new_ceiling, size_t verdict_from = 0);
-    void onBadAnswer(const Chunk & chunk);
+    void onBadAnswer(const ChunkParams & chunk);
     void endHold();
 
     /// A wave without trial rounds has no other way back to the configured size after a hold. One request of that size
     /// goes out per hold while the others keep the lowered size, so a store that refuses it costs one request per hold.
     size_t recoveryKeys(size_t fits) const;
-    void onRecoveryAnswered(const Chunk & chunk);
+    void onRecoveryAnswered(const ChunkParams & chunk);
 };
 
 }

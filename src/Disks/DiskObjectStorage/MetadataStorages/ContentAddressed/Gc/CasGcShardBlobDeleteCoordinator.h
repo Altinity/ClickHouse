@@ -97,19 +97,20 @@ public:
     static bool hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous);
 
 private:
-    /// Positions in the wave's `entries`, in fold order. A retry sends at most `max_keys` at a time.
-    struct Batch
+    /// One work item can supply several chunks. Positions refer to the wave's `entries` in fold order.
+    /// Only the suffix starting at `next_unassigned_index` is still available for assignment.
+    struct PendingDeleteWork
     {
         std::vector<size_t> blob_entry_positions;
-        size_t next = 0;
-        size_t max_keys = 0;
-        bool resend = false;
+        size_t next_unassigned_index = 0;
+        size_t max_keys_per_chunk = 0;
+        bool is_retry = false;
     };
 
     struct DeleteQueueState
     {
-        std::deque<Batch> pending_batches;
-        /// Keys not yet assigned across all pending batches.
+        std::deque<PendingDeleteWork> pending_work;
+        /// Unassigned keys across all work items, including retries.
         size_t queued_keys = 0;
         uint64_t chunks_assigned = 0;
         size_t in_flight = 0;
@@ -119,7 +120,7 @@ private:
         bool shouldWaitForWork() const
         {
             /// An in-flight request can put unanswered keys back into an empty queue.
-            return !stopped && pending_batches.empty() && in_flight != 0;
+            return !stopped && pending_work.empty() && in_flight != 0;
         }
 
         size_t maxKeysPerAssignment(size_t count_workers) const
@@ -146,7 +147,7 @@ private:
     {
         void recordRequeue(const std::exception_ptr & request_error);
         void recordCeilingLowering(
-            const BlobChunkSize::Chunk & plan,
+            const BlobChunkSize::ChunkParams & chunk_params,
             const ChunkRequestResult & request_result,
             bool partly_answered,
             size_t unanswered_keys,
