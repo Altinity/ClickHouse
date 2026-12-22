@@ -120,9 +120,11 @@ Each of the two writes emits a `MountClaim` row that names the rejoined `server_
 retired and new uuids and lives. A process of the old life that still runs stops in `IdentityLost` at its
 next remount.
 
-A refusal names its cause. `CORRUPTED_DATA` needs an operator. `ABORTED` can pass on a later start: a removal run
-or a lease that GC has not fenced still holds the slot, data of the previous life remains, or the owner or the slot
-changed under all 4 rejoin attempts of this start.
+A refusal names its cause. `CORRUPTED_DATA` needs an operator. `ABORTED` can pass on a later start. Its causes:
+
+- The slot is still held: by a removal run, or by a lease that GC has not fenced.
+- Data of the previous life remains.
+- The owner or the slot changed under all 4 rejoin attempts of this start.
 
 Catalog rows and manifests of the old life are removed by GC over several rounds. An object under `roots/`
 is not reclaimed by GC. What the operator does for each refusal is in
@@ -354,9 +356,10 @@ without a grace period: recovery's tombstone fences a late conditional `PUT` of 
 ## The last unclean epoch {#last-unclean-epoch}
 
 The mount lease body carries an optional `last_unclean_epoch`: the highest writer epoch below this holder's
-`writer_epoch` that may have ended without a farewell. A claim over a farewell passes the predecessor's value on. A
-claim over any other end records the predecessor's own epoch (`lastUncleanEpochAfter`). With no
-slot, every earlier epoch counts as unclean. Every renewal, the farewell and a GC fence copy the value.
+`writer_epoch` that may have ended without a farewell. A claim over a farewell copies the predecessor's value. After any
+other end, or if the farewell has no such field, the claim records the predecessor's own epoch
+(`lastUncleanEpochAfter`). With no slot, every earlier epoch counts as unclean. Every renewal, the farewell and a GC
+fence copy the value.
 
 Ref-log recovery uses it to decide whether to write the
 [epoch tombstone](/antalya/cas/architecture/manifests-and-refs#epoch-tombstone) itself. If the last epoch that

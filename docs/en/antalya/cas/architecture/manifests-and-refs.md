@@ -108,9 +108,10 @@ be deleted: `GC` would find a live precommit without a body and hold its fold ba
 
 ### The orphan-manifest sweep {#orphan-sweep}
 
-The sweep deletes manifest bodies that no ref log record names. An ordinary fold plans one `LIST` page at a
-time, on the [sweep schedule](/antalya/cas/configuration#orphan-manifest-sweep-schedule). Every doubt keeps the
-manifest: a body kept too long costs storage, a body deleted too early is data loss.
+The sweep deletes manifest bodies that no ref owns: a write ended before `precommitAdd`, or `GC` folded the removal of a
+part and did not delete its manifest. An ordinary fold plans one `LIST` page at a time, on the
+[sweep schedule](/antalya/cas/configuration#orphan-manifest-sweep-schedule). Every doubt keeps the manifest: a body kept
+too long costs storage, a body deleted too early is data loss.
 
 A manifest is deleted only when all of these hold:
 
@@ -121,13 +122,14 @@ A manifest is deleted only when all of these hold:
 2. **No ref owns it.** For a namespace in the catalog the sweep replays the ref log as writer recovery does. It
    keeps committed manifests and live precommits. If the replay fails or stops early, or the row is
    `Creating`, every manifest of that namespace stays: an empty owner set never replaces a failed one.
-3. **Its edges are folded.** For the same namespaces, the sealed fold cursor is in a later epoch than the build,
-   and no record above the cursor removes this manifest. That record still needs the body for its minus-one edges.
-4. **The catalog row did not change.** The page reads the catalog at its start and again after the lease reads,
-   before any candidate body. The namespace must be absent in both reads, or have an equal row in both. Without
-   the second read, a writer that created the namespace, committed a ref and raised its floor in between would
-   lose a live manifest. A change of another namespace does not matter. If the second read fails, the planning
-   fails before any body is read.
+3. **Its edges are folded.** For the same namespaces, the fold does not hold the namespace, and its sealed cursor is in
+   a later epoch than the build. No record above the cursor removes this manifest: such a record still needs the
+   body for its minus-one edges.
+4. **The catalog row did not change.** The page reads the catalog at its start and again after the lease reads, before
+   any candidate body. The namespace must be absent in both reads, or have an equal row in both. The second read
+   protects a new namespace. Between the two reads a writer can create it, commit a ref and raise its floor. With the
+   first read alone, its live manifest would look unowned. A change of another namespace does not matter. If the second
+   read fails, the planning fails before any body is read.
 5. **The body decodes and names its own key.** A body that does not decode stays. The sweep logs its key, counts
    it in [`manifests_undecodable`](/operations/system-tables/cas_gc_log#phase-metrics) and goes on; `cas-fsck`
    shows it as unreachable. A body with another ref or namespace fails the round with `CORRUPTED_DATA`.
@@ -137,7 +139,7 @@ the new generation, and the round `CAS` adopts that generation together with the
 does [`DeleteOrphanManifests`](/antalya/cas/architecture/garbage-collection#delete-orphan-manifests) delete the
 body, conditional on its token. A changed token keeps the body and fails the round with `CORRUPTED_DATA`, because
 a manifest is never rewritten. The outcomes are the `ManifestDelete` rows of
-[`system.cas_log`](/operations/system-tables/cas_log#reasons).
+[`system.cas_log`](/operations/system-tables/cas_log#sentences).
 
 ## Source edges: how a manifest makes blobs live {#source-edges}
 

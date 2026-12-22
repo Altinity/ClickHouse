@@ -132,15 +132,15 @@ over.** Every cancel is one exact conditional write on the catalog, so an opener
   than the row's, or the row's own epoch with a `GC` fence or a farewell. Any other slot keeps the row: live, at an
   older epoch, absent, undecodable or unreadable. An absent slot proves nothing about its creator. A
   wall-clock expiry is never a certificate. The namespace janitor removes the row's `_ckpt` later.
-- **The creating mount** cancels rows of its own live fence (`CasRefLedger::cancelIdleOwnCreatingRows`). No
-  certificate covers a live epoch, so the leader cannot. Every tick of its `GC` scheduler, leader or follower, reads
-  the catalog once and cancels up to 16 rows whose name has no admission in flight there. The idle check is repeated
-  inside the catalog's write lane. A retry that resumes the row first finishes the creation; a retry that loses
-  creates the namespace under a fresh `life_id`.
+- **The creating mount** cancels rows of its own live fence (`CasRefLedger::cancelIdleOwnCreatingRows`). No certificate
+  covers a live epoch, so the leader cannot. Each tick of its `GC` scheduler, on a leader or a follower, reads the
+  catalog once. It cancels up to 16 rows that are idle: no admission of that name is in flight on this server. The idle
+  check is repeated inside the catalog's write lane. A retry that resumes the row first finishes the creation; a retry
+  that loses creates the namespace under a fresh `life_id`.
 - **A member removal** takes a later writer epoch and drops the `Creating` rows of the member itself.
 
-A read-only mount, a mount with `GC` disabled and a stopped scheduler do not cancel their own rows. Such a row stays
-until the server restarts or `GC` fences its mount slot. The operator view is
+A mount with `GC` disabled and a stopped scheduler do not cancel their own rows. Such a row stays until the scheduler is
+started again, or until its writer epoch ends: by a clean stop, a writable restart or a `GC` fence. The operator view is
 [`Creating` rows in the catalog](/antalya/cas/operations/debugging#creating-catalog-rows).
 
 ### Removal {#removal}

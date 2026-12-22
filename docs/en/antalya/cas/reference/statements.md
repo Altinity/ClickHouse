@@ -260,6 +260,8 @@ Queues a rebuild of the `GC` state from the ref logs, the ref snapshots and the 
 - `gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD`;
 - a refusal from [`GC` refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
 
+**If `gc/state` is absent or does not decode, first make sure that a listing of `gc/gen/` in the pool shows `fold_seal` objects.** If the store hides them, the rebuild logs `PROCEEDING AS NEVER-SEALED` and loses the holds that protect live blobs, so `GC` can delete these blobs: [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc).
+
 ```sql
 SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 ```

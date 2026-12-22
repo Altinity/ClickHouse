@@ -334,16 +334,19 @@ The output lines are in the [tool reference](/antalya/cas/reference/tools#output
 Three orderings make the conversion safe. The step names are those of the tool's output:
 
 1. **Intents before the floor.** Every body that a legacy marker or a `GC` row condemns gets a confirmed intent (M5)
-   before the reader floor goes up (M6 and M8). The first failure stops the run before M6.
-2. **Members are checked around the floor.** The tool waits until no member is live and nothing moves (M2). It reads
-   the mount slots, the `GC` lease and the heartbeat again after it rewrites `gc/state` at generation 4,
-   which an older `GC` refuses to read (M7), and once more after it raises `_pool_meta` to generation 4 (M8). A
-   member that moved is an error. If `gc/state` changed before its rewrite, the run starts again at M2.
-3. **Markers go last.** M9 removes each legacy marker after a `HEAD`, conditional on the token that `HEAD` returned. A
-   marker that changed in between stays. `cas-fsck --fix legacy-markers` does the same.
+   before the reader floor goes up (M6 and M8). A `pending` row also gets one for its own token, when its body is gone
+   or replaced. The first failure stops the run before M6.
+2. **Members are checked before and after the floor goes up.** The tool waits until no member is live and nothing moves
+   (M2). Then it rewrites `gc/state` at generation 4, which an older `GC` refuses to read (M6). If `gc/state` changed
+   before this write, the run starts again at M2. The tool then checks the mount slots, the `GC` lease and the
+   heartbeat again (M7). It raises `_pool_meta` to generation 4 and checks them once more (M8). A member that moved is
+   an error.
+3. **Markers go last.** No server of generation 4 reads them, so servers may start before M9. M9 removes each legacy
+   marker after a `HEAD`, conditional on the token that `HEAD` returned. A marker that changed in between stays.
+   `cas-fsck --fix legacy-markers` does the same.
 
-By default a body that nothing condemns gets an intent too. `--trust-clean-markers` skips those bodies, and is
-honoured only from reader format 3. It is not safe on a pool where a 26.6 `GC` ran.
+By default a body that nothing condemns gets an intent too, also before the floor goes up (M4). `--trust-clean-markers`
+skips those bodies, and is honoured only from reader format 3. It is not safe on a pool where a 26.6 `GC` ran.
 
 ## Settings {#settings}
 

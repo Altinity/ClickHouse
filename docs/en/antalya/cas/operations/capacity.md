@@ -94,7 +94,7 @@ Where to see it: `blobs_condemned`, `blobs_condemned_oldest_age_rounds` (a value
 | Move to or from `CAS` (`MOVE PARTITION`, TTL move) | The insert sequence. Every byte is read from the source through the server. Blobs the pool already holds are normally not uploaded again | Bytes moved |
 | Replica fetch on one pool | No blob bytes when the relink works. See [replica fetch](/antalya/cas/how-it-works#replica-fetch) | Parts fetched |
 | Idle writable disk | One conditional `PUT` per `cas_mount_renew_period_ms` (10,000 ms): 6 a minute | Writable disks |
-| `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount lease object, and a `GET` of `gc/state`. A fold adds 2 to 4 `GET`s per live table, changed or not, and a `GET` per new record and per manifest. Deletes add a `HEAD` per blob and conditional `DELETE` requests, several keys each where the store allows. A follower reads `gc/state` and `gc/hb` | Rounds, live tables, reference objects, drops |
+| `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount lease object, and a `GET` of `gc/state`. A fold adds 2 to 5 `GET`s per live table, changed or not, and a `GET` per new record and per manifest. Deletes add a `HEAD` per blob and conditional `DELETE` requests, several keys each where the store allows. A follower reads `gc/state` and `gc/hb` | Rounds, live tables, reference objects, drops |
 | First open of a table | A `GET` per ref log object it replays | Log length |
 | `SELECT` from `system.remote_data_paths` | A walk of every part of the disk on this server | Parts |
 | `SYSTEM CAS FSCK` | A walk of the pool | Pool size |
@@ -139,7 +139,7 @@ No round failed in either run. With 16 loops one round absorbed the whole load, 
 
 **Prefer fewer, larger tables.** Two costs grow with the number of tables and not with their size:
 
-- **`GC` reads.** Each round that folds sends 2 to 4 `GET`s per live table of every server, also for tables that did not change. A longer `cas_gc_interval_sec` lowers the request rate, and space returns later.
+- **`GC` reads.** Each round that folds sends 2 to 5 `GET`s per live table of every server, also for tables that did not change. A longer `cas_gc_interval_sec` lowers the request rate, and space returns later.
 - **`CREATE` and `DROP`.** The whole pool has one catalog object, and each statement rewrites it. So the pool runs these writes one after another: about four per create and drop cycle of a table that writes to the `CAS` disk. The write latency of the store sets the limit, and more servers do not raise it. In the runs [above](#measured), one server with local object storage reached 28 to 30 cycles per second. A store with slower writes reaches less.
 
 A `CREATE` that waits for its turn is normal under such load. Do not create and drop tables in a loop on a `CAS` disk: keep temporary tables on a local disk.

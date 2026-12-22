@@ -95,10 +95,14 @@ name. The rename changes only the name in the transaction's overlay. Ordinary
 `INSERT` and non-replicated merges commit the part under its temporary name
 first, then [rename the committed ref](/antalya/cas/architecture/replication#detach-attach-drop).
 
-A rebuild of a text index can publish temporary segments under the same part name from a separate transaction. Only
-a part with a finalized write and a top-level file may replace such a base, and only when the base holds nothing
-but `text_index_tmp/` files (`decideBaseAction`). Any other base is kept or fails the operation as a conflict, so
-projections survive.
+A rebuild of a text index can publish temporary segments under the same part name from a separate transaction. A
+part may replace such a base only when all of these hold (`decideBaseAction`):
+
+- The part has a finalized write and a top-level file.
+- The base holds only `text_index_tmp/` files.
+- The base did not change since the transaction captured it.
+
+Any other base is kept, or the operation fails as a conflict. So projections survive.
 
 When a base stays, `moveDirectory` moves its ref at once, and readers see the original files under the new name
 until `commit` publishes the edits. If the destination already has edits staged against its own base, the rename
@@ -205,7 +209,7 @@ write, whatever the number of files or projections. A crash leaves either the pa
 | Outdated-part removal | One ref drop, see [Part removal](#part-removal) |
 | `DROP PART` | The part becomes outdated and is removed as in [Part removal](#part-removal): one ref drop |
 | `DROP TABLE` / `DETACHED` / `UNFREEZE` | A namespace or prefixed-ref drop. Blobs are never deleted here — removal is pointer-unlink plus deferred `GC` |
-| `RENAME TABLE` | Between `Atomic` databases the table keeps its UUID and namespace; nothing moves. A rename that involves an `Ordinary` database changes the namespace: every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic. A failure leaves the table split across both namespaces. Keep both sides as they are and escalate: an unchanged source does not make a rerun safe, and an existing destination can block it. See [the rename split](/antalya/cas/operations/troubleshooting#rename-split) |
+| `RENAME TABLE` | Between `Atomic` databases the table keeps its UUID and namespace; nothing moves. A rename that involves an `Ordinary` database changes the namespace: every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic. A failure can leave the table split across both namespaces. Keep both sides as they are and escalate: an unchanged source does not make a rerun safe, and an existing destination can block it. See [the rename split](/antalya/cas/operations/troubleshooting#rename-split) |
 | `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
 
 `FREEZE` is the one operation that materializes real bytes into a genuinely separate shadow
@@ -219,11 +223,12 @@ outcomes apart. What each phrase means for the rows, and whether to retry, is on
 [failed insert](/antalya/cas/operations/health#failed-insert). A message with none of the known phrases may have
 committed.
 
-- **A `promote` with an unknown outcome throws.** It may have committed. A second publication, such as the byte
-  fetch after a relink, could publish the part twice (`PartWriteTxn::commitState`).
-- **A blocked write was never attempted.** Its message carries the phrase of the earlier unresolved transaction, and
-  that phrase decides.
-- **Several parts commit one at a time.** Earlier parts stay committed.
+- **After a `promote` with an unknown outcome, never publish the part again.** The `promote` may have committed. A byte
+  fetch after a relink could then publish the part twice, so the fetch throws (`PartWriteTxn::commitState`).
+- **`this write was not attempted` decides.** The blocked write did not run. The other phrase in its message belongs to
+  the earlier unresolved transaction.
+- **An `INSERT` that writes several parts commits them one at a time.** If a later part fails, the earlier parts stay
+  committed.
 
 After `is durable but was not acknowledged` or `outcome is unknown` the part is rolled back in memory. An ordinary
 `INSERT` promotes the part under a temporary name, then renames it. Startup does not load a ref that exists only
@@ -235,8 +240,9 @@ under the temporary name. If the rename landed and the ref survives until a rest
   detaches it as `ignored_<part>`. The block id never reached Keeper, so a retry is not deduplicated against it.
 
 `MergeTree` with `non_replicated_deduplication_window` above `0` records the block id after the temporary part is
-committed and before the rename. The id stays when the rename or a later step fails, so a retry of the same block is
-skipped as a duplicate. A query that the client abandons shows code 236 (`ABORTED`) in `system.query_log`, not 210.
+committed and before the rename. The id stays when the rename or a later step fails. A retry of the same block is
+skipped as a duplicate while the id is in the deduplication window. A query that the client abandons shows code 236
+(`ABORTED`) in `system.query_log`, not 210.
 
 ## Cancellation {#cancellation}
 

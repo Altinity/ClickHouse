@@ -51,7 +51,7 @@ The phrase, not the code, says whether the rows of a failed write can still appe
 
 | Message contains | Code | Meaning |
 |---|---|---|
-| `this write was not attempted`, `the part is never published` | usually `NETWORK_ERROR` | This write did not commit, also when the message has a phrase of the next row: that phrase is about an earlier write |
+| `this write was not attempted`, `the part is never published` | usually `NETWORK_ERROR` | This write did not commit, also when the message has a phrase of the next row |
 | `is durable but was not acknowledged`, `outcome is unknown` | usually `NETWORK_ERROR` | **The commit can have landed.** Do not retry before you read [failed insert](/antalya/cas/operations/health#failed-insert) |
 | `this item was not attempted and can be retried`, `nothing was appended`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `CAS store is shutting down`, `the operation is no longer admitted` | usually `NETWORK_ERROR` | A commit step failed or was refused |
 | `nothing is durable, so a retry cannot duplicate this transaction`, `CLOSED by a successor's tombstone` | `INVALID_STATE` or `NETWORK_ERROR` | The same |

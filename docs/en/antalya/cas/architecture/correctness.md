@@ -39,7 +39,7 @@ One row is one model.
 | A writer that adopts a body never sees it deleted. It adopts only when the deletion intent is missing, read after its precommit edge was durable. GC creates the intent before the body delete, and removes it only after the body is gone and a later complete cut still shows no reference | Deleting an intent because the body is absent, without a cut that sees the writer in flight, loses a blob |
 | The rules of the row above, over a cut that may miss edges journalled after the previous adoption, and over rounds whose destruction is suppressed | Running the body delete or the intent delete in a suppressed round loses a blob |
 | The offline `cas-migrate-pool` steps: every crash point, a rerun, and the requests of older members that land after they stopped | Reordering the steps is red: raising the reader floor before the intents exist, or removing the markers before the floor is raised |
-| A committed manifest never references an absent blob | `WriteBlob → AdoptBlob → BuildDie → GcDelete → Commit` without a presence re-check publishes a manifest over a deleted blob |
+| A committed manifest never references an absent blob | `WriteBlob → AdoptBlob → BuildDie → GcDelete → Commit` publishes a manifest over a deleted blob. The model stops it with a presence re-check at commit. The code sends no such request: the precommit edge is durable before a blob is adopted, and `promote` fails if that precommit is gone |
 | A leader is not stolen from while it is alive in a round | Without the advisory heartbeat, a frozen `seq` during a round looks like a dead leader, and a second leader steals from the live one |
 | Reclaim exclusivity for an expired mount | Trusting the wall-clock time in a foreign mount body, instead of a stable token observed on the reclaimer's monotonic clock, breaks exclusivity |
 | No loss across a GC lease handoff | A fold cursor trimmed from memory instead of the durable snapshot skips a live edge across a handoff, and the live blob is deleted |
@@ -70,7 +70,7 @@ A model's proven shape becomes the thing a soak scenario stresses. A scenario wh
 
 ## Limits of the proofs {#what-this-buys}
 
-A model proves properties of its abstraction. It does not prove the `C++` is bug-free, and the `C++` can change after the model was checked. Two models have phases that the current round does not have: the first row of the table, and the row of the part-manifest fold and the orphan sweep. The corpus is audited against the code from time to time. A model whose guarantee the code does not need is deleted.
+A model proves properties of its abstraction. It does not prove the `C++` is bug-free, and the `C++` can change after the model was checked. Three rows describe a model that differs from the current code. First row: the journal and the fences are an abstraction. Absent blob: the presence re-check. Part-manifest fold and orphan sweep: the separate fence and recheck phases. The corpus is audited against the code from time to time. A model whose guarantee the code does not need is deleted.
 
 ## Test coverage {#test-coverage}
 

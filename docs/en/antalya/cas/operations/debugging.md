@@ -215,9 +215,10 @@ A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Search the
 
 **What you see:** `GC` rounds fail with `CORRUPTED_DATA` and `GC bookkeeping is corrupt`, or with `CAS GC pre-fold drain: adopted parent seal ... is missing`. `GC` found an error in its own records and frees no space. Stored data is not affected.
 
-1. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that. What each message means: [bookkeeping refusals](/antalya/cas/architecture/garbage-collection#bookkeeping-refusals).
-2. If the message says that a fold seal is missing (`the adopted fold seal ... is missing`, `adopted parent seal ... is missing`), a rebuild fails too, with `this pool must be recreated`. The same holds for a seal that does not decode. Keep `GC` stopped and file a bug.
-3. Otherwise run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease. It writes new records.
+1. If the code is `ABORTED` and the message says `gc/state moved during the round`, stop here: another leader took over. The next round retries.
+2. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that. What each message means: [bookkeeping refusals](/antalya/cas/architecture/garbage-collection#bookkeeping-refusals).
+3. If the message says that a fold seal is missing (`the adopted fold seal ... is missing`, `adopted parent seal ... is missing`), a rebuild fails too, with `this pool must be recreated`. The same holds for a seal that does not decode. [Stop `GC` on every server](#hold-gc) and file a bug.
+4. Otherwise run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease. It writes new records.
 
 ## `Creating` rows in the catalog {#creating-catalog-rows}
 
@@ -228,7 +229,7 @@ The first write to a new table, or a `FREEZE`, adds a `Creating` row to the cata
 | Creator's mount lease | Do |
 |---|---|
 | `terminal` | Nothing. The next round of the `GC` leader cancels the row |
-| `live` | If the disk of the creator is read-only, or its `GC` is disabled or stopped: restart the creator. If the creator is gone for good: [remove the member](/antalya/cas/operations/servers#remove-dead). Otherwise nothing: the row is cancelled later |
+| `live` | Usually nothing. The creator cancels the row, or `GC` fences a creator that is gone and then cancels it. If you stopped `GC` on the creator: run `SYSTEM CAS GC START` there when the investigation is over. If its `GC` is disabled in the config: restart the creator |
 | `absent` | Nothing. The row stays |
 | `undecodable` | Decode the object: `cas-inspect '<pool prefix>/gc/server-roots/<server id>/mount'` |
 

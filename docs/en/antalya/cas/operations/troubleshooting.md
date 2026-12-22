@@ -200,7 +200,7 @@ Background merges and running mutations retry by themselves. Their failures need
 
 ## Mount renewal and remount: match the rows {#mount-renewal-remount-flow}
 
-Run this on the server that has the trouble:
+Run this on the server that has the trouble. For an older incident, change the interval:
 
 ```sql
 SELECT event_time_microseconds, event_type, status, reason, attempts, remount_number,
@@ -212,16 +212,16 @@ ORDER BY event_time_microseconds;
 
 Match the rows from the oldest to the newest. A renewal that succeeds at the first attempt writes no row.
 
-**A `Conflict` or `Failed` renewal closes writes.** A running server then remounts by itself. A server that is starting does not start the disk. **Never delete or rewrite the mount lease object by hand.**
+**A `Conflict` or `Failed` renewal closes writes.** A running server then remounts by itself, unless the pool is gone or its server id changed owner. A server that is starting does not start the disk. **Never delete or rewrite the mount lease object by hand.**
 
 | `event_type`, `status`, `reason` | Meaning | Do |
 |---|---|---|
 | `MountLeaseRenew`, `Ok`, `AttemptRetried` or `OutcomeReadBack` | A short failure. The server kept its lease and its `writer_epoch` | Nothing. If such rows go on, check store throttling and latency |
 | No row, but `state` is `WritesPaused` | The renewal is still trying, under the same `writer_epoch` | Fix the path to the store: [bad state A](/antalya/cas/operations/health#writes-paused) |
 | `MountLeaseRenew`, `Conflict`, `SlotFenced` | `GC` fenced this server because its lease ran out | Find out why it did not renew: the store, the network, or a paused host. [Who fenced it](#who-fenced) |
-| `MountLeaseRenew`, `Conflict`, `SlotStateUncertain` or `HolderEpochNewer` | The lease moved past this renewal, or a newer writer epoch of this server holds it | Compare `writer_epoch`, `lease_renewal_number` and `lease_write_id` of the rows |
+| `MountLeaseRenew`, `Conflict`, `SlotStateUncertain` or `HolderEpochNewer` | The lease moved past this renewal, or a newer writer epoch of this server holds it | `error` names the holder: `hostname`, `pid`, `writer_epoch`. Make sure that only one server process uses this server id |
 | `MountLeaseRenew`, `Conflict`, `HolderForeign` | Another server holds the lease | [Identity errors](/antalya/cas/reference/errors#identity-and-members) |
-| `MountLeaseRenew`, `Conflict`, `ObjectAbsent` | The lease object is gone: the pool prefix was removed or renamed outside `CAS` | Never remove or rename the storage path of a live pool. To remove a server: [remove a member](/antalya/cas/operations/servers#remove) |
+| `MountLeaseRenew`, `Conflict`, `ObjectAbsent` | The lease object is gone: the pool prefix was removed or renamed outside `CAS` | **Do not restart yet.** Check `endpoint` and the pool prefix in the bucket: a start on an empty prefix creates a new, empty pool |
 | `MountLeaseRenew`, `Failed`, `LeaseDeadlineExceeded` | A renewal at start, at remount or for a member removal ran out of lease | Check store latency, and whether the host was suspended (`BOOTTIME` moved) |
 | `MountLeaseRenew`, `Failed`, `RequestDeadlineExceeded` | The request window (`cas_request_window_ms`, 120 s by default) ended first | The same |
 | `MountLeaseRenew`, `Failed`, `OutcomeUnresolved` | No attempt got a clear answer | Check store latency and errors |
@@ -229,7 +229,8 @@ Match the rows from the oldest to the newest. A renewal that succeeds at the fir
 | `MountLeaseRenew`, `Failed`, empty `reason` | The lease object does not decode, or an unclassified failure | Read `error`. [File a bug](/antalya/cas/operations/debugging#filing-a-bug) with the rows around it |
 | `MountLeaseRenew`, `Failed`, `FenceLost` | Writes were already closed: another lease loss, a remount, or `SYSTEM CAS FORGET` | Read the next `MountRemount` row |
 | `MountLeaseRenew`, `Failed`, `ServerStopping` | A shutdown stopped the renewal | Nothing |
-| `MountRemount`, `Failed` | One remount attempt failed. The server tries again from the first step, after a pause | `error` starts with the step. If the same step fails again and again, fix what it names |
+| `MountRemount`, `Failed`, `PoolIdentityLost`, or `Conflict`, `OwnerChanged` or `PoolReplaced` | The server has stopped trying | Before you restart, look up `error` in [identity errors](/antalya/cas/reference/errors#identity-and-members) |
+| `MountRemount`, `Failed`, any other `reason` | One remount attempt failed. The server tries again from the first step, after a pause | `error` starts with the step. If the same step fails again and again, fix what it names |
 | `MountRemount`, `Ok` | The disk is `Live` again, under a new `writer_epoch` | Nothing |
 | `MountFence` | This server led `GC` and fenced the member in `server_root_id` | Look at that member |
 
@@ -455,7 +456,7 @@ No tool returns the row to `Live`. The fix depends on the operation:
 
 **Do not repeat the rename, although the log line says so, and do not drop the table.** [File a bug](/antalya/cas/operations/debugging#filing-a-bug) with the log lines of the failure.
 
-The table stays attached under its old name. Some of its parts are already in the new namespace, and a read of these parts fails.
+The table stays attached under its old name. Parts that already moved to the new namespace cannot be read. A repeat can lose track of them: a rename into an `Atomic` database takes a new UUID each time.
 
 Only a rename that involves an `Ordinary` database can split a table. A rename between `Atomic` databases moves no data.
 
@@ -558,7 +559,7 @@ A stop can leave leftovers:
 - An incomplete multipart upload of a cut blob body. The server aborts it. If the abort fails, the upload stays until the bucket's lifecycle rule removes it ([abort rule](/antalya/cas/bucket-requirements#multipart-rule)).
 - A `tmp-fetch_` or `moving/` directory. A `moving/` directory is removed when the table loads again (`allow_remove_stale_moving_parts`, on by default). `ALTER TABLE ... DROP DETACHED PART` removes a leftover under `detached/` and needs `allow_drop_detached`.
 
-**A stop does not mean that no more requests are sent**, and a stopped call can take long to return. If the error of a metadata write says that its outcome is unknown, check the table before you repeat the write.
+**A stop does not mean that no more requests are sent**, and a stopped call can take long to return. A stopped metadata write can return `ABORTED` (236) with `conflict`, or `NETWORK_ERROR` (210) with `the write is unresolved`. An unresolved write may have landed: check the table before you repeat it.
 
 ## A detached part whose name has a prefix {#attach-prefixed-detached-part}
 
