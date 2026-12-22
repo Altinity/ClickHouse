@@ -11,7 +11,11 @@
 #include <Common/ProfileEvents.h>
 #include <Common/StringUtils.h>
 #include <Columns/ColumnArray.h>
+<<<<<<< HEAD
 #include <Columns/ColumnDecimal.h>
+=======
+#include <Columns/ColumnConst.h>
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
 #include <Columns/ColumnDynamic.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Processors/Formats/Impl/ArrowGeoTypes.h>
@@ -86,6 +90,7 @@ namespace ProfileEvents
     extern const Event ParquetColumnsFilterExpression;
     extern const Event ParquetReadPages;
     extern const Event ParquetPrunedPages;
+<<<<<<< HEAD
     extern const Event ParquetTopKPrunedPages;
     extern const Event ParquetColumnChunksPagesLocatedFromHeaders;
     extern const Event ParquetRowsDecodedAsDictionaryIndexes;
@@ -100,6 +105,10 @@ namespace ProfileEvents
     extern const Event ParquetTopKRowGroupsBoundedByDictionary;
     extern const Event ParquetMetadataCacheOffsetIndexHits;
     extern const Event ParquetMetadataCacheColumnIndexHits;
+=======
+    extern const Event ParquetConstantColumnChunks;
+    extern const Event ParquetFooterSecondRead;
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
 }
 
 namespace DB::Parquet
@@ -1710,6 +1719,8 @@ void Reader::prefilterAndInitRowGroups(const RowGroupSelection & row_group_selec
                 column.meta->meta_data.statistics.__isset.null_count &&
                 column.meta->meta_data.statistics.null_count == 0;
             column.need_null_map = is_nullable && !null_count_is_known_to_be_zero;
+
+            detectConstantColumn(column, primitive_columns[column_idx], row_group);
         }
     }
 
@@ -1984,6 +1995,7 @@ std::shared_ptr<const VectorWithMemoryTracking<size_t>> Reader::collectSortedMet
         {
             if (column_idx >= numColumnChunks(row_group_idx))
                 continue;
+<<<<<<< HEAD
             const auto & col = chunks[row_group_idx];
             all_offsets.push_back(col.file_offset);
             if (col.__isset.offset_index_offset)
@@ -1995,6 +2007,36 @@ std::shared_ptr<const VectorWithMemoryTracking<size_t>> Reader::collectSortedMet
             all_offsets.push_back(col.meta_data.data_page_offset);
             if (col.meta_data.__isset.bloom_filter_offset)
                 all_offsets.push_back(col.meta_data.bloom_filter_offset);
+=======
+            for (size_t column_idx = 0; column_idx < primitive_columns.size(); ++column_idx)
+            {
+                /// Same gates as the bloom-filter registration below. A dictionary-filtered chunk still
+                /// reads its bloom filter as a fallback, so it counts. A chunk that will not register
+                /// a range must not turn on a whole-file read.
+                const auto & column_info = primitive_columns[column_idx];
+                if (row_group.columns[column_idx].is_constant)
+                    continue;
+                if (!column_info.use_bloom_filter || column_info.bloom_filter_hashes.empty())
+                    continue;
+                const auto & meta = row_group.columns[column_idx].meta->meta_data;
+                const bool nullable = column_info.levels.back().def > 0;
+                const bool can_be_null = !meta.statistics.__isset.null_count || meta.statistics.null_count != 0;
+                if (nullable && can_be_null && !column_info.output_nullable)
+                    continue;
+                /// `bloom_filter_length` is optional (Parquet 2.10). An offset without it is still a
+                /// filter; the hard-way path below derives the length and registers that range.
+                const bool length_missing_or_positive = !meta.__isset.bloom_filter_length || meta.bloom_filter_length > 0;
+                if (meta.__isset.bloom_filter_offset && length_missing_or_positive)
+                    ++bloom_count;
+            }
+        }
+        if (bloom_count >= 2)
+        {
+            const size_t file_size = prefetcher.getFileSize();
+            const size_t seek = options.min_bytes_for_seek;
+            const bool whole_file = file_size <= coalesce_max && seek > 0 && bloom_count >= (file_size + seek - 1) / seek;
+            prefetcher.configureCoalescing(whole_file ? file_size : coalesce_max, whole_file, whole_file);
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
         }
     }
     std::sort(all_offsets.begin(), all_offsets.end());
@@ -2017,6 +2059,8 @@ void Reader::initializePrefetches()
         for (size_t column_idx = 0; column_idx < primitive_columns.size(); ++column_idx)
         {
             ColumnChunk & column = row_group.columns[column_idx];
+            if (column.is_constant)
+                continue; // constant column: no pages, dictionary, indexes, or bloom filter needed
 
             /// The data pages of a column served from the columns cache are not read. Its bloom filter,
             /// dictionary filter and column index are still used, as they prune row groups and pages
@@ -3848,6 +3892,8 @@ void Reader::decodeOffsetIndex(ColumnChunk & column, const PrimitiveColumnInfo &
 void Reader::determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & row_subgroup, const RowGroup & row_group, VectorWithMemoryTracking<PrefetchHandle *> & out)
 {
     chassert(row_subgroup.filter.rows_pass > 0);
+    if (column.is_constant)
+        return; // constant column: data pages are never read
     if (column.offset_index.page_locations.empty())
         return; // no offset index, can't prefetch individual pages
 
@@ -3985,6 +4031,7 @@ double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const
     return res;
 }
 
+<<<<<<< HEAD
 bool Reader::decodedSizeIsUnknown(const ColumnChunk & column, const PrimitiveColumnInfo & column_info) const
 {
     const auto & meta = column.meta->meta_data;
@@ -4027,6 +4074,121 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
 {
     ScopedZstdContext zstd_context;
 
+=======
+bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const
+{
+    if (!options.format.parquet.use_constant_column_optimization)
+        return false;
+    if (options.format.parquet.verify_checksums)
+        return false;
+    if (!column_info.decoder.allow_stats)
+        return false;
+    if (column_info.levels.back().rep != 0 || column_info.max_array_def != 0 || column_info.group_nullable)
+        return false;
+    if (column_info.idx_in_output_block >= sample_block_to_output_columns_idx.size())
+        return false;
+    const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
+    if (!output_idx.has_value() || !output_columns[output_idx.value()].is_primitive)
+        return false;
+    if (output_columns[output_idx.value()].needs_cast)
+        return false;
+    return true;
+}
+
+void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group) const
+{
+    if (!constColumnMaterializationEligible(column_info))
+        return;
+
+    const auto & meta_data = column.meta->meta_data;
+    if (!meta_data.__isset.statistics)
+        return;
+    /// Only flat 1:1 primitive columns reach here, so a valid chunk has num_values == num_rows.
+    /// Reject inconsistent metadata rather than silently materializing wrong values.
+    const int64_t rg_num_rows = row_group.meta->num_rows;
+    if (rg_num_rows <= 0 || meta_data.num_values != rg_num_rows)
+        return;
+
+    const auto & stats = meta_data.statistics;
+    if (stats.__isset.null_count && (stats.null_count < 0 || stats.null_count > rg_num_rows))
+        return;
+
+    const bool physically_nullable = column_info.levels.back().def > 0;
+
+    if (physically_nullable && stats.__isset.null_count && stats.null_count == rg_num_rows)
+    {
+        const bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
+        if (column_info.output_nullable)
+            column.constant_value = Null{};
+        else if (null_as_default)
+            column.constant_value = column_info.output_type->getDefault();
+        else
+            return;
+
+        column.is_constant = true;
+        column.is_all_null = true;
+        return;
+    }
+
+    if (physically_nullable && (!stats.__isset.null_count || stats.null_count != 0))
+        return;
+
+    /// min == max does not prove a single value for floating-point types (NaN is excluded from
+    /// statistics and +0.0 == -0.0).
+    if (WhichDataType(*column_info.decoded_type).isFloat())
+        return;
+
+    if (!stats.__isset.min_value || !stats.__isset.max_value)
+        return;
+    if ((stats.__isset.is_min_value_exact && !stats.is_min_value_exact)
+        || (stats.__isset.is_max_value_exact && !stats.is_max_value_exact))
+        return;
+    if (stats.min_value != stats.max_value)
+        return;
+
+    Field value;
+    column_info.decoder.decodeField(stats.min_value, /*is_max=*/ false, *column_info.decoded_type, *column_info.decoded_type, value);
+    if (value.isNull())
+        return;
+
+    column.is_constant = true;
+    column.constant_value = std::move(value);
+}
+
+void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
+{
+    if (column.is_constant)
+    {
+        subchunk.is_constant = true;
+        subchunk.constant_value = column.constant_value;
+        subchunk.is_all_null = column.is_all_null;
+
+        if (!column.constant_event_reported)
+        {
+            column.constant_event_reported = true;
+            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
+        }
+
+        OutputColumnState & state = row_subgroup.output.at(column_info.idx_in_output_block);
+        chassert(!state.column);
+        size_t prev_count = state.primitive_columns_remaining.fetch_sub(1);
+        chassert(prev_count > 0);
+        if (prev_count == 1)
+        {
+            const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
+            state.column = formOutputColumn(row_subgroup, output_idx.value(), row_subgroup.filter.rows_pass);
+
+            /// Reconcile the scheduler's estimated charge up to the actual materialized column
+            /// footprint (e.g. a dictionary-encoded constant String without size_statistics falls
+            /// back to 20 bytes/row in estimateColumnMemoryBytesPerRow). Grow-only (fail-closed).
+            size_t actual_bytes = state.column->allocatedBytes();
+            size_t already_charged = subchunk.column_and_offsets_memory.charged();
+            if (actual_bytes > already_charged)
+                subchunk.column_and_offsets_memory.add(actual_bytes - already_charged, &diff);
+        }
+        return;
+    }
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
     /// Allocate columns for values, null map, and array offsets.
     /// Size hints from the metadata are trusted only if their reserves stay below the allocator's size limit.
     constexpr double estimate_limit = static_cast<double>(MAX_ALLOCATION_SIZE) / 4;
@@ -5176,6 +5338,28 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
         chassert(output_info.primitive_start + 1 == output_info.primitive_end);
         size_t primitive_idx = output_info.primitive_start;
         ColumnSubchunk & subchunk = row_subgroup.columns.at(primitive_idx);
+        if (subchunk.is_constant)
+        {
+            chassert(!output_info.needs_cast);
+            /// Materialize a full column rather than returning `ColumnConst`: downstream consumers
+            /// (such as `ExtremesTransform`) assume a `ColumnConst` holds one value for the whole
+            /// query, whereas different row groups can have different chunk constants.
+            ColumnPtr result = output_info.output_type->createColumnConst(num_rows, subchunk.constant_value)->convertToFullColumnIfConst();
+
+            if (subchunk.is_all_null)
+            {
+                const bool nulls_substituted_by_default = !primitive_columns.at(primitive_idx).output_nullable;
+                if (nulls_substituted_by_default
+                    && output_info.idx_in_output_block.has_value()
+                    && *output_info.idx_in_output_block < row_subgroup.block_missing_values.getNumColumns())
+                {
+                    row_subgroup.block_missing_values.setBits(*output_info.idx_in_output_block, num_rows);
+                }
+            }
+
+            return IColumn::mutate(std::move(result));
+        }
+
         res = std::move(subchunk.column);
 
         if (output_info.idx_in_output_block.has_value() &&

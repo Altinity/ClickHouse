@@ -365,8 +365,15 @@ struct FormatSettings : FormatSettingsEnums
         size_t footer_read_size = 0;
         bool page_filter_push_down = true;
         bool use_offset_index = true;
+<<<<<<< HEAD
         /// Copied from the `apply_string_filters_during_scan` query setting.
         bool apply_string_filters = false;
+=======
+        bool use_constant_column_optimization = true;
+        double prefetch_bandwidth_hide_seconds = 0;
+        UInt64 read_alignment_bytes = 0;
+        UInt64 read_alignment_min_bytes = 1048576;
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
 
         bool enable_json_parsing = true;
         bool preserve_order = false;

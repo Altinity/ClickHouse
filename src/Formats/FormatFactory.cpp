@@ -264,7 +264,14 @@ FormatSettings getFormatSettings(const ContextPtr & context, const Settings & se
     format_settings.parquet.page_filter_push_down = settings[Setting::input_format_parquet_page_filter_push_down];
     format_settings.parquet.spatial_filter_push_down = settings[Setting::input_format_parquet_spatial_filter_push_down];
     format_settings.parquet.use_offset_index = settings[Setting::input_format_parquet_use_offset_index];
+<<<<<<< HEAD
     format_settings.parquet.apply_string_filters = settings[Setting::apply_string_filters_during_scan];
+=======
+    format_settings.parquet.use_constant_column_optimization = settings[Setting::input_format_parquet_use_constant_column_optimization];
+    format_settings.parquet.prefetch_bandwidth_hide_seconds = settings[Setting::input_format_parquet_prefetch_bandwidth_hide_seconds];
+    format_settings.parquet.read_alignment_bytes = settings[Setting::input_format_parquet_read_alignment_bytes];
+    format_settings.parquet.read_alignment_min_bytes = settings[Setting::input_format_parquet_read_alignment_min_bytes];
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
 
     format_settings.parquet.enable_json_parsing = settings[Setting::input_format_parquet_enable_json_parsing];
     format_settings.parquet.memory_low_watermark = settings[Setting::input_format_parquet_memory_low_watermark];

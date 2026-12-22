@@ -1488,8 +1488,14 @@ void ReadManager::clearRowSubgroup(RowSubgroup & row_subgroup, MemoryUsageDiff &
 {
     row_subgroup.filter.clear(&diff);
     for (ColumnSubchunk & col : row_subgroup.columns)
+    {
         col.column_and_offsets_memory.reset(&diff);
+<<<<<<< HEAD
     row_subgroup.freeStorage();
+=======
+        col.constant_value = Field{};
+    }
+>>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
 }
 
 std::string ReadManager::collectDeadlockDiagnostics()
