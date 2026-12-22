@@ -155,7 +155,7 @@ ALTER TABLE fz FREEZE WITH NAME 'f1'; -- change: table, a name not used before
 ```
 
 - **Use a new name for each `FREEZE`.** A repeated name succeeds on `CAS`. A part with the same name that holds other files at the second `FREEZE` then lists the files of both versions. Keep a list of your names.
-- **Remove a snapshot with `SYSTEM UNFREEZE`.** It needs `enable_system_unfreeze` set to `true` in the server configuration. Without it the statement fails with `SUPPORT_IS_DISABLED`.
+- **Remove a snapshot with `SYSTEM UNFREEZE`, on every server where you ran `FREEZE`.** It removes the snapshots of all tables under that name, on every writable disk of that server. It needs `enable_system_unfreeze` set to `true` in the server configuration. Without it the statement fails with `SUPPORT_IS_DISABLED`.
 
 ```sql
 SYSTEM UNFREEZE WITH NAME 'f1';

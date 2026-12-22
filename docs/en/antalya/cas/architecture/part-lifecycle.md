@@ -213,7 +213,7 @@ write, whatever the number of files or projections. A crash leaves either the pa
 | `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
 
 `FREEZE` publishes refs to the same blobs in a separate shadow namespace. That namespace is a `GC`
-reachability root until `UNFREEZE` releases its refs. It is not an independent copy.
+reachability root until `UNFREEZE` releases its refs, on every server where you ran `FREEZE`. It is not an independent copy.
 
 ## Commit outcomes {#commit-outcomes}
 

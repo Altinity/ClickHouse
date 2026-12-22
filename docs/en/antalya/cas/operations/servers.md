@@ -171,7 +171,9 @@ The statement also claims a member whose mount lease object (`mount`) is absent 
 2. Stop it cleanly (`SIGTERM`). The member becomes `Terminated`.
 3. Run `cas-drop-member` from a host with access to the bucket.
 
-The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0` also with `status=RetirementUnverified`: require `status=Ok`. If the server cannot start at all, the tool cannot remove the member: no tool fences the mount lease of a one-member pool. [File a bug](/antalya/cas/operations/debugging#filing-a-bug).
+The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0` also with `status=RetirementUnverified`: require `status=Ok`.
+
+**If the server cannot start, or its `uuid` file is lost:** read [start under a new server id](#new-id), then start a server with a new `cas_server_root_id` on the same pool. When it leads `GC`, it fences the old id. Then follow the steps for a dead server above.
 
 ### Run the removal {#run-removal}
 
@@ -272,7 +274,7 @@ Steps:
 
 1. Decide that an empty rejoin is wanted. All `CAS` data of the member is gone. Parts on its local volumes stay and load again.
 2. Start the server. A refused start names the cause: see [error messages](/antalya/cas/reference/errors#identity-and-members).
-3. The table definitions attach with no `CAS` data. A table with no other replica keeps only its parts on local volumes. A replicated table whose replica you dropped from Keeper is read only (`is_readonly = 1` in `system.replicas`). Register it again:
+3. The table definitions attach with no `CAS` data. A table with no other replica keeps only its parts on local volumes. A replicated table whose replica you dropped from Keeper is read only (`is_readonly = 1` in `system.replicas`). Register it again. **If another replica exists, `SYSTEM RESTORE REPLICA` moves all local parts of the table to `detached/`**, and the replica fetches its parts from the others. Attach a detached part only if no other replica has its rows: otherwise they are duplicated.
 
    ```sql
    SYSTEM RESTORE REPLICA events;
@@ -286,7 +288,7 @@ Steps:
       └────────┴─────────────┴────────────┘
    ```
 
-The replica fetches its parts again. Parts that are on `CAS` at the source normally relink.
+Parts that are on `CAS` at the source normally relink.
 
 ## Fix a server id that contains `/` {#id-with-slash}
 

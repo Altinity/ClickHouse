@@ -9,7 +9,7 @@ doc_type: 'guide'
 
 # Move data to and from CAS {#migration}
 
-You move `MergeTree` data between a plain disk and a `CAS` disk with a storage policy that has a volume on each. With the first volume on local disks, this is the [generally available](/antalya/cas#what-it-is-for) layout for `ReplicatedMergeTree` tables. Adding the disk changes nothing by itself: a part moves only when you move it, or when a move TTL or a free-space rule does. To convert a pool that an older release wrote, see [upgrade](/antalya/cas/operations/upgrade).
+You move `MergeTree` data between a plain disk and a `CAS` disk with a storage policy that has a volume on each. With the first volume on local disks, this is the [generally available](/antalya/cas#what-it-is-for) layout for `ReplicatedMergeTree` tables. Adding the disk moves no data: a part moves only when you move it, or when a move TTL or a free-space rule does. To convert a pool that an older release wrote, see [upgrade](/antalya/cas/operations/upgrade).
 
 | I want to | Go to |
 |---|---|
@@ -65,13 +65,13 @@ Put both disks in one storage policy, as two volumes. The example puts a `type=c
 
 Then:
 
-1. **Restart the server.** Check that `system.disks` lists the new disk.
+1. **Restart the servers one at a time.** A server whose `CAS` disk cannot open its pool does not start, and its local tables are not available either. Check that the disk is `Live` in `system.cas_disks` before you restart the next one.
 2. Keep `move_factor` at `0`. For a policy with several volumes the default is `0.1`: when a disk in a non-last volume has under 10 % free space, `MergeTree` moves parts to the next volume in the background. `0` stops only these free-space moves. TTL moves still run.
 3. Check the move TTLs of the table before you widen its policy: `SHOW CREATE TABLE events`.
 
 ## Put an existing table on the policy {#widen-policy}
 
-A new table takes the policy at creation: `SETTINGS storage_policy = 'tiered'`. For an existing table, change the setting. This is a metadata change:
+A new table takes the policy at creation: `SETTINGS storage_policy = 'tiered'`. For an existing table, change the setting. **On a replicated table, run it on every replica: the change is not replicated.**
 
 ```sql
 -- change: the table, the policy
@@ -126,6 +126,8 @@ A policy can only grow. A table cannot go back to a policy without the `CAS` vol
 ## Move by TTL {#ttl-move}
 
 A move TTL moves whole parts in the background: a part moves when all its rows are past the TTL. A part whose rows are all past it at insert goes to `CAS` at once.
+
+**On a replicated table, first [widen the policy](#widen-policy) on every replica.** The TTL is replicated. A replica without the volume cannot apply it: it fails with `No such volume`, and later `ALTER`s wait there.
 
 **`MODIFY TTL` replaces every TTL rule of the table. Run `SHOW CREATE TABLE events` first and repeat the rules you keep in the statement.**
 

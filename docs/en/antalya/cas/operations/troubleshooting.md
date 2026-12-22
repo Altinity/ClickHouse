@@ -102,12 +102,14 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 
 **A commit phrase decides first.** If the message also holds a phrase of [commit errors](#cas-commit-errors), such as `is durable but was not acknowledged` or `outcome is unknown`, that phrase decides. The refusal text then sits inside it and describes a later step, and the advice below does not apply.
 
+**The "Do" column is not for a failed `INSERT`, `ALTER`, `TRUNCATE` or `KILL MUTATION`.** For an `INSERT`, [failed insert](/antalya/cas/operations/health#failed-insert) decides. For the others, see [failed `ALTER`](#failed-alter).
+
 | Message contains | Cause | Do |
 |---|---|---|
-| `refused until the mount lease renewal is confirmed` | The lease has too little time left. A read of table refs is refused with no store request. `CASAdmissionRefusedReads` rises | A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides. Anything else: retry after the renewal |
-| `lost or re-armed its lease` | The lease was lost and the server is remounting | Wait for `Live`. A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides |
-| `gave up at the lease deadline after zero attempt(s)`, for example from `CREATE TABLE` | Writes are paused. This step sent nothing | A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides. A failed `ALTER`: see [failed `ALTER`](#failed-alter). A `CREATE TABLE`: repeat it when the disk is `Live` |
-| `was not sent: the mount lease has too little time left` | Writes are paused. The manifest upload was refused before any request. `CASRequestGaveUp`, `CASRetryLater` and `CASMountWritePauses` rise; `CASAdmissionRefusedWrites` does not | A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides. Anything else: retry when the disk is `Live` |
+| `refused until the mount lease renewal is confirmed` | The lease has too little time left. A read of table refs is refused with no store request. `CASAdmissionRefusedReads` rises | Retry after the renewal |
+| `lost or re-armed its lease` | The lease was lost and the server is remounting | Wait for `Live` |
+| `gave up at the lease deadline after zero attempt(s)`, for example from `CREATE TABLE` | Writes are paused. This step sent nothing | A `CREATE TABLE`: repeat it when the disk is `Live` |
+| `was not sent: the mount lease has too little time left` | Writes are paused. The manifest upload was refused before any request. `CASRequestGaveUp`, `CASRetryLater` and `CASMountWritePauses` rise; `CASAdmissionRefusedWrites` does not | Retry when the disk is `Live` |
 
 1. Read `state`, `state_detail` and `last_lease_renewal_error` in `system.cas_disks`. [Bad state A](/antalya/cas/operations/health#writes-paused) lists the causes.
 2. Fix the path to the store. The disk returns to `Live` by itself after a confirmed renewal.
@@ -291,7 +293,7 @@ Check in this order:
 2. **`GC` fails.** `SELECT * FROM system.cas_gc_log WHERE event_type = 'RoundFinish' ORDER BY event_time DESC LIMIT 5`. A `status` other than `Ok` or `TooFewChanges` is in [statuses](/operations/system-tables/cas_gc_log#statuses).
 3. **Outdated parts.** Merges and mutations leave source parts for `old_parts_lifetime` (8 minutes by default): [outdated parts](#outdated-parts-hold-bytes).
 4. **Dropped tables.** They wait in `Removing`: [dropped tables waiting](#dropped-tables-waiting).
-5. **A `FREEZE` snapshot** still uses blobs (`SYSTEM UNFREEZE` releases them), or **the bucket keeps deleted objects** (soft delete). See [who deletes what](/antalya/cas/bucket-layout#who-deletes).
+5. **A `FREEZE` snapshot** still uses blobs (`SYSTEM UNFREEZE` releases them: run it on every server where you ran `FREEZE`), or **the bucket keeps deleted objects** (soft delete). See [who deletes what](/antalya/cas/bucket-layout#who-deletes).
 6. **Churn.** Many inserts, merges and drops make garbage that later rounds collect.
 
 Otherwise wait for `old_parts_lifetime`, one removal batch and a few `GC` rounds. To measure, run `SYSTEM CAS FSCK` and read `blobs_listed_stored_bytes` ([the last `fsck`](/antalya/cas/operations/monitoring#pool-statistics-fsck)).

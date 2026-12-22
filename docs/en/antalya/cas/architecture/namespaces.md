@@ -152,7 +152,7 @@ Four operations remove a namespace through `CasRefLedger::dropNamespace`
 |---|---|
 | `DROP TABLE`, and every operation that reduces to it | the table's namespace |
 | a table rename that moves the data to a new namespace | the source namespace |
-| `SYSTEM UNFREEZE` | the `FREEZE` shadow namespaces under the backup name |
+| `SYSTEM UNFREEZE` | the `FREEZE` shadow namespaces of this server under the backup name. Run it on every server where you ran `FREEZE` |
 | `SYSTEM CAS DROP POOL MEMBER` | every namespace of the removed member |
 
 `dropNamespace` runs three steps:

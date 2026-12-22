@@ -157,7 +157,7 @@ The small metadata files of a `Compact` part (`data.cmrk4`, `primary.cidx`, `col
 
 ## Example: three shards, two replicas {#example}
 
-Six servers. Each shard has its own pool, and the replicas of a shard share it. The files and the table are those of [two servers](/antalya/cas/two-servers#configure). `macros.xml` differs per server, the access key in `storage.xml` per shard.
+Six servers. Each shard has its own pool, and the replicas of a shard share it. The files and the table are those of [two servers](/antalya/cas/two-servers#configure). `macros.xml` differs per server.
 
 `macros.xml` on each server. Only these two values differ:
 

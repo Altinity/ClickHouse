@@ -258,7 +258,7 @@ A refusal exits non-zero and prints no summary line.
 | Message contains | Action |
 |---|---|
 | `changed during the migration` or `moved during the migration` | A server still runs. Stop it, run the tool again |
-| `the pool is already migrated and the tool cannot undo it` | The pool is converted, but a server started meanwhile. Stop it if it runs 26.6. Run the tool again to remove the markers |
+| `the pool is already migrated and the tool cannot undo it` | The pool is converted, but a server ran meanwhile. Stop it. If it ran 26.6, or you are not sure, keep every server stopped and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). Otherwise run the tool again to remove the markers |
 | `CasProbe:` and `grant ... on '<pool>/blob-intents/'` | Grant the named [right](#rights), run the tool again |
 | `CasProbe: the store refused the create of` | Use a credential that can write; on local object storage, a disk that is not read-only. Run the tool again |
 | `mount slot of server root '<id>' cannot be decoded` | Stop the server that owns it, run the tool again |
@@ -278,9 +278,9 @@ A refusal exits non-zero and prints no summary line.
 
 If it says `Recover gc/state with the build that last ran GC on this pool`:
 
-1. On host A, install 26.6.8.20004 again.
+1. On host A, install 26.6.8.20004 again and run `sudo systemctl disable clickhouse-server`. Do not start the server.
 2. Run `clickhouse-disks --config-file READ_ONLY_CONFIG_FILE --disk DISK_NAME --query 'cas-gc-rebuild'`, with a separate configuration file: copy the `CAS` disk from the server configuration, set `<readonly>true</readonly>` on it and give it a writable `<path>` ([details](/antalya/cas/reference/tools#before-you-run)).
-3. Install this release again and repeat steps 4 to 7.
+3. Install this release again and run `sudo systemctl disable clickhouse-server`. Make a new bucket copy as in [step 4](#recovery-copy), into another empty bucket: a rollback uses this copy. **Keep the archives of the first step 4 and make no new ones: they hold the 26.6 configuration.** Then repeat steps 6 and 7.
 
 If it says `restore the pool from a consistent backup`: `cas-gc-rebuild` cannot recover this pool. Keep every server stopped, or start them with a read-only disk. **Do not start a writable 26.6 server with `GC` enabled:** its `GC` starts again from zero, without the holds that protect blobs in use. Restore a copy of the pool made while its `gc/state` was intact, and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
 
@@ -294,7 +294,7 @@ A server of this release on a 26.6 pool exits with code 31, writes nothing to th
 <Error> Application: Code: 287. DB::Exception: CAS pool meta: pool is at reader generation 1, this build needs 4; stop every server of the pool, then run `clickhouse-disks --config-file SERVER_CONFIG_FILE --disk DISK_NAME --query 'cas-migrate-pool'`. (UNKNOWN_FORMAT_VERSION)
 ```
 
-A read-only disk logs `pool is at reader generation 1, this build reads only generation 4`. The pool is unchanged. To go on, follow the [procedure](#procedure) from step 1. To go back, reinstall 26.6.8.20004 with its configuration.
+A read-only disk logs `pool is at reader generation 1, this build reads only generation 4`. The pool is unchanged. If steps 1 to 5 are done, go on with [step 6](#dry-run). Otherwise reinstall 26.6.8.20004 with its configuration: step 1 needs a running 26.6 server. To go on, then follow the [procedure](#procedure) from step 1.
 
 ## If the conversion stops {#interrupted}
 
@@ -379,16 +379,10 @@ If a check fails, keep writes stopped, [file a bug](/antalya/cas/operations/debu
 
 Skip this if you do not read the statistics columns of `system.cas_gc`. The pool stays in service.
 
-1. On the leader, after its first round with status `Ok`, repeat this until `CASPoolBlobsCondemned_cas` is `0`. No such row means no count yet: wait a round. The rebuild drops the condemned rows, so a blob still waiting for its deletion intent would stay in the bucket unused.
+1. On the leader, after its first round with status `Ok`, repeat this until `blobs_condemned_oldest_age_rounds` is `NULL` and `blobs_condemned` is a number. The rebuild drops the condemned rows, so a blob still waiting for its deletion intent would stay in the bucket unused.
 
    ```sql
-   -- The suffix _cas is the disk name.
-   SELECT metric, value FROM system.asynchronous_metrics WHERE metric LIKE 'CASPoolBlobsCondemned%';
-   ```
-
-   ```text
-   CASPoolBlobsCondemnedStoredBytes_cas	0
-   CASPoolBlobsCondemned_cas	0
+   SELECT blobs_condemned, blobs_condemned_oldest_age_rounds FROM system.cas_gc WHERE disk_name = 'cas';
    ```
 
 2. On the leader (`FORCE` because the `GC` state is readable):

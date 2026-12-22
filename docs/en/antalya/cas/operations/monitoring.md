@@ -117,7 +117,7 @@ A short list for a first pass: is data at risk, do writes stop, does garbage go 
 | Metric | Healthy | Nonzero or high means |
 |---|---|---|
 | `CASBlobReadAbsent` | `0` | A read found that a blob is missing from the store: [missing blob](/antalya/cas/operations/troubleshooting#missing-blob) |
-| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody`, `CASBlobPublishDigestMismatch`, `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed` | `0` | An integrity or safety event. `GC` deletes nothing for the blob involved, and the server log names it. Meanings: [Antalya events](/antalya/metrics-and-events#cas) |
+| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody`, `CASBlobPublishDigestMismatch`, `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed` | `0` | An integrity or safety event. `CASBlobPublishDigestMismatch`: the server refused to upload a file whose bytes changed after it was hashed; check its disk and memory. For the `CASGC...` events, `GC` deletes nothing for the blob involved. Meanings: [Antalya events](/antalya/metrics-and-events#cas) |
 | `CASDiskIsLive` (async) | `1` | `0`: the disk is not `Live`. `state` in `system.cas_disks` says why. The metric exists in every state |
 | `CASWriteAdmissionRemainingSeconds` (async) | well above `0` | Seconds of lease left before writes stop. Absent on a read-only disk or with an unknown lease clock |
 | `CASMountWritePauses` | `0`, or rare | The server paused writes. A pause that ends between two observations is not counted |

@@ -153,7 +153,7 @@ Compare the rows with the list of `cas_server_root_id` values you expect to writ
 | `Terminated` | The server stopped cleanly. Check that you expect it |
 | `Expired` | The lease ended more than half of `cas_mount_lease_ttl_ms` ago, as the reading server sees it. The server may be dead or only slow |
 | `Fenced` | The lease was durably revoked, by `GC` or by the server itself. It does not prove that the process is dead |
-| `Retired` | The server id was removed from the pool. `is_retirement_verified` = `1` means the removal is complete, `0` means it is not: [bad state C](#member-gone) |
+| `Retired` | The server id was removed from the pool. `is_retirement_verified` = `1` means the removal is complete, `0` means it is not: read the [rerun rule](/antalya/cas/operations/servers#rerun-rule) before you run the removal again |
 | `Corrupt` | The mount body, or the owner object of a stopped member, does not decode. Do not remove the member: see [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) |
 
 A dead server shows `Live`, then `Expired` or `Fenced`. `Fenced` can come first.
@@ -353,13 +353,15 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 **Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read the rules below, then the section of your table engine: [`ReplicatedMergeTree`](#failed-insert-replicated) or [`MergeTree`](#failed-insert-mergetree).
 
 - **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`, but not for an `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0` and the `INSERT` does not turn deduplication off.
-- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part; for several parts, reconcile. With deduplication, repeat the whole `INSERT` unchanged.
+- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part; for several parts, reconcile. With deduplication on `ReplicatedMergeTree`, repeat the whole `INSERT` unchanged. On `MergeTree`, follow the last column of [its table](#failed-insert-mergetree); "Retry" there means the whole `INSERT`, unchanged.
 - **Materialized views.** A verdict is about the part of the table that failed. The source table and other views of the same `INSERT` can already hold their rows: check each table.
 - **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the outcome as unknown: on `ReplicatedMergeTree` like code 319, on `MergeTree` [reconcile](#failed-insert-reconcile).
 
 ### `ReplicatedMergeTree` {#failed-insert-replicated}
 
 **Never attach `detached/ignored_<part>` or `detached/unexpected_<part>` after the `INSERT` was retried.** That duplicates its rows.
+
+**The table is about one part. For an `INSERT` of several parts, read [the rule](#failed-insert) first.**
 
 | Error | Rows of this part appear? | Do |
 |---|---|---|

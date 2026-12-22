@@ -175,5 +175,4 @@ manifest id, with the blobs untouched and adopted by evidence. Then it drops the
 names the republished manifest. An existing destination is not overwritten: identical entries are reused,
 and different entries throw.
 
-`MOVE PARTITION TO TABLE` is not a rename: it clones the parts. On plain `MergeTree` the destination commits
-first, so a failure can leave the rows in both tables.
+`MOVE PARTITION TO TABLE` is not a rename: it clones the parts. The destination commits first, so a failure can leave the rows in both tables.
