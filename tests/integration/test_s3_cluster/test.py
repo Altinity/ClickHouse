@@ -2997,3 +2997,35 @@ def test_graceful_shutdown_stop_without_drain_then_kill(started_cluster):
             _restore_swarm_node(worker)
         other.query("SYSTEM START SWARM MODE")
         query_thread.join(timeout=30)
+
+
+def test_graceful_shutdown_ignored_worker_exception_does_not_succeed_incomplete(started_cluster):
+    """An ignored worker exception must not finish a swarm read with files unread.
+
+    `throwIf(value = 0)` fails the replica that reads that file before it returns a row.
+    With `skip_unavailable_shards_mode = unavailable_or_exception_before_processing`,
+    the initiator ignores that exception. The query must fail instead of returning a
+    successful incomplete result.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    query = f"""
+        SELECT value, name
+        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
+        WHERE throwIf(value = 0, 'audit worker failure')
+        SETTINGS skip_unavailable_shards = 1,
+            skip_unavailable_shards_mode = 'unavailable_or_exception_before_processing',
+            max_threads = 3
+    """
+    error = ""
+    value = ""
+    try:
+        value = initiator.query(query, timeout=60)
+    except QueryRuntimeException as ex:
+        error = str(ex)
+    assert error, f"query succeeded with an incomplete result: {value!r}"
+    assert (
+        "Cannot read all data" in error
+        or "CANNOT_READ_ALL_DATA" in error
+        or "audit worker failure" in error
+    ), error
+    assert initiator.query("SELECT 1") == "1\n"

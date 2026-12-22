@@ -981,6 +981,26 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
 
                 reportShardSkipped();
 
+                /// A swarm read assigns files to this replica. Ignoring the exception and ending
+                /// the stream would leave that replica marked running, so the unread-file check
+                /// would never run and the query could succeed with those files unread.
+                if (extension && extension->task_iterator && extension->task_iterator->supportRerunTask() && extension->replica_info)
+                {
+                    if (replica_has_processed_data.contains(extension->replica_info->number_of_current_replica))
+                    {
+                        /// Rows from this replica may already have reached the client. Rescheduling
+                        /// would replay them, and skipping the replica can leave files unread.
+                        packet.exception->rethrow();
+                    }
+
+                    finished = true;
+                    extension->task_iterator->rescheduleTasksFromReplica(extension->replica_info->number_of_current_replica);
+                    reportReplicaDone(true);
+                    if (retry_pending)
+                        return ReadResult(ReadResult::Type::Nothing);
+                    return ReadResult(Block{});
+                }
+
                 /// The server terminated the query with this exception and will not send `EndOfStream`,
                 /// so mark the executor finished to signal end of data.
                 finished = true;
@@ -1174,6 +1194,7 @@ bool RemoteQueryExecutor::restartRetrySubquery()
             established = false;
             replica_finish_reported = false;
             got_data_from_replica = false;
+            got_exception_from_replica = false;
             replica_has_processed_data.clear();
             retry_pending = false;
             unread_file_retry_active = false;
