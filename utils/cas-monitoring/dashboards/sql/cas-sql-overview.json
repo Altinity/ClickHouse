@@ -2754,7 +2754,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or a pool with waiting drops has no leader or its leader's last round failed.",
+   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk or pool shows no statistics, its drop round is unknown, or a pool with waiting drops has no leader or its leader's last round failed.",
    "targets": [
     {
      "datasource": {
