@@ -4732,6 +4732,90 @@ TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
     checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::FinishWave);
 }
 
+TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)
+{
+    struct ErrorCase
+    {
+        std::optional<int> request_error;
+        int apply_error;
+        bool request_error_wins;
+    };
+    const ErrorCase cases[] = {
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::LIMIT_EXCEEDED, true},
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::CAS_DELETE_MARKER, true},
+        {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::CAS_DELETE_MARKER, false},
+        {std::nullopt, DB::ErrorCodes::LIMIT_EXCEEDED, false},
+    };
+    for (const auto & [request_error, apply_error, request_error_wins] : cases)
+    {
+        SCOPED_TRACE(fmt::format("request error {}, apply error {}", request_error.value_or(0), apply_error));
+        constexpr size_t chunk_size = 3;
+        bool apply_armed = false;
+        std::vector<BlobRef> apply_attempts;
+        auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.gc_io_concurrency = 1;
+        config.gc_shards = 1;
+        config.gc_bulk_delete_chunk_keys = chunk_size;
+        config.skip_access_check = true;
+        config.gc_redelete_apply_hook_for_test = [&](const BlobRef & ref)
+        {
+            if (!apply_armed)
+                return;
+            apply_attempts.push_back(ref);
+            if (apply_attempts.size() == 1)
+                throw DB::Exception(apply_error, "injected ordered apply");
+        };
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
+        gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        const auto pending = previewPendingDeletes(gc);
+        ASSERT_EQ(pending.size(), 2 * chunk_size);
+        ASSERT_TRUE(backend->takeRequests().empty());
+        OperationForTest op(*backend);
+        const auto read_state = [&] { return decodeGcState((*op).read(store->layout().gcStateKey(), Retry::once()).value().bytes); };
+        const auto before = read_state();
+
+        /// The first request must delete its keys so ordered apply runs even if the second request stops the wave.
+        size_t request_number = 0;
+        backend->on_request = [&](size_t)
+        {
+            if (++request_number == 2 && request_error)
+                throw DB::Exception(*request_error, "original delete request");
+        };
+        apply_armed = true;
+        RoundReport progress;
+        expectThrowsCodeWithMessage(request_error_wins ? request_error.value() : apply_error,
+            request_error_wins ? "original delete request" : "injected ordered apply", [&]
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+        });
+        apply_armed = false;
+        backend->on_request = {};
+
+        EXPECT_EQ(apply_attempts, std::vector<BlobRef>{pending.front().ref});
+        const size_t expected_deletes = request_error ? chunk_size : pending.size();
+        std::vector<std::vector<String>> expected_requests(2);
+        for (size_t i = 0; i < pending.size(); ++i)
+        {
+            expected_requests[i / chunk_size].push_back(pending[i].key);
+            EXPECT_EQ(objectPresent(*backend, pending[i].key), i >= expected_deletes) << pending[i].key;
+        }
+        EXPECT_EQ(backend->takeRequests(), expected_requests);
+        EXPECT_EQ(progress.bodies_deleted, expected_deletes);
+        EXPECT_EQ(progress.deleted, expected_deletes);
+        EXPECT_EQ(progress.body_delete_failed, pending.size() - expected_deletes);
+        const auto after = read_state();
+        EXPECT_EQ(after.round, before.round);
+        EXPECT_EQ(after.snap_generation, before.snap_generation);
+        EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+    }
+}
+
 /// Recording the answer that came with a delete marker fails: the round still fails with the marker.
 TEST(CASGCRedeleteConcurrency, FailureToRecordAnAnswerDoesNotHideADeleteMarker)
 {

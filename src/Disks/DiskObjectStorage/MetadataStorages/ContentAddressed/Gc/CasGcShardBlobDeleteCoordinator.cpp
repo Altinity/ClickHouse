@@ -653,8 +653,8 @@ std::exception_ptr ShardBlobDeleteCoordinator::selectWaveError(const std::vector
     return first_error;
 }
 
-ShardBlobDeleteCoordinator::WaveResult ShardBlobDeleteCoordinator::buildWaveResult(
-    const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries)
+ShardBlobDeleteCoordinator::WaveResult ShardBlobDeleteCoordinator::takeWaveResult(
+    const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&
 {
     if (test_hooks.wave_fault_hook)
         test_hooks.wave_fault_hook(Gc::BlobDeleteWaveFaultPoint::FinishWave);

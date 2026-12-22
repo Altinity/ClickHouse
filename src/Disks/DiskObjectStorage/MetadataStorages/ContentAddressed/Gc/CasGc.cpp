@@ -861,7 +861,7 @@ void Gc::redeleteBlobs(
         const uint64_t elapsed_us = wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
         addWaveStatsToRound(
             ctx, elapsed_us, coordinator.chunksAssigned(), coordinator.failedRequestCount(), jobs, coordinator.attemptStats());
-        result = coordinator.buildWaveResult(jobs, ctx.delete_chunk_job_schedule_failures, ctx.report.body_delete_failed);
+        result = std::move(coordinator).takeWaveResult(jobs, ctx.delete_chunk_job_schedule_failures, ctx.report.body_delete_failed);
     }
     catch (...)
     {

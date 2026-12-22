@@ -45,7 +45,10 @@ public:
     uint64_t chunksAssigned() const;
     size_t failedRequestCount() const;
     const ConditionalDeleteAttemptStats & attemptStats() const { return attempt_stats; }
-    WaveResult buildWaveResult(const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries);
+
+    /// Consume the outcomes once after join and statistics collection. Do not retry if this throws.
+    /// The caller can still read `rankedRequestError` while handling the exception.
+    WaveResult takeWaveResult(const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&;
 
     /// Both errors must be present. An equal priority keeps the previously selected error.
     static bool hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous);
