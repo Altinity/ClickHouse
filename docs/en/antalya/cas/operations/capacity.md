@@ -21,7 +21,7 @@ Use this page to size a pool and to find what sends requests to its bucket. Each
 | Deletion intent | One per condemned blob, until a round after the body delete | `blob-intents/` | Small |
 | Control and staging objects | A few per pool and server. Staging files exist only with `cas_staging_backend = s3` | `gc/`, `cas/ref_catalog`, `_pool_meta`, `staging/`, `roots/` | Small, except some `GC` objects that grow with the pool. A staging file or a loose file under `roots/` is as large as the file; staging can hold whole uploads |
 
-A file becomes a blob when it is column data (`.bin`), marks (`.mrk`, `.mrk2`, `.mrk3`, `.cmrk`, `.cmrk2`, `.cmrk3`), `primary.idx`, `data.packed`, or any file above 1 MiB. Other files up to 1 MiB, such as `count.txt`, `checksums.txt`, `primary.cidx` and the `data.cmrk4` marks of a `Compact` part, go inside the manifest, up to 16 MiB per manifest.
+Which files become blobs and which go inside the manifest: [which part files become blobs](/antalya/cas/bucket-layout#which-files).
 
 | Part | Blobs with default settings |
 |---|---|
@@ -81,16 +81,7 @@ Space returns in later `GC` rounds, not at the delete. A blob goes through these
 
 The earliest delete is in the round after the one that saw the blob unused. A round starts `cas_gc_interval_sec` after the previous round ends, so a long round delays the next one. With the defaults, space returns one to two minutes after the unused round plus the time of the rounds, so a few minutes when rounds are short. That figure follows from the round sequence and was not measured. A namespace that `GC` holds, or a dead mount, makes it longer.
 
-| Setting | Default | Effect |
-|---|---|---|
-| `cas_gc_enabled` | `true` | `false` on every writable server stops reclamation |
-| `cas_gc_interval_sec` | `60` | Wait between rounds |
-| `cas_gc_round_intent_create_budget` | `0` (no limit) | Caps the deletion intents one round creates |
-| `cas_gc_round_redelete_budget` | `0` (no limit) | Caps the condemned rows one round settles |
-| `cas_gc_io_concurrency` | `48` | Parallel `GC` requests |
-| `cas_gc_blob_delete_max_keys_in_flight` | `3072` | Keys in concurrent delete requests. Lower it when the store answers `SlowDown` |
-
-A changed value needs a restart. See [settings](/antalya/cas/configuration#disk-settings).
+**`cas_gc_enabled = false` on every writable server stops reclamation.** The settings that change the pace: [`GC` settings](/antalya/cas/configuration#settings-gc) and [limits and budgets](/antalya/cas/configuration#advanced-gc-pacing-settings).
 
 Where to see it: `blobs_condemned`, `blobs_condemned_oldest_age_rounds` (a value that keeps growing means the queue is stuck), `last_round_end_time` and `last_round_status` in `system.cas_gc`. See [garbage does not pile up](/antalya/cas/operations/health#check-garbage). Cases in which space never returns are in [garbage collection](/antalya/cas/how-it-works#garbage-collection).
 
@@ -155,16 +146,7 @@ A `CREATE` that waits for its turn is normal under such load. Do not create and 
 
 ## Measure on your own server {#measure}
 
-`cas_requests_total` counts attempts of `CAS` calls by object kind, request and outcome. It is not HTTP requests, and it leaves out retries inside the storage client, reads of part data and staging uploads. The limits are in [reading `cas_requests_total`](/antalya/cas/operations/monitoring#reading-cas-requests-total).
-
-Read the counters twice on a quiet pool, some minutes apart, and subtract:
-
-```sql
-SELECT labels['object'] AS object, labels['request'] AS request, labels['outcome'] AS outcome, value
-FROM system.dimensional_metrics
-WHERE metric = 'cas_requests_total' AND value > 0
-ORDER BY object, request, outcome
-```
+Read `cas_requests_total` twice on a quiet pool, some minutes apart, and subtract. The query, and what the counter leaves out: [requests by object, request and outcome](/antalya/metrics-and-events#cas-requests-total).
 
 On an idle pool, the rows that grow are `server_root` with `compare_and_swap` (lease renewals) and the `gc_state` and `ref` rows (`GC`). For one `INSERT`, use the per-query events described in [requests of one query](/antalya/metrics-and-events#cas-requests-of-one-query). The events that say what work cost requests:
 
@@ -180,7 +162,7 @@ On an idle pool, the rows that grow are `server_root` with `compare_and_swap` (l
 
 - **Projection memory.** Tables with projections and 100 columns or more keep the small metadata files of the parts written since the start in memory. It matters with thousands of parts. Merges release it. See [status and limits](/antalya/cas/roadmap#statements).
 - **Delayed reclamation.** Dropped data stays until later `GC` rounds, and heavy table churn makes rounds longer. See [garbage does not pile up](/antalya/cas/operations/health#check-garbage).
-- **Duplicate merge traffic.** Each replica runs each merge and sends the requests for its result. To let one replica merge and the others fetch, set `execute_merges_on_single_replica_time_threshold` (on replicated tables, above your usual merge time) or `always_fetch_merged_part`. Keep at least one replica without `always_fetch_merged_part`. Replicas can still merge, so budget for repeated merges. See [merge and mutation](/antalya/cas/how-it-works#merge).
+- **Duplicate merge traffic.** Each replica runs each merge and sends the requests for its result. To let one replica merge and the others fetch: [merges on replicas](/antalya/cas/deployment#merges).
 - **Cold start.** A table with a long ref log opens slowly. `SELECT` from `system.remote_data_paths` can run for minutes on a large pool.
 
 ## Next {#next}

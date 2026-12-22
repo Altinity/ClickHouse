@@ -69,7 +69,7 @@ SELECT disk_name, state, state_detail, is_read_only, write_admission_remaining_m
 
 A server that should write is healthy when `state` is `Live` with an empty `state_detail`, `is_read_only` is `0`, and `write_admission_remaining_milliseconds` is above `0`. The last one drops between renewals and jumps back after each. A read-only disk can be `Live` and still refuse writes.
 
-With default settings on S3, writes stop 24 s after the start of the last successful renewal: see [lease timing](/antalya/cas/configuration#mount-lease-costs). Not healthy: [bad state A](#writes-paused).
+Writes stop before the lease ends, by the write reserve: see [lease timing](/antalya/cas/configuration#mount-lease-costs). Not healthy: [bad state A](#writes-paused).
 
 ### Check 2. One server leads `GC` {#check-gc-leader}
 
@@ -282,9 +282,8 @@ Then remove it with `SYSTEM CAS DROP POOL MEMBER`, as in [remove a dead server](
 
 A server that died without releasing its mount lease waits at its next start until its old mount lease object has stayed unchanged for a fixed time. The disk is created only after the wait.
 
-- **How long:** about 51 s from the process start, with default settings. With a 600 s lease: about 635 s.
+- **How long:** about 51 s from the process start, with default settings. A longer lease makes it longer: [lease timing](/antalya/cas/configuration#mount-lease-costs).
 - **During the wait** the port is closed: a client gets `Connection refused` (code 210).
-- **Why 51 s:** a 47 s window (the longer of this server's and the stored lease time, + 5 % + half the renewal period), sampled every 5 s, plus about 4 s of start. See [lease timing](/antalya/cas/configuration#mount-lease-costs).
 - **Find the lease time** of the dead server on a surviving one:
 
     ```sql
@@ -295,8 +294,6 @@ A server that died without releasing its mount lease waits at its next start unt
     ```
 
 - **A restart during the wait** starts it from zero. Wait it out.
-- **A change of the old mount lease object** (its holder renewing it) also restarts the count. At the fourth change the start stops and reports a live holder.
-- **After the start:** a new `MountClaim` row with a higher `writer_epoch` shows the claim. Its `reason` is `HolderShutDown` after a clean shutdown, and `HolderObservedDead` or `HolderFenced` after a hard kill. After a hard kill an extra row `Ok` / `SlotOwnedBySelf` follows `HolderObservedDead`.
 - Code 210 after the server has started is not the restart wait. Read the full message and `state` in `system.cas_disks`: [bad state A](#writes-paused).
 - `cas_unsafe_remount_no_delay` skips the wait for a mount lease object with this server's own `server_uuid`. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
 

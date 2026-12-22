@@ -158,7 +158,7 @@ A hard-killed member stays `Live`, then usually turns `Expired`, until the `GC` 
    SELECT server_root_id, state FROM system.cas_pool_members ORDER BY server_root_id;
    ```
 
-3. Optional, to speed it up. **First check that nobody stopped `GC` on purpose** ([`GC` does not run](/antalya/cas/operations/health#gc-not-running)): a manual run bypasses a stop. Then, on the leader (`is_leader = 1` in `system.cas_gc`), run `SYSTEM CAS GC RUN 'cas'`. The run that fences must come 52 s or more after the first run that read the last renewal of the dead server. Two runs back to back do not fence.
+3. Optional, to speed it up. **First check that nobody stopped `GC` on purpose** ([`GC` does not run](/antalya/cas/operations/health#gc-not-running)): a manual run bypasses a stop. Then, on the leader (`is_leader = 1` in `system.cas_gc`), run `SYSTEM CAS GC RUN 'cas'`. With the default lease, the run that fences must come 52 s or more after the first run that read the last renewal of the dead server. Two runs back to back do not fence.
 4. [Run the removal](#run-removal).
 
 The statement also claims a member whose mount lease object (`mount`) is absent while its `owner` and `epoch` exist. Such a member has no row in `system.cas_pool_members` and looks dead. Confirm that no server runs under the id. Never delete a mount lease object to make the statement work.
@@ -269,7 +269,7 @@ A server rejoins at its next start, with the same or a new `uuid`, as an **empty
 Steps:
 
 1. Decide that an empty rejoin is wanted. All `CAS` data of the member is gone. Parts on its local volumes stay and load again.
-2. Start the server. A refused start names the cause: see [errors](#errors).
+2. Start the server. A refused start names the cause: see [error messages](/antalya/cas/reference/errors#identity-and-members).
 3. The table definitions attach with no `CAS` data. A table with no other replica keeps only its parts on local volumes. A replicated table whose replica you dropped from Keeper is read only (`is_readonly = 1` in `system.replicas`). Register it again:
 
    ```sql
@@ -292,21 +292,12 @@ A `cas_server_root_id` that contains `/`, also through a macro, stops the disk. 
 
 ## Errors {#errors}
 
-Match by the text. More rows and codes: [error messages](/antalya/cas/reference/errors#identity-and-members).
+Each message, its meaning and its fix: [server identity and members](/antalya/cas/reference/errors#identity-and-members).
 
-| Message contains | Code | When | Do |
-|---|---|---|---|
-| `pool member is alive or contended` | `ABORTED` | The statement; the lease is not terminal | Wait for `Terminated` or `Fenced`: [dead server](#remove-dead) |
-| `server_root_id '<id>' contains '/'` | `BAD_ARGUMENTS` | Start, or the statement | [Id with `/`](#id-with-slash) |
-| `is owned by a different server` | `CORRUPTED_DATA` | Start | Restore the `uuid` file: [replace the hardware](#replace-hardware). If it is lost: [new server id](#new-id) |
-| `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | Start | A restored `uuid` file does not help. [Start under a new server id](#new-id) |
-| `is retired but data of its previous life remains: catalog rows` or `: manifests` | `ABORTED` | Start after a removal | Run `SYSTEM CAS GC RUN 'cas'` on the leader, then restart. It can take several rounds |
-| `is retired but data of its previous life remains: an object under roots/<id>/ appeared after the drain` | `ABORTED` | Start after a removal | Do not delete the object by hand, although the message says so. Check that the row of the id is still `Retired` with `is_retirement_verified = 1`. Then run `SYSTEM CAS DROP POOL MEMBER` for the id again on another member: it deletes what is under `roots/<id>/`. Then restart |
-| `the decommission is not finished` | `CORRUPTED_DATA` | Start | Finish the removal under the [rerun rule](#rerun-rule), then restart |
-| `is retired and its mount slot is held` | `ABORTED` | Start | A removal still runs, or `GC` has not fenced its lease. Restart later |
-| `kept changing during 4 rejoin attempts` | `ABORTED` | Start | Another start or removal rewrote the owner. Restart |
-| `has no server uuid, so it does not rejoin it` | `CORRUPTED_DATA` | A process that is not a server start, so it has no server UUID. A server without a `uuid` file creates a new one | Start the id from a server, or use a new id |
-| `is retired but its epoch object is missing`, `... its mount object is missing` | `CORRUPTED_DATA` | Start | The id cannot rejoin. [Start under a new server id](#new-id) |
-| `was decommissioned while this process was fenced` | Log only | A process that was paused during a removal of its id | The disk is `IdentityLost` in `system.cas_disks` and writes nothing more. A restart rejoins it empty, and only if the removal finished and left no old data: [bring a removed id back](#rejoin) |
+**`is retired but data of its previous life remains: an object under roots/<id>/ appeared after the drain`.** Do not delete the object by hand, although the message says so:
+
+1. Check that the row of the id is still `Retired` with `is_retirement_verified = 1`.
+2. Run `SYSTEM CAS DROP POOL MEMBER` for the id again on another member. It deletes what is under `roots/<id>/`.
+3. Restart.
 
 Next: [health checks](/antalya/cas/operations/health). All pages: [overview](/antalya/cas).

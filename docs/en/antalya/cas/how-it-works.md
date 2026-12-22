@@ -178,7 +178,7 @@ Start the server with the same `cas_server_root_id` and the same `uuid` file as 
 ### A server that dies {#server-dies}
 
 1. Its lease stops renewing. About 60 s after its last renewal (with the defaults), `system.cas_pool_members` shows its row as `Expired`.
-2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for the lease time plus 5 % plus one renewal period (52 s with the defaults), the leader **fences** it. With 60 s rounds, this is usually one to two minutes after the server died; a long round delays it. The row then shows `Fenced`, sometimes without `Expired` before it. A fenced server can never write again under its old lease.
+2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for somewhat longer than the lease time ([lease timing](/antalya/cas/configuration#lease-cutoffs)), the leader **fences** it. With 60 s rounds, this is usually one to two minutes after the server died; a long round delays it. The row then shows `Fenced`, sometimes without `Expired` before it. A fenced server can never write again under its old lease.
 3. The other servers keep working. The dead server's refs stay, so its data stays in the pool.
 4. If the server comes back with its id and `uuid` file, it claims its mount lease again and continues.
 5. If it never comes back, remove it with `SYSTEM CAS DROP POOL MEMBER`. This drops its tables from the pool. Blobs that other servers use stay. Until then, the dead server's data keeps using space. Signs: [a server is gone](/antalya/cas/operations/health#member-gone). Procedure: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
@@ -199,13 +199,7 @@ For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [rep
 4. It deletes the blobs that were condemned in an earlier round and are still unused.
 5. It deletes manifests of removed parts, old ref log records, and tables in `Removing` state.
 
-**Why space does not return at once.** A blob is deleted at least one round after it was condemned. This gives a writer that is reusing the blob time to show it is in use. Space returns after the sum of these waits:
-
-- the delay before the part or table is removed (`old_parts_lifetime` for merges, the `Atomic` drop delay for `DROP TABLE`);
-- one round that condemns the blob;
-- at least one more round that deletes it.
-
-With the defaults, expect the 8 min (480 s) delay plus a few minutes of rounds. See [when space returns](/antalya/cas/operations/capacity#space-returns).
+**Why space does not return at once.** A blob is deleted at least one round after it was condemned. This gives a writer that is reusing the blob time to show it is in use. So space returns after the delay before the part or table is removed, plus a few rounds: [when space returns](/antalya/cas/operations/capacity#space-returns).
 
 **What "condemned" means for you.** A condemned blob is on its way out. If a new insert writes the same content, the server sees the deletion intent and uploads the blob again. It never brings a condemned blob back by copying it. `system.cas_gc` shows the deletion queue in `blobs_condemned` and `blobs_condemned_stored_bytes`. A value that only grows means the queue is stuck.
 

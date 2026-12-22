@@ -260,13 +260,17 @@ A refusal exits non-zero and prints no summary line.
 | `changed during the migration` or `moved during the migration` | A server still runs. Stop it, run the tool again |
 | `the pool is already migrated and the tool cannot undo it` | The pool is converted, but a server started meanwhile. Stop it if it runs 26.6. Run the tool again to remove the markers |
 | `CasProbe:` and `grant ... on '<pool>/blob-intents/'` | Grant the named [right](#rights), run the tool again |
-| `CasProbe: the store refused the create of` | Use a credential that can write, run the tool again |
+| `CasProbe: the store refused the create of` | Use a credential that can write; on local object storage, a disk that is not read-only. Run the tool again |
+| `mount slot of server root '<id>' cannot be decoded` | Stop the server that owns it, run the tool again |
+| `CAS pool records token dialect '<a>', this disk uses '<b>'` | The pool was converted through a disk whose store client uses another token form. Use a disk configured like that one |
+| `cas-migrate-pool must be the only command of --query` | Run the tool in a query of its own |
+| `reading the legacy marker ... at M4` | A marker needs a newer reader, or its read failed. The pool is not converted. Find out which server wrote the marker before you go on |
 | `could not be confirmed` | Run the tool again |
 | `an intent create failed` | Fix the store error the message names, run the tool again |
 | `gc/state changed under the migration` | A 26.6 `GC` still runs. Stop its server, run the tool again |
 | `GC of this build refuses`, `holds GC left` or `gc/state names the fold seal` | See [the `GC` state cannot be converted](#gc-state-refused) |
 | `leaves no room for blob intent keys` or `cannot serve as a blob identity` | Stop. The pool cannot be converted on this store. Go back to 26.6: [go back before `M6`](#back-before-m6) |
-| Anything else | See the [other refusals](/antalya/cas/reference/tools#output-migrate-pool-refusals). If that gives no action, [go back before `M6`](#back-before-m6) |
+| Anything else | [Go back before `M6`](#back-before-m6) |
 
 ### The `GC` state cannot be converted {#gc-state-refused}
 
@@ -401,7 +405,7 @@ Skip this if you do not read the statistics columns of `system.cas_gc`. The pool
    SELECT blobs_referenced FROM system.cas_gc WHERE disk_name = 'cas';
    ```
 
-See [what a rebuild does](/antalya/cas/operations/monitoring#pool-statistics-rebuild).
+See [what a rebuild changes](/antalya/cas/reference/statements#rebuild-effect).
 
 ### Temporary files of older builds {#older-publication-temporaries}
 

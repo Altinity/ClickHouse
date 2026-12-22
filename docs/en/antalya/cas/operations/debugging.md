@@ -25,7 +25,8 @@ This page answers questions about a [`CAS`](/antalya/cas/how-it-works#glossary) 
 | What happened to this part or blob? | [Part or blob history](#part-blob-history) |
 | A query failed with `CAS_OWNERSHIP_CONFLICT` | [Ownership conflict](#ownership-conflict) |
 | Space does not come back. Why does `GC` not delete? | [Why `GC` does not reclaim](#why-not-reclaiming) |
-| How much does deduplication save? Does `GC` keep up? | [Deduplication and `GC` progress](#dedup-and-gc-progress) |
+| How much does deduplication save? | [Size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup) |
+| Does `GC` keep up? | [`GC` progress](#gc-progress) |
 | What did one `GC` round do? | [One `GC` round](#gc-round-detail) |
 | Dropped tables pile up; departed members slow `GC` | [Catalog and member cost per round](#gc-catalog-member-cost) |
 | What did `GC STOP` or `GC REBUILD` do? | [After a stop or a rebuild](#gc-stop-rebuild-outcome) |
@@ -130,30 +131,20 @@ ORDER BY event_time DESC LIMIT 10;
 |---|---|---|
 | `last_success_time` is `NULL` | This server has not finished a round as [`GC` leader](/antalya/cas/how-it-works#glossary) since it started | Run the queries on the leader. `leader_server_root_id` names it when known |
 | `is_leader = 0` | This server does not lead `GC`. If no server of the pool shows `1`, the pool has no leader | Run the queries on the leader. A manual run can still take a free lease here |
-| `state = 'Stopped'` | `SYSTEM CAS GC STOP` ran here, or the scheduler stopped by itself: look for `the queued request is dropped` and `entered IdentityLost` or `Vanished` in the server log | See [`GC STOP` and `START`](/antalya/cas/reference/statements#sql-gc-stop-start) |
+| `state = 'Stopped'` | `SYSTEM CAS GC STOP` ran here, or the scheduler stopped by itself: look for `entered IdentityLost` or `Vanished` in the server log | See [`GC STOP` and `START`](/antalya/cas/reference/statements#sql-gc-stop-start) |
 | `blobs_newly_condemned` grows, `blobs_scheduled_for_deletion` stays `0` | Blobs are [condemned](/antalya/cas/how-it-works#glossary), but their [deletion intents](/antalya/cas/how-it-works#glossary) are never confirmed | Check `CASGCIntentCreatesUnconfirmed` and the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
 | `status = 'Failed'`, `error` has a store error about `blob-intents/` | The store refuses an intent create or delete | Fix the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
 | `CASGCUndecodableBlobBody` grows | A blob body `GC` cannot decode is neither condemned nor deleted. The key is in the server log and in a `BlobHeaderValidate` row of `system.cas_log` | Keep the key and [file a bug](#filing-a-bug) |
 | Server log: `destructive work SUPPRESSED ... frontier INCOMPLETE ... none walkable/provable: N Creating` | The catalog holds only `Creating` rows | See [`Creating` rows](#creating-catalog-rows) |
+| Server log: `CAS GC ref intake: namespace ... past what planning observed` | `GC` met a ref record that its planning had not seen. The round deletes nothing | Nothing for an occasional line. If the same table appears round after round, keep the lines and [file a bug](#filing-a-bug) |
 
 For one blob (condemned, spared, or never seen), use the [blob history](#part-blob-history).
 
 For developers: [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete), [a body `GC` cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body).
 
-## Deduplication and `GC` progress {#dedup-and-gc-progress}
+## `GC` progress {#gc-progress}
 
-Deduplication compares the payload bytes of all blob references with the payload bytes of the distinct blobs they name. A ratio above 1 means references share blobs. Replicas of one table count as sharing. The figures come from the last adopted fold, and are `NULL` when unknown (see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums)).
-
-```sql
-SELECT disk_name, statistics_time,
-       blobs_referenced_payload_bytes AS distinct_payload_bytes,
-       blob_references_payload_bytes AS referenced_payload_bytes,
-       blob_references_payload_bytes / nullIf(blobs_referenced_payload_bytes, 0) AS deduplication_by_bytes
-FROM system.cas_gc
-WHERE disk_name = 'cas' AND statistics_generation IS NOT NULL;
-```
-
-`GC` progress: the last rounds with their outcome, duration and deletions. Look first at a run of `Failed` rounds, or at `blob_delete_failures` above `0`.
+The last rounds with their outcome, duration and deletions. Look first at a run of `Failed` rounds, or at `blob_delete_failures` above `0`.
 
 ```sql
 SELECT event_time, trigger, status, duration_microseconds / 1000000 AS duration_seconds,
@@ -264,19 +255,7 @@ ORDER BY event_time DESC LIMIT 5;
 - `NotLeader`: another server holds the `GC` lease now. The server log says `the rebuild did not run, this server no longer holds the GC lease`. Run the command on the lease holder.
 - `Cancelled`: a stop ended the round. If the round had already sent its commit, the new baseline may be in use anyway. Neither this row nor `last_success_time` shows that.
 
-A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Look in the server log:
-
-| Server log line contains | Meaning |
-|---|---|
-| `CAS GC rebuild on disk '<disk>' queued` | The command was accepted. `joined a request already queued` means it joined an earlier request |
-| `the queued request is dropped: GC STOP` | `SYSTEM CAS GC STOP` dropped it |
-| `the queued request is dropped: the pool is being forgotten` | `SYSTEM CAS FORGET` dropped it |
-| `the queued request is dropped: teardown` | Server shutdown or disk teardown dropped it |
-| `the queued request is dropped: the pool is terminal or being forgotten` | `SYSTEM CAS FORGET`, or the pool turned terminal |
-| `the queued request is dropped: the scheduler failed to start` | `SYSTEM CAS GC START` failed |
-| `the queued request is dropped: the scheduler loop exited` | The scheduler stopped by itself |
-
-`(FORCE)` after `request` marks a forced request. Run the command again after any of these. Only a crash of the process loses a request without a line.
+A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Search the server log for `CAS GC rebuild on disk` with `is dropped:`. The text after it is the reason. Run the command again.
 
 ## `GC` refuses its bookkeeping {#gc-bookkeeping-corrupt}
 

@@ -147,7 +147,7 @@ One row. `cas-fsck` prints the same names as one line; names marked "Tool only" 
 | `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse |
 | `intents_stored_bytes` | `Nullable(UInt64)` | Stored bytes of those intents |
 | `intents_current` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: Intents whose body is the one they name |
-| `intents_replaced` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: Intents whose body is another version |
+| `intents_replaced` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: Intents whose body is another version. `GC` removes the intent once no part references the blob |
 | `intents_body_gone` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: Intents with no body: normal for a deleted blob |
 | `is_intents_verified` | `UInt8` | Tool line only. `1` when `--verify-intents` ran to its end |
 | `blobs_listed_stored_bytes` | `Nullable(UInt64)` | Stored bytes of all blob bodies found, unreferenced ones included |
@@ -160,11 +160,11 @@ One row. `cas-fsck` prints the same names as one line; names marked "Tool only" 
 | `blobs_unreferenced_scheduled_for_deletion` | `Nullable(UInt64)` | Unreferenced blobs already [condemned](/antalya/cas/how-it-works#glossary) |
 | `blobs_pending_intent_absent` | `Nullable(UInt64)` | Tool line only. `pending` rows without an intent whose body is gone or replaced. Not a finding |
 | `blobs_pending_token_rejected` | `Nullable(UInt64)` | Tool line only. `pending` rows that can have no intent key. `GC` never deletes such a body. Not a finding |
-| `blobs_standing_present` | `Nullable(UInt64)` | Tool line only. `standing` rows whose body is back. Not a finding |
+| `blobs_standing_present` | `Nullable(UInt64)` | Tool line only. `standing` rows whose body is back. Not a finding unless it persists |
 | `blobs_awaiting_fold` | `Nullable(UInt64)` | Unreferenced blobs whose last drop `GC` has not folded yet |
 | `blobs_unaccounted` | `Nullable(UInt64)` | Blobs outside the `GC` view |
 | `manifests_unreferenced` | `Nullable(UInt64)` | Manifests no committed ref owns: builds that never committed, or still in flight |
-| `legacy_markers` | `Nullable(UInt64)` | `.meta` markers left from an older pool format. Nothing reads them |
+| `legacy_markers` | `Nullable(UInt64)` | `.meta` markers left from an older pool format. Nothing reads them. [`cas-fsck --fix legacy-markers`](/antalya/cas/reference/tools#cas-fsck) removes them |
 | `legacy_markers_deleted` | `Nullable(UInt64)` | Tool line only. Markers `--fix legacy-markers` deleted |
 | `legacy_markers_changed` | `Nullable(UInt64)` | Tool line only. Markers that changed before their delete and were left |
 | `namespace_objects_pending_cleanup` | `Nullable(UInt64)` | Objects of dropped tables whose catalog row is gone, not deleted yet. Not a finding |
@@ -199,17 +199,7 @@ Findings among the intent classes, and what to do:
 | `checks_failed` | A read of an intent, its body, the `GC` state or a creator's lease object failed | A denied `GET` or `HEAD` lands here. Fix the store or the rights and run again. A denied `LIST` of `blob-intents/` fails the whole scan |
 | `blobs_pending_without_intent` | A `pending` row, intent absent, body present | See [hard findings](#fsck-hard-findings). Report it with `--detail` |
 
-Not findings, no action. Their meaning is in the [column table](#output-fsck).
-
-| Column | Note |
-|---|---|
-| `intents_listed`, `intents_current` | Counts only |
-| `intents_replaced` | `GC` removes the intent once no part references the blob |
-| `intents_body_gone` | Normal after a delete |
-| `blobs_pending_intent_absent` | Counts only |
-| `blobs_pending_token_rejected` | `GC` never deletes such a body |
-| `blobs_standing_present` | Investigate only if it persists |
-| `legacy_markers` | [`cas-fsck --fix legacy-markers`](/antalya/cas/reference/tools#cas-fsck) removes them |
+The other intent columns are not findings: see the [column table](#output-fsck).
 
 For developers: [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete).
 
@@ -332,7 +322,7 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 
 - It deletes no blob and no manifest, and condemns nothing. It can erase the catalog rows of finished table removals, like every round.
 - It drops every condemned row. Pending deletions of the pool start over. Deletion intents stay.
-- It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`.
+- It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`. They stay until a part uses them again and drops them.
 - Parts removed after a table's last regular round can stay as `manifests_unreferenced` and `blobs_unaccounted` for tables it counts at the end of their ref log. The server log names each such table: ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the reason.
 - It does not free a blob counted in `blobs_with_stale_references`. The bytes stay.
 - After it commits, rounds work again, on any server that opens the pool.

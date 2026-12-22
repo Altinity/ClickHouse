@@ -166,9 +166,7 @@ ORDER BY value DESC;
 | `conflict` | `compare_and_swap`, `delete` | Yes at a low rate. A rising rate means contention |
 | `error` | all | Not as a steady rate. It counts every attempt that threw, including attempts a later retry completed |
 
-What it does not count: reads of part data, staging uploads, capability checks and sentinel reads, and retries inside the storage client. `S3ReadRequestsCount` and `S3WriteRequestsCount` count HTTP calls including SDK retries, so the two families differ. Neither equals the provider's billed requests: use the provider's usage report for cost. A conditional batch delete of blobs counts as one `delete_batch` request.
-
-`S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer that a CAS request declares as expected (a missing key, a failed own condition). A missing bucket normally counts; a `HEAD` that expects a missing key excludes every `404`, because its answer has no body that tells a missing bucket from a missing key. The exact list is on [Antalya events](/antalya/metrics-and-events#cas-requests-total).
+What it does not count, and why the `S3*` counters differ: [limits](/antalya/metrics-and-events#cas-requests-total).
 
 **The first burst.** A cell appears at its first count, so a pool with no error has no `error` cell, and the first burst creates it at its final value. `rate` and `increase` miss it. Some rules count a missing cell as `0` to catch it: see the section "First burst" of `utils/cas-monitoring/README.md`.
 
@@ -197,16 +195,7 @@ SETTINGS system_events_show_zero_values = 1;
 
 The two rule files in `utils/cas-monitoring/alerts/` hold the rules below. Each rule has a `runbook_url` to the section named in "First action". `Both` means both files. The operator file groups pool rules by `namespace` and `chi`.
 
-**Edit the rules before you load them.** Unedited rules stay silent (a wrong disk name) or fire wrongly (a wrong pool size). The values are listed at the top of each file:
-
-1. The disk suffix `_cas` of every per-disk metric: your disk name.
-2. The pool size `3` in `CasPoolMemberMissing`: the number of writable servers in the pool.
-3. The blob header `256` in `CasGarbageShareHigh`: the `blob_header_len` of the pool.
-4. The dropped-table threshold `50` in `CasNamespaceBacklogGrowing`: set it for the drop rate of your pool.
-5. The job name `clickhouse` in `CasServerDown`: your scrape job.
-6. The `runbook_url` paths: your docs URL. Drop `docs/en` and `.md`, put your docs site root in front, keep the anchor: `docs/en/antalya/cas/operations/health.md#writes-paused` becomes `https://<docs-site>/antalya/cas/operations/health#writes-paused`.
-
-Then load them as the section "Load the rules" of `utils/cas-monitoring/README.md` says.
+**Edit the rules before you load them:** disk name, pool size, blob header, backlog threshold, scrape job, docs URL, and the scope to one pool. An unedited rule stays silent or fires wrongly. The rules also need a scrape every 15 s. The list and the load steps are in `utils/cas-monitoring/README.md`, sections "Alert rules" and "Load the rules".
 
 **First step of an incident: list the alerts of the last hours, not only of this moment.** An alert that fired and ended is not in `/api/v1/alerts`, and it is often the one that names the cause. In Prometheus:
 
@@ -215,15 +204,6 @@ max_over_time(ALERTS{alertname=~"Cas.*", alertstate="firing"}[3h])
 ```
 
 With `alertstate="pending"` the same query also shows conditions that did not last long enough to fire: an early sign.
-
-Scope and timing:
-
-- **Scrape and evaluate every 15 s.** The rule groups set `interval: 15s`, which overrides the global `evaluation_interval`. With a 60 s scrape an `increase(...[1m])` window holds one sample, so `CasConnectFailures` cannot fire. With a slower scrape one failed sample can fire `CasWritesPaused` and `CasServerDown`.
-- **Scope the pool rules to one pool.** Metric names do not name the pool, so one healthy pool can hide a stalled one. If several pools share one Prometheus, load one copy of these rules per pool. Built-in file: add a label that selects the pool, for example `job="cas-pool-a"`, to every selector. Operator file: `namespace` and `chi` name an installation, not a pool. With one pool per shard, add a `hostname` matcher for the servers of the pool.
-- **Several CAS disks:** copy and rename only the rules whose metric name ends in the disk name, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Other rules on profile events, on `cas_requests_total` or on `up` are per server: keep one copy.
-- **Thresholds assume** `cas_gc_interval_sec` 60 and `cas_mount_lease_ttl_ms` 40000.
-- **Silent when scrapes are lost.** Rules that describe the servers that report stay silent if every scrape is lost. Alert on `up` first: `CasServerDown` does it.
-- In `/api/v1/alerts`, `activeAt` is when the condition began. The alert fires `for` later.
 
 ### Writes and members {#writes-paused-alert}
 
@@ -347,24 +327,8 @@ A figure that is not known has no metric and is `NULL` in `system.cas_gc`. It is
 
 ### Counts of the pool {#pool-statistics-counts}
 
-All figures describe the last adopted fold and are absent when the server shows no statistics. The eight figures of the byte sums are running sums stored in the fold seal: they survive a restart and a change of leader, and a new pool starts them at `0`.
+Meaning of each figure: [columns](/operations/system-tables/cas_gc#pool-statistics), [metrics](/antalya/metrics-and-events#cas-async-metrics).
 
-| Metrics | Count |
-|---|---|
-| `CASPoolNamespacesLive`, `...Creating`, `...Removing` | Namespaces in the catalog by state |
-| `CASPoolNamespacesStuckRemoving` | Namespaces `Removing` for at least 10 `GC` rounds without cleanup evidence. 10 is built in, not a setting |
-| `CASPoolNamespacesRemovingOldestAgeRounds` | Rounds since the oldest `Removing` namespace was dropped. Absent when none is `Removing` or its drop round is unknown. See [dropped tables waiting](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) |
-| `CASPoolNamespacesHeld` | Namespaces whose ref log the fold did not read to its end |
-| `CASPoolServerRootsLive`, `CASPoolServerRootsFenced` | Mount leases `GC` counts as live and as fenced. A dead member counts as live until `GC` has observed it long enough |
-| `CASPoolRefLogObjects` | Ref log objects listed and not yet deleted |
-| `CASPoolBlobsCondemned`, `CASPoolBlobsCondemnedStoredBytes` | Blobs in the deletion pipeline (candidates, pending, standing rows) and their stored bytes, header included. Standing rows add no bytes: their body is gone |
-| `CASPoolBlobsCondemnedOldestAgeRounds` | Rounds since the oldest candidate (no confirmed deletion intent) was condemned. Growing means the queue is stuck. Absent with no candidate |
-| Blob sums: `CASPoolBlobsReferenced`, `CASPoolBlobReferences`, `CASPoolBlobsReferencedPayloadBytes`, `CASPoolBlobReferencesPayloadBytes` | Blobs with a surviving reference (once each), references (a blob listed twice counts twice), and payload bytes of both. Header excluded |
-| Manifest sums: `CASPoolManifestsOwned`, `CASPoolManifestsOwnedStoredBytes`, `CASPoolInlineFiles`, `CASPoolInlinePayloadBytes` | Manifests of committed or unfinished parts and their stored size, and the files stored inline in them |
-| `CASPoolStatisticsGeneration`, `CASPoolStatisticsAgeSeconds` | `GC` generation of the fold, and seconds since the leader wrote the statistics |
-
-- Deduplication by count is `CASPoolBlobReferences / CASPoolBlobsReferenced`. By bytes it is `CASPoolBlobReferencesPayloadBytes / CASPoolBlobsReferencedPayloadBytes`.
-- Stored bytes of the referenced blobs: `CASPoolBlobsReferencedPayloadBytes + CASPoolBlobsReferenced * blob_header_len`. `blob_header_len` is a pool constant, 256 bytes unless the pool was created with another value. The sum counts a referenced blob whose body is missing: `SYSTEM CAS FSCK` measures the bucket.
 - Disks that mount one pool show the same figures. Do not add them across disks.
 - The manifest sums can read low by one part's share when the manifest of an unfinished part was lost after it was written, reappeared, and its removal was then folded. The blob sums stay right. A rebuild corrects it.
 
@@ -393,27 +357,17 @@ CAS GC: the blob sums of the pool are unknown from generation 41 on, cause `size
 
 When the group is known again, it logs `CAS GC: the blob sums of the pool are known again from generation 42 on`.
 
-| Cause | Group | What happened |
-|---|---|---|
-| `parent_seal_without_sums` | Either | The seal the fold continued from has no value (an older server wrote it). Expect it from the first fold after an upgrade |
-| `size_doubt` | Blob | No size, or two sizes, for a blob whose references changed, or an overflow. The two byte sums are `NULL`, the counts stay known |
-| `matched_retirement` | Manifest | The orphan manifest sweep deleted a manifest the fold still counted. `retirements_matched` in the `ReduceBlobReferences` row is above `0` |
-| `seal_over_cap` | Both | The seal exceeded the 256 MiB limit of a fold seal, so it was written without figures |
-| `step_failed` | Either | A statistics step threw. The earlier WARNING `CAS GC pool statistics: ... failed, the statistics of this fold are unknown` has the exception |
-| `arithmetic` | Either | A figure overflowed, fell below `0` or broke an invariant (referenced blobs above references, or distinct payload bytes above reference payload bytes). Both figures of the pair are `NULL` |
+The cause is in the WARNING. The fix below is the same for each. All causes: [pool statistics](/antalya/cas/architecture/garbage-collection#pool-statistics).
 
-**Before a planned rebuild, let regular rounds run until, on the leader, `blobs_condemned_oldest_age_rounds` is `NULL` and `blobs_condemned` is a number.** If both are `NULL`, the server has no statistics: wait. A rebuild drops the rows of condemned candidates, and their bodies stay in the bucket as garbage ([what a rebuild does](#pool-statistics-rebuild)).
+- `parent_seal_without_sums`: expect it from the first fold after an upgrade.
+- `size_doubt`: only the two byte sums are `NULL`. The counts stay known.
+- `step_failed`: the earlier WARNING `CAS GC pool statistics: ... failed` has the exception.
+
+**Before a planned rebuild, let regular rounds run until, on the leader, `blobs_condemned_oldest_age_rounds` is `NULL` and `blobs_condemned` is a number.** If both are `NULL`, the server has no statistics: wait. A rebuild drops the rows of condemned candidates, and their bodies stay in the bucket as garbage: [what it changes](/antalya/cas/reference/statements#rebuild-effect).
 
 **What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It recounts all eight sums in the next round. After the `RoundFinish` row with `trigger = 'Rebuild'` in `system.cas_gc_log`, check that they are not `NULL`: with `seal_over_cap` the new seal drops them again, and a failed statistics step leaves them unknown. A sum stays unknown across later folds until a rebuild.
 
-#### What a rebuild does {#pool-statistics-rebuild}
-
-The rebuild runs as the next `GC` round with `trigger = 'Rebuild'`: [`SYSTEM CAS GC REBUILD`](/antalya/cas/reference/statements#sql-gc-rebuild).
-
-- It recounts the eight sums from the committed and unfinished parts and writes them into its seal. The next regular round continues from them. No regular round runs until it ends.
-- It condemns and deletes nothing. It drops every condemned row, and the orphan manifest sweep and the intent sweep start again.
-- A `candidate` (a condemned blob without a deletion intent) loses its row. Its body stays until a later part references the blob and its references drop to zero again. Candidates exist when `cas_gc_round_intent_create_budget` caps the creates or an intent create did not confirm.
-- The rebuild compares each known sum with the adopted seal and logs one WARNING per figure that differs: the running sum had drifted, and the rebuild corrected it. This holds on an equal cut: the same ref logs live, each ending at the same last folded reference. Report a drift larger than one part's share, with both values and the log lines.
+The rebuild logs one WARNING per known sum that differs from its new count: the running sum had drifted, and the rebuild corrected it. This holds on an equal cut: the same ref logs live, each ending at the same last folded reference. Report a drift larger than one part's share, with both values and the log lines.
 
 ### Round duration, wedged namespaces and `FSCK` {#pool-statistics-wedged}
 
@@ -424,7 +378,7 @@ The rebuild runs as the next `GC` round with `trigger = 'Rebuild'`: [`SYSTEM CAS
 
 `SYSTEM CAS FSCK` only reads. You can run it while `GC` rounds fail or the store refuses deletes, and it then shows how many blob bytes are in the bucket now.
 
-The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. They are absent until it runs one, lost at a restart, and never shown by other servers. A scan that fails with an exception keeps the previous numbers and raises `CASFsckRunsFailed`. A scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. Each metric is `CASFsck` plus a field of the result in PascalCase, with `gc` written `GC`: `CASFsckAgeSeconds`, `CASFsckStatus` (`Ok` = 1, `Failed` = 5), `CASFsckIsPartial`, the hard findings `CASFsckBlobsMissing`, `CASFsckManifestsMissingOrMismatched`, `CASFsckNamespacesChainBroken` and `CASFsckGCRunsCorrupted`, and `CASFsckBlobsUnaccounted`, `CASFsckBlobsUnreferenced`, `CASFsckBlobsListedStoredBytes`. The fields are in [`SYSTEM CAS FSCK` output](/antalya/cas/reference/statements#output-fsck).
+The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. They are absent until it runs one, lost at a restart, and never shown by other servers. A scan that fails with an exception keeps the previous numbers and raises `CASFsckRunsFailed`. A scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. A field the scan did not measure has no metric. Each metric is `CASFsck` plus a field of the result in PascalCase, with `gc` written `GC`: `CASFsckAgeSeconds`, `CASFsckStatus` (`Ok` = 1, `Failed` = 5), `CASFsckIsPartial`, the hard findings `CASFsckBlobsMissing`, `CASFsckManifestsMissingOrMismatched`, `CASFsckNamespacesChainBroken` and `CASFsckGCRunsCorrupted`, and `CASFsckBlobsUnaccounted`, `CASFsckBlobsUnreferenced`, `CASFsckBlobsListedStoredBytes`. The fields are in [`SYSTEM CAS FSCK` output](/antalya/cas/reference/statements#output-fsck).
 
 ### Size, garbage and deduplication {#size-garbage-dedup}
 
@@ -469,13 +423,7 @@ GROUP BY disk_name, status
 ORDER BY disk_name, rounds DESC;
 ```
 
-| Status | Meaning |
-|---|---|
-| `Ok` | A round with work, done |
-| `TooFewChanges` | Too few changed namespaces to fold and no deletion due: a cheap round |
-| `NotLeader` | Normal on followers |
-| `Cancelled` | Normal while `GC` stops |
-| `Failed` | Investigate repeated rows on the leader: the `error` column says why. A transient code that repeats still needs attention: the underlying condition has not gone away. See [statuses](/operations/system-tables/cas_gc_log#statuses) |
+Meaning of each status: [statuses](/operations/system-tables/cas_gc_log#statuses).
 
 - Page on no successful round across the pool for longer than your limit. Use repeated `Failed` rows for diagnosis, and do not alert on one `error_code`.
 - `anomalies` in the `RoundFinish` row counts fold clamps that were surfaced and survived. A value that persists across rounds is worth a look.
@@ -483,17 +431,7 @@ ORDER BY disk_name, rounds DESC;
 - A round that deletes nothing although rows are `pending` or `standing` is carrying them (the next fold decides), or has `is_deletion_suppressed = 1`. If its parent check failed, the `ReduceBlobReferences` row has `is_parent_unconfirmed = 1`, the log has a WARNING with that name, and `CASGCFoldsSuppressed` counts the pass.
 - `blobs_pending_delete` of the `RoundFinish` row is the backlog of blobs waiting for deletion. A value that grows means `GC` does not keep up. An equal value over many rounds can hide turnover: compare `blob_deletes_answered`, `blob_delete_failures`, `is_deletion_suppressed` and `namespaces_held` of the same rounds.
 
-Which phase dominates round duration or the `LIST` budget:
-
-```sql
-SELECT phase, count() AS rows,
-       quantile(0.99)(duration_microseconds) AS p99_microseconds,
-       sum(ProfileEvents['S3ListObjects']) AS lists
-FROM system.cas_gc_log
-WHERE event_type = 'PhaseFinish' AND disk_name = 'cas'
-GROUP BY phase
-ORDER BY p99_microseconds DESC;
-```
+Queries: [which phase dominates the rounds](/operations/system-tables/cas_gc_log#which-phase-dominates), [which phase spends the `LIST` budget](/operations/system-tables/cas_gc_log#which-phase-lists).
 
 A slow round with a low used share of `GC` reads, or a high wasted rate, points at `cas_gc_io_concurrency` (`1` reads one request at a time) or at walks that stop early. The panels `GC read-ahead: used, inline, wasted per second` and `GC read-ahead: used share` show it.
 

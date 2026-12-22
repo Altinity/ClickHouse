@@ -49,6 +49,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 | You see | Likely cause | Go to |
 |---|---|---|
 | `SELECT` fails with code 210 and `refused until the mount lease renewal is confirmed` | The lease has too little time left | [Code 210](#code-210) |
+| `SELECT` from the `CAS` volume is slow | Cold parts are read from the bucket | [Caches](/antalya/cas/deployment#caches), [store latency](/antalya/cas/operations/debugging#slow-inserts-latency) |
 | An S3 `NoSuchKey` on a key under `blobs/` | A blob body is missing | [Missing blob](#missing-blob) |
 | `CORRUPTED_DATA` on a read | Data loss, or a damaged ref log | [Check-tool findings](#fsck-findings) |
 | `CHECK TABLE` reports `file ... .tmp_proj not in manifest` (code 107) | A projection part that was rebuilt | [Detached part with a prefix](#attach-prefixed-detached-part) |
@@ -91,7 +92,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 | You see | Likely cause | Go to |
 |---|---|---|
 | `cas-fsck` exits 1, or `SYSTEM CAS FSCK` reports a nonzero finding | The scan found a problem or could not finish | [Check-tool findings](#fsck-findings) |
-| `SYSTEM CAS FSCK` ends with `NETWORK_ERROR` naming a memory error | The query hit its memory limit | [Check-tool findings](#fsck-findings) |
+| `SYSTEM CAS FSCK` ends with `NETWORK_ERROR` naming a memory error, or `GC STOP` hangs during a scan | The query hit its memory limit; the scan holds a lock | [How long it runs](/antalya/cas/reference/statements#fsck-duration) |
 | `cas-migrate-pool` refuses | A server still runs, or the store lacks something | [Upgrade: if the tool refuses](/antalya/cas/operations/upgrade#refusals) |
 | Writes or `ALTER` fail with a `READONLY` error | The disk was opened read-only | [Other symptoms](#other-symptoms) |
 
@@ -118,7 +119,7 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 2. Afterwards, read `system.cas_log` with `event_type = 'MountLeaseRenew'` (not `status != 'Ok'`): `reason = 'AttemptRetried'` marks the retried renewals. Read `cas_requests_total` with `object = 'server_root'`, `request = 'compare_and_swap'`, `outcome = 'error'`.
 3. Fix latency, throttling or timeouts for small conditional writes.
 
-**Pauses in every cycle, for minutes or hours.** A renewal that takes more than about 12 s pauses writes once per cycle: with the default lease, writes stop 24 s after the start of the last good renewal, and the next good one comes too late. The lease is not lost, there is no remount, and `writer_epoch` stays the same. It ends when renewals are fast again.
+**Pauses in every cycle, for minutes or hours.** Renewals steadily take more than half of (lease − write reserve), so each good one comes after the writes stopped: see [lease timing](/antalya/cas/configuration#lease-choice). The lease is not lost, there is no remount, and `writer_epoch` stays the same. It ends when renewals are fast again.
 
 - **The store is slow for small writes.** Fix the store or the path to it.
 - **The network link is full.** One large upload, merge or scan can slow the renewal down while the store is healthy. Compare the traffic of the server with the speed of its link. Set `http_keep_alive_timeout` to `30` on the disk: see [settings of other layers](/antalya/cas/configuration#other-layer-settings). Keep uploads below the link speed, in bytes per second, with `max_remote_write_network_bandwidth_for_server` ([write bandwidth limits](/antalya/cas/configuration#write-bandwidth-limits)), and scans with `max_remote_read_network_bandwidth_for_server`.
@@ -265,7 +266,7 @@ The table settings `parts_to_delay_insert` and `parts_to_throw_insert` set the l
 Check in this order:
 
 1. **`GC` stopped.** `SELECT disk_name, state, is_leader, last_round_status FROM system.cas_gc`. `Stopped` on every server means no garbage is collected: [bad state B](/antalya/cas/operations/health#gc-not-running). The `CASPoolBlobsCondemned` numbers are frozen then.
-2. **`GC` fails.** `SELECT * FROM system.cas_gc_log WHERE event_type = 'RoundFinish' ORDER BY event_time DESC LIMIT 5`. A `status` other than `Ok` or `TooFewChanges` is in [reading `GC` health](/antalya/cas/operations/monitoring#gc-health).
+2. **`GC` fails.** `SELECT * FROM system.cas_gc_log WHERE event_type = 'RoundFinish' ORDER BY event_time DESC LIMIT 5`. A `status` other than `Ok` or `TooFewChanges` is in [statuses](/operations/system-tables/cas_gc_log#statuses).
 3. **Outdated parts.** Merges and mutations leave source parts for `old_parts_lifetime` (8 minutes by default): [outdated parts](#outdated-parts-hold-bytes).
 4. **Dropped tables.** They wait in `Removing`: [dropped tables waiting](#dropped-tables-waiting).
 5. **A `FREEZE` snapshot** still uses blobs (`SYSTEM UNFREEZE` releases them), or **the bucket keeps deleted objects** (soft delete). See [who deletes what](/antalya/cas/bucket-layout#who-deletes).
@@ -315,7 +316,7 @@ A short wait is normal: space returns after it ([when space returns](/antalya/ca
 
 - A value is `NULL` when unknown: no statistics yet, no table in `Removing`, or a drop whose round is unknown. `namespaces_stuck_removing` above 0 with a `NULL` age is possible for a table dropped before the first `GC` round.
 - The values come from the last round that wrote statistics. They freeze while `GC` is stopped **and while its rounds fail before they commit**, so an age that does not grow, or a `0`, can mean that `GC` makes no progress.
-- Prometheus names: [counts of the pool](/antalya/cas/operations/monitoring#pool-statistics-counts).
+- Prometheus names: [metrics](/antalya/metrics-and-events#cas-async-metrics).
 
 **`DROP TABLE` hangs, or the log says `Cannot drop table ... Will retry later.`** When the `CAS` disk is the first disk of the storage policy, a `DROP` also deletes objects of the table. While the store refuses deletes, it fails: with code 210 for throttling and `5xx` answers, with `S3_ERROR` (499) for a denied request. In an `Atomic` database the server tries again, and `DROP TABLE ... SYNC` waits all this time. `KILL QUERY` ends only the waiting: the server still drops the table in the background.
 
@@ -450,15 +451,12 @@ The wrong prefix keeps its copy of the data. `CAS` does not clean it up, and del
 
 ## Check-tool findings {#fsck-findings}
 
-`SYSTEM CAS FSCK` and `clickhouse-disks ... cas-fsck`. What each finding column means and what to do: [read the result](/antalya/cas/operations/debugging#output-fsck). This table lists the other symptoms of a scan.
+`SYSTEM CAS FSCK` and `clickhouse-disks ... cas-fsck`. What each finding column means and what to do: [read the result](/antalya/cas/operations/debugging#output-fsck). A scan that hangs other statements or hits a memory limit: [how long it runs](/antalya/cas/reference/statements#fsck-duration). Other symptoms:
 
 | You see | Cause | Do |
 |---|---|---|
-| `intents_body_gone`, `intents_replaced`, `intents_current` above 0 | Normal intents of blobs `GC` is reclaiming, or of blobs in use | Nothing |
 | `CASGCUndecodableBlobBody` grows | A body at a blob key is shorter than the blob envelope. `GC` makes no intent and deletes nothing | Find the key in the log line or in the `BlobHeaderValidate` row of `system.cas_log`. `GC` never reclaims the object. Keep it and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) with the key |
-| `SYSTEM CAS FSCK` takes about two minutes per failed read and ends with `NETWORK_ERROR` naming a memory error | The query hit its memory limit. Each failed read is retried until `cas_request_window_ms` ends | Raise `max_memory_usage` for the query and run it again |
 | `cas-fsck` times out (default `--timeout` 600 s), or `is_partial = 1` | The pool is large | Run with `--partial` for the counts of finished phases (the exit code stays 1), or `--namespace <prefix>`. Both exist only in the offline tool |
-| `SYSTEM CAS GC STOP`, `GC START`, `FORGET` or a second `FSCK` hang while a scan runs | The scan holds the disk's lifecycle lock. `KILL QUERY` and `max_execution_time` stop the scan within a few requests, but not the statements waiting behind it | Wait for the scan to end, or kill the scan |
 
 ### A blob is missing from the store {#missing-blob}
 

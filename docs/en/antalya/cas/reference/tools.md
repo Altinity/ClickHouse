@@ -244,7 +244,7 @@ clickhouse-disks --config-file /etc/clickhouse-server/config.xml --disk cas --qu
 - **Stop every server and tool of the pool first.** Once the tool prints that servers may start, the rest (removal of legacy markers) needs no downtime.
 - Run it through `--query`, alone. Every `CAS` disk of the process then skips its own pool open, so no other command can run in the same query.
 - The disk need not be read-only.
-- Every refusal exits non-zero and prints no summary. A rerun on a converted pool only removes markers; servers may run meanwhile.
+- Every [refusal](/antalya/cas/operations/upgrade#refusals) exits non-zero and prints no summary. A rerun on a converted pool only removes markers; servers may run meanwhile.
 
 ### Options {#output-migrate-pool-options}
 
@@ -283,17 +283,5 @@ Progress lines first, then one summary line of `name=value` pairs, then `migrati
 | `legacy_markers_absent` | `UInt64` | Markers already gone at the first try |
 | `is_migrated` | `UInt8` | `1` when the pool is at generation `4` |
 | `is_completed` | `UInt8` | `1` when the pool is converted and marker removal finished. Markers in `legacy_markers_changed` are still left |
-
-### Refusals {#output-migrate-pool-refusals}
-
-The common refusals and their actions are on the upgrade page: [if the tool refuses](/antalya/cas/operations/upgrade#refusals). The others:
-
-| Message | Cause | Action |
-|---|---|---|
-| `mount slot of server root '<id>' cannot be decoded` | A mount lease object holds bytes this release cannot read | Stop the server that owns it, run the tool again |
-| `CAS pool records token dialect '<a>', this disk uses '<b>': identities are not comparable` | The pool was converted through a disk whose store client uses another token form | Use a disk configured like the one the conversion used |
-| `cas-migrate-pool must be the only command of --query` | Another command is in the same query | Run the tool in a query of its own |
-| `CasProbe: the store refused the create of '<key>': <message>` | The store refuses writes: a read-only local object storage, or no write right | Run the tool on a disk the store lets write |
-| `reading the legacy marker ... at M4` | A marker needs a newer reader, or its read failed | Only fences and the intents of earlier pages were written. Find out which server wrote the marker before you go on |
 
 All pages: [overview](/antalya/cas).

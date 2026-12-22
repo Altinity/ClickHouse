@@ -156,7 +156,7 @@ The small metadata files of a `Compact` part (`data.cmrk4`, `primary.cidx`, `col
 
 ## Example: three shards, two replicas {#example}
 
-Six servers. Each shard has its own pool, and the replicas of a shard share it. The files follow [two servers, one bucket](/antalya/cas/two-servers). Only the shard and replica values differ. Replace the upper-case words.
+Six servers. Each shard has its own pool, and the replicas of a shard share it. The files and the table are those of [two servers](/antalya/cas/two-servers#configure). Only `macros.xml` differs.
 
 `macros.xml` on each server. Only these two values differ:
 
@@ -178,60 +178,7 @@ Six servers. Each shard has its own pool, and the replicas of a shard share it. 
 </clickhouse>
 ```
 
-`zookeeper.xml` and `storage.xml` are the same on all six servers:
-
-```xml
-<clickhouse>
-    <zookeeper>
-        <node>
-            <host>KEEPER_HOST</host> <!-- change: your Keeper host -->
-            <port>KEEPER_PORT</port> <!-- change: your Keeper port -->
-        </node>
-    </zookeeper>
-</clickhouse>
-```
-
-```xml
-<clickhouse>
-    <storage_configuration>
-        <disks>
-            <cas>
-                <type>object_storage</type>
-                <object_storage_type>s3</object_storage_type>
-                <metadata_type>cas</metadata_type>
-                <cas_server_root_id>{replica}</cas_server_root_id> <!-- the server id: unique per server -->
-                <endpoint>https://BUCKET.s3.amazonaws.com/POOL_PREFIX/{shard}/</endpoint> <!-- change: BUCKET and POOL_PREFIX -->
-                <access_key_id>ACCESS_KEY_ID</access_key_id> <!-- change -->
-                <secret_access_key>SECRET_ACCESS_KEY</secret_access_key> <!-- change -->
-                <http_keep_alive_timeout>30</http_keep_alive_timeout>
-                <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
-            </cas>
-        </disks>
-        <policies>
-            <hot_cold>
-                <volumes>
-                    <hot>
-                        <disk>default</disk>
-                    </hot>
-                    <cold>
-                        <disk>cas</disk>
-                    </cold>
-                </volumes>
-            </hot_cold>
-        </policies>
-    </storage_configuration>
-</clickhouse>
-```
-
-Create the table on every server:
-
-```sql
-CREATE TABLE events (event_date Date, event_id UInt64, payload String)
-ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/events', '{replica}')
-ORDER BY event_id
-TTL event_date + INTERVAL 7 DAY TO VOLUME 'cold'
-SETTINGS storage_policy = 'hot_cold';
-```
+`zookeeper.xml` and `storage.xml` are the same on all six servers. Keep `{shard}` in the `endpoint`. Then create the [table](/antalya/cas/two-servers#table) on every server.
 
 Check on every server, as in [two servers](/antalya/cas/two-servers#start):
 

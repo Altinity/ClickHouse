@@ -30,58 +30,43 @@ Paste a distinctive phrase of the message into the page search: most rows give a
 
 Code 210 `NETWORK_ERROR` unless stated. The refusal is a state, not damage: the server refuses until the lease is confirmed again. See [bad state A](/antalya/cas/operations/health#writes-paused).
 
-**If the message also holds a phrase of [commit outcome](#commit-outcome)** (`is durable but was not acknowledged`, `outcome is unknown`, `this write was not attempted`), that phrase decides, and the rows below do not apply.
-
-The advice about rows is for a plain `MergeTree` table. `ReplicatedMergeTree`: [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
+**A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides if the rows can appear and what to do.** For any other statement, a phrase of [commit outcome](#commit-outcome) in the same message decides, not the rows below.
 
 | Message contains | Meaning | Fix |
 |---|---|---|
-| `refused until the mount lease renewal is confirmed` | The lease has too little time left, so reads and writes of the disk are refused. Refused before a request was sent, unless the message also has a commit phrase | A failed `INSERT`: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). [Writes paused](/antalya/cas/operations/health#writes-paused) |
-| `lost or re-armed its lease` | The mount lost its lease or restarted its mount, or the table was reopened. Refusals continue while the disk is not `Live` | Wait for `Live` in `system.cas_disks`. [Writes paused](/antalya/cas/operations/health#writes-paused) |
+| `refused until the mount lease renewal is confirmed` | The lease has too little time left, so reads and writes of the disk are refused | [Writes paused](/antalya/cas/operations/health#writes-paused) |
+| `lost or re-armed its lease` | The mount lost its lease or restarted its mount, or the table was reopened. Refusals continue while the disk is not `Live` | [Writes paused](/antalya/cas/operations/health#writes-paused) |
 | `this table's runtime was detached` | The table was closed on this server while the statement ran | Retry the statement or reopen the table |
-| `was not sent: the mount lease has too little time left, so writes are paused` | The upload of a part manifest was refused before any request | Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `was not sent: the request window ran out before the first attempt` | The same, but `cas_request_window_ms` ended first | Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `was not sent: the mount lease has too little time left, so writes are paused` | The upload of a part manifest was refused before any request | [Writes paused](/antalya/cas/operations/health#writes-paused) |
+| `was not sent: the request window ran out before the first attempt` | The same, but `cas_request_window_ms` ended first | [Failed insert](/antalya/cas/operations/health#failed-insert) |
 | `no lease budget` | A read of a pool object was refused for lack of lease time | Retry after the renewal |
-| `mount fence tripped` | The server lost its write right during the request | Wait for `Live`. [Writes paused](/antalya/cas/operations/health#writes-paused) |
+| `mount fence tripped` | The server lost its write right during the request | [Writes paused](/antalya/cas/operations/health#writes-paused) |
 | `TRANSIENT unavailability, not damage` | Suffix of the refusals above | None |
-| `mount lease not held; backing may be temporarily unreachable` | `content-addressed disk '...'` is not `Live`. It is admitted again once the disk recovers | Wait for `Live`. A failed `INSERT`: rows: maybe, after the next restart. Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). For a table on another disk: [startup errors](/antalya/cas/operations/troubleshooting#other-startup) |
+| `mount lease not held; backing may be temporarily unreachable` | `content-addressed disk '...'` is not `Live`. It is admitted again once the disk recovers | [Writes paused](/antalya/cas/operations/health#writes-paused). For a table on another disk: [startup errors](/antalya/cas/operations/troubleshooting#other-startup) |
 | `the mount lease was lost and the server is remounting` | `state_detail` of `system.cas_disks` while the server remounts | [Mount renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow) |
 
 ## Commit outcome {#commit-outcome}
 
-These messages say whether the rows of a failed write can still appear. The code, usually 210 `NETWORK_ERROR`, does not tell the cases apart.
+The phrase, not the code, says whether the rows of a failed write can still appear. **The verdict is in [failed insert](/antalya/cas/operations/health#failed-insert).** Plain `MergeTree`: the first phrase of [its table](/antalya/cas/operations/health#failed-insert-mergetree) that the message contains decides. A failed `ALTER`: [failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter).
 
-**`ReplicatedMergeTree`: the verdicts below do not apply.** See [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
-
-Plain `MergeTree`: the full table, its order and the reconcile steps are on [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). The first phrase of that table that the message contains decides. The verdict words below are the same.
-
-| Message contains | Code | Verdict |
+| Message contains | Code | Meaning |
 |---|---|---|
+| `this write was not attempted`, `this item was not attempted and can be retried`, `the part is never published`, `is durable but was not acknowledged`, `outcome is unknown`, `nothing was appended`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `CAS store is shutting down`, `the operation is no longer admitted` | usually `NETWORK_ERROR` | A commit step failed or was refused |
+| `nothing is durable, so a retry cannot duplicate this transaction`, `CLOSED by a successor's tombstone` | `INVALID_STATE` or `NETWORK_ERROR` | The same |
+| `nothing was named`, `is UNCERTAIN: ... attempt(s) sent`, `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | The upload of a part manifest failed or was refused |
+| `remained ambiguous after` | `NETWORK_ERROR` | A blob upload used all its attempts |
 | `CAS write could not be committed (...); retrying later` | `NETWORK_ERROR` | Wrapper: the phrase in the brackets decides |
 | `CAS request did not complete (...); retrying later` | `NETWORK_ERROR` | A read or request gave up. The cause is in the brackets |
-| `this write was not attempted` | usually `NETWORK_ERROR` | An earlier write is not settled. Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `the part is never published` | usually `NETWORK_ERROR` | Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `is durable but was not acknowledged` | usually `NETWORK_ERROR` | Rows: maybe, after the next restart. Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `outcome is unknown` | usually `NETWORK_ERROR` | Rows: maybe, after the next restart. Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `nothing is durable, so a retry cannot duplicate this transaction` | `INVALID_STATE` or `NETWORK_ERROR` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `CLOSED by a successor's tombstone` | `INVALID_STATE` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `this item was not attempted and can be retried` | `NETWORK_ERROR` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | `NETWORK_ERROR` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `nothing was named` | `NETWORK_ERROR` | A part manifest upload failed. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `is UNCERTAIN: ... attempt(s) sent` | `NETWORK_ERROR` | A part manifest upload gave up. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | A manifest upload was refused. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `remained ambiguous after` | `NETWORK_ERROR` | A blob upload used all its attempts. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `impossible foreign interference` | `CORRUPTED_DATA` | Another writer's object at this table's key. The server remounts. [Wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
 | `did not converge after ... decisions` | `NETWORK_ERROR` | A conditional write lost too many races with other writers: see [slow writes](/antalya/cas/operations/troubleshooting#slow-writes) |
 | `did not converge after ... walks` | `NETWORK_ERROR` | Recovery of a table's ref log kept restarting. The next touch retries |
-| `the operation is no longer admitted` | `NETWORK_ERROR` | Unless the message also has a phrase above: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 
 ## Table removal {#table-removal}
 
 | Message contains | Code | Meaning | Fix |
 |---|---|---|---|
 | `is Removing in the catalog: writes are refused and reads see no data` | `NETWORK_ERROR` | The table was dropped, and `GC` has not erased its catalog row yet | Retry later. If it stays: [stuck removal](/antalya/cas/operations/troubleshooting#stuck-removal) |
-| `a removal write may still land` | `NETWORK_ERROR` | A `DROP` failed before it learned if its catalog write applied. The table stays closed for writes | Retry the `DROP TABLE`. [Stuck removal](/antalya/cas/operations/troubleshooting#stuck-removal) |
+| `a removal write may still land` | `NETWORK_ERROR` | A `DROP` failed before it learned if its catalog write applied. The table stays closed for writes | [Stuck removal](/antalya/cas/operations/troubleshooting#stuck-removal) |
 | `the outcome of its Live -> Removing catalog write is unknown` | log, warning | The log line for the case above | The same |
 | `CAS GC namespace removal is stuck ... because terminal has not folded` | log, warning | A removal waited 10 `GC` rounds without cleanup evidence. Repeats every round | [Stuck removal](/antalya/cas/operations/troubleshooting#stuck-removal) |
 | `CAS GC namespace removal is stuck ... because ref-log body '...' is unreadable` | log, warning | A ref log object is lost or damaged: data loss | Drop nothing. [Stuck removal](/antalya/cas/operations/troubleshooting#stuck-removal) |
@@ -96,25 +81,26 @@ The server does not start, or `system.cas_disks.state` is `IdentityLost`. Proced
 
 | Message contains | Code | Meaning | Fix |
 |---|---|---|---|
-| `CAS server-root '...' is owned by a different server` | `CORRUPTED_DATA` | The server id belongs to another `uuid`: the `uuid` file was regenerated, or two servers share the id | Restore the `uuid` file, or use a new `cas_server_root_id`. [Two servers: mistakes](/antalya/cas/two-servers#mistakes) |
-| `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | The id has data but no owner record. Restoring the `uuid` file does not help | Use a new `cas_server_root_id` |
-| `contains '/'` | `BAD_ARGUMENTS` | The server id has a `/`. Such ids are refused | Use an id without `/`. [Add and remove servers](/antalya/cas/operations/servers#id-with-slash) |
+| `CAS server-root '...' is owned by a different server` | `CORRUPTED_DATA` | The server id belongs to another `uuid`: the `uuid` file was regenerated, or two servers share the id | [Restore the `uuid` file](/antalya/cas/operations/servers#replace-hardware). If it is lost: [new server id](/antalya/cas/operations/servers#new-id). A shared id: [two servers: mistakes](/antalya/cas/two-servers#mistakes) |
+| `is actively mounted by another LIVE server` | `ABORTED` | The start waited, but the holder of the mount lease kept renewing it: another process uses this id | Stop that process, or give this server its own id. Do not delete the `mount` or `owner` object, although the message offers it |
+| `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | The id has data but no owner record. Restoring the `uuid` file does not help | [New server id](/antalya/cas/operations/servers#new-id) |
+| `contains '/'` | `BAD_ARGUMENTS` | The server id has a `/`. Such ids are refused | [Id with `/`](/antalya/cas/operations/servers#id-with-slash) |
 | `identity lost — the pool sentinels are absent, or the owner moved to another life; access fails loud` | `INVALID_STATE` | Reads and writes on the disk fail; `system.cas_disks.state` is `IdentityLost`. The log line `entered IdentityLost` gives the cause (next two rows) | Decide first if an empty rejoin is wanted. Then restart the server, or run `SYSTEM CAS FORGET` |
-| `was decommissioned while this process was fenced` | log line `entered IdentityLost` | `SYSTEM CAS DROP POOL MEMBER` removed this id while the process was paused or cut off. It writes nothing more. A restart rejoins the id only if the removal finished and left no old data | Stop the server. [Add and remove servers](/antalya/cas/operations/servers) |
+| `was decommissioned while this process was fenced` | log line `entered IdentityLost` | `SYSTEM CAS DROP POOL MEMBER` removed this id while the process was paused or cut off. It writes nothing more | Stop the server. [Bring a removed id back](/antalya/cas/operations/servers#rejoin) |
 | `the owner moved from life ... to life ...` | log line `entered IdentityLost` | A rejoin or a rolled back removal changed the owner while this process was fenced | Restart the server |
 | `data root replaced by a foreign pool (pool_id mismatch)` | `INVALID_STATE` | The pool prefix now holds another pool | Check `endpoint`: [different `pool_id`](/antalya/cas/operations/troubleshooting#pool-id-differs). A restart registers the name again |
-| `decommission is not finished` | `CORRUPTED_DATA` | The id was removed, and the removal is not verified | Finish it under the rerun rule. [Add and remove servers](/antalya/cas/operations/servers#rerun-rule) |
-| `was decommissioned (owner tombstoned at` | `CORRUPTED_DATA` | The removal finished. A restart rejoins the id as an empty member | Decide if an empty rejoin is wanted. [Add and remove servers](/antalya/cas/operations/servers#rejoin) |
-| `is retired but data of its previous life remains` | `ABORTED` | The id cannot rejoin yet: `GC` has not removed the old data | Run `SYSTEM CAS GC RUN` on the `GC` leader, then restart. If the message names an object under `roots/<id>/`, `GC` does not remove it: see [errors of removal](/antalya/cas/operations/servers#errors) |
+| `decommission is not finished` | `CORRUPTED_DATA` | The id was removed, and the removal is not verified | [Rerun rule](/antalya/cas/operations/servers#rerun-rule), then restart |
+| `was decommissioned (owner tombstoned at` | `CORRUPTED_DATA` | The removal finished. A restart rejoins the id as an empty member | [Bring a removed id back](/antalya/cas/operations/servers#rejoin) |
+| `is retired but data of its previous life remains` | `ABORTED` | The id cannot rejoin yet: `GC` has not removed the old data. It can take several rounds | [Bring a removed id back](/antalya/cas/operations/servers#rejoin). If the message names an object under `roots/<id>/`, `GC` does not remove it: [object under `roots/`](/antalya/cas/operations/servers#errors) |
 | `is retired and its mount slot is held` | `ABORTED` | A removal run is still running, or its lease is not fenced yet | Restart this server later |
-| `has no server uuid, so it does not rejoin it` | `CORRUPTED_DATA` | The process has no `uuid`, so it cannot rejoin a removed id | Start the server that owns the id, or use a new id |
+| `has no server uuid, so it does not rejoin it` | `CORRUPTED_DATA` | The process is not a server start, so it has no `uuid`. A server without a `uuid` file creates a new one | Start the id from a server, or use a new id |
 | `kept changing during ... rejoin attempts` | `ABORTED` | The owner or the lease changed under every attempt | Restart to try again |
-| `is retired but its mount object is missing` or `... its epoch object is missing` | `CORRUPTED_DATA` | The id cannot rejoin | Use a new `cas_server_root_id` |
-| `pool member is alive or contended` | `ABORTED` | `SYSTEM CAS DROP POOL MEMBER` refused: the member's lease is not terminal. No force variant | Wait for `Terminated` or `Fenced`. [Remove a dead server](/antalya/cas/operations/servers#remove-dead) |
-| `the tombstone was rolled back` | warning of `DROP POOL MEMBER` | The claim was lost before the drain. Nothing was removed | A rerun is a new removal: do the checks. See the rerun rule on [add and remove servers](/antalya/cas/operations/servers#rerun-rule) |
-| `the admin claim was lost during the drain` | warning of `DROP POOL MEMBER` | Part of the member's data may be gone. The member must not start | Check that the row is `Retired`, then follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
-| `the owner moved on to life` | warning of `DROP POOL MEMBER` | A rejoin or another run changed the owner after this run's tombstone | Do not rerun before you follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
-| `the admin claim was lost after the tombstone` | warning of `DROP POOL MEMBER` | The claim was lost after the tombstone. The rest of the text says whether the tombstone was rolled back | Read `system.cas_pool_members`, then the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
+| `is retired but its mount object is missing` or `... its epoch object is missing` | `CORRUPTED_DATA` | The id cannot rejoin | [New server id](/antalya/cas/operations/servers#new-id) |
+| `pool member is alive or contended` | `ABORTED` | `SYSTEM CAS DROP POOL MEMBER` refused: the member's lease is not terminal. No force variant | [Remove a dead server](/antalya/cas/operations/servers#remove-dead) |
+| `the tombstone was rolled back` | warning of `DROP POOL MEMBER` | The claim was lost before the drain. Nothing was removed | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
+| `the admin claim was lost during the drain` | warning of `DROP POOL MEMBER` | Part of the member's data may be gone. The member must not start | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
+| `the owner moved on to life` | warning of `DROP POOL MEMBER` | A rejoin or another run changed the owner after this run's tombstone | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
+| `the admin claim was lost after the tombstone` | warning of `DROP POOL MEMBER` | The claim was lost after the tombstone. The rest of the text says whether the tombstone was rolled back | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 
 `status = 'RetirementUnverified'` in the result of `SYSTEM CAS DROP POOL MEMBER` is not an error text. See [statements](/antalya/cas/reference/statements) and [troubleshooting](/antalya/cas/operations/troubleshooting#server-died).
 
@@ -171,7 +157,7 @@ Messages of `cas-fsck` and `SYSTEM CAS FSCK`. Exit codes and options are in [too
 | `are malformed or unresolvable` | `BAD_ARGUMENTS` | Keys no writer produces under the pool prefix |
 | `are not deletion intents` | `BAD_ARGUMENTS` | Objects under `blob-intents/` that are no intent |
 | `check(s) could not be completed` | `BAD_ARGUMENTS` | The scan could not read an intent, a body, a mount lease object or the `GC` state. Not clean |
-| `have no deletion intent while their body is present` | `BAD_ARGUMENTS` | `GC` would delete the body without warning a writer. Stop `GC` on every server of the pool ([hold `GC`](/antalya/cas/operations/debugging#hold-gc)) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) |
+| `have no deletion intent while their body is present` | `BAD_ARGUMENTS` | `GC` would delete the body without warning a writer. [Stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc) first |
 | `the scan was cut short by its deadline` | `TIMEOUT_EXCEEDED` | `--partial` after `--timeout`. Not a clean result |
 | `could not be checked and the scan is NOT a clean result` | `BAD_ARGUMENTS` | Some namespaces were skipped. The reasons are `unchecked` rows with `--detail` |
 | `CAS gc: ... slow or failed blob delete requests lowered the request ceiling` | log, warning | `GC` sends smaller delete requests for a while. Normal if rare: [normal messages](/antalya/cas/operations/troubleshooting#normal-noise) |
@@ -192,8 +178,9 @@ Fixes: [too many parts](/antalya/cas/operations/troubleshooting#inserts-too-many
 
 | Message contains | Where |
 |---|---|
+| `NoSuchKey`, `The specified key does not exist` on a key under `blobs/` | [A blob is missing](/antalya/cas/operations/troubleshooting#missing-blob) |
 | `CasProbe:` (bucket check at mount or pool creation) | [Bucket requirements](/antalya/cas/bucket-requirements#capability-table), [rights](/antalya/cas/bucket-requirements#rights) |
-| Refusals of `cas-migrate-pool` (`changed during the migration`, `could not be confirmed`, `leaves no room for blob intent keys`, ...) | [Upgrade: if the tool refuses](/antalya/cas/operations/upgrade#refusals) |
+| Refusals of `cas-migrate-pool` (`changed during the migration`, `could not be confirmed`, `cannot be decoded`, `records token dialect`, ...) | [Upgrade: if the tool refuses](/antalya/cas/operations/upgrade#refusals) |
 | Startup of a server on a pool that is not converted | [Upgrade: if you skip the conversion](/antalya/cas/operations/upgrade#skipped) |
 | Mistakes in a two-server setup (`No macro 'replica'`, `All connection tries failed`, ...) | [Two servers: common mistakes](/antalya/cas/two-servers#mistakes) |
 | `GC bookkeeping is corrupt`, `CAS GC ...` refusals of a round | [Investigation: `GC` refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt) |
@@ -203,7 +190,6 @@ Fixes: [too many parts](/antalya/cas/operations/troubleshooting#inserts-too-many
 | Refusals of `SYSTEM CAS DROP POOL MEMBER` (`CAS decommission '...'`) | [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/reference/statements#sql-drop-pool-member) |
 | `decommissioned by SYSTEM CAS FORGET` | [`SYSTEM CAS FORGET`](/antalya/cas/reference/statements#sql-forget) |
 | `cas-gc-dryrun: ...` | [`cas-gc-dryrun`](/antalya/cas/reference/tools#cas-gc-dryrun) |
-| Other refusals of `cas-migrate-pool` | [Offline tools: refusals](/antalya/cas/reference/tools#output-migrate-pool-refusals) |
 | `Autocommit writes are not supported for content part files`, `BACKUP via temporary hard links is not supported on a CAS disk yet`, `not a part file path` | [Status and limits](/antalya/cas/roadmap#statements) |
 
 All pages: [overview](/antalya/cas).

@@ -85,7 +85,7 @@ The round in flight is in [`system.cas_gc`](/operations/system-tables/cas_gc).
 | `PhaseFinish` | `Ok` | The phase returned. It may have done nothing. |
 | `PhaseFinish` | `Failed` | An exception left the phase. The `RoundFinish` row has the error. |
 | `RoundFinish` | `Ok` | The round led, folded and committed, or a rebuild rebuilt `gc/state`. |
-| `RoundFinish` | `NotLeader` | Another server holds the GC lease. |
+| `RoundFinish` | `NotLeader` | Another server holds the GC lease. Normal on followers. |
 | `RoundFinish` | `TooFewChanges` | The round led but did not fold: too few tables changed and no row decision was due. |
 | `RoundFinish` | `Failed` | An exception ended the round, or a rebuild refused. `error` says why. A refusal that throws has its code in `error_code`. Any other refusal has `0`. |
 | `RoundFinish` | `Cancelled` | A stop ended the round: `SYSTEM CAS GC STOP`, a killed or timed-out manual query, or the disk's shutdown. |

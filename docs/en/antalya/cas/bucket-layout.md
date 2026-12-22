@@ -16,12 +16,8 @@ All objects of one [CAS](/antalya/cas/how-it-works#glossary) pool live under one
 - Do not delete, move, overwrite or restore any object under the pool prefix. The only exceptions:
   - leftover files in `_tmp/` of a pool on local object storage, while its server is stopped (see [notes](#notes));
   - what the documented statements and tools delete: `SYSTEM CAS DROP POOL MEMBER`, [`cas-drop-member`](/antalya/cas/reference/tools#cas-drop-member), `cas-fsck --fix legacy-markers`, [`cas-migrate-pool`](/antalya/cas/reference/tools#cas-migrate-pool).
-- Do not add lifecycle rules, except `AbortIncompleteMultipartUpload`.
-- Do not turn on versioning, Object Lock, retention, legal holds or soft delete for the prefix.
-- Do not replicate or sync the prefix object by object while a server of the pool runs. For a second copy, use `BACKUP`.
-- Do not let a second pool, a sync job or a script write under the prefix.
 
-`CAS` cannot detect or repair objects removed outside its protocol. Details: [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not).
+`CAS` cannot detect or repair objects removed outside its protocol. What must not run on the bucket, such as lifecycle rules, versioning or a sync job: [the full list](/antalya/cas/bucket-requirements#must-not).
 
 ## The pool at a glance {#at-a-glance}
 

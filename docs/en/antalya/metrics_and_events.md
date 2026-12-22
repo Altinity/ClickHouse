@@ -549,19 +549,8 @@ seal stores, so they survive a restart and a change of leader. A new pool starts
 `SYSTEM CAS GC REBUILD FORCE` recounts all eight from the parts. For when they are unknown, see
 [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums).
 
-- `CASPoolBlobReferences / CASPoolBlobsReferenced` is the deduplication by count.
-  `CASPoolBlobReferencesPayloadBytes / CASPoolBlobsReferencedPayloadBytes` is the deduplication by bytes.
-- Stored bytes of the referenced blobs: `CASPoolBlobsReferencedPayloadBytes + CASPoolBlobsReferenced * blob_header_len`.
-  `blob_header_len` is a pool constant: 256 bytes unless the pool was created with another value. The sum counts a
-  referenced blob whose body is missing. `SYSTEM CAS FSCK` returns the stored bytes of the reachable blobs that exist as
-  `blobs_reachable_stored_bytes`.
-
-The `CASFsck*` metrics are numbers of the last `SYSTEM CAS FSCK` this server ran. Each is `CASFsck` plus a field of the
-result in `PascalCase`, with `gc` as `GC`. The fields are in [`FSCK` output](/antalya/cas/reference/statements#output-fsck).
-Only the fields in the table above are metrics. They are absent until the server runs a scan, and a restart clears
-them. Other servers of the pool never have them. A scan that fails with an exception keeps the previous numbers and raises
-`CASFsckRunsFailed`. A scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. `CASFsckStatus`
-is `Ok` = 1 or `Failed` = 5. A field the scan did not measure has no metric.
+Formulas for size, garbage and deduplication: [size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup).
+When the `CASFsck*` metrics appear and disappear: [the last `FSCK`](/antalya/cas/operations/monitoring#pool-statistics-fsck).
 
 #### Requests by object, request and outcome {#cas-requests-total}
 
@@ -616,7 +605,7 @@ Do not compare this family with the raw S3 counters such as `S3GetObject`: they 
 - Retries inside the storage client are not seen here. `S3ReadRequestsCount` and `S3WriteRequestsCount` count the HTTP calls of the S3 client, SDK retries included. A temporary redirect hop is counted separately. `S3GetObject` and the other per-operation counters count calls of the client library, before its retries.
 - A failure while the body of a streamed `get` is read, after the request opened, is not counted: that attempt stays `ok`.
 - None of these equals the billed requests of the provider. Use the provider's usage report for cost.
-- `S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer the CAS request expects: a `404` with `NoSuchKey` to a `GET`, or to a write or `DELETE` with its own `If-Match`; any `404` to a `HEAD`; a `412` with `PreconditionFailed` to a write or `DELETE` with its own condition; a `409` with `ConditionalRequestConflict` to a write with its own condition. A `412` to a `DELETE` with another or an empty code, or without a condition, counts as an error.
+- `S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer the CAS request expects: a `404` with `NoSuchKey` to a `GET`, or to a write or `DELETE` with its own `If-Match`; any `404` to a `HEAD`, also for a missing bucket; a `412` with `PreconditionFailed` to a write or `DELETE` with its own condition; a `409` with `ConditionalRequestConflict` to a write with its own condition. A `412` to a `DELETE` with another or an empty code, or without a condition, counts as an error.
 - In `system.blob_storage_log`, a `Delete` row written for a CAS blob has `data_size = 18446744073709551615` (the largest `UInt64`), which means "size not known": GC deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes. `blobs_condemned_stored_bytes` in [`system.cas_gc`](/operations/system-tables/cas_gc) shows the bytes waiting for reclaim, not the bytes already reclaimed.
 
 #### Requests of one query {#cas-requests-of-one-query}
