@@ -130,7 +130,7 @@ next remount.
 | `kept changing during 4 rejoin attempts` | `ABORTED` | the owner or the slot changed under every rejoin attempt of this start |
 
 Catalog rows and manifests of the old life are removed by GC over several rounds. An object under `roots/`
-is not reclaimed by GC. What the operator does for each refusal is in the
+is not reclaimed by GC. What the operator does for each refusal is in
 [server identity and members](/antalya/cas/reference/errors#identity-and-members).
 
 ## The mount lease {#mount-lease}
@@ -236,8 +236,8 @@ A renewal that needed a retry, and every terminal renewal, writes one `MountLeas
 
 Only two of these rows keep the lease, with the same epoch: a read proved that an attempt landed
 (`OutcomeReadBack`), or a later identical attempt landed (`AttemptRetried`). Every other result is terminal: it ends
-the renewer and trips the mount fence. A server that is not stopping or forgetting the disk then remounts with a
-fresh epoch. The verdicts are
+the renewer and trips the mount fence. A running server then remounts with a
+fresh epoch, unless it is stopping or forgets the disk. The verdicts are
 `terminalVerdict` in `Pool/CasServerRoot.cpp`. A `Failed` row with an empty `reason` is a conflict whose slot body
 does not decode, or a terminal path that assigned no class; its `error` says which. What each row means, and the log lines beside them:
 [lease renewals and remounts](/antalya/cas/operations/debugging#trace-renewal-remount).

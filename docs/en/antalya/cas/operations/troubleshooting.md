@@ -119,7 +119,7 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 2. Afterwards, read `system.cas_log` with `event_type = 'MountLeaseRenew'` (not `status != 'Ok'`): `reason = 'AttemptRetried'` marks the retried renewals. Read `cas_requests_total` with `object = 'server_root'`, `request = 'compare_and_swap'`, `outcome = 'error'`.
 3. Fix latency, throttling or timeouts for small conditional writes.
 
-**Pauses in every cycle, for minutes or hours.** Renewals steadily take more than half of (lease − write reserve), so each good one comes after the writes stopped: see [lease timing](/antalya/cas/configuration#lease-choice). The lease is not lost, there is no remount, and `writer_epoch` stays the same. It ends when renewals are fast again.
+**Pauses in every cycle, for minutes or hours.** Renewals steadily take more than half of (lease − write reserve), 12 s with the default lease, so each good one comes after the writes stopped: see [lease timing](/antalya/cas/configuration#lease-choice). The lease is not lost, there is no remount, and `writer_epoch` stays the same. It ends when renewals are fast again.
 
 - **The store is slow for small writes.** Fix the store or the path to it.
 - **The network link is full.** One large upload, merge or scan can slow the renewal down while the store is healthy. Compare the traffic of the server with the speed of its link. Set `http_keep_alive_timeout` to `30` on the disk: see [settings of other layers](/antalya/cas/configuration#other-layer-settings). Keep uploads below the link speed, in bytes per second, with `max_remote_write_network_bandwidth_for_server` ([write bandwidth limits](/antalya/cas/configuration#write-bandwidth-limits)), and scans with `max_remote_read_network_bandwidth_for_server`.

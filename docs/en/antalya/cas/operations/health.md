@@ -69,7 +69,7 @@ SELECT disk_name, state, state_detail, is_read_only, write_admission_remaining_m
 
 A server that should write is healthy when `state` is `Live` with an empty `state_detail`, `is_read_only` is `0`, and `write_admission_remaining_milliseconds` is above `0`. The last one drops between renewals and jumps back after each. A read-only disk can be `Live` and still refuse writes.
 
-Writes stop before the lease ends, by the write reserve: see [lease timing](/antalya/cas/configuration#mount-lease-costs). Not healthy: [bad state A](#writes-paused).
+Writes stop some seconds before the lease ends: see [lease timing](/antalya/cas/configuration#mount-lease-costs). Not healthy: [bad state A](#writes-paused).
 
 ### Check 2. One server leads `GC` {#check-gc-leader}
 

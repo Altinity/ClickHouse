@@ -136,7 +136,7 @@ ORDER BY event_time DESC LIMIT 10;
 | `status = 'Failed'`, `error` has a store error about `blob-intents/` | The store refuses an intent create or delete | Fix the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
 | `CASGCUndecodableBlobBody` grows | A blob body `GC` cannot decode is neither condemned nor deleted. The key is in the server log and in a `BlobHeaderValidate` row of `system.cas_log` | Keep the key and [file a bug](#filing-a-bug) |
 | Server log: `destructive work SUPPRESSED ... frontier INCOMPLETE ... none walkable/provable: N Creating` | The catalog holds only `Creating` rows | See [`Creating` rows](#creating-catalog-rows) |
-| Server log: `CAS GC ref intake: namespace ... past what planning observed` | `GC` met a ref record that its planning had not seen. The round deletes nothing | Nothing for an occasional line. If the same table appears round after round, keep the lines and [file a bug](#filing-a-bug) |
+| Server log: `CAS GC ref intake: namespace ... past what planning observed` | `GC` met a ref record that its planning had not seen. The round deletes nothing | Nothing for an occasional line. If every round logs it, for any table, keep the lines and [file a bug](#filing-a-bug) |
 
 For one blob (condemned, spared, or never seen), use the [blob history](#part-blob-history).
 

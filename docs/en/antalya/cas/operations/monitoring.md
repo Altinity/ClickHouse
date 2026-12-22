@@ -357,15 +357,16 @@ CAS GC: the blob sums of the pool are unknown from generation 41 on, cause `size
 
 When the group is known again, it logs `CAS GC: the blob sums of the pool are known again from generation 42 on`.
 
-The cause is in the WARNING. The fix below is the same for each. All causes: [pool statistics](/antalya/cas/architecture/garbage-collection#pool-statistics).
+The cause is in the WARNING. The fix below is for every cause except `seal_over_cap`. All causes: [pool statistics](/antalya/cas/architecture/garbage-collection#pool-statistics).
 
-- `parent_seal_without_sums`: expect it from the first fold after an upgrade.
+- `seal_over_cap`: the fold seal reached its size limit (256 MiB). Do not rebuild for this, although the WARNING says so: the new seal normally drops the sums again.
+- `parent_seal_without_sums`: expect it from the first fold after an upgrade. After a change of `GC` leader, the first cause is in the log of the old leader.
 - `size_doubt`: only the two byte sums are `NULL`. The counts stay known.
 - `step_failed`: the earlier WARNING `CAS GC pool statistics: ... failed` has the exception.
 
 **Before a planned rebuild, let regular rounds run until, on the leader, `blobs_condemned_oldest_age_rounds` is `NULL` and `blobs_condemned` is a number.** If both are `NULL`, the server has no statistics: wait. A rebuild drops the rows of condemned candidates, and their bodies stay in the bucket as garbage: [what it changes](/antalya/cas/reference/statements#rebuild-effect).
 
-**What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It recounts all eight sums in the next round. After the `RoundFinish` row with `trigger = 'Rebuild'` in `system.cas_gc_log`, check that they are not `NULL`: with `seal_over_cap` the new seal drops them again, and a failed statistics step leaves them unknown. A sum stays unknown across later folds until a rebuild.
+**What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It recounts all eight sums in the next round. After the `RoundFinish` row with `trigger = 'Rebuild'` in `system.cas_gc_log`, check that they are not `NULL`: a failed statistics step leaves them unknown. A sum stays unknown across later folds until a rebuild.
 
 The rebuild logs one WARNING per known sum that differs from its new count: the running sum had drifted, and the rebuild corrected it. This holds on an equal cut: the same ref logs live, each ending at the same last folded reference. Report a drift larger than one part's share, with both values and the log lines.
 

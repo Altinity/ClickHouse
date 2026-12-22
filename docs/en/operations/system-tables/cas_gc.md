@@ -79,7 +79,7 @@ Empty or `NULL` unless `state` is `Running`.
 
 ### Pool statistics {#pool-statistics}
 
-Figures from the last GC fold that the pool adopted. All are `Nullable(UInt64)`. They belong to one generation; servers see a new generation at different times. The same figures are the asynchronous metrics `CASPool*` (see [metrics](/antalya/metrics-and-events#cas-async-metrics)) and are explained in [monitoring](/antalya/cas/operations/monitoring#pool-statistics).
+Figures from the last GC fold that the pool adopted. All are `Nullable(UInt64)`. They belong to one generation; servers see a new generation at different times. The same figures are the asynchronous metrics `CASPool*` (see [metrics](/antalya/metrics-and-events#cas-async-metrics)). When they are old or unknown: [monitoring](/antalya/cas/operations/monitoring#pool-statistics).
 
 | Column | Meaning |
 |---|---|

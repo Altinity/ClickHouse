@@ -51,7 +51,8 @@ The phrase, not the code, says whether the rows of a failed write can still appe
 
 | Message contains | Code | Meaning |
 |---|---|---|
-| `this write was not attempted`, `this item was not attempted and can be retried`, `the part is never published`, `is durable but was not acknowledged`, `outcome is unknown`, `nothing was appended`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `CAS store is shutting down`, `the operation is no longer admitted` | usually `NETWORK_ERROR` | A commit step failed or was refused |
+| `is durable but was not acknowledged`, `outcome is unknown` | usually `NETWORK_ERROR` | **The commit can have landed.** Do not retry before you read [failed insert](/antalya/cas/operations/health#failed-insert) |
+| `this write was not attempted`, `this item was not attempted and can be retried`, `the part is never published`, `nothing was appended`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `CAS store is shutting down`, `the operation is no longer admitted` | usually `NETWORK_ERROR` | A commit step failed or was refused |
 | `nothing is durable, so a retry cannot duplicate this transaction`, `CLOSED by a successor's tombstone` | `INVALID_STATE` or `NETWORK_ERROR` | The same |
 | `nothing was named`, `is UNCERTAIN: ... attempt(s) sent`, `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | The upload of a part manifest failed or was refused |
 | `remained ambiguous after` | `NETWORK_ERROR` | A blob upload used all its attempts |
@@ -99,7 +100,7 @@ The server does not start, or `system.cas_disks.state` is `IdentityLost`. Proced
 | `pool member is alive or contended` | `ABORTED` | `SYSTEM CAS DROP POOL MEMBER` refused: the member's lease is not terminal. No force variant | [Remove a dead server](/antalya/cas/operations/servers#remove-dead) |
 | `the tombstone was rolled back` | warning of `DROP POOL MEMBER` | The claim was lost before the drain. Nothing was removed | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 | `the admin claim was lost during the drain` | warning of `DROP POOL MEMBER` | Part of the member's data may be gone. The member must not start | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
-| `the owner moved on to life` | warning of `DROP POOL MEMBER` | A rejoin or another run changed the owner after this run's tombstone | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
+| `the owner moved on to life` | warning of `DROP POOL MEMBER` | A rejoin or another run changed the owner after this run's tombstone | Do not rerun yet: [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 | `the admin claim was lost after the tombstone` | warning of `DROP POOL MEMBER` | The claim was lost after the tombstone. The rest of the text says whether the tombstone was rolled back | [Rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 
 `status = 'RetirementUnverified'` in the result of `SYSTEM CAS DROP POOL MEMBER` is not an error text. See [statements](/antalya/cas/reference/statements) and [troubleshooting](/antalya/cas/operations/troubleshooting#server-died).

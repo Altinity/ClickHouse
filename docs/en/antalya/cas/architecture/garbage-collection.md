@@ -457,7 +457,7 @@ The slice bounds only pass 2, so on a large backlog the intake can run longer th
 proof that nothing was appended. When the GC process does not remember the cursor's successor, resolving it
 can issue additional `GET`s: none in some cases, several when it follows links across epochs.
 
-**Read-ahead.** The reads of the intake, and the `HEAD`s of untouched `pending` rows at zero and of spared rows in
+**Read-ahead.** The checkpoint, walk-position and manifest reads of the intake, and the `HEAD`s of untouched `pending` rows at zero and of spared rows in
 `ReduceBlobReferences`, are hinted ahead onto a [bounded pool](#round-budgets). The walk takes them at the sites and in
 the order of the inline reads. Every decision, decode, counter and event therefore stays on the round thread, and the
 result does not depend on `cas_gc_io_concurrency`. The two kinds of `HEAD` each keep a window of their own, so a run of
@@ -1279,7 +1279,7 @@ logs:
 | `cas/ref_catalog` | 1 `GET` in `ReconcileNamespaceCatalog`, plus 1 `GET` and 1 `CAS` per erased row; 1 `GET` in `PlanFold`. The sweep planning, the janitor and `DeleteFoldedRefObjects` read it too |
 | `GET` ref logs | 1 per new log record, one successor probe per walked namespace, plus `_ckpt` reads |
 | `GET` manifests | 1 per folded owner (manifest) edge — a manifest emits many blob edges but is read once per edge event; no manifest-body cache within a round |
-| `PUT` run segments | 1 per non-pure-carry shard, plus 1 fold seal |
+| `PUT` run segments | 1 per non-pure-carry shard, plus 1 fold seal and 1 `fold_stats` |
 | `HEAD` blobs | 1 per blob that reached zero, per touched row at zero, per `pending` row whose body delete may run, per adopted orphan, and per `pending` or `standing` row of a blob referenced again. Under suppression only for the blobs that reached zero and the touched rows at zero |
 | Intent `PUT` (`If-None-Match`) | 1 per blob condemned, per `candidate` retried and per transition, up to `cas_gc_round_intent_create_budget`; plus 1 `GET` when the intent already exists |
 | Blob body `DELETE` | 1 conditional request per group of keys of the current request size in each GC shard; a failed multi-key request is resent as smaller requests. Each key comes from a `pending` row whose `HEAD` still shows its token |
@@ -1299,9 +1299,9 @@ logs:
 The body reads of `ReadRefChanges` are one ref-log `GET` per consumed record plus one manifest `GET` per owner
 edge; that is the dominant variable term, not the whole-round `GET` total, which also includes the
 state, seal, catalog, checkpoint, mount, parent-run and cleanup reads. An idle
-folding round is one `LIST` of `cas/ns/stream/`, the mount lease check (`LIST` plus `N` `GET`s), the
-seal, catalog and `gc/state` reads before the intake, one successful lease `CAS`, and one
-commit `CAS`. When the adopted state holds a `pending` or `standing` row and the intake did not suppress destruction,
+folding round costs 2 `GET`s per table (its `_ckpt` and one absent probe) and a fixed part: the listings, one `GET`
+per mount, the seal, catalog and `gc/state` reads, the lease `CAS`, the `PUT`s of the seal and of the statistics, one
+page of `blob-intents/`, one janitor page and the commit `CAS`. When the adopted state holds a `pending` or `standing` row and the intake did not suppress destruction,
 the round also sends one `HEAD` of `gc/state`, even when nothing else changed. A deferred round execution is
 cheaper: the same `LIST`, the mount lease check, the
 seal / catalog / `gc/state` reads of `ReconcileNamespaceCatalog`, the two seal reads and the catalog read of
@@ -1339,7 +1339,7 @@ deletes. Every other GC request runs on the round thread.
 The leader counts pool-wide figures while it folds, and [`WritePoolStatistics`](#write-pool-statistics) writes them
 (`Gc/CasGcStatistics.cpp`). The eight
 byte and count sums are running sums stored in the fold seal; a rebuild recounts them. No GC decision reads the
-statistics. What each figure means and how an operator reads it: [pool statistics](/antalya/cas/operations/monitoring#pool-statistics).
+statistics. What each figure means: [`system.cas_gc`](/operations/system-tables/cas_gc#pool-statistics). How an operator reads it: [pool statistics](/antalya/cas/operations/monitoring#pool-statistics).
 
 **How ownership changes move the manifest sums** (`manifests_owned`, `manifests_owned_stored_bytes`,
 `inline_files`, `inline_payload_bytes`):
@@ -1451,6 +1451,7 @@ already have committed its `gc/state` (`gc_generation` is set): see [post-commit
 
 The rows of one round share a `gc_round_attempt_id`. Phase rows carry no verb columns: per-phase operation counts ride
 the row's own `ProfileEvents`, so grouping by phase over an S3 event attributes the LIST/GET/PUT/DELETE budget.
+A request read ahead counts in the phase during which it ran, which can be a later one.
 `phase_metrics` carries the counts no counter can supply. Every `GC`-related `ProfileEvent` has the `CAS` or `CASGC`
 prefix: see [events](/antalya/metrics-and-events). Requests on `blob-intents/` are counted with `object` `intent` in
 [`cas_requests_total`](/antalya/metrics-and-events#cas-requests-total).
