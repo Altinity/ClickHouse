@@ -240,7 +240,7 @@ Notes:
 - **`GC` disabled** (`cas_gc_enabled = false`) on every server: no server reports the metrics and the rules without an `absent` branch stay silent. For a pool that must run `GC`, keep `CasGcSchedulerMissing` and `CasGcNoFirstSuccess`, scoped to the pool. Remove both for a pool without `GC`.
 - **`CasGcStoppedEverywhere`** takes the minimum over the series it sees: a lost scrape of the only server that still runs `GC` can fire it, and a single-server pool fires both stop rules. In the built-in file the minimum spans every pool of the Prometheus: scope it with a label.
 - **A stopped server can hide a leaderless pool.** `SYSTEM CAS GC RUN` on a stopped server can take the lease, and `CASGCIsLeader` stays `1` while `CASGCIsStopped` is `1`. `CasGcStopped` still fires.
-- **Failed blob deletes:** alert on `phase_metrics['delete_chunk_jobs_failed'] > 0` in `DeleteScheduledBlobs` `PhaseFinish` rows of `system.cas_gc_log`, or on `blob_delete_failures > 0` in `RoundFinish` rows for failed `HEAD`, deletes and enqueue refusals together.
+- **Failed blob deletes:** alert on `phase_metrics['delete_chunk_jobs_failed'] > 0` in `DeleteScheduledBlobs` `PhaseFinish` rows of `system.cas_gc_log`, or on `blob_delete_failures > 0` in `RoundFinish` rows for failed `HEAD` requests and deletes together. For refused workers, alert on `phase_metrics['delete_chunk_job_schedule_failures'] > 0` in the same `PhaseFinish` rows: such a round can fail with `blob_delete_failures` at `0`.
 
 ### `FSCK` {#fsck-alerts}
 

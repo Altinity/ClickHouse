@@ -211,7 +211,7 @@ What it does:
 | `blobs_already_absent` | `UInt64` | The part of `blobs_deleted` that was already absent |
 | `blobs_replaced` | `UInt64` | Deletes refused because the body is newer than the condemned one |
 | `blobs_spared` | `UInt64` | Condemned blobs taken out of the pipeline because a ref names them again |
-| `blob_delete_failures` | `UInt64` | Failed `HEAD` requests, failed deletes, refused delete jobs |
+| `blob_delete_failures` | `UInt64` | Pending rows whose `HEAD` before the delete failed, or without a recorded answer to their delete |
 | `blob_deletes_answered` | `UInt64` | Blob deletes that got any answer |
 | `manifests_deleted` | `UInt64` | Manifests of removed parts whose delete request returned |
 | `mounts_fenced` | `UInt64` | Members with an expired mount lease that the round fenced |

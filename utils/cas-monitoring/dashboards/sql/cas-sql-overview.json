@@ -681,7 +681,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. A pool with `GC` disabled on every server is not counted here or in `≠1 leader`, and has no row in the tables. The table `Scheduler state per server` on the GC dashboard shows its servers as `Disabled`. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
+   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. A pool with `GC` disabled on every server is not counted here or in `≠1 leader`, and has no row in `GC leader and last success per disk`, `Garbage now` and `Pool inventory`. The table `Scheduler state per server` on the GC dashboard shows its servers as `Disabled`. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
    "targets": [
     {
      "datasource": {
@@ -2754,7 +2754,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, its pool has no leader, or the last round of its leader failed.",
+   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or a pool with waiting drops has no leader or its leader's last round failed.",
    "targets": [
     {
      "datasource": {
@@ -3327,7 +3327,7 @@
   {
    "type": "table",
    "title": "GC leader and last success per disk",
-   "description": "One row per disk and pool. last_success_age_s is the minimum over the servers of the pool: the age of its freshest success. NULL until a server of the pool has led a good round since start. Orange at 120 s, red at 600 s, as on the tile `Last GC`.",
+   "description": "One row per disk and pool with `GC` enabled on at least one server. last_success_age_s is the minimum over the servers of the pool: the age of its freshest success. NULL until a server of the pool has led a good round since start. Orange at 120 s, red at 600 s, as on the tile `Last GC`.",
    "targets": [
     {
      "refId": "A",
