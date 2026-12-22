@@ -472,7 +472,7 @@ std::vector<Gc::PreviewEntry> previewPendingDeletes(Gc & gc)
 namespace
 {
 
-void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob);
+void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob, uint64_t blob_count = kBlobs);
 void expectBodiesPresentOnlyFor(Backend & backend, const Pool & store, const std::set<uint64_t> & present);
 uint64_t failedCounter();
 
@@ -525,7 +525,19 @@ struct DirectBlobDeleteFixture
     uint64_t deleted = 0;
     uint64_t absent = 0;
     uint64_t replaced = 0;
-    BlobDeleteStats stats{bodies_deleted, deleted, absent, replaced};
+    uint64_t scheduling_failures = 0;
+    size_t failed_blob_entries = 0;
+
+    BlobDeleteStats makeStats()
+    {
+        return {
+            .bodies_deleted = bodies_deleted,
+            .deleted = deleted,
+            .absent = absent,
+            .replaced = replaced,
+            .scheduling_failures = scheduling_failures,
+            .failed_blob_entries = failed_blob_entries};
+    }
 };
 
 }
@@ -548,7 +560,8 @@ TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
             EXPECT_EQ(removals.front().expected_token, entry.token.value);
         };
 
-        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(limit), fixture.entries, 1, fixture.stats);
+        auto stats = fixture.makeStats();
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(limit), fixture.entries, 1, stats);
         ASSERT_EQ(coordinator.workerCount(), 1u);
         coordinator.runWorkerLoop(*op);
         EXPECT_EQ(requests, 1u);
@@ -558,14 +571,16 @@ TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
         EXPECT_EQ(fixture.absent, 0u);
         EXPECT_EQ(fixture.replaced, 0u);
 
-        uint64_t schedule_failures = 0;
-        size_t failed_entries = 0;
-        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true}, schedule_failures, failed_entries);
+        coordinator.snapshotJoinedStats();
+        EXPECT_EQ(stats.chunks_assigned, 1u);
+        EXPECT_EQ(stats.failed_requests, 0u);
+        EXPECT_EQ(stats.attempt_stats.keys_resent, 0u);
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
         EXPECT_FALSE(result.error);
         ASSERT_EQ(result.outcomes_by_blob_entry.size(), 1u);
         EXPECT_EQ(result.outcomes_by_blob_entry.front(), Removal::Removed);
-        EXPECT_EQ(schedule_failures, 0u);
-        EXPECT_EQ(failed_entries, 0u);
+        EXPECT_EQ(fixture.scheduling_failures, 0u);
+        EXPECT_EQ(fixture.failed_blob_entries, 0u);
     }
 }
 
@@ -573,20 +588,23 @@ TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
 TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsEmptyEntries)
 {
     DirectBlobDeleteFixture fixture(0);
-    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(1), fixture.entries, 1, fixture.stats), R"(!entries\.empty\(\))");
+    auto stats = fixture.makeStats();
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(1), fixture.entries, 1, stats), R"(!entries\.empty\(\))");
 }
 
 TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsZeroLimit)
 {
     DirectBlobDeleteFixture fixture(1);
-    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(0), fixture.entries, 1, fixture.stats),
+    auto stats = fixture.makeStats();
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(0), fixture.entries, 1, stats),
         "limit > 0 && limit <= kBulkDeleteMaxKeys");
 }
 
 TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsOversizedLimit)
 {
     DirectBlobDeleteFixture fixture(1);
-    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(kBulkDeleteMaxKeys + 1), fixture.entries, 1, fixture.stats),
+    auto stats = fixture.makeStats();
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(kBulkDeleteMaxKeys + 1), fixture.entries, 1, stats),
         "limit > 0 && limit <= kBulkDeleteMaxKeys");
 }
 #endif
@@ -616,7 +634,8 @@ TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
 
     expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "injected trial delete marker", [&]
     {
-        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(32), fixture.entries, kBlobTrialMinWorkers, fixture.stats);
+        auto stats = fixture.makeStats();
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(32), fixture.entries, kBlobTrialMinWorkers, stats);
         ASSERT_EQ(coordinator.workerCount(), kBlobTrialMinWorkers);
         /// One inline loop exercises the first assignment without racing any pool workers.
         coordinator.runWorkerLoop(*op);
@@ -629,10 +648,12 @@ TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
             EXPECT_TRUE(fixture.controller.trialRunning());
             EXPECT_EQ(fixture.controller.trialLargerSlotsForTest(), 0u);
         }
-        uint64_t schedule_failures = 0;
-        size_t failed_entries = 0;
-        auto result = std::move(coordinator).takeWaveResult({.ran_inline = true}, schedule_failures, failed_entries);
-        EXPECT_EQ(failed_entries, fixture.entries.size());
+        coordinator.snapshotJoinedStats();
+        EXPECT_EQ(stats.chunks_assigned, 1u);
+        EXPECT_EQ(stats.failed_requests, 1u);
+        EXPECT_EQ(fixture.failed_blob_entries, 0u);
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        EXPECT_EQ(fixture.failed_blob_entries, fixture.entries.size());
         EXPECT_EQ(fixture.deleted, 0u);
         result.rethrowIfFailed();
     });
@@ -644,19 +665,22 @@ TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
 
     /// The backend threw before removing any keys. Reuse eight of those unchanged observations.
     fixture.backend.delete_chunk_hook = {};
+    const size_t failed_entries_before_next_wave = fixture.failed_blob_entries;
     fixture.entries.resize(8);
     assignments = 0;
     {
-        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(4), fixture.entries, 1, fixture.stats);
+        auto stats = fixture.makeStats();
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(4), fixture.entries, 1, stats);
         coordinator.runWorkerLoop(*op);
         EXPECT_EQ(assignments, 2u);
         EXPECT_EQ(first_chunk.kind, BlobChunkSize::Kind::Regular);
         EXPECT_EQ(first_chunk.keys, 4u);
-        uint64_t schedule_failures = 0;
-        size_t failed_entries = 0;
-        auto result = std::move(coordinator).takeWaveResult({.ran_inline = true}, schedule_failures, failed_entries);
+        coordinator.snapshotJoinedStats();
+        EXPECT_EQ(stats.chunks_assigned, 2u);
+        EXPECT_EQ(stats.failed_requests, 0u);
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
         EXPECT_FALSE(result.error);
-        EXPECT_EQ(failed_entries, 0u);
+        EXPECT_EQ(fixture.failed_blob_entries, failed_entries_before_next_wave);
         EXPECT_EQ(fixture.deleted, 8u);
         EXPECT_EQ(fixture.absent, 0u);
         EXPECT_EQ(fixture.replaced, 0u);
@@ -1048,17 +1072,17 @@ TEST(CASGCRedeleteConcurrency, SameOutcomesAtConcurrencyOneAndFour)
 namespace
 {
 
-void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob)
+void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob, uint64_t blob_count)
 {
     bool graduated = false;
     for (int i = 0; i < 8 && !graduated; ++i)
     {
         const RoundReport rep = runRegularRoundReclaiming(gc);
         store->renewWatermarkOnce();
-        ASSERT_EQ(rep.bodies_deleted, 0u) << "no delete may run before the replacement is in place";
-        graduated = rep.intent_confirmed == kBlobs;
+        ASSERT_EQ(rep.bodies_deleted, 0u) << "no delete may run before all blobs are pending";
+        graduated = rep.intent_confirmed == blob_count;
     }
-    ASSERT_TRUE(graduated) << "the six blobs never became pending together";
+    ASSERT_TRUE(graduated) << "the " << blob_count << " blobs never became pending together";
 
     const auto intent = intentKeyOfCurrentBody(backend, store->layout(), blobRefOf(marked_blob));
     ASSERT_TRUE(intent && objectPresent(backend, *intent)) << "the intent must exist before the delete round";
@@ -1499,6 +1523,10 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
         const auto next = runRegularRoundReclaiming(gc);
         EXPECT_EQ(next.deleted, none_started ? kBlobs : 0u);
         EXPECT_EQ(next.absent, 0u);
+        EXPECT_EQ(next.body_delete_failed, 0u);
+        ASSERT_EQ(rows->rows.size(), 2u);
+        EXPECT_EQ(rows->rows.back().at(GcKey::delete_chunk_job_schedule_failures), 0u);
+        EXPECT_EQ(rows->rows.back().at(GcKey::blob_delete_errors), 0u);
         EXPECT_TRUE(allBlobsAbsent(*backend, *store));
     }
 }
@@ -4260,25 +4288,60 @@ TEST(CASGCRedeleteConcurrency, BlobWaveTimeIsTheWallTimeOfItsRequests)
     }
 }
 
-/// With two shards the phase row reports the wave time of both.
+/// Both shards contribute their own chunks and time. Each accepted answer already counts towards the round.
 TEST(CASGCRedeleteConcurrency, BlobWaveTimeSumsTheShards)
 {
+    BlobDeleteEvents events;
     ChunkSizeFixture fixture(/*concurrency=*/1, kBulkDeleteMaxKeys, /*attempt_timeout_ms=*/0, /*gc_shards=*/2);
     uint64_t next_blob = 1;
     const BlobSet set = publishNext(fixture, "v2", next_blob, 40);
     std::set<uint64_t> shards;
+    std::map<String, DeleteClass> expected_deletes;
     for (uint64_t b = set.first; b < set.first + set.count; ++b)
-        shards.insert(blobShard(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(numberedBlobHash(b))}, 2));
+    {
+        shards.insert(blobShard(blobRefOf(b), 2));
+        expected_deletes.emplace(blobHashOf(b), kDeleted);
+    }
     ASSERT_EQ(shards.size(), 2u) << "both shards have keys to delete";
+    ASSERT_EQ(expected_deletes.size(), set.count);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    dropRefTransition(*fixture.backend, fixture.store->layout(), set.ns, "tbl", set.ref);
+    ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*fixture.backend, *fixture.gc, fixture.store, set.first, set.count));
+    ASSERT_TRUE(fixture.backend->takeRequests().empty());
+
     constexpr uint64_t request_ms = 7;
     fixture.backend->request_us = [&](size_t) { return request_ms * 1000; };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    fixture.store->setEventSink(events.sink());
 
-    const auto sizes = fixture.reclaim(set);
-    ASSERT_GE(sizes.size(), 2u);
-    EXPECT_EQ(rows->total("delete_blob_wave_microseconds"), sizes.size() * request_ms * 1000);
+    const auto report = runRegularRoundReclaiming(*fixture.gc);
+    const auto requests = fixture.backend->takeRequests();
+    ASSERT_GE(requests.size(), 2u);
+    ASSERT_EQ(rows->rows.size(), 1u);
+    /// No retries or partial answers in this run, so each assigned chunk reached the backend exactly once.
+    EXPECT_EQ(rows->rows.front().at(GcKey::delete_chunks), requests.size());
+    EXPECT_EQ(rows->rows.front().at(GcKey::delete_blob_wave_microseconds), requests.size() * request_ms * 1000);
+    EXPECT_EQ(report.bodies_deleted, set.count);
+    EXPECT_EQ(report.deleted, set.count);
+    EXPECT_EQ(report.absent, 0u);
+    EXPECT_EQ(report.replaced, 0u);
+    EXPECT_EQ(report.body_delete_failed, 0u);
+    const auto [applied, event_count] = events.take();
+    EXPECT_EQ(event_count, set.count);
+    EXPECT_EQ(applied, expected_deletes);
+    EXPECT_TRUE(blobSetAbsent(*fixture.backend, *fixture.store, set));
+
+    fixture.store->renewWatermarkOnce();
+    const auto empty_round = runRegularRoundReclaiming(*fixture.gc);
+    ASSERT_EQ(rows->rows.size(), 2u);
+    EXPECT_EQ(rows->rows.back().at(GcKey::delete_chunks), 0u);
+    EXPECT_EQ(rows->rows.back().at(GcKey::delete_blob_wave_microseconds), 0u);
+    EXPECT_EQ(empty_round.bodies_deleted, 0u);
+    EXPECT_EQ(empty_round.deleted, 0u);
+    EXPECT_EQ(empty_round.body_delete_failed, 0u);
+    EXPECT_TRUE(fixture.backend->takeRequests().empty());
+    EXPECT_EQ(events.take().second, 0u);
 }
 
 /// A store whose batch costs twice a single delete per key: 48 workers end a large wave at one key per request, every

@@ -822,17 +822,16 @@ BlobDeleteJobsResult Gc::runRedeleteIoJobs(
 }
 
 void Gc::addWaveStatsToRound(
-    RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_assigned, size_t failed_requests,
-    const BlobDeleteJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const
+    RedeleteRoundContext & ctx, uint64_t elapsed_us, const BlobDeleteJobsResult & jobs, const BlobDeleteStats & stats) const
 {
+    /// The references in `stats` already update the round. Add only this shard's deltas.
     ctx.delete_blob_wave_microseconds += elapsed_us;
-
-    ctx.delete_chunks += chunks_assigned;
+    ctx.delete_chunks += stats.chunks_assigned;
     ctx.delete_jobs_scheduled += jobs.scheduled;
-    ctx.delete_attempt_stats.attempts_no_response += attempt_stats.attempts_no_response;
-    ctx.delete_attempt_stats.keys_resent += attempt_stats.keys_resent;
-    ctx.delete_attempt_stats.throttle_answers += attempt_stats.throttle_answers;
-    ctx.delete_chunk_jobs_failed += failed_requests;
+    ctx.delete_attempt_stats.attempts_no_response += stats.attempt_stats.attempts_no_response;
+    ctx.delete_attempt_stats.keys_resent += stats.attempt_stats.keys_resent;
+    ctx.delete_attempt_stats.throttle_answers += stats.attempt_stats.throttle_answers;
+    ctx.delete_chunk_jobs_failed += stats.failed_requests;
     ctx.delete_blob_keys_per_chunk = conditionalDeleteKeysPerChunk();
 }
 
@@ -851,7 +850,9 @@ void Gc::redeleteBlobs(
         .bodies_deleted = ctx.report.bodies_deleted,
         .deleted = ctx.report.deleted,
         .absent = ctx.report.absent,
-        .replaced = ctx.report.replaced};
+        .replaced = ctx.report.replaced,
+        .scheduling_failures = ctx.delete_chunk_job_schedule_failures,
+        .failed_blob_entries = ctx.report.body_delete_failed};
     /// Shards run sequentially. The previous coordinator must release its trial state before the next one configures it.
     ShardBlobDeleteCoordinator coordinator(
         BlobDeleteDependencies{
@@ -870,7 +871,7 @@ void Gc::redeleteBlobs(
         stats);
     /// Refuse new attempts, including a retry already taken by a worker, as soon as the wave stops.
     const Liveness is_attempt_allowed_by_wave = [&coordinator] { return !coordinator.isStopped(); };
-    ShardBlobDeleteCoordinator::WaveResult result;
+    BlobDeleteResult result;
     try
     {
         const uint64_t wave_started_us = mono_us_fn();
@@ -879,9 +880,9 @@ void Gc::redeleteBlobs(
             [&coordinator](CasOperation & job_op) { coordinator.runWorkerLoop(job_op); });
         const uint64_t wave_ended_us = mono_us_fn();
         const uint64_t elapsed_us = wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
-        addWaveStatsToRound(
-            ctx, elapsed_us, coordinator.chunksAssigned(), coordinator.failedRequestCount(), jobs, coordinator.attemptStats());
-        result = std::move(coordinator).takeWaveResult(jobs, ctx.delete_chunk_job_schedule_failures, ctx.report.body_delete_failed);
+        coordinator.snapshotJoinedStats();
+        addWaveStatsToRound(ctx, elapsed_us, jobs, stats);
+        result = std::move(coordinator).takeWaveResult(jobs);
     }
     catch (...)
     {

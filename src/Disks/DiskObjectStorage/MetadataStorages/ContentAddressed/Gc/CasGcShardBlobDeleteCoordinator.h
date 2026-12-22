@@ -38,31 +38,42 @@ struct BlobDeleteDependencies
     const BlobDeleteTestHooks & test_hooks;
 };
 
-/// Acknowledged outcomes must reach the round report even if collecting worker results throws.
+/// One instance per shard. References update the round directly, even if a later step throws.
 struct BlobDeleteStats
 {
+    /// Workers record accepted answers under the queue mutex.
     size_t & bodies_deleted;
     uint64_t & deleted;
     uint64_t & absent;
     uint64_t & replaced;
+
+    /// The round thread charges these only when constructing the result.
+    uint64_t & scheduling_failures;
+    size_t & failed_blob_entries;
+
+    /// Per-shard deltas captured after the runner returns and before result construction can fail.
+    uint64_t chunks_assigned = 0;
+    size_t failed_requests = 0;
+    ConditionalDeleteAttemptStats attempt_stats{};
+};
+
+/// Known outcomes must be applied in fold order even when another request failed.
+struct BlobDeleteResult
+{
+    std::vector<std::optional<Removal>> outcomes_by_blob_entry;
+    std::exception_ptr error;
+
+    void rethrowIfFailed() const
+    {
+        if (error)
+            std::rethrow_exception(error);
+    }
 };
 
 /// Coordinates conditional blob deletes for one shard. The runner joins its workers before the round applies their answers.
 class ShardBlobDeleteCoordinator
 {
 public:
-    struct WaveResult
-    {
-        std::vector<std::optional<Removal>> outcomes_by_blob_entry;
-        std::exception_ptr error;
-
-        void rethrowIfFailed() const
-        {
-            if (error)
-                std::rethrow_exception(error);
-        }
-    };
-
     /// Borrow `entries_` in fold order and `stats_` through destruction. Join all workers before consuming results.
     ShardBlobDeleteCoordinator(
         const BlobDeleteDependencies & dependencies, const std::vector<BodyDelete> & entries_, size_t concurrency, BlobDeleteStats & stats_);
@@ -74,13 +85,13 @@ public:
 
     /// Read by the round thread after join, including the runner's exceptional exit.
     std::exception_ptr rankedRequestError() const noexcept;
-    uint64_t chunksAssigned() const;
-    size_t failedRequestCount() const;
-    ConditionalDeleteAttemptStats attemptStats() const;
+
+    /// Call once after the runner returns normally, before `takeWaveResult` moves the failed requests.
+    void snapshotJoinedStats();
 
     /// Consume the outcomes once after join and statistics collection. Do not retry if this throws.
     /// The caller can still read `rankedRequestError` while handling the exception.
-    WaveResult takeWaveResult(const BlobDeleteJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&;
+    BlobDeleteResult takeWaveResult(const BlobDeleteJobsResult & jobs) &&;
 
     /// Both errors must be present. An equal priority keeps the previously selected error.
     static bool hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous);
@@ -181,10 +192,7 @@ private:
     void logFailedChunks(const std::vector<FailedChunk> & failed_chunks, uint64_t failed_chunk_entries) const;
     void collectWorkerErrors(const BlobDeleteJobsResult & jobs, std::vector<std::exception_ptr> & errors) const;
     void recordSchedulingFailure(
-        const BlobDeleteJobsResult & jobs,
-        uint64_t pending_blob_entries,
-        uint64_t & schedule_failures,
-        std::vector<std::exception_ptr> & errors) const;
+        const BlobDeleteJobsResult & jobs, uint64_t pending_blob_entries, std::vector<std::exception_ptr> & errors);
     void logPendingBlobEntries(const std::vector<BlobEntryState> & entry_states, uint64_t pending_blob_entries) const;
     static std::exception_ptr selectWaveError(const std::vector<std::exception_ptr> & errors, const std::exception_ptr & ranked_error);
 

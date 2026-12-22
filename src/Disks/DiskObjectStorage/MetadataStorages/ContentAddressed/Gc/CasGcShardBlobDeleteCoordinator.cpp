@@ -251,22 +251,12 @@ std::exception_ptr ShardBlobDeleteCoordinator::rankedRequestError() const noexce
     return request_failures.ranked_error;
 }
 
-uint64_t ShardBlobDeleteCoordinator::chunksAssigned() const
+void ShardBlobDeleteCoordinator::snapshotJoinedStats()
 {
     std::lock_guard lock(blob_chunk_mutex);
-    return delete_queue.chunks_assigned;
-}
-
-size_t ShardBlobDeleteCoordinator::failedRequestCount() const
-{
-    std::lock_guard lock(blob_chunk_mutex);
-    return request_failures.failed_chunks.size();
-}
-
-ConditionalDeleteAttemptStats ShardBlobDeleteCoordinator::attemptStats() const
-{
-    std::lock_guard lock(blob_chunk_mutex);
-    return attempt_stats;
+    wave_stats.chunks_assigned = delete_queue.chunks_assigned;
+    wave_stats.failed_requests = request_failures.failed_chunks.size();
+    wave_stats.attempt_stats = attempt_stats;
 }
 
 bool ShardBlobDeleteCoordinator::hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous)
@@ -621,12 +611,12 @@ void ShardBlobDeleteCoordinator::collectWorkerErrors(const BlobDeleteJobsResult 
 }
 
 void ShardBlobDeleteCoordinator::recordSchedulingFailure(
-    const BlobDeleteJobsResult & jobs,
-    uint64_t pending_blob_entries,
-    uint64_t & schedule_failures,
-    std::vector<std::exception_ptr> & errors) const
+    const BlobDeleteJobsResult & jobs, uint64_t pending_blob_entries, std::vector<std::exception_ptr> & errors)
 {
-    ++schedule_failures;
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        ++wave_stats.scheduling_failures;
+    }
     const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
     if (jobs.ran_inline)
         LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
@@ -659,13 +649,12 @@ std::exception_ptr ShardBlobDeleteCoordinator::selectWaveError(
     return first_error;
 }
 
-ShardBlobDeleteCoordinator::WaveResult ShardBlobDeleteCoordinator::takeWaveResult(
-    const BlobDeleteJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&
+BlobDeleteResult ShardBlobDeleteCoordinator::takeWaveResult(const BlobDeleteJobsResult & jobs) &&
 {
     if (test_hooks.wave_fault_hook)
         test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::FinishWave);
 
-    WaveResult result;
+    BlobDeleteResult result;
     std::vector<BlobEntryState> joined_entry_states;
     RequestFailures joined_failures;
     WaveDiagnostics joined_diagnostics;
@@ -689,15 +678,16 @@ ShardBlobDeleteCoordinator::WaveResult ShardBlobDeleteCoordinator::takeWaveResul
 
     const uint64_t pending_blob_entries = static_cast<uint64_t>(std::ranges::count(joined_entry_states, BlobEntryState::Pending));
     if (jobs.job_schedule_error)
-        recordSchedulingFailure(jobs, pending_blob_entries, schedule_failures, errors);
+        recordSchedulingFailure(jobs, pending_blob_entries, errors);
     if (pending_blob_entries && jobs.ran_inline)
         logPendingBlobEntries(joined_entry_states, pending_blob_entries);
 
     const uint64_t entries_without_delete_outcome = failed_chunk_entries + pending_blob_entries;
     if (entries_without_delete_outcome)
     {
+        std::lock_guard lock(blob_chunk_mutex);
         ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed, entries_without_delete_outcome);
-        failed_blob_entries += entries_without_delete_outcome;
+        wave_stats.failed_blob_entries += entries_without_delete_outcome;
     }
 
     result.error = selectWaveError(errors, joined_failures.ranked_error);

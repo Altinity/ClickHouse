@@ -375,6 +375,7 @@ struct RefScanSummary
 class RefPlan;
 class RoundInput;
 struct NamespaceJanitorResult;
+struct BlobDeleteStats;
 RefPlan buildRefWalkPlan(RoundInput && round_input);
 
 namespace tests
@@ -1174,8 +1175,7 @@ private:
         const std::function<void(CasOperation &)> & job);
 
     void addWaveStatsToRound(
-        RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_assigned, size_t failed_requests,
-        const BlobDeleteJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const;
+        RedeleteRoundContext & ctx, uint64_t elapsed_us, const BlobDeleteJobsResult & jobs, const BlobDeleteStats & stats) const;
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
