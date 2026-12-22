@@ -4906,6 +4906,7 @@ void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
 #ifndef DEBUG_OR_SANITIZER_BUILD
         /// Constructing LOGICAL_ERROR aborts in debug and sanitizer builds.
         {DB::ErrorCodes::LOGICAL_ERROR, DB::ErrorCodes::CAS_DELETE_MARKER, false},
+        {DB::ErrorCodes::LOGICAL_ERROR, DB::ErrorCodes::LIMIT_EXCEEDED, true},
 #endif
     };
     for (const auto & [request_error, bookkeeping_error, request_error_wins] : cases)
@@ -5018,6 +5019,7 @@ TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)
         {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::LIMIT_EXCEEDED, true},
         {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::CAS_DELETE_MARKER, true},
         {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::CAS_DELETE_MARKER, false},
+        {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::LIMIT_EXCEEDED, true},
         {std::nullopt, DB::ErrorCodes::LIMIT_EXCEEDED, false},
     };
     for (const auto & [request_error, apply_error, request_error_wins] : cases)
