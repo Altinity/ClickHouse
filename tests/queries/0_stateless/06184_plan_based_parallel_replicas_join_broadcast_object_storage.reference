@@ -1,0 +1,6 @@
+-- plan steps
+Aggregating Join Union ReadFromMergeTree ReadFromParallelReplicas ReadFromObjectStorage
+-- result
+1000	999000
+-- failed secondary queries
+0
