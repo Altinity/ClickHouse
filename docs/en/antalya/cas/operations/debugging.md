@@ -300,21 +300,21 @@ What to do:
 
 The first write to a new table namespace (`CREATE TABLE`, an `INSERT`, a `FREEZE`, a part move) adds a `Creating` row to the catalog `cas/ref_catalog`. The row turns `Live` once the namespace exists. A row left `Creating` owns no data. But when every table of a pool is dropped, such rows alone keep `GC` from deleting anything: an empty pool is proven empty only by a catalog with no rows.
 
-`cas-fsck` prints one line per `Creating` row: the namespace, the creator's server id and writer epoch, and the state of the creator's mount lease object (its "slot"). `namespaces_creating_stalled` counts `terminal` rows, `namespaces_creating_unproven` the others.
+`cas-fsck` prints one line per `Creating` row: the namespace, the creator's server id and writer epoch, and the state of the creator's mount lease object. `namespaces_creating_stalled` counts `terminal` rows, `namespaces_creating_unproven` the others.
 
-| Creator's slot | What the `GC` leader does | Your action |
+| Creator's mount lease | What the `GC` leader does | Your action |
 |---|---|---|
 | `terminal` | The next round cancels the row | None |
-| `live` | Nothing yet. The row turns `terminal` when the creator mounts again or when `GC` fences its slot | None, unless the creator keeps running (see below), or the creator is gone for good: then [remove the member](/antalya/cas/operations/servers#remove-dead) |
-| `absent` | Keeps the row while the slot is absent | None |
-| `undecodable` | Keeps the row and warns once per round | Decode the slot: `cas-inspect '<pool prefix>/gc/server-roots/<server id>/mount'` |
+| `live` | Nothing yet. The row turns `terminal` when the creator mounts again or when `GC` fences its mount lease | None, unless the creator keeps running (see below), or the creator is gone for good: then [remove the member](/antalya/cas/operations/servers#remove-dead) |
+| `absent` | Keeps the row while the mount lease object is absent | None |
+| `undecodable` | Keeps the row and warns once per round | Decode the object: `cas-inspect '<pool prefix>/gc/server-roots/<server id>/mount'` |
 
 A creation that fails on a server that keeps running leaves a `live` row. That server cancels it on a later tick of its `GC` scheduler, leader or not. It does not when the disk is read-only, `GC` is disabled, or `GC` is stopped there: restart that server then. If you still want the namespace, run the statement again on the same server:
 
 - An `INSERT` into the same table, or a `FREEZE` with the same `WITH NAME`, finishes the same namespace.
 - A `CREATE TABLE` without `UUID`, or a `FREEZE` without `WITH NAME`, writes a new namespace and leaves the old row for that cancel.
 
-A table drop or open that meets a `Creating` row names the creator's server id, its writer epoch and the state of its slot.
+A table drop or open that meets a `Creating` row names the creator's server id, its writer epoch and the state of its mount lease.
 
 ## Pool members {#who-holds-mount}
 
@@ -346,7 +346,7 @@ ORDER BY event_time_microseconds;
 
 `attempts` counts the write attempts of one renewal. Reads that settle an attempt are not counted.
 
-The server log, at the default level, has one warning at the first retry, then one recovery line or one fence warning, plus one line per remount attempt. Every single retry is at `DEBUG` level.
+The server log, at the default level, has no line for the first retry. Each retry is logged at `DEBUG`. A renewal that needed retries ends with one `INFO` line `recovered after N physical attempts` or one `WARNING` line `fenced after N physical attempts`. Each remount attempt adds one line.
 
 | `MountLeaseRenew` `status`, `reason` | Meaning |
 |---|---|
@@ -354,14 +354,14 @@ The server log, at the default level, has one warning at the first retry, then o
 | `Ok`, `AttemptRetried` | A later identical attempt landed. Same writer epoch |
 | `Conflict`, `SlotFenced` | `GC` fenced this server's lease |
 | `Conflict`, `SlotStateUncertain` | The same writer epoch moved past this renewal |
-| `Conflict`, `HolderEpochNewer` | A newer writer epoch holds the slot |
-| `Conflict`, `HolderForeign` | Another server holds the slot |
-| `Conflict`, `ObjectAbsent` | The slot is gone: the pool prefix was removed or renamed outside `CAS` |
+| `Conflict`, `HolderEpochNewer` | A newer writer epoch holds the mount lease |
+| `Conflict`, `HolderForeign` | Another server holds the mount lease |
+| `Conflict`, `ObjectAbsent` | The mount lease object is gone: the pool prefix was removed or renamed outside `CAS` |
 | `Failed`, `LeaseDeadlineExceeded` | A bounded renewal ran out of lease before it landed. Check store latency, and whether the host paused (VM suspend: `BOOTTIME` moved) |
 | `Failed`, `RequestDeadlineExceeded` | The request window (`cas_request_window_ms`, default 120 s) ran out first |
 | `Failed`, `OutcomeUnresolved` | No attempt settled before the renewal gave up |
-| `Failed`, `ServerStopping` | Shutdown or a remount cancelled the renewal. Expected during a clean shutdown |
-| `Failed`, `FenceLost` | Another lease loss or a shutdown step closed writes meanwhile |
+| `Failed`, `ServerStopping` | A shutdown cancelled the renewal. Expected during a clean shutdown |
+| `Failed`, `FenceLost` | Writes were closed meanwhile: another lease loss, a remount that parked the server, or `SYSTEM CAS FORGET` |
 | `Failed`, `ErrorPermanent` | A local failure, or the store proved the write did not apply. The background renewal tries again |
 | `Failed`, empty `reason` | A defect: [file a bug](#filing-a-bug) with the rows around it |
 

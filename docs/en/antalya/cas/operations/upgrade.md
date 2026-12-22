@@ -11,7 +11,7 @@ doc_type: 'guide'
 
 **The conversion is offline and one-way.** A [pool](/antalya/cas/how-it-works#glossary) written by release 26.6 must be converted once before a server of this release can use it. After the point of no return (the `M6` line of step 7), no 26.6 server can open the pool. The only way back is the [recovery copy](#recovery-copy) of step 4. Plan for at least three minutes of downtime plus the copy. **On AWS S3 the copy and the rollback are untested: rehearse both on a small test pool first.**
 
-The conversion tool ("the tool") is `cas-migrate-pool`, a command of `clickhouse-disks`. Its output calls the conversion "migration".
+The conversion tool ("the tool") is `cas-migrate-pool`, a command of `clickhouse-disks`. Its output calls the conversion "migration". "This release" on this page is 26.8 or later.
 
 ## Who needs this page {#who-needs-it}
 
@@ -90,7 +90,7 @@ Stop inserts first. Keep the 26.6 servers running. On one 26.6 server:
 SYSTEM CAS FSCK 'cas'
 ```
 
-`dangling`, `corrupted_runs` and `chain_broken` must be `0`. If not, do not convert: keep running 26.6 and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). This is the last check: `cas-fsck` of this release refuses a 26.6 pool.
+`dangling`, `corrupted_runs`, `chain_broken`, `lifeless_keys` and `unchecked` must be `0`. These are the 26.6 column names; this release names the columns differently ([output](/antalya/cas/reference/statements#output-fsck)). If not, do not convert: keep running 26.6 and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). This is the last check: `cas-fsck` of this release refuses a 26.6 pool.
 
 Record the row counts on every server. A table that is not replicated exists on one server only.
 
@@ -148,11 +148,14 @@ A `BACKUP` replaces neither part: it holds table files, not the pool.
 
 ### Step 5: install this release and fix the configuration {#config-keys}
 
-On every host, install this release. Do not start the server. The package enables the service again, so disable it:
+On every host, install this release. Do not start the server. The package enables the service again, so disable it, then check the installed build:
 
 ```bash
 sudo systemctl disable clickhouse-server
+clickhouse-server --version
 ```
+
+The version must be 26.8 or later, for example `ClickHouse server version 26.8.65.20001.altinityantalya.`
 
 The tool reads the server configuration, so fix these keys on every host now, inside `<storage_configuration><disks><DISK_NAME>`. Other keys load as in 26.6.
 
@@ -169,11 +172,12 @@ Changed defaults:
 
 | Key | 26.6 default | Default now | Action |
 |---|---|---|---|
-| `cas_gc_round_redelete_budget`, `cas_gc_round_ref_cleanup_budget`, `cas_gc_round_handoff_prefix_wholesale_budget`, `cas_gc_round_outcome_entry_budget` | `5000` | `0` (no limit) | Set `5000` (recommended) |
+| `cas_gc_round_redelete_budget`, `cas_gc_round_ref_cleanup_budget`, `cas_gc_round_outcome_entry_budget` | `5000` | `0` (no limit) | Set `5000` (recommended) |
+| `cas_gc_round_handoff_prefix_wholesale_budget` | `5000` | `0` (no limit) | Leave unset ([why](/antalya/cas/configuration#advanced-gc-pacing-settings)) |
 | `cas_gc_io_concurrency` | `16` | `48` | Set `16` if the store answers `SlowDown` |
 | `cas_mount_lease_ttl_ms` | `30000` | `40000` | None |
 
-Without the budgets, the first rounds of the new [`GC` leader](/antalya/cas/how-it-works#glossary) can run long on the 26.6 backlog and delay the fence of dead servers.
+Without the three budgets, the first rounds of the new [`GC` leader](/antalya/cas/how-it-works#glossary) can run long on the 26.6 backlog and delay the fence of dead servers. They only keep the 26.6 limits: remove the three lines when `duration_microseconds` of the `RoundFinish` rows in `system.cas_gc_log` is back at its usual level.
 
 ### Step 6: dry run {#dry-run}
 
@@ -229,7 +233,7 @@ M9: 14 marker(s) removed, 0 already gone, 0 left because they changed during the
 migration complete
 ```
 
-Up to `M6` the tool writes only [deletion intents](/antalya/cas/how-it-works#glossary), which 26.6 ignores, a probe object it deletes again, and the `gc_fenced` flag in the mount slot of a killed server (the `N fenced` count of the `M2` line). The tool exits with `0` after `migration complete`. If it stops otherwise (a refusal, Ctrl-C, a closed SSH session), keep every server stopped and see [if the tool refuses](#refusals) or [if the conversion stops](#interrupted).
+Up to `M6` the tool writes only [deletion intents](/antalya/cas/how-it-works#glossary), which 26.6 ignores, a probe object it deletes again, and the `gc_fenced` flag in the mount lease object of a killed server (the `N fenced` count of the `M2` line). The tool exits with `0` after `migration complete`. If it stops otherwise (a refusal, Ctrl-C, a closed SSH session), keep every server stopped and see [if the tool refuses](#refusals) or [if the conversion stops](#interrupted).
 
 ### Step 8: start the servers {#start}
 
@@ -401,7 +405,7 @@ Only for a pool over local object storage. A write that 26.6 did not finish can 
 
 ### Go back before `M6` {#back-before-m6}
 
-`min_reader_generation` is `1`: the tool stopped before the `M6` line. The tool wrote only the items listed under [step 7](#convert). A 26.6 server whose slot the tool fenced starts normally: it takes a new writer epoch at once, without a wait. On every host:
+`min_reader_generation` is `1`: the tool stopped before the `M6` line. The tool wrote only the items listed under [step 7](#convert). A 26.6 server whose mount lease the tool fenced starts normally: it takes a new writer epoch at once, without a wait. On every host:
 
 1. Check that nothing uses the pool, as in step 3.
 2. Install 26.6.8.20004 again.
@@ -431,6 +435,6 @@ After the `M6` line only the step 4 copy can go back. Every write since step 4 i
    ```
 
 4. In the disk `<endpoint>`, replace `BUCKET` with `COPY_BUCKET` and keep the prefix. Do not copy the copy back over the converted pool: the objects of this release would stay beside the 26.6 objects.
-5. On one host, run `sudo systemctl enable --now clickhouse-server` and `SYSTEM CAS FSCK 'cas'`: `dangling`, `corrupted_runs` and `chain_broken` must be `0`. Then start the other hosts and the clients.
+5. On one host, run `sudo systemctl enable --now clickhouse-server` and `SYSTEM CAS FSCK 'cas'`: `dangling`, `corrupted_runs`, `chain_broken`, `lifeless_keys` and `unchecked` must be `0`, as in [step 1](#check-with-26-6). Then start the other hosts and the clients.
 
 **Replicated tables:** Keeper is not part of the copy. Inserts, merges, mutations and fetches on servers of this release change the part list in Keeper, and the copy lacks those parts. Roll back a replicated table only if none of them ran on it. After a test rollback with such inserts, 26.6 logged `Part ... is lost forever`; the table stayed writable without those rows.

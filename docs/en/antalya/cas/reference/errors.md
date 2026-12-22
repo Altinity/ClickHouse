@@ -32,45 +32,43 @@ Code 210 `NETWORK_ERROR` unless stated. The refusal is a state, not damage: the 
 
 **If the message also holds a phrase of [commit outcome](#commit-outcome)** (`is durable but was not acknowledged`, `outcome is unknown`, `this write was not attempted`), that phrase decides, and the rows below do not apply.
 
-**A failed `INSERT` into a `MergeTree` table that deduplicates inserts:** do not retry after a refusal of this section; reconcile. Only the `was not sent` rows are safe to retry. See [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree).
-
 | Message contains | Meaning | Fix |
 |---|---|---|
-| `refused until the mount lease renewal is confirmed` | The lease has too little time left, so reads and writes of the disk are refused. Refused before a request was sent, unless the message also has a commit phrase | Retry after the renewal. [Writes paused](/antalya/cas/operations/health#writes-paused) |
+| `refused until the mount lease renewal is confirmed` | The lease has too little time left, so reads and writes of the disk are refused. Refused before a request was sent, unless the message also has a commit phrase | A failed `INSERT`: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). [Writes paused](/antalya/cas/operations/health#writes-paused) |
 | `lost or re-armed its lease` | The mount lost its lease or restarted its mount, or the table was reopened. Refusals continue while the disk is not `Live` | Wait for `Live` in `system.cas_disks`. [Writes paused](/antalya/cas/operations/health#writes-paused) |
 | `this table's runtime was detached` | The table was closed on this server while the statement ran | Retry the statement or reopen the table |
-| `was not sent: the mount lease has too little time left, so writes are paused` | The upload of a part manifest was refused before any request. The part was not written | Retry when `Live`: [failed insert](/antalya/cas/operations/health#failed-insert) |
-| `was not sent: the request window ran out before the first attempt` | The same, but `cas_request_window_ms` ended first | Retry: [failed insert](/antalya/cas/operations/health#failed-insert) |
+| `was not sent: the mount lease has too little time left, so writes are paused` | The upload of a part manifest was refused before any request | Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `was not sent: the request window ran out before the first attempt` | The same, but `cas_request_window_ms` ended first | Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `no lease budget` | A read of a pool object was refused for lack of lease time | Retry after the renewal |
 | `mount fence tripped` | The server lost its write right during the request | Wait for `Live`. [Writes paused](/antalya/cas/operations/health#writes-paused) |
 | `TRANSIENT unavailability, not damage` | Suffix of the refusals above | None |
-| `mount lease not held; backing may be temporarily unreachable` | `content-addressed disk '...'` is not `Live`. It is admitted again once the disk recovers | Wait for `Live`. A failed `INSERT`: unknown outcome, reconcile first, see [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). For a table on another disk: [startup errors](/antalya/cas/operations/troubleshooting#other-startup) |
+| `mount lease not held; backing may be temporarily unreachable` | `content-addressed disk '...'` is not `Live`. It is admitted again once the disk recovers | Wait for `Live`. A failed `INSERT`: rows: maybe, after the next restart. Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). For a table on another disk: [startup errors](/antalya/cas/operations/troubleshooting#other-startup) |
 | `the mount lease was lost and the server is remounting` | `state_detail` of `system.cas_disks` while the server remounts | [Mount renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow) |
 
 ## Commit outcome {#commit-outcome}
 
-These messages say whether the rows of a failed write can still appear. One message can hold another inside brackets: the first phrase in the order of [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) decides. The code is that of the underlying failure, usually 210 `NETWORK_ERROR`; it does not tell the cases apart. The verdicts are for `MergeTree`. "With deduplication" means `non_replicated_deduplication_window` above `0`: there a plain retry can be skipped and lose rows. `ReplicatedMergeTree`: [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
+These messages say whether the rows of a failed write can still appear. The full table, its order and the reconcile steps are on [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree); the first phrase of that table that the message contains decides. The verdict words below are the same. The code, usually 210 `NETWORK_ERROR`, does not tell the cases apart. `ReplicatedMergeTree`: [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
 
 | Message contains | Code | Verdict |
 |---|---|---|
 | `CAS write could not be committed (...); retrying later` | `NETWORK_ERROR` | Wrapper: the phrase in the brackets decides |
 | `CAS request did not complete (...); retrying later` | `NETWORK_ERROR` | A read or request gave up. The cause is in the brackets |
-| `this write was not attempted` | usually `NETWORK_ERROR` | Not written. An earlier write is not settled, or the table needs recovery. Retry when `Live`; with deduplication, reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `the part is never published` | usually `NETWORK_ERROR` | Not written; retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `is durable but was not acknowledged` | usually `NETWORK_ERROR` | Unknown; reconcile first. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `outcome is unknown` | usually `NETWORK_ERROR` | Unknown; reconcile first. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `nothing is durable, so a retry cannot duplicate this transaction` | `INVALID_STATE` or `NETWORK_ERROR` | Not written. Retry when `Live`; with deduplication, reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `CLOSED by a successor's tombstone` | `INVALID_STATE` | Not written. Retry when `Live`; with deduplication, reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `this item was not attempted and can be retried` | `NETWORK_ERROR` | Not written. Retry when `Live`; with deduplication, reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | `NETWORK_ERROR` | Not written. Retry when `Live`; with deduplication, reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `nothing was named` | `NETWORK_ERROR` | Not written; retry. A part manifest upload failed. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `is UNCERTAIN: ... attempt(s) sent` | `NETWORK_ERROR` | Not written; retry. A part manifest upload gave up. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | Not written; retry. A manifest upload was refused. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `remained ambiguous after 8 attempts` | `NETWORK_ERROR` | Not written; retry. A blob upload failed 8 times. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `this write was not attempted` | usually `NETWORK_ERROR` | An earlier write is not settled. Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `the part is never published` | usually `NETWORK_ERROR` | Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `is durable but was not acknowledged` | usually `NETWORK_ERROR` | Rows: maybe, after the next restart. Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `outcome is unknown` | usually `NETWORK_ERROR` | Rows: maybe, after the next restart. Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `nothing is durable, so a retry cannot duplicate this transaction` | `INVALID_STATE` or `NETWORK_ERROR` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `CLOSED by a successor's tombstone` | `INVALID_STATE` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `this item was not attempted and can be retried` | `NETWORK_ERROR` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | `NETWORK_ERROR` | Rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `nothing was named` | `NETWORK_ERROR` | A part manifest upload failed. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `is UNCERTAIN: ... attempt(s) sent` | `NETWORK_ERROR` | A part manifest upload gave up. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | A manifest upload was refused. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `remained ambiguous after 8 attempts` | `NETWORK_ERROR` | A blob upload failed 8 times. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `impossible foreign interference` | `CORRUPTED_DATA` | Another writer's object at this table's key. The server remounts. [Wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
 | `did not converge after 100 decisions` | `NETWORK_ERROR` | A conditional write lost 100 races with other writers |
 | `did not converge after ... walks` | `NETWORK_ERROR` | Recovery of a table's ref log kept restarting. The next touch retries |
-| `the operation is no longer admitted` | `NETWORK_ERROR` | Not written, unless the message also has a commit phrase. Retry when `Live`; with deduplication, reconcile. See [lease and admission](#lease-and-admission) |
+| `the operation is no longer admitted` | `NETWORK_ERROR` | Unless the message also has a phrase above: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 
 ## Table removal {#table-removal}
 
@@ -164,7 +162,7 @@ Messages of `cas-fsck` and `SYSTEM CAS FSCK`. Exit codes and options are in [too
 | `are refused as corrupt by a GC round` | `BAD_ARGUMENTS` | `GC` cannot advance past a corrupt run or seal |
 | `are malformed or unresolvable` | `BAD_ARGUMENTS` | Keys no writer produces under the pool prefix |
 | `are not deletion intents` | `BAD_ARGUMENTS` | Objects under `blob-intents/` that are no intent |
-| `check(s) could not be completed` | `BAD_ARGUMENTS` | The scan could not read an intent, a body, a slot or the `GC` state. Not clean |
+| `check(s) could not be completed` | `BAD_ARGUMENTS` | The scan could not read an intent, a body, a mount lease object or the `GC` state. Not clean |
 | `have no deletion intent while their body is present` | `BAD_ARGUMENTS` | `GC` would delete the body without warning a writer. Stop `GC` on every server of the pool ([hold `GC`](/antalya/cas/operations/debugging#hold-gc)) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) |
 | `the scan was cut short by its deadline` | `TIMEOUT_EXCEEDED` | `--partial` after `--timeout`. Not a clean result |
 | `could not be checked and the scan is NOT a clean result` | `BAD_ARGUMENTS` | Some namespaces were skipped. The reasons are `unchecked` rows with `--detail` |

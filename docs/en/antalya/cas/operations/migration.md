@@ -160,4 +160,4 @@ The move is symmetric: name the old volume or disk. Data stays readable througho
 
 4. Run the query of step 2 again on each replica. It must return no rows.
 
-5. The blobs are not deleted by the move. Dropping the last refs makes them eligible, and `GC` removes them in later rounds, as after a `DROP`: [when space returns](/antalya/cas/operations/capacity#space-returns). The `CAS` volume stays in the table's policy and costs nothing while it is empty.
+5. The blobs are not deleted by the move. Dropping the last refs makes them eligible, and `GC` removes them in later rounds, as after a `DROP`: [when space returns](/antalya/cas/operations/capacity#space-returns). The `CAS` volume stays in the table's policy and costs nothing while it is empty. No statement removes a volume from a table's policy, and a config reload refuses a policy that lost one (`New storage policy ... shall contain volumes of the old storage policy`). To be rid of it, copy the rows into a new table on the old policy with `INSERT INTO ... SELECT`.

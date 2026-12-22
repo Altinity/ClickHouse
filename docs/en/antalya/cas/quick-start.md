@@ -9,8 +9,8 @@ doc_type: 'guide'
 
 # Quick start {#quick-start}
 
-This page runs `CAS` on one server with a pool on a local folder. Use it to try `CAS` out, not for production.
-For the supported layout, a local hot tier plus a `CAS` cold tier on S3 with two replicas, go to [two servers, one bucket](/antalya/cas/two-servers).
+This page runs `CAS` on one server with a pool on a local folder and a policy with the `CAS` disk alone. It is a trial layout, not for production.
+The production layout is a local hot disk plus a `CAS` cold volume on S3: [two servers, one bucket](/antalya/cas/two-servers), or [one server only](/antalya/cas/two-servers#one-server). To plan it: [plan a deployment](/antalya/cas/deployment).
 
 ## Before you start {#before-you-start}
 

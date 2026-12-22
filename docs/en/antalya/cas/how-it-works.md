@@ -68,12 +68,12 @@ A **pool member** is a server that uses the pool. Each member has a **server id*
 When a server opens the pool for writing, it **mounts** it:
 
 1. It checks that the store supports the conditional writes `CAS` needs. The disk key `skip_access_check` skips the startup probe on most stores (see [bucket requirements](/antalya/cas/bucket-requirements#checklist)).
-2. It claims its member slot: the object `gc/server-roots/<server id>/mount`.
+2. It claims its mount lease: the object `gc/server-roots/<server id>/mount`.
 3. It starts the **mount lease**. The server renews it every 10 s (`cas_mount_renew_period_ms`). One renewal makes the lease valid for 40 s (`cas_mount_lease_ttl_ms`).
 
 A server writes to the pool only while its lease is valid. If renewals fail, for example during a network outage, the server pauses writes before the lease ends. `system.cas_disks` then shows `state = 'WritesPaused'`. Writes resume after the next successful renewal. See [writes are paused](/antalya/cas/operations/health#writes-paused).
 
-A disk with `<readonly>true</readonly>` opens the pool without a mount. It claims no slot, writes nothing and runs no `GC`.
+A disk with `<readonly>true</readonly>` opens the pool without a mount. It claims no mount lease, writes nothing and runs no `GC`.
 
 ### Why several servers can share one pool {#why-sharing-works}
 
@@ -171,16 +171,16 @@ Replicas on different pools fetch bytes, as on any other disk.
 
 Start the server with the same `cas_server_root_id` and the same `uuid` file as before.
 
-1. **Clean shutdown.** The server writes a farewell into its slot. At the next start, it claims the slot at once.
-2. **Hard kill.** No farewell is written. At the next start, the server waits until its old lease has ended. With the defaults, this is under a minute. If the `GC` leader has already fenced the slot (see [a server that dies](#server-dies)), there is no wait. Details: [restart wait](/antalya/cas/operations/health#restart-wait).
+1. **Clean shutdown.** The server writes a farewell into its mount lease object. At the next start, it claims the mount lease at once.
+2. **Hard kill.** No farewell is written. At the next start, the server waits until its old lease has ended. With the defaults, this is under a minute. If the `GC` leader has already fenced the mount lease (see [a server that dies](#server-dies)), there is no wait. Details: [restart wait](/antalya/cas/operations/health#restart-wait).
 3. **After the claim.** The server starts a new lease. It reads the refs of each table from the ref log when the table is first used. No data is copied.
 
 ### A server that dies {#server-dies}
 
-1. Its lease stops renewing. After 40 s without a renewal (with the defaults), `system.cas_pool_members` shows its row as `Expired`.
+1. Its lease stops renewing. About 60 s after its last renewal (with the defaults), `system.cas_pool_members` shows its row as `Expired`.
 2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for the lease time plus 5 % plus one renewal period (52 s with the defaults), the leader **fences** it. With 60 s rounds, this happens one to two minutes after the server died. The row then shows `Fenced`. A fenced server can never write again under its old lease.
 3. The other servers keep working. The dead server's refs stay, so its data stays in the pool.
-4. If the server comes back with its id and `uuid` file, it claims its slot again and continues.
+4. If the server comes back with its id and `uuid` file, it claims its mount lease again and continues.
 5. If it never comes back, remove it with `SYSTEM CAS DROP POOL MEMBER`. This drops its tables from the pool. Blobs that other servers use stay. Until then, the dead server's data keeps using space. Signs: [a server is gone](/antalya/cas/operations/health#member-gone). Procedure: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
 
 For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [replication](/antalya/cas/architecture/replication), [mounts and leases](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle).
@@ -193,7 +193,7 @@ For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [rep
 
 **What a round does.** In rough order:
 
-1. It takes or renews the `GC` lease, and fences the slots of dead servers.
+1. It takes or renews the `GC` lease, and fences the mount leases of dead servers.
 2. It reads the new ref log records of every table: which parts were added and removed. This step is the **fold**. A round that finds too few changes and no delete that is due skips the fold, and its status is `TooFewChanges`.
 3. It finds blobs that no manifest names any more, and marks them **condemned**: it writes a **deletion intent** for each.
 4. It deletes the blobs that were condemned in an earlier round and are still unused.
@@ -256,7 +256,7 @@ Terms are in alphabetical order. "Related to" names a term that is often confuse
 | Condemned | A blob that no part uses and that `GC` marked for deletion with a deletion intent. Deleted in a later round | Deletion intent. Garbage |
 | Conditional write | A write that succeeds only if the object is absent, or is still in the state the writer read. `CAS` needs it from the store | Not "compare-and-swap": `CAS` is the product name only |
 | Deletion intent | A small object under `blob-intents/` that `GC` writes before it deletes a blob | Condemned. A writer that sees it uploads the blob again |
-| Farewell | What a server writes into its slot at a clean shutdown. A new start can then claim the slot at once | Mount lease. `Terminated` state |
+| Farewell | What a server writes into its mount lease object at a clean shutdown. A new start can then claim the mount lease at once | Mount lease. `Terminated` state |
 | Fence, fenced | The `GC` leader marks the lease of a dead server as revoked. That server can never write under the old lease | Mount lease. `Fenced` state in `system.cas_pool_members` |
 | Fold | The step of a `GC` round that reads new ref log records and updates which blobs are in use | `GC` round: a round may skip the fold (`TooFewChanges`) |
 | Garbage | Blobs and manifests that no ref reaches, before `GC` deletes them | Condemned: garbage that `GC` already found |
@@ -267,15 +267,15 @@ Terms are in alphabetical order. "Related to" names a term that is often confuse
 | Inline file | A small file (up to 1 MiB) stored inside the manifest, not as a blob | Manifest |
 | Manifest | The file list of one part version. It names a blob for each large file and holds the small files | Ref points to a manifest. Blob |
 | Member removal | Dropping a server's tables from the pool with `SYSTEM CAS DROP POOL MEMBER`. The member then shows `Retired` | Pool member. Other pages say "decommission" |
-| Mount | A server opening the pool for writing: it claims its slot and starts the mount lease | Server id: the name of the slot. A read-only disk does not mount |
-| Mount lease | A time-limited right of one server to write to the pool. Renewed every 10 s, valid 40 s. Object `gc/server-roots/<server id>/mount`. Other pages also call this object the slot | `GC` lease: a different lease. Fence |
+| Mount | A server opening the pool for writing: it claims and starts its mount lease | Server id: the name of the mount lease object. A read-only disk does not mount |
+| Mount lease | A time-limited right of one server to write to the pool. Renewed every 10 s, valid 40 s. Object `gc/server-roots/<server id>/mount`, the mount lease object | `GC` lease: a different lease. Fence |
 | Namespace | The refs of one table on one server. Its name starts with the server id. Two replicas of one table have two namespaces | Catalog. Ref log |
 | Orphan manifest | A manifest that no ref log record names, left by a write that stopped early. `GC` deletes it later | Manifest |
 | `Packed` part | A part stored as one archive file, `data.packed`, which becomes one blob. Off by default (`cas_allow_packed_parts`) | Blob |
 | Pool | All `CAS` objects under one pool prefix. Servers that share a pool share blobs | Pool prefix: where the pool lives. Pool member |
 | Pool format generation | The version of the object formats of a pool | An upgrade can require a migration of the pool |
 | Pool id | The unique id of a pool, in `_pool_meta`. A relink fetch needs the same pool id on both replicas | Pool |
-| Pool member | A server id that has a slot in the pool. Listed in `system.cas_pool_members` | Server id. Removed with `SYSTEM CAS DROP POOL MEMBER` |
+| Pool member | A server id that has a mount lease object in the pool. Listed in `system.cas_pool_members` | Server id. Removed with `SYSTEM CAS DROP POOL MEMBER` |
 | Pool prefix | The path in the bucket where a pool lives: the path of the disk's `endpoint` | Bucket ⊃ pool prefix. Prefixes of two pools must not overlap |
 | Precommit | A ref log record that reserves a part name for a manifest before its blobs are written. It keeps the blobs safe from `GC` | Promote |
 | Promote | The ref log record that makes a part visible. Written after all blobs exist | Precommit |

@@ -189,6 +189,14 @@ A server that stops during a multipart upload can leave unfinished parts under `
 </LifecycleConfiguration>
 ```
 
+The same rule with the `aws` CLI. The command replaces every lifecycle rule of the bucket: add the rules you already have to the JSON first.
+
+```bash
+# change: BUCKET, the prefix, the days. A new bucket (aws s3api create-bucket) has versioning off.
+aws s3api put-bucket-lifecycle-configuration --bucket BUCKET --lifecycle-configuration '{"Rules":[{"ID":"cas-abort-incomplete-multipart","Filter":{"Prefix":"cas/"},"Status":"Enabled","AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}'
+aws s3api get-bucket-lifecycle-configuration --bucket BUCKET
+```
+
 If the disk sets `key_compatibility_prefix`, use its expanded value as the prefix instead of the endpoint key.
 
 ## Next {#next}

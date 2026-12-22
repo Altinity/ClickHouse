@@ -33,7 +33,7 @@ All objects of one [CAS](/antalya/cas/how-it-works#glossary) pool live under one
 ├── cas/
 │   ├── ref_catalog              list of all tables in the pool
 │   ├── manifests/               one object per part: its list of files
-│   └── ns/                      per table: history of part names
+│   └── ns/                      per namespace (table and server): history of part names
 ├── gc/                          GC state, GC rounds, server leases
 ├── roots/                       loose files ClickHouse keeps outside parts
 ├── staging/                     upload scratch (only with cas_staging_backend = s3)
@@ -60,8 +60,8 @@ Only the `GC` leader deletes your data. One server of the pool leads `GC` at a t
 | `blob-intents/<algo>/<xx>/<hash>/...` | A deletion note for one blob | The `GC` leader, and `cas-migrate-pool` | The `GC` leader |
 | `cas/ref_catalog` | The list of tables in the pool | Servers, at each step of a table's life: `Creating`, `Live`, `Removing` | The `GC` leader removes the row of a dropped table. The object stays |
 | `cas/manifests/<server_root_id>/...` | One manifest per part version | The server that builds the part | The `GC` leader, after the part is gone |
-| `cas/ns/stream/<id>/_log/`, `_snap/` | Ref log and ref snapshots of one table | Servers on commit. Servers also publish the snapshots and advance the checkpoint | The `GC` leader, only after it checks the recovery base of the checkpoint and the fold coverage, or after `DROP TABLE` |
-| `cas/ns/state/<id>/` | Checkpoint of one table, and loose files of the table | Servers | The `GC` leader, after `DROP TABLE`. A server can delete a loose file of a live table earlier |
+| `cas/ns/stream/<id>/_log/`, `_snap/` | Ref log and ref snapshots of one [namespace](/antalya/cas/how-it-works#glossary): one table on one server | Servers on commit. Servers also publish the snapshots and advance the checkpoint | The `GC` leader, only after it checks the recovery base of the checkpoint and the fold coverage, or after `DROP TABLE` |
+| `cas/ns/state/<id>/` | Checkpoint of one namespace, and loose files of the table | Servers | The `GC` leader, after `DROP TABLE`. A server can delete a loose file of a live table earlier |
 | `gc/state`, `gc/hb`, `gc/maintenance_state` | `GC` state and lease, leader heartbeat, cursor of the cleanup of dropped tables | The `GC` leader | Never |
 | `gc/gen/<n>/...` | Results of `GC` rounds | The `GC` leader | The `GC` leader. It keeps the last `cas_gc_snapshot_generations_to_keep` (3) |
 | `gc/server-roots/<server_root_id>/` | `owner`, `epoch` and `mount` (the mount lease) of one server | That server, at start and on each renewal. `GC` writes a fence into `mount` | Never. `SYSTEM CAS DROP POOL MEMBER` keeps all three, the mount lease included |

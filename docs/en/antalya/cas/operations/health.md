@@ -18,7 +18,7 @@ Run these checks to see whether a CAS pool is healthy. Each check is one query, 
 | `state` is not `Live`, `WritesPaused`, `INSERT` fails with code 210 | [Bad state A](#writes-paused) |
 | An `INSERT` failed with a CAS error: was the data written? | [Failed insert](#failed-insert) |
 | No `GC` leader, `Stopped`, garbage grows | [Bad state B](#gc-not-running), [E](#garbage-piling-up) |
-| A server does not answer, a slot is `Expired` or `Fenced` | [Bad state C](#member-gone) |
+| A server does not answer, a member is `Expired` or `Fenced` | [Bad state C](#member-gone) |
 | A server does not finish its start after a hard kill | [Restart wait](#restart-wait) |
 | `S3ReadRequestsThrottling` rises | [Bad state D](#store-throttling) |
 | `system.cas_log` or `system.cas_gc_log` do not exist | [Enable the log tables](/antalya/cas/operations/monitoring#enable-logs) |
@@ -65,13 +65,13 @@ Healthy, across all servers of the pool:
 - Exactly one server has `is_leader` = `1`, with `state` `Idle` or `Running`. The others show `Follower`.
 - On the leader, `last_success_time` is recent. No server shows `Stopped`.
 
-To see all servers in one query, use `clusterAllReplicas('<cluster>', system.cas_gc)`. `cas_gc_interval_sec` (60 s by default) is a wait between rounds, not a schedule. After a leader stops, another server takes over in about 1 to 2 minutes with the default interval.
+To see all servers in one query, use `clusterAllReplicas('<cluster>', system.cas_gc)`. `<cluster>` is a cluster of `remote_servers` in the server config: `SELECT DISTINCT cluster FROM system.clusters`. `cas_gc_interval_sec` (60 s by default) is a wait between rounds, not a schedule. After a leader stops, another server takes over in about 1 to 2 minutes with the default interval.
 
 `Stopped`, or no leader at all, means `GC` does not run: [bad state B](#gc-not-running).
 
 ### Check 3. Garbage does not pile up {#check-garbage}
 
-Run it on the leader:
+Run it on the leader (check 2 finds it):
 
 ```sql
 SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_oldest_age_rounds,
@@ -79,7 +79,7 @@ SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_oldest_age_r
 FROM system.cas_gc;
 ```
 
-Read `statistics_time` first: the other columns are as of that time. A quiet pool publishes no new statistics, so an old `statistics_time` alone is not a failure. Healthy: `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 rounds and not growing, and rounds succeed (check 4).
+Read `statistics_time` first: the other columns are as of that time. A quiet pool publishes no new statistics, so an old `statistics_time` alone is not a failure. Healthy: `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 rounds and not growing, and rounds succeed (check 4). To see growth, compare with the value of the previous morning. 120 rounds is about 2 hours with the default 60 s interval.
 
 - `garbage_share` is approximate and a lower bound. It uses a blob header of 256 bytes (`blob_header_len`) and leaves out blobs that no part references but `GC` has not condemned yet.
 - `NULL` means the figure is unknown: [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). A `NULL` age means no candidate waits, or no statistics. An unknown value has no metric. It is never `0`.
@@ -243,7 +243,7 @@ Find the first phrase of this list that the message contains. One message can ho
 
 After a CAS commit error, a part that reached its final name in the pool moves to `detached/ignored_<part>` at the next restart. A part that reached only its temporary name is deleted.
 
-The same messages with the action per row: [CAS commit errors](/antalya/cas/operations/troubleshooting#cas-commit-errors).
+A table whose later writes fail with `this write was not attempted`: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
 ## Bad state B. `GC` does not run {#gc-not-running}
 
@@ -278,20 +278,20 @@ The same messages with the action per row: [CAS commit errors](/antalya/cas/oper
 
 **What you see:**
 
-- `system.cas_pool_members`: the slot of the server is `Expired` about 60 s after its last renewal with default settings. A `GC` round can fence it first or later, and the row then shows `Fenced`.
+- `system.cas_pool_members`: the row of the server is `Expired` about 60 s after its last renewal with default settings. A `GC` round can fence it first or later, and the row then shows `Fenced`.
 - The server does not answer.
 
 **The server will come back.** Start it. After a hard kill it waits before it mounts: [the restart wait](#restart-wait).
 
 **The server is gone for good.** Remove it from the pool with `SYSTEM CAS DROP POOL MEMBER`.
 
-**Irreversible. It drops every table that this server owned in the pool. Do the [checks](/antalya/cas/operations/servers#remove-checks) first, run it once, on one other live member, never with `ON CLUSTER`.** The slot must be `Terminated` or `Fenced`: `Expired` is not enough. Procedure and rerun rule: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
+**Irreversible. It drops every table that this server owned in the pool. Do the [checks](/antalya/cas/operations/servers#remove-checks) first, run it once, on one other live member, never with `ON CLUSTER`.** The row must be `Terminated` or `Fenced`: `Expired` is not enough. Procedure and rerun rule: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
 
 ### Restart wait after a hard kill {#restart-wait}
 
 **What you see:** the server does not finish its start, and does not answer queries or scrapes. Its log has `Attempting to mount content-addressed server root <id> after node change or hard restart; waiting ~<N> ms`, or `a stale-looking mount lease is held by ...`. After the server answers, `system.cas_log` has a `MountClaim` row with `status = 'Deferred'` and `reason = 'HolderMaybeAlive'`. It is not an error.
 
-A server that died without releasing its mount lease waits at its next start until its old slot has stayed unchanged for a fixed time. The disk is created only after the wait.
+A server that died without releasing its mount lease waits at its next start until its old mount lease object has stayed unchanged for a fixed time. The disk is created only after the wait.
 
 - **How long:** about 51 s from the process start with default settings (a 47 s window, sampled every 5 s, plus about 4 s of start). During the wait the port is closed: a client gets `Connection refused` (code 210). With a 600 s lease: about 635 s. The window is lease time + 5 % + half the renewal period: see [lease timing](/antalya/cas/configuration#mount-lease-costs).
 - **Find the lease time** of the dead server on a surviving one:
@@ -303,10 +303,10 @@ A server that died without releasing its mount lease waits at its next start unt
     WHERE disk_name = 'cas' AND server_root_id = 'replica-2';
     ```
 
-- **What resets the wait:** a restart during the wait starts it from zero: wait it out. A change of the old slot (its holder renewing it) also restarts the count. At the fourth change the start stops and reports a live holder.
+- **What resets the wait:** a restart during the wait starts it from zero: wait it out. A change of the old mount lease object (its holder renewing it) also restarts the count. At the fourth change the start stops and reports a live holder.
 - **After the start:** a new `MountClaim` row with a higher `writer_epoch` shows the claim. Its `reason` is `HolderShutDown` after a clean shutdown, and `HolderObservedDead` or `HolderFenced` after a hard kill. After a hard kill an extra row `Ok` / `SlotOwnedBySelf` follows `HolderObservedDead`.
 - Code 210 after the server has started is not the restart wait: the lease was lost again, see [bad state A](#writes-paused).
-- `cas_unsafe_remount_no_delay` skips the wait for a slot with this server's own `server_uuid`. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
+- `cas_unsafe_remount_no_delay` skips the wait for a mount lease object with this server's own `server_uuid`. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
 
 ## Bad state D. The store answers 429 or 503 {#store-throttling}
 

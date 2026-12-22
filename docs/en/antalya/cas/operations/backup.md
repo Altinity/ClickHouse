@@ -61,6 +61,12 @@ BACKUP TABLE t TO S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secre
 RESTORE TABLE t AS t_restored FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
 ```
 
+To bring back a dropped table under its own name, drop it with `SYNC` (or wait until the drop finishes), then restore without `AS`:
+
+```sql
+RESTORE TABLE t FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
+```
+
 - **One part, one commit.** Each part is published as one manifest and one ref, or not at all. A half-restored part never shows in the pool.
 - **The policy comes from the backup.** The restored table has the storage policy of the backed-up definition. Parts land on the volume that policy picks for a new part, usually the first. Move them with `MOVE PARTITION`: [move data](/antalya/cas/operations/migration#move-partition).
 - **Restore onto `CAS` never copies inside `S3`.** Only the `CAS` write path builds the manifest and the blobs. Files are read from the backup and written by the server. Content that the pool already holds is not uploaded again: it hashes to the existing blob.

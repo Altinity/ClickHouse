@@ -103,14 +103,14 @@ Restore the file and start again. If the file is lost for good, start under a ne
 
 ## Remove a server {#remove}
 
-`SYSTEM CAS DROP POOL MEMBER` drops every table of a member in the pool and deletes its loose objects under `roots/<id>/`. It cannot be undone. The `owner`, `epoch` and `mount` objects of the member under `gc/server-roots/<id>/` stay, so epochs are never reused if the id returns.
+`SYSTEM CAS DROP POOL MEMBER` drops every table of a member in the pool and deletes its loose objects under `roots/<id>/`. It cannot be undone. The `owner`, `epoch` and `mount` objects of the member under `gc/server-roots/<id>/` stay, so writer epochs are never reused if the id returns.
 
 ### Before you start {#remove-checks}
 
 1. **The id is the one you mean.** Read its row in `system.cas_pool_members`: `hostname`, `server_uuid`, `state`.
 2. **The row is `Terminated` or `Fenced`.** `Expired` is not enough: the statement refuses it. `Live` is refused too. There is no force option.
 3. **No table lives only on this server.** A replicated table keeps its data on the other replicas. A table with no other replica loses its data.
-4. **No id starts with this id and `/`.** The statement selects objects by the prefix `<server_id>/`. Removing `a` also removes the tables of a member `a/b`. A pool written by an earlier release can hold such ids. `system.cas_pool_members` lists only members with a mount slot, so an empty answer proves nothing. If the pool may hold them, do not remove the id: contact your support channel.
+4. **No id starts with this id and `/`.** The statement selects objects by the prefix `<server_id>/`. Removing `a` also removes the tables of a member `a/b`. A pool written by an earlier release can hold such ids. `system.cas_pool_members` lists only members with a mount lease object, so an empty answer proves nothing. If the pool may hold them, do not remove the id: contact your support channel.
 5. **Run it once, on one live member of the same pool.** Never use `ON CLUSTER`: each host runs the statement against its own disk of that name, and a host that was down runs it when it returns.
 6. **You hold the privilege** `SYSTEM CAS DROP POOL MEMBER`, and the disk is not read-only.
 
@@ -141,7 +141,7 @@ Restore the file and start again. If the file is lost for good, start under a ne
 A hard-killed member stays `Live`, then turns `Expired`, until the `GC` leader fences it. A fenced server can never write again under its old lease.
 
 1. Make sure the machine is down.
-2. Wait until the row of the id is `Fenced`. With the defaults, `Expired` shows after about a minute and `Fenced` after about two. The leader checks only at the start of a `GC` round, so the wait has no fixed upper bound. The arithmetic is in [lease timing](/antalya/cas/configuration#mount-lease-costs).
+2. Wait until the row of the id is `Fenced`. With the defaults, `Expired` shows after about a minute and `Fenced` after about two: on a test pool, 56 s and 101 s after a hard kill. The leader checks only at the start of a `GC` round, so long rounds make the wait longer. The arithmetic is in [lease timing](/antalya/cas/configuration#mount-lease-costs).
 
    ```sql
    SELECT server_root_id, state FROM system.cas_pool_members ORDER BY server_root_id;
@@ -150,15 +150,15 @@ A hard-killed member stays `Live`, then turns `Expired`, until the `GC` leader f
 3. To speed it up, run `SYSTEM CAS GC RUN 'cas'` on the leader (`is_leader = 1` in `system.cas_gc`). The run that fences must come 52 s or more after the first run that read the last renewal of the dead server. Two runs back to back do not fence. A manual run bypasses a stop of `GC`: check that nobody stopped it on purpose ([`GC` does not run](/antalya/cas/operations/health#gc-not-running)).
 4. [Run the removal](#run-removal).
 
-The statement also claims a member whose `mount` object is absent while its `owner` and `epoch` exist. Such a member has no row in `system.cas_pool_members` and looks dead. Confirm that no server runs under the id. Never delete a `mount` object to make the statement work.
+The statement also claims a member whose mount lease object (`mount`) is absent while its `owner` and `epoch` exist. Such a member has no row in `system.cas_pool_members` and looks dead. Confirm that no server runs under the id. Never delete a mount lease object to make the statement work.
 
-**The pool's only member died.** No live member can run the statement or fence the slot. The offline tool [`cas-drop-member`](/antalya/cas/reference/tools#cas-drop-member) does not fence either: after a hard kill it refuses with `pool member is alive or contended`, and keeps refusing, because the slot stays `Expired`. Make the slot `Terminated` first:
+**The pool's only member died.** No live member can run the statement or fence its mount lease. The offline tool [`cas-drop-member`](/antalya/cas/reference/tools#cas-drop-member) does not fence either: after a hard kill it refuses with `pool member is alive or contended`, and keeps refusing, because the member stays `Expired`. Make it `Terminated` first:
 
 1. Start the server once more. It waits about a minute: [restart wait](/antalya/cas/operations/health#restart-wait).
-2. Stop it cleanly (`SIGTERM`). The slot becomes `Terminated`.
+2. Stop it cleanly (`SIGTERM`). The member becomes `Terminated`.
 3. Run `cas-drop-member` from a host with access to the bucket.
 
-The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0` also with `status=RetirementUnverified`: require `status=Ok`. If the server cannot start at all, the tool cannot remove the member: no tool fences a slot of a one-member pool. [File a bug](/antalya/cas/operations/debugging#filing-a-bug).
+The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0` also with `status=RetirementUnverified`: require `status=Ok`. If the server cannot start at all, the tool cannot remove the member: no tool fences the mount lease of a one-member pool. [File a bug](/antalya/cas/operations/debugging#filing-a-bug).
 
 ### Run the removal {#run-removal}
 
@@ -219,14 +219,14 @@ When space returns: [capacity](/antalya/cas/operations/capacity#space-returns).
 
 ### Rerun rule {#rerun-rule}
 
-Rerun the statement only to resume an interrupted removal. Decide from the row of the id in `system.cas_pool_members` and the `warnings` of the last run:
+A run with `status` `Ok` and empty `warnings` is finished: skip this section. Rerun the statement only to resume an interrupted removal. Decide from the row of the id in `system.cas_pool_members` and the `warnings` of the last run:
 
 | You see | Do |
 |---|---|
 | `Retired`, `is_retirement_verified = 1` | Finished. No rerun needed |
 | `Retired`, `is_retirement_verified = 0`, no removal of the id runs now, no server used the id since the removal began | Rerun to resume |
 | A warning with `read the owner object`, `the owner moved on`, `could not confirm the admin claim`, `could not read the owner back` or `could not re-read the owner` | Do not rerun yet: a server may run under the id again. Read the row of the id. `Live` with a new `server_uuid` or `writer_epoch`: do not rerun. Else decide by the other rows |
-| Warning `the admin claim was lost during the drain` | The tombstone stays. Do not start the member. Rerun to resume |
+| Warning `the admin claim was lost during the drain` | The tombstone stays. Do not start a server with this id. Rerun to resume |
 | A warning that ends with `; rerun` | Rerun to resume |
 | Warning `the tombstone was rolled back` | The id is not retired. A new run is a new removal, with the [checks](#remove-checks) |
 | `Fenced` or `Terminated`, owner not retired, after a run that was killed early | The run deleted nothing. The next run is a new removal, with the checks |

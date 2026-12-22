@@ -77,7 +77,7 @@ Every setting of the `CAS` layers is in exactly one group. This page is the only
 |---|---|
 | **Decide at deployment.** Set before the first production insert. Later the setting is ignored, starts an empty pool or subtree, or cannot be undone. [Plan a deployment](/antalya/cas/deployment#decide) gives the recommendation | `endpoint`, `cas_server_root_id`, `cas_blob_hash`, `cas_gc_shards`, `cas_scratch_path`, `http_keep_alive_timeout`, `http_keep_alive_max_requests`, `path` and `max_size` of an optional `type=cache` disk; table settings `min_bytes_for_wide_part` and `execute_merges_on_single_replica_time_threshold` |
 | **Change only for a stated reason.** The default fits the supported layout. The last column of the row names the reason | `cas_mount_lease_ttl_ms`, `cas_mount_renew_period_ms`, `cas_lease_safety_margin_ms`, `cas_attempt_timeout_ms`, `cas_request_window_ms`, `connect_timeout_ms`; `cas_staging_backend`; the four cache sizes; `cas_gc_interval_sec`, `cas_gc_snapshot_generations_to_keep`, `cas_gc_io_concurrency`, `cas_gc_blob_delete_initial_chunk_keys`, `cas_gc_blob_delete_max_keys_in_flight`; `cas_blob_hash_allow_new`, `cas_allow_packed_parts`; `gcs_max_conditional_put_bytes`, `search_orphaned_parts_disks`, the write bandwidth limits; server settings `cas_blob_upload_pool_size` and `cas_log_max_manifest_entries` |
-| **Never change.** Leave at the default | `cas_gc_enabled` (never `false`), `cas_unsafe_remount_no_delay`, `skip_access_check`, `cas_gc_bulk_delete_chunk_keys` and the twelve settings under [limits and budgets](#advanced-gc-pacing-settings) |
+| **Never change.** Leave at the default | `cas_gc_enabled` (never `false`), `cas_unsafe_remount_no_delay`, `skip_access_check`, `cas_gc_bulk_delete_chunk_keys` and the twelve settings under [limits and budgets](#advanced-gc-pacing-settings), except three budgets for the first rounds [after an upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) |
 
 ## Disk settings {#disk-settings}
 
@@ -140,7 +140,7 @@ Notes on `cas_staging_backend = s3`:
 
 ### Limits and budgets {#advanced-gc-pacing-settings}
 
-These settings cap the work of one `GC` round. Never change them. Where a cap is `0 =` unbounded, a round with a backlog can run long and delays the fence of a dead server. A capped phase carries the rest to the next round.
+These settings cap the work of one `GC` round. Never change them, except as [the upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) says. Where a cap is `0 =` unbounded, a round with a backlog can run long and delays the fence of a dead server. A capped phase carries the rest to the next round.
 
 | Setting | Type | Default | Range | Meaning |
 |---|---|---|---|---|
@@ -148,7 +148,7 @@ These settings cap the work of one `GC` round. Never change them. Where a cap is
 | `cas_gc_round_redelete_budget` | `UInt64` | `0` | `0 =` unbounded | Pending rows settled per round |
 | `cas_gc_round_ref_cleanup_budget` | `UInt64` | `0` | `0 =` unbounded | Covered ref log and snapshot deletes per round |
 | `cas_gc_round_prefix_wholesale_budget` | `UInt64` | `20000` | `0 =` unbounded | Objects deleted wholesale when old snapshot generations are pruned, per round |
-| `cas_gc_round_handoff_prefix_wholesale_budget` | `UInt64` | `0` | `0 =` unbounded | Cap of the one-shot reclaim after a pool conversion. Leave at `0`: the rest of the prefix is never revisited |
+| `cas_gc_round_handoff_prefix_wholesale_budget` | `UInt64` | `0` | `0 =` unbounded | Cap on the objects deleted in one round from old snapshot generations that a moved run left behind. Leave at `0`: no later round deletes what a cap leaves |
 | `cas_gc_round_outcome_entry_budget` | `UInt64` | `0` | `0 =` unbounded | Audit rows of the `GC` log per round. At the cap only audit rows are dropped |
 | `cas_gc_round_sweep_namespace_budget` | `UInt64` | `20` | `0 =` unbounded | Tables the orphan-manifest sweep inspects per page |
 | `cas_gc_round_sweep_recovery_op_budget` | `UInt64` | `5000` | `0 =` unbounded | Ref log reads the sweep may spend per round |
@@ -212,7 +212,7 @@ For developers: [garbage collection](/antalya/cas/architecture/garbage-collectio
 
 ## Lease timing {#mount-lease-costs}
 
-Each server holds a mount lease on its slot in the pool and renews it every `cas_mount_renew_period_ms`. When renewals fail, the server first pauses writes, then reads. Other servers wait out the lease before they reclaim the slot of a dead server. The values below are local to each server. Mixed values on one pool are safe: an observer waits for the longer of its own lease and the lease the holder declares.
+Each server holds a mount lease in the pool and renews it every `cas_mount_renew_period_ms`. When renewals fail, the server first pauses writes, then reads. Other servers wait out the lease before they reclaim the mount lease of a dead server. The values below are local to each server. Mixed values on one pool are safe: an observer waits for the longer of its own lease and the lease the holder declares.
 
 ### The quantities {#lease-quantities}
 
@@ -244,11 +244,11 @@ First, a server that is alive but cannot renew its lease. Times count from the s
 | `system.cas_pool_members` shows `Expired` | 45 s | 60 s | 180 s | lease + half of the observer's lease |
 | `GC` can fence the server, at the earliest | 41.5 s | 52 s | 136 s | lease + lease / 20 + renewal period |
 
-Second, a server that died, and another process that wants its slot:
+Second, a server that died, and another process that wants its mount lease:
 
 | Wait | 30 s lease | 40 s lease (default) | 120 s lease | Rule |
 |---|---|---|---|---|
-| A restarted server claims its own old slot after | 36.5 s | 47 s | 131 s | lease + lease / 20 + renewal period / 2, counted from the moment the new process first reads the slot, so after its start |
+| A restarted server claims its own old mount lease after | 36.5 s | 47 s | 131 s | lease + lease / 20 + renewal period / 2, counted from the moment the new process first reads the mount lease object, so after its start |
 
 - Renewal and `GC` have their own admission, so work in flight can finish.
 - A write pause ends after a renewal that leaves more than the write reserve.
@@ -261,7 +261,7 @@ Second, a server that died, and another process that wants its slot:
 
 - Keep `40000` unless you have a reason.
 - `30000` recovers faster after a crash. Writes pause sooner when the store is slow.
-- A longer lease tolerates a slow store, and a crashed server blocks its slot longer.
+- A longer lease tolerates a slow store, and a crashed server blocks its mount lease longer.
 - A longer renewal period saves requests and leaves less slack. Check rule 2 above.
 - The lease appears in [health](/antalya/cas/operations/health) as writes paused: the operator view and the actions are there.
 

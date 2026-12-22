@@ -127,22 +127,21 @@ A write fails with `NETWORK_ERROR` when a request's window (`cas_request_window_
 
 ## CAS commit errors and retries {#cas-commit-errors}
 
-**Do not retry an `INSERT` only because it failed.** The code, usually `NETWORK_ERROR` (210), does not tell the cases apart; the phrase does. Find the first phrase of this list that the message contains: one message can hold another inside brackets, and the first match decides. The table is for `MergeTree`. `ReplicatedMergeTree`, several parts, and the reconcile steps: [failed insert](/antalya/cas/operations/health#failed-insert).
+**Do not retry an `INSERT` only because it failed.** The code, usually `NETWORK_ERROR` (210), does not tell the cases apart; the phrase does.
 
-**On a `MergeTree` table that deduplicates inserts (`non_replicated_deduplication_window` above `0`), a plain retry can be skipped and lose rows.** Use the last column.
+1. Stop the client from retrying.
+2. Find the first phrase of the [failed insert table](/antalya/cas/operations/health#failed-insert-mergetree) that the message contains. It gives the verdict for a `MergeTree` table. `ReplicatedMergeTree`: [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
+3. Follow the verdict. Reconcile: [steps](/antalya/cas/operations/health#failed-insert-reconcile).
+
+The messages seen most often, in the order of the full table:
 
 | Message contains | Rows of this part appear? | Do: no deduplication | Do: table deduplicates inserts |
 |---|---|---|---|
-| `this write was not attempted` | No. An earlier write to this table is not settled, or the table needs recovery | Retry when `state` is `Live`. Reconcile any earlier `INSERT` to this table that had an unknown outcome | Reconcile |
-| `the part is never published` | No | Retry | Retry |
-| `is durable but was not acknowledged` | Maybe, after the next restart | Reconcile | Reconcile |
-| `outcome is unknown` | Maybe, after the next restart | Reconcile | Reconcile |
-| `nothing is durable`, `CLOSED by a successor's tombstone`, `this item was not attempted` | No | Retry when `state` is `Live` | Reconcile |
-| `nothing was named`, `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `remained ambiguous after 8 attempts` | No | Retry | Retry |
-| `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | No | Retry when `state` is `Live` | Reconcile |
-| `mount lease not held`, or none of these | Maybe, after the next restart | Reconcile | Reconcile |
+| `this write was not attempted` | No. An earlier write to this table is not settled: see the wedged table below | Retry when `state` is `Live` | Reconcile |
+| `outcome is unknown`, `is durable but was not acknowledged` | Maybe, after the next restart | Reconcile | Reconcile |
+| `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS mount lost / lease expired` | No | Retry when `state` is `Live` | Reconcile |
 
-Reconcile: [steps](/antalya/cas/operations/health#failed-insert-mergetree). Merges and mutations retry by themselves. Their failures need no action unless they repeat.
+Merges and mutations retry by themselves. Their failures need no action unless they repeat.
 
 **A wedged table.** A table whose ref log write has an unknown outcome is wedged: `namespaces_wedged` in `system.cas_disks` counts it, and `CasRefAppendStuck` fires.
 
@@ -162,7 +161,7 @@ Read the `MountLeaseRenew` timeline first ([investigation](/antalya/cas/operatio
 | `reason = 'RequestDeadlineExceeded'` | The request window (`cas_request_window_ms`) ended first | The same |
 | `state = 'WritesPaused'` for a long outage | The background renewal keeps retrying under the same epoch | Fix the store path: [bad state A](/antalya/cas/operations/health#writes-paused) |
 | `reason = 'ServerStopping'` | A shutdown cancelled the renewal. After a sent request the farewell is suppressed, because the request may still land | None. Expected at shutdown |
-| `status = 'Conflict'`, with `reason` `ObjectAbsent`, `HolderForeign`, `HolderEpochNewer`, `SlotFenced` or `SlotStateUncertain` | Another body holds the mount object. The disk fails closed | Read `server_root_id`, `writer_epoch`, `lease_renewal_number`, `lease_write_id`. Never delete or rewrite the mount object by hand |
+| `status = 'Conflict'`, with `reason` `ObjectAbsent`, `HolderForeign`, `HolderEpochNewer`, `SlotFenced` or `SlotStateUncertain` | The mount lease is fenced, gone, or held by another writer epoch. The disk fails closed | Read `server_root_id`, `writer_epoch`, `lease_renewal_number`, `lease_write_id`. Never delete or rewrite the mount lease object by hand |
 | `reason = 'FenceLost'` | Another local loss, a remount request or a terminal state closed admission | Read the next `MountRemount` row |
 | `reason = 'OutcomeUnresolved'` | Every attempt stayed ambiguous and the operation gave up | Check store latency and errors |
 | A `MountRemount` row with `error` | A step of the remount failed. The `error` starts with the step | Repeated failure at the same step is the signal: fix what the step names |
@@ -348,7 +347,7 @@ The log line says that retrying the same `RENAME` completes the move. That holds
 
 | You see | Do |
 |---|---|
-| `pool member is alive or contended`, but the member is down | `Expired` is not proof of death. Wait for `Fenced`: [remove a dead server](/antalya/cas/operations/servers#remove-dead). Never delete a `mount` object to make the statement succeed |
+| `pool member is alive or contended`, but the member is down | `Expired` is not proof of death. Wait for `Fenced`: [remove a dead server](/antalya/cas/operations/servers#remove-dead). Never delete a mount lease object to make the statement succeed |
 | `status = 'RetirementUnverified'`, or a nonempty `warnings` column | The run stopped early. Follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule). `namespaces_pending_gc` alone is not a reason to rerun |
 
 ## The servers show different `pool_id` {#pool-id-differs}

@@ -33,6 +33,14 @@ You need:
 - A Keeper (or ZooKeeper) for `ReplicatedMergeTree`. `CAS` itself keeps nothing in Keeper.
 - Two servers that run an Altinity Antalya build, and can reach the bucket and the Keeper.
 
+### One server only {#one-server}
+
+The same steps work on one server with S3:
+
+- Use `storage.xml` as shown, with a literal `endpoint` (no `{shard}`) and a literal `cas_server_root_id`. Skip `macros.xml` and `zookeeper.xml`.
+- Create the table with `ENGINE = MergeTree` and the same `ORDER BY`, `TTL` and `SETTINGS`. Skip the steps on server 2.
+- The bucket check in [check that the replicas share the blobs](#verify) shows the objects of this one server.
+
 ## Configure both servers {#configure}
 
 Put three files in `/etc/clickhouse-server/config.d/` on each server. Only `macros.xml` differs.

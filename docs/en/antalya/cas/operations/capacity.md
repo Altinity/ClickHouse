@@ -101,9 +101,22 @@ Where to see it: `blobs_condemned`, `blobs_condemned_oldest_age_rounds` (a value
 | Move to or from `CAS` (`MOVE PARTITION`, TTL move) | The insert sequence. Every byte is read from the source and written to the target through the server | Bytes moved |
 | Replica fetch on one pool | No blob bytes. See [replica fetch](/antalya/cas/how-it-works#replica-fetch) | Parts fetched |
 | Idle writable disk | One conditional `PUT` per `cas_mount_renew_period_ms` (10,000 ms): 6 a minute | Writable disks |
-| `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount slot, and a `GET` of `gc/state`. A fold adds a `GET` per new record and per manifest. Deletes add `HEAD` and `DELETE` per blob. A follower reads `gc/state` | Rounds, reference objects, drops |
+| `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount lease object, and a `GET` of `gc/state`. A fold adds a `GET` per new record and per manifest. Deletes add `HEAD` and `DELETE` per blob. A follower reads `gc/state` | Rounds, reference objects, drops |
 | First open of a table | A `GET` per ref log object it replays | Log length |
 | `SELECT` from `system.remote_data_paths`, `SYSTEM CAS FSCK` | A walk of the pool | Pool size |
+
+### Plain `S3` disk against `CAS` {#plain-vs-cas}
+
+Per operation, for one part. Counted from the code, not measured as requests. One measured `INSERT` of a `Wide` part wrote 1 manifest, 7 blobs and 3 ref log records (local object storage, build 26.8.65.20001.altinityantalya).
+
+| Operation | Plain `S3` disk | `CAS` |
+|---|---|---|
+| One `INSERT` | A `PUT` per file of the part, small files included | A `HEAD` and a `PUT` per new blob file, a `GET` of the intent per existing one; small files in one manifest `PUT`; 3 ref log `PUT`s |
+| One merge | The same as an `INSERT` for the result part, on each replica | The same as an `INSERT` for the result part, on each replica that merges |
+| One `SELECT` of a cold part | A `GET` per file range read | The same, on the blob of each file |
+| One replica fetch | No zero-copy replication by default: all bytes of the part come from the other replica, then a `PUT` per file | Relink fetch on one pool: a manifest `PUT` and ref log `PUT`s, no blob bytes |
+
+On AWS S3, `PUT`, `COPY`, `POST` and `LIST` are billed as `PUT`-class requests; `GET` and `HEAD` as `GET`-class.
 
 ### Measured traffic {#measured}
 

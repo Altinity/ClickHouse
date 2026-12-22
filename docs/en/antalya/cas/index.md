@@ -76,6 +76,7 @@ The table lists every page.
 | Understand the ideas and the terms | [How CAS works](/antalya/cas/how-it-works) |
 | Check that my bucket qualifies | [Bucket requirements](/antalya/cas/bucket-requirements) |
 | Run two servers on one bucket | [Two servers, one bucket](/antalya/cas/two-servers) |
+| Run one server with a `CAS` cold tier on S3 | [One server only](/antalya/cas/two-servers#one-server) |
 | Choose a layout, pools, server ids and caches before production | [Plan a deployment](/antalya/cas/deployment) |
 | Check that a running pool is healthy | [Health checks](/antalya/cas/operations/health) |
 | Build dashboards and alerts | [Monitoring](/antalya/cas/operations/monitoring). Ready-made Grafana dashboards and Prometheus rules: `utils/cas-monitoring/` in a checkout of your version; see its `README.md` |

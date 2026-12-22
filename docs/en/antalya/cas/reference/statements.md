@@ -329,7 +329,7 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 
 While `gc/state` does not parse, every regular round fails with `CORRUPTED_DATA`, `CANNOT_PARSE_ESCAPE_SEQUENCE` or `TOO_DEEP_RECURSION`, and a `DROP TABLE` of a `Live` table fails too. The rebuild replaces such a state. Do not use `DROP TABLE` to test for this damage: a drop that resumes a `Removing` table reads no `gc/state`.
 
-For developers: what the rebuild counts and where, in [garbage collection](/antalya/cas/architecture/garbage-collection#operational-surface).
+For developers: what the rebuild counts and where, in [garbage collection](/antalya/cas/architecture/garbage-collection#rebuild).
 
 ### Refusals {#rebuild-refusals}
 
@@ -401,7 +401,7 @@ SYSTEM CAS DROP POOL MEMBER '<server_id>' FROM DISK 'cas'
 - **Privilege:** `SYSTEM CAS DROP POOL MEMBER`.
 - **Arguments:** both are quoted string literals.
 - **Run it on:** one live server of the pool, once. Never with `ON CLUSTER`: every host would run it against its own disk of that name, possibly in another pool.
-- **The member:** must be `Terminated` or `Fenced` in `system.cas_pool_members`. A hard-killed member shows `Live` or `Expired` until the `GC` leader fences it. A member whose `mount` object is absent is also claimed.
+- **The member:** must be `Terminated` or `Fenced` in `system.cas_pool_members`. A hard-killed member shows `Live` or `Expired` until the `GC` leader fences it. A member whose mount lease object (`mount`) is absent is also claimed.
 - **Before you run it:** do [the checks](/antalya/cas/operations/servers#remove-checks). Removing `a` also removes a member `a/b`.
 - **Space:** it removes references only. `GC` deletes the blobs in later rounds.
 - **Returns:** one [row](#output-drop-pool-member). Per-object failures are warnings in the row, not exceptions.
