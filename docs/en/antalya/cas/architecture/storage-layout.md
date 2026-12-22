@@ -31,11 +31,11 @@ Code names and user terms: `life_id` is the physical identity of a namespace, wh
 | Key pattern | Object | Codec | Writer |
 |---|---|---|---|
 | `_pool_meta` | pool identity + floors | `cas_pool_meta` | pool create/admit |
-| `cas/ref_catalog` | catalog of the tables of the pool | `cas_ref_catalog` | catalog update on `CREATE TABLE` and `DROP TABLE` |
+| `cas/ref_catalog` | catalog of the tables of the pool | `cas_ref_catalog` | writer, when it creates or removes a namespace; GC, when it erases a row |
 | `blobs/<algo>/<hex[0:2]>/<hex>` | blob envelope + payload | `cas_blob` | uploads |
 | `blob-intents/<algo>/<hex[0:2]>/<hex>/<dialect>/<tag-hex>` | deletion intent of one body incarnation | `cas_blob_intent` | GC |
 | `cas/ns/stream/<life_id>/_log/<epoch-hex>-<seq-hex>.zst` | ref transaction log | `cas_ref_log` | writer commit path |
-| `cas/ns/stream/<life_id>/_snap/<epoch-hex>-<seq-hex>.zst` | complete ref table snapshot | `cas_ref_snap` | writer/GC fold |
+| `cas/ns/stream/<life_id>/_snap/<epoch-hex>-<seq-hex>.zst` | complete ref table snapshot | `cas_ref_snap` | writer (snapshot publication) |
 | `cas/ns/state/<life_id>/_ckpt` | mutable per-life checkpoint | `cas_ref_ckpt` | namespace creation, snapshot publication, generation 3 stamp |
 | `cas/ns/state/<life_id>/_files/<relative-name>` | namespace-owned verbatim file | — (raw passthrough) | upper layers |
 | `cas/manifests/<namespace>/<epoch-hex>-<seq-hex>/<ordinal>.zst` | part manifest | `cas_part_manifest` | part build |

@@ -146,31 +146,31 @@ A move is **per replica**.
 - A move TTL acts on each replica for its own parts.
 - A replica you skip keeps the part where it was. Run the statement on each replica, one after the other, and wait on each until `system.parts` shows the part on the new disk.
 - Replicas on one pool share blobs: a blob already in the pool is normally not uploaded again ([`CASBlobsReused`](/antalya/metrics-and-events#cas-objects)).
-- A replica that fetches a part chooses the disk from its own policy and free space. Check `system.parts` on each replica.
+- A replica that fetches a part from the `CAS` disk of another replica normally puts it on `CAS` too, even when its hot volume has space. Check `system.parts` on each replica.
 
 ## What a move costs {#cost}
 
-A move with `CAS` on either side reads every byte of the part from the source and writes it to the target through the server. The store does no copy of its own. Blobs that the pool already holds are normally not uploaded again, but the source part is still read. Request counts: [plain against CAS](/antalya/cas/operations/capacity#plain-vs-cas); bytes: [measured traffic](/antalya/cas/operations/capacity#measured).
+A move with `CAS` on either side reads every byte of the part from the source and writes it to the target through the server. Blobs that the pool already holds are normally not uploaded again, but the source part is still read. Request counts: [plain against CAS](/antalya/cas/operations/capacity#plain-vs-cas); bytes: [measured traffic](/antalya/cas/operations/capacity#measured).
 
 ## Move data back off CAS {#rollback}
 
 The move is symmetric: name the old volume or disk. Data stays readable throughout.
 
 1. Remove the move rule, so that it does not move the parts back. If the table has other TTL rules, run `MODIFY TTL` with those rules only. `ALTER TABLE events REMOVE TTL` removes all rules.
-2. List the partitions of the table that are on `CAS`:
+2. On each replica, list the partitions of the table that are on `CAS`. The lists can differ:
 
    ```sql
    -- change: the table, the disk names
    SELECT DISTINCT partition FROM system.parts WHERE active AND database = currentDatabase() AND table = 'events' AND disk_name IN ('cas', 'cas_cache');
    ```
 
-3. Move each partition of the list, on each replica:
+3. On each replica, move the partitions of its own list:
 
    ```sql
    ALTER TABLE events MOVE PARTITION '2026-08-04' TO VOLUME 'default'; -- change: table, partition
    ```
 
-4. Run the query of step 2 again on each replica. It must return no rows.
+4. When all replicas are done, run the query of step 2 again on each. It must return no rows. A fetch can put a part back on `CAS` while another replica still has it there: move it again.
 
 5. The blobs are not deleted by the move. Dropping the last refs makes them eligible, and `GC` removes them in later rounds, as after a `DROP`: [when space returns](/antalya/cas/operations/capacity#space-returns). The `CAS` volume stays in the table's policy. Empty, it holds no table data, but the mounted disk still renews its lease and runs `GC` rounds. No statement removes a volume from a table's policy, and a config reload refuses a policy that lost one (`New storage policy ... shall contain volumes of the old storage policy`). To remove it, copy the rows into a new table on the old policy with `INSERT INTO ... SELECT`.
 

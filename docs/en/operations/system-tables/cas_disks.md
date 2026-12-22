@@ -49,9 +49,9 @@ Other tables:
 |---|---|
 | `Live` | The disk serves requests. |
 | `WritesPaused` | Writes fail with code 210 (`NETWORK_ERROR`). `state_detail` names one of three causes, listed below. |
-| `IdentityLost` | The pool identity objects are absent, or another incarnation took this server's mount lease. Access fails. Run `SYSTEM CAS FORGET` or restart. A restart is refused while the owner is another server or the identity objects are gone over existing data. |
+| `IdentityLost` | The pool identity objects are absent, or another incarnation took this server's mount lease. Access fails. **Do not restart yet:** the server can come back with an empty disk. Read [identity errors](/antalya/cas/reference/errors#identity-and-members) first. A restart is refused while the owner is another server or the identity objects are gone over existing data. |
 | `PoolReplaced` | The pool prefix now holds another pool. Access fails. |
-| `PoolForgotten` | `SYSTEM CAS FORGET` removed the disk. Access fails. |
+| `PoolForgotten` | `SYSTEM CAS FORGET` disabled the disk on this server until a restart. Access fails. |
 | `Constructing` | The disk never started, or its start failed. |
 | `Shutdown` | The disk was started and is torn down. Not only at server shutdown. |
 

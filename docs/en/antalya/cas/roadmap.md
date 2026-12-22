@@ -47,7 +47,12 @@ This page lists what `CAS` does not support and the limits you can hit. `CAS` is
 
 ## Pool format and upgrades {#pool-format}
 
-A pool written by 26.6 must be converted before a newer server uses it: follow [upgrade from 26.6](/antalya/cas/operations/upgrade). Every later release opens a pool written by 26.8 or later.
+A pool written by 26.6 must be converted before a newer server uses it: follow [upgrade from 26.6](/antalya/cas/operations/upgrade).
+
+From 26.8 on:
+
+- Every later release opens a pool written by 26.8 or later. In rare cases a release can require an offline migration first. It then documents the migration and ships the tool.
+- You can downgrade, but not below 26.8: if a release brings a format that an older release cannot read, a setting keeps the older write format.
 
 ## Operational hazards {#hazards}
 
@@ -56,9 +61,9 @@ Read these before production:
 - [A failed `INSERT`](/antalya/cas/operations/health#failed-insert): its rows can still appear, and a blind retry can duplicate or lose rows.
 - [A failed `ALTER` on a plain `MergeTree` table](/antalya/cas/operations/troubleshooting#failed-alter): it can still take effect after a restart.
 - [How reliable the store must be](/antalya/cas/bucket-requirements#store-reliability): all replicas share one copy of the data.
-- [A store outage](/antalya/cas/operations/health#store-throttling): writes stop, and a server that you restart does not start until the store answers.
+- [A store outage](/antalya/cas/operations/health#store-throttling): writes to the `CAS` disk stop, and a server that you restart does not start until the store answers.
 - [A wrong pool prefix](/antalya/cas/operations/troubleshooting#pool-id-differs): the server creates a new, empty pool, and the tables look empty.
 - [When space returns](/antalya/cas/operations/capacity#space-returns): a drop or a merge frees space only in later `GC` rounds.
-- [Merges on replicas](/antalya/cas/deployment#merges): by default each replica runs each merge and uploads the result.
+- [Merges on replicas](/antalya/cas/deployment#merges): by default each replica runs each merge. Equal files are stored once, but every replica sends requests and uses scratch space.
 
 Back to the [overview](/antalya/cas).

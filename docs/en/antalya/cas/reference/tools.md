@@ -13,7 +13,7 @@ doc_type: 'reference'
 
 | Command | Use it to | Writes to the pool | Safe while servers run |
 |---|---|---|---|
-| [`cas-fsck`](#cas-fsck) | Check the pool; list every object with its class | Nothing. `--fix legacy-markers` deletes `.meta` markers | Yes: no lease, reads only |
+| [`cas-fsck`](#cas-fsck) | Check the pool; list blobs and problem objects with their class | Nothing. `--fix legacy-markers` deletes `.meta` markers | Yes: no lease, reads only |
 | [`cas-gc-dryrun`](#cas-gc-dryrun) | Preview what the next `GC` round may delete | Nothing | Yes: no lease, reads only |
 | [`cas-inspect`](#cas-inspect) | Decode one object of the pool to JSON | Nothing | Yes: no lease, reads only |
 | [`cas-drop-member`](#cas-drop-member) | Remove a stopped pool member when no server of the pool runs. Not on local object storage | The member's `owner`, `epoch` and `mount` objects. Deletes its tables, staging and `roots/<id>/` objects | Yes, like the SQL statement. It refuses a member whose mount lease is `Live` or `Expired` |
@@ -84,7 +84,7 @@ A command that throws prints `Error: <message>` to stderr.
 
 ## `cas-fsck` {#cas-fsck}
 
-Checks the pool, like [`SYSTEM CAS FSCK`](/antalya/cas/reference/statements#sql-fsck). Only this offline scan has a per-object list, the check of deletion intents and stale references, a time limit, and the removal of legacy markers.
+Checks the pool, like [`SYSTEM CAS FSCK`](/antalya/cas/reference/statements#sql-fsck). Only this offline scan has a per-object list, the check of every deletion intent, the check of stale references, a time limit, and the removal of legacy markers.
 
 ```bash
 clickhouse-disks -C inspect.xml --disk cas --query 'cas-fsck [--detail] [--verify-intents] [--namespace PREFIX] [--timeout N] [--partial] [--fix legacy-markers] [--concurrency N]'
@@ -94,7 +94,7 @@ clickhouse-disks -C inspect.xml --disk cas --query 'cas-fsck [--detail] [--verif
 
 | Option | Effect |
 |---|---|
-| `--detail` | Adds one line per object: class, key, size. Needed for `blobs_with_stale_references` |
+| `--detail` | Adds one line per blob and per finding: class, key, size. Manifests in use, ref logs and `GC` state are not listed: a missing line does not mean garbage. Needed for `blobs_with_stale_references` |
 | `--verify-intents` | Reads every deletion intent and sends a `HEAD` of its blob: up to two requests per intent. Whole-pool scan only. Raise `--timeout` on a large pool |
 | `--namespace PREFIX` | Checks only tables whose namespace starts with `PREFIX`, with a `HEAD` of each blob they name. Skips the pool-wide listing of blobs and intents, so those counts are `NULL` |
 | `--timeout N` | Stops the scan after `N` seconds with an error. Default `600`; `0` means no limit |
@@ -107,7 +107,7 @@ Output on stdout:
 1. One summary line. The names are the columns of [`SYSTEM CAS FSCK`](/antalya/cas/reference/statements#output-fsck), plus the ones marked "Tool only".
 2. `note:` lines that explain nonzero classes, for example that `intents_body_gone` is normal.
 3. One line per `Creating` catalog row: namespace, creator's server id, writer epoch, state of its mount lease object. An object it cannot read shows as `unreadable` and counts in `checks_failed`. See [`Creating` rows](/antalya/cas/operations/debugging#creating-catalog-rows).
-4. With `--detail`: one line per object, `<class>\t<key>\t<size>`, then the refs that reach it.
+4. With `--detail`: one line per listed object, `<class>\t<key>\t<size>`, then the refs that reach it.
 
 Progress goes to stderr: a `started` line per phase, count lines with their unit (`refs`, `rows`, `keys`), and a `done` line. A scan that stops early leaves the interrupted phase as the last line.
 

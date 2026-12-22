@@ -88,7 +88,7 @@ The slot check in gate 5 works like this:
 - A renewal that commits between the read and the check gives `Unknown` (`CASRelinkConfirmRefusedSlotMoved`), as does an absent slot or a pool with no renewer. A renewal that commits before the read gives `Yes`.
 - A failed read counts `CASRelinkConfirmRefusedSlotUnreadable` and answers `Unknown`, so a confirm never throws at its caller.
 
-Each cause of an `Unknown` answer has its own `CASRelinkConfirmRefused*` [event](/antalya/metrics-and-events).
+The `CASRelinkConfirmRefused*` [events](/antalya/metrics-and-events) separate the causes of an `Unknown` answer. A cold or evicted ref table is not counted.
 `Unknown` under write load is normal. Outside induced faults, `CASRelinkConfirmRefusedLaneBroken` is a defect.
 
 The byte-fetch fallback is bounded. It re-invokes the fetch with relink disabled

@@ -190,7 +190,7 @@ SELECT disk_name, state, state_detail, write_admission_remaining_milliseconds, l
 
 - `system.cas_disks`: `state` = `WritesPaused`, `write_admission_remaining_milliseconds` = `0`.
 - Prometheus: `CASDiskIsLive_cas` = `0`, `CASDiskWritesPaused_cas` = `1`, the event `CASMountWritePauses` rises.
-- `INSERT` fails with code 210 (`NETWORK_ERROR`). A `SELECT` of column data fails the same way, later than writes. `SELECT count()` can still work.
+- An `INSERT` that writes to the disk fails with code 210 (`NETWORK_ERROR`) or waits. A `SELECT` of column data fails the same way, later than writes. `SELECT count()` can still work.
 - Replicas can differ in `count()` until they converge.
 - **Before you retry a failed `INSERT`, read [failed insert](#failed-insert).** The message can hold the refusal text inside a commit phrase.
 - Table refs are refused for the last `cas_lease_safety_margin_ms` before the lease deadline. The message says `reads and writes of this disk are refused until the mount lease renewal is confirmed; retry the query then`.
@@ -353,7 +353,7 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 **Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read the rules below, then the section of your table engine: [`ReplicatedMergeTree`](#failed-insert-replicated) or [`MergeTree`](#failed-insert-mergetree).
 
 - **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`, but not for an `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0` and the `INSERT` does not turn deduplication off.
-- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part; for several parts, reconcile. With deduplication on `ReplicatedMergeTree`, repeat the whole `INSERT` unchanged. On `MergeTree`, follow the last column of [its table](#failed-insert-mergetree); "Retry" there means the whole `INSERT`, unchanged. An `INSERT ... SELECT` of several parts without `ORDER BY ALL`: reconcile on both engines, also with a token.
+- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part; for several parts, reconcile. With deduplication on `ReplicatedMergeTree`, repeat the whole `INSERT` unchanged, but only while [deduplication covers it](#failed-insert-replicated); else reconcile. On `MergeTree`, follow the last column of [its table](#failed-insert-mergetree). "Retry" there means the whole `INSERT`, unchanged, and only if `non_replicated_deduplication_window` is larger than the number of blocks inserted since the `INSERT` started; else reconcile. An `INSERT ... SELECT` of several parts without `ORDER BY ALL`: reconcile on both engines, also with a token.
 - **Materialized views.** A verdict is about the part of the table that failed. The source table and other views of the same `INSERT` can already hold their rows: check each table.
 - **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the outcome as unknown: on `ReplicatedMergeTree` like code 319, on `MergeTree` [reconcile](#failed-insert-reconcile).
 
@@ -368,13 +368,13 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 | A CAS commit error: any phrase of the [`MergeTree` table](#failed-insert-mergetree) | No. It failed before the `Keeper` write | Retry when `state` is `Live`. The retry is not deduplicated against the failed part and does not duplicate rows |
 | `UNKNOWN_STATUS_OF_INSERT` (code 319) | Maybe: the part can be committed and visible already | If deduplication still covers the `INSERT` (below), repeat the whole `INSERT` unchanged: same data, same order, same block settings, same `insert_deduplication_token`. Never send only the failed block: it can be skipped as a duplicate of another one. If not, or if you cannot tell: [reconcile](#failed-insert-replicated-reconcile) |
 
-**Deduplication covers the `INSERT`** only if it was on for both attempts, and the table still remembers all its blocks. The table forgets a block after `replicated_deduplication_window_seconds` (1 hour by default), or earlier, when `replicated_deduplication_window` newer blocks (10000 by default) came after it. A busy table can reach the second limit in minutes. For an `INSERT ... SELECT` without `ORDER BY ALL`, always reconcile: a token does not fix the order of the rows.
+**Deduplication covers the `INSERT`** only if it was on for both attempts, and the table still remembers all its blocks. The table can forget a block after `replicated_deduplication_window_seconds` (1 hour by default), or earlier, when `replicated_deduplication_window` newer blocks (10000 by default) came after it. A busy table can reach the second limit in minutes. For an `INSERT ... SELECT` without `ORDER BY ALL`, always reconcile: a token does not fix the order of the rows.
 
 #### Reconcile a `ReplicatedMergeTree` table {#failed-insert-replicated-reconcile}
 
 Rows that you see on one replica do not prove a commit.
 
-1. Stop the client from retrying this `INSERT`, and make sure that it is gone from `system.processes`. An async insert (the default) runs there as a separate `INSERT` with another query id. Wait until `state` is `Live` in `system.cas_disks` and `Keeper` answers.
+1. Stop the client from retrying this `INSERT`. Wait until `state` is `Live` in `system.cas_disks` and `Keeper` answers. On the server that got the `INSERT`, run `SYSTEM FLUSH ASYNC INSERT QUEUE` (async inserts are the default). Then make sure that the `INSERT` is gone from `system.processes`.
 2. Wait for the server to check the part by itself. The message can name the delay. Then `parts_to_check` in `system.replicas` is `0`.
 3. Run `SYSTEM SYNC REPLICA <table>` on every replica.
 4. Compare the rows of the failed `INSERT` with the source, on every replica.

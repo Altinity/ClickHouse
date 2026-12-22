@@ -1353,7 +1353,7 @@ tests:
           - exp_labels: {severity: warning, hostname: h1}
             exp_annotations:
               summary: "CAS writes paused repeatedly on h1"
-              description: "The count of write pauses grew by 3 or more in 10 minutes. A pause is a time when the mount lease has too little time left, and INSERTs into CAS tables fail with code 210 while it lasts. The count grows once per lease deadline that writes were seen paused under: one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts; CasWritesPaused fires on one of 30 s or more. The usual cause is a slow or failing lease renewal. The alert clears once fewer than 3 counts remain in the last 10 minutes. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks."
+              description: "The count of write pauses grew by 3 or more in 10 minutes. A pause is a time when the mount lease has too little time left, and INSERTs that write to the CAS disk fail with code 210 or wait while it lasts. The count grows once per lease deadline that writes were seen paused under: one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts; CasWritesPaused fires on one of 30 s or more. The usual cause is a slow or failing lease renewal. The alert clears once fewer than 3 counts remain in the last 10 minutes. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks."
               runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
       - eval_time: 25m
         alertname: CasWritesPausedRepeatedly
@@ -2120,7 +2120,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "CAS disk cas refuses writes on h1"
-              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs that write to this disk fail or wait. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
               runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
       - eval_time: 4m
         alertname: CasWritesPaused
@@ -2139,7 +2139,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "CAS disk cas refuses writes on h1"
-              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs that write to this disk fail or wait. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
               runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
   - interval: 15s
     # CasConnectFailures: 8 failed connects a minute on h1 fires; 1 a minute on h2 stays silent

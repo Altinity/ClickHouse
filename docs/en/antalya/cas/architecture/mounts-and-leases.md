@@ -30,9 +30,8 @@ Names used here and their user terms:
 ## `cas_server_root_id` — the identity {#server-root-id}
 
 Every content-addressed disk must be configured with an explicit `cas_server_root_id`. Omitting it is a
-startup error. The id is validated and immutable. It is not derived from `ServerUUID`: two replicas can
-regenerate the same `ServerUUID` from a wiped local state directory, and that must not silently take over
-an existing identity.
+startup error. The id is validated and immutable. It is not derived from `ServerUUID`: a
+wiped data directory gives the server a new `ServerUUID`, and a copied one gives two servers the same.
 
 `validateServerRootId` (`Pool/CasServerRoot.h`) fails closed with `BAD_ARGUMENTS`, with no sanitizing
 fallback. The id must be non-empty, at most 255 bytes, contain no `/`, and be none of `.`, `..`,
@@ -140,7 +139,7 @@ watermark. There is no separate watermark object. `MountLease` fields (`Formats/
 | `server_uuid`, `writer_epoch` | the incarnation that holds the slot |
 | `hostname`, `pid` | diagnostics |
 | `started_at_ms`, `expires_at_ms` | writer-stamped wall-clock times; their difference is the lease the body declares |
-| `seq` | renewal sequence; every write of the slot, a fence included, adds 1 |
+| `seq` | renewal sequence; a renewal, a farewell and a fence add 1. It starts again at 1 after each claim |
 | `min_active_build_sequence` | the build-watermark floor; `UINT64_MAX` marks a farewell |
 | `gc_fenced` | set by the GC fence; terminal for this incarnation |
 | `write_attempt_id` | identity of one holder-originated body, see below |
@@ -472,7 +471,8 @@ instant.
 
 **Member removal** of a dead replica (`Cas::decommissionPoolMember`, `Tools/CasDecommission.cpp`; SQL
 `SYSTEM CAS DROP POOL MEMBER '<server_root_id>' FROM DISK '<disk>'`) keeps `owner`, `epoch` and `mount` and
-removes only data, in six steps:
+removes only data, in six steps. **It cannot be undone: read [remove a server](/antalya/cas/operations/servers#remove)
+and do its checks before you run it.** The steps:
 
 1. Claim the victim's slot as an administrative writer, without waiting (`Pool::openForDecommission`). The
    claim needs a terminal slot (`Terminated` or `Fenced`), or an absent `mount` object while `owner` and
@@ -506,9 +506,9 @@ the owner again, accepts a tombstoned one, and deletes everything under the id, 
 included, also what a server wrote there after the last run. Follow the
 [rerun rule](/antalya/cas/operations/servers#rerun-rule) before each rerun.
 
-What a killed run leaves in `system.cas_pool_members`:
+What a run leaves in `system.cas_pool_members` when its process dies:
 
-| Killed | Row of the id |
+| Process died | Row of the id |
 |---|---|
 | before its tombstone | `Fenced` after GC fences the admin's slot, owner not retired; nothing was deleted |
 | after its tombstone | `Live`, then `Expired`, then `Retired` with `is_retirement_verified = 0` once GC fences the admin's slot |
@@ -516,9 +516,6 @@ What a killed run leaves in `system.cas_pool_members`:
 The run writes its rows to [`system.cas_log`](/operations/system-tables/cas_log#event-types) of the server that ran
 it, under the removed member's `server_root_id`. A namespace that it resumed in `Removing` gets no `NamespaceRemove`
 row.
-
-The operator procedure, the checks before a run and the rerun rule are on
-[add and remove servers](/antalya/cas/operations/servers#remove).
 
 ## `system.cas_pool_members` {#mounts-table}
 

@@ -150,7 +150,7 @@ Keys ending in `_microseconds` are durations. Keys starting with `is_` are `0` o
 | `CheckMountLeases` | `mounts_already_fenced` | Mount leases fenced by an earlier round. Those this round fenced are in the `mounts_fenced` column. |
 | `PlanFold` | `namespaces_changed` | Tables whose listed ref-log tail is above their folded cursor. The round defers when there are too few and no row decision is due. |
 | `PlanFold` | `ref_log_keys_listed` | Ref logs the listing of the ref prefix returned. |
-| `PlanFold` | `ref_keys_listed` | Keys that listing returned: ref logs, snapshots and checkpoints. |
+| `PlanFold` | `ref_keys_listed` | Keys that listing returned: ref logs and snapshots. |
 | `ReadRefChanges` | `ref_logs_applied` | Ref logs folded whole. |
 | `ReadRefChanges` | `namespaces_with_folded_logs` | Tables with at least one ref log folded. |
 | `ReadRefChanges` | `namespaces_newly_held` | Tables a hold was placed on this round. All held tables are in the `namespaces_held` column. |

@@ -203,7 +203,7 @@ status=Skipped reason_code=DryRun min_reader_generation=1 ...
 
 If the line says more than `0 mount slot(s) not terminal`, read the `M2 (dry run): server root '<id>' ...` lines.
 
-- **The process still runs:** stop it (step 3), then run step 6 again.
+- **The process still runs:** stop it (step 3). It may have written during the copy, and then the copy cannot be used. Rename the first archives and keep them: they hold the 26.6 configuration. Repeat [step 4](#recovery-copy) into another empty bucket, then run step 6 again.
 - **The server was killed:** go to step 7. The tool waits out its lease and fences it. With the default lease this adds about 43 s, once for all killed servers.
 
 ### Step 7: convert {#convert}
@@ -258,7 +258,7 @@ A refusal exits non-zero and prints no summary line.
 | Message contains | Action |
 |---|---|
 | `the pool is already migrated and the tool cannot undo it` | The pool is converted, but a server ran meanwhile. Stop it. If it ran 26.6, or you are not sure, keep every server stopped and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). Otherwise run the tool again to remove the markers |
-| `changed during the migration` or `moved during the migration`, without `already migrated` | A server still runs. Stop it, run the tool again |
+| `changed during the migration` or `moved during the migration`, without `already migrated` | A server still runs. Stop it. At `1`, make a new recovery copy as in [step 6](#dry-run). Run the tool again |
 | `CasProbe:` and `grant ... on '<pool>/blob-intents/'` | Grant the named [right](#rights), run the tool again |
 | `CasProbe: the store refused the create of` | Use a credential that can write; on local object storage, a disk that is not read-only. Run the tool again |
 | `mount slot of server root '<id>' cannot be decoded` | Stop the server that owns it, run the tool again |

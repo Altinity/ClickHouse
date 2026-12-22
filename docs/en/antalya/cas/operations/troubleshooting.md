@@ -448,7 +448,7 @@ No tool returns the row to `Live`. The fix depends on the operation:
 | A failed rename that moved data (`RENAME TABLE move was only partially applied`) | Not a stuck removal: see [a table split by a failed rename](#rename-split) |
 | The log says `ref-log body '...' is unreadable` | A ref log object is lost or damaged: data loss. First [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc). Do not drop anything, and do not put the object back by hand. Stop writes to the table, keep the pool as it is, and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) with the key and the full message |
 
-**`a removal write may still land`.** A `DROP` sent its `Live -> Removing` catalog write and failed before it learned if the write applied. The table stays closed for writes until the `DROP` is retried, even while its row reads `Live`. The log has `the outcome of its Live -> Removing catalog write is unknown`. Retry `DROP TABLE`. If it fails again with the same error, restart the server and retry. Restart only when the store answers ([why](/antalya/cas/operations/health#store-throttling)). A restart reopens the table but does not cancel the removal write.
+**`a removal write may still land`.** A `DROP` sent its `Live -> Removing` catalog write and failed before it learned if the write applied. The table stays closed for writes until a retried drop succeeds, even while its row reads `Live`. The log has `the outcome of its Live -> Removing catalog write is unknown`. **In an `Atomic` database, do not run `DROP TABLE` again: the server retries by itself, and the name can already belong to a new table.** In an `Ordinary` database, run `DROP TABLE` again. If the error repeats, restart the server; in an `Ordinary` database, then drop the table again. Restart only when the store answers ([why](/antalya/cas/operations/health#store-throttling)). A restart reopens the table but does not cancel the removal write.
 
 `its catalog row is Removing, so this server closes it` alone is normal after a drop on another server or before a restart, until `GC` erases the row.
 
@@ -479,7 +479,8 @@ A wrong `endpoint` (a typo in the pool prefix, or a different `{shard}` value) o
 
 **Before you restart, stop writes to the server with the wrong `endpoint` and check what it wrote.** After the fix, this server does not see the parts under the wrong prefix. A part that no other replica has is then lost, also on a `ReplicatedMergeTree` table. While the server still runs with the wrong `endpoint`:
 
-- Run `SYSTEM SYNC REPLICA <table>` on the other replicas. It must finish, and `system.replication_queue` there must hold no `GET_PART` entry.
+- Run `SYSTEM FLUSH ASYNC INSERT QUEUE` on it: a restart would write the buffered rows under the wrong prefix.
+- Then run `SYSTEM SYNC REPLICA <table>` on the other replicas. It must finish, and `system.replication_queue` there must hold no `GET_PART` entry.
 - Copy out the rows of every part that no other replica has.
 
 On the server with the wrong `endpoint`, list the parts it holds on the disk:
@@ -509,7 +510,8 @@ The wrong prefix keeps its copy of the data. `CAS` does not clean it up, and del
 | You see | Cause | Do |
 |---|---|---|
 | `CASGCUndecodableBlobBody` grows | A body at a blob key is shorter than the blob envelope. `GC` makes no intent and deletes nothing | Find the key in the log line or in the `BlobHeaderValidate` row of `system.cas_log`. `GC` never reclaims the object. Keep it and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) with the key |
-| `cas-fsck` times out (default `--timeout` 600 s), or `is_partial = 1` | The pool is large | Run with `--partial` for the counts of finished phases (the exit code stays 1), or `--namespace <prefix>`. Both exist only in the offline tool |
+| `cas-fsck` times out (default `--timeout` 600 s) | The pool is large | Raise `--timeout`, or run with `--partial` for the counts of finished phases (the exit code stays 1), or `--namespace <prefix>` |
+| `is_partial = 1` without `--partial` | The scan could not check some tables | See `ScanPartial` in [read the result](/antalya/cas/operations/debugging#output-fsck) |
 
 ### A blob is missing from the store {#missing-blob}
 
@@ -528,7 +530,7 @@ A query fails with an S3 `NoSuchKey` (`The specified key does not exist`) on a k
    `namespace`, `ref_name` and `files.name` name the table, part and file; `object_key` is the missing key. Each mounted pool writes at most 16 such rows per 60-second window, so a long list is cut. `CASBlobReadAbsent` counts every failed read, and `CASBlobReadAbsentRowsSuppressed` the rows left out.
 3. Run `SYSTEM CAS FSCK <disk>`. `blobs_missing` counts suspected missing blobs across the whole pool. Check `is_partial` and `namespaces_unchecked`, then match the exact `object_key` to a `missing` row of `cas-fsck --detail`.
 4. Collect what [filing a bug](/antalya/cas/operations/debugging#filing-a-bug) lists. Change nothing on the pool before that.
-5. Restore the affected table or partitions from a [backup](/antalya/cas/operations/backup). `GC` does not repair a missing body.
+5. Restore the affected table or partitions from a [backup](/antalya/cas/operations/backup#restore) into a new table. Do not restore into the damaged table with `allow_non_empty_tables`: that duplicates its good rows. `GC` does not repair a missing body.
 
 The part is unreadable until the data is restored. Removing pool objects by hand, or a bucket lifecycle rule, is unsupported: see [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not).
 

@@ -164,7 +164,7 @@ To find the cause, read `system.errors` (codes such as `S3_ERROR` or `NETWORK_ER
 
 ## Alert rules {#alert-rules}
 
-The two rule files in `utils/cas-monitoring/alerts/` hold the rules below. Each rule has a `runbook_url` to the section named in "First action". `Both` means both files. The operator file groups pool rules by `namespace` and `chi`.
+The two rule files in `utils/cas-monitoring/alerts/` hold the rules below. Each rule has a `runbook_url` to a section of these pages. `Both` means both files. The operator file groups pool rules by `namespace` and `chi`.
 
 **Edit the rules before you load them:** disk name, pool size, blob header, backlog threshold, scrape job, docs URL, and the scope to one pool. An unedited rule stays silent or fires wrongly. The rules also need a scrape every 15 s. The list and the load steps are in `utils/cas-monitoring/README.md`, sections "Alert rules" and "Load the rules".
 
@@ -191,7 +191,7 @@ With `alertstate="pending"` the same query also shows conditions that did not la
 Notes:
 
 - `CasWritesPaused` fires only for a pause of 30 s or more.
-- A shorter pause that ends in a renewal is normal after a short store failure, yet `INSERT` queries fail with code 210 during it.
+- A shorter pause that ends in a renewal is normal after a short store failure, yet an `INSERT` that writes to the `CAS` disk can fail with code 210 during it.
 - `CasWritesPausedRepeatedly` counts pauses: one long pause can count several times, a pause that ends between two observations is not counted, and the alert clears when fewer than 3 counts remain in the window. Repeated short pauses can also fire `CasRequestGaveUp` or `CasServerRootCasErrors`.
 - `CasWritesPaused` has no series when a server is down or the server cannot read the disk state, and it misses a live read-only disk. For servers that must write, also check that `CASWriteAdmissionRemainingSeconds` exists and is above `0` on every target, and read `is_read_only` in SQL.
 - With `CasServerDown` and the operator exporter, the exporter's `fetch_errors` stands in for `up`. With the sample scrape config (job `clickhouse_chi`) replace the rule with `up{job="clickhouse_chi"} == 0`.

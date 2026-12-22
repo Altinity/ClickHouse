@@ -32,10 +32,11 @@ You need:
 - A bucket that meets the [bucket requirements](/antalya/cas/bucket-requirements#checklist), and an access key with the [rights](/antalya/cas/bucket-requirements#rights) on one path of it.
 - A Keeper (or ZooKeeper) for `ReplicatedMergeTree`. `CAS` itself keeps nothing in Keeper.
 - Two servers that run an Altinity Antalya build, and can reach the bucket and the Keeper.
+- Each server must reach the other on port `9009` (`interserver_http_port`). The default config listens only on loopback: set `interserver_listen_host`. If the other server cannot resolve the host name, set `interserver_http_host` too.
 
 ## One server only {#one-server}
 
-The same steps work on one server with S3:
+This layout uses plain `MergeTree`. It is possible, but [not generally available](/antalya/cas#what-it-is-for): a failed `INSERT` can take effect later. The same steps work on one server with S3:
 
 - Use `storage.xml` from [configure both servers](#configure) with two changes: `<cas_server_root_id>server-1</cas_server_root_id>` and an `endpoint` without `{shard}`, for example `https://BUCKET.s3.amazonaws.com/POOL_PREFIX/`. Skip `macros.xml` and `zookeeper.xml`.
 - Create the table with `ENGINE = MergeTree` and the same `ORDER BY`, `TTL` and `SETTINGS`. Skip the steps on server 2.
@@ -305,7 +306,7 @@ The bucket holds 19.54 MiB for two replicas that each report 19.54 MiB. Without 
 | The server starts, but `pool_id` differs between the servers | A typo in the prefix, or a different `{shard}` value. The server opened another pool, usually a new, empty one. | Stop writes and [save the parts under the wrong prefix](/antalya/cas/operations/troubleshooting#pool-id-differs) before you change the `endpoint` or restart. |
 | Tables look empty or parts are broken after `endpoint` changed on an existing disk | A new `endpoint` opens another pool. It does not hold the old parts, and they do not move. | Stop writes and [save the parts under the wrong prefix](/antalya/cas/operations/troubleshooting#pool-id-differs). If every replica has the wrong `endpoint`, copy out the rows of all parts on the `CAS` disk. Then restore the old `endpoint` and restart. To use another pool, create a new disk, policy and table. |
 | The server does not start: `both <key> and cas_<key> are set; remove the unprefixed one` (`BAD_ARGUMENTS`) | One key is set in both spellings. | Keep one spelling. |
-| The table is read only: `No metadata in ZooKeeper for /clickhouse/tables/02/events` | The `shard` macro differs between the replicas, so the Keeper path differs too. | Set the same `shard` value on both replicas. |
+| The table is read only: `No metadata in ZooKeeper for /clickhouse/tables/02/events` | The `shard` macro of this server is wrong, so its Keeper path and its pool prefix are wrong too. | First [save the parts under the wrong prefix](/antalya/cas/operations/troubleshooting#pool-id-differs). Then set the same `shard` value on both replicas and restart. |
 | ``Unknown storage policy `hot_cold` `` (`UNKNOWN_POLICY`) on `CREATE TABLE` | The policy is missing on this server, or its file was not loaded. | Put `storage.xml` on every server and restart. |
 | `ALTER TABLE ... MOVE` fails with ``No such volume `x` in storage policy `hot_cold` `` (`UNKNOWN_VOLUME`), or `CREATE TABLE` fails with ``No such volume `x` for given storage policy`` (`BAD_TTL_EXPRESSION`) | The volume name does not match the policy. | Use the names of `system.storage_policies`. |
 | A part is on `cas` on server 1 and on `default` on server 2 | A move runs on one replica only. | Run the `ALTER TABLE ... MOVE` on every replica. |

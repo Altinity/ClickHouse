@@ -161,7 +161,7 @@ manifest never loses an owner, so it is net zero.
 
 ## Crash points and their cleaners {#crash-points}
 
-No row of this table loses committed data or leaves a dangling reference. In C6 and C10 the part itself may take effect; C3 and C11
+No row of this table loses committed data or leaves a dangling reference. In C6, C7 and C10 a part may take effect; C3 and C11
 leave only a precommit binding.
 
 | # | Crash window | Left behind | Who cleans it |
@@ -172,7 +172,7 @@ leave only a precommit binding.
 | C4 | Between `precommitAdd` and `promote` | A live precommit plus uploaded blobs | No resume path exists. Removed by `abandon`, else by the stale-precommit sweep that a later mount of the same server id runs. `GC` never removes a precommit |
 | C5 | Mid blob fan-out | Already-uploaded blobs | Nothing merged; blobs become `GC`-reclaimable debris; the part is not published |
 | C6 | `promote` append Unresolved | The ref may or may not be committed | Commit state Uncertain — the relink layer maps this to "retry the whole fetch", never to a byte fetch. The client sees `outcome is unknown` |
-| C7 | A later part throws after earlier parts published | A partial multi-part commit | Precise rollback: drop only the refs this call created, matching the exact manifest — never clobbers a concurrent writer's repoint |
+| C7 | A later part throws after earlier parts published | A partial multi-part commit | Best-effort rollback: drop only the refs this disk transaction created, matching the exact manifest. If a drop fails, that ref can stay live |
 | C8 | Transaction destroyed uncommitted | Open builds | The destructor abandons every build, only if the transaction did not commit |
 | C9 | Namespace dropped mid-build | — | One atomic flag; every further op fails closed at the alive check |
 | C10 | `promote` ref-log `PUT` committed, then the install was refused: the mount fence or the install admission failed after the create, or the table changed before installation | A durable promotion this server has not installed; the ref lane needs recovery | The next ref-log recovery installs it. The in-memory part was already rolled back, and part cleanup later drops the ref. A restart before that drop loads only a ref that has its final name: see [commit outcomes](#commit-outcomes). The client sees `is durable but was not acknowledged`. When the install was refused at the admission, the message says the write may still take effect; when the table changed before installation, it says only that the lane needs recovery. If a successor's tombstone already holds the slot, the `PUT` conflicts instead and nothing is durable: the client sees `INVALID_STATE` with `was CLOSED by a successor's`, the write was never acknowledged and the lane is closed |
@@ -210,7 +210,8 @@ write, whatever the number of files or projections. A crash leaves either the pa
 | `DROP PART` | The part becomes outdated and is removed as in [Part removal](#part-removal): one ref drop |
 | `DROP TABLE` / `DETACHED` / `UNFREEZE` | A namespace or prefixed-ref drop. Blobs are never deleted here — removal is pointer-unlink plus deferred `GC` |
 | `RENAME TABLE` | Between `Atomic` databases the table keeps its UUID and namespace; nothing moves. A rename that involves an `Ordinary` database changes the namespace: every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic. A failure can leave the table split across both namespaces. Keep both sides as they are and escalate: an unchanged source does not make a rerun safe, and an existing destination can block it. See [the rename split](/antalya/cas/operations/troubleshooting#rename-split) |
-| `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
+| `FREEZE` / `RESTORE` / cross-disk `MOVE` | One disk transaction per part, because a CAS part is one atomic unit |
+| `BACKUP` | Copies the files. It only [pins](#backup-pinning) the source parts in memory |
 
 `FREEZE` publishes refs to the same blobs in a separate shadow namespace. That namespace is a `GC`
 reachability root until `UNFREEZE` releases its refs, on every server where you ran `FREEZE`. It is not an independent copy.

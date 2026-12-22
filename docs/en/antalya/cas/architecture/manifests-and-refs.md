@@ -104,7 +104,8 @@ Two failure classes matter here:
 
 The writer's best-effort cleanup **skips** the precommit target once a precommit was attempted,
 including an attempt with an unknown outcome. A body that turns out to be a live precommit must not
-be deleted: `GC` would find a live precommit without a body and hold its fold barrier forever.
+be deleted: `GC` would find a live precommit without a body and
+[hold the namespace](/antalya/cas/architecture/garbage-collection#gc-anomalies) until the build is over.
 
 ### The orphan-manifest sweep {#orphan-sweep}
 
@@ -167,7 +168,7 @@ concentrated here.
 - **Name** — a canonical clean relative path, in practice the part directory name with an optional
   `detached/` or `moving/` prefix.
 - **Value** — `{ref_name, ManifestRef, published_at_ms}`. There is **no** token/`ETag` in a ref
-  row; the cross-server "confirm token" is the text form `epoch:build:ordinal`.
+  row; the cross-server "confirm token" names the manifest as `epoch:build:ordinal`, one of its fields.
 - **Scope** — one ref table per `RootNamespace`, i.e. per table per server root.
 - **Ownership slots** — a `ManifestRef` has at most one owner across the table, in one of two
   slots: `Committed` or `Precommit`. Precommits are keyed by the pair `(ref_name, manifest_ref)`,

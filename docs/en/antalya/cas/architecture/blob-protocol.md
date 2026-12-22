@@ -252,8 +252,8 @@ Why this closes the race in both directions:
   is gone. Another token proves `t` was replaced; an absent body does not.
 - A writer that **replaces a condemned incarnation** changes the token. A stale exact-token delete
   of `t1` then answers `Mismatch` and reclaims nothing — the delete names an exact incarnation,
-  never "the object at this key". The next round sees the new token `t2` at zero in-degree and
-  condemns it, with its own intent.
+  never "the object at this key". If a later cut still shows no reference, `GC` condemns
+  `t2` with its own intent.
 - The intent outlives the body until a cut taken after `standing` was committed still shows no
   reference. Any writer that read the old body has its edge in that cut, so the blob is spared.
 - `GC` never removes an intent because a body is absent, and never in the job that deletes the

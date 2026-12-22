@@ -9,7 +9,7 @@ doc_type: 'guide'
 
 # Backup and restore {#backup}
 
-`BACKUP` and `RESTORE` work for a table on a content-addressed (`CAS`) disk. A backup is a copy of the table's files. It holds no pool objects, and it restores onto a disk of any type. [`FREEZE`](#freeze) keeps a snapshot inside the pool, but it is not a backup.
+`BACKUP` and `RESTORE` work for a table on a content-addressed (`CAS`) disk. A backup is a copy of the table's files. It holds no pool objects, and it restores onto a disk of any type. [`FREEZE`](#freeze) keeps a snapshot on the same disks, so it is not a backup.
 
 | I want to | Go to |
 |---|---|
@@ -71,7 +71,7 @@ BACKUP TABLE t TO S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secre
 RESTORE TABLE t AS t_restored FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
 ```
 
-To bring back a dropped table under its own name, drop it with `SYNC` (or wait until the drop finishes), then restore without `AS`:
+To bring back a dropped table under its own name, drop it with `SYNC` on every replica (or wait until the drops finish), then restore without `AS`:
 
 ```sql
 RESTORE TABLE t FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
@@ -148,7 +148,7 @@ A backup is good when a restore returns the same data.
 
 ## `FREEZE` {#freeze}
 
-`ALTER TABLE ... FREEZE WITH NAME '<name>'` keeps the parts of a table in a shadow namespace of the pool. `GC` treats it as a root, so `DROP PARTITION` and `DROP TABLE` leave the blobs in the bucket until the snapshot is gone. `FREEZE` is not a backup: it has no SQL metadata, no commit marker and no restore statement, and it lives until you remove it.
+`ALTER TABLE ... FREEZE WITH NAME '<name>'` snapshots each part on its own disk. A part on a local disk stays on that disk. The parts on `CAS` go to a shadow namespace of the pool. `GC` treats it as a root, so `DROP PARTITION` and `DROP TABLE` leave the blobs in the bucket until the snapshot is gone. `FREEZE` is not a backup: it has no SQL metadata, no commit marker and no restore statement, and it lives until you remove it.
 
 ```sql
 ALTER TABLE fz FREEZE WITH NAME 'f1'; -- change: table, a name not used before

@@ -79,7 +79,7 @@ A caller of the part-folder view picks a freshness:
 | `ForceFresh` | reads of a mutable part, and the source reads of a write | bypassed |
 | `StrictValidate` | `fsck` and debug tools | bypassed, with a fresh resolve and a validated read |
 
-A ref resolve is answered from the in-memory ref table, so the check costs no request. A retained view is stale only if it names a different manifest id, and the resolve shows that. The cache is also invalidated on every promote, repoint and drop. A cold build is single-flight: concurrent readers of one uncached view share one build instead of sending independent `GET`s.
+While the ref table is in memory, the check costs no request. After an eviction the check first recovers the table from the pool. A retained view is stale only if it names a different manifest id, and the resolve shows that. The cache is also invalidated on every promote, repoint and drop. A cold build is single-flight: concurrent readers of one uncached view share one build instead of sending independent `GET`s.
 
 ## Reads while a part is still being written {#in-flight-reads}
 

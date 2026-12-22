@@ -25,7 +25,7 @@ The model sources are not in this repository.
 | No loss | GC never deletes an object that a live ref still reaches, including a body a writer is adopting right now. |
 | No return | A deleted incarnation is never current again. A delete names the token of the incarnation it condemned, so it cannot remove a replacement. |
 | One GC publisher | Only one conditional commit can publish a GC generation. A contender takes the lease only after the lease and the heartbeat stay frozen for a full observation window. A displaced leader can still run work that durable state authorizes, but it cannot publish its stale generation or delete a newer blob incarnation. |
-| One mount owner | Two servers never hold the writable mount of one server root. A reclaim trusts only a token it observed stable on its own monotonic clock. This assumes the normal reclaim path and a unique server uuid per process: `unsafe_remount_no_delay` allows overlapping owners. |
+| One mount owner | Two servers never hold the writable mount of one server root. A reclaim trusts only a token it observed stable on its own monotonic clock. This assumes the normal reclaim path and a unique server uuid per process: `cas_unsafe_remount_no_delay` allows overlapping owners. |
 | Ref log is gap-free | Every committed ref transaction is found by reading the chain from the recovery base. A `LIST` is never the proof that an entry is durable. |
 
 ## Property and counterexample {#model-invariant-counterexample}
@@ -44,7 +44,7 @@ One row is one model.
 | Reclaim exclusivity for an expired mount | Trusting the wall-clock time in a foreign mount body, instead of a stable token observed on the reclaimer's monotonic clock, breaks exclusivity |
 | No loss across a GC lease handoff | A fold cursor trimmed from memory instead of the durable snapshot skips a live edge across a handoff, and the live blob is deleted |
 | No dangling reference in the part-manifest fold and the orphan sweep | Reusing a stale fence position instead of a fresh one dangles a live object |
-| Namespace discovery cannot confuse a deleted namespace with one re-created at the same path | A fold cursor without the per-shard incarnation reintroduces that confusion |
+| Namespace discovery cannot confuse a deleted namespace with one re-created at the same path | A fold cursor without the incarnation of the namespace life reintroduces that confusion |
 | No dangling reference under two fully interleaved GC leaders | A leader that deletes rows it condemned in the same round, before they are `pending`, dangles when a deposed leader's pass overlaps a live one |
 | A deferred round skips a rebuild only when nothing destructive is due | Dropping the guard "an unfolded delta covers this blob" lets a deferred round delete a blob that its own unread history protects |
 | The writer and GC publish order is safe | Adoption before the precommit closure is durable dangles |

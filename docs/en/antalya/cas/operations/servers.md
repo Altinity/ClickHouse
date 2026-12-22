@@ -119,7 +119,7 @@ Then start under the new id: the server joins as a new member. When its tables a
 
 1. **The id is the one you mean.** Read its row in `system.cas_pool_members`: `hostname`, `server_uuid`, `writer_epoch`, `state`. Write down `server_uuid`: the [rerun rule](#rerun-rule) compares it.
 2. **The row is `Terminated` or `Fenced`.** `Fenced` does not prove that the server will not return: you must know that. `Expired` is not enough: the statement refuses it. `Live` is refused too. There is no force option. A member with no row: see the note under [dead server](#remove-dead).
-3. **No part lives only on this server.** A table with no other replica loses its data. A replicated table loses the parts that no other replica has fetched yet. On each other replica, after writes stop, `SYSTEM SYNC REPLICA <table>` must finish and `system.replication_queue` must hold no `GET_PART` entry. A dead server's unfetched parts are lost by the removal: if its disks survive, [move them to new hardware](#replace-hardware) instead.
+3. **No part lives only on this server.** A table with no other replica loses its data. A replicated table loses the parts that no other replica has fetched yet. If this server runs, first stop its writes and run `SYSTEM FLUSH ASYNC INSERT QUEUE` on it. Then, on each other replica, `SYSTEM SYNC REPLICA <table>` must finish and `system.replication_queue` must hold no `GET_PART` entry. A dead server's unfetched parts are lost by the removal: if its disks survive, [move them to new hardware](#replace-hardware) instead.
 4. **No id starts with this id and `/`.** The statement selects objects by the prefix `<server_id>/`, so removing `a` also removes the tables of a member `a/b`. The server refuses such an id at start, but a pool can still hold one: see [id with `/`](#id-with-slash). `system.cas_pool_members` lists only members with a mount lease object, so an empty answer proves nothing. If such ids may exist, do not remove the id: contact your support channel.
 5. **Run it once, on one live member of the same pool. Never use `ON CLUSTER`.** Each host would run the statement against its own disk of that name, and a host that was down would run it when it returns.
 6. **You hold the privilege** `SYSTEM CAS DROP POOL MEMBER`, and the disk is not read-only.
@@ -128,7 +128,7 @@ Then start under the new id: the server joins as a new member. When its tables a
 
 **Read all [checks](#remove-checks) first. The removal drops the member's tables for good.** Do check 3 while the server runs, and check 2 after it stopped.
 
-1. Stop clients that write to it.
+1. Stop clients that write to it. Run `SYSTEM FLUSH ASYNC INSERT QUEUE` on it, then wait until its `system.processes` shows no `INSERT`. Rows still in its buffer would be lost.
 2. On each other replica, run `SYSTEM SYNC REPLICA <table>` for every replicated table, and read check 3 again. The replicas fetch from this server, so do it before you stop it.
 3. Stop the server cleanly. Its row on another server turns `Terminated`:
 
@@ -254,7 +254,7 @@ A run with `status` `Ok` and empty `warnings` is finished: skip this section. In
 | You see | Do |
 |---|---|
 | `Retired`, `is_retirement_verified = 1` | Finished. No rerun needed. One exception: an object under `roots/<id>/` that appeared later, see [errors](#errors) |
-| `Live` or `Expired` | A server or a removal holds the id. Do not rerun. If it was a killed removal, wait for `Fenced` and start again at step 2 |
+| `Live` or `Expired` | A server or a removal holds the id. Do not rerun. If it was a killed removal, wait until the state is `Retired` or `Fenced`, then start again at step 2 |
 | The two `writer_epoch` values differ, `server_uuid` is not the one from check 1, or the state is `Retired` and there is no `PoolMemberRemoveStart` row | A server may have used the id: a rerun would delete its data. Do not rerun. Keep the id stopped. Save the `warnings`, the server log, both results and the object `gc/server-roots/<id>/owner`, and contact your support channel |
 | `Retired`, `is_retirement_verified = 0` | No server used the id after the last run. Rerun to resume |
 | `Terminated` or `Fenced` | The id is not retired. The next run is a new removal: do the [checks](#remove-checks) first |

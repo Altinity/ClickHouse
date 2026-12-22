@@ -64,8 +64,8 @@ Pool lifecycle and teardown. A non-zero value here is an incident signal.
 | Event | Type | Description |
 | --- | --- | --- |
 | `CASDetachedWorkDrainTimeouts` | `Number` | Teardowns of a CAS disk whose wait for detached background work ran out with work still in flight. The teardown goes on. Expected to stay at zero. |
-| `CASDisksIdentityLost` | `Number` | Pools that entered the terminal `IdentityLost` state: the pool identity objects were absent, or the owner is another server's. Access fails and the background threads of the pool exit. Recover with `SYSTEM CAS FORGET` or a restart. See [`state`](/operations/system-tables/cas_disks#states). |
-| `CASDisksVanished` | `Number` | Pools that entered a terminal `PoolReplaced` or `PoolForgotten` state: the pool prefix holds another pool, or `SYSTEM CAS FORGET` removed the disk. Access fails. A restart registers the name again. |
+| `CASDisksIdentityLost` | `Number` | Pools that entered the terminal `IdentityLost` state: the pool identity objects were absent, or the owner is another server's. Access fails and the background threads of the pool exit. Before you restart, read [identity errors](/antalya/cas/reference/errors#identity-and-members): the server can come back with an empty disk. See [`state`](/operations/system-tables/cas_disks#states). |
+| `CASDisksVanished` | `Number` | Pools that entered a terminal `PoolReplaced` or `PoolForgotten` state: the pool prefix holds another pool, or `SYSTEM CAS FORGET` disabled the disk on this server. Access fails. A restart registers the name again. |
 
 #### Objects written, reused and deleted {#cas-objects}
 
@@ -121,10 +121,10 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 | Event | Type | Description |
 | --- | --- | --- |
 | `CASGCFoldsSuppressed` | `Number` | GC folds that ran with blob and deletion-intent deletion switched off: an anomaly, an incomplete reference frontier, a held table, an unconfirmed parent, or a stop request during the intake. See `is_deletion_suppressed` in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#columns). |
-| `CASGCNamespaceCleanupLeaks` | `Number` | Dropped tables whose objects the GC janitor could not confirm as reclaimed, because `HEAD` or a delete failed. Each is logged. It only leaves objects behind: it does not stop GC. |
+| `CASGCNamespaceCleanupLeaks` | `Number` | Objects of dropped tables that the GC janitor could not confirm as deleted, because `HEAD` or a delete failed. Each is logged. It only leaves objects behind: it does not stop GC. |
 | `CASGCRetiredBodyDeleteFailed` | `Number` | `pending` rows with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
 | `CASGCStuckRemovals` | `Number` | Times GC planning saw a `Removing` table that had been removing for at least 10 rounds (built in, not a setting) without cleanup evidence. Diagnostic only. |
-| `CASGCReadAheadHits` | `Number` | GC reads started ahead of the fold. Counted once per read family per round. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
+| `CASGCReadAheadHits` | `Number` | GC reads started ahead of the fold and used by it. Counted once per read family per round. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
 | `CASGCReadAheadMisses` | `Number` | GC reads the fold made inline because nothing had started them ahead. All reads at `cas_gc_io_concurrency` 1. |
 | `CASGCReadAheadWasted` | `Number` | GC reads started ahead and never taken by the fold, for example reads past a hold or past the end of the time slice. |
 | `CASGCRoundsFailed` | `Number` | GC round attempts on this server that ended `Failed`: an exception that no stop caused, or a queued rebuild that refused. A refusal because another leader holds the lease, or because `gc/state` is readable and the request has no `FORCE`, is not counted. A failed scheduled round is retried at a later tick. Healthy value: zero or rare. A steady rate means GC makes no progress: see `last_error` in `system.cas_gc`. |

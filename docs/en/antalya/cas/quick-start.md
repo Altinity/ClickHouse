@@ -10,7 +10,7 @@ doc_type: 'guide'
 # Quick start {#quick-start}
 
 This page runs `CAS` on one server with a pool on a local folder and a policy with the `CAS` disk alone. It is a trial layout, not for production.
-The production layout is a local hot disk plus a `CAS` cold volume on S3: [two servers, one bucket](/antalya/cas/two-servers), or [one server only](/antalya/cas/two-servers#one-server). To plan it: [plan a deployment](/antalya/cas/deployment).
+The production layout is a local hot disk plus a `CAS` cold volume on S3, for `ReplicatedMergeTree` tables: [two servers, one bucket](/antalya/cas/two-servers). [One server](/antalya/cas/two-servers#one-server) with plain `MergeTree` is possible, but [not generally available](/antalya/cas#what-it-is-for). To plan it: [plan a deployment](/antalya/cas/deployment).
 
 ## Before you start {#before-you-start}
 

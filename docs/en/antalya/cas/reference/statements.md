@@ -74,7 +74,7 @@ SYSTEM CAS FSCK cas
 - **Run it on:** any server with the disk `Live`. Off-peak, or on a spare replica.
 - **Returns:** one [row](#output-fsck), whatever the verdict. It does not throw on a finding.
 - **Repeat:** safe. A second scan on the same server waits for the first.
-- **Per-object list, intent checks, stale references:** only the offline [`cas-fsck`](/antalya/cas/reference/tools#cas-fsck) has them.
+- **Per-object list, check of every intent, stale references:** only the offline [`cas-fsck`](/antalya/cas/reference/tools#cas-fsck) has them.
 
 ### How long it runs and what it blocks {#fsck-duration}
 
@@ -267,7 +267,7 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 ```
 
 - **Privilege:** `SYSTEM CAS GC REBUILD`.
-- **Run it on:** the server that holds the `GC` lease: its `gc_id` equals `leader_gc_id` in `system.cas_gc`. `leader_gc_id` can be empty or stale. When `gc/state` is absent or does not decode, no server holds the lease: run it on any one server. Its scheduler must run: run `SYSTEM CAS GC START` there first.
+- **Run it on:** the server that holds the `GC` lease: its `gc_id` equals `leader_gc_id` in `system.cas_gc`. `leader_gc_id` can be empty or stale. When `gc/state` is absent or does not decode, no server holds the lease: run it on any one server. Its scheduler must run. If `GC` is stopped there, [find out why](/antalya/cas/operations/health#gc-not-running) before you run `SYSTEM CAS GC START cas`: ordinary rounds then delete again.
 - **`ON CLUSTER`:** do not. Run it once, on one server. Two servers that rebuild a lost state at once write the same generation, and the slower one can fail with `CORRUPTED_DATA`.
 - **Returns:** one [row](#output-gc-rebuild) with `status = 'Queued'`. It does not wait.
 - **The pool stays in service.** Reads, inserts and merges go on. The scheduler of this server runs the rebuild instead of its next regular round.
@@ -320,7 +320,7 @@ The command throws and returns no row:
 When the lease is held elsewhere:
 
 1. Find the holder: `leader_gc_id` and `leader_server_root_id` in `system.cas_gc`, and the server whose `gc_id` equals `leader_gc_id`.
-2. On that server, run `SYSTEM CAS GC START`, then the rebuild.
+2. Run the rebuild on that server. If `GC` is stopped there, [find out why](/antalya/cas/operations/health#gc-not-running) before you start it.
 3. If no server has that `gc_id`, the holder restarted. Keep a scheduler running, wait until it takes the lease, then run the command there.
 
 ### Errors of the rebuild round {#rebuild-errors}

@@ -17,7 +17,7 @@ Every fact of a row is in a typed column. Select rows with `event_type`, `status
 - A disk mounts before the server creates its system logs. Rows emitted before the log starts, such as `MountClaim`, are queued and written at the next flush.
 - The queue holds at most `max_size_rows` rows. Rows above that are dropped.
 - `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start.
-- An `INSERT` that gives up at the part-manifest upload or the blob publish writes no row: `CASRequestGaveUp` and `CASBlobPublishGaveUp` count it, and the failed query is in `system.query_log` and `system.text_log`. A mount renewal that gives up writes a failed `MountLeaseRenew` row.
+- An `INSERT` that gives up at the part-manifest upload or the blob publish writes no row for that failure: `CASRequestGaveUp` and `CASBlobPublishGaveUp` count it, and the failed query is in `system.query_log` and `system.text_log`. A mount renewal that gives up writes a failed `MountLeaseRenew` row.
 
 `NULL` means the value is not available for this row. Zero counts and false flags are measured values.
 

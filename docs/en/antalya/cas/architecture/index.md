@@ -86,7 +86,7 @@ graph TD
 | Fail closed on ambiguity | An operation that may have landed is never treated as one that did not |
 | Only `GC` deletes blob bodies | A body delete follows the round that condemned the blob |
 | `GC` never invents history | A writer tries to clean up its own abandoned write. `GC` reclaims abandoned work only where it can prove nothing references it, such as an orphan manifest |
-| Over-count only | A lost or duplicated `GC` fold can only delay a reclaim, never bring one forward |
+| No delete on an incomplete view | A record folded twice changes nothing. A `GC` round that may have missed a record deletes nothing |
 
 The [correctness page](/antalya/cas/architecture/correctness#properties) states the resulting properties (no dangling reference, no loss, no return) and the models that check them.
 

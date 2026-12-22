@@ -98,7 +98,7 @@ completely gone.
 
 ### Creation, on first write {#creation}
 
-No statement creates a namespace. It is created the first time anything resolves its ref table
+No statement creates a namespace. The first write that needs its ref table does
 (`CasRefLedger::resolveNamespaceLife`, at most 32 loop attempts). If the catalog has no row for the name, the
 resolving mount admits a `Creating` entry with its own creator fence and a fresh `life_id`
 (`CasRefCatalog::createNamespace` → `createNamespaceStep1`). Each decision mints a new `life_id`. An
@@ -236,9 +236,8 @@ the query of a manual round ends the janitor too, and the round ends as `Cancell
 
 ### Recreate while removing {#recreate-while-removing}
 
-A `createNamespace` call for a name whose catalog row is still `Live` or `Removing` is a misuse
-`LOGICAL_ERROR`. The open loop (`resolveNamespaceLife`) filters that case out first and reports a typed
-retry-later error instead: `creation waits for its terminal fold and catalog removal to complete`. A
+While the catalog row of a name is `Removing`, `resolveNamespaceLife` refuses a write to it with a typed
+retry-later error: `creation waits for its terminal fold and catalog removal to complete`. A
 caller that keeps resolving the same name keeps retrying until the row is gone.
 
 Once `ReconcileNamespaceCatalog` has deleted the row, the name is free again. The next opener mints a
