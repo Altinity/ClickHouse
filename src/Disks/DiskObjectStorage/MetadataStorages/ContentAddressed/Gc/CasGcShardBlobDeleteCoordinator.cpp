@@ -643,7 +643,7 @@ void ShardBlobDeleteCoordinator::logPendingBlobEntries(
     const std::vector<BlobEntryState> & entry_states, uint64_t pending_blob_entries) const
 {
     const auto first_pending_state = std::ranges::find(entry_states, BlobEntryState::Pending);
-    LOG_WARNING(logger, "CAS gc: {} re-delete entries were not sent after a failure (round {}, shard {}, first key '{}')",
+    LOG_WARNING(logger, "CAS gc: {} re-delete entries remained pending after a failure (round {}, shard {}, first key '{}')",
         pending_blob_entries, round_number, shard, layout.blobKey(entries[first_pending_state - entry_states.begin()].entry.ref));
 }
 

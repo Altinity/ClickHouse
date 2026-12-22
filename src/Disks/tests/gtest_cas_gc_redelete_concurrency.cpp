@@ -1039,7 +1039,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyFailureIsFinalForItsRowAndTheOtherRowsAreSe
         EXPECT_EQ(rows->rows.front().at("delete_chunk_jobs_failed"), 1u);
         EXPECT_EQ(rows->rows.front().at(GcKey::blob_delete_errors), 1u);
         EXPECT_EQ(rows->rows.front().at("delete_blob_keys_ceiling"), 0u) << "a one-key failure sets no ceiling";
-        EXPECT_EQ(capture.count("re-delete entries were not sent after a failure"), 0u);
+        EXPECT_EQ(capture.count("re-delete entries remained pending after a failure"), 0u);
         for (const auto & entry : preview)
             EXPECT_EQ(objectPresent(*backend, entry.key), entry.key == first_preview_key) << entry.key;
 
@@ -5442,6 +5442,7 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
         return backend.InMemoryBackend::removeManyIfTokensMatch(removals, access);
     };
 
+    ScopedLogCapture capture("CasGc", "warning");
     RoundReport progress;
     expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "injected trial completion failure", [&]
     {
@@ -5467,7 +5468,11 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
     EXPECT_EQ(queue_after_fault->queued_keys, 0u);
     EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 0u);
     ASSERT_GE(faulted_keys.size(), 2u);
-    const size_t expected_recorded_deletes = blob_count - faulted_keys.size() + (fault_point == WorkerPoint::BeforeRetryInsert);
+    const size_t recorded_in_faulted_chunk = fault_point == WorkerPoint::BeforeRetryInsert ? 1 : 0;
+    const size_t expected_pending = faulted_keys.size() - recorded_in_faulted_chunk;
+    EXPECT_EQ(capture.count(fmt::format("CAS gc: {} re-delete entries remained pending after a failure", expected_pending)), 1u)
+        << capture.captured();
+    const size_t expected_recorded_deletes = blob_count - expected_pending;
     EXPECT_EQ(progress.deleted, expected_recorded_deletes);
     EXPECT_EQ(progress.bodies_deleted, expected_recorded_deletes);
     ASSERT_EQ(metrics->rows.size(), 1u);
