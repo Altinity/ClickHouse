@@ -330,7 +330,7 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 
 ### What it changes {#rebuild-effect}
 
-- It deletes no blob and no manifest, and condemns nothing. If `gc/state` is readable, it also erases the catalog rows of finished table removals, like every round.
+- It deletes no blob and no manifest, and condemns nothing. It can erase the catalog rows of finished table removals, like every round.
 - It drops every condemned row. Pending deletions of the pool start over. Deletion intents stay.
 - It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`.
 - Parts removed after a table's last regular round can stay as `manifests_unreferenced` and `blobs_unaccounted` for tables it counts at the end of their ref log. The server log names each such table: ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the reason.

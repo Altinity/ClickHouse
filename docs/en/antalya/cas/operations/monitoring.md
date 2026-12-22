@@ -126,7 +126,7 @@ A short list for a first pass. The full list of CAS events and metrics is in [An
 | `CASGCIsStopped` (async) | `0` | `GC` is stopped on this server |
 | `CASGCLastSuccessAgeSeconds` (async) | small on the leader | Absent until the server's first round as leader. Only the leader keeps it small |
 | `CASGCRoundRunningSeconds` (async) | below your longest round | A growing value is a round stuck in a request or a phase |
-| `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate needs action: read `last_error` in `system.cas_gc`. If `statistics_generation` does not grow either, `GC` makes no progress |
+| `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate needs action: read `last_error` in `system.cas_gc` |
 | `CASGCRoundsCancelled` | follows `SYSTEM CAS GC STOP` and shutdown | A rate without these is a finding |
 | `CASRequestReissue` | follows store trouble and write contention | The request engine retried a request. A retry that succeeds raises only this |
 | `CASRequestGaveUp` | `0` | A write ended without a proven outcome, or was refused before any request was sent. It also counts background work, so it can be far above the number of failed statements. It does not count the deletes of `GC`: for them read `CASGCRoundsFailed`. First check: the failed statements, [failed insert](/antalya/cas/operations/health#failed-insert) |
@@ -404,7 +404,7 @@ When the group is known again, it logs `CAS GC: the blob sums of the pool are kn
 
 **Before a planned rebuild, let regular rounds run until, on the leader, `blobs_condemned_oldest_age_rounds` is `NULL` and `blobs_condemned` is a number.** If both are `NULL`, the server has no statistics: wait. A rebuild drops the rows of condemned candidates, and their bodies stay in the bucket as garbage ([what a rebuild does](#pool-statistics-rebuild)).
 
-**What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It recounts all eight sums. Then check that they are not `NULL`: with `seal_over_cap` the new seal drops them again, and a failed statistics step leaves them unknown. A sum stays unknown across later folds until a rebuild.
+**What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It recounts all eight sums in the next round. After the `RoundFinish` row with `trigger = 'Rebuild'` in `system.cas_gc_log`, check that they are not `NULL`: with `seal_over_cap` the new seal drops them again, and a failed statistics step leaves them unknown. A sum stays unknown across later folds until a rebuild.
 
 #### What a rebuild does {#pool-statistics-rebuild}
 

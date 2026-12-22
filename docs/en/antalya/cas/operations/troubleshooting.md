@@ -180,19 +180,21 @@ Background merges and running mutations retry by themselves. Their failures need
 
 ## A failed `ALTER` on a plain `MergeTree` table {#failed-alter}
 
-**Do not repeat an `ALTER` that failed with code 210, and delete nothing, before you restart the server.** `MergeTree` undoes the failed statement in memory, but some of its changes can already be in the pool. They take effect when the table loads again.
+**Do not repeat an `ALTER` that failed with code 210, and delete nothing, before you restart the server.** Some of its changes can already be in the pool. They take effect when the table loads again.
 
 **Which statements:** all of them when the `CAS` disk is the first disk of the storage policy. With local disks for hot data, check `DETACH`, `ATTACH`, `REPLACE PARTITION` and `MOVE PARTITION` of parts on the `CAS` disk. There a mutation is not affected, and a drop only when the local volumes are full. `ReplicatedMergeTree` keeps mutations in `Keeper`, so the mutation case does not apply to it.
 
 1. Run `SYSTEM STOP MERGES <table>` at once. A merge before the restart can remove rows. It can also leave parts that intersect, and then the table does not load.
 2. Wait until the store answers and `state` in `system.cas_disks` is `Live`.
-3. Restart the server. The restart turns merges on again.
-4. Compare the table with what you expect: `SHOW CREATE TABLE`, `system.mutations`, `system.parts`, `system.detached_parts`. Read this table before you repeat a statement:
+3. Only after a failed `RENAME COLUMN`: copy the column's data to another table first. The restart can run the mutation, and the data can be lost.
+4. Restart the server. The restart turns merges and mutations on again.
+5. Compare the table with what you expect: `SHOW CREATE TABLE`, `system.mutations`, `system.parts`, `system.detached_parts`. Read this table before you repeat a statement:
 
 | After the restart | Do |
 |---|---|
 | An `UPDATE`, `DELETE` or `MATERIALIZE` mutation is in `system.mutations` | **Do not repeat it.** It runs in the background, and an `UPDATE` such as `x = x + 1` would be applied twice. If it is not listed, check the rows first: old finished mutations are removed from the list. After a failed `KILL MUTATION`: if the mutation is listed, kill it again |
-| A column change (`DROP`, `RENAME`, `MODIFY COLUMN`): the mutation is listed, but `SHOW CREATE TABLE` shows the old definition | Definition and data differ: the column can read as default values, and after a `RENAME COLUMN` its data can be lost. Check the values. When `is_done = 1`, repeat the `ALTER` so that the definition matches |
+| A column change (`DROP`, `RENAME`, `MODIFY COLUMN`): the mutation is listed, but `SHOW CREATE TABLE` shows the old definition | Definition and data differ: the column can read as default values. Check the values, after a `RENAME COLUMN` against your copy. When `is_done = 1`, repeat the `ALTER` so that the definition matches |
+| `ATTACH`, `REPLACE PARTITION`, `MOVE PARTITION` | It can be done in part: check the parts and rows of both tables before you repeat it |
 | `DETACH`: a copy of the part is in `detached/` | **Keep the copy: it can be the only one.** If its rows are still in the table, do not attach it: that adds them twice |
 
 ## Mount renewal and remount: match the rows {#mount-renewal-remount-flow}
@@ -419,7 +421,7 @@ The log line says that retrying the same `RENAME` completes the move. That holds
 
 ## The servers show different `pool_id` {#pool-id-differs}
 
-A wrong `endpoint` (a typo in the pool prefix, or a different `{shard}` value) opened a second, empty pool on one server, under the wrong prefix. Compare `pool_id` in `system.cas_disks` on every server that should share a pool. Compare the `endpoint` too, with its macros expanded: an offline copy of a pool has the same `pool_id`.
+A wrong `endpoint` (a typo in the pool prefix, or a different `{shard}` value) opened another pool on one server, usually a new, empty one. Compare `pool_id` in `system.cas_disks` on every server that should share a pool. Compare the `endpoint` too, with its macros expanded: an offline copy of a pool has the same `pool_id`.
 
 **Before you restart, stop writes to the server with the wrong `endpoint` and check what it wrote.** After the fix, this server does not see the parts under the wrong prefix. A part that no other replica has is then lost, also on a `ReplicatedMergeTree` table. While the server still runs with the wrong `endpoint`:
 
@@ -431,7 +433,7 @@ On the server with the wrong `endpoint`, list the parts it holds on the disk:
 ```sql
 SELECT database, table, count() AS parts, sum(rows) AS rows
 FROM system.parts
-WHERE disk_name = 'cas' AND active
+WHERE disk_name IN ('cas', 'cas_cache') AND active -- change: the CAS disk and its cache disk
 GROUP BY database, table;
 ```
 

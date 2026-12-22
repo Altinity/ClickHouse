@@ -219,7 +219,7 @@ clickhouse-disks -C inspect.xml --disk cas --query "cas-inspect '<raw-object-key
 
 ## `cas-drop-member` {#cas-drop-member}
 
-Removes a stopped pool member, like [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/reference/statements#sql-drop-pool-member). Use it when no server of the pool runs. The tool does not fence: it refuses a member whose mount lease is `Live` or `Expired`. **It claims a member whose `mount` object is absent: first make sure that no server runs under that id.** After a hard kill of the pool's only member, start that server once, stop it cleanly, then run the tool: [dead server](/antalya/cas/operations/servers#remove-dead). The checks before it and the rerun rule are on [add and remove servers](/antalya/cas/operations/servers#remove-checks): they apply to the tool too.
+Removes a stopped pool member, like [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/reference/statements#sql-drop-pool-member). Use it when no server of the pool runs. The tool does not fence: it refuses a member whose mount lease is `Live` or `Expired`. **It can claim a member whose `mount` object is absent: first make sure that no server runs under that id, and never delete `mount` yourself.** After a hard kill of the pool's only member, start that server once, stop it cleanly, then run the tool: [dead server](/antalya/cas/operations/servers#remove-dead). The checks before it and the rerun rule are on [add and remove servers](/antalya/cas/operations/servers#remove-checks): they apply to the tool too.
 
 ```bash
 clickhouse-disks -C inspect.xml --disk cas --query "cas-drop-member '<server_id>'"

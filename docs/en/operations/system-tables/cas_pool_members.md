@@ -52,7 +52,7 @@ A `Corrupt` lease whose mount body does not decode has default values: empty `ho
 | `Retired` | A `Terminated` or `Fenced` lease whose member was removed by `SYSTEM CAS DROP POOL MEMBER`. |
 | `Corrupt` | The mount body does not decode, or the owner object of a `Terminated` or `Fenced` lease does not. |
 
-A server started under a retired server id rejoins only from `Retired` with `is_retirement_verified = 1`. Rerun `SYSTEM CAS DROP POOL MEMBER` only on `Retired` with `is_retirement_verified = 0`. See the [rerun rule](/antalya/cas/operations/servers#rerun-rule).
+A server started under a retired server id rejoins only from `Retired` with `is_retirement_verified = 1`. `Retired` with `is_retirement_verified = 0` alone does not allow a rerun of `SYSTEM CAS DROP POOL MEMBER`: follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule).
 
 The enum can get new values. A monitor must accept a label it does not know.
 

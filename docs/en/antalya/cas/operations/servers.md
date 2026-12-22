@@ -117,7 +117,7 @@ Then start under the new id: the server joins as a new member. When its tables a
 
 ### Before you start {#remove-checks}
 
-1. **The id is the one you mean.** Read its row in `system.cas_pool_members`: `hostname`, `server_uuid`, `writer_epoch`, `state`. Write down `server_uuid` and `writer_epoch`: the [rerun rule](#rerun-rule) compares them.
+1. **The id is the one you mean.** Read its row in `system.cas_pool_members`: `hostname`, `server_uuid`, `writer_epoch`, `state`. Write down `server_uuid`: the [rerun rule](#rerun-rule) compares it.
 2. **The row is `Terminated` or `Fenced`.** `Fenced` does not prove that the server will not return: you must know that. `Expired` is not enough: the statement refuses it. `Live` is refused too. There is no force option. A member with no row: see the note under [dead server](#remove-dead).
 3. **No part lives only on this server.** A table with no other replica loses its data. A replicated table loses the parts that no other replica has fetched yet. On each other replica, after writes stop, `SYSTEM SYNC REPLICA <table>` must finish and `system.replication_queue` must hold no `GET_PART` entry. A dead server's unfetched parts are lost by the removal: if its disks survive, [move them to new hardware](#replace-hardware) instead.
 4. **No id starts with this id and `/`.** The statement selects objects by the prefix `<server_id>/`, so removing `a` also removes the tables of a member `a/b`. The server refuses such an id at start, but a pool can still hold one: see [id with `/`](#id-with-slash). `system.cas_pool_members` lists only members with a mount lease object, so an empty answer proves nothing. If such ids may exist, do not remove the id: contact your support channel.
@@ -197,7 +197,7 @@ The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0`
    ```
 
 2. Read `status` and `warnings`. `Ok` means the retirement is verified. An exception can stop the run after part of the work: then there is no row. On an exception, `RetirementUnverified` or any warning, follow the [rerun rule](#rerun-rule).
-3. For each replicated table, remove the member's replica from Keeper, from a live replica. Otherwise Keeper keeps the dead replica and its queue ([`SYSTEM DROP REPLICA`](/sql-reference/statements/system#drop-replica)). Use the replica name of the table: the second argument of its engine, usually the `{replica}` macro of the removed server. Keeper lists the names under `<zookeeper_path>/replicas` (`zookeeper_path` is in `system.replicas`):
+3. Skip this step if the server lives on under a new server id with the same replica names. For each replicated table, remove the member's replica from Keeper, from a live replica. Otherwise Keeper keeps the dead replica and its queue ([`SYSTEM DROP REPLICA`](/sql-reference/statements/system#drop-replica)). Use the replica name of the table: the second argument of its engine, usually the `{replica}` macro of the removed server. Keeper lists the names under `<zookeeper_path>/replicas` (`zookeeper_path` is in `system.replicas`):
 
    ```sql
    SYSTEM DROP REPLICA '<replica name>' FROM TABLE events; -- change: the replica name, the table
@@ -245,7 +245,7 @@ A run with `status` `Ok` and empty `warnings` is finished: skip this section. In
    SELECT state, is_retirement_verified, server_uuid, writer_epoch FROM system.cas_pool_members WHERE disk_name = 'cas' AND server_root_id = '<id>';
    ```
 
-3. Take the first row that matches. The removal raises `writer_epoch` too, so compare with the epoch of the removal and not with the older value from [check 1](#remove-checks).
+3. Take the first row that matches. The removal raises `writer_epoch` too, so only the two values of step 2 count.
 
 | You see | Do |
 |---|---|

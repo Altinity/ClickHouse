@@ -50,7 +50,7 @@ Have all of this ready while the 26.6 servers still run:
 - **The copy bucket.** A second bucket in the same store that meets the [bucket requirements](/antalya/cas/bucket-requirements). One host has the `aws` CLI with a credential for both buckets.
 - **Disk space for the archives** of step 4 on every host: `sudo du -sh /etc/clickhouse-server /var/lib/clickhouse LOCAL_DISK_PATH`. The hot tier can make the archive the longest part of the downtime.
 - **Packages.** This release, and 26.6.8.20004 for a rollback, on every host.
-- **`--grace-seconds`.** Read the `GC` interval on every server (default `60`): `sudo grep -rn gc_interval_sec /etc/clickhouse-server/`. If the largest is above `240`, step 7 needs `--grace-seconds N` with `N` = half of it.
+- **`--grace-seconds`.** Read the `GC` interval on every server (default `60`): `sudo grep -rn gc_interval_sec /etc/clickhouse-server/`. If the largest is above `240`, step 7 needs `--grace-seconds N` with `N` = half of it, rounded up.
 - **Configuration keys.** Check the keys of the [step 5 tables](#config-keys) now: `sudo grep -rn -E 'cas_gc_snapshot_generations_to_keep|cas_gc_meta_pool_size|cas_gc_round_graduation_budget|cas_attempt_timeout_ms|connect_timeout_ms|cas_server_root_id' /etc/clickhouse-server/`
 - **A read-only configuration file** for `cas-gc-rebuild`, for [that refusal](#gc-state-refused): [how to write it](/antalya/cas/reference/tools#before-you-run).
 - **Rollback access.** The credential of every server must read and write `COPY_BUCKET`.
@@ -209,7 +209,7 @@ If the line says more than `0 mount slot(s) not terminal`, read the `M2 (dry run
 ### Step 7: convert {#convert}
 
 Options, from your [preparation](#prepare):
-- **The largest 26.6 `GC` interval is above 240 s:** add `--grace-seconds N`, half of that interval. For 600: `--query 'cas-migrate-pool --grace-seconds 300'`. `N` replaces the default wait of 120 s: never use a smaller number.
+- **The largest 26.6 `GC` interval is above 240 s:** add `--grace-seconds N`, half of that interval, rounded up. For 600: `--query 'cas-migrate-pool --grace-seconds 300'`. `N` replaces the default wait of 120 s: never use a smaller number.
 - **Otherwise:** no options.
 - **Never `--trust-clean-markers`:** it is not safe on a pool where a 26.6 `GC` ran.
 
@@ -241,13 +241,13 @@ Up to `M6` the tool writes only these: [deletion intents](/antalya/cas/how-it-wo
 
 **Replicated tables: after this start, a [rollback to the copy](#rollback-to-copy) can lose their rows.** Merges and fetches run without clients and change the part list in Keeper, which the copy does not hold.
 
-After the line `M8: the pool is migrated: servers of this build may start now`, run on every host:
+After the line `M8: the pool is migrated: servers of this build may start now`, run on every host. On local object storage, wait until the tool has exited:
 
 ```bash
 sudo systemctl enable --now clickhouse-server
 ```
 
-Servers may run while `M9` removes the old markers. On local object storage, wait until the tool has exited. Keep client traffic stopped until the [checks](#checks) pass.
+Servers may run while `M9` removes the old markers. Keep client traffic stopped until the [checks](#checks) pass.
 
 ## If the tool refuses {#refusals}
 
@@ -270,7 +270,7 @@ A refusal exits non-zero and prints no summary line.
 
 ### The `GC` state cannot be converted {#gc-state-refused}
 
-**This section is for `min_reader_generation` = `1` only.** At `3` no release opens the pool: keep every server stopped and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). The step 4 copy has the same `GC` state and does not help.
+**This section is for `min_reader_generation` = `1` only.** The step 4 copy usually has the same damaged `GC` state and does not help. At `3` no release opens the pool: keep every server stopped and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
 
 If it says `Recover gc/state with the build that last ran GC on this pool`:
 
@@ -298,9 +298,9 @@ Keep every server stopped. Read `min_reader_generation` in `_pool_meta` ([comman
 
 | `min_reader_generation` | 26.6 server | Server of this release | What to do |
 |---|---|---|---|
-| `1` | Opens the pool | Refuses | Run the tool again, or [go back to 26.6](#back-before-m6) |
-| `3` | Refuses | Refuses | Run the tool again |
-| `4` | Refuses | Starts | The tool printed `M8: the pool is migrated`: start the servers (step 8). It did not: first check on every host that no 26.6 process uses the pool ([step 3](#stop)), then start them. The last check for a running server did not finish, and a rerun does not repeat it. A rerun only removes the markers left |
+| `1` | Opens the pool | Refuses | After a refusal about the `GC` state: [see there](#gc-state-refused). Otherwise run the tool again, or [go back to 26.6](#back-before-m6) |
+| `3` | Refuses | Refuses | Run the tool again. If it cannot finish: [roll back to the copy](#rollback-to-copy) |
+| `4` | Refuses | Starts | The tool printed `M8: the pool is migrated`: start the servers (step 8). It did not: the last check for a running server did not finish, and a rerun does not repeat it. Start the servers only if you are sure that every 26.6 server stayed stopped during the whole conversion ([step 3](#stop)). If not, [file a bug](/antalya/cas/operations/debugging#filing-a-bug) first |
 
 To run the tool again, use the same command with the same options.
 
