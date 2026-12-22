@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -24,6 +25,9 @@
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
+#include <Poco/AutoPtr.h>
+#include <Poco/ConsoleChannel.h>
+#include <Poco/Logger.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
 
@@ -5203,6 +5207,7 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     std::mutex mutex;
     std::condition_variable changed;
     std::vector<String> arrived_keys;
+    bool arrival_timed_out = false;
     bool wave_stopped = false;
     auto backend = std::make_shared<ChunkSizeRecordingBackend>();
     backend->pinConditionalBatchDeleteSupport(true);
@@ -5230,8 +5235,12 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
         const String key = removals.front().key;
         arrived_keys.push_back(key);
         changed.notify_all();
-        if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived_keys.size() >= 2; }))
-            ADD_FAILURE() << "the second request was never sent";
+        if (arrival_timed_out || !changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived_keys.size() >= 2; }))
+        {
+            /// A late second request must not inject the expected LOGICAL_ERROR after the first one timed out.
+            arrival_timed_out = true;
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "timed out waiting for the second one-key request");
+        }
         const String & other = arrived_keys[0] == key ? arrived_keys[1] : arrived_keys[0];
         if ((key > other) == logical_error_on_greater_key)
             throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "injected internal failure of a one-key request");
@@ -5269,12 +5278,23 @@ TEST(CASGCRedeleteConcurrency, RefusedRetryAfterTheStopDoesNotHideTheLogicalErro
         EXPECT_EQ(requests, 2u) << "no request is sent after the stop";
     }
 }
-#else
+#endif
+
 TEST(CASGCRedeleteConcurrencyDeathTest, LogicalErrorOfAOneKeyRequestAborts)
 {
-    CAS_EXPECT_DEATH({ (void)runWaveStoppedByLogicalError(true); }, "");
+    /// GC starts workers in the child. Re-exec so it cannot inherit a thread pool without its threads.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH(
+        {
+            Poco::AutoPtr<Poco::ConsoleChannel> channel(new Poco::ConsoleChannel(std::cerr));
+            auto & logger = Poco::Logger::root();
+            logger.setChannel(channel);
+            logger.setLevel(Poco::Message::PRIO_FATAL);
+            DB::abort_on_logical_error.store(true, std::memory_order_relaxed);
+            (void)runWaveStoppedByLogicalError(true);
+        },
+        "injected internal failure of a one-key request");
 }
-#endif
 
 #if USE_AWS_S3
 namespace
