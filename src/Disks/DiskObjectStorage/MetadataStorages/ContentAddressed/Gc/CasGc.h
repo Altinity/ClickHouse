@@ -1231,11 +1231,12 @@ private:
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
-    /// Deletes the bodies of `entries` with up to `concurrency` workers sharing one queue, then applies the answered
-    /// rows in `entries` order. Keys a multi-key request left unanswered after a store or transport failure go back to
-    /// the queue. Any other failure is final for its rows; only a delete marker, `LOGICAL_ERROR`, a stop and a lost
-    /// admission stop new requests. The rows not deleted count as failed and the first failure is rethrown, a delete
-    /// marker before any other.
+    /// Up to `concurrency` workers share one queue of conditional blob deletes. After a transient failure of a
+    /// multi-key request, only unanswered entries go back to the queue. A delete marker, `LOGICAL_ERROR`, a stop
+    /// request or lost admission stops new attempts.
+    /// When building the result, count only blob entries without a delete outcome as failed. `Mismatch` is an
+    /// outcome even though the replacement survives. Apply known outcomes in `entries` order before rethrowing
+    /// the selected error. Report `CAS_DELETE_MARKER` first, then `LOGICAL_ERROR`, then other errors.
     void redeleteBlobs(
         RedeleteRoundContext & ctx,
         const std::vector<BodyDelete> & entries,

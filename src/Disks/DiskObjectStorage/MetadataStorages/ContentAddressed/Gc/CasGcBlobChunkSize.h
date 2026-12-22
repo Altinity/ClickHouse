@@ -86,12 +86,12 @@ public:
     bool trialRunning() const { return larger.keys || single.keys; }
     size_t trialLargerSlotsForTest() const { return in_flight[static_cast<size_t>(Kind::TrialLarger)]; }
 
-    /// Bounds the size by `limit` and by `max_keys_in_flight / workers`. A wave runs trial rounds only when it starts
-    /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
-    /// request after a hold.
-    void configureForWave(size_t limit, size_t workers, size_t rows);
-    /// Cancels a trial round that is still running.
-    void endWave() { endRound(); }
+    /// Bound the request size by `limit` and `max_keys_in_flight / workers`. Trial rounds require at least
+    /// `kBlobTrialMinWorkers` workers, a limit above one and enough blob entries for a size comparison.
+    /// A wave that cannot run trials may send a recovery request after a hold.
+    void configureForWave(size_t limit, size_t workers, size_t blob_entry_count);
+    /// Discard incomplete trial samples. The learned size, ceiling and remaining hold carry over to the next wave.
+    void discardIncompleteChunkSizeComparison() { endRound(); }
 
     /// Bound the next request by `max_keys_from_batch` and `max_keys_per_assignment` for this assignment.
     /// Use `queued_keys` across all batches to decide whether to start a trial round.

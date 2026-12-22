@@ -300,7 +300,7 @@ ShardBlobDeleteCoordinator::ShardBlobDeleteCoordinator(
 ShardBlobDeleteCoordinator::~ShardBlobDeleteCoordinator()
 {
     std::lock_guard lock(blob_chunk_mutex);
-    blob_chunk_size.endWave();
+    blob_chunk_size.discardIncompleteChunkSizeComparison();
 }
 
 bool ShardBlobDeleteCoordinator::isStopped() const

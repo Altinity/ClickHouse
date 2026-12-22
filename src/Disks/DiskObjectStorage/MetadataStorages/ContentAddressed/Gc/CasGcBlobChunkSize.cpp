@@ -11,12 +11,12 @@ void BlobChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
     keys += chunk_keys;
 }
 
-void BlobChunkSize::configureForWave(const size_t limit, const size_t workers, const size_t rows)
+void BlobChunkSize::configureForWave(const size_t limit, const size_t workers, const size_t blob_entry_count)
 {
     wave_limit = std::max<size_t>(limit, 1);
     wave_workers = std::max<size_t>(workers, 1);
     wave_bound = std::min(wave_limit, std::max<size_t>(1, max_keys_in_flight / wave_workers));
-    can_compare_chunk_sizes = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && rows >= trialAdmissionKeys();
+    can_compare_chunk_sizes = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && blob_entry_count >= trialAdmissionKeys();
 }
 
 size_t BlobChunkSize::current() const
