@@ -31,6 +31,14 @@ struct ClusterFunctionReadTaskResponse
     /// Set only when `path` is empty. Written when the negotiated Antalya version is at least
     /// `DBMS_ANTALYA_PROTOCOL_VERSION_WITH_READ_TASK_EXTENSIONS`.
     std::optional<UInt64> retry_after_us;
+    /// The name mapping (`schema.name-mapping.default`) of the metadata version an Iceberg data file was listed from,
+    /// empty if that metadata has none. The replica must not take it from its own metadata, which can be another
+    /// version. Written when the negotiated Antalya version is at least `DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_NAME_MAPPING`.
+    std::optional<String> iceberg_name_mapping;
+    /// Whether the replica must have `iceberg_name_mapping` to read the file like the initiator
+    /// (`IcebergDataObjectInfo::isReadWithNameMapping`). Not serialized: a replica without the name mapping reads any other
+    /// file as it did before the name mapping was sent.
+    bool iceberg_name_mapping_required = false;
 
     /// Convert received response into ObjectInfo.
     ObjectInfoPtr getObjectInfo() const;

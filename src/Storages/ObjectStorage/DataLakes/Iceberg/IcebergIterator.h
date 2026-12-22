@@ -95,6 +95,8 @@ private:
     bool deletes_ready TSA_GUARDED_BY(deletes_mutex) = false;
     std::exception_ptr deletes_exception TSA_GUARDED_BY(deletes_mutex);
     Int32 table_schema_id;
+    /// Set when the Parquet files written under an older schema are read with the current schema through the name mapping.
+    Iceberg::NameMappingStatisticsFilterPtr name_mapping_statistics_filter;
     std::shared_ptr<ExternalStorageCache> external_storages;
 
     std::mutex data_files_mutex;
