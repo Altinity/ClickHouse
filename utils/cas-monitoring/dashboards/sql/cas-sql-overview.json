@@ -681,7 +681,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. Each pool has a row in the table below. A pool with no recorded success is left out: `≠1 leader` shows it. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
+   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. Each pool has a row in the table below. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
    "targets": [
     {
      "datasource": {
@@ -1306,7 +1306,7 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "Worst result over the newest fsck scan of each pool: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "datasource": {
@@ -1395,7 +1395,7 @@
   {
    "type": "stat",
    "title": "Fsck scan",
-   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "`Partial` when the newest stored fsck scan of any pool left namespaces unchecked. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "datasource": {
@@ -2193,7 +2193,7 @@
   {
    "type": "stat",
    "title": "Garbage age",
-   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in the README of the kit, section Panel notes.",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each pool. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2604,7 +2604,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in the README of the kit, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in the README of the kit, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk or pool shows no statistics.",
    "targets": [
     {
      "datasource": {
@@ -2684,7 +2684,7 @@
   {
    "type": "stat",
    "title": "Drops",
-   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in the README of the kit, section Panel notes. With several disks, the largest count of one disk. Shows `unknown` when a selected disk shows no statistics or no count.",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in the README of the kit, section Panel notes. With several pools, the largest count of one pool. Shows `unknown` when a selected disk or pool shows no statistics or no count.",
    "targets": [
     {
      "datasource": {
@@ -2754,7 +2754,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated per disk as rounds x (length of the leader's last finished round of that disk, when it was good, + `gc_interval_sec`); the tile shows the oldest disk. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or the last round of its leader failed.",
+   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or the last round of its leader failed.",
    "targets": [
     {
      "datasource": {
