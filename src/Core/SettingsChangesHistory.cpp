@@ -44,7 +44,7 @@ void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesM
 
     /// 26.8.54.20001.altinityantalya
     // addSettingChangesHistory(history, "input_format_parquet_bloom_filter_coalesce_max_bytes", {{"26.8.54.20001.altinityantalya", 0, 64 * 1024 * 1024, "Read contiguous Parquet bloom filters, or a small file that has many of them, in one request."}});
-    // addSettingChangesHistory(history, "input_format_parquet_prefetch_bandwidth_hide_seconds", {{"26.8.54.20001.altinityantalya", 0., 0., "New setting: read back-pressure for the Parquet v3 reader; stop prefetching compressed data pages ahead of decoding once in-flight compressed bytes exceed this many seconds of measured throughput. 0 (default) disables it."}});
+    addSettingChangesHistory(history, "input_format_parquet_prefetch_bandwidth_hide_seconds", {{"26.8.54.20001.altinityantalya", 0., 0., "New setting: read back-pressure for the Parquet v3 reader; stop prefetching compressed data pages ahead of decoding once in-flight compressed bytes exceed this many seconds of measured throughput. 0 (default) disables it."}});
 
     /// 26.8.39.20001.altinityantalya
     // addSettingChangesHistory(history, "allow_aggregate_function_states_in_open_formats", {{"26.8.39.20001.altinityantalya", false, false, "New setting allowing aggregate function states in Parquet files and Iceberg tables. With it disabled, the ClickHouse types recorded in them are not applied, a state column reads as `String`, and writing a state throws `SUPPORT_IS_DISABLED`."}});

@@ -22,6 +22,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int INCORRECT_DATA;
     extern const int LOGICAL_ERROR;
     extern const int QUERY_WAS_CANCELLED;
@@ -37,6 +38,7 @@ namespace ProfileEvents
     extern const Event ParquetColumnDataReadAheadRowGroups;
     extern const Event ParquetBloomFilterPrunedRowGroups;
     extern const Event ParquetDictionaryFilterPrunedRowGroups;
+    extern const Event ParquetPrefetchBackPressureStalls;
 }
 
 namespace DB::Parquet
@@ -134,6 +136,11 @@ void ReadManager::init(
             });
     column_data_read_ahead_row_groups.resize(num_row_groups);
     column_data_read_ahead_run_slots.assign(num_row_groups, 0);
+
+    const double bandwidth_hide_seconds = reader.options.format.parquet.prefetch_bandwidth_hide_seconds;
+    if (!(bandwidth_hide_seconds >= 0))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "input_format_parquet_prefetch_bandwidth_hide_seconds must be non-negative, got {}", bandwidth_hide_seconds);
 
     /// Distribute memory budget among stages.
     /// The distribution is static to make sure no stage gets starved if others eat all the memory.
@@ -837,6 +844,27 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
     size_t memory_usage = stage.memory_usage.load(std::memory_order_relaxed);
     size_t batches_in_progress = stage.batches_in_progress.load(std::memory_order_relaxed);
 
+    /// Read back-pressure: once the compressed data already buffered by this stage covers more than
+    /// `prefetch_bandwidth_hide_seconds` of the measured read throughput, the storage link is fed, so
+    /// stop prefetching further ahead - extra compressed buffering would only waste memory without
+    /// improving throughput. The buffered bytes are this stage's memory usage: it is charged when a
+    /// read is queued (not when it completes) and released only after decoding (dictionary pages: after
+    /// the whole row group is read), so it also covers downloaded data waiting to be decoded.
+    /// Until the throughput is known (the first completed reads), the limit is the fixed
+    /// `Prefetcher::bootstrap_prefetch_bytes` instead. Without it the very first scheduling pass, which
+    /// runs before any read completed, would admit row groups up to the stage's whole memory budget.
+    /// The estimate never becomes unknown again once it is known, and the admitted bootstrap reads are
+    /// what produces it. The limit is 0 (no back-pressure) only when the setting is 0 (disabled).
+    /// The privileged-task escape below still applies, so this can never deadlock.
+    double prefetch_ahead_bytes_limit = 0; // 0 = no back-pressure
+    if (stage_idx == ReadStage::ColumnData && reader.options.format.parquet.prefetch_bandwidth_hide_seconds > 0)
+    {
+        double throughput = reader.prefetcher.averageThroughputBytesPerSec();
+        prefetch_ahead_bytes_limit = throughput > 0
+            ? throughput * reader.options.format.parquet.prefetch_bandwidth_hide_seconds
+            : static_cast<double>(Prefetcher::bootstrap_prefetch_bytes);
+    }
+
     LOG_TEST(getLog(), "scheduleTasksIfNeeded: stage={} memory_usage={} batches_in_progress={} limits: mem_low={} mem_high={} threads={}",
               magic_enum::enum_name(stage_idx), memory_usage, batches_in_progress,
               limits.memory_low_watermark, limits.memory_high_watermark, limits.parsing_threads);
@@ -875,12 +903,30 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
         bool can_schedule = checkTaskSchedulingLimits(
                 memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
                 batches_in_progress, tasks.size(), limits);
+        /// Bandwidth back-pressure: hold off further prefetch when the link is already fed.
+        bool held_by_back_pressure = false;
+        if (can_schedule && prefetch_ahead_bytes_limit > 0)
+        {
+            double compressed_in_flight = static_cast<double>(memory_usage)
+                + static_cast<double>(std::max<ssize_t>(0, diff.by_stage[size_t(stage_idx)]));
+            if (compressed_in_flight >= prefetch_ahead_bytes_limit)
+            {
+                can_schedule = false;
+                held_by_back_pressure = true;
+            }
+        }
         bool is_privileged = is_privileged_task(row_group_idx);
         LOG_TEST(getLog(), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={}",
                   magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged);
 
         if (!can_schedule && !is_privileged)
+        {
+            /// Count only the row groups the back-pressure actually held back, not the ones that the
+            /// privileged escape lets through anyway.
+            if (held_by_back_pressure)
+                ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
             break;
+        }
 
         if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
         {
