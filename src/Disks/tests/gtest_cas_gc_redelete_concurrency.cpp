@@ -4974,9 +4974,9 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
     size_t held_ends = 0;
     size_t fault_hits = 0;
     bool held_reply_ready = false;
-    std::optional<size_t> in_flight_before_fault;
-    std::optional<size_t> in_flight_after_fault;
-    std::optional<size_t> in_flight_at_held_exit;
+    std::optional<Gc::BlobDeleteQueueSnapshot> queue_before_fault;
+    std::optional<Gc::BlobDeleteQueueSnapshot> queue_after_fault;
+    std::optional<Gc::BlobDeleteQueueSnapshot> queue_at_held_exit;
     std::vector<String> faulted_keys;
     const auto fault_point = GetParam();
 
@@ -4998,7 +4998,7 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
         else if (worker == held_worker)
             ++held_ends;
     });
-    gc.setBlobDeleteWorkerHookForTest([&](WorkerPoint point, std::optional<size_t> in_flight)
+    gc.setBlobDeleteWorkerHookForTest([&](WorkerPoint point, std::optional<Gc::BlobDeleteQueueSnapshot> queue_snapshot)
     {
         std::lock_guard lock(mutex);
         const auto worker = std::this_thread::get_id();
@@ -5016,18 +5016,18 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
                 if (waiters_entered == workers - 2)
                 {
                     last_waiter = worker;
-                    in_flight_before_fault = in_flight;
+                    queue_before_fault = queue_snapshot;
                 }
             }
         }
         else if (point == WorkerPoint::ExitWorker && worker == held_worker)
-            in_flight_at_held_exit = in_flight;
+            queue_at_held_exit = queue_snapshot;
         else if (point == WorkerPoint::ExitWorker && waiter != waiting_workers.end())
         {
             *waiter = {};
             ++waiters_exited;
             if (worker == last_waiter)
-                in_flight_after_fault = in_flight;
+                queue_after_fault = queue_snapshot;
         }
         changed.notify_all();
     });
@@ -5054,7 +5054,7 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
         {
             held_reply_ready = true;
             changed.notify_all();
-            EXPECT_TRUE(changed.wait_for(lock, std::chrono::seconds(30), [&] { return in_flight_after_fault.has_value(); }));
+            EXPECT_TRUE(changed.wait_for(lock, std::chrono::seconds(30), [&] { return queue_after_fault.has_value(); }));
             lock.unlock();
             EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 1u);
         }
@@ -5078,15 +5078,23 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
     EXPECT_EQ(waiters_exited, waiters_entered);
     EXPECT_EQ(faulted_ends, 1u);
     EXPECT_EQ(held_ends, 1u);
-    EXPECT_EQ(in_flight_before_fault, 2u);
-    EXPECT_EQ(in_flight_after_fault, 1u);
-    EXPECT_EQ(in_flight_at_held_exit, 0u);
+    ASSERT_TRUE(queue_before_fault.has_value());
+    ASSERT_TRUE(queue_after_fault.has_value());
+    ASSERT_TRUE(queue_at_held_exit.has_value());
+    EXPECT_EQ(queue_before_fault->in_flight, 2u);
+    EXPECT_EQ(queue_after_fault->in_flight, 1u);
+    EXPECT_EQ(queue_at_held_exit->in_flight, 0u);
+    /// The last waiter must see no queued keys even if the worker failed just before inserting the retry batch.
+    EXPECT_EQ(queue_before_fault->queued_keys, 0u);
+    EXPECT_EQ(queue_after_fault->queued_keys, 0u);
     EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 0u);
     ASSERT_GE(faulted_keys.size(), 2u);
     const size_t expected_recorded_deletes = blob_count - faulted_keys.size() + (fault_point == WorkerPoint::BeforeRetryInsert);
     EXPECT_EQ(progress.deleted, expected_recorded_deletes);
     EXPECT_EQ(progress.bodies_deleted, expected_recorded_deletes);
     ASSERT_EQ(metrics->rows.size(), 1u);
+    /// The backend removed one key and returned `SlowDown` for the rest. Both faults occur before the worker
+    /// requeues those keys or adds the throttle responses to the wave statistics.
     EXPECT_EQ(metrics->total("delete_blob_throttle_answers"), 0u);
     EXPECT_EQ(metrics->total("delete_blob_keys_resent"), 0u);
     std::map<String, size_t> sends;

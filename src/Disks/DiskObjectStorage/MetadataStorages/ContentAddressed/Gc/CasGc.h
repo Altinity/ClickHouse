@@ -769,10 +769,16 @@ public:
         ExitWorker,
     };
 
-    /// Set between rounds. The worker holds the queue mutex except at BeforeUnansweredReserve.
-    /// WaitForWork and ExitWorker report the number of requests still in flight and must not throw.
-    /// The two fault sites pass no count. No hook may wait for another worker.
-    using BlobDeleteWorkerHook = std::function<void(BlobDeleteWorkerPoint, std::optional<size_t> in_flight)>;
+    struct BlobDeleteQueueSnapshot
+    {
+        size_t in_flight;
+        size_t queued_keys;
+    };
+
+    /// Set between rounds. The worker holds the queue mutex except at `BeforeUnansweredReserve`.
+    /// `WaitForWork` and `ExitWorker` report a snapshot under the lock and must not throw.
+    /// The two fault sites pass no snapshot. No hook may wait for another worker.
+    using BlobDeleteWorkerHook = std::function<void(BlobDeleteWorkerPoint, std::optional<BlobDeleteQueueSnapshot> queue_snapshot)>;
     void setBlobDeleteWorkerHookForTest(BlobDeleteWorkerHook hook) { blob_delete_worker_hook = std::move(hook); }
 
     size_t blobDeleteTrialLargerSlotsForTest() const

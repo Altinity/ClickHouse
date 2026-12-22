@@ -286,6 +286,9 @@ ShardBlobDeleteCoordinator::ShardBlobDeleteCoordinator(
           .wave_fault_hook = gc.blob_delete_wave_fault_hook,
           .worker_hook = gc.blob_delete_worker_hook}
 {
+    chassert(!entries.empty());
+    chassert(limit > 0 && limit <= kBulkDeleteMaxKeys);
+
     std::vector<size_t> all_blob_entry_positions(entries.size());
     std::iota(all_blob_entry_positions.begin(), all_blob_entry_positions.end(), size_t{0});
     delete_queue.pending_batches.push_back(Batch{.blob_entry_positions = std::move(all_blob_entry_positions), .max_keys = limit});
@@ -313,13 +316,15 @@ std::optional<ShardBlobDeleteCoordinator::InFlightDeleteChunk> ShardBlobDeleteCo
     {
         const bool should_wait = delete_queue.shouldWaitForWork();
         if (should_wait && test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::WaitForWork, delete_queue.in_flight);
+            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::WaitForWork,
+                Gc::BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
         return !should_wait;
     });
     if (delete_queue.stopped || delete_queue.pending_batches.empty())
     {
         if (test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::ExitWorker, delete_queue.in_flight);
+            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::ExitWorker,
+                Gc::BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
         return std::nullopt;
     }
 
@@ -487,11 +492,12 @@ bool ShardBlobDeleteCoordinator::requeueOrRecordFailure(
             chunk.onPartlyAnswered();
         else
             max_keys = chunk.onFailed();
-        delete_queue.queued_keys += unanswered_blob_entry_positions.size();
+        const size_t keys_to_requeue = unanswered_blob_entry_positions.size();
         if (test_hooks.worker_hook)
             test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
         delete_queue.pending_batches.push_front(
             Batch{.blob_entry_positions = std::move(unanswered_blob_entry_positions), .max_keys = max_keys, .resend = true});
+        delete_queue.queued_keys += keys_to_requeue;
         diagnostics.recordRequeue(request_result.error);
         return false;
     }
