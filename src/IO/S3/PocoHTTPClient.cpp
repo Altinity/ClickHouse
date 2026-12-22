@@ -17,6 +17,7 @@
 
 #include <Common/logger_useful.h>
 #include <Common/Stopwatch.h>
+#include <Common/HostResolvePool.h>
 #include <Common/Throttler.h>
 #include <Common/re2.h>
 #include <IO/Expect404ResponseScope.h>
@@ -747,13 +748,63 @@ void PocoHTTPClient::makeRequestInternalImpl(
 
             if (enable_s3_requests_logging)
                 LOG_TEST(log, "Receiving response...");
+            /// Measure time-to-first-byte: the wait for and read of the response status line and
+            /// headers. This isolates request latency (network RTT + server/backend first-byte
+            /// time) from the connect and body-transfer phases, and is fed back per resolved
+            /// address to drive latency-aware host selection when it is enabled. Only successful
+            /// (`2xx`) `GET` and `HEAD` responses are fed back as latency samples: for a request with
+            /// a body the wait also covers the server-side processing of the upload (for example
+            /// `CompleteMultipartUpload`), and error or fast-fail responses (`4xx`/`5xx`, such as
+            /// edge throttling, `404` existence probes, or unhealthy front-ends returning `500`/
+            /// `503` without consulting storage) complete much faster than real storage reads and
+            /// would otherwise create positive feedback towards failing or misbehaving addresses.
+            /// `5xx` and `429` responses are instead fed back as a penalty (see below).
+            Stopwatch first_byte_watch;
             auto & response_body_stream = session->receiveResponse(poco_response);
+            const UInt64 first_byte_us = first_byte_watch.elapsedMicroseconds();
 
             watch.stop();
             addMetric(request, S3MetricType::Microseconds, watch.elapsedMicroseconds());
 
             int status_code = static_cast<int>(poco_response.getStatus());
             const auto declared_answers = getDeclaredAnswers(request);
+
+            const bool is_read_request = request.GetMethod() == Aws::Http::HttpMethod::HTTP_GET
+                || request.GetMethod() == Aws::Http::HttpMethod::HTTP_HEAD;
+            const bool is_success_status = status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX;
+            /// A `5xx` or `429` response (for example `503 SlowDown`) comes from an unhealthy or
+            /// throttling front-end. It is not a latency sample, but it must count against the
+            /// address: otherwise its EWMA stays frozen at the value from before it started failing,
+            /// it stays ranked first, and the retry goes back to the same front-end.
+            const bool is_server_error_status = status_code >= Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR
+                || status_code == Poco::Net::HTTPResponse::HTTP_TOO_MANY_REQUESTS;
+            if (((is_read_request && is_success_status) || is_server_error_status) && HostResolver::latencyAwareSelectionEnabled())
+            {
+                /// Requests that go through a proxy are not measured, but they need no separate check:
+                /// a connection to the proxy keeps `_resolved_host` empty (the proxy resolves the
+                /// target), which is skipped below. A request that matches `no_proxy` connects to
+                /// the resolved target address directly and is measured like any other.
+                ///
+                /// No `try`/`catch` here: `reportLatency` itself does not allocate, and the only
+                /// remaining failures are a memory limit exception from the address parsing below or
+                /// a query cancellation, which must propagate like in any other allocation of this
+                /// request instead of being swallowed and logged.
+                Poco::Net::IPAddress resolved_ip;
+                const std::string resolved_host = session->getResolvedHost();
+                if (!resolved_host.empty() && Poco::Net::IPAddress::tryParse(resolved_host, resolved_ip))
+                {
+                    /// Use `tryGetResolver` rather than `getResolver`: if the DNS cache was just
+                    /// dropped (`SYSTEM DROP DNS CACHE`) and DNS is transiently failing, creating
+                    /// a resolver here would run DNS and throw.
+                    if (auto resolver = HostResolversPool::instance().tryGetResolver(target_uri.getHost()))
+                    {
+                        if (is_server_error_status)
+                            resolver->reportErrorResponse(resolved_ip);
+                        else
+                            resolver->reportLatency(resolved_ip, first_byte_us);
+                    }
+                }
+            }
 
             if (status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX)
             {

@@ -259,7 +259,7 @@ TEST(CASForget, ForgetStopsAndJoinsRealGcScheduler)
     sched.start();
 
     bool gc_joined = false;
-    store->forgetDisk([&] { sched.stop(); gc_joined = true; }, kForgetReason);
+    store->forgetDisk([&] { sched.stop("test"); gc_joined = true; }, kForgetReason);
 
     EXPECT_TRUE(gc_joined);
     /// What this proves is the JOIN: `stop()` returned, so the worker + heartbeat threads are joined and

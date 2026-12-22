@@ -21,8 +21,8 @@ namespace DB::Cas
 {
 
 /// Lets the owner of CAS work stop it: the query, or a background owner. The background owners are the GC scheduler's
-/// stop and server shutdown's removal of an `Atomic` table's namespace. Pool teardown is not one: it ends work through
-/// the operation's liveness and the detached-work stop token.
+/// stop, server shutdown's removal of an `Atomic` table's namespace, and the interruption check of a `SYSTEM CAS FSCK`
+/// scan. Pool teardown is not one: it ends work through the operation's liveness and the detached-work stop token.
 ///
 /// Decision points, where work may end. Inside `owed` or `shared` they do nothing, except that the catch helper
 /// still acts inside `owed` and the thread-group guard throws in every scope:
@@ -47,7 +47,10 @@ namespace DB::Cas
 /// A query is consulted only where stopping leaves the state a storage failure there would leave: after a failed
 /// attempt (its retry, its pause, a catch that would swallow or convert it) and at a scan head. It does not end a first
 /// attempt, a decision after an accepted conflict, a wait, compensation, `abandon`, namespace removal, `FORGET`, or
-/// recovery's first walk. The `SYSTEM CAS FSCK` scan checks its query itself, before each request, with `makeQueryInterruptCheck`.
+/// recovery's first walk. The `SYSTEM CAS FSCK` scan checks its query itself, with `makeQueryInterruptCheck`: before
+/// the requests it issues itself (not between the reads of ref recovery), and, installed as a background owner, after
+/// a failed attempt and before a removal. It needs that channel because the query channel reads cancellation only,
+/// not the time limit.
 ///
 /// What a stop ends with:
 /// - A stopped owner's exception is not a store answer: neither absence, nor a refusal, nor a local fault. A local

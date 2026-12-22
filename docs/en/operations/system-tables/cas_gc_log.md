@@ -29,7 +29,8 @@ on `SYSTEM FLUSH LOGS`. The queue takes its settings from the `cas_gc_log` secti
 and keeps them until restart. The first GC scheduler of a CAS disk creates it, or the log itself if none did. It holds at most `max_size_rows` rows. Rows above that are dropped.
 The number of dropped rows is written to the server log when the queue is next drained, so not at all if the log
 never starts. A server whose system logs never start keeps the rows in memory until it exits and never writes
-them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start.
+them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start. Rows emitted after
+the log has shut down, while the server stops, are dropped and not counted.
 
 ## Columns {#columns}
 
@@ -233,7 +234,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `ReplayOwners` | `precommits_live` | Unfinished parts counted. |
 | `ReplayOwners` | `blob_references` | References from those parts to blobs. |
 | `ReplayOwners` | `adopted_seal_generation` | Generation of the fold seal the rebuild read holds from. Absent when it read none. |
-| `ReplayOwners` | `is_forced` | 1 when `SYSTEM CAS GC REBUILD` ran with `FORCE`. |
+| `ReplayOwners` | `is_forced` | 1 when the rebuild ran with `FORCE`: the `SYSTEM CAS GC REBUILD` command had it, or a request it joined had. |
 | `ReplayOwners` | `is_baseline_absent` | 1 when the rebuild found no earlier fold seal and carried no hold forward. |
 
 The `*_reads_ahead`, `*_reads_inline` and `*_wait_microseconds` keys depend on `cas_gc_io_concurrency`: at `1` the

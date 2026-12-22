@@ -1130,7 +1130,7 @@ MountClaimResult claimMount(
     ///     unsafe.
     ///   - `unsafe_reclaim_authorization` matches the one we just read → the operator's
     ///     `cas_unsafe_remount_no_delay` setting explicitly authorized this reclaim with NO
-    ///     observation at all; the caller read this exact token and accepted the availability risk.
+    ///     observation at all; the caller read this exact token and accepted that a live twin may still be writing.
     /// Anything else → `LiveDoubleStart` (do NOT write): a same-uuid, different-epoch, not fenced, not
     /// clean-marked, not (yet) proven-dead, not unsafe-authorized lease may simply be a live twin, and
     /// `expires_at_ms` alone can never distinguish that from a dead predecessor across two different

@@ -1885,9 +1885,10 @@ TEST(CASGCFrontierGate, ANamespaceBornAfterTheEmptyCutResurrectsTheCondemnedBlob
     CasRefCatalog::casUpdate(op, layout, [&](const RefCatalog & current) -> RefCatalog
     {
         RefCatalog next = current;
-        const auto it = std::find_if(next.entries.begin(), next.entries.end(),
-            [&](const CatalogEntry & e) { return e.ns == doomed; });
-        EXPECT_NE(it, next.entries.end());
+        const auto it = requireFound(
+            std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & e) { return e.ns == doomed; }),
+            next.entries.end(),
+            "catalog entry of " + doomed.string());
         it->state = NsState::Removing;
         it->removal_started_round = 1;
         return next;
@@ -1938,7 +1939,7 @@ TEST(CASGCFrontierGate, ANamespaceBornAfterTheEmptyCutResurrectsTheCondemnedBlob
     EXPECT_FALSE(verdict.suppress_destructive);
 
     const auto surviving_head = op.head(key, Retry::once());
-    EXPECT_TRUE(surviving_head.has_value())
+    ASSERT_TRUE(surviving_head.has_value())
         << "the resurrected incarnation must survive round R's delete";
     ASSERT_TRUE(fresh_token.has_value());
     EXPECT_EQ(tokenText(surviving_head->etag), tokenText(*fresh_token)) << "and it is still the writer's incarnation";
@@ -2982,11 +2983,10 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     CasRefCatalog::casUpdate(op, layout, [&](const RefCatalog & current)
     {
         RefCatalog next = current;
-        const auto it = std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & entry)
-        {
-            return entry.ns == removed;
-        });
-        EXPECT_NE(it, next.entries.end());
+        const auto it = requireFound(
+            std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & entry) { return entry.ns == removed; }),
+            next.entries.end(),
+            "catalog entry of " + removed.string());
         it->state = NsState::Removing;
         it->removal_started_round = 1;
         return next;
@@ -5578,7 +5578,7 @@ TEST(CASGCFrontierGate, ATeardownStopsThePassAndTheRound)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(1);
     while (!fired && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(fired) << "the tick never read the catalog";
     EXPECT_EQ(backend->catalogCasBegins(), 0u) << "no cancel after teardown began";
@@ -5601,7 +5601,7 @@ TEST(CASGCFrontierGate, AFailedOwnerPassDoesNotSkipTheRound)
     scheduler.start();
     scheduler.requestRoundSoon();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(finish) << "the round after a failed owner pass did not run";
     EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::RoundStart), 1u);
@@ -5625,7 +5625,7 @@ TEST(CASGCFrontierGate, AFollowerRunsThePass)
     scheduler.start();
     scheduler.requestRoundSoon();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(finish);
     EXPECT_EQ(finish->status, GcRoundLogRecord::Status::NotLeader);
@@ -5675,7 +5675,7 @@ TEST(CASGCFrontierGate, AForgetDuringThePassStartsNoRound)
     {
         try
         {
-            store->forgetDisk([&] { scheduler->stop(); }, "test decommission");
+            store->forgetDisk([&] { scheduler->stop("test"); }, "test decommission");
             forgot->set_value();
         }
         catch (...)
@@ -5726,7 +5726,7 @@ TEST(CASGCFrontierGate, APoolReplacedDuringThePassStartsNoRound)
     while (!fired && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     /// `stop` joins the tick; it does not cut a round already past the checks.
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(fired) << "the tick never read the catalog";
     EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::RoundStart), 0u)
@@ -5745,7 +5745,7 @@ TEST(CASGCFrontierGate, AStoppedSchedulerRunsNoPassAndARestartedOneDoes)
     OwnerRoundSink sink;
     CasGcScheduler scheduler(store, std::chrono::seconds(3600), "test::gc", "ca", sink.logger());
     scheduler.start();
-    scheduler.stop();
+    scheduler.stop("test");
     const CatalogEntry row = failBirthAfterStep1(store, op, RootNamespace{"00/a@cas@"});
     backend->resetCatalogCounts();
     scheduler.requestRoundSoon();
@@ -5755,7 +5755,7 @@ TEST(CASGCFrontierGate, AStoppedSchedulerRunsNoPassAndARestartedOneDoes)
     scheduler.start();
     scheduler.requestRoundSoon();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
-    scheduler.stop();
+    scheduler.stop("test");
     ASSERT_TRUE(finish) << "the restarted scheduler did not tick";
     EXPECT_FALSE(catalogRow(op, store->layout(), row.ns)) << "the restarted scheduler runs the pass";
 }
@@ -5988,7 +5988,7 @@ void freeGcLease(Backend & backend, const Layout & layout)
 /// the stop is visible to the round.
 std::future<void> requestSchedulerStop(CasGcScheduler & scheduler)
 {
-    auto stopping = std::async(std::launch::async, [&scheduler] { scheduler.stop(); });
+    auto stopping = std::async(std::launch::async, [&scheduler] { scheduler.stop("test"); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!scheduler.stopRequested() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
@@ -6077,7 +6077,7 @@ TEST(CASGCFrontierGate, StopBetweenErasesSkipsSecondAndFold)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (finishes().size() < 2 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    scheduler.stop();
+    scheduler.stop("test");
     ASSERT_EQ(finishes().size(), 2u) << "the next activation ran no round";
     EXPECT_EQ(finishes()[1].status, GcRoundLogRecord::Status::Ok) << finishes()[1].error;
     for (const RootNamespace & ns : seeded)
@@ -6239,7 +6239,7 @@ TEST(CASGCFrontierGate, DepositionDuringStopIsNotStopped)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!scheduler.stopRequested() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    scheduler.stop();
+    scheduler.stop("test");
     backend->afterReadOf(layout.gcStateKey(), {});
 
     ASSERT_TRUE(finish);
@@ -6268,7 +6268,7 @@ TEST(CASGCFrontierGate, CorruptionOnStoppedSchedulerManualRoundIsFailed)
     OwnerRoundSink sink;
     CasGcScheduler scheduler(store, std::chrono::seconds(3600), "test::gc", "ca", sink.logger());
     scheduler.start();
-    scheduler.stop();
+    scheduler.stop("test");
     ASSERT_TRUE(scheduler.stopRequested());
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
         [&] { (void)scheduler.runOneRoundNow(GcRoundLogRecord::Trigger::Manual); });

@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <base/defines.h>
+#include <base/scope_guard.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
@@ -19,6 +20,7 @@
 #include <Disks/WriteMode.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Disks/tests/cas_killable_query.h>
+#include <Disks/tests/cas_test_watchdog.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
@@ -39,7 +41,6 @@
 #include <condition_variable>
 #include <exception>
 #include <filesystem>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -82,6 +83,7 @@ extern const Event CASRefAppendWedged;
 using namespace DB::Cas;
 using DB::Cas::tests::committedRow;
 using DB::Cas::tests::minimalLiveSnapshot;
+using DB::Cas::tests::WatchedThread;
 using DB::Cas::tests::writeRefSnapshotRaw;
 
 namespace
@@ -101,7 +103,7 @@ PoolPtr openPool(const BackendPtr & backend)
     /// builds with `mount fence tripped` — the pre-attempt fence reject, not a real retry
     /// exhaustion. Same artifact, same fix as
     /// `CASPartWriteTxn.ManifestCapEncodedBytesJustUnderStagesSuccessfully` (2026-07-18): decouple the
-    /// fence from execution speed. The waits in this file are `steady_clock` timeouts on futures and
+    /// fence from execution speed. The waits in this file are `steady_clock` timeouts on thread joins and
     /// condvars, which are unaffected by this injection.
     DB::Cas::tests::seedPoolMetaForRestart(*backend);
     return Pool::open(backend, PoolConfig{
@@ -128,47 +130,31 @@ void publishEmptyPart(const PoolPtr & s, const RootNamespace & ns, const String 
     build->promote(ns, ref, build->buildId(), id);
 }
 
-/// One queued append (or drop) driven on its own thread; the future becomes ready only when the call
-/// RETURNS (normally or by throwing). Mirrors `gtest_cas_ref_carve.cpp`'s `Caller`/`launchDrop`.
-struct Caller
-{
-    std::thread t;
-    std::future<std::exception_ptr> fut;
-
-    /// A fatal `ASSERT_*` between launch and the explicit `t.join()` below returns from `TestBody` with
-    /// `t` still joinable; `std::thread::~thread` on a joinable thread calls `std::terminate`, aborting
-    /// the whole binary and discarding every later test. This destructor is the backstop: on every
-    /// success path the explicit join already ran and left nothing for it to do.
-    ~Caller() { if (t.joinable()) t.join(); }
-};
+/// One queued append (or drop) driven on its own thread; `get` joins it and returns the call's exception, if any.
+/// Mirrors `gtest_cas_ref_carve.cpp`'s `Caller`/`launchDrop`.
+using Caller = WatchedThread<std::exception_ptr>;
 
 Caller launchAppend(const PoolPtr & store, const RootNamespace & ns, MutationScope scope,
                      std::function<std::vector<RefOp>(const RefTableState &)> build_ops)
 {
-    auto prom = std::make_shared<std::promise<std::exception_ptr>>();
-    std::future<std::exception_ptr> fut = prom->get_future();
-    std::thread t([store, ns, scope, build_ops, prom]
+    return Caller("append to " + ns.string(), [store, ns, scope, build_ops]
     {
         std::exception_ptr err;
         try { store->appendRefOps(ns, scope, build_ops, RootMutationOrigin::Writer, RootMutationKind::Publish); }
         catch (...) { err = std::current_exception(); }
-        prom->set_value(err);
+        return err;
     });
-    return Caller{std::move(t), std::move(fut)};
 }
 
 Caller launchDrop(const PoolPtr & store, const RootNamespace & ns, const String & ref)
 {
-    auto prom = std::make_shared<std::promise<std::exception_ptr>>();
-    std::future<std::exception_ptr> fut = prom->get_future();
-    std::thread t([store, ns, ref, prom]
+    return Caller("drop in " + ns.string(), [store, ns, ref]
     {
         std::exception_ptr err;
         try { store->dropRef(ns, ref); }
         catch (...) { err = std::current_exception(); }
-        prom->set_value(err);
+        return err;
     });
-    return Caller{std::move(t), std::move(fut)};
 }
 
 /// `n` filler ops for a `build_ops` result whose only purpose is to overflow the per-item op-count
@@ -213,6 +199,8 @@ struct CaseSync
     std::mutex m;
     std::condition_variable cv;
     bool entered = false;
+    /// The hook saw the expected number of pending items before it let the first carve go.
+    bool batched = false;
 };
 
 void armPreCarveBlock(const PoolPtr & store, const RootNamespace & ns, const std::shared_ptr<CaseSync> & sync, size_t expected_pending)
@@ -225,14 +213,21 @@ void armPreCarveBlock(const PoolPtr & store, const RootNamespace & ns, const std
         sync->entered = true;
         sync->cv.notify_all();
         /// Bounded (10s) so a staging bug bounds the wait instead of blocking the whole suite.
-        sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return store->refQueuePendingForTest(ns) >= expected_pending; });
+        sync->batched = sync->cv.wait_for(
+            lk, std::chrono::seconds(10), [&] { return store->refQueuePendingForTest(ns) >= expected_pending; });
     });
 }
 
-void waitEntered(const std::shared_ptr<CaseSync> & sync)
+bool carvedTogether(const std::shared_ptr<CaseSync> & sync)
+{
+    std::lock_guard lk(sync->m);
+    return sync->batched;
+}
+
+bool waitEntered(const std::shared_ptr<CaseSync> & sync)
 {
     std::unique_lock lk(sync->m);
-    sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sync->entered; });
+    return sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sync->entered; });
 }
 
 bool waitPendingAtLeast(const PoolPtr & store, const RootNamespace & ns, size_t n)
@@ -279,19 +274,16 @@ TEST(CASRefWriterChunkedFlush, OversizedItemFailsAlone)
     /// this item even with the op-count cap removed -- the cap is what's under test here, not the scope.
     Caller oversized = launchAppend(store, ns, MutationScope::ref("oversized"),
         [](const RefTableState &) -> std::vector<RefOp> { return fillerOps(ref_txn_max_ops + 1); });
-    waitEntered(sync);
+    EXPECT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
     Caller neighbor = launchDrop(store, ns, "neighbor");
-    waitPendingAtLeast(store, ns, 2);
+    EXPECT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the neighbor was never queued";
     sync->cv.notify_all();   /// release the pre-carve hook now its (>=2 pending) predicate holds
 
-    ASSERT_EQ(oversized.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "oversized item must not hang";
-    ASSERT_EQ(neighbor.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "neighbor must not hang";
-    const std::exception_ptr oversized_err = oversized.fut.get();
-    const std::exception_ptr neighbor_err = neighbor.fut.get();
-    oversized.t.join();
-    neighbor.t.join();
+    const std::exception_ptr oversized_err = oversized.get();
+    const std::exception_ptr neighbor_err = neighbor.get();
     store->setRefPreCarveHookForTest(nullptr);
 
+    EXPECT_TRUE(carvedTogether(sync)) << "the two items were not carved into one batch";
     expectFailedWithCode(oversized_err, DB::ErrorCodes::LIMIT_EXCEEDED, "oversized item (op count)");
     EXPECT_TRUE(neighbor_err == nullptr) << "the co-batched neighbor must commit despite the oversized item";
     EXPECT_FALSE(store->resolveRef(ns, "neighbor").has_value()) << "neighbor's drop must have committed";
@@ -316,19 +308,16 @@ TEST(CASRefWriterChunkedFlush, OversizedOpFailsItsItemAlone)
 
     Caller oversized = launchAppend(store, ns, MutationScope::ref(oversized_op.ref_name),
         [oversized_op](const RefTableState &) -> std::vector<RefOp> { return {oversized_op}; });
-    waitEntered(sync);
+    EXPECT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
     Caller neighbor = launchDrop(store, ns, "neighbor");
-    waitPendingAtLeast(store, ns, 2);
+    EXPECT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the neighbor was never queued";
     sync->cv.notify_all();
 
-    ASSERT_EQ(oversized.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "oversized op item must not hang";
-    ASSERT_EQ(neighbor.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "neighbor must not hang";
-    const std::exception_ptr oversized_err = oversized.fut.get();
-    const std::exception_ptr neighbor_err = neighbor.fut.get();
-    oversized.t.join();
-    neighbor.t.join();
+    const std::exception_ptr oversized_err = oversized.get();
+    const std::exception_ptr neighbor_err = neighbor.get();
     store->setRefPreCarveHookForTest(nullptr);
 
+    EXPECT_TRUE(carvedTogether(sync)) << "the two items were not carved into one batch";
     expectFailedWithCode(oversized_err, DB::ErrorCodes::LIMIT_EXCEEDED, "oversized op");
     EXPECT_TRUE(neighbor_err == nullptr) << "the co-batched neighbor must commit despite the oversized op";
     EXPECT_FALSE(store->resolveRef(ns, "neighbor").has_value()) << "neighbor's drop must have committed";
@@ -358,19 +347,16 @@ TEST(CASRefWriterChunkedFlush, MisScopedItemFailsAloneNeighborCommits)
 
     Caller misscoped = launchAppend(store, ns, MutationScope::ref("x"),
         [add](const RefTableState &) -> std::vector<RefOp> { return {add}; });
-    waitEntered(sync);
+    EXPECT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
     Caller neighbor = launchDrop(store, ns, "neighbor");
-    waitPendingAtLeast(store, ns, 2);
+    EXPECT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the neighbor was never queued";
     sync->cv.notify_all();
 
-    ASSERT_EQ(misscoped.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "mis-scoped item must not hang";
-    ASSERT_EQ(neighbor.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "neighbor must not hang";
-    const std::exception_ptr misscoped_err = misscoped.fut.get();
-    const std::exception_ptr neighbor_err = neighbor.fut.get();
-    misscoped.t.join();
-    neighbor.t.join();
+    const std::exception_ptr misscoped_err = misscoped.get();
+    const std::exception_ptr neighbor_err = neighbor.get();
     store->setRefPreCarveHookForTest(nullptr);
 
+    EXPECT_TRUE(carvedTogether(sync)) << "the two items were not carved into one batch";
     expectFailedWithCode(misscoped_err, DB::ErrorCodes::LOGICAL_ERROR, "mis-scoped item");
     EXPECT_TRUE(neighbor_err == nullptr) << "the co-batched neighbor must commit despite the mis-scoped item";
     EXPECT_FALSE(store->resolveRef(ns, "neighbor").has_value()) << "neighbor's drop must have committed";
@@ -487,10 +473,7 @@ TEST(CASRefWriterChunkedFlush, SyntheticWholeShardNonRemovalRejected)
 
     Caller synthetic = launchAppend(store, ns, MutationScope::wholeShard(),
         [](const RefTableState &) -> std::vector<RefOp> { return fillerOps(ref_txn_max_ops + 1); });
-    ASSERT_EQ(synthetic.fut.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-        << "synthetic WholeShard item must not hang";
-    const std::exception_ptr err = synthetic.fut.get();
-    synthetic.t.join();
+    const std::exception_ptr err = synthetic.get();
 
     expectFailedWithCode(err, DB::ErrorCodes::LIMIT_EXCEEDED,
         "synthetic WholeShard-scoped item with non-removal ops over the op cap");
@@ -605,35 +588,24 @@ struct AppendResult
     RefTxnId id{};
 };
 
-struct AppendCaller
-{
-    std::thread t;
-    std::future<AppendResult> fut;
-
-    /// Same hazard as `Caller` above (see its destructor comment): a fatal `ASSERT_*` before the
-    /// explicit join leaves `t` joinable, and a joinable thread's destructor calls `std::terminate`.
-    ~AppendCaller() { if (t.joinable()) t.join(); }
-};
+using AppendCaller = WatchedThread<AppendResult>;
 
 AppendCaller launchAppendOps(const PoolPtr & store, const RootNamespace & ns, MutationScope scope,
                              std::vector<RefOp> ops, std::shared_ptr<std::atomic<int>> build_calls)
 {
-    auto prom = std::make_shared<std::promise<AppendResult>>();
-    std::future<AppendResult> fut = prom->get_future();
     auto build_ops = [captured_ops = std::move(ops), build_calls](const RefTableState &) -> std::vector<RefOp>
     {
         if (build_calls)
             build_calls->fetch_add(1);
         return captured_ops;
     };
-    std::thread t([store, ns, scope, build_ops, prom]
+    return AppendCaller("append ops to " + ns.string(), [store, ns, scope, build_ops]
     {
         AppendResult r;
         try { r.id = store->appendRefOps(ns, scope, build_ops, RootMutationOrigin::Writer, RootMutationKind::Publish); }
         catch (...) { r.err = std::current_exception(); }
-        prom->set_value(r);
+        return r;
     });
-    return AppendCaller{std::move(t), std::move(fut)};
 }
 
 }
@@ -681,15 +653,9 @@ TEST(CASRefWriterChunkedFlush, ChunkedFlushCommitsPerChunk)
     waitPendingAtLeast(store, ns, 3);
     sync->cv.notify_all();
 
-    ASSERT_EQ(a.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "item_a must not hang";
-    ASSERT_EQ(b.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "item_b must not hang";
-    ASSERT_EQ(c.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "item_c must not hang";
-    const AppendResult ra = a.fut.get();
-    const AppendResult rb = b.fut.get();
-    const AppendResult rc = c.fut.get();
-    a.t.join();
-    b.t.join();
-    c.t.join();
+    const AppendResult ra = a.get();
+    const AppendResult rb = b.get();
+    const AppendResult rc = c.get();
     store->setRefPreCarveHookForTest(nullptr);
 
     ASSERT_TRUE(ra.err == nullptr) << "item_a must commit";
@@ -880,13 +846,9 @@ ChunkFailureOutcome runChunkFailureCase(const String & ns_suffix, ChunkFaultBack
     waitPendingAtLeast(store, ns, 2);
     sync->cv.notify_all();
 
-    EXPECT_EQ(a.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "leader must not hang";
-    EXPECT_EQ(b.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "follower must not hang";
     ChunkFailureOutcome out;
-    out.leader = a.fut.get();
-    out.follower = b.fut.get();
-    a.t.join();
-    b.t.join();
+    out.leader = a.get();
+    out.follower = b.get();
     /// Disarmed before anything else touches the store: a topped-up count would fault the pool's own
     /// teardown writes too.
     backend->disarm();
@@ -978,6 +940,78 @@ TEST(CASRefWriterChunkedFlush, ChunkFailureThrow)
     EXPECT_TRUE(saw_chunk1) << "chunk 1 must be durably committed";
 }
 
+/// Two items of one chunk fail together with one exception object. Each caller rethrows its own copy, so a caller
+/// that annotates the exception it caught does not change what the other caller sees.
+TEST(CASRefWriterChunkedFlush, CallersOfOneFailedChunkGetTheirOwnExceptionCopy)
+{
+    auto backend = std::make_shared<ChunkFaultBackend>();
+    auto store = openPoolWith(backend, PoolConfig{});
+    const RootNamespace ns{"srv1/chunk_fail_own_copy"};
+    publishEmptyPart(store, ns, "seed");
+
+    /// Armed after the seed, so the first `_log/` create is the chunk's.
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = ChunkFaultBackend::Mode::ForeignConflict;
+    backend->fault_skip = 0;
+    backend->fault_count = 1;
+    /// Declared before the workers, so it runs after both are joined.
+    SCOPE_EXIT(
+    {
+        store->setRefPreCarveHookForTest(nullptr);
+        backend->mode = ChunkFaultBackend::Mode::None;
+        backend->fault_count = 0;
+    });
+
+    auto sync = std::make_shared<CaseSync>();
+    armPreCarveBlock(store, ns, sync, 2);
+    AppendCaller a = launchAppendOps(store, ns, MutationScope::ref("item_a"),
+        addRemovePrecommitPairs("item_a", 1, 970000001), nullptr);
+    ASSERT_TRUE(waitEntered(sync)) << "the first item's flush never reached the pre-carve hook";
+    AppendCaller b = launchAppendOps(store, ns, MutationScope::ref("item_b"),
+        addRemovePrecommitPairs("item_b", 1, 970000002), nullptr);
+    ASSERT_TRUE(waitPendingAtLeast(store, ns, 2)) << "the second item was never queued";
+    {
+        std::lock_guard lk(sync->m);
+        sync->cv.notify_all();
+    }
+
+    const AppendResult ra = a.get();
+    const AppendResult rb = b.get();
+    EXPECT_EQ(backend->fault_hits, 1) << "one create of the chunk was faulted";
+    ASSERT_TRUE(ra.err != nullptr);
+    ASSERT_TRUE(rb.err != nullptr);
+
+    const auto message_of = [](const std::exception_ptr & err) -> String
+    {
+        try
+        {
+            std::rethrow_exception(err);
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::CORRUPTED_DATA);
+            return e.message();
+        }
+    };
+    const String message_a = message_of(ra.err);
+    const String message_b = message_of(rb.err);
+    EXPECT_NE(message_a.find("observed a DIFFERENT object already at the id it derived"), String::npos) << message_a;
+    EXPECT_NE(message_a.find(ns.string()), String::npos) << message_a;
+    EXPECT_EQ(message_a, message_b) << "both callers failed on the same foreign slot of one namespace and transaction id";
+
+    EXPECT_TRUE(ra.err != rb.err) << "each caller gets its own exception object";
+    try
+    {
+        std::rethrow_exception(ra.err);
+    }
+    catch (DB::Exception & e)
+    {
+        e.addMessage("annotated by caller a");
+    }
+    EXPECT_NE(message_of(ra.err).find("annotated by caller a"), String::npos) << "the annotation reached caller a's own copy";
+    EXPECT_EQ(message_of(rb.err).find("annotated by caller a"), String::npos) << "caller b's copy must not show it";
+}
+
 /// Test 9 (containment variant 1): the leader's OWN item lands in chunk 1; a throw is injected at the
 /// chunk boundary (simulating a reseed allocation failure) AFTER chunk 1 committed. Tenure containment
 /// (spec §3): the leader's own `appendRefOps` returns chunk 1's real id -- NOT the later exception --
@@ -1012,12 +1046,8 @@ TEST(CASRefWriterChunkedFlush, LeaderOwnItemCommittedBeforeThrow)
     waitPendingAtLeast(store, ns, 2);
     sync->cv.notify_all();
 
-    ASSERT_EQ(a.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "leader must not hang";
-    ASSERT_EQ(b.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "follower must not hang";
-    const AppendResult ra = a.fut.get();
-    const AppendResult rb = b.fut.get();
-    a.t.join();
-    b.t.join();
+    const AppendResult ra = a.get();
+    const AppendResult rb = b.get();
     store->setCarveHookForTest(nullptr);
     store->setRefPreCarveHookForTest(nullptr);
 
@@ -1124,12 +1154,8 @@ TEST(CASRefWriterChunkedFlush, SnapshotPublisherLatchedAcrossChunks)
     waitPendingAtLeast(store, ns, 2);
     sync->cv.notify_all();
 
-    ASSERT_EQ(a.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "leader must not hang";
-    ASSERT_EQ(b.fut.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "follower must not hang";
-    const AppendResult ra = a.fut.get();
-    const AppendResult rb = b.fut.get();
-    a.t.join();
-    b.t.join();
+    const AppendResult ra = a.get();
+    const AppendResult rb = b.get();
     ASSERT_TRUE(ra.err == nullptr) << "chunk 1 must commit";
     ASSERT_TRUE(rb.err == nullptr) << "chunk 2 must commit";
     RefTxnId chunk2_id = ra.id;
@@ -1298,7 +1324,7 @@ bool isTransportTimeout(const std::exception_ptr & e)
     }
 }
 
-/// The leader's side of a killed-leader case, run on a raw thread with its own `ThreadStatus` and a
+/// The leader's side of a killed-leader case, run on its own thread with its own `ThreadStatus` and a
 /// query registered in the process list. `body` gets the query and returns the append's result.
 struct LeaderRun
 {
@@ -1307,11 +1333,9 @@ struct LeaderRun
 };
 
 template <typename Body>
-std::future<LeaderRun> launchQueryLeader(std::thread & thread, Body leader_body)
+WatchedThread<LeaderRun> launchQueryLeader(std::string what, Body leader_body)
 {
-    auto prom = std::make_shared<std::promise<LeaderRun>>();
-    std::future<LeaderRun> fut = prom->get_future();
-    thread = std::thread([prom, body = std::move(leader_body)]() mutable
+    return WatchedThread<LeaderRun>(std::move(what), [body = std::move(leader_body)]() mutable
     {
         std::optional<DB::ThreadStatus> thread_status;
         thread_status.emplace();
@@ -1321,9 +1345,8 @@ std::future<LeaderRun> launchQueryLeader(std::thread & thread, Body leader_body)
             run.result = body(query);
             run.group_restored = DB::CurrentThread::getGroup() == query.group;
         }
-        prom->set_value(run);
+        return run;
     });
-    return fut;
 }
 
 /// The leader's item and a neighbor's share one chunk; the leader's query is killed between the carve
@@ -1399,8 +1422,7 @@ KilledLeaderOutcome runKilledLeaderChunk(
     armPreCarveBlock(fx.store, fx.ns, sync, 2);
     auto neighbor_builds = std::make_shared<std::atomic<int>>(0);
 
-    std::thread leader_thread;
-    std::future<LeaderRun> leader = launchQueryLeader(leader_thread, [&fx, &arm, lose_reply](CasKillableQuery & query)
+    WatchedThread<LeaderRun> leader = launchQueryLeader("runKilledLeaderChunk leader", [&fx, &arm, lose_reply](CasKillableQuery & query)
     {
         const LeaderArm leader_arm = arm(query);
         fx.faults->before_answer = leader_arm.before_answer;
@@ -1430,12 +1452,8 @@ KilledLeaderOutcome runKilledLeaderChunk(
 
     KilledLeaderOutcome out;
     out.neighbor_queued_before_release = neighbor_queued;
-    EXPECT_EQ(leader.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the killed leader must not hang";
-    EXPECT_EQ(neighbor.fut.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the neighbor must not hang";
     out.leader = leader.get();
-    out.neighbor = neighbor.fut.get();
-    leader_thread.join();
-    neighbor.t.join();
+    out.neighbor = neighbor.get();
     fx.faults->before_answer = {};
     fx.faults->after_landed = {};
     fx.faults->lose_reply = false;
@@ -1967,8 +1985,7 @@ TEST(CASRefWriterChunkedFlush, LeaderFlushesInItsCallersThreadGroup)
     DB::ThreadGroupPtr group_after;
     bool hook_ran = false;
 
-    std::thread leader_thread;
-    std::future<LeaderRun> leader = launchQueryLeader(leader_thread, [&](CasKillableQuery &)
+    WatchedThread<LeaderRun> leader = launchQueryLeader("LeaderFlushesInItsCallersThreadGroup leader", [&](CasKillableQuery &)
     {
         group_before = DB::CurrentThread::getGroup();
         fx.store->setRefPreCarveHookForTest([&]
@@ -1990,9 +2007,7 @@ TEST(CASRefWriterChunkedFlush, LeaderFlushesInItsCallersThreadGroup)
         group_after = DB::CurrentThread::getGroup();
         return r;
     });
-    ASSERT_EQ(leader.wait_for(KILL_WATCHDOG), std::future_status::ready);
     const LeaderRun run = leader.get();
-    leader_thread.join();
     fx.store->setRefPreCarveHookForTest(nullptr);
 
     EXPECT_EQ(exceptionCode(run.result.err), 0);
@@ -2026,8 +2041,7 @@ void runLeaderStoppedDuringFlushPrelude(StoppedBy owner)
         stop_leader();
     });
 
-    std::thread leader_thread;
-    std::future<LeaderRun> leader = launchQueryLeader(leader_thread, [&](CasKillableQuery & query)
+    WatchedThread<LeaderRun> leader = launchQueryLeader("runLeaderStoppedDuringFlushPrelude leader", [&](CasKillableQuery & query)
     {
         auto background_stopped = std::make_shared<std::atomic<bool>>(false);
         const auto background = backgroundOwnerStoppedBy(background_stopped);
@@ -2055,12 +2069,8 @@ void runLeaderStoppedDuringFlushPrelude(StoppedBy owner)
     waitPendingAtLeast(fx.store, fx.ns, 2);
     sync->cv.notify_all();
 
-    ASSERT_EQ(leader.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the stopped leader must not hang";
-    ASSERT_EQ(neighbor.fut.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the neighbor must not hang";
     const LeaderRun run = leader.get();
-    const AppendResult rn = neighbor.fut.get();
-    leader_thread.join();
-    neighbor.t.join();
+    const AppendResult rn = neighbor.get();
     fx.store->setRefPreCarveHookForTest(nullptr);
 
     EXPECT_EQ(exceptionCode(rn.err), 0) << "the live waiter commits";
@@ -2119,8 +2129,7 @@ void runLeaderStoppedBeforeItsFlush(StoppedBy owner)
     auto builds = std::make_shared<std::atomic<int>>(0);
     size_t requests = 0;
 
-    std::thread leader_thread;
-    std::future<LeaderRun> leader = launchQueryLeader(leader_thread, [&](CasKillableQuery & query)
+    WatchedThread<LeaderRun> leader = launchQueryLeader("runLeaderStoppedBeforeItsFlush leader", [&](CasKillableQuery & query)
     {
         auto background_stopped = std::make_shared<std::atomic<bool>>(false);
         const auto background = backgroundOwnerStoppedBy(background_stopped);
@@ -2144,9 +2153,7 @@ void runLeaderStoppedBeforeItsFlush(StoppedBy owner)
         requests = fx.faults->journal().size() - before;
         return r;
     });
-    ASSERT_EQ(leader.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the stopped leader must not hang";
     const LeaderRun run = leader.get();
-    leader_thread.join();
 
     EXPECT_EQ(fx.store->refQueuePendingForTest(fx.ns), 0u);
     EXPECT_TRUE(run.group_restored);
@@ -2197,12 +2204,12 @@ void waitUntil(const char * what, Body ready)
 /// A follower on its own query thread. Its `build_ops` runs `on_build` and writes into a local of the follower's
 /// own frame, so a follower that returned while its item was carved would leave the leader writing to a dead
 /// frame (ASan reports it). `returned` is set when the follower's call has returned.
-std::future<LeaderRun> launchQueryFollower(
-    std::thread & thread, KilledLeaderFixture & fx, const String & ref, std::atomic<int> & builds, int64_t seed,
+WatchedThread<LeaderRun> launchQueryFollower(
+    KilledLeaderFixture & fx, const String & ref, std::atomic<int> & builds, int64_t seed,
     std::function<void()> & kill, std::function<void()> on_build, std::atomic<bool> & returned, StoppedBy owner)
 {
     return launchQueryLeader(
-        thread, [&fx, ref, &builds, seed, &kill, build_hook = std::move(on_build), &returned, owner](CasKillableQuery & query)
+        "query follower " + ref, [&fx, ref, &builds, seed, &kill, build_hook = std::move(on_build), &returned, owner](CasKillableQuery & query)
     {
         auto background_stopped = std::make_shared<std::atomic<bool>>(false);
         const auto background = backgroundOwnerStoppedBy(background_stopped);
@@ -2257,13 +2264,28 @@ void runFollowerStoppedWhileQueued(StoppedBy owner)
     std::function<void()> stop_follower;
     std::atomic<int> follower_wait_checks{0};
     fx.store->setRefFollowerWaitHookForTest([&](FollowerWaitPhase) { follower_wait_checks.fetch_add(1); });
+    /// Declared before the workers, so it runs after both are joined.
+    SCOPE_EXIT(
+    {
+        fx.store->setRefPreCarveHookForTest(nullptr);
+        fx.store->setRefFollowerWaitHookForTest(nullptr);
+    });
 
     AppendCaller leader = launchAppendOps(fx.store, fx.ns, MutationScope::ref("item_leader"),
         addRemovePrecommitPairs("item_leader", 1, 950000001), leader_builds);
     waitEntered(sync);
-    std::thread follower_thread;
-    std::future<LeaderRun> follower = launchQueryFollower(
-        follower_thread, fx, "item_follower", follower_builds, 950000002, stop_follower, {}, follower_returned, owner);
+    WatchedThread<LeaderRun> follower = launchQueryFollower(
+        fx, "item_follower", follower_builds, 950000002, stop_follower, {}, follower_returned, owner);
+    /// Declared after both workers, so it runs before either is joined and frees the parked leader when an
+    /// assertion unwinds the test.
+    SCOPE_EXIT(
+    {
+        {
+            std::lock_guard lk(sync->m);
+            released = true;
+        }
+        sync->cv.notify_all();
+    });
     waitPendingAtLeast(fx.store, fx.ns, 2);
     ASSERT_GE(fx.store->refQueuePendingForTest(fx.ns), 2u);
     const int checks_before_stop = follower_wait_checks.load();
@@ -2285,14 +2307,8 @@ void runFollowerStoppedWhileQueued(StoppedBy owner)
     }
     sync->cv.notify_all();
 
-    ASSERT_EQ(follower.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the stopped follower must not hang";
-    ASSERT_EQ(leader.fut.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the leader must not hang";
     const LeaderRun run = follower.get();
-    const AppendResult rl = leader.fut.get();
-    follower_thread.join();
-    leader.t.join();
-    fx.store->setRefPreCarveHookForTest(nullptr);
-    fx.store->setRefFollowerWaitHookForTest(nullptr);
+    const AppendResult rl = leader.get();
 
     EXPECT_EQ(exceptionCode(rl.err), 0);
     EXPECT_EQ(leader_builds->load(), 1);
@@ -2366,19 +2382,14 @@ TEST(CASRefWriterChunkedFlush, KilledCarvedFollowerWaitsForActualResult)
         AppendCaller leader = launchAppendOps(fx.store, fx.ns, MutationScope::ref("item_leader"),
             addRemovePrecommitPairs("item_leader", 1, 960000001), leader_builds);
         waitEntered(sync);
-        std::thread follower_thread;
-        std::future<LeaderRun> follower = launchQueryFollower(
-            follower_thread, fx, "item_follower", follower_builds, 960000002, stop_follower, stop_follower_while_carved,
+        WatchedThread<LeaderRun> follower = launchQueryFollower(
+            fx, "item_follower", follower_builds, 960000002, stop_follower, stop_follower_while_carved,
             follower_returned, owner);
         waitPendingAtLeast(fx.store, fx.ns, 2);
         sync->cv.notify_all();
 
-        ASSERT_EQ(follower.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the carved follower must not hang";
-        ASSERT_EQ(leader.fut.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the leader must not hang";
         const LeaderRun run = follower.get();
-        const AppendResult rl = leader.fut.get();
-        follower_thread.join();
-        leader.t.join();
+        const AppendResult rl = leader.get();
         fx.store->setRefFollowerWaitHookForTest(nullptr);
         fx.store->setRefPreCarveHookForTest(nullptr);
 
@@ -2433,9 +2444,7 @@ struct CountedAppend
 AppendCaller launchCountedAppend(
     const PoolPtr & store, const RootNamespace & ns, const String & ref, std::shared_ptr<CountedAppend> out)
 {
-    auto prom = std::make_shared<std::promise<AppendResult>>();
-    std::future<AppendResult> fut = prom->get_future();
-    std::thread t([store, ns, ref, out, prom]
+    return AppendCaller("counted append to " + ref, [store, ns, ref, out]
     {
         try
         {
@@ -2456,9 +2465,8 @@ AppendCaller launchCountedAppend(
         {
             out->err = std::current_exception();
         }
-        prom->set_value(AppendResult{});
+        return AppendResult{};
     });
-    return AppendCaller{std::move(t), std::move(fut)};
 }
 
 struct LostCreateFixture
@@ -2493,10 +2501,8 @@ TEST(CASRefLedger, CoBatchedAppendsReportOneCount)
     AppendCaller follower = launchCountedAppend(fx.store, fx.ns, "b", second);
     ASSERT_TRUE(waitPendingAtLeast(fx.store, fx.ns, 2));
     sync->cv.notify_all();
-    ASSERT_EQ(leader.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
-    ASSERT_EQ(follower.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
-    leader.t.join();
-    follower.t.join();
+    (void)leader.get();
+    (void)follower.get();
     fx.store->setRefPreCarveHookForTest(nullptr);
 
     ASSERT_TRUE(first->err == nullptr);
@@ -2519,10 +2525,8 @@ TEST(CASRefLedger, ConcurrentAppendsWithALostCreateAgreePerTransaction)
         auto second = std::make_shared<CountedAppend>();
         AppendCaller a = launchCountedAppend(fx.store, fx.ns, "a", first);
         AppendCaller b = launchCountedAppend(fx.store, fx.ns, "b", second);
-        ASSERT_EQ(a.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
-        ASSERT_EQ(b.fut.wait_for(std::chrono::seconds(30)), std::future_status::ready);
-        a.t.join();
-        b.t.join();
+        (void)a.get();
+        (void)b.get();
 
         ASSERT_TRUE(first->err == nullptr);
         ASSERT_TRUE(second->err == nullptr);

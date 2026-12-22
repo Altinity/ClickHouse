@@ -133,7 +133,7 @@ CasGcScheduler::CasGcScheduler(
 
 CasGcScheduler::~CasGcScheduler()
 {
-    stop();
+    stop("teardown");
 }
 
 void CasGcScheduler::start()
@@ -149,6 +149,8 @@ void CasGcScheduler::start()
         thread.join();
     if (hb_thread.joinable())
         hb_thread.join();
+    /// The previous run may have ended by `requestStop` alone, which leaves the hint for `stop` to clear.
+    i_am_leader.store(false, std::memory_order_relaxed);
     {
         std::lock_guard lock(mutex);
         scheduler_state = SchedulerState::Running;
@@ -171,14 +173,15 @@ void CasGcScheduler::start()
     }
     catch (...)
     {
+        std::optional<bool> dropped;
         {
             std::lock_guard lock(mutex);
-            scheduler_state = SchedulerState::Stopped;
+            dropped = closeQueueAndTakeRebuild(QueueClose::Stopped);
             round_requested = false;
-            rebuild_request.reset();
             live.next_tick_time.reset();
             recordStopTime();
         }
+        logDroppedRebuild(dropped, "the scheduler failed to start");
         wake.notify_all();
         if (thread.joinable())
             thread.join();
@@ -189,25 +192,47 @@ void CasGcScheduler::start()
     }
 }
 
-void CasGcScheduler::requestStop()
+void CasGcScheduler::requestStop(std::string_view reason)
 {
+    std::optional<bool> dropped;
     {
         std::lock_guard lock(mutex);
         if (scheduler_state == SchedulerState::Stopped)
             return;
-        scheduler_state = SchedulerState::Stopped;
+        dropped = closeQueueAndTakeRebuild(QueueClose::Stopped);
         round_requested = false;
-        rebuild_request.reset();
         live.next_tick_time.reset();
         recordStopTime();
     }
+    logDroppedRebuild(dropped, reason);
     wake.notify_all();
 }
 
-void CasGcScheduler::stop()
+std::optional<bool> CasGcScheduler::closeQueueAndTakeRebuild(QueueClose how)
+{
+    switch (how)
+    {
+        case QueueClose::Stopped:
+            scheduler_state = SchedulerState::Stopped;
+            break;
+        case QueueClose::LoopExited:
+            loop_exited = true;
+            break;
+    }
+    return std::exchange(rebuild_request, std::nullopt);
+}
+
+void CasGcScheduler::logDroppedRebuild(const std::optional<bool> & taken, std::string_view reason) const
+{
+    if (taken)
+        LOG_WARNING(log, "CAS GC rebuild on disk '{}': the queued request{} is dropped: {}",
+            disk_name, *taken ? " (FORCE)" : "", reason);
+}
+
+void CasGcScheduler::stop(std::string_view reason)
 {
     std::lock_guard threads_lock(threads_mutex);
-    requestStop();
+    requestStop(reason);
     if (thread.joinable())
         thread.join();
     if (hb_thread.joinable())
@@ -249,6 +274,7 @@ void CasGcScheduler::requestRoundSoon()
 RebuildRequestReport CasGcScheduler::queueRebuild(bool force)
 {
     constexpr std::string_view stopped = "GC is stopped on this server; run SYSTEM CAS GC START first";
+    RebuildRequestReport report{.gc_id = Cas::u128ToHex(gc_id)};
     {
         std::lock_guard lock(mutex);
         if (scheduler_state != SchedulerState::Running || loop_exited)
@@ -283,7 +309,8 @@ RebuildRequestReport CasGcScheduler::queueRebuild(bool force)
             if (const auto head = gc.poolStatistics().head(); head && head->gc_id == state.lease.owner)
                 server_root = fmt::format(" on server root '{}'", head->server_root_id);
             refuseRebuild(fmt::format("the GC lease is held by {}{}; either another server holds it (run the command there) "
-                "or this server restarted and another server won the lease (read is_leader in system.cas_gc on each server and run the command where it is 1)",
+                "or this server restarted and another server won the lease (compare gc_id with leader_gc_id in system.cas_gc on each server; "
+                "leader_gc_id can be empty or stale). REBUILD needs a running scheduler on the lease holder, so run SYSTEM CAS GC START there first",
                 Cas::u128ToHex(state.lease.owner), server_root));
         }
     }
@@ -292,11 +319,13 @@ RebuildRequestReport CasGcScheduler::queueRebuild(bool force)
         std::lock_guard lock(mutex);
         if (scheduler_state != SchedulerState::Running || loop_exited)
             refuseRebuild(stopped);
+        report.joined = rebuild_request.has_value();
         rebuild_request = rebuild_request.value_or(false) || force;
+        report.is_forced = *rebuild_request;
         round_requested = true;
     }
     wake.notify_all();
-    return RebuildRequestReport{.gc_id = Cas::u128ToHex(gc_id), .is_forced = force};
+    return report;
 }
 
 void CasGcScheduler::onLeaseAcquired()
@@ -333,6 +362,10 @@ CasGcScheduler::Round CasGcScheduler::rebuildRound(bool force)
         [this, force](Cas::RoundReport & report, const String & round_attempt_id, String & error, bool & is_refused_before_lease)
     {
         const Cas::RebuildReport rebuilt = gc.runRebuildRound(force, [this] { onLeaseAcquired(); }, &report, round_attempt_id);
+        if (rebuilt.is_lease_held_elsewhere)
+            LOG_WARNING(log, "CAS GC rebuild on disk '{}': the rebuild did not run, this server no longer holds the GC lease", disk_name);
+        else if (!rebuilt.performed)
+            LOG_WARNING(log, "CAS GC rebuild on disk '{}': the rebuild did not run: {}", disk_name, rebuilt.refusal);
         if (!rebuilt.performed)
             error = rebuilt.refusal;
         is_refused_before_lease = rebuilt.is_refused_before_lease;
@@ -720,21 +753,27 @@ void CasGcScheduler::loop()
 {
     setThreadName(ThreadName::CAS_GC_SCHEDULER);
     size_t consecutive_backoffs = 0;
-    const auto mark_loop_exited = [this]
+    const auto mark_loop_exited = [this](std::string_view reason)
     {
-        std::lock_guard lock(mutex);
-        loop_exited = true;
-        live.next_tick_time.reset();
-        recordStopTime();
+        std::optional<bool> dropped;
+        {
+            std::lock_guard lock(mutex);
+            dropped = closeQueueAndTakeRebuild(QueueClose::LoopExited);
+            live.next_tick_time.reset();
+            recordStopTime();
+        }
+        logDroppedRebuild(dropped, reason);
     };
-    SCOPE_EXIT({ mark_loop_exited(); });
+    /// Why the loop leaves when it does so by a `return` other than the terminal exit.
+    std::string_view loop_exit_reason = "the scheduler loop exited";
+    SCOPE_EXIT({ mark_loop_exited(loop_exit_reason); });
     const auto exit_if_pool_terminal = [this, &mark_loop_exited]
     {
         if (!poolTerminalOrForgetting())
             return false;
         i_am_leader.store(false, std::memory_order_relaxed);
         /// Before the test notification below, so a test that saw the exit reads `Stopped`.
-        mark_loop_exited();
+        mark_loop_exited("the pool is terminal or being forgotten");
         {
             std::lock_guard exit_lock(terminal_exit_mutex);
             loop_exited_on_terminal_for_test.store(true, std::memory_order_release);
@@ -792,7 +831,10 @@ void CasGcScheduler::loop()
             /// round mutex, so it also covers the tick queued behind a manual round; the extra round
             /// on a plain `stop` (above) is a different race and stays as described.
             if (store->teardownBegun())
+            {
+                loop_exit_reason = "teardown";
                 return;
+            }
 
             /// Before the round, so a follower runs it too. A stop request ends it before its catalog read or its
             /// next cancel.
@@ -820,7 +862,12 @@ void CasGcScheduler::loop()
                 }
             }
             /// The pass can outlast a `FORGET` intent or a terminal transition, as it can a teardown.
-            if (store->teardownBegun() || exit_if_pool_terminal())
+            if (store->teardownBegun())
+            {
+                loop_exit_reason = "teardown";
+                return;
+            }
+            if (exit_if_pool_terminal())
                 return;
 
             /// runRoundLogged emits the Start + Finish table rows (incl. the per-round

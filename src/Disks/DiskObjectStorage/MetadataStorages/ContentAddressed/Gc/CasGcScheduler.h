@@ -31,7 +31,10 @@ struct RebuildRequestReport
 {
     /// The identity of the scheduler that runs the request; the `gc_id` of its `system.cas_gc_log` rows.
     String gc_id;
+    /// The flag of the request now queued: the OR of the requests it joined, not the caller's own.
     bool is_forced = false;
+    /// Whether a request was already queued, so this one merged into it.
+    bool joined = false;
 };
 
 /// Columns of `SYSTEM CAS GC REBUILD` after `disk_name`.
@@ -67,13 +70,15 @@ public:
     /// Stops both workers, wakes them if they are waiting, and joins them before returning. It is
     /// safe to call `stop` when the scheduler is not running and from the destructor. It also clears
     /// the in-process `i_am_leader` hint (after the joins), so a stopped scheduler reports it no longer
-    /// leads GC; the durable `gc/state` lease is untouched (`SYSTEM CAS GC STOP`).
-    void stop();
+    /// leads GC; the durable `gc/state` lease is untouched (`SYSTEM CAS GC STOP`). A rebuild request still queued is
+    /// dropped and logged with `reason`.
+    void stop(std::string_view reason);
 
     /// The first half of `stop`: marks the scheduler stopped and wakes its workers without waiting for them. The
     /// round in flight ends at its next stop check. A caller that must wait for a lock a manual round holds calls
-    /// this first, so the rebuild that manual round waits behind ends. `stop` still joins.
-    void requestStop();
+    /// this first, so the rebuild that manual round waits behind ends. `stop` still joins. A rebuild request still
+    /// queued is dropped and logged with `reason`.
+    void requestStop(std::string_view reason);
 
     /// Whether `stop` was called since the last `start`. A background round asks it between ref-intake steps,
     /// so `stop` does not wait for a long intake to finish.
@@ -260,6 +265,17 @@ private:
 
     /// Keeps the first stop time when the scheduler stops more than once.
     void recordStopTime() TSA_REQUIRES(mutex);
+
+    enum class QueueClose
+    {
+        Stopped,
+        LoopExited,
+    };
+    /// Closes the queue and takes the rebuild request out of it, in one critical section: `queueRebuild` admits
+    /// under the same `mutex` and refuses once the queue is closed, so no request can arrive after the take.
+    /// The caller logs a taken request with `logDroppedRebuild`, after it released `mutex`.
+    std::optional<bool> closeQueueAndTakeRebuild(QueueClose how) TSA_REQUIRES(mutex);
+    void logDroppedRebuild(const std::optional<bool> & taken, std::string_view reason) const;
     LivePublisher live_publisher{*this};
     /// Set by the round worker and read by the heartbeat worker. It is only an in-process hint: the
     /// durable lease remains the authority, and a failed round clears the hint before retrying.

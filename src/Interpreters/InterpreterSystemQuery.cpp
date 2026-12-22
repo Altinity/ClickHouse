@@ -2561,7 +2561,9 @@ BlockIO InterpreterSystemQuery::runContentAddressedGcRebuild(const String & disk
 
     const Cas::RebuildRequestReport rep = ca->queueGcRebuild(force);
     const auto fields = Cas::rebuildRequestReportFields();
-    LOG_INFO(log, "CAS GC rebuild on disk '{}' queued: {}", disk_name, formatReportKeyValues<Cas::RebuildRequestReport>(fields, rep));
+    LOG_INFO(log, "CAS GC rebuild on disk '{}' queued{}: {}", disk_name,
+        rep.joined ? " (joined a request already queued; is_forced is the flag of the queued request)" : "",
+        formatReportKeyValues<Cas::RebuildRequestReport>(fields, rep));
 
     ColumnsDescription columns = casReportColumns<Cas::RebuildRequestReport>(fields);
     Block sample_block;

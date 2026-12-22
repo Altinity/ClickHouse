@@ -1369,7 +1369,7 @@ TEST(CASGCBoundedWalk, ASchedulerStopReturnsWhileARoundIsInsideALongIntake)
     ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(60)), std::future_status::ready)
         << "the round never reached the walk";
 
-    auto stopping = std::async(std::launch::async, [&sched] { sched.stop(); });
+    auto stopping = std::async(std::launch::async, [&sched] { sched.stop("test"); });
     while (!sched.stopRequested())
         std::this_thread::yield();
     const uint64_t gets_at_stop = refLogGetsFor(*backend, layout, ns, 1, tail + 1);

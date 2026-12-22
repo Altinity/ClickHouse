@@ -1654,6 +1654,8 @@ The server successfully detected this situation and will download merged part fr
     M(AddressesDiscovered, "Total count of new addresses in DNS resolve results for HTTP connections", ValueType::Number) \
     M(AddressesExpired, "Total count of expired addresses which is no longer presented in DNS resolve results for HTTP connections", ValueType::Number) \
     M(AddressesMarkedAsFailed, "Total count of addresses which have been marked as faulty due to connection errors for HTTP connections", ValueType::Number) \
+    M(AddressesLatencyReported, "Total count of per-address latency updates recorded when `http_latency_aware_host_selection` is used: time-to-first-byte samples of successful `GET` and `HEAD` requests, and `5xx` or `429` responses that penalize the address", ValueType::Number) \
+    M(HTTPConnectionsSkippedAsSlow, "Number of times a pooled client HTTP connection was not reused because its address is much slower than the fastest known one, and a new connection was opened instead (`http_latency_aware_host_selection`)", ValueType::Number) \
     \
     M(ReadWriteBufferFromHTTPRequestsSent, "Number of HTTP requests sent by ReadWriteBufferFromHTTP", ValueType::Number) \
     M(ReadWriteBufferFromHTTPBytes, "Total size of payload bytes received and sent by ReadWriteBufferFromHTTP. Doesn't include HTTP headers.", ValueType::Bytes) \
@@ -1727,11 +1729,13 @@ The server successfully detected this situation and will download merged part fr
     M(ParquetPrunedRowGroups, "The total number of row groups pruned from parquet data", ValueType::Number) \
     M(ParquetReadPages, "The total number of Parquet data pages read", ValueType::Number) \
     M(ParquetPrunedPages, "The total number of pages pruned from parquet data via column index", ValueType::Number) \
+    M(ParquetConstantColumnChunks, "The total number of parquet column chunks materialized from a single value in their statistics, without reading their data pages", ValueType::Number) \
     M(ParquetDecodingTasks, "Tasks issued by parquet reader", ValueType::Number) \
     M(ParquetDecodingTaskBatches, "Task groups sent to a thread pool by parquet reader", ValueType::Number) \
     M(ParquetPrefetcherReadRandomRead, "The total number of reads with ReadMode::RandomRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadSeekAndRead, "The total number of reads with ReadMode::SeekAndRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadEntireFile, "The total number of read with ReadMode::EntireFileIsInMemory by DB::Parquet::Prefetcher", ValueType::Number) \
+    M(ParquetPrefetchBackPressureStalls, "The number of times the parquet reader held back prefetching of a row group because the compressed bytes buffered by the prefetch stage already covered input_format_parquet_prefetch_bandwidth_hide_seconds of the measured read throughput (or the initial 2 MiB while the throughput is not known yet)", ValueType::Number) \
     M(ParquetPrefetcherPartAlignedTasks, "The number of read tasks whose coalescing was cut at a read alignment boundary (input_format_parquet_read_alignment_bytes) by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherAlignmentWalkLimited, "The number of read tasks in which DB::Parquet::Prefetcher stopped cutting at read alignment boundaries, because the walk over the neighbouring ranges reached its limit on the number of steps or on the depth of the nested decisions (ranges that overlap a lot). It is counted once per task", ValueType::Number) \
     M(ParquetPrefetcherAlignmentSkippedSmall, "The number of read tasks in which DB::Parquet::Prefetcher did not cut at a read alignment boundary because the part before the boundary of the run of neighbouring ranges that the cut would leave would be smaller than input_format_parquet_read_alignment_min_bytes (anti-fragmentation)", ValueType::Number) \

@@ -688,6 +688,10 @@ PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
     requireGeneration4Pool(meta, meta_op.backendDialect(), config.read_only ? PoolOpenPurpose::Read : PoolOpenPurpose::Write);
     LOG_INFO(getLogger("CasPool"), "CAS pool `{}`: reader generation {}, token dialect {}",
         layout.poolPrefix(), meta.min_reader_generation, dialectWord(*meta.token_dialect));
+    if (config.gc_shards_set_explicitly && config.gc_shards != meta.gc_shards)
+        LOG_WARNING(getLogger("CasPool"),
+            "CAS pool `{}`: cas_gc_shards is configured {} but the pool was created with stored {}; the stored value is used",
+            layout.poolPrefix(), config.gc_shards, meta.gc_shards);
     config.gc_shards = meta.gc_shards;
     const BlobHashAlgo write_algo = config.blob_hash_algo;   /// `config` is moved-from just below
 
@@ -2193,9 +2197,9 @@ uint64_t Pool::currentGcRound() const
     return decodeGcState(state_bytes->bytes).round;
 }
 
-void Pool::removeNamespaceFile(const NamespaceLifeId & life, const String & name)
+bool Pool::removeNamespaceFile(const NamespaceLifeId & life, const String & name)
 {
-    plain_objects.removeNamespaceFile(life, name);
+    return plain_objects.removeNamespaceFile(life, name);
 }
 
 void Pool::putMountpointObject(const String & key, const String & bytes)
@@ -2213,9 +2217,9 @@ bool Pool::mountpointObjectExists(const String & key)
     return plain_objects.mountpointObjectExists(key);
 }
 
-void Pool::removeMountpointObject(const String & key)
+bool Pool::removeMountpointObject(const String & key)
 {
-    plain_objects.removeMountpointObject(key);
+    return plain_objects.removeMountpointObject(key);
 }
 
 NamespaceListing Pool::listNamespaces(const String & prefix)
@@ -2321,9 +2325,9 @@ void Pool::setRefRecoveryRetrySliceSleepForTest(std::function<void(uint64_t)> sl
     ref_ledger.setRefRecoveryRetrySliceSleepForTest(std::move(sleep_fn));
 }
 
-std::optional<Resolved> Pool::resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale, ResolveAudit audit)
+std::optional<Resolved> Pool::resolveRef(const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
-    return ref_ledger.resolveRef(ns, ref_name, allow_stale, audit);
+    return ref_ledger.resolveRef(ns, ref_name, audit);
 }
 
 std::map<String, Resolved> Pool::listRefs(const RootNamespace & ns)

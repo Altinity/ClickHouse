@@ -3,6 +3,7 @@
 #include <Common/SettingsChanges.h>
 #include <Access/AuthenticationData.h>
 #include <Access/ForwardedAuthToken.h>
+#include <Access/SessionRolesAndProfiles.h>
 #include <Interpreters/ClientCertificateInfo.h>
 #include <Interpreters/ClientInfo.h>
 #include <Interpreters/Context_fwd.h>
@@ -139,6 +140,7 @@ private:
     mutable UserPtr user;
     std::optional<UUID> user_id;
     std::vector<UUID> external_roles;
+    std::shared_ptr<const SessionRolesAndProfiles> session_roles_and_profiles;
     AuthenticationData user_authenticated_with;
 
     /// TLS client certificate presented on this connection, if any.

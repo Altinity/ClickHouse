@@ -299,6 +299,8 @@ or `NETWORK_ERROR`) and the `error` column of `system.blob_storage_log` for the 
 call failed: the `object` and `request` labels do.
 Some rows of `system.errors` are normal on a healthy pool: see [messages that look like errors but are normal](/antalya/cas/operations/troubleshooting#normal-noise).
 
+`S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer the CAS request expects: a `404` with `<Code>` `NoSuchKey` to a `GET`, or to a write or `DELETE` with its own `If-Match`; any `404` to a `HEAD`, which has no body and so also covers a missing bucket; a `412` with `<Code>` `PreconditionFailed` to a write or `DELETE` with its own condition; a `409` with `<Code>` `ConditionalRequestConflict` to a write with its own condition. A `412` to a `DELETE` with another or an empty `<Code>`, or to a `DELETE` that sends no condition, counts as an error.
+
 In `system.blob_storage_log`, a `Delete` row written for a `CAS` blob has `data_size = 18446744073709551615` (the largest `UInt64`). It means "size not known": `GC` deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes. `blobs_condemned_stored_bytes` in [`system.cas_gc`](/operations/system-tables/cas_gc) shows the bytes waiting for reclaim, not the bytes already reclaimed.
 
 ### Mount renewal and remount counters {#mount-renewal-remount-counters}
@@ -428,7 +430,7 @@ How ownership changes move the four manifest figures:
 | A part is removed, committed or unfinished, and its manifest is readable | The manifest is subtracted |
 | An unfinished part is removed and its manifest is missing | Nothing. An add that was counted stays counted |
 | A table is dropped and its namespace removed | The manifest of every owner of the table is subtracted |
-| An unfinished part is skipped as dead, its manifest lands later, and its removal then folds | The removal subtracts what was never added: the manifest, its stored length, its inline files and their bytes. These figures read low by that part's share until a rebuild. The blob figures stay right |
+| An unfinished part is skipped as dead because its manifest was lost after it was written, the manifest reappears, and its removal then folds | The removal subtracts what was never added: the manifest, its stored length, its inline files and their bytes. These figures read low by that part's share until a rebuild. The blob figures stay right |
 
 Limits:
 
@@ -526,7 +528,7 @@ A pool has no round duration: a follower cannot measure it. Read it on the serve
 
 | Metric | Counts | Written by | Absent when |
 |---|---|---|---|
-| `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
+| `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool, or its state could not be read on this collection tick |
 
 ### The last `fsck` {#pool-statistics-fsck}
 

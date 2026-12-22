@@ -277,7 +277,7 @@ TEST(CASGCLiveState, IdleLeaderBeforeAndAfterARound)
     EXPECT_TRUE(after.gc_round_attempt_id.empty());
     EXPECT_FALSE(after.round_start_time.has_value());
     EXPECT_EQ(after.last_error_code, 0);
-    sched.stop();
+    sched.stop("test");
 }
 
 /// While a scheduled round is held inside a request, the state names that attempt.
@@ -312,7 +312,7 @@ TEST(CASGCLiveState, RunningShowsTheAttempt)
     const GcLiveState after = sched.liveState();
     EXPECT_EQ(after.state, State::Idle);
     EXPECT_TRUE(after.gc_round_attempt_id.empty());
-    sched.stop();
+    sched.stop("test");
 }
 
 /// A round that throws ends its attempt: no `Running` state is left, and the error is shown.
@@ -355,7 +355,7 @@ TEST(CASGCLiveState, StoppedAndManualRun)
 
     CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca");
     sched.start();
-    sched.stop();
+    sched.stop("test");
     const GcLiveState stopped = sched.liveState();
     EXPECT_EQ(stopped.state, State::Stopped);
     EXPECT_FALSE(stopped.next_tick_time.has_value());
@@ -433,7 +433,7 @@ TEST(CASGCLiveState, ReaderDoesNotWaitForAStopJoin)
     sched.requestRoundSoon();
     backend->waitForHeldGet();
 
-    std::thread stopper([&] { sched.stop(); });
+    std::thread stopper([&] { sched.stop("test"); });
     SCOPE_EXIT({
         backend->releaseHeldGet();
         if (stopper.joinable())
@@ -469,7 +469,7 @@ TEST(CASGCLiveState, StoppedStartTimeIsSetByStopKeptByASecondStopAndClearedBySta
     EXPECT_FALSE(sched.liveState().stopped_since.has_value());
 
     const auto before = std::chrono::system_clock::now();
-    sched.stop();
+    sched.stop("test");
     const auto after = std::chrono::system_clock::now();
     const GcLiveState stopped = sched.liveState();
     EXPECT_EQ(stopped.state, State::Stopped);
@@ -478,7 +478,7 @@ TEST(CASGCLiveState, StoppedStartTimeIsSetByStopKeptByASecondStopAndClearedBySta
     EXPECT_LE(*stopped.gc_stopped_since, after);
     EXPECT_TRUE(stopped.stopped_since.has_value());
 
-    sched.stop();
+    sched.stop("test");
     const GcLiveState again = sched.liveState();
     EXPECT_EQ(again.gc_stopped_since, stopped.gc_stopped_since);
     EXPECT_EQ(again.stopped_since, stopped.stopped_since);
@@ -487,7 +487,7 @@ TEST(CASGCLiveState, StoppedStartTimeIsSetByStopKeptByASecondStopAndClearedBySta
     const GcLiveState restarted = sched.liveState();
     EXPECT_FALSE(restarted.gc_stopped_since.has_value());
     EXPECT_FALSE(restarted.stopped_since.has_value());
-    sched.stop();
+    sched.stop("test");
 }
 
 /// The column is NULL unless the state is `Stopped`.
@@ -524,7 +524,7 @@ TEST(CASGCLiveState, TerminalSelfExitIsStopped)
     EXPECT_FALSE(exited.next_tick_time.has_value());
     EXPECT_TRUE(exited.last_tick_time.has_value()) << "a stopped scheduler keeps its last observations";
     ASSERT_TRUE(exited.gc_stopped_since.has_value()) << "a self-exit is a stop and records its time";
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(sched.liveState().gc_stopped_since, exited.gc_stopped_since) << "a later stop keeps the first time";
 }
 
@@ -640,7 +640,7 @@ TEST(CASGCLiveState, PhaseNameAndElapsedWhileHeld)
     ASSERT_GT(phases.size(), phase_rows_before);
     EXPECT_EQ(phases[phase_rows_before], held.phase.name);
     EXPECT_TRUE(sched.liveState().phase.name.empty());
-    sched.stop();
+    sched.stop("test");
 }
 
 /// `gc_round_number` is unknown while the lease phase runs and the committed round number once a later phase runs.
@@ -680,7 +680,7 @@ TEST(CASGCLiveState, RoundNumberAfterTheLeasePhase)
     EXPECT_EQ(tableRow("ca", after_lease).at("gc_round_number"), DB::Field(fin->gc_round_number));
     EXPECT_EQ(sched.liveState().gc_round_number, std::nullopt) << "no attempt in flight";
     EXPECT_TRUE(tableRow("ca", sched.liveState()).at("gc_round_number").isNull()) << "no attempt in flight";
-    sched.stop();
+    sched.stop("test");
 }
 
 /// The attempt's `ProfileEvents` grow while it runs and are empty once it ended.
@@ -709,7 +709,7 @@ TEST(CASGCLiveState, ProfileEventsGrowDuringARound)
     const GcLiveState after = sched.liveState();
     EXPECT_TRUE(after.roundProfileEvents().empty());
     EXPECT_TRUE(tableRow("ca", after).at("ProfileEvents").safeGet<DB::Map>().empty());
-    sched.stop();
+    sched.stop("test");
 }
 
 /// A copy of the state keeps the attempt's group, and its counters readable, after the scheduler released it.
@@ -732,7 +732,7 @@ TEST(CASGCLiveState, ReaderKeepsTheGroupAlive)
     sink.releaseRow();
     ASSERT_TRUE(sink.waitForFinishRows(1));
     /// The `Finish` row is emitted before the attempt is torn down; the join is what releases the attempt's group.
-    sched.stop();
+    sched.stop("test");
 
     EXPECT_EQ(copy.round_group.use_count(), 1) << "the copy must be the last owner for this test to mean anything";
     EXPECT_GE(eventOf(copy.roundProfileEvents(), "S3HeadObject"), kSeededBlobs);
@@ -1355,7 +1355,7 @@ TEST(CASGCLiveState, PhaseNumberCountsInTheListOfTheRoundKind)
     sched.start();
     (void)sched.queueRebuild(/*force*/ true);
     ASSERT_TRUE(sink.waitForFinishRows(2));
-    sched.stop();
+    sched.stop("test");
     backend->setProbe({});
 
     std::set<std::tuple<GcRoundKind, String, UInt64, UInt64>> seen;
@@ -1548,7 +1548,7 @@ TEST(CASGCLiveState, FollowerSeesTheLeader)
     const auto row = tableRow("ca", second);
     EXPECT_EQ(row.at("leader_gc_id"), DB::Field(leader_id));
     EXPECT_FALSE(row.at("leader_last_progress_time").isNull());
-    follower.stop();
+    follower.stop("test");
 }
 
 /// After a steal the follower shows itself as the leader, with no progress stamp until it saw its own lease twice.
@@ -1677,7 +1677,7 @@ TEST(CASGCLiveState, NoNextTickTimeWhileRunning)
     backend->releaseHeldGet();
     EXPECT_TRUE(round.get().acquired_lease);
     EXPECT_TRUE(sched.liveState().next_tick_time.has_value());
-    sched.stop();
+    sched.stop("test");
 }
 
 namespace

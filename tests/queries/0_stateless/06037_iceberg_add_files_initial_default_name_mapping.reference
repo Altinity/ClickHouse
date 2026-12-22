@@ -1,0 +1,6 @@
+struct member
+1	10	7
+2	20	7
+unlisted column
+1	x	5
+2	y	5

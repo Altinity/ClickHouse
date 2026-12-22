@@ -53,8 +53,8 @@ What each `CAS` key does:
 | Key | Meaning |
 |---|---|
 | `metadata_type` = `cas` | Makes this object-storage disk a `CAS` disk. |
-| `cas_server_root_id` | The name of this server inside the pool. Required. Use a literal, stable value here. It must be different on every server that shares the pool. It must be 1 to 255 bytes, must not contain `/`, and must not be `.`, `..`, `_files` or `_manifests`. |
-| `path` | The pool folder for a local disk. Use an absolute path with a trailing slash. A relative path is relative to the working directory of the server, not to the data path. The pool objects are under `<path>ca/`. |
+| `cas_server_root_id` | The name of this server inside the pool. Required. Use a literal, stable value here. It must be different on every server that shares the pool. It must be 1 to 255 bytes, must not contain `/`, and must not be `.`, `..`, `_files` or `_manifests`. The code enforces the 255-byte maximum without stating a reason. A longer id is refused with `BAD_ARGUMENTS`: `server_root_id '<id>' is too long (<n> > 255 bytes)`. |
+| `path` | The pool folder for a local disk. Use an absolute path with a trailing slash. A relative path is relative to the working directory of the server, not to the data path. The pool objects are under `<path>ca/`. Only one server process may use a local pool folder; see [local object storage](/antalya/cas/configuration#local-single-process). |
 
 Keep the server UUID file (`/var/lib/clickhouse/uuid`) across restarts. A server that loses it starts as a different server, and the pool refuses it under the old `cas_server_root_id`. Never copy the UUID file to a second live server.
 
@@ -186,7 +186,7 @@ Add this block to the `<disks>` of the config, and a policy `cas_s3` that lists 
 
 - Use a literal, unique `cas_server_root_id` on each server. `{replica}` also works, but only when every server defines that macro in `<macros>`. An undefined macro stops the server at start with `No macro 'replica' in config` (code 139). The same `{replica}` value on two shards that share one pool path would collide.
 - Keep the two `http_keep_alive_*` keys. The default of 100 requests per connection makes `CAS` open new connections too often. Under load this can use up local ports and delay the lease renewal.
-- The bucket path (`/cas/` here) belongs to this pool. No other tool may write or delete there. The pool prefix, after macro expansion, must be at most 668 bytes. A longer prefix is refused when the pool is created.
+- The bucket path (`/cas/` here) belongs to this pool. No other tool may write or delete there. The pool prefix, after macro expansion, must be at most 668 bytes. Blob-intent object keys are limited to 1024 bytes, and `CAS` reserves 356 bytes for the longest key suffix after the prefix. A longer prefix is refused when the pool is created, with `BAD_ARGUMENTS`: `pool prefix of <n> bytes leaves no room for blob intent keys; the limit is 668`. Ordinary mounts do not recheck an existing pool's prefix. `cas-migrate-pool` checks it again.
 - Set each `CAS` key once, with its `cas_` name. The same key set twice, or in both the unprefixed and the `cas_` spelling, stops the disk.
 - When the bucket is far from the server, add a cache disk. See [caches](/antalya/cas/tuning#caches).
 
