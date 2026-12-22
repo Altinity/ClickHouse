@@ -8907,6 +8907,13 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
             partition_id,
             query_context);
 
+        /// The commit may happen after the exported parts were merged and removed (for instance across a restart),
+        /// so the partition source values are taken from them now and stored with the task.
+        manifest.iceberg_partition_source = ExportPartitionUtils::serializePartitionSourceBlock(
+            src_snapshot->hasPartitionKey()
+                ? ExportPartitionUtils::getPartitionSourceBlock(*this, parts, partition_id)
+                : Block{});
+
         manifest.max_bytes_per_file = query_context->getSettingsRef()[Setting::iceberg_insert_max_bytes_in_data_file];
         manifest.max_rows_per_file = query_context->getSettingsRef()[Setting::iceberg_insert_max_rows_in_data_file];
 #else
@@ -10846,7 +10853,7 @@ bool StorageReplicatedMergeTree::dropPartImpl(
             return false;
         }
 
-        if (detach && supportsLightweightUpdate())
+        if (detach && supportsPatchParts())
         {
             auto patch_parts = getPatchPartsVectorForPartition(part_info.getPartitionId());
             if (!assertNoPatchesForParts({part}, patch_parts, "DETACH PART " + part_name, throw_if_noop))
@@ -10926,7 +10933,7 @@ bool StorageReplicatedMergeTree::addOpsToDropAllPartsInPartition(
 
     clearBlocksInPartition(zookeeper, partition_id, drop_range_info.min_block, drop_range_info.max_block);
 
-    if (detach && supportsLightweightUpdate())
+    if (detach && supportsPatchParts())
     {
         auto sync_timeout_ms = getContext()->getSettingsRef()[Setting::receive_timeout].totalMilliseconds();
         if (!waitForProcessingQueue(sync_timeout_ms, SyncReplicaMode::LIGHTWEIGHT, {}))

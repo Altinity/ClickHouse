@@ -43,6 +43,10 @@ struct ClickHouseTypeAnnotation
 /// ClickHouse type annotations in effect for the fields of a schema, by field id.
 using ClickHouseTypeAnnotations = std::map<Int32, ClickHouseTypeAnnotation>;
 
+/// The `initial-default` of the schema field `field` as a value of its ClickHouse type `type`, or nullopt if the field
+/// has none. Throws ICEBERG_SPECIFICATION_VIOLATION if the default is malformed.
+std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & field, const DataTypePtr & type);
+
 /**
  * Iceberg supports the following data types (see https://iceberg.apache.org/spec/#schemas-and-data-types):
  * - Primitive types:
@@ -131,7 +135,7 @@ public:
         SchemaSource source = SchemaSource::Metadata,
         bool tolerate_conflicting_manifest_schemas = false);
     std::shared_ptr<NamesAndTypesList> getClickHouseTableSchemaById(Int32 id);
-    std::shared_ptr<const ActionsDAG> getSchemaTransformationDagByIds(ContextPtr context_, Int32 old_id, Int32 new_id);
+    std::shared_ptr<const ActionsDAG> getSchemaTransformationDagByIds(Int32 old_id, Int32 new_id);
     NameAndTypePair getFieldCharacteristics(Int32 schema_version, Int32 source_id) const;
     std::optional<NameAndTypePair> tryGetFieldCharacteristics(Int32 schema_version, Int32 source_id) const;
     NamesAndTypesList tryGetFieldsCharacteristics(Int32 schema_id, const std::vector<Int32> & source_ids) const;
@@ -148,7 +152,8 @@ public:
     DataTypePtr getClickHouseFieldType(
         const Poco::JSON::Object::Ptr & field, const ClickHouseTypeAnnotations & clickhouse_type_annotations, ContextPtr context_);
 
-    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema);
+    /// With `struct_paths`, also the paths of `ColumnMapper::getIcebergStructPath`.
+    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema, std::unordered_map<String, String> * struct_paths = nullptr);
 
     /// The largest field id in `schema`, nested ids included.
     static Int64 getMaxFieldId(Poco::JSON::Array::Ptr schema);
@@ -160,11 +165,16 @@ public:
     /// Nullable in the ClickHouse type, so a writer emitting Iceberg `required` must consult this.
     static std::unordered_set<String> collectIcebergOptionalPaths(Poco::JSON::Array::Ptr schema);
 
+    /// The effective `initial-default` of the fields (including nested ones) that have one, by the paths of `traverseSchema`.
+    static std::unordered_map<String, ColumnMapper::IcebergInitialDefault> collectIcebergInitialDefaults(Poco::JSON::Array::Ptr schema);
+
     void registerSnapshotWithSchemaId(Int64 snapshot_id, Int32 schema_id);
     Int32 getSchemaIdForSnapshot(Int64 snapshot_id) const;
     std::optional<Int32> tryGetSchemaIdForSnapshot(Int64 snapshot_id) const;
 
-    ColumnMapperPtr getColumnMapperById(Int32 id) const;
+    /// `name_mapping` resolves the columns of data files without field ids. It must be the one of the metadata version
+    /// the caller reads (see `MetadataNameMapping`). May be null.
+    ColumnMapperPtr getColumnMapperById(Int32 id, NameMappingPtr name_mapping) const;
 
     void updateLastColumnId(Int32 last_column_id_);
 
@@ -225,11 +235,8 @@ private:
     std::shared_ptr<ActionsDAG> getSchemaTransformationDag(
         const Poco::JSON::Object::Ptr & old_schema,
         const Poco::JSON::Object::Ptr & new_schema,
-        const ClickHouseTypeAnnotations & old_annotations,
-        const ClickHouseTypeAnnotations & new_annotations,
-        ContextPtr context_,
         Int32 old_id,
-        Int32 new_id);
+        Int32 new_id) TSA_REQUIRES(mutex);
 
     mutable SharedMutex mutex;
     bool allow_geo_parser = true;

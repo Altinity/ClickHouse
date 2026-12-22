@@ -92,11 +92,7 @@ using namespace DB::Cas::tests;
 
 namespace ProfileEvents
 {
-extern const Event CASGCRefWalkPlansBuilt;
-extern const Event CASGCUnmatchedAdoptedParentLives;
 extern const Event CASGCNamespaceCleanupLeaks;
-extern const Event CASGCStalledCreatingCancelled;
-extern const Event CASOwnCreatingCancelled;
 }
 
 namespace
@@ -589,40 +585,37 @@ GateVerdict runRoundCapturingGate(const PoolPtr & store, Gc & gc, UniversePolicy
             const auto it = rec.metrics.find(name);
             return it == rec.metrics.end() ? std::nullopt : std::optional<UInt64>{it->second};
         };
-        if (rec.phase == "pre_fold_ref_drain")
+        if (rec.phase == gcPhaseName(GcPhase::ReconcileNamespaceCatalog))
         {
-            if (const auto erased = value("deleted"))
+            if (const auto erased = value(GcKey::removing_rows_erased))
                 verdict.drain_erased = *erased;
-            if (const auto cancelled = value("cancelled_creating"))
+            if (const auto cancelled = value(GcKey::creating_rows_cancelled))
                 verdict.drain_cancelled = *cancelled;
         }
-        else if (rec.phase == "fold_reduce")
+        else if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
         {
-            if (const auto complete = value("frontier_complete"))
+            if (const auto complete = value(GcKey::is_frontier_complete))
             {
                 verdict.saw_fold = true;
                 verdict.frontier_complete = *complete != 0;
             }
-            if (const auto suppress = value("suppress_destructive"))
-                verdict.suppress_destructive = *suppress != 0;
         }
-        else if (rec.phase == "fold_ref_intake")
+        else if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
         {
-            if (const auto total = value("frontier_namespaces"))
-                verdict.frontier_namespaces = *total;
-            if (const auto proven = value("frontier_proven"))
-                verdict.frontier_proven = *proven;
-            if (const auto unprobed = value("frontier_unprobed_budget"))
+            if (const auto unprobed = value(GcKey::namespaces_unprobed_over_budget))
                 verdict.frontier_unprobed_budget = *unprobed;
-            if (const auto entries = value("catalog_entries"))
+            if (const auto entries = value(GcKey::catalog_rows))
                 verdict.catalog_entries = *entries;
-            if (const auto proved_empty = value("catalog_proved_empty"))
+            if (const auto proved_empty = value(GcKey::is_catalog_empty))
                 verdict.catalog_proved_empty = *proved_empty != 0;
         }
     });
-    gc.runRegularRound({}, /*allow_steal*/true, policy);
+    const RoundReport report = gc.runRegularRound({}, /*allow_steal*/true, policy);
     gc.setPhaseSink({});
     store->renewWatermarkOnce();
+    verdict.suppress_destructive = report.deletion_suppressed;
+    verdict.frontier_namespaces = report.namespaces_in_frontier;
+    verdict.frontier_proven = report.namespaces_proven;
     return verdict;
 }
 
@@ -1032,14 +1025,14 @@ TEST(CASGCFrontierGate, ACarriedHoldSuppressesEveryDeleteFamily)
     std::map<String, UInt64> intake;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
-    gc.runRegularRound();
+    const RoundReport report = gc.runRegularRound();
     gc.setPhaseSink({});
     store->renewWatermarkOnce();
     ASSERT_FALSE(intake.empty());
-    ASSERT_GT(intake.at("tables_held"), 0u)
+    ASSERT_GT(report.namespaces_held, 0u)
         << "the gap must be HELD, or the later rounds carry nothing and this test proves nothing";
 
     backend->resetCounts();
@@ -1706,7 +1699,7 @@ TEST(CASGCFrontierGate, AnAbsentCatalogNeverReadsAsAnEmptyUniverse)
     Gc gc(store, kGc);
     backend->resetCounts();
     bool saw_fold = false;
-    gc.setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == "fold_reduce") saw_fold = true; });
+    gc.setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences)) saw_fold = true; });
     try
     {
         gc.runRegularRound({}, /*allow_steal*/true, UniversePolicy::Authoritative);
@@ -1790,7 +1783,7 @@ TEST(CASGCFrontierGate, AMalformedCatalogNeverDecodesIntoAnEmptyProof)
         Gc gc(store, kGc);
         backend->resetCounts();
         bool saw_fold = false;
-        gc.setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == "fold_reduce") saw_fold = true; });
+        gc.setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences)) saw_fold = true; });
         EXPECT_THROW(
             gc.runRegularRound({}, /*allow_steal*/true, UniversePolicy::Authoritative), DB::Exception)
             << c.name;
@@ -1892,9 +1885,10 @@ TEST(CASGCFrontierGate, ANamespaceBornAfterTheEmptyCutResurrectsTheCondemnedBlob
     CasRefCatalog::casUpdate(op, layout, [&](const RefCatalog & current) -> RefCatalog
     {
         RefCatalog next = current;
-        const auto it = std::find_if(next.entries.begin(), next.entries.end(),
-            [&](const CatalogEntry & e) { return e.ns == doomed; });
-        EXPECT_NE(it, next.entries.end());
+        const auto it = requireFound(
+            std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & e) { return e.ns == doomed; }),
+            next.entries.end(),
+            "catalog entry of " + doomed.string());
         it->state = NsState::Removing;
         it->removal_started_round = 1;
         return next;
@@ -1945,7 +1939,7 @@ TEST(CASGCFrontierGate, ANamespaceBornAfterTheEmptyCutResurrectsTheCondemnedBlob
     EXPECT_FALSE(verdict.suppress_destructive);
 
     const auto surviving_head = op.head(key, Retry::once());
-    EXPECT_TRUE(surviving_head.has_value())
+    ASSERT_TRUE(surviving_head.has_value())
         << "the resurrected incarnation must survive round R's delete";
     ASSERT_TRUE(fresh_token.has_value());
     EXPECT_EQ(tokenText(surviving_head->etag), tokenText(*fresh_token)) << "and it is still the writer's incarnation";
@@ -2179,22 +2173,22 @@ TEST(CASGCFrontierGate, APartialProbeBudgetPublishesATallyThatMatchesTheSealedSe
     std::map<String, UInt64> intake;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
-    runRegularRoundReclaiming(gc);
+    const RoundReport report = runRegularRoundReclaiming(gc);
     gc.setPhaseSink({});
 
     ASSERT_FALSE(intake.empty()) << "the intake phase must have emitted its row";
-    EXPECT_EQ(intake["unhinted_quiet_walked"], 3u)
+    EXPECT_EQ(intake.at(GcKey::quiet_namespaces_probed), 3u)
         << "a valid checkpoint frontier makes every quiet life eligible without a successor probe";
-    EXPECT_EQ(intake["frontier_unprobed_budget"], 0u)
+    EXPECT_EQ(intake.at(GcKey::namespaces_unprobed_over_budget), 0u)
         << "the CTE authority, not the probe budget, decides these quiet lives";
-    EXPECT_EQ(intake["frontier_proven"], 3u)
+    EXPECT_EQ(report.namespaces_proven, 3u)
         << "each carried cursor equals its valid checkpoint frontier";
-    EXPECT_EQ(intake["frontier_namespaces"], 3u)
+    EXPECT_EQ(report.namespaces_in_frontier, 3u)
         << "the denominator is the complete authoritative set of sealed quiet lives";
-    EXPECT_EQ(intake["frontier_proven"], intake["frontier_namespaces"])
+    EXPECT_EQ(report.namespaces_proven, report.namespaces_in_frontier)
         << "a valid CTE frontier remains authoritative even when LIST omits every namespace";
 
     /// And the seal really does carry all three rows — the denominator's claim, checked against the
@@ -2252,7 +2246,7 @@ TEST(CASGCFrontierGate, CheckpointFrontierCrossesAnInheritedEpochSeal)
     std::map<String, UInt64> intake;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -2261,7 +2255,7 @@ TEST(CASGCFrontierGate, CheckpointFrontierCrossesAnInheritedEpochSeal)
     EXPECT_TRUE(report.anomalies.empty());
     EXPECT_GT(inDegreeOf(*backend, layout, crossed_blob), 0);
     ASSERT_FALSE(intake.empty());
-    EXPECT_EQ(intake["frontier_proven"], intake["frontier_namespaces"]);
+    EXPECT_EQ(report.namespaces_proven, report.namespaces_in_frontier);
 }
 
 /// The exact checkpoint successor must chain to the seal just consumed. Merely being in the next epoch
@@ -2289,7 +2283,7 @@ TEST(CASGCFrontierGate, CheckpointFrontierRejectsWrongPredecessorAfterFreshEpoch
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -2298,7 +2292,7 @@ TEST(CASGCFrontierGate, CheckpointFrontierRejectsWrongPredecessorAfterFreshEpoch
     EXPECT_FALSE(report.anomalies.empty());
     EXPECT_EQ(sealedCursorOf(*backend, layout, ns), (RefTxnId{1, 2}));
     ASSERT_FALSE(intake.empty());
-    EXPECT_LT(intake["frontier_proven"], intake["frontier_namespaces"]);
+    EXPECT_LT(report.namespaces_proven, report.namespaces_in_frontier);
 }
 
 /// A namespace that was WRONGLY quiet -- the hint hid a record that is durably there -- is walked this
@@ -2379,7 +2373,7 @@ TEST(CASGCFrontierGate, MissingCommittedCheckpointLogHoldsInsteadOfProvingTheFro
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -2389,7 +2383,7 @@ TEST(CASGCFrontierGate, MissingCommittedCheckpointLogHoldsInsteadOfProvingTheFro
     EXPECT_EQ(sealedCursorOf(*backend, layout, ns), (RefTxnId{1, 1}));
     EXPECT_FALSE(report.anomalies.empty()) << "the missing committed checkpoint record is corruption";
     ASSERT_FALSE(intake.empty());
-    EXPECT_LT(intake["frontier_proven"], intake["frontier_namespaces"]);
+    EXPECT_LT(report.namespaces_proven, report.namespaces_in_frontier);
 }
 
 /// A checkpoint may name a durable record that the round's LIST omitted. Exact GETs must still fold
@@ -2421,7 +2415,7 @@ TEST(CASGCFrontierGate, HiddenCommittedCheckpointLogIsFoldedThroughTheAuthorityC
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -2433,7 +2427,7 @@ TEST(CASGCFrontierGate, HiddenCommittedCheckpointLogIsFoldedThroughTheAuthorityC
     EXPECT_GT(inDegreeOf(*backend, layout, hidden_blob), 0);
     EXPECT_TRUE(report.anomalies.empty());
     ASSERT_FALSE(intake.empty());
-    EXPECT_EQ(intake["frontier_proven"], intake["frontier_namespaces"]);
+    EXPECT_EQ(report.namespaces_proven, report.namespaces_in_frontier);
 }
 
 /// A never-folded life whose first key reads absent is complete.
@@ -2450,7 +2444,7 @@ TEST(CASGCFrontierGate, EmptyCheckpointFrontierProvesAnUnfoldedLife)
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -2459,7 +2453,7 @@ TEST(CASGCFrontierGate, EmptyCheckpointFrontierProvesAnUnfoldedLife)
 
     EXPECT_TRUE(report.anomalies.empty());
     ASSERT_FALSE(intake.empty());
-    EXPECT_EQ(intake["frontier_proven"], intake["frontier_namespaces"]);
+    EXPECT_EQ(report.namespaces_proven, report.namespaces_in_frontier);
 }
 
 /// A catalog `Live` life without its exact checkpoint cannot derive either its genesis or a frontier
@@ -2487,11 +2481,12 @@ TEST(CASGCFrontierGate, CatalogLifeWithoutCheckpointDefersWithoutUsingListedFron
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     backend->resetCounts();
-    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    const RoundReport report = runRegularRoundReclaiming(gc);
+    ASSERT_TRUE(report.acquired_lease);
     gc.setPhaseSink({});
 
     EXPECT_EQ(foldCursorOf(*backend, layout, ns, /*shard=*/0), 0u);
@@ -2503,7 +2498,7 @@ TEST(CASGCFrontierGate, CatalogLifeWithoutCheckpointDefersWithoutUsingListedFron
         << "the next 404 is not authority for a checkpoint-less catalog life";
     EXPECT_EQ(backend->deleteTotal(), 0u) << deletedKeysMessage(*backend);
     ASSERT_FALSE(intake.empty());
-    EXPECT_LT(intake["frontier_proven"], intake["frontier_namespaces"]);
+    EXPECT_LT(report.namespaces_proven, report.namespaces_in_frontier);
 }
 
 /// A valid checkpoint frontier proves a quiet unhinted life without spending the successor-probe budget.
@@ -2590,7 +2585,7 @@ TEST(CASGCFrontierGate, ACommittedGapIsRedetectedAndSuppressesEveryRound)
     std::map<String, UInt64> first_intake;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             first_intake = rec.metrics;
     });
     const RoundReport first_round = runRegularRoundReclaiming(gc);
@@ -2599,8 +2594,8 @@ TEST(CASGCFrontierGate, ACommittedGapIsRedetectedAndSuppressesEveryRound)
     ASSERT_EQ(sealedCursorOf(*backend, layout, held), (RefTxnId{1, 2}))
         << "round 1 must stop below the gap and hold there";
     ASSERT_FALSE(first_intake.empty());
-    EXPECT_GT(first_intake["tables_clamped"], 0u);
-    EXPECT_GT(first_intake["tables_held"], 0u);
+    EXPECT_GT(first_intake.at(GcKey::namespaces_newly_held), 0u);
+    EXPECT_GT(first_round.namespaces_held, 0u);
     EXPECT_FALSE(first_round.anomalies.empty());
 
     const NamespaceLifeId held_life = *CasRefCatalog::lifeIfCataloged(op, layout, held);
@@ -2620,7 +2615,7 @@ TEST(CASGCFrontierGate, ACommittedGapIsRedetectedAndSuppressesEveryRound)
     std::map<String, UInt64> second_intake;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             second_intake = rec.metrics;
     });
     const RoundReport second_round = runRegularRoundReclaiming(gc);
@@ -2628,9 +2623,9 @@ TEST(CASGCFrontierGate, ACommittedGapIsRedetectedAndSuppressesEveryRound)
     store->renewWatermarkOnce();
 
     ASSERT_FALSE(second_intake.empty());
-    EXPECT_GT(second_intake["tables_clamped"], 0u)
+    EXPECT_GT(second_intake.at(GcKey::namespaces_newly_held), 0u)
         << "the committed `{1,4}` frontier is a durable witness that re-detects the missing `{1,3}`";
-    EXPECT_GT(second_intake["tables_held"], 0u)
+    EXPECT_GT(second_round.namespaces_held, 0u)
         << "the fresh clamp preserves the unresolved hold in the next sealed coverage";
     EXPECT_FALSE(second_round.anomalies.empty());
 
@@ -2988,11 +2983,10 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     CasRefCatalog::casUpdate(op, layout, [&](const RefCatalog & current)
     {
         RefCatalog next = current;
-        const auto it = std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & entry)
-        {
-            return entry.ns == removed;
-        });
-        EXPECT_NE(it, next.entries.end());
+        const auto it = requireFound(
+            std::find_if(next.entries.begin(), next.entries.end(), [&](const CatalogEntry & entry) { return entry.ns == removed; }),
+            next.entries.end(),
+            "catalog entry of " + removed.string());
         it->state = NsState::Removing;
         it->removal_started_round = 1;
         return next;
@@ -3029,7 +3023,7 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     /// Round 2 drops `removed`'s catalog row (the pre-fold drain, using round 1's `cleanup_evidence`),
     /// which makes THIS round's own hot-scan catalog cut genuinely, provably empty -- so its destructive
     /// gate opens for the first time (`catalog_cut_proved_empty`), and the namespace janitor -- a
-    /// separate `namespace_cleanup` phase the SAME round call also runs -- reclaims the now-orphaned
+    /// separate `DeleteRemovedNamespaceObjects` phase the SAME round call also runs -- reclaims the now-orphaned
     /// checkpoint. Reclaiming a removed namespace's `_ckpt` once the pool empties is exactly the
     /// standstill this gate exists to fix, so the janitor running here is the fix working, not a
     /// regression. What this test still pins is the DISCRIMINATION the title promises: the FOLD stage
@@ -3039,7 +3033,7 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     std::map<String, UInt64> janitor_metrics;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "namespace_cleanup")
+        if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
             janitor_metrics = rec.metrics;
     });
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
@@ -3047,8 +3041,8 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
 
     EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
     EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, removed));
-    ASSERT_FALSE(janitor_metrics.empty()) << "the namespace_cleanup phase must have run this round";
-    EXPECT_GE(janitor_metrics.at("janitor_deleted"), 1u)
+    ASSERT_FALSE(janitor_metrics.empty()) << "the DeleteRemovedNamespaceObjects phase must have run this round";
+    EXPECT_GE(janitor_metrics.at(GcKey::removed_namespace_objects_deleted), 1u)
         << "the janitor's OWN counter must show the delete -- now that the proved-empty gate has "
            "opened, not because some other site happened to remove the key";
     EXPECT_FALSE(op.head(ckpt_key, Retry::once()).has_value());
@@ -3124,7 +3118,7 @@ TEST(CASGCFrontierGate, PostFoldUnreadableDeadCheckpointIsCountedWithoutSuppress
         = ProfileEvents::global_counters[ProfileEvents::CASGCNamespaceCleanupLeaks];
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase == "namespace_cleanup")
+        if (record.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
             namespace_cleanup = record.metrics;
     });
     ScopedCasGcLogCapture log_capture;
@@ -3143,7 +3137,7 @@ TEST(CASGCFrontierGate, PostFoldUnreadableDeadCheckpointIsCountedWithoutSuppress
     EXPECT_FALSE(backend->existsIgnoringFault(later_dead_residue))
         << "one unreadable key cannot stop the perpetual janitor from deciding the rest of its page";
     ASSERT_FALSE(namespace_cleanup.empty());
-    EXPECT_EQ(namespace_cleanup["leaked"], 1u);
+    EXPECT_EQ(namespace_cleanup.at(GcKey::removed_namespace_objects_leaked), 1u);
     EXPECT_EQ(
         ProfileEvents::global_counters[ProfileEvents::CASGCNamespaceCleanupLeaks] - leaks_before,
         1u);
@@ -3180,14 +3174,17 @@ TEST(CASGCFrontierGate, UnmatchedAdoptedParentLifeDoesNotSuppressAuthoritativeDe
         (*raw_op).replace(parent_seal_key, encodeFoldSeal(parent), parent_object->etag, Retry::once())));
 
     dropRefTransition(*backend, layout, ns, "victim", mref);
-    const uint64_t events_before =
-        ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedAdoptedParentLives];
+    uint64_t parent_rows_dropped = 0;
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (const auto it = rec.metrics.find(GcKey::parent_namespaces_dropped); it != rec.metrics.end())
+            parent_rows_dropped += it->second;
+    });
     const RoundReport report = runRegularRoundReclaiming(gc);
+    gc.setPhaseSink({});
 
     ASSERT_TRUE(report.acquired_lease);
-    EXPECT_EQ(
-        ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedAdoptedParentLives] - events_before,
-        1u);
+    EXPECT_EQ(parent_rows_dropped, 1u);
     EXPECT_EQ(report.manifests_deleted, 1u)
         << "an unmatched adopted-parent row is observed and dropped, not promoted to pool-wide suppression";
     EXPECT_FALSE((*raw_op).head(layout.manifestKey(manifest_id), Retry::once()).has_value())
@@ -3948,8 +3945,8 @@ TEST(CASCatalogLifecycleReconciler, ADeposedLeaderProbesNoCreator)
     EXPECT_EQ(catalogRow(op, layout, stalled.ns), std::optional<CatalogEntry>{stalled});
 }
 
-/// Each cancel writes one INFO line naming the namespace and its creator, and counts its own event.
-TEST(CASCatalogLifecycleReconciler, EachCancelLogsOneLineAndCountsItsOwnEvent)
+/// Each cancel writes one INFO line naming the namespace and its creator.
+TEST(CASCatalogLifecycleReconciler, EachCancelLogsOneLine)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
@@ -3960,8 +3957,6 @@ TEST(CASCatalogLifecycleReconciler, EachCancelLogsOneLineAndCountsItsOwnEvent)
         CreatorFence{.server_root_id = "gone", .writer_epoch = 1, .fence_generation = 1});
     seedStalledCreating(op, store, "00/logged-b@cas@", UInt128{0x122},
         CreatorFence{.server_root_id = "gone", .writer_epoch = 1, .fence_generation = 1});
-    const uint64_t events_before = ProfileEvents::global_counters[ProfileEvents::CASGCStalledCreatingCancelled];
-
     String log;
     {
         ScopedCasGcLogCapture capture("CatalogLifecycleReconciler", "information");
@@ -3973,7 +3968,6 @@ TEST(CASCatalogLifecycleReconciler, EachCancelLogsOneLineAndCountsItsOwnEvent)
         log = capture.captured();
     }
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCStalledCreatingCancelled] - events_before, 2u);
     EXPECT_NE(log.find("'00/logged-a@cas@'"), String::npos) << log;
     EXPECT_NE(log.find("'00/logged-b@cas@'"), String::npos) << log;
     EXPECT_NE(log.find("creator 'gone' at writer epoch 1"), String::npos) << log;
@@ -4126,15 +4120,15 @@ TEST(CASGCFrontierGate, AnAbortedDrainReportsTheRowsItErased)
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "pre_fold_ref_drain")
+        if (rec.phase == gcPhaseName(GcPhase::ReconcileNamespaceCatalog))
             drain_metrics = rec.metrics;
     });
     EXPECT_THROW(gc.runRegularRound(), DB::Exception);
     gc.setPhaseSink({});
 
     ASSERT_TRUE(drain_metrics.has_value()) << "the drain phase emits its record even when it throws";
-    ASSERT_TRUE(drain_metrics->contains("deleted")) << "the aborted drain reports its erase count";
-    EXPECT_EQ(drain_metrics->at("deleted"), 1u);
+    ASSERT_TRUE(drain_metrics->contains(GcKey::removing_rows_erased)) << "the aborted drain reports its erase count";
+    EXPECT_EQ(drain_metrics->at(GcKey::removing_rows_erased), 1u);
 }
 
 TEST(CASGCFrontierGate, HealthyRebuildUsesTheCatalogLifecycleReconciler)
@@ -4151,7 +4145,7 @@ TEST(CASGCFrontierGate, HealthyRebuildUsesTheCatalogLifecycleReconciler)
     const uint64_t retirements_before = store->refNameRetirementsForTest(fixture.ns);
 
     Gc gc(store, kGc);
-    const RebuildReport result = gc.rebuildBaseline(/*force=*/true);
+    const RebuildReport result = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
 
     EXPECT_TRUE(result.performed);
     EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, fixture.ns));
@@ -4186,7 +4180,7 @@ TEST(CASGCFrontierGate, DamagedStateRebuildDoesNotDeleteCompletedRemovingRows)
     const uint64_t catalog_cas_before = backend->putOverwriteCount(layout.refCatalogKey());
 
     Gc gc(store, kGc);
-    const RebuildReport result = gc.rebuildBaseline(/*force=*/false);
+    const RebuildReport result = gc.runRebuildRound(/*force=*/false, {}, nullptr, {});
 
     EXPECT_TRUE(result.performed);
     EXPECT_TRUE(CasRefCatalog::lifeIfCataloged(op, layout, ns));
@@ -4276,7 +4270,7 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
     /// `fixture.ns` is Removing with a durable `_ckpt`, same shape as
     /// `CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanitor`: once leader_b's round drops its
     /// catalog row, the resulting cut is genuinely, provably empty, the destructive gate opens, and the
-    /// namespace janitor -- a separate `namespace_cleanup` phase within this SAME round -- reclaims the
+    /// namespace janitor -- a separate `DeleteRemovedNamespaceObjects` phase within this SAME round -- reclaims the
     /// checkpoint. Captured so the assertions below can attribute the delete to the janitor rather than
     /// assume survival.
     std::map<String, UInt64> janitor_metrics_b;
@@ -4285,7 +4279,7 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
         Gc gc_b(store, leader_b);
         gc_b.setPhaseSink([&](const GcPhaseRecord & rec)
         {
-            if (rec.phase == "namespace_cleanup")
+            if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
                 janitor_metrics_b = rec.metrics;
         });
         report_b = runRegularRoundReclaiming(gc_b);
@@ -4352,8 +4346,8 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
     /// in this SAME round. Attribute the delete to the janitor's own counter rather than assume either
     /// survival (the old expectation) or absence (which an unchecked dereference here cannot
     /// distinguish from "never existed").
-    ASSERT_FALSE(janitor_metrics_b.empty()) << "the namespace_cleanup phase must have run this round";
-    EXPECT_GE(janitor_metrics_b.at("janitor_deleted"), 1u)
+    ASSERT_FALSE(janitor_metrics_b.empty()) << "the DeleteRemovedNamespaceObjects phase must have run this round";
+    EXPECT_GE(janitor_metrics_b.at(GcKey::removed_namespace_objects_deleted), 1u)
         << "the janitor's OWN counter must show the delete, now that the proved-empty gate has opened";
     EXPECT_FALSE(op.read(fixture.checkpoint_key, Retry::once()).has_value());
     EXPECT_EQ(backend->deleteCount(fixture.checkpoint_key), 1);
@@ -4373,13 +4367,13 @@ TEST(CASGCFrontierGate, LostCatalogCasResponseIsResolvedBeforeListing)
     /// Same shape as `StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListing`: `fixture.ns` is
     /// Removing with a durable `_ckpt`, so this round both drops its catalog row and, because the
     /// resulting cut is genuinely, provably empty, opens the destructive gate -- the namespace janitor
-    /// (a separate `namespace_cleanup` phase within this SAME round) reclaims the checkpoint. Captured
+    /// (a separate `DeleteRemovedNamespaceObjects` phase within this SAME round) reclaims the checkpoint. Captured
     /// so the assertions below attribute the delete to the janitor's own counter.
     std::map<String, UInt64> janitor_metrics;
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "namespace_cleanup")
+        if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
             janitor_metrics = rec.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -4409,8 +4403,8 @@ TEST(CASGCFrontierGate, LostCatalogCasResponseIsResolvedBeforeListing)
     /// attribute the delete to the janitor's own counter, never to end-state absence alone, and never
     /// assume survival -- both would be indistinguishable from a bug on this exact line (the old
     /// unchecked `->bytes` here is what aborted the whole binary once the janitor started reclaiming).
-    ASSERT_FALSE(janitor_metrics.empty()) << "the namespace_cleanup phase must have run this round";
-    EXPECT_GE(janitor_metrics.at("janitor_deleted"), 1u)
+    ASSERT_FALSE(janitor_metrics.empty()) << "the DeleteRemovedNamespaceObjects phase must have run this round";
+    EXPECT_GE(janitor_metrics.at(GcKey::removed_namespace_objects_deleted), 1u)
         << "the janitor's OWN counter must show the delete, now that the proved-empty gate has opened";
     EXPECT_FALSE(op.read(fixture.checkpoint_key, Retry::once()).has_value());
     EXPECT_EQ(backend->deleteCount(fixture.checkpoint_key), 1);
@@ -4477,8 +4471,6 @@ TEST_P(CASGCCompletedRemovalFenceRace, FencedLeaderStopsAfterWinnerRemovesOrRepl
         layout.refCatalogKey(), encodeRefCatalog(winner_catalog), *observed.etag, Retry::once())));
 
     backend->clearJournal();
-    const uint64_t plans_before  /// NOLINT(clang-analyzer-deadcode.DeadStores)
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
     backend->releaseBlockedCatalogCas();
     leader_a.join();
 
@@ -4494,7 +4486,6 @@ TEST_P(CASGCCompletedRemovalFenceRace, FencedLeaderStopsAfterWinnerRemovesOrRepl
         EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
         EXPECT_NE(e.message().find("pre-fold drain lost authority"), String::npos) << e.message();
     }
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - plans_before, 0u);
     EXPECT_EQ(findJournalAfter(journal, "list " + layout.casRefsPrefix(), 0), journal.size());
     EXPECT_EQ(findJournalAfter(journal, "cas_begin " + layout.gcStateKey(), 0), journal.size());
     EXPECT_FALSE(std::any_of(journal.begin(), journal.end(), [](const String & entry)
@@ -4523,7 +4514,7 @@ INSTANTIATE_TEST_SUITE_P(
 /// One initial full catalog read selects the first row; each successful erase's mandatory resolution
 /// read becomes the next selection snapshot. Therefore N uncontended deletes cost N+1 reads before
 /// the hot LIST. The round then takes one post-LIST walk-plan cut and, later in the separate
-/// `namespace_cleanup` phase, one post-page janitor cut.
+/// `DeleteRemovedNamespaceObjects` phase, one post-page janitor cut.
 TEST(CASGCFrontierGate, CompletedRemovalDrainUsesNPlusOneCatalogReads)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
@@ -4860,11 +4851,6 @@ CreatorFence liveFenceOf(const PoolPtr & store)
                         .writer_epoch = store->writerEpoch(), .fence_generation = store->fenceGeneration()};
 }
 
-uint64_t ownCancels()
-{
-    return ProfileEvents::global_counters[ProfileEvents::CASOwnCreatingCancelled];
-}
-
 /// An interrupted `CREATE`: step 1 lands, then the lease budget runs out before the `_ckpt` create.
 /// Returns the row left behind, with the lease restored at the same fence generation.
 CatalogEntry failBirthAfterStep1(const PoolPtr & store, CasOperation & op, const RootNamespace & ns)
@@ -4929,10 +4915,8 @@ TEST(CASOwnCreatingCancel, ABudgetRefusalAfterStep1IsCancelledOnceTheLeaseRecove
     EXPECT_EQ(catalogRow(op, store->layout(), ns), std::optional<CatalogEntry>{row});
 
     restoreLease(store);
-    const uint64_t before = ownCancels();
     store->cancelIdleOwnCreatingRows();
     EXPECT_FALSE(catalogRow(op, store->layout(), ns)) << "the owner pass cancels its own idle row";
-    EXPECT_EQ(ownCancels() - before, 1u);
 }
 
 TEST(CASOwnCreatingCancel, ALateFirstPutAfterAnEmptyPassIsCancelled)
@@ -4958,10 +4942,8 @@ TEST(CASOwnCreatingCancel, ALateFirstPutAfterAnEmptyPassIsCancelled)
     ASSERT_TRUE(landed);
     EXPECT_EQ(landed->creator, std::optional<CreatorFence>{liveFenceOf(store)});
 
-    const uint64_t before = ownCancels();
     store->cancelIdleOwnCreatingRows();
     EXPECT_FALSE(catalogRow(op, store->layout(), ns)) << "a row that lands after a pass is seen by the next one";
-    EXPECT_EQ(ownCancels() - before, 1u);
 }
 
 TEST(CASOwnCreatingCancel, ATakeoverThatGaveUpAfterLandingIsCancelled)
@@ -4992,10 +4974,8 @@ TEST(CASOwnCreatingCancel, ATakeoverThatGaveUpAfterLandingIsCancelled)
     EXPECT_EQ(taken->incarnation, foreign.incarnation);
     EXPECT_EQ(taken->creator, std::optional<CreatorFence>{liveFenceOf(store)}) << "the takeover landed before the give-up";
 
-    const uint64_t before = ownCancels();
     store->cancelIdleOwnCreatingRows();
     EXPECT_FALSE(catalogRow(op, layout, foreign.ns));
-    EXPECT_EQ(ownCancels() - before, 1u);
 }
 
 TEST(CASOwnCreatingCancel, AHealthyMountSendsOneGetAndNoPut)
@@ -5052,7 +5032,6 @@ TEST(CASOwnCreatingCancel, ASiblingParkedInsideCompletionKeepsItsLife)
 
     std::atomic<size_t> submissions = 0;
     lane.enter_after_lane_hook_for_test = [&] { ++submissions; };
-    const uint64_t before = ownCancels();
     if (b_parked)
         store->cancelIdleOwnCreatingRows();
     lane.enter_after_lane_hook_for_test = {};
@@ -5063,7 +5042,6 @@ TEST(CASOwnCreatingCancel, ASiblingParkedInsideCompletionKeepsItsLife)
     ASSERT_TRUE(b_step1);
 
     EXPECT_EQ(submissions.load(), 1u) << "only `a` reaches the catalog lane";
-    EXPECT_EQ(ownCancels() - before, 1u);
     EXPECT_FALSE(catalogRow(op, layout, a));
     for (const String & body : backend->catalogCasBodies())
         EXPECT_FALSE(catalogBodyLacks(body, b)) << "no catalog write after the park drops `b`";
@@ -5101,7 +5079,6 @@ TEST(CASOwnCreatingCancel, AnAdmissionStartingInsideTheLaneKeepsTheRow)
     holding.wait();
 
     backend->resetCatalogCounts();
-    const uint64_t before = ownCancels();
     std::atomic<bool> pass_returned = false;
     std::thread pass([&]
     {
@@ -5118,13 +5095,11 @@ TEST(CASOwnCreatingCancel, AnAdmissionStartingInsideTheLaneKeepsTheRow)
 
     for (const String & body : backend->catalogCasBodies())
         EXPECT_FALSE(catalogBodyLacks(body, a)) << "the admission that began while the cancel queued keeps the row";
-    EXPECT_EQ(ownCancels() - before, 0u);
     EXPECT_EQ(catalogRow(op, layout, a), std::optional<CatalogEntry>{row});
 
     admission.reset();
     store->cancelIdleOwnCreatingRows();
     EXPECT_FALSE(catalogRow(op, layout, a)) << "once the admission ends, the next pass removes the row";
-    EXPECT_EQ(ownCancels() - before, 1u);
 }
 
 TEST(CASOwnCreatingCancel, AFlipLandingFirstKeepsTheLiveRow)
@@ -5138,7 +5113,6 @@ TEST(CASOwnCreatingCancel, AFlipLandingFirstKeepsTheLiveRow)
     const CatalogEntry row = failBirthAfterStep1(store, op, a);
 
     backend->parkNextCatalogCas();
-    const uint64_t before = ownCancels();
     std::atomic<bool> pass_returned = false;
     std::thread pass([&]
     {
@@ -5160,7 +5134,6 @@ TEST(CASOwnCreatingCancel, AFlipLandingFirstKeepsTheLiveRow)
     ASSERT_TRUE(now);
     EXPECT_EQ(now->state, NsState::Live);
     EXPECT_EQ(now->incarnation, row.incarnation);
-    EXPECT_EQ(ownCancels() - before, 0u);
 }
 
 TEST(CASOwnCreatingCancel, AnEraseLandingFirstSendsTheCreatorToAFreshLife)
@@ -5184,7 +5157,6 @@ TEST(CASOwnCreatingCancel, AnEraseLandingFirstSendsTheCreatorToAFreshLife)
     ASSERT_TRUE(op.head(old_ckpt, Retry::once()));
 
     backend->parkNextCatalogCas();
-    const uint64_t before = ownCancels();
     std::atomic<bool> pass_returned = false;
     std::thread pass([&]
     {
@@ -5216,7 +5188,6 @@ TEST(CASOwnCreatingCancel, AnEraseLandingFirstSendsTheCreatorToAFreshLife)
     backend->releaseKeyWrite();
     retry.join();
     ASSERT_TRUE(erase_held) << "the owner pass sent no erase";
-    EXPECT_EQ(ownCancels() - before, 1u);
     EXPECT_TRUE(retry_parked);
     ASSERT_FALSE(retry_error) << DB::getExceptionMessage(retry_error, false);
     ASSERT_TRUE(retried);
@@ -5229,7 +5200,7 @@ TEST(CASOwnCreatingCancel, AnEraseLandingFirstSendsTheCreatorToAFreshLife)
     EXPECT_EQ(store->namespaceLife(a), NamespaceLifeId::fromCatalogEntry(a, fresh->incarnation));
 }
 
-TEST(CASOwnCreatingCancel, ALostEraseAcknowledgementCountsOnce)
+TEST(CASOwnCreatingCancel, ALostEraseAcknowledgementSendsOneErase)
 {
     auto backend = std::make_shared<OwnerCancelBackend>();
     PoolPtr store = openOwnerPool(backend);
@@ -5239,14 +5210,14 @@ TEST(CASOwnCreatingCancel, ALostEraseAcknowledgementCountsOnce)
     failBirthAfterStep1(store, op, a);
 
     backend->loseNextCatalogCasResponse();
-    const uint64_t before = ownCancels();
+    backend->resetCatalogCounts();
     EXPECT_NO_THROW(store->cancelIdleOwnCreatingRows());
     EXPECT_TRUE(backend->responseLost());
     EXPECT_FALSE(catalogRow(op, store->layout(), a));
-    EXPECT_EQ(ownCancels() - before, 1u);
+    EXPECT_EQ(backend->catalogCasBegins(), 1u) << "the read settles the lost acknowledgement; the erase is not resent";
 }
 
-TEST(CASOwnCreatingCancel, ALostEraseAcknowledgementSettledOnOtherBytesIsNotCounted)
+TEST(CASOwnCreatingCancel, ALostEraseAcknowledgementSettledOnOtherBytesKeepsTheirRow)
 {
     auto backend = std::make_shared<OwnerCancelBackend>();
     PoolPtr store = openOwnerPool(backend);
@@ -5260,12 +5231,10 @@ TEST(CASOwnCreatingCancel, ALostEraseAcknowledgementSettledOnOtherBytesIsNotCoun
         seedStalledCreating(op, store, "00/z@cas@", hexToU128("000000000000000000000000000000e9"),
             CreatorFence{.server_root_id = "gone", .writer_epoch = 1, .fence_generation = 1});
     });
-    const uint64_t before = ownCancels();
     EXPECT_NO_THROW(store->cancelIdleOwnCreatingRows());
     EXPECT_TRUE(backend->responseLost());
     EXPECT_FALSE(catalogRow(op, store->layout(), a));
     EXPECT_TRUE(catalogRow(op, store->layout(), RootNamespace{"00/z@cas@"}));
-    EXPECT_EQ(ownCancels() - before, 0u);
 }
 
 TEST(CASOwnCreatingCancel, RowsOfOtherCreatorsAreUntouched)
@@ -5286,13 +5255,11 @@ TEST(CASOwnCreatingCancel, RowsOfOtherCreatorsAreUntouched)
     const CatalogEntry r3 = seedStalledCreating(op, store, "00/r3@cas@", UInt128{0xf3}, other_generation);
     const CatalogEntry mine = seedStalledCreating(op, store, "00/r4@cas@", UInt128{0xf4}, ours);
 
-    const uint64_t before = ownCancels();
     store->cancelIdleOwnCreatingRows();
     EXPECT_EQ(catalogRow(op, store->layout(), r1.ns), std::optional<CatalogEntry>{r1});
     EXPECT_EQ(catalogRow(op, store->layout(), r2.ns), std::optional<CatalogEntry>{r2});
     EXPECT_EQ(catalogRow(op, store->layout(), r3.ns), std::optional<CatalogEntry>{r3});
     EXPECT_FALSE(catalogRow(op, store->layout(), mine.ns));
-    EXPECT_EQ(ownCancels() - before, 1u);
 }
 
 TEST(CASOwnCreatingCancel, SixteenCancelsPerPass)
@@ -5566,7 +5533,7 @@ public:
         const auto finish = [&]() -> const GcRoundLogRecord *
         {
             for (const GcRoundLogRecord & r : records)
-                if (r.event_type == GcRoundLogRecord::EventType::Finish)
+                if (r.event_type == GcRoundLogRecord::EventType::RoundFinish)
                     return &r;
             return nullptr;
         };
@@ -5611,11 +5578,11 @@ TEST(CASGCFrontierGate, ATeardownStopsThePassAndTheRound)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(1);
     while (!fired && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(fired) << "the tick never read the catalog";
     EXPECT_EQ(backend->catalogCasBegins(), 0u) << "no cancel after teardown began";
-    EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::Start), 0u)
+    EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::RoundStart), 0u)
         << "the tick that read the catalog for the owner pass starts no round once teardown began";
     EXPECT_EQ(catalogRow(op, store->layout(), row.ns), std::optional<CatalogEntry>{row});
 }
@@ -5634,10 +5601,10 @@ TEST(CASGCFrontierGate, AFailedOwnerPassDoesNotSkipTheRound)
     scheduler.start();
     scheduler.requestRoundSoon();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(finish) << "the round after a failed owner pass did not run";
-    EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::Start), 1u);
+    EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::RoundStart), 1u);
     EXPECT_GE(backend->catalogCasBegins(), 1u) << "the owner pass tried the cancel";
     EXPECT_TRUE(catalogRow(op, store->layout(), row.ns));
 }
@@ -5655,16 +5622,14 @@ TEST(CASGCFrontierGate, AFollowerRunsThePass)
 
     OwnerRoundSink sink;
     CasGcScheduler scheduler(follower, std::chrono::seconds(3600), "test::gc", "ca", sink.logger());
-    const uint64_t before = ownCancels();
     scheduler.start();
     scheduler.requestRoundSoon();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(finish);
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::NotALeader);
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::NotLeader);
     EXPECT_EQ(finish->trigger, GcRoundLogRecord::Trigger::Scheduled);
-    EXPECT_EQ(ownCancels() - before, 1u);
     EXPECT_FALSE(catalogRow(op, follower->layout(), row.ns));
 }
 
@@ -5710,7 +5675,7 @@ TEST(CASGCFrontierGate, AForgetDuringThePassStartsNoRound)
     {
         try
         {
-            store->forgetDisk([&] { scheduler->stop(); }, "test decommission");
+            store->forgetDisk([&] { scheduler->stop("test"); }, "test decommission");
             forgot->set_value();
         }
         catch (...)
@@ -5729,7 +5694,7 @@ TEST(CASGCFrontierGate, AForgetDuringThePassStartsNoRound)
     forgot_done.get();
 
     EXPECT_TRUE(*fenced) << "the pass resumed before FORGET published its intent and tripped the fence";
-    EXPECT_EQ(countRecords(sink->all(), GcRoundLogRecord::EventType::Start), 0u)
+    EXPECT_EQ(countRecords(sink->all(), GcRoundLogRecord::EventType::RoundStart), 0u)
         << "the tick started a round on a pool whose FORGET was in progress";
     EXPECT_EQ(backend->catalogCasBegins(), 0u) << "the tripped fence refused the cancel";
     EXPECT_TRUE(store->isVanished());
@@ -5761,10 +5726,10 @@ TEST(CASGCFrontierGate, APoolReplacedDuringThePassStartsNoRound)
     while (!fired && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     /// `stop` joins the tick; it does not cut a round already past the checks.
-    scheduler.stop();
+    scheduler.stop("test");
 
     ASSERT_TRUE(fired) << "the tick never read the catalog";
-    EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::Start), 0u)
+    EXPECT_EQ(countRecords(sink.all(), GcRoundLogRecord::EventType::RoundStart), 0u)
         << "the tick started a round on a replaced pool";
 }
 
@@ -5780,7 +5745,7 @@ TEST(CASGCFrontierGate, AStoppedSchedulerRunsNoPassAndARestartedOneDoes)
     OwnerRoundSink sink;
     CasGcScheduler scheduler(store, std::chrono::seconds(3600), "test::gc", "ca", sink.logger());
     scheduler.start();
-    scheduler.stop();
+    scheduler.stop("test");
     const CatalogEntry row = failBirthAfterStep1(store, op, RootNamespace{"00/a@cas@"});
     backend->resetCatalogCounts();
     scheduler.requestRoundSoon();
@@ -5790,7 +5755,7 @@ TEST(CASGCFrontierGate, AStoppedSchedulerRunsNoPassAndARestartedOneDoes)
     scheduler.start();
     scheduler.requestRoundSoon();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
-    scheduler.stop();
+    scheduler.stop("test");
     ASSERT_TRUE(finish) << "the restarted scheduler did not tick";
     EXPECT_FALSE(catalogRow(op, store->layout(), row.ns)) << "the restarted scheduler runs the pass";
 }
@@ -5813,8 +5778,6 @@ TEST(CASGCFrontierGate, AnOwnerRemountHandsTheRowToTheLeader)
     ASSERT_GT(store->writerEpoch(), first_epoch);
     ASSERT_EQ(catalogRow(op, store->layout(), row.ns), std::optional<CatalogEntry>{row});
 
-    const uint64_t own_before = ownCancels();
-    const uint64_t leader_before = ProfileEvents::global_counters[ProfileEvents::CASGCStalledCreatingCancelled];
     backend->resetCatalogCounts();
     store->cancelIdleOwnCreatingRows();
     EXPECT_EQ(backend->catalogGets(), 1u);
@@ -5825,8 +5788,6 @@ TEST(CASGCFrontierGate, AnOwnerRemountHandsTheRowToTheLeader)
     const GateVerdict round = runRoundCapturingGate(store, gc, UniversePolicy::Authoritative);
     EXPECT_EQ(round.drain_cancelled, 1u);
     EXPECT_FALSE(catalogRow(op, store->layout(), row.ns));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCStalledCreatingCancelled] - leader_before, 1u);
-    EXPECT_EQ(ownCancels() - own_before, 0u);
 }
 
 TEST(CASGCFrontierGate, ACreatingOnlyCatalogRegainsAProvenFrontier)
@@ -6027,7 +5988,7 @@ void freeGcLease(Backend & backend, const Layout & layout)
 /// the stop is visible to the round.
 std::future<void> requestSchedulerStop(CasGcScheduler & scheduler)
 {
-    auto stopping = std::async(std::launch::async, [&scheduler] { scheduler.stop(); });
+    auto stopping = std::async(std::launch::async, [&scheduler] { scheduler.stop("test"); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!scheduler.stopRequested() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
@@ -6090,7 +6051,7 @@ TEST(CASGCFrontierGate, StopBetweenErasesSkipsSecondAndFold)
     backend->afterReadOf(layout.refCatalogKey(), {});
 
     ASSERT_TRUE(finish);
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Stopped) << finish->error;
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled) << finish->error;
     EXPECT_EQ(finish->error_code, DB::ErrorCodes::ABORTED) << finish->error;
     EXPECT_EQ(scheduler_log.captured().find("round failed"), String::npos) << scheduler_log.captured();
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_writes_before + 1);
@@ -6107,7 +6068,7 @@ TEST(CASGCFrontierGate, StopBetweenErasesSkipsSecondAndFold)
     {
         std::vector<GcRoundLogRecord> rows;
         for (const GcRoundLogRecord & r : sink.all())
-            if (r.event_type == GcRoundLogRecord::EventType::Finish)
+            if (r.event_type == GcRoundLogRecord::EventType::RoundFinish)
                 rows.push_back(r);
         return rows;
     };
@@ -6116,9 +6077,9 @@ TEST(CASGCFrontierGate, StopBetweenErasesSkipsSecondAndFold)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (finishes().size() < 2 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    scheduler.stop();
+    scheduler.stop("test");
     ASSERT_EQ(finishes().size(), 2u) << "the next activation ran no round";
-    EXPECT_EQ(finishes()[1].outcome, GcRoundLogRecord::Outcome::Success) << finishes()[1].error;
+    EXPECT_EQ(finishes()[1].status, GcRoundLogRecord::Status::Ok) << finishes()[1].error;
     for (const RootNamespace & ns : seeded)
         EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, ns)) << ns.string();
 }
@@ -6278,12 +6239,12 @@ TEST(CASGCFrontierGate, DepositionDuringStopIsNotStopped)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!scheduler.stopRequested() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    scheduler.stop();
+    scheduler.stop("test");
     backend->afterReadOf(layout.gcStateKey(), {});
 
     ASSERT_TRUE(finish);
     ASSERT_TRUE(stopping) << "the round never reached the erase's authority read";
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Aborted) << finish->error;
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Failed) << finish->error;
     EXPECT_NE(finish->error_code, DB::ErrorCodes::ABORTED) << finish->error;
     EXPECT_TRUE(CasRefCatalog::lifeIfCataloged(op, layout, fixture.ns));
 }
@@ -6307,14 +6268,14 @@ TEST(CASGCFrontierGate, CorruptionOnStoppedSchedulerManualRoundIsFailed)
     OwnerRoundSink sink;
     CasGcScheduler scheduler(store, std::chrono::seconds(3600), "test::gc", "ca", sink.logger());
     scheduler.start();
-    scheduler.stop();
+    scheduler.stop("test");
     ASSERT_TRUE(scheduler.stopRequested());
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
         [&] { (void)scheduler.runOneRoundNow(GcRoundLogRecord::Trigger::Manual); });
 
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
     ASSERT_TRUE(finish);
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Failed) << finish->error;
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Failed) << finish->error;
     EXPECT_EQ(finish->error_code, DB::ErrorCodes::CORRUPTED_DATA);
 }
 
@@ -6566,7 +6527,7 @@ TEST(CASGCFrontierGate, KilledRoundsFailedJanitorBatchDeletePublishesNoPage)
             Gc gc(store, kGc);
             gc.setPhaseSink([&](const GcPhaseRecord & record)
             {
-                if (record.phase == "namespace_cleanup")
+                if (record.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
                     namespace_cleanup = record.metrics;
             });
             try
@@ -6596,7 +6557,7 @@ TEST(CASGCFrontierGate, KilledRoundsFailedJanitorBatchDeletePublishesNoPage)
         {
             EXPECT_EQ(code, 0) << message;
             ASSERT_FALSE(namespace_cleanup.empty());
-            EXPECT_EQ(namespace_cleanup["leaked"], 1u);
+            EXPECT_EQ(namespace_cleanup.at(GcKey::removed_namespace_objects_leaked), 1u);
         }
     }
 }
@@ -6653,7 +6614,7 @@ TEST(CASGCFrontierGate, KilledRoundsFailedJanitorSingleKeyFallbackPublishesNoPag
             Gc gc(store, kGc);
             gc.setPhaseSink([&](const GcPhaseRecord & record)
             {
-                if (record.phase == "namespace_cleanup")
+                if (record.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
                     namespace_cleanup = record.metrics;
             });
             try
@@ -6688,7 +6649,7 @@ TEST(CASGCFrontierGate, KilledRoundsFailedJanitorSingleKeyFallbackPublishesNoPag
             EXPECT_EQ(code, 0) << message;
             EXPECT_EQ(remaining, 1u) << "the key after the failed one is still deleted";
             ASSERT_FALSE(namespace_cleanup.empty());
-            EXPECT_EQ(namespace_cleanup["leaked"], 1u);
+            EXPECT_EQ(namespace_cleanup.at(GcKey::removed_namespace_objects_leaked), 1u);
         }
     }
 }
@@ -6835,7 +6796,7 @@ TEST(CASGCFrontierGate, KilledRoundsFailedJanitorExactDeletePublishesNoPage)
             Gc gc(store, kGc);
             gc.setPhaseSink([&](const GcPhaseRecord & record)
             {
-                if (record.phase == "namespace_cleanup")
+                if (record.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
                     namespace_cleanup = record.metrics;
             });
             try
@@ -6864,7 +6825,7 @@ TEST(CASGCFrontierGate, KilledRoundsFailedJanitorExactDeletePublishesNoPage)
         {
             EXPECT_EQ(code, 0) << message;
             ASSERT_FALSE(namespace_cleanup.empty());
-            EXPECT_EQ(namespace_cleanup["leaked"], 1u);
+            EXPECT_EQ(namespace_cleanup.at(GcKey::removed_namespace_objects_leaked), 1u);
         }
     }
 }
@@ -6924,7 +6885,8 @@ TEST(CASGCFrontierGate, QueryStopOfAManualRoundIsStopped)
         const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
         ASSERT_TRUE(finish);
         EXPECT_EQ(finish->error_code, code) << finish->error;
-        EXPECT_EQ(finish->outcome, how == Stop::LiveQueryTimeout ? GcRoundLogRecord::Outcome::Aborted : GcRoundLogRecord::Outcome::Stopped)
+        EXPECT_EQ(finish->status,
+            how == Stop::LiveQueryTimeout ? GcRoundLogRecord::Status::Failed : GcRoundLogRecord::Status::Cancelled)
             << finish->error;
     }
 }
@@ -6972,13 +6934,13 @@ TEST(CASGCFrontierGate, ManualRoundBeforeTheStopIsClassifiedKeepsTheStop)
     ASSERT_TRUE(manual_ran) << "the scheduled round did not fail";
     std::vector<GcRoundLogRecord> finishes;
     for (const GcRoundLogRecord & r : sink.all())
-        if (r.event_type == GcRoundLogRecord::EventType::Finish)
+        if (r.event_type == GcRoundLogRecord::EventType::RoundFinish)
             finishes.push_back(r);
     ASSERT_EQ(finishes.size(), 2u);
     EXPECT_EQ(finishes[0].trigger, GcRoundLogRecord::Trigger::Scheduled);
-    EXPECT_EQ(finishes[0].outcome, GcRoundLogRecord::Outcome::Stopped) << finishes[0].error;
+    EXPECT_EQ(finishes[0].status, GcRoundLogRecord::Status::Cancelled) << finishes[0].error;
     EXPECT_EQ(finishes[1].trigger, GcRoundLogRecord::Trigger::Manual);
-    EXPECT_NE(finishes[1].outcome, GcRoundLogRecord::Outcome::Stopped) << finishes[1].error;
+    EXPECT_NE(finishes[1].status, GcRoundLogRecord::Status::Cancelled) << finishes[1].error;
     const String captured = scheduler_log.captured();
     EXPECT_NE(captured.find("stopped by the scheduler's stop"), String::npos) << captured;
     EXPECT_EQ(captured.find("round failed"), String::npos) << captured;
@@ -7096,6 +7058,6 @@ TEST(CASGCFrontierGate, KilledManualRoundIsStoppedWhateverTransientCodeEndsIt)
         const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();
         ASSERT_TRUE(finish);
         EXPECT_EQ(finish->error_code, code) << finish->error;
-        EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Stopped) << finish->error;
+        EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled) << finish->error;
     }
 }

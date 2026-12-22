@@ -39,6 +39,7 @@
 #include <base/types.h>
 #include <Common/Config/ConfigReloader.h>
 #include <Common/HTTPConnectionPool.h>
+#include <Common/HostResolvePool.h>
 #include <Common/MemoryTracker.h>
 #include <Common/PerCPUMemory.h>
 #include <Common/logger_useful.h>
@@ -196,6 +197,11 @@ ClickHouse uses threads from this dedicated server-wide pool to upload blobs in 
 committing a content-addressed (CAS) part. `cas_blob_upload_pool_size` limits the
 maximum number of threads in the pool. Zero is rejected: the pool must have at least one thread.
 )", 0) \
+    DECLARE(UInt64, cas_log_max_manifest_entries, 10000, R"(
+The most files of one manifest that a `system.cas_log` row lists in `files`. A longer list is cut,
+the row gets `is_files_truncated = 1`, and `files_count` keeps the full count. Read when a
+content-addressed disk starts.
+)", 0) \
     DECLARE(UInt64, max_iceberg_manifest_decode_thread_pool_size, 100, R"(Maximum total number of threads to use for decoding Iceberg data manifest files. The setting is deprecated and has no effect: Iceberg manifest files are read on the IO thread pool.)", SettingsTierType::OBSOLETE) \
     DECLARE(UInt64, max_iceberg_manifest_decode_thread_pool_free_size, 0, R"(Maximum number of idle standby threads to keep in the thread pool for decoding Iceberg data manifest files. The setting is deprecated and has no effect: Iceberg manifest files are read on the IO thread pool.)", SettingsTierType::OBSOLETE) \
     DECLARE(UInt64, iceberg_manifest_decode_thread_pool_queue_size, 10000, R"(The maximum number of jobs that can be scheduled on the thread pool for decoding Iceberg data manifest files. The setting is deprecated and has no effect: Iceberg manifest files are read on the IO thread pool.)", SettingsTierType::OBSOLETE) \
@@ -207,6 +213,9 @@ Maximum number of idle standby threads to keep in the thread pool for requests t
 )", 0) \
     DECLARE(UInt64, ai_function_thread_pool_queue_size, 10'000, R"(
 The maximum number of jobs that can be scheduled on the thread pool for requests to AI providers.
+)", 0) \
+    DECLARE(NonZeroUInt64, max_cache_dictionary_update_thread_pool_size, 1000, R"(
+Maximum total number of threads that update the dictionaries of the `cache` layouts (`cache`, `complex_key_cache`, `ssd_cache`, `complex_key_ssd_cache`). All such dictionaries share these threads. A dictionary uses a thread only while it requests keys from its source, and its own limit is the `max_threads_for_updates` parameter of the layout.
 )", 0) \
     DECLARE(UInt64, max_format_parsing_thread_pool_free_size, 0, R"(
 Maximum number of idle standby threads to keep in the thread pool for parsing input.
@@ -1229,6 +1238,7 @@ The replica name in ZooKeeper.
     DECLARE(UInt64, storage_connections_sndbuf, 0, R"(The size of the SO_SNDBUF option for storage connections (replication, distributed queries). If set to a value greater than 0, overrides the kernel TCP autotuning for the send buffer. 0 = kernel default (autotuning). Note: changing this setting back to 0 restores autotuning only for newly created connections; existing pooled connections retain fixed buffer sizes until they are recreated.)", 0) \
     DECLARE(UInt64, http_connections_rcvbuf, 0, R"(The size of the SO_RCVBUF option for general HTTP connections. If set to a value greater than 0, overrides the kernel TCP autotuning for the receive buffer. 0 = kernel default (autotuning). Note: changing this setting back to 0 restores autotuning only for newly created connections; existing pooled connections retain fixed buffer sizes until they are recreated.)", 0) \
     DECLARE(UInt64, http_connections_sndbuf, 0, R"(The size of the SO_SNDBUF option for general HTTP connections. If set to a value greater than 0, overrides the kernel TCP autotuning for the send buffer. 0 = kernel default (autotuning). Note: changing this setting back to 0 restores autotuning only for newly created connections; existing pooled connections retain fixed buffer sizes until they are recreated.)", 0) \
+    DECLARE(Bool, http_latency_aware_host_selection, false, R"(When a host name resolves to several addresses (for example an object storage endpoint behind a rotating set of front-end IPs), bias new-connection address selection towards the addresses with the lowest observed request latency. Each address keeps an EWMA of its measured time-to-first-byte of successful (`2xx`) `GET` and `HEAD` requests; faster-than-median addresses get proportionally more of the weighted-random choice, while every address keeps a minimal weight so it is still probed. A `5xx` or `429` response is not a latency sample, because such answers are often fast, but it penalizes the address EWMA so a front-end that starts failing does not stay ranked first. `4xx` responses, such as `404`, do not change the EWMA. The EWMA is capped at 5000 ms, and a later successful sample brings a penalized address back down. This captures per-front-end differences in backend-path latency, which the connect round-trip time alone does not reflect. When a pooled connection is bound to a front-end that is much slower than the fastest known one, a new connection is opened instead of reusing it, as long as the pool has not reached its soft limit. Off by default. Applies to `clickhouse-server` only: like the other HTTP connection pool settings (for example `http_connections_rcvbuf`), it is not applied in `clickhouse-local`. Only requests made by the S3 client (including object storage disks, backups and the `s3` table function/engine) report latency; other HTTP clients, such as Azure Blob Storage, `url` or the HTTP-based replication fetches, do not. The measurements are kept per host name, so every client that connects to a host name that the S3 client also uses shares them and gets the same address bias and slow-connection skipping (a host name with no measurements keeps the default selection). Requests that go through a proxy are not measured; a request to a host that matches `no_proxy` connects directly and is measured. The effect can be observed with the `AddressesLatencyReported` and `HTTPConnectionsSkippedAsSlow` profile events.)", 0) \
     DECLARE(UInt64, global_profiler_real_time_period_ns, 10000000000, R"(Period for real clock timer of global profiler (in nanoseconds). Set 0 value to turn off the real clock global profiler. Recommended value is at least 10000000 (100 times a second) for single queries or 1000000000 (once a second) for cluster-wide profiling.)", 0) \
     DECLARE(UInt64, global_profiler_cpu_time_period_ns, 10000000000, R"(Period for CPU clock timer of global profiler (in nanoseconds). Set 0 value to turn off the CPU clock global profiler. Recommended value is at least 10000000 (100 times a second) for single queries or 1000000000 (once a second) for cluster-wide profiling.)", 0) \
     DECLARE(Bool, enable_azure_sdk_logging, false, R"(Enables logging from Azure sdk)", 0) \
@@ -3710,6 +3720,8 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
              {std::to_string(HTTPConnectionPools::instance().getSocketBufferSizes(HTTPConnectionGroupType::HTTP).rcvbuf), ChangeableWithoutRestart::Yes}},
             {"http_connections_sndbuf",
              {std::to_string(HTTPConnectionPools::instance().getSocketBufferSizes(HTTPConnectionGroupType::HTTP).sndbuf), ChangeableWithoutRestart::Yes}},
+            {"http_latency_aware_host_selection",
+             {std::to_string(HostResolver::latencyAwareSelectionEnabled()), ChangeableWithoutRestart::Yes}},
     };
 
     if (context->areBackgroundExecutorsInitialized())

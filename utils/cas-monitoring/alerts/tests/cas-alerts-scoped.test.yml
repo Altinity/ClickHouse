@@ -1,0 +1,55 @@
+# Unit tests of cas-alerts-scoped.rules.yml. Run in this directory:
+#   promtool test rules cas-alerts-scoped.test.yml
+rule_files:
+  - cas-alerts-scoped.rules.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    # three pools on one Prometheus. Pool a has a leader and no good round until 13 min, pool b succeeds,
+    # pool c never succeeds. The rule scoped to pool a fires after 10 min and clears at the first success; pool c stays out.
+    input_series:
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{job="cas-pool-a",instance="a-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas{job="cas-pool-a",instance="a-1"}'
+        values: '_x52 1x27'
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{job="cas-pool-b",instance="b-1"}'
+        values: '1x80'
+      - series: 'ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas{job="cas-pool-b",instance="b-1"}'
+        values: '10x80'
+      - series: 'ClickHouseAsyncMetrics_CASGCIsLeader_cas{job="cas-pool-c",instance="c-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts:
+          - exp_labels: {severity: warning, endpoint: builtin}
+      - eval_time: 14m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts: []
+  - interval: 15s
+    # the same with the operator exporter's names, scoped by `chi`: without the selector pool c would fire
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{chi="pool-a",hostname="a-1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{chi="pool-a",hostname="a-1"}'
+        values: '_x52 1x27'
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{chi="pool-b",hostname="b-1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{chi="pool-b",hostname="b-1"}'
+        values: '10x80'
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{chi="pool-c",hostname="c-1"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts:
+          - exp_labels: {severity: warning, endpoint: operator, chi: pool-a}
+      - eval_time: 14m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts: []

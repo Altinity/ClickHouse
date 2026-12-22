@@ -5,6 +5,7 @@
 #include <Core/Settings.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/AntalyaProtocol.h>
+#include <DataTypes/DataTypesBinaryEncoding.h>
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <IO/WriteHelpers.h>
@@ -20,6 +21,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int UNKNOWN_PROTOCOL;
+    extern const int PROTOCOL_VERSION_MISMATCH;
     extern const int LOGICAL_ERROR;
 }
 namespace Setting
@@ -49,7 +51,12 @@ ClusterFunctionReadTaskResponse::ClusterFunctionReadTaskResponse(ObjectInfoPtr o
 
 #if USE_AVRO
     if (auto iceberg_object = std::dynamic_pointer_cast<IcebergDataObjectInfo>(object))
+    {
         iceberg_info = iceberg_object->info;
+        if (iceberg_object->name_mapping.has_value())
+            iceberg_name_mapping = *iceberg_object->name_mapping ? (*iceberg_object->name_mapping)->getJSON() : String{};
+        iceberg_name_mapping_required = iceberg_object->isReadWithNameMapping();
+    }
 #endif
 
     file_meta_info = object->relative_path_with_metadata.file_meta_info;
@@ -84,6 +91,10 @@ ObjectInfoPtr ClusterFunctionReadTaskResponse::getObjectInfo() const
 #if USE_AVRO
         auto iceberg_object = std::make_shared<IcebergDataObjectInfo>(RelativePathWithMetadata{path});
         iceberg_object->info = iceberg_info.value();
+        if (iceberg_name_mapping.has_value())
+            iceberg_object->name_mapping = iceberg_name_mapping->empty()
+                ? nullptr
+                : std::make_shared<const Iceberg::MetadataNameMapping>(*iceberg_name_mapping);
         object = iceberg_object;
 #else
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Iceberg support is disabled");
@@ -246,9 +257,34 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
         else
             writeVarUInt(0, out);
     }
+
+    if (worker_antalya_protocol_version >= DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_NAME_MAPPING)
+    {
+        writeVarUInt(iceberg_name_mapping.has_value(), out);
+        if (iceberg_name_mapping)
+            writeStringBinary(*iceberg_name_mapping, out);
+    }
+    else if (iceberg_name_mapping_required)
+    {
+        /// Fail closed: such a worker reads a Parquet file with the schema it was written with, not with the schema of the
+        /// query through the name mapping, so it would resolve the columns of a file without field ids differently. Any other
+        /// file it reads like the initiator, so the name mapping is not sent for it.
+        throw Exception(
+            ErrorCodes::PROTOCOL_VERSION_MISMATCH,
+            "Iceberg data file {} is read with a name mapping, which a worker of Antalya protocol version {} cannot get "
+            "(minimum version: {}). Upgrade every node of the cluster",
+            path,
+            worker_antalya_protocol_version,
+            DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_NAME_MAPPING);
+    }
 }
 
 void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antalya_protocol_version)
+{
+    deserialize(in, antalya_protocol_version, Context::getGlobalContextInstance());
+}
+
+void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antalya_protocol_version, const ContextPtr & context)
 {
     size_t protocol_version = 0;
     readVarUInt(protocol_version, in);
@@ -266,8 +302,8 @@ void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antaly
     if (protocol_version >= DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_DATA_LAKE_METADATA)
     {
         DeserializedSetsRegistry registry;
-        /// Trusted intra-cluster metadata: decode types without the input complexity limit.
-        auto transform = std::make_shared<ActionsDAG>(ActionsDAG::deserialize(in, registry, Context::getGlobalContextInstance(), 0));
+        auto transform = std::make_shared<ActionsDAG>(
+            ActionsDAG::deserialize(in, registry, context, getBinaryTypeDecodingComplexityLimit(context)));
 
         if (!path.empty() && schemaTransformCarriesColumns(*transform))
         {
@@ -327,6 +363,22 @@ void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antaly
             readVarUInt(value, in);
             retry_after_us = value;
         }
+    }
+
+    if (antalya_protocol_version >= DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_NAME_MAPPING)
+    {
+        UInt64 has_iceberg_name_mapping = 0;
+        readVarUInt(has_iceberg_name_mapping, in);
+        if (has_iceberg_name_mapping)
+        {
+            iceberg_name_mapping.emplace();
+            readStringBinary(*iceberg_name_mapping, in);
+        }
+    }
+    else if (iceberg_info.has_value())
+    {
+        /// An initiator of an older version does not read Parquet files by a name mapping.
+        iceberg_name_mapping.emplace();
     }
 }
 

@@ -319,6 +319,29 @@ std::optional<ManifestId> Layout::parseManifestKey(std::string_view key) const
     return parsed;
 }
 
+std::optional<uint64_t> Layout::generationOfGcGenKey(std::string_view key) const
+{
+    const String base = prefix + "/gc/gen/";
+    if (!key.starts_with(base))
+        return std::nullopt;
+    key.remove_prefix(base.size());
+    const size_t sep = key.find('/');
+    if (sep == std::string_view::npos)
+        return std::nullopt;
+    return parseCanonicalU64(key.substr(0, sep));
+}
+
+std::optional<uint64_t> Layout::foldSealAttemptOf(std::string_view key, uint64_t generation) const
+{
+    const String base = gcGenPrefix(generation) + "attempt/";
+    static constexpr std::string_view seal_suffix = "/fold_seal";
+    if (!key.starts_with(base) || !key.ends_with(seal_suffix) || key.size() < base.size() + seal_suffix.size())
+        return std::nullopt;
+    key.remove_prefix(base.size());
+    key.remove_suffix(seal_suffix.size());
+    return parseCanonicalU64(key);
+}
+
 std::optional<ParsedBlobTargetRunKey> Layout::parseBlobTargetRunKey(std::string_view key) const
 {
     const String base = prefix + "/gc/gen/";

@@ -105,18 +105,6 @@ FormatSettings getFormatSettings(const ContextPtr & context)
     return getFormatSettings(context, settings);
 }
 
-void setTableAllowAggregateFunctionStates(
-    FormatSettings & table_format_settings, const SettingsChanges * table_settings, const ContextPtr & global_context)
-{
-    bool table_allow = global_context->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats];
-    if (table_settings)
-    {
-        if (const auto * value = table_settings->tryGet("allow_aggregate_function_states_in_open_formats"))
-            table_allow = SettingFieldBool(*value).value;
-    }
-    table_format_settings.parquet.allow_aggregate_function_states = table_allow;
-}
-
 FormatSettings getFormatSettings(const ContextPtr & context, const Settings & settings)
 {
     FormatSettings format_settings;
@@ -244,6 +232,9 @@ FormatSettings getFormatSettings(const ContextPtr & context, const Settings & se
     format_settings.parquet.page_filter_push_down = settings[Setting::input_format_parquet_page_filter_push_down];
     format_settings.parquet.spatial_filter_push_down = settings[Setting::input_format_parquet_spatial_filter_push_down];
     format_settings.parquet.use_offset_index = settings[Setting::input_format_parquet_use_offset_index];
+    format_settings.parquet.prefetch_bandwidth_hide_seconds = settings[Setting::input_format_parquet_prefetch_bandwidth_hide_seconds];
+    format_settings.parquet.read_alignment_bytes = settings[Setting::input_format_parquet_read_alignment_bytes];
+    format_settings.parquet.read_alignment_min_bytes = settings[Setting::input_format_parquet_read_alignment_min_bytes];
 
     format_settings.parquet.enable_json_parsing = settings[Setting::input_format_parquet_enable_json_parsing];
     format_settings.parquet.memory_low_watermark = settings[Setting::input_format_parquet_memory_low_watermark];

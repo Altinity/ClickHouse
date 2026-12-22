@@ -3,7 +3,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 #include <fmt/format.h>
 #include <algorithm>
@@ -15,11 +14,6 @@ namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
 }
-}
-
-namespace ProfileEvents
-{
-    extern const Event CASGCStalledCreatingCancelled;
 }
 
 namespace DB::Cas
@@ -75,7 +69,6 @@ std::optional<CatalogResolution> CatalogLifecycleReconciler::cancelStalledCreati
     if (cancelled)
     {
         ++cancelled_creating;
-        ProfileEvents::increment(ProfileEvents::CASGCStalledCreatingCancelled);
         retired_lives.push_back(NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation));
         LOG_INFO(getLogger("CatalogLifecycleReconciler"),
             "CAS GC catalog drain: cancelled the `Creating` row of namespace '{}': its creator '{}' at writer epoch {} "

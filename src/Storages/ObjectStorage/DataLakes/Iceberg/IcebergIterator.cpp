@@ -195,6 +195,10 @@ IcebergIterator::IcebergIterator(
 {
     chassert(local_context);
 
+    if (data_snapshot && data_snapshot->name_mapping && data_snapshot->name_mapping_schema_id == table_schema_id)
+        name_mapping_statistics_filter = std::make_shared<const Iceberg::NameMappingStatisticsFilter>(
+            *persistent_components.schema_processor, table_schema_id, data_snapshot->name_mapping);
+
     /// Every manifest entry is logged when the trace is requested, so the manifests cannot be skipped then.
     const bool per_entry_trace_requested
         = getIcebergMetadataLogLevel(local_context) >= DB::IcebergMetadataLogLevel::ManifestFileEntry;
@@ -283,6 +287,7 @@ void IcebergIterator::ensureDeletesReady()
             std::sort(equality_deletes_files.begin(), equality_deletes_files.end());
             std::sort(deletion_vector_files.begin(), deletion_vector_files.end());
             std::sort(parquet_position_deletes_files.begin(), parquet_position_deletes_files.end());
+            parquet_position_deletes_by_data_file = Iceberg::groupPositionDeletesByDataFile(parquet_position_deletes_files);
             deletes_ready = true;
             delete_manifest_parsed.notify_all();
             break;
@@ -376,7 +381,8 @@ Iceberg::ManifestIteratorPtr IcebergIterator::createManifestIterator(
         manifest_list_entry.first_row_id,
         local_context,
         manifest_filter_dag,
-        table_state_snapshot->schema_id);
+        table_state_snapshot->schema_id,
+        name_mapping_statistics_filter);
 }
 
 Iceberg::ProcessedManifestFileEntryPtr IcebergIterator::nextDataFileEntry()
@@ -483,6 +489,12 @@ ObjectInfoPtr IcebergIterator::next(size_t)
             resolved_key);
 
         object_info->info.requires_external_storage = (storage_to_use != object_storage);
+        /// A data file is listed only from a snapshot.
+        chassert(data_snapshot);
+        /// A read of an older schema (time travel) resolves the columns of a file without field ids by their names in the
+        /// schema the file was written with, then evolves them by field ids like any other file.
+        object_info->name_mapping
+            = data_snapshot->name_mapping_schema_id == table_schema_id ? data_snapshot->name_mapping : nullptr;
 
         const auto & data_file_path = object_info->info.data_object_file_path_key;
         bool has_deletion_vector = false;
@@ -548,41 +560,61 @@ ObjectInfoPtr IcebergIterator::next(size_t)
 
         if (!has_deletion_vector)
         {
-            for (const auto & position_delete :
-                 defineDeletesSpan(manifest_file_entry, parquet_position_deletes_files, /* is_equality_delete */ false, logger))
+            const size_t suitable_position_deletes
+                = defineDeletesSpan(manifest_file_entry, parquet_position_deletes_files, /* is_equality_delete */ false, logger).size();
+            size_t applied_position_deletes = 0;
+            auto apply_position_delete = [&](const Iceberg::ProcessedManifestFileEntryPtr & position_delete)
             {
                 const auto & lower = position_delete->parsed_entry->lower_reference_data_file_path;
                 const auto & upper = position_delete->parsed_entry->upper_reference_data_file_path;
-                bool can_contain_data_file_deletes
-                    = (!lower.has_value() || *lower <= data_file_path)
-                    && (!upper.has_value() || *upper >= data_file_path);
-                /// Skip position deletes that do not match the data file path.
-                if (!can_contain_data_file_deletes)
+                LOG_TEST(
+                    logger,
+                    "Processing position delete file `{}` for data file `{}` with reference data file bounds: "
+                    "(lower bound: `{}`, upper bound: `{}`)",
+                    position_delete->parsed_entry->file_path_key,
+                    data_file_path,
+                    lower.has_value() ? lower->serialize() : "[no lower bound]",
+                    upper.has_value() ? upper->serialize() : "[no upper bound]");
+                object_info->addPositionDeleteObject(position_delete, position_delete->parsed_entry->file_path_key.serialize());
+                ++applied_position_deletes;
+            };
+            if (suitable_position_deletes != 0)
+            {
+                /// Both bounds are this data file path, so no bounds check is needed.
+                if (auto it = parquet_position_deletes_by_data_file.single_data_file.find(data_file_path);
+                    it != parquet_position_deletes_by_data_file.single_data_file.end())
                 {
-                    ProfileEvents::increment(ProfileEvents::IcebergMinMaxPrunedDeleteFiles);
-                    LOG_TEST(
-                        logger,
-                        "Skipping position delete file `{}` for data file `{}` because position delete has out of bounds reference data file "
-                        "bounds: "
-                        "(lower bound: `{}`, upper bound: `{}`)",
-                        position_delete->parsed_entry->file_path_key,
-                        data_file_path,
-                        lower.has_value() ? lower->serialize() : "[no lower bound]",
-                        upper.has_value() ? upper->serialize() : "[no upper bound]");
+                    for (const auto & position_delete :
+                         defineDeletesSpan(manifest_file_entry, it->second, /* is_equality_delete */ false, logger))
+                        apply_position_delete(position_delete);
                 }
-                else
+                for (const auto & position_delete :
+                     defineDeletesSpan(manifest_file_entry, parquet_position_deletes_by_data_file.other, /* is_equality_delete */ false, logger))
                 {
-                    ProfileEvents::increment(ProfileEvents::IcebergMinMaxNonPrunedDeleteFiles);
-                    LOG_TEST(
-                        logger,
-                        "Processing position delete file `{}` for data file `{}` with reference data file bounds: "
-                        "(lower bound: `{}`, upper bound: `{}`)",
-                        position_delete->parsed_entry->file_path_key,
-                        data_file_path,
-                        lower.has_value() ? lower->serialize() : "[no lower bound]",
-                        upper.has_value() ? upper->serialize() : "[no upper bound]");
-                    object_info->addPositionDeleteObject(position_delete, position_delete->parsed_entry->file_path_key.serialize());
+                    const auto & lower = position_delete->parsed_entry->lower_reference_data_file_path;
+                    const auto & upper = position_delete->parsed_entry->upper_reference_data_file_path;
+                    bool can_contain_data_file_deletes
+                        = (!lower.has_value() || *lower <= data_file_path)
+                        && (!upper.has_value() || *upper >= data_file_path);
+                    /// Skip position deletes that do not match the data file path.
+                    if (!can_contain_data_file_deletes)
+                    {
+                        LOG_TEST(
+                            logger,
+                            "Skipping position delete file `{}` for data file `{}` because position delete has out of bounds reference data file "
+                            "bounds: "
+                            "(lower bound: `{}`, upper bound: `{}`)",
+                            position_delete->parsed_entry->file_path_key,
+                            data_file_path,
+                            lower.has_value() ? lower->serialize() : "[no lower bound]",
+                            upper.has_value() ? upper->serialize() : "[no upper bound]");
+                        continue;
+                    }
+                    apply_position_delete(position_delete);
                 }
+                /// Includes the delete files of other data files, which the lookup never visits.
+                ProfileEvents::increment(ProfileEvents::IcebergMinMaxPrunedDeleteFiles, suitable_position_deletes - applied_position_deletes);
+                ProfileEvents::increment(ProfileEvents::IcebergMinMaxNonPrunedDeleteFiles, applied_position_deletes);
             }
         }
 
@@ -611,13 +643,22 @@ ObjectInfoPtr IcebergIterator::next(size_t)
                 object_info->info.data_object_file_path_key);
         }
 
-        object_info->relative_path_with_metadata.setFileMetaInfo(std::make_shared<DataFileMetaInfo>(
-                                    *persistent_components.schema_processor,
-                                    table_schema_id, /// current schema id to use current column names
-                                    manifest_file_entry->resolved_schema_id, /// file's schema id to interpret value_bounds bytes
-                                    manifest_file_entry->parsed_entry->columns_infos,
-                                    manifest_file_entry->parsed_entry->value_bounds,
-                                    data_file_path.serialize()));
+        /// A Parquet file of a table with a name mapping is read with the current schema (`IcebergMetadata::getReadSchemaId`).
+        /// Its statistics are keyed by the field ids of the schema it was written with. When the name mapping gives a name
+        /// of that schema to another field (a column dropped and added again), they do not tell which columns of the current
+        /// schema a file without field ids has, so the read optimization must not take a column without statistics for
+        /// absent and read it as NULL.
+        const bool statistics_describe_current_columns = manifest_file_entry->resolved_schema_id == table_schema_id
+            || Poco::toLower(manifest_file_entry->parsed_entry->file_format) != "parquet" || !name_mapping_statistics_filter
+            || name_mapping_statistics_filter->getUnreliableFields(manifest_file_entry->resolved_schema_id)->empty();
+        if (statistics_describe_current_columns)
+            object_info->relative_path_with_metadata.setFileMetaInfo(std::make_shared<DataFileMetaInfo>(
+                                        *persistent_components.schema_processor,
+                                        table_schema_id, /// current schema id to use current column names
+                                        manifest_file_entry->resolved_schema_id, /// file's schema id to interpret value_bounds bytes
+                                        manifest_file_entry->parsed_entry->columns_infos,
+                                        manifest_file_entry->parsed_entry->value_bounds,
+                                        data_file_path.serialize()));
 
         /// Only distributed tasks need compatibility checks, which parse every delete-file URI.
         if (tasks_go_to_other_replicas && !object_info->info.requires_external_storage)

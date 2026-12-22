@@ -1,13 +1,10 @@
 #pragma once
 
+#include <Formats/FormatFilterInfo.h>
 #include <Processors/Formats/Impl/Parquet/Reader.h>
-
-namespace DB
-{
-
-class ColumnMapper;
-
-}
+#include <Common/VectorWithMemoryTracking.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 
 namespace DB::Parquet
 {
@@ -93,7 +90,22 @@ private:
         DataTypePtr type_hint;
         bool requested = false;
 
+        /// Name mapping (Iceberg `schema.name-mapping.default`) node of this element, or of the closest
+        /// enclosing element that has one. It is used to find the field id of the children that have none
+        /// in the file. Null if there's no name mapping or the element is not in it.
+        const NameMappingNode * name_mapping = nullptr;
+        /// Names in the file of this element and its siblings, when the element is resolved through the name mapping.
+        /// Null otherwise.
+        const std::unordered_set<String> * sibling_names = nullptr;
+
         /// These are assigned by the callee.
+        /// The field of the Iceberg schema that the element is: its field id in the file, or the field id that the name
+        /// mapping gives, or the field of the schema with its name when the name mapping does not list it. Unset if the
+        /// element is not a field of the schema.
+        std::optional<Int64> iceberg_field_id;
+        /// Whether it is unknown which field of the schema the element is: the file has no field ids and the table has no
+        /// name mapping.
+        bool iceberg_field_unknown = false;
         const parq::SchemaElement * element = nullptr;
         std::optional<size_t> output_idx; // index in output_columns
 
@@ -131,6 +143,9 @@ private:
             res.type_hint = std::move(type_hint_);
             res.element = nullptr;
             res.output_idx.reset();
+            res.sibling_names = nullptr;
+            res.iceberg_field_id.reset();
+            res.iceberg_field_unknown = false;
             return res;
         }
     };
@@ -160,8 +175,32 @@ private:
     /// For nested tuple elements, returns just the element name like `x`, not the whole path like `t.x`.
     /// For top-level columns (when current_path is empty), returns the full mapped name to support
     /// column names with dots (e.g. `integer.col` in Iceberg).
+    /// `mapping_node` is the name mapping node of the parent element (the root of the name mapping
+    /// for top-level columns); on return it's the node of `element`. A file may have no field ids,
+    /// like the files registered by Iceberg `add_files`, then the name mapping gives the field id by name.
     std::string_view useColumnMapperIfNeeded(
-        const parq::SchemaElement & element, const String & current_path, bool & out_not_in_schema) const;
+        const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
+        const std::unordered_set<String> * sibling_names, bool & out_not_in_schema,
+        std::optional<Int64> & out_field_id, bool & out_field_unknown) const;
+
+    /// Adds the field of the Iceberg schema that a column or a struct member of the file is to `field_ids`.
+    static void addIcebergFieldId(const TraversalNode & node, std::optional<UnorderedSetWithMemoryTracking<Int64>> & field_ids);
+
+    /// Names of the `num_children` elements of the schema that start at `first_child_idx`, if the columns of the file
+    /// can be resolved through a name mapping; empty otherwise.
+    std::unordered_set<String> getChildNamesForNameMapping(size_t first_child_idx, size_t num_children) const;
+
+    /// Whether the file proves the field at `path` of the ColumnMapper absent: all fields at its level of the file schema
+    /// have field ids and none of them is its id.
+    [[nodiscard]] bool isAbsentFromFile(const String & path) const;
+    /// The `initial-default` of the column or subcolumn `path` of the field `field` of the ColumnMapper as a value of `type`,
+    /// if the field is absent.
+    [[nodiscard]] std::optional<Field> getAbsentFieldDefault(const String & field, const String & path, const DataTypePtr & type) const;
+
+    /// The field ids of the top-level fields of the file, and of the fields of each of its structs by the path of the
+    /// struct; nullopt if one of them has no field id.
+    std::optional<UnorderedSetWithMemoryTracking<Int64>> top_level_field_ids;
+    UnorderedMapWithMemoryTracking<String, std::optional<UnorderedSetWithMemoryTracking<Int64>>> struct_field_ids;
 };
 
 }

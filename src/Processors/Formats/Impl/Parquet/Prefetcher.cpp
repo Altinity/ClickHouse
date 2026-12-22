@@ -8,7 +8,9 @@
 #include <IO/WriteBufferFromVector.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/logger_useful.h>
 
+#include <optional>
 #include <shared_mutex>
 
 namespace DB::ErrorCodes
@@ -24,6 +26,10 @@ namespace ProfileEvents
     extern const Event ParquetPrefetcherReadSeekAndRead;
     extern const Event ParquetPrefetcherReadEntireFile;
     extern const Event ParquetPrefetcherFillRatioLimitedTasks;
+    extern const Event ParquetPrefetcherPartAlignedTasks;
+    extern const Event ParquetPrefetcherAlignmentSkippedSmall;
+    extern const Event ParquetPrefetcherAlignmentWalkLimited;
+    extern const Event ParquetPrefetcherServedFromRetainedTail;
 }
 
 namespace DB::Parquet
@@ -35,9 +41,23 @@ void Prefetcher::init(ReadBuffer * reader_, const ReadOptions & options, FormatP
     bytes_per_read_task = options.bytes_per_read_task;
     /// Range-checked in ReadManager::init, before any read is scheduled.
     read_min_fill_ratio = options.format.parquet.read_min_fill_ratio;
+    read_alignment_stride = options.format.parquet.read_alignment_bytes;
+    read_alignment_min_bytes = options.format.parquet.read_alignment_min_bytes;
     parser_shared_resources = parser_shared_resources_;
     determineReadModeAndFileSize(reader_, options);
     range_sets.resize(1);
+    read_start_time = std::chrono::steady_clock::now();
+}
+
+double Prefetcher::averageThroughputBytesPerSec() const
+{
+    double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - read_start_time).count();
+    size_t bytes = total_bytes_read.load(std::memory_order_relaxed);
+    /// Too little read / too little time elapsed to estimate: report "unknown". The caller then bounds
+    /// the prefetch by `bootstrap_prefetch_bytes` instead of by the throughput.
+    if (seconds < throughput_estimate_min_seconds || bytes < throughput_estimate_min_bytes)
+        return 0;
+    return static_cast<double>(bytes) / seconds;
 }
 
 void Prefetcher::shutdownTasks()
@@ -161,6 +181,35 @@ void Prefetcher::readSync(char * to, size_t n, size_t offset)
     }
     if (nread != n)
         throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected eof: offset {}, length {}, bytes read {}, expected file size {}", offset, n, nread, file_size);
+}
+
+void Prefetcher::retainTail(PaddedPODArray<char> && data, size_t length, size_t file_offset)
+{
+    chassert(!ranges_finalized.load(std::memory_order_relaxed));
+
+    /// With the whole file in memory there is nothing to save.
+    if (read_mode == ReadMode::EntireFileIsInMemory || length == 0)
+        return;
+
+    /// The footer of the same file can be read more than once: `ReadManager::init` reads it again if the
+    /// metadata that it was given has an empty schema (such a file is rejected later, when the schema is
+    /// converted). The bytes at the same offsets of the same file are the same, so keep the first chunk.
+    if (retained_tail_end > retained_tail_start)
+        return;
+    if (file_offset > file_size || length > file_size - file_offset)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Retained tail out of bounds: offset {}, length {}, file size {}", file_offset, length, file_size);
+
+    if (length > data.size())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Retained tail is longer than the buffer: length {}, buffer size {}", length, data.size());
+    if (length > max_retained_tail_size)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Retained tail is longer than the maximum: length {}, maximum {}", length, max_retained_tail_size);
+
+    /// Keep only the requested part, and give the memory of the rest back before keeping the buffer.
+    data.resize(length);
+    data.shrink_to_fit();
+    retained_tail = std::move(data);
+    retained_tail_start = file_offset;
+    retained_tail_end = file_offset + length;
 }
 
 PrefetchHandle Prefetcher::registerRange(size_t offset, size_t length, bool likely_to_be_used, uint8_t coalesce_group)
@@ -359,6 +408,185 @@ std::vector<PrefetchHandle> Prefetcher::splitRange(
     return out_handles;
 }
 
+/// A zero-length range has no extent to carry a crossing, so for the read alignment it takes one byte:
+/// otherwise an empty range at a multiple of the stride would hide the boundary from both of the pairs
+/// it belongs to, and the ranges on its sides would be joined across the boundary.
+static size_t extentEnd(size_t start, size_t end)
+{
+    return std::max(end, start + 1);
+}
+
+/// The joint span [earlier_start, joint_end) of a pair crosses a multiple of the stride iff its first and last
+/// bytes are in different windows of the grid. This includes the case when one of the ranges crosses the multiple
+/// on its own. Returns the last multiple of the stride inside the joint span (it is after the start of the joint span), or
+/// nullopt if the span does not cross any.
+static std::optional<size_t> lastCrossedBoundary(
+    size_t stride, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end)
+{
+    /// The later range can start before the earlier one, when the earlier one is a split subrange that starts after
+    /// the neighbour (see AlignmentInitialRange), so the joint span starts at the smaller of the two starts.
+    const size_t joint_start = std::min(earlier_start, later_start);
+    const size_t joint_end = std::max(extentEnd(earlier_start, earlier_end), extentEnd(later_start, later_end));
+    const size_t last_window = (joint_end - 1) / stride;
+    if (joint_start / stride == last_window)
+        return std::nullopt;
+    return last_window * stride;
+}
+
+bool Prefetcher::shouldCutForAlignment(
+    const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end,
+    size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const
+{
+    chassert(read_alignment_stride > 0);
+
+    const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier_start, earlier_end, later_start, later_end);
+    if (!crossed_boundary)
+        return false;
+
+    if (read_alignment_min_bytes == 0)
+        return true;
+
+    /// When the later range starts before the earlier one, the earlier one is a split subrange that starts after the
+    /// neighbour. The piece below is measured from the earlier range, and the neighbour is not in it, so the guard
+    /// cannot measure the part before the boundary here. The read is kept merged: the guard skips the cut, as it does
+    /// when the part is small, so a cut never leaves a fragment below the minimum.
+    if (later_start < earlier_start)
+        return false;
+
+    /// Cutting leaves the piece of neighbouring ranges that ends with the earlier range as a separate read.
+    /// The part of the piece that the guard measures is the part inside one window of the grid, up to the
+    /// boundary or up to the end of the earlier range, whichever comes first: the later range, which may
+    /// span many windows, is not left in the piece, so the bytes after the earlier range do not count. (The
+    /// piece can end after the earlier range if some range before it overlaps it. This is not counted,
+    /// which makes the guard skip the cut more often, never less.) Among the boundaries inside the joint span
+    /// the last one leaves the largest part, because the part does not decrease in the boundary.
+    const size_t last_boundary = *crossed_boundary;
+    const size_t part_end = std::min(last_boundary, earlier_end);
+
+    /// The piece may be longer than the earlier range, so measure it from its start: the part is at least
+    /// read_alignment_min_bytes iff the piece starts at or before part_end - read_alignment_min_bytes.
+    bool small = true;
+    if (read_alignment_min_bytes <= read_alignment_stride)
+    {
+        const size_t lower_bound = part_end >= read_alignment_min_bytes ? part_end - read_alignment_min_bytes : 0;
+        const size_t piece_start = alignmentPieceStart(ranges, initial, earlier_idx, earlier_start, earlier_end, lower_bound, decisions, budget);
+        if (budget.exhausted)
+            return false;
+        small = std::min(read_alignment_stride, part_end - piece_start) < read_alignment_min_bytes;
+    }
+    if (small)
+    {
+        if (skipped_small)
+            *skipped_small = true;
+        return false;
+    }
+    return true;
+}
+
+size_t Prefetcher::alignmentPieceStart(
+    const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound,
+    AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const
+{
+    /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
+    /// task with the range `start`, with the same checks in the same order: stop at a range that does not want to be
+    /// read incidentally, at a gap of min_bytes_for_seek, and at the size limit of a task, also when the range is
+    /// cancelled; skip a cancelled range that passes these; stop at a range that already has a task, and at a pair
+    /// that is cut. The scan also stops at the limit on the size of a task, measured from the range that
+    /// starts the task: it does not take a range that starts at or before that range minus bytes_per_read_task.
+    /// The walk applies the same limit measured from `start`. A scan that starts the task at a range before `start`
+    /// takes at least the ranges that the walk takes, so the piece found here is never longer than the part that
+    /// the cut leaves, whichever range starts the task.
+    ///
+    /// Whether the pair on the way is cut is decided by the recursion into shouldCutForAlignment. Its result
+    /// depends only on the pair, so it is remembered in `decisions` for the whole scan: otherwise ranges that
+    /// overlap (a malformed file) make the recursion exponential in their number.
+    ///
+    /// The steps of the walk and the depth of the nested decisions are limited by `budget`. When a limit is reached,
+    /// the walk returns with `budget.exhausted` set, and the callers return without a decision.
+    ///
+    size_t piece_start = start;
+    size_t later_start = start;
+    size_t later_end = end;
+    size_t later_idx = idx;
+    while (piece_start > lower_bound)
+    {
+        size_t earlier_idx = later_idx;
+        RequestState::State s;
+        size_t earlier_start = 0;
+        size_t earlier_end = 0;
+        do
+        {
+            if (earlier_idx == 0)
+                return piece_start;
+            --earlier_idx;
+            if (budget.steps_left == 0)
+            {
+                budget.exhausted = true;
+                return piece_start;
+            }
+            --budget.steps_left;
+
+            /// The initial range is read with its subrange, see AlignmentInitialRange.
+            const RangeState & earlier = ranges[earlier_idx];
+            const bool is_initial = earlier_idx == initial.idx;
+            earlier_start = is_initial ? initial.start : earlier.start;
+            earlier_end = is_initial ? initial.end : earlier.end;
+
+            /// The scans check these barriers before they look at the state of a range, so a cancelled range stops them
+            /// as well when it does not allow incidental reads or is too far. The walk checks them in the same order: if it
+            /// skipped a cancelled range first, it would go past a range that the scan stops at, and count bytes that the
+            /// task does not read.
+            if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
+                || earlier_end + min_bytes_for_seek <= piece_start
+                || earlier_start + bytes_per_read_task <= start)
+                return piece_start;
+
+            s = earlier.request->state.load(std::memory_order_relaxed);
+        } while (s == RequestState::State::Cancelled);
+        if (s != RequestState::State::HasRange)
+            return piece_start;
+
+        /// The scans never include such a range into the task of another range, and a range that starts a task
+        /// always allows it (see startPrefetch), so a task never continues over it. Counting it into the piece
+        /// would make the piece longer than the task that is left before the boundary, and the guard would let
+        /// a cut leave a part smaller than read_alignment_min_bytes.
+
+        const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier_start, earlier_end, later_start, later_end);
+
+        bool cut = false;
+        if (crossed_boundary)
+        {
+            const AlignmentDecisionKey key{earlier_idx, later_start, later_end};
+            auto it = decisions.find(key);
+            if (it == decisions.end())
+            {
+                if (budget.depth == AlignmentWalkBudget::max_depth)
+                {
+                    budget.exhausted = true;
+                    return piece_start;
+                }
+                ++budget.depth;
+                cut = shouldCutForAlignment(
+                    ranges, initial, earlier_idx, earlier_start, earlier_end, later_start, later_end, /*skipped_small=*/ nullptr, decisions, budget);
+                --budget.depth;
+                if (budget.exhausted)
+                    return piece_start;
+                decisions.emplace(key, cut);
+            }
+            else
+                cut = it->second;
+        }
+        if (cut)
+            return piece_start;
+
+        piece_start = std::min(piece_start, earlier_start);
+        later_idx = earlier_idx;
+        later_start = earlier_start;
+        later_end = earlier_end;
+    }
+    return piece_start;
+}
+
 void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock)
 {
     chassert(lock.owns_lock());
@@ -385,12 +613,105 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         end_offset = ranges[range_idx].end;
     }
 
+    /// A range that lies fully inside the retained tail (e.g. a Column Index or an Offset Index) needs no read:
+    /// attach it to a task that is Done from the start and refers to the retained bytes. It is not coalesced
+    /// with other ranges, that would only make them read the bytes that we already have.
+    if (retained_tail_end > retained_tail_start && start_offset >= retained_tail_start && end_offset <= retained_tail_end)
+    {
+        Task & task = tasks.emplace_back();
+        task.offset = start_offset;
+        task.length = end_offset - start_offset;
+        task.refcount.store(1);
+        task.state.store(Task::State::Done);
+        /// `retained_tail` outlives all handles, so the region needs no keep-alive `handle`.
+        task.cached_region = Task::CachedReadRegion{
+            .handle = {},
+            .data = retained_tail.data() + (start_offset - retained_tail_start),
+            .size = end_offset - start_offset,
+            .file_offset = start_offset};
+
+        initial_req->task = &task;
+        initial_req->task_offset = 0;
+        RequestState::State s = RequestState::State::HasRange;
+        bool changed = initial_req->state.compare_exchange_strong(s, RequestState::State::HasTask);
+        chassert(changed); /// the state was checked above under `mutex`, and the handle is alive
+        if (!changed)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected state of a range with a retained task: {}", static_cast<int>(s));
+
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherServedFromRetainedTail);
+        return;
+    }
+
     /// Try to extend the task's range in both directions to cover more request ranges, as long
     /// as gaps between them are shorter than min_bytes_for_seek.
 
     size_t start_idx = range_idx;
     size_t end_idx = range_idx + 1;
     size_t total_length_of_covered_ranges = end_offset - start_offset;
+
+    /// EXPERIMENTAL read alignment: when coalescing, don't make a task cross a multiple of a fixed grid
+    /// (read_alignment_stride). With the stride set to the writer's multipart part size, no read straddles
+    /// two parts (an AWS best practice for multipart-uploaded objects). This only limits *coalescing*
+    /// across a boundary; a single requested range that crosses a boundary is left as is (it would require
+    /// splitting).
+    ///
+    /// The decision is made for each pair of neighbouring ranges (in the order of their start offsets)
+    /// that would be joined in the task. It depends on the pair and on the ranges before it, but not on which
+    /// range starts the task, so the scan going left and the scan going right cut at the same places. The
+    /// other limits of a task still depend on the range that starts it (the gap of min_bytes_for_seek, the
+    /// size of bytes_per_read_task, allow_incidental_read), so the tasks can differ with the order in which
+    /// the ranges are requested, with or without the alignment.
+    ///
+    /// The pair is cut when a multiple of the stride lies strictly inside the pair's joint span, including
+    /// when one of the ranges crosses it on its own: the ranges of a file are usually contiguous, so then
+    /// every multiple of the stride lies inside some range, and a rule that looks only at boundaries
+    /// between the ranges would never cut.
+    ///
+    /// Anti-fragmentation: cutting leaves the piece of neighbouring ranges that ends with the earlier range
+    /// as a separate read. If the part of that piece before the last boundary inside the joint span (and before
+    /// the end of the earlier range) is smaller than read_alignment_min_bytes, don't cut, allow the straddle
+    /// instead. See shouldCutForAlignment.
+    const bool alignment_active = read_alignment_stride > 0;
+    bool part_boundary_constrained = false;
+    bool skipped_small = false;
+    AlignmentDecisions alignment_decisions;
+    /// Shared by the decisions of this pick, see AlignmentWalkBudget.
+    AlignmentWalkBudget alignment_budget(ranges.size());
+    bool walk_limited = false;
+    /// Taken before the scans change start_offset and end_offset.
+    const AlignmentInitialRange alignment_initial{range_idx, start_offset, end_offset};
+
+    auto shouldCutBetween = [&](size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end)
+    {
+        if (!alignment_active)
+            return false;
+        /// Once the budget is exhausted, the pick does not cut any more, as when the guard holds.
+        if (alignment_budget.exhausted)
+        {
+            walk_limited = true;
+            return false;
+        }
+        const bool cut = shouldCutForAlignment(
+            ranges, alignment_initial, earlier_idx, earlier_start, earlier_end, later_start, later_end,
+            &skipped_small, alignment_decisions, alignment_budget);
+        if (alignment_budget.exhausted)
+        {
+            walk_limited = true;
+            return false;
+        }
+        if (!cut)
+            return false;
+        part_boundary_constrained = true;
+        return true;
+    };
+
+    /// The range at the edge of the task on each side, for shouldCutBetween. They are the initial range, and
+    /// later the ranges included by the scans. In the splitting mode the initial range is only the subrange.
+    size_t left_edge_start = start_offset;
+    size_t left_edge_end = end_offset;
+    size_t right_edge_idx = range_idx;
+    size_t right_edge_start = start_offset;
+    size_t right_edge_end = end_offset;
 
     /// A dictionary-filter fallback body (coalesce group 0) starts at the same offset as its header
     /// (coalesce group 1), and sorts before it because it is longer. The body is never attached to a task
@@ -445,6 +766,12 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             /// Limit the filler in the task, see `fillRatioWouldBreak`.
             if (fillRatioWouldBreak(total_length_of_covered_ranges, start_offset, end_offset, r))
                 break;
+            /// The alignment is checked only for a range that would actually be included: a cancelled
+            /// range, or one that already has a task, must not stop the scan or count as a cut.
+            if (shouldCutBetween(idx - 1, r.start, r.end, left_edge_start, left_edge_end))
+                break;
+            left_edge_start = r.start;
+            left_edge_end = r.end;
 
             /// Include this range in the task.
             start_idx = idx - 1;
@@ -472,7 +799,7 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     initial_offset = end_offset;
     for (size_t idx = range_idx + 1; idx < ranges.size(); ++idx)
     {
-        const RangeState & r = ranges[end_idx];
+        const RangeState & r = ranges[idx];
         const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
         const size_t gap_limit = (same_group && coalesce_group_across_gaps) ? coalesce_group_span_limit : min_bytes_for_seek;
         const size_t span_limit = same_group ? coalesce_group_span_limit : bytes_per_read_task;
@@ -496,6 +823,11 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         {
             if (fillRatioWouldBreak(total_length_of_covered_ranges, start_offset, end_offset, r))
                 break;
+            if (shouldCutBetween(right_edge_idx, right_edge_start, right_edge_end, r.start, r.end))
+                break;
+            right_edge_idx = idx;
+            right_edge_start = r.start;
+            right_edge_end = r.end;
 
             end_idx = idx + 1;
             total_length_of_covered_ranges += r.length();
@@ -508,7 +840,15 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             chassert(s == RequestState::State::HasTask);
             break;
         }
+        /// A cancelled range is skipped, as in the scan to the left, and the scan goes on past it.
     }
+
+    if (part_boundary_constrained)
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherPartAlignedTasks);
+    if (skipped_small)
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentSkippedSmall);
+    if (walk_limited)
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentWalkLimited);
 
     /// Create task.
     Task & task = tasks.emplace_back();
@@ -537,6 +877,9 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     decreaseTaskRefcount(&task, initial_refcount - actual_refcount, nullptr);
 
     lock.unlock();
+
+    LOG_TEST(log, "Read task: offset={} length={} ranges={} alignment_bytes={}",
+        task.offset, task.length, actual_refcount, read_alignment_stride);
 
     scheduleTask(&task);
 }
@@ -683,6 +1026,7 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task)
             task->buf.resize(task->length);
             readSync(task->buf.data(), task->length, task->offset);
         }
+        total_bytes_read.fetch_add(task->length, std::memory_order_relaxed);
     }
     catch (...)
     {

@@ -1616,6 +1616,18 @@ Field getFieldFromColumnForASTLiteralImpl(const ColumnPtr & column, size_t row, 
             data_type->getDefaultSerialization()->serializeText(*column, row, buf, {});
             return Field(buf.str());
         }
+        case TypeIndex::Time64:
+        {
+            /// Time64 is backed by a scaled Decimal64. As a plain field it would be sent as decimal seconds text
+            /// (e.g. '45296.789'), which the Time64 text parser on the other server cannot read back
+            /// (`_CAST('45296.789', 'Time64(3)')` fails with CANNOT_PARSE_TEXT). Serialize the value as Time64 text,
+            /// as is done for DateTime64. Values inside JSON objects keep the previous representation.
+            if (is_inside_object)
+                return (*column)[row];
+            WriteBufferFromOwnString buf;
+            data_type->getDefaultSerialization()->serializeText(*column, row, buf, {});
+            return Field(buf.str());
+        }
         case TypeIndex::UInt8:
         {
             auto field = (*column)[row];

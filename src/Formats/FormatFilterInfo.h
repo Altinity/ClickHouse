@@ -1,10 +1,15 @@
 #pragma once
 
 #include <exception>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 #include <mutex>
 #include <unordered_set>
 #include <Interpreters/Context_fwd.h>
 #include <Core/Block.h>
+#include <Core/Field.h>
 #include <Common/PODArray_fwd.h>
 
 namespace DB
@@ -17,6 +22,29 @@ struct PrewhereInfo;
 using PrewhereInfoPtr = std::shared_ptr<PrewhereInfo>;
 struct FilterDAGInfo;
 using FilterDAGInfoPtr = std::shared_ptr<FilterDAGInfo>;
+
+/// Iceberg name mapping (`schema.name-mapping.default`): maps column names found in a data file
+/// without field ids to field ids. A node is a mapped field; its `fields` are the mapped nested
+/// fields (struct fields, or `element` of a list, or `key` and `value` of a map).
+/// The root node has no field id and its `fields` are the top-level columns.
+struct NameMappingNode
+{
+    /// Absent for a field of the data files that is not in the Iceberg schema (the field id is optional in the spec).
+    std::optional<Int64> field_id;
+    /// The names of this field, in the order of the mapping.
+    std::vector<String> names;
+    std::vector<NameMappingNode> fields;
+    /// Any name of a nested field -> index in `fields`.
+    std::unordered_map<String, size_t> field_by_name;
+
+    const NameMappingNode * findField(const String & name) const
+    {
+        auto it = field_by_name.find(name);
+        return it == field_by_name.end() ? nullptr : &fields[it->second];
+    }
+};
+
+using NameMappingPtr = std::shared_ptr<const NameMappingNode>;
 
 /// Some formats needs to custom mapping between columns in file and clickhouse columns.
 class ColumnMapper
@@ -54,8 +82,68 @@ public:
     bool hasIcebergRequiredInfo() const { return has_iceberg_required_info; }
     bool isIcebergOptionalPath(const String & path) const { return iceberg_optional_paths.contains(path); }
 
+    /// Used to resolve columns of files without field ids. May be null.
+    void setNameMapping(NameMappingPtr name_mapping_) { name_mapping = std::move(name_mapping_); }
+    const NameMappingNode * getNameMapping() const { return name_mapping.get(); }
+    const NameMappingPtr & getNameMappingPtr() const { return name_mapping; }
+
+    /// Storage encoding of the schema the file was written with, set when the file is read with another schema.
+    /// The name mapping can give two columns of a file without field ids the same field (a column renamed onto the
+    /// name of another one): the columns of the file have the names of this schema, so it tells them apart.
+    void setWriteSchemaEncoding(std::unordered_map<String, Int64> write_schema_encoding_)
+    {
+        write_schema_encoding = std::move(write_schema_encoding_);
+    }
+    const std::unordered_map<String, Int64> & getWriteSchemaEncoding() const
+    {
+        return write_schema_encoding ? *write_schema_encoding : storage_encoding;
+    }
+
     void setLastAssignedFieldId(Int64 last_assigned_field_id_) { last_assigned_field_id = last_assigned_field_id_; }
     std::optional<Int64> getLastAssignedFieldId() const { return last_assigned_field_id; }
+
+    /// Iceberg `initial-default` of a field: the value of the field absent from a data file, of its type in the data lake schema.
+    struct IcebergInitialDefault
+    {
+        Field value;
+        DataTypePtr type;
+    };
+
+    /// Iceberg `initial-default` of fields, keyed like the storage encoding.
+    void setIcebergInitialDefaults(std::unordered_map<String, IcebergInitialDefault> && iceberg_initial_defaults_)
+    {
+        iceberg_initial_defaults = std::move(iceberg_initial_defaults_);
+    }
+    [[nodiscard]] const Field * getIcebergInitialDefault(const String & path) const
+    {
+        auto it = iceberg_initial_defaults.find(path);
+        return it == iceberg_initial_defaults.end() ? nullptr : &it->second.value;
+    }
+    /// The `initial-default` of the field `field` as a value of `type`, the type that a reader reads the field with. It can have only
+    /// some of the elements of a struct, at any depth (a read of some of its subcolumns): they are taken from the default by name.
+    /// If `path` is a subcolumn of the field (`l.y` of a list of structs `l`), the subcolumn of the field's default.
+    [[nodiscard]] std::optional<Field> getIcebergInitialDefault(const String & field, const String & path, const DataTypePtr & type) const;
+    void removeIcebergInitialDefault(const String & path) { iceberg_initial_defaults.erase(path); }
+    [[nodiscard]] bool hasIcebergInitialDefaults() const { return !iceberg_initial_defaults.empty(); }
+    /// 0 if there are no defaults.
+    [[nodiscard]] UInt64 getIcebergInitialDefaultsHash() const;
+
+    /// The path of the struct that has the field `path` of the storage encoding, empty for a top-level field, or nullptr for a list
+    /// element or a map key or value. A field name can have dots, so `t.s.j` can be the field `s.j` of `t` or the field `j` of `t.s`.
+    void setIcebergStructPaths(std::unordered_map<String, String> && iceberg_struct_paths_)
+    {
+        iceberg_struct_paths = std::move(iceberg_struct_paths_);
+    }
+    [[nodiscard]] const String * getIcebergStructPath(const String & path) const
+    {
+        auto it = iceberg_struct_paths.find(path);
+        return it == iceberg_struct_paths.end() ? nullptr : &it->second;
+    }
+    /// The path of the struct, list or map that has the field `path`, empty for a top-level field.
+    [[nodiscard]] String getIcebergParentPath(const String & path) const;
+    /// The field of the storage encoding that is the subcolumn path `path` or has it as a subcolumn (the longest such prefix,
+    /// reached from the top level through structs only), empty if none.
+    [[nodiscard]] String getIcebergFieldPath(const String & path) const;
 
     /// clickhouse_column_name -> format_column_name (just join the maps above by field_id).
     std::pair<std::unordered_map<String, String>, std::unordered_map<String, String>> makeMapping(const std::unordered_map<Int64, String> & format_encoding) const;
@@ -68,6 +156,10 @@ private:
     std::unordered_set<String> iceberg_optional_paths;
     bool has_iceberg_required_info = false;
     std::optional<Int64> last_assigned_field_id;
+    NameMappingPtr name_mapping;
+    std::optional<std::unordered_map<String, Int64>> write_schema_encoding;
+    std::unordered_map<String, IcebergInitialDefault> iceberg_initial_defaults;
+    std::unordered_map<String, String> iceberg_struct_paths;
 };
 
 using ColumnMapperPtr = std::shared_ptr<ColumnMapper>;

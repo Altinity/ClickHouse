@@ -9,9 +9,13 @@
 #include "cas_sweep_test_support.h"
 #include <Common/ThreadPool.h>
 #include <Common/CurrentMetrics.h>
-#include <Common/ProfileEvents.h>
 
 #include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string_view>
+#include <thread>
 
 namespace CurrentMetrics
 {
@@ -20,11 +24,6 @@ namespace CurrentMetrics
     extern const Metric LocalThreadScheduled;
 }
 
-namespace ProfileEvents
-{
-    extern const Event CASGCReadAheadWasted;
-    extern const Event CASGCReadAheadHit;
-}
 
 /// The orphan-manifest sweep's request shape per page. The floor a namespace's builds are judged
 /// against is one mount body per server root, so a page reads it once per namespace, not once per
@@ -466,6 +465,42 @@ bool sameNominations(const std::vector<ManifestSweepResult::Nomination> & a,
     return true;
 }
 
+/// Counts the GETs served off the thread that built it: on these fixtures, the read-ahead workers' GETs.
+class OffThreadReadsBackend : public CountingBackend
+{
+public:
+    std::optional<Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        if (std::this_thread::get_id() != owner)
+        {
+            std::lock_guard lock(off_thread_mutex);
+            ++off_thread_reads[key];
+        }
+        return CountingBackend::read(key, access);
+    }
+
+    uint64_t offThreadReads() const
+    {
+        std::lock_guard lock(off_thread_mutex);
+        uint64_t total = 0;
+        for (const auto & [key, n] : off_thread_reads)
+            total += n;
+        return total;
+    }
+
+    uint64_t offThreadReads(const String & key) const
+    {
+        std::lock_guard lock(off_thread_mutex);
+        const auto it = off_thread_reads.find(key);
+        return it == off_thread_reads.end() ? 0 : it->second;
+    }
+
+private:
+    const std::thread::id owner = std::this_thread::get_id();
+    mutable std::mutex off_thread_mutex;
+    std::map<String, uint64_t> off_thread_reads;
+};
+
 /// A fixture whose sweep has REAL candidates and a committed-tail walk long enough to hint ahead,
 /// entirely WITHOUT crossing an epoch: this life is born directly at epoch 2 (`{2,1}`, no
 /// `prev_epoch_seal` needed -- genesis, not a chain link), and `kDebrisManifests` unowned raw
@@ -482,7 +517,7 @@ constexpr uint64_t kEpochTwoLogs = 80;
 
 struct CandidateFixture
 {
-    std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
+    std::shared_ptr<OffThreadReadsBackend> backend = std::make_shared<OffThreadReadsBackend>();
     PoolPtr store;
 
     CandidateFixture()
@@ -529,13 +564,11 @@ TEST(CASOrphanSweepRequests, PageIsIdenticalInlineAndWithReadAhead)
 
     CandidateFixture ahead_f;
     ThreadPool pool = makeReadPool(4);
-    const uint64_t hits_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadHit];
     const ManifestSweepResult ahead_r = planManifestCursorPage(
         *ahead_f.store, "", 1000, 100, true, nullptr, &pool, /*read_concurrency=*/16);
-    const uint64_t hits = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadHit] - hits_before;
     const auto ahead_gets = getsOf(*ahead_f.backend);
 
-    EXPECT_GT(hits, 0u) << "the fixture's committed-tail walk and candidates must actually hit the "
+    EXPECT_GT(ahead_f.backend->offThreadReads(), 0u) << "the fixture's committed-tail walk and candidates must actually hit the "
                             "read-ahead, or this oracle could never catch a hinting regression";
     EXPECT_EQ(outcomeOf(inline_r), outcomeOf(ahead_r));
     EXPECT_TRUE(sameNominations(inline_r.nominations, ahead_r.nominations));
@@ -546,7 +579,7 @@ TEST(CASOrphanSweepRequests, PageIsIdenticalInlineAndWithReadAhead)
 /// do not exist, discards them at the crossing (at most one window), and hints the new epoch's ids.
 TEST(CASOrphanSweepRequests, EpochCrossingDiscardsAtMostOneWindowAndTheNewEpochIsHinted)
 {
-    auto backend = std::make_shared<CountingBackend>();
+    auto backend = std::make_shared<OffThreadReadsBackend>();
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test",
                                                 .manifest_sweep_list_budget_keys = 1000,
                                                 .manifest_sweep_delete_budget_keys = 100,
@@ -568,12 +601,16 @@ TEST(CASOrphanSweepRequests, EpochCrossingDiscardsAtMostOneWindowAndTheNewEpochI
     setWatermarkMinActive(*backend, layout, "test", 2, /*min_active=*/1000);
     backend->resetCounts();
 
-    const uint64_t wasted_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
-    const uint64_t hits_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadHit];
     ThreadPool pool = makeReadPool(4);
     const ManifestSweepResult result = planManifestCursorPage(*store, "", 1000, 100, true, nullptr, &pool, 16);
-    const uint64_t wasted = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted] - wasted_before;
-    const uint64_t hits = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadHit] - hits_before;
+    const NamespaceLifeId life = NamespaceLifeId::fromCatalogEntry(kNs, catalogLifeIdForTest(*backend, layout, kNs));
+    /// Ids past the seal do not exist; only a hint reads them.
+    uint64_t past_seal = 0;
+    for (uint64_t seq = 9; seq <= 9 + 128; ++seq)
+        past_seal += backend->getCount(layout.refLogKey(life, RefTxnId{1, seq}));
+    uint64_t hinted_new_epoch = 0;
+    for (uint64_t seq = 1; seq <= 40; ++seq)
+        hinted_new_epoch += backend->offThreadReads(layout.refLogKey(life, RefTxnId{2, seq})) > 0 ? 1 : 0;
 
     /// `publishAt` writes a manifest as a side effect of every call above, so the page's LIST sees
     /// every one of those (47) plus the one raw manifest -- the fixture is about the hint/discard
@@ -581,14 +618,27 @@ TEST(CASOrphanSweepRequests, EpochCrossingDiscardsAtMostOneWindowAndTheNewEpochI
     EXPECT_EQ(result.listed, 48u);
     /// The SAME reader crosses the epoch twice on this fixture: once inside the recovery walk
     /// `activeManifestKeys` runs via `recoverRefTableDetailedFromAuthorityBounded`, and again in its own
-    /// committed-tail walk over the same {1,1}..{2,40} range (today's pre-existing double walk, not
-    /// something this change introduces) -- so at most two windows are discarded, not one.
-    EXPECT_LE(wasted, 128u) << "at most two windows at concurrency 16: one per walk crossing the epoch";
-    EXPECT_GE(hits, 30u) << "the new epoch's logs were hinted and taken";
-    /// Both walks read epoch 2's logs once each, so every key is read twice -- today's behaviour with
-    /// or without read-ahead, not something the hint/discard rule changes.
+    /// committed-tail walk over the same {1,1}..{2,40} range -- so at most two windows are discarded, not one.
+    EXPECT_LE(past_seal, 128u) << "at most two windows at concurrency 16: one per walk crossing the epoch";
+    EXPECT_GE(hinted_new_epoch, 30u) << "the new epoch's logs were hinted";
+    /// Both walks read epoch 2's logs once each, so every key is read twice -- with or without read-ahead.
     for (uint64_t seq = 1; seq <= 40; ++seq)
-        EXPECT_EQ(backend->getCount(layout.refLogKey(NamespaceLifeId::fromCatalogEntry(kNs, catalogLifeIdForTest(*backend, layout, kNs)), RefTxnId{2, seq})), 2u) << seq;
+        EXPECT_EQ(backend->getCount(layout.refLogKey(life, RefTxnId{2, seq})), 2u) << seq;
+}
+
+/// Every GET the backend served on a key under the namespace's ref log.
+static uint64_t totalLogReads(const CountingBackend & backend, std::string_view log_marker)
+{
+    std::set<String> keys;
+    for (const JournalEntry & entry : backend.journal())
+        if (entry.verb == JournalVerb::Read)
+            for (const String & key : entry.keys)
+                if (key.contains(log_marker))
+                    keys.insert(key);
+    uint64_t total = 0;
+    for (const String & key : keys)
+        total += backend.getCount(key);
+    return total;
 }
 
 /// A quiet generation 3 namespace has no frontier, so neither walk of the page knows where its chain
@@ -622,9 +672,7 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     backend->resetCounts();
 
     ThreadPool pool = makeReadPool(4);
-    const uint64_t wasted_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
     const ManifestSweepResult result = planManifestCursorPage(*store, "", 1000, 100, true, nullptr, &pool, 16);
-    const uint64_t wasted = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted] - wasted_before;
     ASSERT_EQ(result.nominations.size(), kDebrisManifests)
         << "the page must walk the chain for real candidates, or this measures nothing";
 
@@ -634,12 +682,21 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     /// The page walks this chain twice: the read-only recovery, then the walk above the cursor. Each
     /// reads the end key once and wastes at most the hint depth.
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
-    RecordProperty("read_ahead_wasted", std::to_string(wasted));
     EXPECT_LE(past_end, 2 * (1 + kHintDepth)) << "absent GETs past the end " << past_end;
-    EXPECT_LE(wasted, 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
+
+    /// Every log GET the walks sent is either on a key of the chain or counted above: a hint that wasted a
+    /// request on any other key (a window beyond 128 keys, or another epoch) fails here.
+    uint64_t chain_reads = 0;
+    for (uint64_t seq = 1; seq <= kTail; ++seq)
+    {
+        const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+        EXPECT_EQ(reads, 2u) << "log key " << seq;
+        chain_reads += reads;
+    }
+    EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
 }
 
-/// The same namespace through whole GC rounds at the default window: the fold reads the first absent key
+/// The same namespace through whole GC rounds at a window of 16: the fold reads the first absent key
 /// once per round and hints only listed keys; the sweep's two walks waste at most the hint depth each.
 TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewReads)
 {
@@ -649,8 +706,7 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test",
                                                 .manifest_sweep_list_budget_keys = 1000,
                                                 .manifest_sweep_delete_budget_keys = 100,
-                                                .gc_fold_max_defer_rounds = 0});
-    ASSERT_EQ(store->poolConfig().gc_io_concurrency, 16u) << "the default window, or this measures the wrong shape";
+                                                .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = 16});
     const Layout & layout = store->layout();
     casAdmitEntry(*backend, layout, kNs);
     for (uint64_t seq = 1; seq <= kDebrisManifests; ++seq)
@@ -670,13 +726,11 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     backend->resetCounts();
 
     constexpr uint64_t kRounds = 2;
-    const uint64_t wasted_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
     {
         Gc gc(store, hexToU128("00000000000000000000000000000001"));
         for (uint64_t round = 0; round < kRounds; ++round)
             ASSERT_TRUE(gc.runRegularRound({}, /*allow_steal*/true, UniversePolicy::kDefault).acquired_lease);
     }
-    const uint64_t wasted = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted] - wasted_before;
     /// The fold reads the head once; any further read of it is a sweep walk.
     ASSERT_GT(backend->getCount(layout.refLogKey(life, RefTxnId{2, 1})), 1u)
         << "the sweep must walk the chain, or this measures only the fold";
@@ -685,8 +739,17 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     for (uint64_t seq = kTail + 1; seq <= kTail + 128; ++seq)
         past_end += backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
-    RecordProperty("read_ahead_wasted", std::to_string(wasted));
     /// Per round: one absent read by the fold, and at most two sweep walks of one end key plus the hint depth.
     EXPECT_LE(past_end, kRounds * (1 + 2 * (1 + kHintDepth))) << "absent GETs past the end " << past_end;
-    EXPECT_LE(wasted, kRounds * 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
+
+    /// Every log GET the walks sent is either on a key of the chain or counted above: a hint that wasted a
+    /// request on any other key (a window beyond 128 keys, or another epoch) fails here.
+    uint64_t chain_reads = 0;
+    for (uint64_t seq = 1; seq <= kTail; ++seq)
+    {
+        const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+        EXPECT_EQ(reads, 3u) << "log key " << seq << " over " << kRounds << " rounds";
+        chain_reads += reads;
+    }
+    EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
 }

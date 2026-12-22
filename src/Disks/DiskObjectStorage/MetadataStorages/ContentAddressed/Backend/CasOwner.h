@@ -14,14 +14,15 @@ namespace DB
 class Exception;
 class ThreadGroup;
 using ThreadGroupPtr = std::shared_ptr<ThreadGroup>;
+class QueryStatus;
 }
 
 namespace DB::Cas
 {
 
 /// Lets the owner of CAS work stop it: the query, or a background owner. The background owners are the GC scheduler's
-/// stop and server shutdown's removal of an `Atomic` table's namespace. Pool teardown is not one: it ends work through
-/// the operation's liveness and the detached-work stop token.
+/// stop, server shutdown's removal of an `Atomic` table's namespace, and the interruption check of a `SYSTEM CAS FSCK`
+/// scan. Pool teardown is not one: it ends work through the operation's liveness and the detached-work stop token.
 ///
 /// Decision points, where work may end. Inside `owed` or `shared` they do nothing, except that the catch helper
 /// still acts inside `owed` and the thread-group guard throws in every scope:
@@ -46,7 +47,10 @@ namespace DB::Cas
 /// A query is consulted only where stopping leaves the state a storage failure there would leave: after a failed
 /// attempt (its retry, its pause, a catch that would swallow or convert it) and at a scan head. It does not end a first
 /// attempt, a decision after an accepted conflict, a wait, compensation, `abandon`, namespace removal, `FORGET`, or
-/// recovery's first walk. The `SYSTEM CAS FSCK` scan has no scan head.
+/// recovery's first walk. The `SYSTEM CAS FSCK` scan checks its query itself, with `makeQueryInterruptCheck`: before
+/// the requests it issues itself (not between the reads of ref recovery), and, installed as a background owner, after
+/// a failed attempt and before a removal. It needs that channel because the query channel reads cancellation only,
+/// not the time limit.
 ///
 /// What a stop ends with:
 /// - A stopped owner's exception is not a store answer: neither absence, nor a refusal, nor a local fault. A local
@@ -89,6 +93,11 @@ void throwIfBackgroundStopped();
 
 /// Rethrows the query's verdict, except inside `owed` or `shared`. Ignores background owners. For a scan head only.
 void throwIfQueryStopped();
+
+/// A check for a scan that runs inside a statement before any pipeline exists, so nothing else enforces the query's
+/// limits: throws the verdict of `status` when it was killed (`QUERY_WAS_CANCELLED`) or ran past `max_execution_time`
+/// (`TIMEOUT_EXCEEDED`, also when the overflow mode would only break). Null `status`: never throws.
+std::function<void()> makeQueryInterruptCheck(std::shared_ptr<QueryStatus> status);
 
 /// True inside `owed`: owner checks do not throw, and `observe` reports a stopped owner's failed read as not observed.
 bool insideOwed();

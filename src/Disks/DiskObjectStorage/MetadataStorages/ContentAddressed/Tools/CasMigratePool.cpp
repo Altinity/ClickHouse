@@ -16,6 +16,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBoundedRun.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasExclusiveAdmission.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Common/Exception.h>
 #include <Common/thread_local_rng.h>
@@ -55,8 +56,6 @@ constexpr size_t kMaxRunsAfterGcStateConflict = 3;
 constexpr std::string_view kGcRebuildCommandLine
     = "clickhouse-disks --config-file READ_ONLY_CONFIG_FILE --disk DISK_NAME --query 'cas-gc-rebuild'";
 
-constexpr uint64_t kDefaultGraceMs = 120'000;
-
 /// Ten seconds on the tool's clock: a long step reports before it looks hung, and seldom enough to stay readable.
 constexpr uint64_t kProgressEveryMs = 10'000;
 
@@ -83,17 +82,6 @@ String whatToDo(Window window)
     UNREACHABLE();
 }
 
-/// The lease pair of `gc/state` and the pair of `gc/hb`. Either one moving between reads is a live GC. An absent
-/// `gc/state` reads as the never-held lease, which is also what M6 creates.
-struct GcPairs
-{
-    GcLease lease;
-    std::optional<GcHeartbeat> heartbeat;
-};
-
-/// The token each present mount slot had when last read.
-using SlotTokens = std::map<String, Etag>;
-
 struct InheritedRow
 {
     BlobRef ref;
@@ -112,16 +100,6 @@ struct MarkerScan
     uint64_t converted = 0;
     uint64_t elapsed_ms = 0;
 };
-
-[[noreturn]] void throwSlotChanged(const String & srid, Window window = Window::BeforeFloor)
-{
-    throw Exception(ErrorCodes::INVALID_STATE, "mount slot of server root '{}' changed during the migration; {}", srid, whatToDo(window));
-}
-
-[[noreturn]] void throwGcMoved(UInt128 owner, Window window = Window::BeforeFloor)
-{
-    throw Exception(ErrorCodes::INVALID_STATE, "GC lease of owner {} moved during the migration; {}", u128ToHex(owner), whatToDo(window));
-}
 
 /// Whether a legacy marker says `Clean`. Only bytes that do not decode count as not `Clean`, since they may hide a
 /// condemnation; a marker that needs a newer reader, or a failed read, stops the run before the intents of its page.
@@ -151,7 +129,9 @@ public:
         , op(pool.openRequests().admit())
         , concurrency(std::max<size_t>(1, options.concurrency ? options.concurrency : pool.poolConfig().gc_io_concurrency))
         , io_pool(makeBoundedPool(concurrency))
-        , grace_ms(options.grace_ms.value_or(std::max(kDefaultGraceMs, pool.poolConfig().cas_request_budget.request_window_ms)))
+        , grace_ms(options.grace_ms.value_or(defaultAdmissionGraceMs(pool)))
+        , admission(pool, op, AdmissionWording{.step = "M2", .activity = "the migration"}, options.poll_step_ms,
+                    [this](const String & line) { say(line); })
     {
     }
 
@@ -162,6 +142,7 @@ public:
                 "pool prefix of {} bytes leaves no room for blob intent keys; the limit is {}",
                 layout.poolPrefix().size(), Layout::maxPoolPrefixBytesForBlobIntents());
 
+        report.dry_run = options.dry_run;
         const PoolMeta meta = readPoolMeta();
         report.floor_read = meta.min_reader_generation;
         if (meta.min_reader_generation >= G_BLOB_INTENTS)
@@ -205,7 +186,10 @@ public:
 
         for (size_t attempt = 1;; ++attempt)
         {
-            const auto [slots, pairs] = waitForNoLiveMember();
+            const Admitted admitted = admission.waitForNoLiveMember(grace_ms, whatToDo(Window::BeforeFloor));
+            report.slots_read = admitted.slots_listed;
+            const SlotTokens & slots = admitted.slots;
+            const GcPairs & pairs = admitted.pairs;
             stepDone(2);
 
             const std::optional<Object> stored_state = op.read(layout.gcStateKey(), Retry::standard());
@@ -257,7 +241,7 @@ public:
             }
             stepDone(6);
 
-            recheck(slots, pairs, state_token, Window::BeforeFloor);
+            admission.recheck(slots, pairs, state_token, whatToDo(Window::BeforeFloor));
             report.slots_reread = slots.size();
             say("M7: no mount slot, GC lease or gc/state moved");
             stepDone(7);
@@ -268,7 +252,7 @@ public:
             report.migrated = true;
             say(fmt::format("M8: reader floor at {} with token dialect {}", G_BLOB_INTENTS, dialectWord(op.backendDialect())));
             /// A member that read `_pool_meta` before the raise and claimed its slot after M7 shows here.
-            recheck(slots, pairs, state_token, Window::AfterFloor);
+            admission.recheck(slots, pairs, state_token, whatToDo(Window::AfterFloor));
             say("M8: the pool is migrated: servers of this build may start now; marker removal needs no downtime");
             stepDone(8);
 
@@ -335,6 +319,7 @@ private:
     const size_t concurrency;
     const std::unique_ptr<ThreadPool> io_pool;
     const uint64_t grace_ms;
+    ExclusiveAdmission admission;
     MigratePoolReport report;
 
     void say(const String & line)
@@ -374,7 +359,8 @@ private:
             backend.checkPoolPreconditions();
             backend.checkConditionalWriteSingleAttemptSupport();
             const UInt128 probe_uid = (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng();
-            runCapabilityProbe(op, layout.poolPrefix() + "/_probe/" + u128ToHex(probe_uid));
+            /// The tool pins no capability, so a batch probe would only spend requests.
+            runCapabilityProbe(op, layout.poolPrefix() + "/_probe/" + u128ToHex(probe_uid), /*probe_conditional_batch_delete=*/false);
             report.probes_run = 1;
         }
         /// Not skipped with `skip_access_check`: the pool cannot go back after M8, and its servers then need both.
@@ -404,7 +390,7 @@ private:
             "conditional create and replace rights and the unconditional delete right, which the run checks at M1 before it writes",
             layout.blobIntentsPrefix()));
         const std::vector<NonTerminalMountSlot> held = probeNonTerminalMountSlots(op, layout);
-        report.slots_read = listSlotKeys().size();
+        report.slots_read = admission.listSlotKeys().size();
         for (const NonTerminalMountSlot & slot : held)
             say(fmt::format("M2 (dry run): server root '{}' {}", slot.server_root_id, slot.detail));
         const std::optional<Object> stored_state = op.read(layout.gcStateKey(), Retry::standard());
@@ -421,197 +407,6 @@ private:
             "present: {}; nothing was written", held.size(), markers.bodies, markers.candidates + targets.size(),
             all_bodies ? "each listed body, each blob a marker names and each condemned blob" : "each condemned blob"));
         return report;
-    }
-
-    GcPairs readPairs()
-    {
-        GcPairs pairs;
-        if (const auto state = op.read(layout.gcStateKey(), Retry::standard()))
-            pairs.lease = decodeGcState(state->bytes).lease;
-        if (const auto heartbeat = op.read(layout.gcHbKey(), Retry::standard()))
-            pairs.heartbeat = decodeGcHeartbeat(heartbeat->bytes);
-        return pairs;
-    }
-
-    /// The owner of the GC that moved the lease or the heartbeat since `seen`, if one did. An older GC that created
-    /// an absent `gc/state` is the new owner.
-    std::optional<UInt128> gcOwnerThatMoved(const GcPairs & seen)
-    {
-        const GcPairs now = readPairs();
-        if (now.lease.owner != seen.lease.owner)
-            return now.lease.owner;
-        if (now.lease.seq != seen.lease.seq)
-            return seen.lease.owner;
-        if (now.heartbeat.has_value() != seen.heartbeat.has_value()
-            || (seen.heartbeat && (now.heartbeat->owner != seen.heartbeat->owner || now.heartbeat->hb_seq != seen.heartbeat->hb_seq)))
-            return seen.heartbeat ? seen.heartbeat->owner : now.heartbeat->owner;
-        return std::nullopt;
-    }
-
-    void checkPairs(const GcPairs & seen, Window window)
-    {
-        if (const auto owner = gcOwnerThatMoved(seen))
-            throwGcMoved(*owner, window);
-    }
-
-    /// Every mount slot key: the listing, and the slot of every server root the catalog names. A namespace path
-    /// does not say where its server root id ends, so each leading run of its segments is a candidate root.
-    std::set<String> listSlotKeys()
-    {
-        std::set<String> keys;
-        op.forEachListedKey(layout.serverRootsPrefix(), [&](const ListedKey & listed)
-        {
-            if (listed.key.ends_with("/mount"))
-                keys.insert(listed.key);
-            return true;
-        }, Retry::standard());
-
-        const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
-        std::set<String> roots;
-        for (const CatalogEntry & entry : catalog.catalog.entries)
-        {
-            const String & ns = entry.ns.string();
-            for (size_t slash = ns.find('/'); slash != String::npos; slash = ns.find('/', slash + 1))
-                roots.insert(ns.substr(0, slash));
-            roots.insert(ns);
-            if (entry.creator)
-                roots.insert(entry.creator->server_root_id);
-        }
-        for (const String & root : roots)
-        {
-            const String key = layout.mountKey(root);
-            if (!keys.contains(key) && op.head(key, Retry::standard()))
-                keys.insert(key);
-        }
-        return keys;
-    }
-
-    String sridOf(const String & key) const
-    {
-        const String prefix = layout.serverRootsPrefix();
-        return key.substr(prefix.size(), key.size() - prefix.size() - std::string_view("/mount").size());
-    }
-
-    static MountLease decodeSlot(const String & srid, const Object & object)
-    {
-        try
-        {
-            return decodeMountLease(object.bytes);
-        }
-        catch (const Exception & e)
-        {
-            throw Exception(ErrorCodes::INVALID_STATE,
-                "mount slot of server root '{}' cannot be decoded ({}); stop that server and run the tool again", srid, e.message());
-        }
-    }
-
-    /// M2: no member renews. A slot that is not terminal is watched on the tool's clock for as long as a dead holder
-    /// could still write, then fenced as GC fences a dead mount. Then the grace interval, then everything again.
-    std::pair<SlotTokens, GcPairs> waitForNoLiveMember()
-    {
-        const GcPairs pairs = readPairs();
-
-        struct Watched
-        {
-            String key;
-            Etag etag;
-            MountLease body;
-            uint64_t first_seen_ms;
-            uint64_t threshold_ms;
-        };
-        SlotTokens tokens;
-        std::map<String, Watched> watched;
-        const uint64_t observer_lease_ms = static_cast<uint64_t>(pool.poolConfig().mount_lease_ttl_ms.count());
-        const std::set<String> slot_keys = listSlotKeys();
-        for (const String & key : slot_keys)
-        {
-            const String srid = sridOf(key);
-            const std::optional<Object> got = op.read(key, Retry::standard());
-            if (!got)
-                continue;
-            const MountLease body = decodeSlot(srid, *got);
-            if (body.gc_fenced || body.isCleanRelease())
-            {
-                tokens.emplace(srid, got->etag);
-                continue;
-            }
-            const uint64_t threshold_ms = mountObservationThresholdMs(observer_lease_ms, declaredMountLeaseMs(body), options.poll_step_ms);
-            say(fmt::format("M2: server root '{}' holds a mount lease; it is fenced if it does not renew for {} ms", srid, threshold_ms));
-            watched.emplace(srid, Watched{key, got->etag, body, pool.bootMsNow(), threshold_ms});
-        }
-        report.slots_read = slot_keys.size();
-
-        uint64_t fenced = 0;
-        uint64_t last_progress_ms = pool.bootMsNow();
-        while (!watched.empty())
-        {
-            op.sleepFor(options.poll_step_ms);
-            /// Taken before the reads: it can confirm that a token held, never date a sighting.
-            const uint64_t sample_ms = pool.bootMsNow();
-            if (sample_ms >= last_progress_ms + kProgressEveryMs)
-            {
-                last_progress_ms = sample_ms;
-                say(fmt::format("M2: {} mount slot(s) still watched", watched.size()));
-            }
-            for (auto it = watched.begin(); it != watched.end();)
-            {
-                Watched & slot = it->second;
-                const std::optional<Object> got = op.read(slot.key, Retry::standard());
-                if (!got || !identicalToken(got->etag, slot.etag))
-                    throwSlotChanged(it->first);
-                if (sample_ms < slot.first_seen_ms || sample_ms - slot.first_seen_ms < slot.threshold_ms)
-                {
-                    ++it;
-                    continue;
-                }
-                WriteResult fence = op.replace(slot.key, encodeMountLease(slot.body.fencedCopy()), slot.etag, Retry::standard());
-                if (std::holds_alternative<Conflict>(fence))
-                    throwSlotChanged(it->first);
-                const std::optional<Etag> fenced_token = orThrow(std::move(fence), fmt::format("CAS fence of mount slot '{}'", slot.key));
-                if (!fenced_token)
-                    throw Exception(ErrorCodes::INVALID_STATE, "CAS fence of mount slot '{}' reported no token", slot.key);
-                tokens.emplace(it->first, *fenced_token);
-                ++fenced;
-                say(fmt::format("M2: server root '{}' fenced", it->first));
-                it = watched.erase(it);
-            }
-        }
-
-        say(fmt::format("M2: waiting {} ms in which no mount slot and no GC lease may move", grace_ms));
-        op.sleepFor(grace_ms);
-        checkUnchanged(tokens, pairs, Window::BeforeFloor);
-        say(fmt::format("M2: {} mount slot(s), {} fenced; no slot and no GC lease moved in {} ms", slot_keys.size(), fenced,
-            grace_ms));
-        return {tokens, pairs};
-    }
-
-    /// Reads every listed slot in order and calls `on_change(srid, gone)` as soon as one differs from `tokens`: a
-    /// present slot with another token or none in `tokens`, then, with `gone`, each slot of `tokens` that is absent.
-    template <typename OnChange>
-    void forEachChangedSlot(const SlotTokens & tokens, OnChange && on_change)
-    {
-        std::set<String> present;
-        for (const String & key : listSlotKeys())
-        {
-            const String srid = sridOf(key);
-            const std::optional<Object> got = op.read(key, Retry::standard());
-            if (!got)
-                continue;
-            present.insert(srid);
-            const auto it = tokens.find(srid);
-            if (it == tokens.end() || !sameVersion(got->etag, it->second))
-                on_change(srid, /*gone=*/ false);
-        }
-        for (const auto & [srid, token] : tokens)
-            if (!present.contains(srid))
-                on_change(srid, /*gone=*/ true);
-    }
-
-    /// Every slot and both GC pairs read again: each slot has its token, and no slot appeared or vanished.
-    void checkUnchanged(const SlotTokens & tokens, const GcPairs & pairs, Window window)
-    {
-        checkPairs(pairs, window);
-        forEachChangedSlot(tokens, [&](const String & srid, bool /*gone*/) { throwSlotChanged(srid, window); });
     }
 
     /// Holds live only in fold seals under `gc/gen/`, so a `gc/state` that names none must not hide one. An absent state
@@ -921,29 +716,19 @@ private:
             report.intents_confirmed, markers.converted + meter.count()));
     }
 
-    /// Right before the floor (M7) and right after it: every slot and both GC pairs as M2 left them, `gc/state` as M6
-    /// left it (on a rerun that skipped M6, as M3 read it).
-    void recheck(const SlotTokens & slots, const GcPairs & pairs, const std::optional<Etag> & state_token, Window window)
-    {
-        const std::optional<Object> stored_state = op.read(layout.gcStateKey(), Retry::standard());
-        if (stored_state.has_value() != state_token.has_value() || (stored_state && !sameVersion(stored_state->etag, *state_token)))
-            throwGcMoved(stored_state ? decodeGcState(stored_state->bytes).lease.owner : pairs.lease.owner, window);
-        checkUnchanged(slots, pairs, window);
-    }
-
     /// After the marker removal the pool is at generation 4 and an older build cannot open it, so a member that
     /// appeared since M8 is a server of this build that the operator started: listed, never an error.
     void noteMembersAfterMarkers(const SlotTokens & slots, const GcPairs & pairs, const std::optional<Etag> & state_token)
     {
         std::vector<String> seen;
-        forEachChangedSlot(slots, [&](const String & srid, bool gone)
+        admission.forEachChangedSlot(slots, [&](const String & srid, bool gone)
         {
             seen.push_back(gone ? fmt::format("server root '{}' (its slot is gone)", srid) : fmt::format("server root '{}'", srid));
         });
         const std::optional<Object> stored_state = op.read(layout.gcStateKey(), Retry::standard());
         const bool state_moved = stored_state.has_value() != state_token.has_value()
             || (stored_state && !sameVersion(stored_state->etag, *state_token));
-        if (const auto owner = gcOwnerThatMoved(pairs); owner || state_moved)
+        if (const auto owner = admission.gcOwnerThatMoved(pairs); owner || state_moved)
             seen.push_back(owner ? fmt::format("GC lease of owner {}", u128ToHex(*owner)) : String("a change of gc/state"));
         if (seen.empty())
             return;
@@ -954,15 +739,14 @@ private:
     /// M9: every listed marker, a page at a time, through the one removal `cas-fsck --fix legacy-markers` uses too.
     void removeMarkers()
     {
-        Meter meter(*this, "M9", "marker(s) removed", report.markers_read);
+        Meter meter(*this, "M9", "marker(s) processed", report.markers_read);
         std::vector<String> page;
         const auto flush = [&]
         {
+            LegacyMarkerRemoval removal;
             try
             {
-                const LegacyMarkerRemoval removal = removeLegacyMarkers(pool, page, *io_pool);
-                report.legacy_markers_deleted += removal.deleted;
-                report.legacy_markers_changed += removal.changed;
+                removal = removeLegacyMarkers(pool, page, *io_pool);
             }
             catch (Exception & e)
             {
@@ -970,7 +754,10 @@ private:
                     "a rerun or `cas-fsck --fix legacy-markers` removes the rest", report.legacy_markers_deleted));
                 throw;
             }
-            meter.add(page.size());
+            report.legacy_markers_deleted += removal.deleted;
+            report.legacy_markers_changed += removal.changed;
+            report.legacy_markers_absent += removal.absent;
+            meter.add(removal.deleted + removal.absent + removal.changed);
             page.clear();
         };
         op.forEachListedKey(layout.blobsPrefix(), [&](const ListedKey & listed)
@@ -982,15 +769,19 @@ private:
             return true;
         }, Retry::standard());
         flush();
-        say(fmt::format("M9: {} marker(s) removed, {} left because they changed during the removal; a rerun or `cas-fsck "
-            "--fix legacy-markers` removes those", report.legacy_markers_deleted, report.legacy_markers_changed));
+        say(fmt::format("M9: {} marker(s) removed, {} already gone, {} left because they changed during the removal; a rerun or "
+            "`cas-fsck --fix legacy-markers` removes those", report.legacy_markers_deleted, report.legacy_markers_absent,
+            report.legacy_markers_changed));
     }
 
     MigratePoolReport countMarkersOfAMigratedPool()
     {
         op.forEachListedKey(layout.blobsPrefix(), [&](const ListedKey & listed)
         {
-            report.markers_read += layout.parseLegacyMarkerKey(listed.key).has_value();
+            if (Layout::hasLegacyMarkerSuffix(listed.key))
+                report.markers_read += layout.parseLegacyMarkerKey(listed.key).has_value();
+            else
+                report.bodies_listed += layout.parseBlobKey(listed.key).has_value();
             return true;
         }, Retry::standard());
         say(fmt::format("dry run: {} marker(s) would be removed; nothing was written", report.markers_read));
@@ -1012,14 +803,47 @@ MigratePoolReport migratePool(Pool & pool, const MigratePoolOptions & options, c
     return Migration(pool, options, progress).run();
 }
 
+CasEventStatus migratePoolStatus(const MigratePoolReport & report)
+{
+    return report.dry_run ? CasEventStatus::Skipped : CasEventStatus::Ok;
+}
+
+MigratePoolReasonCode migratePoolReasonCode(const MigratePoolReport & report)
+{
+    if (report.dry_run)
+        return MigratePoolReasonCode::DryRun;
+    return report.completed ? MigratePoolReasonCode::None : MigratePoolReasonCode::MarkersKept;
+}
+
+std::span<const ReportField<MigratePoolReport>> migratePoolReportFields()
+{
+    using R = MigratePoolReport;
+    static const std::vector<ReportField<R>> fields{
+        {"status", ReportKind::Enum, [](const R & report) { return reportEnumCell(migratePoolStatus(report)); },
+            reportEnumLabels<CasEventStatus>()},
+        {"reason_code", ReportKind::Label, [](const R & report) { return reportLabelCell(migratePoolReasonCode(report)); }},
+        {"min_reader_generation", ReportKind::Count, reportCount<R, &R::floor_read>},
+        {"probes_run", ReportKind::Count, reportCount<R, &R::probes_run>},
+        {"slots_read", ReportKind::Count, reportCount<R, &R::slots_read>},
+        {"blobs_condemned_read", ReportKind::Count, reportCount<R, &R::condemned_rows>},
+        {"legacy_markers_read", ReportKind::Count, reportCount<R, &R::markers_read>},
+        {"blobs_listed", ReportKind::Count, reportCount<R, &R::bodies_listed>},
+        {"intents_confirmed", ReportKind::Count, reportCount<R, &R::intents_confirmed>},
+        {"control_objects_written", ReportKind::Count, reportCount<R, &R::control_objects_written>},
+        {"slots_reread", ReportKind::Count, reportCount<R, &R::slots_reread>},
+        {"is_min_reader_generation_raised", ReportKind::Flag, reportFlag<R, &R::floor_raised>},
+        {"legacy_markers_deleted", ReportKind::Count, reportCount<R, &R::legacy_markers_deleted>},
+        {"legacy_markers_changed", ReportKind::Count, reportCount<R, &R::legacy_markers_changed>},
+        {"legacy_markers_absent", ReportKind::Count, reportCount<R, &R::legacy_markers_absent>},
+        {"is_migrated", ReportKind::Flag, reportFlag<R, &R::migrated>},
+        {"is_completed", ReportKind::Flag, reportFlag<R, &R::completed>},
+    };
+    return fields;
+}
+
 String formatMigratePoolSummary(const MigratePoolReport & report)
 {
-    return fmt::format(
-        "floor_read={} probes_run={} slots_read={} condemned_rows={} markers_read={} bodies_listed={} intents_confirmed={} "
-        "control_objects_written={} slots_reread={} floor_raised={} legacy_markers_deleted={} legacy_markers_changed={}",
-        report.floor_read, report.probes_run, report.slots_read, report.condemned_rows, report.markers_read, report.bodies_listed,
-        report.intents_confirmed, report.control_objects_written, report.slots_reread, report.floor_raised ? 1 : 0,
-        report.legacy_markers_deleted, report.legacy_markers_changed);
+    return formatReportKeyValues<MigratePoolReport>(migratePoolReportFields(), report);
 }
 
 }

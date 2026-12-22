@@ -12,6 +12,7 @@
 #include <Common/ThreadPool.h>
 #include <Common/setThreadName.h>
 #include <Common/SipHash.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/Crypto/X509Certificate.h>
 #include <IO/WriteHelpers.h>
 #include <Core/ProtocolDefines.h>
@@ -390,6 +391,9 @@ void Session::authenticate(const Credentials & credentials_, const Poco::Net::So
         user_id = auth_result.user_id;
         user_authenticated_with = auth_result.authentication_data;
         settings_from_auth_server = auth_result.settings;
+        session_roles_and_profiles = auth_result.session_roles_and_profiles.empty()
+            ? nullptr
+            : std::make_shared<const SessionRolesAndProfiles>(std::move(auth_result.session_roles_and_profiles));
 
         LOG_DEBUG(log, "{} Authenticated with global context as user {}",
                 toString(auth_id), toString(*user_id));
@@ -468,6 +472,14 @@ void Session::setClientCertificate(const X509Certificate & certificate)
 const ClientInfo & Session::getClientInfo() const
 {
     return session_context ? session_context->getClientInfo() : *prepared_client_info;
+}
+
+std::optional<String> Session::tryGetSessionUserName() const
+{
+    if (const auto session_user_id = session_context ? session_context->getUserID() : std::nullopt;
+        session_user_id && session_user_id != user_id)
+        return global_context->getAccessControl().tryReadName(*session_user_id);
+    return getClientInfo().current_user;
 }
 
 void Session::setClientInfo(const ClientInfo & client_info)
@@ -594,7 +606,7 @@ ContextMutablePtr Session::makeSessionContext()
     prepared_client_info.reset();
 
     /// Set user information for the new context: current profiles, roles, access rights.
-    new_session_context->setUser(*user_id, external_roles);
+    new_session_context->setUser(*user_id, external_roles, session_roles_and_profiles);
 
     /// Session context is ready.
     session_context = new_session_context;
@@ -635,7 +647,29 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
     std::tie(new_named_session, new_named_session_created)
         = NamedSessionsStorage::instance().acquireSession(global_context, *user_id, session_name_, timeout_, session_check_);
 
+    /// `acquireSession` unschedules the expiry of the session and only `release` schedules it again.
+    SCOPE_EXIT_SAFE({
+        if (!named_session)
+            new_named_session->release();
+    });
+
     auto new_session_context = new_named_session->context;
+
+    /// A reused session keeps the roles and profiles given to the session that created it,
+    /// so it must not be reused with other ones, e.g. by a token of the same user with other groups.
+    if (!new_named_session_created && new_session_context->getUserID() == user_id)
+    {
+        auto created_with = new_session_context->getSessionRolesAndProfiles();
+        bool same = created_with && session_roles_and_profiles ? (*created_with == *session_roles_and_profiles)
+                                                                : (created_with == session_roles_and_profiles);
+        if (!same)
+        {
+            /// The session is released by the `SCOPE_EXIT_SAFE` above; releasing it here too would schedule its closing twice.
+            throw Exception(ErrorCodes::ACCESS_DENIED,
+                "Session {} was created with other roles or settings profiles given by the authentication", session_name_);
+        }
+    }
+
     new_session_context->makeSessionContext();
 
     /// Copy prepared client info to the session context, no matter it's been just created or not.
@@ -647,9 +681,15 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
     auto access = new_session_context->getAccess();
     UInt64 max_sessions_for_user = 0;
     /// Set user information for the new context: current profiles, roles, access rights.
+    /// A reused context keeps its own user, which `EXECUTE AS` may have switched.
     if (!access->tryGetUser())
     {
-        new_session_context->setUser(*user_id, external_roles);
+        const UUID session_user_id = new_session_context->getUserID().value_or(*user_id);
+        /// External roles, session roles and profiles belong to the credential, so the user switched to by `EXECUTE AS` does not get them.
+        if (session_user_id == *user_id)
+            new_session_context->setUser(session_user_id, external_roles, session_roles_and_profiles);
+        else
+            new_session_context->setUser(session_user_id);
         max_sessions_for_user = new_session_context->getSettingsRef()[Setting::max_sessions_for_user];
     }
     else
@@ -752,6 +792,11 @@ ContextMutablePtr Session::makeQueryContextImpl(const ClientInfo * client_info_t
         query_context->setCurrentAddress(*prepared_client_info->current_address);
     }
 
+    /// The client info names the authenticated user, while `EXECUTE AS` may have switched the session context's user.
+    if (const auto session_user_id = session_context ? session_context->getUserID() : std::nullopt;
+        session_user_id && session_user_id != user_id)
+        query_context->setCurrentUserName(global_context->getAccessControl().read<User>(*session_user_id)->getName());
+
     /// Set parameters of initial query.
     if (query_context->getClientInfo().query_kind == ClientInfo::QueryKind::NO_QUERY)
     {
@@ -799,7 +844,14 @@ ContextMutablePtr Session::makeQueryContextImpl(const ClientInfo * client_info_t
 
     /// Set user information for the new context: current profiles, roles, access rights.
     if (user_id && !query_context->getAccess()->tryGetUser())
-        query_context->setUser(*user_id, effective_external_roles);
+    {
+        const UUID context_user_id = session_context ? session_context->getUserID().value_or(*user_id) : *user_id;
+        /// External roles, session roles and profiles belong to the credential, so the user switched to by `EXECUTE AS` does not get them.
+        if (context_user_id == *user_id)
+            query_context->setUser(context_user_id, effective_external_roles, session_roles_and_profiles);
+        else
+            query_context->setUser(context_user_id);
+    }
 
     if (apply_initiator_roles && user_id)
         query_context->setCurrentRoles(std::vector<UUID>{}, /* check_grants= */ false);

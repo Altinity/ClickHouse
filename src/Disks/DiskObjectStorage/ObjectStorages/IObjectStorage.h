@@ -3,6 +3,8 @@
 #include <string>
 #include <map>
 #include <optional>
+#include <exception>
+#include <expected>
 #include <filesystem>
 #include <variant>
 
@@ -211,6 +213,10 @@ struct RelativePathWithMetadata
     std::optional<ObjectMetadata> metadata;
     /// Information about columns
     std::optional<DataFileMetaInfoPtr> file_meta_info;
+    /// If known (a data lake format with per-file statistics), the estimated size in bytes of the Parquet
+    /// footer of this object. It only sizes the initial tail read of the footer, see `Parquet::ReadOptions::footer_size_hint`.
+    /// Not serialized: a cluster worker that gets the object from the initiator does not have it.
+    std::optional<size_t> footer_size_hint;
     /// Retry request after short pause
     CommandInTaskResponse command;
 
@@ -295,6 +301,29 @@ struct ConditionalRemoveResult
 {
     ConditionalRemoveOutcome outcome = ConditionalRemoveOutcome::NotFound;
     bool created_delete_marker = false;   /// backend reported a versioning delete marker
+};
+
+/// A per-key error is the exception a one-key delete would throw, so a caller classifies both the same way.
+using ConditionalBatchRemoveResult = std::expected<ConditionalRemoveResult, std::exception_ptr>;
+
+/// A conditional batch reply that reports a delete marker, thrown where the caller would otherwise lose the marker: on a
+/// key the request did not name, or when the answers of the requested keys failed to build. It carries those answers,
+/// because the store applied them, or none when they failed to build.
+class ConditionalBatchDeleteMarker : public Exception
+{
+public:
+    ConditionalBatchDeleteMarker(const Exception & marker, std::vector<ConditionalBatchRemoveResult> answers_)
+        : Exception(marker), answers(std::move(answers_))
+    {
+    }
+
+    std::vector<ConditionalBatchRemoveResult> answers;
+};
+
+struct ConditionalRemoveObject
+{
+    StoredObject object;
+    std::string expected_token;
 };
 
 /// Base class for all object storages which implement some subset of ordinary filesystem operations.
@@ -447,6 +476,10 @@ public:
     virtual ConditionalRemoveResult removeObjectIfTokenMatches(
         const StoredObject & object, const std::string & etag, const ObjectStorageControlRequest & request);
 
+    /// A complete response has one outcome or store error per input key, in request order.
+    virtual std::vector<ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
+        std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request);
+
     /// Removes every object in ONE request with no per-key precondition; an absent object is success.
     /// Content-addressed callers use it for write-once keys only, at most 1000 per call. Throws on a
     /// request-level failure and on any per-key error other than "not found", naming the failed keys.
@@ -460,6 +493,10 @@ public:
     /// Callers cut their batches to this size, so one call stays one storage request. The default
     /// suits a storage without a batch delete.
     virtual size_t batchDeleteKeyLimit() const { return 1; }
+
+    /// The configured key limit for a multi-object delete request, independent of any learned
+    /// capability. A caller that probes conditional delete support can apply its own capability gate.
+    virtual size_t configuredBatchDeleteKeyLimit() const { return 1; }
 
     /// Copy object with different attributes if required
     virtual void copyObject( /// NOLINT

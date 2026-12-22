@@ -243,6 +243,14 @@ public:
     void BuildHttpRequest(const Aws::AmazonWebServiceRequest& request,
                           const std::shared_ptr<Aws::Http::HttpRequest>& httpRequest) const override;
 
+    /// Builds the SDK error of one HTTP attempt, then counts it as a request error unless the request declared it,
+    /// see `ExpectedAnswers`. Runs once per error answer, before the SDK decides on a retry.
+    Aws::Client::AWSError<Aws::Client::CoreErrors> BuildAWSError(const std::shared_ptr<Aws::Http::HttpResponse> & response) const override;
+
+    /// The declared answers of `request` that an attempt sent with `method` can confirm. `BuildHttpRequest` applies
+    /// it to every attempt; a caller that skips its own error accounting for a declared answer must ask here too.
+    static ExpectedAnswers getConfirmableAnswers(const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method);
+
     bool supportsMultiPartCopy() const;
 
     bool isS3ExpressBucket() const { return client_settings.is_s3express_bucket; }
@@ -334,7 +342,7 @@ private:
     bool checkIfCredentialsChanged(const Aws::S3::S3Error & error) const;
 
     template <typename RequestResult>
-    RequestResult processRequestResult(RequestResult && outcome) const;
+    RequestResult processRequestResult(const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method, RequestResult && outcome) const;
 
     void updateNextTimeToRetryAfterRetryableError(Aws::Client::AWSError<Aws::Client::CoreErrors> error, Int64 attempt_no) const;
     void slowDownAfterRetryableError() const;

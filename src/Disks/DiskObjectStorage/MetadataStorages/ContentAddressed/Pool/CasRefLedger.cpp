@@ -49,18 +49,16 @@ namespace ErrorCodes
 
 namespace ProfileEvents
 {
+    extern const Event CASAdmissionRefusedReads;
+    extern const Event CASAdmissionRefusedWrites;
     extern const Event CASRefAppendTombstoneWritten;
     extern const Event CASRefBatchFlushes;
     extern const Event CASRefBatchedMutations;
-    extern const Event CASRefBatchScopeCuts;
     extern const Event CASRefQueueWaitMicroseconds;
-    extern const Event CASRefRecoveryRestarts;
     extern const Event CASRefRecoveryRetries;
+    extern const Event CASRefSnapshotPublishBackoffs;
     extern const Event CASRefAppendWedged;
-    extern const Event CASRefAppendPreAttemptRefused;
     extern const Event CASRefAppendUnwedged;
-    extern const Event CASRefAppendDefiniteFailure;
-    extern const Event CASRefAppendSealRejected;
     extern const Event CASRefAppendOccupantUnreadable;
     extern const Event CASRelinkConfirmRefusedRefMutationInFlight;
     extern const Event CASRelinkConfirmRefusedLaneWedged;
@@ -68,23 +66,12 @@ namespace ProfileEvents
     extern const Event CASRelinkConfirmRefusedStateLockBusy;
     extern const Event CASRelinkConfirmRefusedMountCannotSpeak;
     extern const Event CASRefNeedsRecovery;
-    extern const Event CASRefSweepDeferred;
-    extern const Event CASRefSweepRearmed;
-    extern const Event CASRefStalePrecommitsReclaimed;
     extern const Event CASRefTableEvictions;
     extern const Event CASRefSnapshotPutBytes;
-    extern const Event CASRefSnapshotTailLogs;
     extern const Event CASRefSnapshotPublishDispatched;
-    extern const Event CASRefSnapshotPublishBackoff;
-    extern const Event CASRefCheckpointPublished;
-    extern const Event CASRefCheckpointIdenticalSkip;
     extern const Event CASRefCheckpointNotAdvanced;
     extern const Event CASRefRecoveryEpochSealed;
-    extern const Event CASRefRecoveryEpochSealAdopted;
-    extern const Event CASRefRecoveryStragglerAdopted;
-    extern const Event CASRefRecoveryCancelled;
     extern const Event CASRefRecoveryStreamHole;
-    extern const Event CASOwnCreatingCancelled;
 }
 
 namespace DB::Cas
@@ -92,6 +79,20 @@ namespace DB::Cas
 
 namespace
 {
+String describeCreatorSlot(CreatorSlotStatus status, std::optional<uint64_t> slot_epoch)
+{
+    switch (status)
+    {
+        case CreatorSlotStatus::Absent:
+            return "is absent";
+        case CreatorSlotStatus::Undecodable:
+            return "does not decode";
+        case CreatorSlotStatus::Terminal:
+        case CreatorSlotStatus::Live:
+            return fmt::format("is at writer epoch {}", slot_epoch.value());
+    }
+}
+
 /// Closing clauses for a write that was not attempted because an earlier transaction of the same
 /// table is unresolved. Each carries the outcome phrase the earlier transaction's own writer saw.
 constexpr std::string_view outcome_unknown_tail = "it may or may not take effect, and retrying the earlier write may duplicate it; this write was not attempted";
@@ -324,20 +325,29 @@ WriteResult CasRefLedger::stagingPutIfAbsent(const String & key, const String & 
     return op.create(key, bytes, Retry::standard());
 }
 
-void CasRefLedger::refuseUnlessAdmitted(const CasOperation & op, std::string_view what) const
+void CasRefLedger::refuseUnlessAdmitted(const CasOperation & op, std::string_view what, RefusedKind kind) const
 {
-    if (op.admitted())
-        return;
-    throwNotAdmitted(what);
+    if (const std::optional<CasOperation::AdmissionLoss> loss = op.lostAdmission())
+        throwNotAdmitted(what, loss, kind);
 }
 
-void CasRefLedger::throwNotAdmitted(std::string_view what) const
+void CasRefLedger::throwNotAdmitted(std::string_view what, std::optional<CasOperation::AdmissionLoss> loss, RefusedKind kind) const
 {
+    /// Callers may hold queue locks, so no trace sampling.
+    ProfileEvents::incrementNoTrace(
+        kind == RefusedKind::Read ? ProfileEvents::CASAdmissionRefusedReads : ProfileEvents::CASAdmissionRefusedWrites);
+    const char * cause = "this table's runtime was detached, so reads and writes of this table are refused; check `state` "
+                         "in `system.cas_disks`, then retry the query or reopen the table";
+    if (loss == CasOperation::AdmissionLoss::Lease)
+        cause = "the mount lease has too little time left for another request, so reads and writes of this disk are "
+                "refused until the mount lease renewal is confirmed; retry the query then";
+    else if (loss == CasOperation::AdmissionLoss::Fence)
+        cause = "this mount lost or re-armed its lease, or this table's runtime was detached or replaced, so reads and "
+                "writes of this disk are refused; check `state` in `system.cas_disks`: the refusal can end when the disk "
+                "is `Live` again or the table is reopened, and does not end after `SYSTEM CAS FORGET`";
     throwCasTransientUnavailable(
         fmt::format("content-addressed pool '{}'", server_root_id),
-        fmt::format("{}: the operation is no longer admitted -- the mount lease has too little time left "
-                    "for another request (writes are paused and resume once the lease renewal is confirmed), "
-                    "or this table's runtime was detached", what));
+        fmt::format("{}: the operation is no longer admitted -- {}", what, cause));
 }
 
 void CasRefLedger::setCasRetrySleepForTest(std::function<void(uint64_t)> sleep_fn)
@@ -362,8 +372,7 @@ void CasRefLedger::setRefRecoveryRetrySliceSleepForTest(std::function<void(uint6
 }
 
 
-std::optional<Resolved> CasRefLedger::resolveRef(const RootNamespace & ns, const String & ref_name, bool /*allow_stale*/,
-                                                 ResolveAudit audit)
+std::optional<Resolved> CasRefLedger::resolveRef(const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
     auto pinned = resolveRefOnRuntime(ns, ref_name, audit);
     if (!pinned)
@@ -379,11 +388,8 @@ std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefPinned(con
 std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefOnRuntime(
     const RootNamespace & ns, const String & ref_name, ResolveAudit audit)
 {
-    /// The read side of the snapshot+log protocol has one authoritative cached table for this mounted
-    /// writer. The `allow_stale` staleness-tolerance knob no longer selects anything: this mounted writer is the
-    /// ONLY writer of `ns`'s ref state (no external CAS token to go stale against, unlike the old
-    /// per-shard decode cache), so the recovered-and-cached `RefTableState` is always this process's
-    /// authoritative view. Kept as a parameter so existing callers compile unchanged.
+    /// The read side of the snapshot+log protocol has one authoritative cached table; this mounted writer is the
+    /// only writer of `ns`'s ref state.
     const auto rt = acquireReadableRefTableRuntime(ns);
     /// A namespace the catalog does not name resolves nothing and is not born by being asked: a ref that
     /// could exist would have needed a write to put it there, and that write would have birthed the
@@ -406,14 +412,11 @@ std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefOnRuntime(
     if (read_before_state_lock_hook_for_test)
         read_before_state_lock_hook_for_test();
 
-    /// Capture the resolved edge under `state_mutex`, but emit AFTER releasing it: the audit
-    /// sink may re-enter a ledger read that itself takes `state_mutex` (e.g. `resolveRef`), so emitting
-    /// while holding the lock self-deadlocks that reentrant read on the same thread. The reentrancy-safe
-    /// dispatcher additionally serializes delivery, but the same-thread relock is prevented here by the
-    /// lock discipline, not the dispatcher.
+    /// Capture the resolved edge under `state_mutex`, but report AFTER releasing it: the resolve hook may
+    /// re-enter a ledger read that itself takes `state_mutex`, so calling it while holding the lock
+    /// self-deadlocks that reentrant read on the same thread.
     ManifestRef resolved_ref;
     uint64_t resolved_published_at_ms = 0;
-    std::optional<CasEvent> pending_event;
     {
         std::lock_guard lock(rt->state_mutex);
         const auto it = rt->state.getCommitted().find(ref_name);
@@ -423,26 +426,9 @@ std::optional<CasRefLedger::PinnedResolution> CasRefLedger::resolveRefOnRuntime(
         const RefCommittedRow & row = it->second;
         resolved_ref = row.manifest_ref;
         resolved_published_at_ms = row.published_at_ms;
-        /// A resolved ref points to its manifest (the read-path entry point). `object_hash` is the manifest
-        /// instance id the ref names; pairs with a later readManifest ReadMissing if that body is gone.
-        /// `Deferred` (used only by `CachedPartFolderAccess::resolve` on the `getView` call path) skips this
-        /// emit; the caller decides, once it knows whether the access as a whole did real resolve work,
-        /// whether to emit the identical event itself — see `ResolveAudit`'s doc comment.
-        if (audit == ResolveAudit::Emit && hasEventSink())
-        {
-            CasEvent _ev0;
-            _ev0.type = CasEventType::RefResolve;
-            _ev0.namespace_ = ns.string();
-            _ev0.ref_name = ref_name;
-            _ev0.object_kind = CasEventObjectKind::Manifest;
-            _ev0.object_hash = manifestRefDebugString(row.manifest_ref);
-            _ev0.outcome = "resolved";
-            _ev0.reason = "read-side resolve of a ref to its part manifest";
-            pending_event = std::move(_ev0);
-        }
     }
-    if (pending_event)
-        emitEvent(std::move(*pending_event));
+    if (audit == ResolveAudit::Emit)
+        noteRefResolved(ns, ref_name);
     return PinnedResolution{
         .resolved = Resolved{
             .manifest_id = ManifestId{.root_namespace = ns, .ref = resolved_ref},
@@ -827,7 +813,6 @@ void CasRefLedger::cancelIdleOwnCreatingRows(
         /// Otherwise the name became busy or the row changed: nothing was written for it.
         if (outcome != CasRefCatalog::StalledCreatingCancelOutcome::Cancelled)
             continue;
-        ProfileEvents::increment(ProfileEvents::CASOwnCreatingCancelled);
         LOG_INFO(getLogger("CasRefLedger"),
             "CAS namespace '{}': cancelled this mount's own `Creating` row, life {}, writer epoch {}: no admission "
             "of the name was in flight when the cancel was decided",
@@ -983,7 +968,7 @@ std::shared_ptr<CasRefLedger::RefTableRuntime> CasRefLedger::acquireReadableRefT
     /// runtime.
     if (auto current = lookupRefTableRuntime(ns))
     {
-        refuseUnlessAdmitted(mount_requests.resume(current->admitted_fence_generation), "resident readable runtime");
+        refuseUnlessAdmitted(mount_requests.resume(current->admitted_fence_generation), "resident readable runtime", RefusedKind::Read);
         {
             std::lock_guard queue_lock(ref_queue_mutex);
             if (current->removal_admission_closed)
@@ -1001,7 +986,7 @@ std::shared_ptr<CasRefLedger::RefTableRuntime> CasRefLedger::acquireReadableRefT
     ColdAdmission admission = beginColdAdmission(ns);
     CasOperation op = mount_requests.resume(admitted_generation);
     const CasRefCatalog::Snapshot first_catalog = CasRefCatalog::read(op, layout);
-    refuseUnlessAdmitted(op, "cold readable runtime admission");
+    refuseUnlessAdmitted(op, "cold readable runtime admission", RefusedKind::Read);
     first_catalog.life_index.throwIfAmbiguous("CAS cold readable runtime admission");
     const auto it = std::find_if(first_catalog.catalog.entries.begin(), first_catalog.catalog.entries.end(),
         [&](const CatalogEntry & entry) { return entry.ns == ns; });
@@ -1021,7 +1006,7 @@ std::shared_ptr<CasRefLedger::RefTableRuntime> CasRefLedger::acquireReadableRefT
     /// is deliberately immediately before the queue-locked fence/slot recheck in
     /// `acquireRefTableRuntime`; the held-handle warm path above pays none.
     const CasRefCatalog::Snapshot second_catalog = CasRefCatalog::read(op, layout);
-    refuseUnlessAdmitted(op, "cold readable runtime admission");
+    refuseUnlessAdmitted(op, "cold readable runtime admission", RefusedKind::Read);
     /// The first read's ambiguity validation does not cover an aliasing incarnation admitted BETWEEN
     /// the reads; physical life-owned keys use only the incarnation, so an ambiguous second cut must
     /// refuse admission even when this namespace's own row is untouched.
@@ -1160,7 +1145,6 @@ void CasRefLedger::checkRecoveryStillAdmitted(const RootNamespace & ns, RefTable
     if (rt.recovery_cancel_requested.load(std::memory_order_acquire))
     {
         cancelled = true;
-        ProfileEvents::increment(ProfileEvents::CASRefRecoveryCancelled);
         throwCasRequestRetryLater(fmt::format(
             "CAS ref-table recovery for namespace '{}' was cancelled by a self-remount before the mount "
             "fence was re-armed; the last attempt's fate is unresolved and nothing is installed — the next "
@@ -1345,7 +1329,8 @@ std::optional<RecoveryResult> CasRefLedger::runRecoveryWalkOnce(
         .open_transition = std::nullopt,
         .ckpt_token = accepted.etag,
         .confirm_base_after_end = false,
-        .old_frontier = grounding.committed_through};
+        .old_frontier = grounding.committed_through,
+        .fixed_end = std::nullopt};
 
     size_t slot_attempts_this_epoch = 0;
     for (;;)
@@ -1457,8 +1442,6 @@ std::optional<RecoveryResult> CasRefLedger::runRecoveryWalkOnce(
                 throw;
             }
             adjudicate_retained_attempt(id, occupant_object->bytes);
-            ProfileEvents::increment(refLogTxnIsEpochSeal(*occupant)
-                ? ProfileEvents::CASRefRecoveryEpochSealAdopted : ProfileEvents::CASRefRecoveryStragglerAdopted);
             const std::optional<RefTxnId> successor = refChainSuccessor(*occupant);
             const std::optional<RefEpochTransition> transition = refEpochTransitionOf(*occupant);
             if (!applied_under_unmoved_base(std::move(*occupant), occupant_object->bytes.size()))
@@ -1473,7 +1456,8 @@ std::optional<RecoveryResult> CasRefLedger::runRecoveryWalkOnce(
                 .open_transition = transition,
                 .ckpt_token = accepted.etag,
                 .confirm_base_after_end = false,
-                .old_frontier = std::nullopt};
+                .old_frontier = std::nullopt,
+                .fixed_end = std::nullopt};
             continue;
         }
 
@@ -1605,9 +1589,15 @@ NamespaceLifeId CasRefLedger::resolveNamespaceLife(
         /// A DIFFERENT actor's `Creating` entry. It may still be mid-flight (retry later, against a
         /// fresh read -- never busy-loop this instant) or provably dead, in which case reconciliation
         /// steals it onto our own fence and this open resumes `completeCreation` itself.
+        CreatorSlotStatus creator_slot_status = CreatorSlotStatus::Live;
+        std::optional<uint64_t> creator_slot_epoch;
         const auto reconcile_outcome = CasRefCatalog::reconcileStaleCreator(
             op, layout, *it, our_fence,
-            [&](const CreatorFence & f) { return isCreatorFenceTerminal(op, layout, f.server_root_id, f.writer_epoch, policy); },
+            [&](const CreatorFence & f)
+            {
+                creator_slot_status = probeCreatorSlot(op, layout, f.server_root_id, f.writer_epoch, policy, &creator_slot_epoch);
+                return creator_slot_status == CreatorSlotStatus::Terminal;
+            },
             policy);
         switch (reconcile_outcome)
         {
@@ -1639,7 +1629,10 @@ NamespaceLifeId CasRefLedger::resolveNamespaceLife(
                     *lifecycle_refusal = true;
                 throwCasWriteRetryLater(fmt::format(
                     "CAS ref-table recovery for namespace '{}': its catalog entry is still Creating "
-                    "under a creator fence that is not yet provably dead; retry later", ns.string()));
+                    "under a creator fence (root '{}', writer epoch {}) that is not yet provably dead: "
+                    "its mount slot {}; retry later",
+                    ns.string(), it->creator->server_root_id, it->creator->writer_epoch,
+                    describeCreatorSlot(creator_slot_status, creator_slot_epoch)));
             case CasRefCatalog::ReconcileCreatorOutcome::EntryChanged:
                 /// Token-exactness failed: someone else already moved this entry. Pace before re-reading.
                 paceReRead();
@@ -1810,7 +1803,6 @@ RefRecoveryOutcome CasRefLedger::ensureRefTableRecovered(
                             "steady state", ns.string(), attempt - 1));
                     }
                     ++rt.recovery_restarts;
-                    ProfileEvents::increment(ProfileEvents::CASRefRecoveryRestarts);
                 }
 
                 /// Each attempt derives its own restart reason, so a prior hole is not misreported as a
@@ -2188,7 +2180,7 @@ void CasRefLedger::enforceRefTableCacheBudget(const RootNamespace & keep_ns)
                 std::unique_lock<std::mutex> slock(rt->state_mutex, std::try_to_lock);
                 if (!slock.owns_lock() || rt->lane_state != RefLaneState::Ready)
                     continue;
-                removal_applied = rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value();
+                removal_applied = rt->state.isTerminal();
             }
             if (rt.use_count() != 1 || rt->leader_active || !rt->pending.empty())
                 continue;   /// re-check under the still-held ref_queue_mutex
@@ -2437,7 +2429,7 @@ bool CasRefLedger::drainRefLanesForShutdown(uint64_t wait_budget_ms)
 RefTxnId CasRefLedger::appendRefOps(const RootNamespace & ns, MutationScope scope,
                              std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                              RootMutationOrigin origin, RootMutationKind kind,
-                             bool skip_stale_precommit_sweep)
+                             bool skip_stale_precommit_sweep, uint32_t * write_attempts)
 {
     if (kind == RootMutationKind::DropNamespace)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
@@ -2449,7 +2441,7 @@ RefTxnId CasRefLedger::appendRefOps(const RootNamespace & ns, MutationScope scop
         append_after_runtime_capture_hook_for_test();
     return appendRefOpsOnRuntime(
         ns, rt, std::move(scope), std::move(build_ops), origin, kind, skip_stale_precommit_sweep,
-        /*terminal_removal_authorized=*/false);
+        /*terminal_removal_authorized=*/false, write_attempts);
 }
 
 
@@ -2498,7 +2490,7 @@ RefTxnId CasRefLedger::appendRefOpsOnRuntime(
     const RootNamespace & ns, const std::shared_ptr<RefTableRuntime> & rt, MutationScope scope,
     std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
     RootMutationOrigin origin, RootMutationKind kind, bool skip_stale_precommit_sweep,
-    bool terminal_removal_authorized)
+    bool terminal_removal_authorized, uint32_t * write_attempts)
 {
     const auto refuse_if_removing = [&]
     {
@@ -2614,6 +2606,8 @@ RefTxnId CasRefLedger::appendRefOpsOnRuntime(
     /// One failure can complete several items, each rethrown on its own caller's thread.
     if (item->error)
         rethrowOwnCopy(item->error);
+    if (write_attempts)
+        *write_attempts = item->committed_attempts;
     return item->committed_id;
 }
 
@@ -3303,7 +3297,6 @@ bool CasRefLedger::ensureEpochOpenForAppend(const RootNamespace & ns, const std:
         }
         logLaneStopped(rt->life, RefLaneState::Closed, live_epoch, "",
             fmt::format("the chain is already in epoch {}", chain_epoch));
-        ProfileEvents::increment(ProfileEvents::CASRefAppendSealRejected);
         fail_pending(std::make_exception_ptr(Exception(ErrorCodes::INVALID_STATE,
             "CAS ref-log append for namespace '{}': writer epoch {} was CLOSED by a successor's tombstone "
             "naming epoch {}; nothing was sent. This mount's append lane resumes only under a later epoch",
@@ -3471,7 +3464,6 @@ bool CasRefLedger::ensureEpochOpenForAppend(const RootNamespace & ns, const std:
             }
             logLaneStopped(rt->life, RefLaneState::Closed, live_epoch, attempt.key,
                 fmt::format("a successor's tombstone naming epoch {} holds the slot", occupant->transition->next_epoch));
-            ProfileEvents::increment(ProfileEvents::CASRefAppendSealRejected);
             fail_pending(std::make_exception_ptr(Exception(ErrorCodes::INVALID_STATE,
                 "CAS ref-log append for namespace '{}': writer epoch {} was CLOSED by a successor's tombstone at "
                 "{}-{} naming epoch {}; nothing was sent. This mount's append lane resumes only under a later epoch",
@@ -3516,7 +3508,6 @@ bool CasRefLedger::ensureEpochOpenForAppend(const RootNamespace & ns, const std:
     }
     else if (const auto * refused = std::get_if<Refused>(&*written))
     {
-        ProfileEvents::increment(ProfileEvents::CASRefAppendDefiniteFailure);
         release_unsent(fmt::format("the store refused it: {}", refused->message));
         return false;
     }
@@ -3524,7 +3515,6 @@ bool CasRefLedger::ensureEpochOpenForAppend(const RootNamespace & ns, const std:
     {
         if (!gave_up->sent_any)
         {
-            ProfileEvents::increment(ProfileEvents::CASRefAppendPreAttemptRefused);
             release_unsent("it was refused before any request was sent");
             return false;
         }
@@ -3780,7 +3770,6 @@ void CasRefLedger::flushRefBatch(const RootNamespace & ns, const std::shared_ptr
         /// --- PLAN ---
         std::set<String> seen_refs;
         size_t selected = 0;         /// contiguous front items to carve
-        bool scope_cut = false;      /// a duplicate ref name ended the selection early
         for (const auto & candidate : rt->pending)
         {
             if (selected >= cap)
@@ -3802,10 +3791,7 @@ void CasRefLedger::flushRefBatch(const RootNamespace & ns, const std::shared_ptr
             bool already_seen = false;
             cand_scope.forEachName([&](const String & name) { already_seen = already_seen || seen_refs.contains(name); });
             if (already_seen)
-            {
-                scope_cut = true;
                 break;
-            }
             cand_scope.forEachName([&](const String & name) { seen_refs.insert(name); });
             if (carve_hook_for_test)
                 carve_hook_for_test(CarvePhaseForTest::PlanBatchGrow);
@@ -3833,10 +3819,6 @@ void CasRefLedger::flushRefBatch(const RootNamespace & ns, const std::shared_ptr
             rt->carved.push_back(rt->pending.front());   /// and into the confirm-visible mirror
             rt->pending.pop_front();
         }
-
-        /// Deferred past the plan (spec §2) so the plan phase performs no observable mutation.
-        if (scope_cut)
-            ProfileEvents::increment(ProfileEvents::CASRefBatchScopeCuts);
     }
     if (batch.empty())
         return;   /// raced: everything was carved by a previous flush of this leader
@@ -4501,9 +4483,6 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
     /// rejected and the lane resumes only under a later epoch.
     const auto reject_append_at_successor_seal = [&]
     {
-        /// Counted: this writer was deposed, and a lane that keeps landing here is a mount that lost its
-        /// lease and does not know it yet.
-        ProfileEvents::increment(ProfileEvents::CASRefAppendSealRejected);
         {
             std::lock_guard lock(rt->state_mutex);
             rt->append_attempt.reset();
@@ -4670,7 +4649,6 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
                 rt->lane_state = RefLaneState::Ready;
             }
         }
-        ProfileEvents::increment(ProfileEvents::CASRefAppendDefiniteFailure);
         complete_error(chunk_survivors, makeCasWriteRetryLaterExceptionPtr(fmt::format(
             "CAS ref-log append for namespace '{}' definitively failed ({}); "
             "cached state is unchanged and txn id {}-{} was never used (a retry re-derives it); "
@@ -4712,12 +4690,6 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
                     rt->lane_state = RefLaneState::Ready;
                 }
             }
-            /// Count it. Before this arm existed these refusals bumped `CASRefAppendWedged`, so
-            /// removing the wedge also removed the only signal they were happening at all -- and a
-            /// soak oracle watching that counter fall could not tell "the fix works" from "nothing
-            /// happened". A separate event keeps both readings available: the wedge counter now means
-            /// only genuinely ambiguous appends, and this one means availability preserved.
-            ProfileEvents::increment(ProfileEvents::CASRefAppendPreAttemptRefused);
             /// The id is not consumed: it was derived from `greatest_applied`, which this
             /// refusal leaves exactly as it was, so the next caller on this table derives the SAME id
             /// and the durable stream keeps no trace of the refusal. That is the free half of the
@@ -4850,11 +4822,13 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
             carve_hook_for_test(CarvePhaseForTest::PostInstallPreAck);
         ProfileEvents::increment(ProfileEvents::CASRefBatchFlushes);
         ProfileEvents::increment(ProfileEvents::CASRefBatchedMutations, chunk_survivors.size());
+        const uint32_t append_attempts = attemptsSent(*written);
         {
             std::lock_guard<std::mutex> g(ref_queue_mutex);
             for (const auto & it : chunk_survivors)
             {
                 it->committed_id = id;
+                it->committed_attempts = append_attempts;
                 it->done = true;
             }
             rt->cv.notify_all();
@@ -5066,7 +5040,7 @@ void CasRefLedger::advancePublishBackoff(RefTableRuntime & rt)
         ? config.snapshot_publish_backoff_initial_ms
         : std::min<uint64_t>(rt.publish_backoff_ms * 2, config.snapshot_publish_backoff_max_ms);
     rt.publish_backoff_until_ms = boot_ms_now_fn() + rt.publish_backoff_ms;
-    ProfileEvents::increment(ProfileEvents::CASRefSnapshotPublishBackoff);
+    ProfileEvents::increment(ProfileEvents::CASRefSnapshotPublishBackoffs);
 }
 
 void CasRefLedger::resetPublishBackoff(RefTableRuntime & rt)
@@ -5101,6 +5075,15 @@ std::optional<RefTxnId> CasRefLedger::newestPublishedSnapshotIdForTest(const Roo
         return std::nullopt;
     std::lock_guard lock(rt->state_mutex);
     return rt->newest_snapshot_id;
+}
+
+uint64_t CasRefLedger::snapshotPublishBackoffMsForTest(const RootNamespace & ns)
+{
+    const auto rt = lookupRefTableRuntime(ns);
+    if (!rt)
+        return 0;
+    std::lock_guard lock(rt->state_mutex);
+    return rt->publish_backoff_ms;
 }
 
 bool CasRefLedger::refRecoveryCancelRequestedForTest(const RootNamespace & ns)
@@ -5347,10 +5330,6 @@ bool CasRefLedger::tryPublishSnapshotAndAdvanceCheckpointOnceOnRuntimeImpl(
     try
     {
         const CkptPublishOutcome outcome = publishCkptSnapshot(op, layout, rt->life, candidate_x);
-        if (outcome == CkptPublishOutcome::Published)
-            ProfileEvents::increment(ProfileEvents::CASRefCheckpointPublished);
-        else if (outcome == CkptPublishOutcome::IdenticalSkip)
-            ProfileEvents::increment(ProfileEvents::CASRefCheckpointIdenticalSkip);
         ckpt_advanced = ckptPublicationDurable(outcome);
         superseded = outcome == CkptPublishOutcome::Superseded;
     }
@@ -5402,8 +5381,6 @@ bool CasRefLedger::tryPublishSnapshotAndAdvanceCheckpointOnceOnRuntimeImpl(
         /// region and underflow the unsigned counter.
         clampedCounterSub(rt->tail_count_since_snapshot, captured_count);
         clampedCounterSub(rt->tail_bytes_since_snapshot, captured_bytes);
-        /// logs-per-table-after-snapshot: the tail this publish compacted.
-        ProfileEvents::increment(ProfileEvents::CASRefSnapshotTailLogs, captured_count);
         rt->newest_snapshot_id = candidate_x;
         /// The new cache-weight base is exactly the snapshot
         /// we just encoded and PUT, so its body size is the fresh base weight -- no re-encode needed.
@@ -5440,7 +5417,6 @@ void CasRefLedger::sweepStalePrecommitsForRead(const RootNamespace & ns, const s
     }
     catch (...)
     {
-        ProfileEvents::increment(ProfileEvents::CASRefSweepDeferred);
         tryLogCurrentException(getLogger("CasPool"),
             "CAS stale-precommit sweep deferred for namespace '" + ns.string()
                 + "' (a read-only caller observed the failure and is proceeding with its own read)");
@@ -5501,7 +5477,6 @@ void CasRefLedger::advancePrecommitSweepBackoff(RefTableRuntime & rt)
         ? config.precommit_sweep_backoff_initial_ms
         : std::min<uint64_t>(rt.precommit_sweep_backoff_ms * 2, config.precommit_sweep_backoff_max_ms);
     rt.precommit_sweep_backoff_until_ms = boot_ms_now_fn() + rt.precommit_sweep_backoff_ms;
-    ProfileEvents::increment(ProfileEvents::CASRefSweepRearmed);
 }
 
 void CasRefLedger::resetPrecommitSweepBackoff(RefTableRuntime & rt)
@@ -5565,9 +5540,7 @@ void CasRefLedger::sweepStalePrecommitsNow(const RootNamespace & ns, const std::
             },
             RootMutationOrigin::Writer, RootMutationKind::ReclaimPrecommit);
 
-        /// Audit each binding this sweep reclaimed, so
-        /// `system.cas_log` records the reclaim and the "abandoned precommits
-        /// reclaimed" counter is falsifiable (it had ZERO emit sites before). A binding gathered above
+        /// Audit each binding this sweep reclaimed in `system.cas_log`. A binding gathered above
         /// that is GONE from the live state after the committed append was reclaimed by this sweep's
         /// work -- either this chunk's own ops or this lane's just-resolved wedged predecessor txn (a
         /// PRIOR attempt of this same sweep whose ack was lost); one still present was skipped by the
@@ -5580,20 +5553,16 @@ void CasRefLedger::sweepStalePrecommitsNow(const RootNamespace & ns, const std::
                 if (!rt->state.getPrecommits().contains({ref_name, mref}))
                     reclaimed.emplace_back(ref_name, mref);
         }
-        ProfileEvents::increment(ProfileEvents::CASRefStalePrecommitsReclaimed, reclaimed.size());
         for (const auto & [ref_name, mref] : reclaimed)
         {
+            /// No `ref_log_id`: the removal may have landed in the resolved predecessor append, not this one.
             EventEmitter{*this}.emit([&](CasEvent & e)
             {
-                e.type = CasEventType::PrecommitReclaim;
+                classifyEvent(e, CasLogEventType::PrecommitRemove, CasEventStatus::Ok, CasReasonCode::WriterSuperseded);
                 e.namespace_ = ns.string();
                 e.ref_name = ref_name;
-                e.object_kind = CasEventObjectKind::Root;
-                e.object_hash = manifestRefDebugString(mref);
-                e.reason = "stale-precommit sweep: dangling precommit of a superseded writer incarnation "
-                           "reclaimed by the successor's fenced sweep";
-                e.detail = {{"stale_writer_epoch", std::to_string(mref.writer_epoch)},
-                            {"live_writer_epoch", std::to_string(live_epoch)}};
+                e.manifest_id = manifestRefDebugString(mref);
+                e.writer_epoch = mref.writer_epoch;
             });
         }
     }
@@ -5606,6 +5575,7 @@ void CasRefLedger::dropRef(const RootNamespace & ns, const String & ref_name)
     /// exact committed binding must exist; `build_ops` reads it off the CURRENT batch-validation state,
     /// so a concurrently-co-batched publish/drop of a DIFFERENT ref sees a consistent view.
     ManifestRef dropped_ref;
+    uint32_t append_attempts = 0;
     const RefTxnId txn_id = appendRefOps(ns, MutationScope::ref(ref_name),
         [&](const RefTableState & state) -> std::vector<RefOp>
         {
@@ -5621,23 +5591,20 @@ void CasRefLedger::dropRef(const RootNamespace & ns, const String & ref_name)
             op.old_binding = RefOwnerBinding{RefOwnerKind::Committed, ref_name, dropped_ref};
             return {op};
         },
-        RootMutationOrigin::Writer, RootMutationKind::Drop);
+        RootMutationOrigin::Writer, RootMutationKind::Drop, /*skip_stale_precommit_sweep=*/false, &append_attempts);
 
     /// The ref was dropped (a removal operation GC folds as a true removal). `object_hash` is the
     /// manifest the ref named, so a part's "publish -> drop" life is reconstructable from the rows.
-    if (hasEventSink())
+    EventEmitter{*this}.emitContained([&](CasEvent & e)
     {
-        CasEvent _ev3;
-        _ev3.type = CasEventType::RefDrop;
-        _ev3.namespace_ = ns.string();
-        _ev3.ref_name = ref_name;
-        _ev3.object_kind = CasEventObjectKind::Manifest;
-        _ev3.object_hash = manifestRefDebugString(dropped_ref);
-        _ev3.at_version = txn_id.ref_sequence;
-        _ev3.outcome = "ok";
-        _ev3.reason = "dropRef: appended an owner_transition removal ref-log transaction";
-        emitEvent(std::move(_ev3));
-    }
+        classifyEvent(e, CasLogEventType::RefDrop, CasEventStatus::Ok);
+        if (append_attempts)
+            e.attempts = append_attempts;
+        e.namespace_ = ns.string();
+        e.ref_name = ref_name;
+        e.manifest_id = manifestRefDebugString(dropped_ref);
+        e.ref_log_id = renderRefTxnId(txn_id);
+    });
 }
 
 
@@ -5728,7 +5695,7 @@ NamespaceLifeId CasRefLedger::namespaceLife(const RootNamespace & ns)
             if (!recovery_error && !life_removed)
             {
                 std::lock_guard state_lock(rt->state_mutex);
-                terminal = rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value();
+                terminal = rt->state.isTerminal();
             }
             if (!recovery_error && !life_removed && !terminal)
                 return rt->life;
@@ -5796,7 +5763,7 @@ void CasRefLedger::refuseTerminalLife(const RootNamespace & ns, RefTableRuntime 
     /// Bytes written under a removed life are swept by the dead-life janitor, so the caller must not be
     /// handed one to write into. A never-born stream is also `Removed` but has no `remove_txn_id`.
     std::lock_guard lock(rt.state_mutex);
-    if (rt.state.getLifecycle() != RefLifecycle::Live && rt.state.getRemoveTxnId().has_value())
+    if (rt.state.isTerminal())
         throwCasWriteRetryLater(fmt::format(
             "CAS namespace '{}': its resident life {} is already removed; retry after the removal completes",
             ns.string(), renderIncarnation(rt.life.incarnation)));
@@ -5817,7 +5784,7 @@ std::optional<NamespaceLifeId> CasRefLedger::namespaceFilesLifeIfReadable(const 
     std::lock_guard<std::mutex> lock(rt->state_mutex);
     /// A stale already-held runtime may have applied the terminal before catalog invalidation reaches
     /// it. Preserve the stated stale-or-not-found contract by hiding that terminal view.
-    if (rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value())
+    if (rt->state.isTerminal())
         return std::nullopt;
     return rt->life;
 }
@@ -5829,7 +5796,7 @@ bool CasRefLedger::namespaceStillLogicallyPresent(const RootNamespace & ns)
     /// short of that falls through to the exact cold-path observation below.
     if (const auto current = lookupRefTableRuntime(ns))
     {
-        refuseUnlessAdmitted(mount_requests.resume(current->admitted_fence_generation), "resident namespace presence");
+        refuseUnlessAdmitted(mount_requests.resume(current->admitted_fence_generation), "resident namespace presence", RefusedKind::Read);
         bool closed = false;
         {
             std::lock_guard<std::mutex> queue_lock(ref_queue_mutex);
@@ -5853,7 +5820,7 @@ bool CasRefLedger::namespaceStillLogicallyPresent(const RootNamespace & ns)
     ColdAdmission admission = beginColdAdmission(ns);
     CasOperation op = mount_requests.resume(admitted_generation);
     const CasRefCatalog::Snapshot first_catalog = CasRefCatalog::read(op, layout);
-    refuseUnlessAdmitted(op, "namespace presence probe");
+    refuseUnlessAdmitted(op, "namespace presence probe", RefusedKind::Read);
     if (namespace_presence_probe_after_first_read_hook_for_test)
         namespace_presence_probe_after_first_read_hook_for_test();
     const auto find_entry = [&ns](const CasRefCatalog::Snapshot & snap) -> const CatalogEntry *
@@ -5874,7 +5841,7 @@ bool CasRefLedger::namespaceStillLogicallyPresent(const RootNamespace & ns)
         /// answers present: `true` is always the safe direction, and the caller's next poll runs the
         /// full state dispatch against a fresh observation.
         const CasRefCatalog::Snapshot second_catalog = CasRefCatalog::read(op, layout);
-        refuseUnlessAdmitted(op, "namespace presence probe");
+        refuseUnlessAdmitted(op, "namespace presence probe", RefusedKind::Read);
         if (find_entry(second_catalog))
             return true;
         return false;   /// no catalog row in two atomic observations: proven absent
@@ -5904,7 +5871,7 @@ bool CasRefLedger::namespaceStillLogicallyPresent(const RootNamespace & ns)
         bool this_incarnation_terminal = false;
         {
             std::lock_guard<std::mutex> lock(rt->state_mutex);
-            this_incarnation_terminal = rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value();
+            this_incarnation_terminal = rt->state.isTerminal();
         }
         if (!this_incarnation_terminal)
             return true;   /// removal admitted but not yet terminal: cleanup work remains
@@ -5914,7 +5881,7 @@ bool CasRefLedger::namespaceStillLogicallyPresent(const RootNamespace & ns)
     }
 
     const CasRefCatalog::Snapshot post_terminal_catalog = CasRefCatalog::read(op, layout);
-    refuseUnlessAdmitted(op, "namespace presence probe");
+    refuseUnlessAdmitted(op, "namespace presence probe", RefusedKind::Read);
     const CatalogEntry * post_terminal_entry = find_entry(post_terminal_catalog);
     if (life_removed)
         return post_terminal_entry != nullptr;
@@ -5958,12 +5925,15 @@ DropNamespaceStats CasRefLedger::dropNamespaceImpl(
     {
         const CatalogEntry & observed = *initial_it;
         CasOperation cancel_op = mount_requests.resume(fence_generation_fn());
+        CreatorSlotStatus creator_slot_status = CreatorSlotStatus::Live;
+        std::optional<uint64_t> creator_slot_epoch;
         switch (CasRefCatalog::cancelStalledCreating(
             cancel_op, layout, observed,
             [&](const CreatorFence & creator)
             {
-                return isCreatorFenceTerminal(
-                    cancel_op, layout, creator.server_root_id, creator.writer_epoch, policy);
+                creator_slot_status = probeCreatorSlot(
+                    cancel_op, layout, creator.server_root_id, creator.writer_epoch, policy, &creator_slot_epoch);
+                return creator_slot_status == CreatorSlotStatus::Terminal;
             },
             /// The mount fence `cancel_op` checks is read live, so there is nothing to refresh.
             [](const Retry &) {},
@@ -5975,7 +5945,9 @@ DropNamespaceStats CasRefLedger::dropNamespaceImpl(
             case CasRefCatalog::StalledCreatingCancelOutcome::CreatorFenceStillLive:
                 throwCasWriteRetryLater(fmt::format(
                     "CAS namespace removal '{}': its catalog entry is still Creating under a creator "
-                    "fence that is not yet provably terminal; retry later", ns.string()));
+                    "fence (root '{}', writer epoch {}) that is not yet provably terminal: its mount slot {}; retry later",
+                    ns.string(), observed.creator->server_root_id, observed.creator->writer_epoch,
+                    describeCreatorSlot(creator_slot_status, creator_slot_epoch)));
             case CasRefCatalog::StalledCreatingCancelOutcome::EntryChanged:
             {
                 /// Another actor, such as the GC leader, cancelled the row first: the same answer as no row.
@@ -6022,7 +5994,7 @@ DropNamespaceStats CasRefLedger::dropNamespaceImpl(
         /// already own `_ckpt` or `_files`, so it still needs durable birth+terminal evidence before GC
         /// may delete its catalog row.
         std::lock_guard lock(rt->state_mutex);
-        if (rt->state.getLifecycle() != RefLifecycle::Live && rt->state.getRemoveTxnId().has_value())
+        if (rt->state.isTerminal())
             return {};
     }
 
@@ -6206,7 +6178,7 @@ DropNamespaceStats CasRefLedger::dropNamespaceImpl(
     appendRefOpsOnRuntime(ns, rt, MutationScope::wholeShard(),
         [&](const RefTableState & state) -> std::vector<RefOp>
         {
-            if (state.getLifecycle() != RefLifecycle::Live && state.getRemoveTxnId().has_value())
+            if (state.isTerminal())
                 return {};   /// raced: another caller already removed it since our check above
 
             std::vector<RefOp> ops;

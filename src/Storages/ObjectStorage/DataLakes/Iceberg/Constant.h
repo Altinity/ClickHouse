@@ -89,6 +89,10 @@ DEFINE_ICEBERG_FIELD(file_sequence_number);
 DEFINE_ICEBERG_FIELD(snapshot_id);
 DEFINE_ICEBERG_FIELD(statistics);
 DEFINE_ICEBERG_FIELD(properties);
+
+/// Table property that holds the Iceberg name mapping: names of the columns of data files without field ids -> field ids.
+constexpr const char * name_mapping_property = "schema.name-mapping.default";
+
 DEFINE_ICEBERG_FIELD(owner);
 DEFINE_ICEBERG_FIELD(column_sizes);
 DEFINE_ICEBERG_FIELD(value_counts);
@@ -129,6 +133,7 @@ DEFINE_ICEBERG_FIELD_ALIAS(element_required, element-required);
 DEFINE_ICEBERG_FIELD_ALIAS(key_id, key-id);
 DEFINE_ICEBERG_FIELD_ALIAS(value_id, value-id);
 DEFINE_ICEBERG_FIELD_ALIAS(value_required, value-required);
+DEFINE_ICEBERG_FIELD_ALIAS(initial_default, initial-default);
 DEFINE_ICEBERG_FIELD_ALIAS(last_partition_id, last-partition-id);
 DEFINE_ICEBERG_FIELD_ALIAS(order_id, order-id);
 DEFINE_ICEBERG_FIELD_ALIAS(default_sort_order_id, default-sort-order-id);

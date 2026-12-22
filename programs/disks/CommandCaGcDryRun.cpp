@@ -24,8 +24,24 @@ public:
     {
         command_name = "cas-gc-dryrun";
         exits_nonzero_on_error = true;
-        description = "Preview the next GC round's deletes for a content-addressed pool (read-only, no deletes). "
-            "Prints `preview_deletes=N` and `snapshot=none|adopted`, then the rows; exits with status 1 on failure.";
+        description = "Preview the next GC round's deletes for a content-addressed pool "
+            "(the disk must be opened read-only; nothing is written). "
+            "The preview reads the adopted snapshot, so it can over-report while writes are active. "
+            "Prints `blobs_previewed=N` and `is_snapshot_adopted=0|1`, "
+            "then one `gc_shard=<shard> blobs_previewed=<count|NULL> status=<Ok|Failed> reason_code=<None|GCRunCorrupted>` line per shard "
+            "of `gc/state`, when present (a shard a round would refuse is `Failed`, has `NULL` in place of the count and carries its "
+            "refusal as `detail`), "
+            "then one `blob_state<TAB>object_key<TAB>stored_bytes` row per previewed candidate; "
+            "`stored_bytes` is: for `Unreachable`, the observed stored size; "
+            "for `Pending` and `Candidate`, the recorded body size including its envelope; "
+            "for `Standing`, the expected deletion-intent size. "
+            "`is_snapshot_adopted=0` means no baseline yet. "
+            "`1` means the fold seal named by `gc/state` was read; the result can be empty. "
+            "When a round would refuse the runs of a GC shard as corrupt, "
+            "prints the rest of the preview, then fails with `CORRUPTED_DATA`. "
+            "Fails with `ABORTED` when the snapshot was not read: `gc/state` kept moving, vanished, or went back a generation. "
+            "Fails with `CORRUPTED_DATA` when `gc/state` names a fold seal that is absent and `gc/state` did not move. "
+            "A non-interactive invocation exits with status 1 when the command fails.";
     }
 
     void executeImpl(const CommandLineOptions &, DisksClient & client) override
@@ -46,15 +62,9 @@ public:
             throw Exception(ErrorCodes::CORRUPTED_DATA,
                 "cas-gc-dryrun: {}. Details: /antalya/cas/operations/debugging#gc-bookkeeping-corrupt", preview.missing_seal);
 
-        std::cout << "preview_deletes=" << preview.deletes.size() << "\n";
-        std::cout << "snapshot=" << (preview.snapshot == Cas::Gc::SnapshotVerdict::Adopted ? "adopted" : "none") << "\n";
-        for (const auto & p : preview.deletes)
-            std::cout << p.reason << "\t" << p.key << "\t" << p.size << "\n";
+        preview.writeTo(std::cout);
         if (preview.refused_shards.empty())
             return;
-        std::cout << "refused_shards=" << preview.refused_shards.size() << "\n";
-        for (const String & refusal : preview.refused_shards)
-            std::cout << "refused\t" << refusal << "\n";
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "cas-gc-dryrun: a GC round refuses the runs of {} GC shard(s) as corrupt; their rows are not previewed",
             preview.refused_shards.size());

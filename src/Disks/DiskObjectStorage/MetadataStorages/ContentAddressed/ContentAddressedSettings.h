@@ -80,6 +80,10 @@ struct ContentAddressedSettings
     bool skipAccessCheck() const;
     Cas::StagingBackend stagingBackend() const;
 
+    /// `cas_<name>=<value>` for every non-obsolete setting, plus `skip_access_check`, in declaration order.
+    /// None of them is a credential, so the string is safe to log.
+    std::string describeEffective() const;
+
 private:
     /// The parsed enum values live inside `impl` (defined in the .cpp, where the forward-declared
     /// `Cas::StagingBackend` type is complete), not as members here.

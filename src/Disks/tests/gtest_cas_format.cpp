@@ -24,8 +24,8 @@ TEST(CASFormat, RegistryTypeStringsArePinnedClosedSet)
         "cas_blob", "cas_blob_meta", "cas_pool_meta", "cas_ref_log", "cas_ref_snap",
         "cas_ref_ckpt", "cas_ref_catalog", "cas_gc_maintenance_state", "cas_part_manifest",
         "cas_run", "cas_fold_seal", "cas_gc_state", "cas_gc_hb", "cas_gc_outcomes",
-        "cas_owner", "cas_epoch", "cas_mount_lease", "cas_blob_intent"};
-    ASSERT_EQ(expected.size(), 18u);
+        "cas_owner", "cas_epoch", "cas_mount_lease", "cas_blob_intent", "cas_fold_stats"};
+    ASSERT_EQ(expected.size(), 19u);
 
     std::set<std::string_view> actual;
     for (const auto id : allRegisteredFormatIds())

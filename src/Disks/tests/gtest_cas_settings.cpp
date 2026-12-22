@@ -10,7 +10,6 @@
 #include <Poco/StreamChannel.h>
 #include <Poco/Util/XMLConfiguration.h>
 #include <filesystem>
-#include <limits>
 #include <sstream>
 #include <unistd.h>
 
@@ -34,6 +33,8 @@ namespace DB::ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 gc_snapshot_generations_to_keep;
     extern const ContentAddressedSettingsUInt64 gc_interval_sec;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_initial_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_max_keys_in_flight;
     extern const ContentAddressedSettingsUInt64 gc_round_graduation_budget;
     extern const ContentAddressedSettingsUInt64 gc_meta_pool_size;
     extern const ContentAddressedSettingsUInt64 gc_round_intent_create_budget;
@@ -181,6 +182,7 @@ TEST(CASContentAddressedSettings, RetiredGcSettingsStillLoad)
     EXPECT_EQ(configured.gc_round_intent_create_budget, defaults.gc_round_intent_create_budget);
     EXPECT_EQ(configured.gc_round_redelete_budget, defaults.gc_round_redelete_budget);
     EXPECT_EQ(configured.gc_io_concurrency, defaults.gc_io_concurrency);
+    EXPECT_EQ(Cas::PoolConfig{}.gc_io_concurrency, 48u);
 }
 
 TEST(CASContentAddressedSettings, RetiredCreateBudgetAppliesWhenTheNewOneIsNotSet)
@@ -217,6 +219,15 @@ TEST(CASContentAddressedSettings, IntentSweepPageOutsideOneListResponseIsRefused
                 + "</cas_intent_sweep_list_budget_keys>",
             ErrorCodes::BAD_ARGUMENTS,
             "content_addressed disk: cas_intent_sweep_list_budget_keys must be between 1 and 999 (got " + value + ")");
+}
+
+/// The rebuild has no time limit; a configuration that still sets the removed key does not load.
+TEST(CASContentAddressedSettings, RemovedRebuildTimeBudgetIsUnknown)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_rebuild_time_budget_sec>7</cas_gc_rebuild_time_budget_sec>",
+        ErrorCodes::UNKNOWN_SETTING,
+        "Unknown setting 'cas_gc_rebuild_time_budget_sec'");
 }
 
 TEST(CASContentAddressedSettings, SnapshotGenerationsToKeepZeroIsRefused)
@@ -346,7 +357,7 @@ TEST(CASContentAddressedSettings, InvalidBoundsDiagnosticNamesExternalConfigKeys
         "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_shards>0</cas_gc_shards>",
         ErrorCodes::BAD_ARGUMENTS,
         "content_addressed disk: cas_gc_interval_sec, cas_gc_shards and cas_gc_io_concurrency must be >= 1 "
-        "(got 60, 0, 16)");
+        "(got 60, 0, 48)");
     /// The GC I/O pool is refused at zero for the same reason the shard count is: a zero would be a
     /// silently disabled subsystem rather than a configuration the pool can honour. One is the way to
     /// run the covered GC I/O sequentially.
@@ -376,6 +387,53 @@ TEST(CASSettings, BulkDeleteChunkKeysBoundsAreEnforced)
     ContentAddressedSettings s;
     EXPECT_NO_THROW(s.loadFromConfig(*cfg, "disk", "/scratch", "/scratch", identity_macros));
     EXPECT_EQ(s[ContentAddressedSetting::gc_bulk_delete_chunk_keys].value, 1u);
+}
+
+TEST(CASSettings, BlobDeleteInitialChunkKeysBoundsAreEnforced)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_initial_chunk_keys>1001</cas_gc_blob_delete_initial_chunk_keys>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: gc_blob_delete_initial_chunk_keys must be between 1 and 1000 (got 1001)");
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_initial_chunk_keys>0</cas_gc_blob_delete_initial_chunk_keys>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: gc_blob_delete_initial_chunk_keys must be between 1 and 1000 (got 0)");
+
+    ContentAddressedSettings defaults;
+    EXPECT_EQ(defaults[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value, 8u);
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_initial_chunk_keys>1000</cas_gc_blob_delete_initial_chunk_keys>");
+    ContentAddressedSettings s;
+    EXPECT_NO_THROW(s.loadFromConfig(*cfg, "disk", "/scratch", "/scratch", identity_macros));
+    EXPECT_EQ(s[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value, 1000u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_initial_chunk_keys>3</cas_gc_blob_delete_initial_chunk_keys>",
+                           "ca_gc_blob_delete_initial_chunk_keys_3").gc_blob_delete_initial_chunk_keys, 3u);
+}
+
+TEST(CASSettings, BlobDeleteMaxKeysInFlightIsAtLeastOne)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_max_keys_in_flight>0</cas_gc_blob_delete_max_keys_in_flight>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: gc_blob_delete_max_keys_in_flight must be at least 1 (got 0)");
+
+    ContentAddressedSettings defaults;
+    EXPECT_EQ(defaults[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight].value, 3072u);
+    EXPECT_EQ(Cas::PoolConfig{}.gc_blob_delete_max_keys_in_flight, 3072u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_max_keys_in_flight>100</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_gc_blob_delete_max_keys_in_flight_100").gc_blob_delete_max_keys_in_flight, 100u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_max_keys_in_flight>1000000</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_gc_blob_delete_max_keys_in_flight_1m").gc_blob_delete_max_keys_in_flight, 1000000u);
+}
+
+TEST(CASContentAddressedSettings, GcIoConcurrencyAboveFifteenHundredMounts)
+{
+    EXPECT_EQ(poolConfigOf("<cas_gc_io_concurrency>2000</cas_gc_io_concurrency>", "ca_gc_io_concurrency_2000").gc_io_concurrency, 2000u);
 }
 
 TEST(CASContentAddressedSettings, InvalidEnumDiagnosticsNameExternalConfigKeys)
@@ -867,4 +925,33 @@ TEST(CASContentAddressedSettings, RequestWindowSettingSetsTheWindow)
     DB::Cas::PoolConfig pool_config;
     DB::Cas::setCasRequestWindow(pool_config.cas_request_budget, s[ContentAddressedSetting::request_window_ms].value);
     EXPECT_EQ(pool_config.cas_request_budget.request_window_ms, 90'000u);
+}
+
+TEST(CASContentAddressedSettings, DescribeEffectiveListsResolvedValuesAndSkipsRetiredOnes)
+{
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_interval_sec>7</cas_gc_interval_sec>"
+        "<skip_access_check>true</skip_access_check>");
+    ContentAddressedSettings s;
+    s.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+
+    const std::string text = s.describeEffective();
+    EXPECT_NE(text.find("cas_gc_interval_sec=7 "), std::string::npos) << text;
+    EXPECT_NE(text.find("cas_server_root_id=srv1 "), std::string::npos) << text;
+    EXPECT_NE(text.find("cas_mount_lease_ttl_ms=40000 "), std::string::npos) << text;
+    EXPECT_NE(text.find("skip_access_check=true"), std::string::npos) << text;
+    EXPECT_EQ(text.find("gc_meta_pool_size"), std::string::npos) << text;
+    EXPECT_EQ(text.find("gc_round_graduation_budget"), std::string::npos) << text;
+}
+
+TEST(CASContentAddressedSettings, DescribeEffectivePrintsClampedValueNotConfiguredOne)
+{
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_snapshot_generations_to_keep>1</cas_gc_snapshot_generations_to_keep>");
+    ContentAddressedSettings s;
+    s.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+
+    const std::string text = s.describeEffective();
+    EXPECT_NE(text.find("cas_gc_snapshot_generations_to_keep=2 "), std::string::npos) << text;
 }

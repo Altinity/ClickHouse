@@ -1,0 +1,17 @@
+# `CasGcNoFirstSuccess` of both rule files, scoped to one pool as their headers describe
+# (`job` for the built-in endpoint, `chi` for the operator exporter). Keep the expressions in step with the rule files.
+groups:
+  - name: cas-gc-scoped
+    rules:
+      - alert: CasGcNoFirstSuccess
+        expr: max(ClickHouseAsyncMetrics_CASGCIsLeader_cas{job="cas-pool-a"}) == 1 and on() absent(ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas{job="cas-pool-a"})
+        for: 10m
+        labels:
+          severity: warning
+          endpoint: builtin
+      - alert: CasGcNoFirstSuccess
+        expr: max by (namespace, chi) (chi_clickhouse_metric_CASGCIsLeader_cas{chi="pool-a"}) == 1 unless on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{chi="pool-a"})
+        for: 10m
+        labels:
+          severity: warning
+          endpoint: operator

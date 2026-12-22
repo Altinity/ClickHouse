@@ -86,7 +86,7 @@ struct RefRename
 /// resolves fresh and bypasses the retained view.
 enum class Freshness
 {
-    CachedForLoad,   /// repeated load-window reads; stale-tolerant resolve (allow_stale=true)
+    CachedForLoad,   /// repeated load-window reads
     ForceFresh,      /// mutable per-part reads and write-path source reads; resolve fresh
     StrictValidate,  /// fsck/debug: bypass retained views entirely; fresh resolve + validated read
 };
@@ -267,10 +267,10 @@ public:
     std::shared_ptr<const PartFolderView> getView(const PartRefKey & key, Freshness freshness) const;
 
     /// Ref-only resolution (per-part reads, part-dir existence, publish stamps): no
-    /// manifest is read. `CachedForLoad` = stale-tolerant; other modes force-fresh. `audit` defaults to
-    /// `Emit` so every caller other than `getView` keeps emitting `RefResolve` unchanged; `getView`
-    /// passes `Deferred` and re-emits the event itself once it knows whether a warm view-cache hit
-    /// served the call without doing any real resolve work.
+    /// manifest is read. `freshness` does not change this call: the ledger answers from its authoritative table. `audit` defaults to
+    /// `Emit` so every caller other than `getView` reports the resolve unchanged; `getView` passes
+    /// `Deferred` and reports it itself once it knows whether a warm view-cache hit served the call
+    /// without doing any real resolve work.
     std::optional<Cas::Resolved> resolve(const PartRefKey & key, Freshness freshness,
                                          Cas::ResolveAudit audit = Cas::ResolveAudit::Emit) const;
     bool existsRef(const PartRefKey & key, Freshness freshness) const;
@@ -360,8 +360,11 @@ public:
     /// emits the repoint audit signals and invalidates the cached view. Returns the exact `CommitOutcome`;
     /// `created` is false on both paths, and on the no-op path `manifest_ref` names the manifest already
     /// committed, unchanged.
+    /// `protecting_precommit` must be passed whenever `entries` name blobs this call did not upload itself
+    /// (they are kept alive only by that precommit). If it is no longer live at promote time, the repoint is
+    /// refused with write-retry-later and the rewrite must restart.
     CommitOutcome repointRef(const PartRefKey & key, std::vector<Cas::ManifestEntry> entries, Cas::ProvenanceOp op,
-                             const Cas::ManifestRef & expected);
+                             const Cas::ManifestRef & expected, std::optional<Cas::ManifestRef> protecting_precommit = std::nullopt);
     /// Drops a committed ref and invalidates its retained view after the drop succeeds.
     void dropRef(const PartRefKey & key);
     /// Idempotent removal: absent ref is success; a drop racing between resolve and the shard
@@ -460,11 +463,6 @@ private:
             tryLogCurrentException(getLogger("CachedPartFolderAccess"), failure_message);
         }
     }
-    /// Emits the same `RefResolve` `CasEvent` `CasRefLedger::resolveRef` would have emitted for
-    /// `resolved`, a no-op when no sink is installed. Used by `getView`, which defers the emit from its
-    /// own `resolve(..., ResolveAudit::Deferred)` call so it can skip it on a warm view-cache hit that
-    /// served without any real resolve work.
-    void emitResolveEvent(const PartRefKey & key, const Cas::Resolved & resolved) const;
 
     /// Decision journal for `explain` (test/log-only). Bounded by wholesale
     /// clear — debug state, never consulted by the read/write paths.

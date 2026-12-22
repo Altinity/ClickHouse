@@ -32,13 +32,10 @@ std::optional<String> CasPlainObjects::casGetObject(const String & full_key)
     return result->bytes;
 }
 
-void CasPlainObjects::casRemoveObject(const String & full_key)
+bool CasPlainObjects::casRemoveObject(const String & full_key)
 {
-    /// `removeCurrent` re-heads and retries against a concurrent replacement itself, and reports
-    /// absence (its own no-op) the same way whether the key was never there or just vanished, so the
-    /// result carries nothing this caller acts on differently.
     CasOperation op = requests.admit();
-    op.removeCurrent(full_key, Retry::standard());
+    return op.removeCurrentFound(full_key, Retry::standard()).found_at_start;
 }
 
 void CasPlainObjects::putNamespaceFile(const NamespaceLifeId & life, const String & name, const String & bytes)
@@ -69,9 +66,9 @@ std::vector<String> CasPlainObjects::listNamespaceFiles(const NamespaceLifeId & 
     return names;
 }
 
-void CasPlainObjects::removeNamespaceFile(const NamespaceLifeId & life, const String & name)
+bool CasPlainObjects::removeNamespaceFile(const NamespaceLifeId & life, const String & name)
 {
-    casRemoveObject(layout.namespaceFileKey(life, name));
+    return casRemoveObject(layout.namespaceFileKey(life, name));
 }
 
 void CasPlainObjects::putMountpointObject(const String & key, const String & bytes)
@@ -94,9 +91,9 @@ bool CasPlainObjects::mountpointObjectExists(const String & key)
     return op.head(layout.mountpointObjectKey(key), Retry::standard()).has_value();
 }
 
-void CasPlainObjects::removeMountpointObject(const String & key)
+bool CasPlainObjects::removeMountpointObject(const String & key)
 {
-    casRemoveObject(layout.mountpointObjectKey(key));
+    return casRemoveObject(layout.mountpointObjectKey(key));
 }
 
 }

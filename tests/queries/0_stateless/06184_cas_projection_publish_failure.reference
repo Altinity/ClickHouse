@@ -1,0 +1,12 @@
+before insert_empty OK
+before insert_existing OK
+before merge OK
+before merge_rebuild OK
+before mutation_link OK
+before mutation_rebuild OK
+after insert_empty OK
+after insert_existing OK
+after merge OK
+after merge_rebuild OK
+after mutation_link OK
+after mutation_rebuild OK

@@ -84,7 +84,8 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
     }
 
     /// From here the item is in the queue, and this guard is the only thing that removes it: on every
-    /// exit, normal or by unwinding, it runs the leave step, which allocates nothing and cannot throw.
+    /// exit, normal or by unwinding, it runs the leave step. `leave` is `noexcept`: removing the queue item
+    /// allocates nothing. Exceptions from the post-unlock diagnostics go to `tryLogCurrentException`.
     bool entered_hold = false;
     struct Leave
     {
@@ -214,7 +215,6 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     }
     const auto read_base = [&]() -> std::optional<WriteResult>
     {
-        ProfileEvents::increment(ProfileEvents::CASHotKeyReadStarts);
         CasOperation::Resolved resolved = op.observe(key, policy);
         state.last_seen = resolved.seen;
         base.reset();
@@ -225,8 +225,11 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
         return std::nullopt;
     };
     if (!from_cache)
+    {
+        ProfileEvents::increment(ProfileEvents::CASHotKeyReadStarts);
         if (auto refused = read_base())
             return *refused;
+    }
 
     std::optional<String> candidate;
     bool verdict_on_hint = false;

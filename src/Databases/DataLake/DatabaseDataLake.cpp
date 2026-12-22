@@ -1175,7 +1175,7 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(const String & name, ContextPtr con
 
     std::string cluster_name = configuration->isClusterSupported() ? settings[DatabaseDataLakeSetting::object_storage_cluster].value : "";
 
-    if (cluster_name.empty() && can_use_parallel_replicas && !is_secondary_query)
+    if (cluster_name.empty() && can_use_parallel_replicas && !is_secondary_query && !context_->isSQLSecurityOverriddenBody())
         cluster_name = parallel_replicas_cluster_name;
 
     auto storage_cluster = std::make_shared<StorageObjectStorageCluster>(
