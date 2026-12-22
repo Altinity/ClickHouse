@@ -183,8 +183,7 @@ adopts and removes once the blob is unreferenced again.
 
 ## The writer-versus-GC race {#writer-gc-race}
 
-This is the interleaving that gets the most reviewer attention, because a writer and a `GC` round
-can legitimately disagree about whether a blob is still needed. `GC` reclaims a blob over three
+A writer and a `GC` round can disagree about whether a blob is still needed. `GC` reclaims a blob over three
 rounds, each deciding from a reference cut taken in that round:
 
 ```mermaid
@@ -335,27 +334,18 @@ The output lines are in the [tool reference](/antalya/cas/reference/tools#output
 | Step | What the code does |
 |---|---|
 | M1 | Reads `_pool_meta`. Unless `skip_access_check` is set, runs the capability probe. Requires a token form that names an incarnation. Proves the rights under `blob-intents/`. A pool already at generation 4 skips to M9 |
-| M2 | Reads every mount slot and both `GC` leases. Waits until no member is live and nothing moved |
+| M2 | Reads every mount slot, the `GC` lease in `gc/state` and the heartbeat in `gc/hb`. Waits until no member is live and nothing moved |
 | M3 | Reads the condemned rows of `gc/state`. Stops on a `gc/state` or fold seal that `GC` of this build refuses, and on a `gc_shards` that differs from `_pool_meta` |
 | M4 | Lists `blobs/` and reads every legacy marker. Unless `--trust-clean-markers` is set, a body that no marker or row condemns also gets an intent. The option is honoured only when the pool already runs the ref chain format (reader format 3 or higher) |
 | M5 | Creates an intent for the current token of each body that a marker or a row condemns, and for the own token of each pending row. Every create must be confirmed. The first failure stops the run before M6 |
-| M6 | Raises the reader format of a pool that has the older one to 3, then rewrites `gc/state` at generation 4. A `GC` of an older build is refused from then on. If `gc/state` changed since M3, the run restarts at M2 |
-| M7 | Reads every mount slot, both `GC` leases and `gc/state` again. A change is an error |
-| M8 | Raises `_pool_meta` to generation 4 and records the token dialect. Then reads every slot and lease once more. A member that moved is an error |
+| M6 | Raises the reader format of a pool that has the older one to 3, then rewrites `gc/state` at generation 4. A `GC` whose build reads only below generation 4 is refused from then on. If `gc/state` changed since M3, the run restarts at M2 |
+| M7 | Reads every mount slot, the lease and the heartbeat again, and checks that `gc/state` still has the expected token. A change is an error |
+| M8 | Raises `_pool_meta` to generation 4 and records the token dialect. Then repeats the same recheck. A member that moved is an error |
 | M9 | Removes every legacy marker, each after a `HEAD`, conditional on the token that `HEAD` returned. A marker that changed in between stays. `cas-fsck --fix legacy-markers` uses the same removal |
 
 ## Settings {#settings}
 
-The disk configuration element is shared by several consumers. The `CAS` settings below carry the
-`cas_` prefix; the deliberately bare `gcs_max_conditional_put_bytes` is an S3 client setting.
-
-| Setting | Controls | Default |
-|---|---|---|
-| `cas_blob_hash` | Pool blob content-hash function (`cityhash128` \| `xxh3-128` \| `sha256`); fixed at pool creation unless `cas_blob_hash_allow_new` admits another | `cityhash128` |
-| `cas_blob_hash_allow_new` | Explicit opt-in to admit a new hash algorithm into an existing pool's `algos_used` | `false` |
-| `cas_staging_backend` | Staging backend (`local` \| `s3`) for files that always use blob placement, such as column data and marks | `local` |
-| `cas_scratch_path` | Server-local directory for temporary files. Even with `cas_staging_backend = s3`, CAS spills inline candidates here if a file exceeds 1 MiB or its writer cannot reserve space in the disk transaction's shared 16 MiB payload budget. Relative paths resolve against the server data path. | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` |
-| `gcs_max_conditional_put_bytes` | Largest conditional non-blob `PUT` on a generation-token store, covering create-if-absent artifacts and conditional replacements; unconditional blob publication is not subject to this cap | 1 GiB |
+For disk settings and defaults (`cas_blob_hash`, `cas_staging_backend`, `cas_scratch_path`, `gcs_max_conditional_put_bytes`), see [configuration](/antalya/cas/configuration). For staging and inline placement, see the [part lifecycle](/antalya/cas/architecture/part-lifecycle#protocol).
 
 `GC`-round budgets that gate condemnation and reclaim of these same blobs (intent creates, body
 deletes, intent sweep) live on the GC architecture page, not here — they govern the `GC` side of the

@@ -45,7 +45,7 @@ The id roots four subtrees and owns the catalog names at or below `<server_root_
 | `gc/server-roots/<server_root_id>/` | `owner`, `epoch`, `mount`: the three control objects below |
 | `roots/<server_root_id>/` | loose mountpoint objects, with no namespace or catalog association |
 | `cas/manifests/<server_root_id>/` | part manifests |
-| `staging/<server_root_id>/` | S3-staging debris. Outside every GC `LIST`; reclaimed only by this server's next mount |
+| `staging/<server_root_id>/` | S3-staging debris. Outside every GC `LIST`; reclaimed by this server's next writable start with `cas_staging_backend = s3` and by `SYSTEM CAS DROP POOL MEMBER` |
 
 `blobs/` is not under the server id. Content is pool-global, which is what makes cross-server
 deduplication work. Ref and namespace keys are opaque and do not embed the server id either.
@@ -82,8 +82,8 @@ Otherwise it fences its own mount body and fails, so a successor does not wait o
 
 A self-remount also reads the owner before it claims (`remountOwnerRefusal`). A different `server_uuid`,
 a retirement or another life moves the pool to `IdentityLost`, at the latest on the next attempt, instead of
-retrying. The retirement is checked on its own: a tombstone written by an older build has no `owner_life`
-and reads as life 0. `retirement_verified` marks a removal whose claim, tombstone and farewell all held.
+retrying. The retirement is checked on its own: a tombstone without `owner_life`
+reads as life 0. `retirement_verified` marks a removal whose claim, tombstone and farewell all held.
 
 "Provably empty" needs two facts: an authoritative decoded catalog names no namespace owned by
 `server_root_id`, and a one-key `LIST` probe finds nothing under `cas/manifests/<server_root_id>/` or
@@ -106,7 +106,7 @@ A server whose `server_root_id` was removed from the pool rejoins on its next st
 `claimOwnerOrThrow` rejoins only from `Pool::open`, never from a self-remount, and only when all hold:
 
 1. The process has a non-zero `server_uuid`. `clickhouse disks` without a uuid file never rejoins and is refused.
-2. `epoch` and `mount` exist. This is checked first: an id retired by an older build has neither.
+2. `epoch` and `mount` exist. This is checked first: a retired id can lack both.
 3. The owner carries `retirement_verified`.
 4. The slot body is terminal: a clean farewell or `gc_fenced`.
 5. The subtree is empty, after the old life's access-probe key `roots/<server_root_id>/clickhouse_access_check_<uuid>` is deleted.
@@ -123,7 +123,7 @@ next remount.
 | Refusal, message contains | Code | Cause |
 |---|---|---|
 | `has no server uuid, so it does not rejoin it` | `CORRUPTED_DATA` | the process has no server uuid |
-| `is retired but its epoch object is missing`, `... its mount object is missing` | `CORRUPTED_DATA` | the id was retired by an older build, or the object was deleted by hand |
+| `is retired but its epoch object is missing`, `... its mount object is missing` | `CORRUPTED_DATA` | the id was retired without these objects, or the object was deleted by hand |
 | `the decommission is not finished` | `CORRUPTED_DATA` | the tombstone is not verified. `system.cas_pool_members` shows the id `Retired` with `is_retirement_verified = 0` once its slot is terminal |
 | `is retired and its mount slot is held` | `ABORTED` | a removal run holds the slot, or the lease of a killed run or an interrupted restart has not lapsed and been fenced by GC |
 | `is retired but data of its previous life remains` | `ABORTED` | the message names the first part left: catalog rows (the first five namespaces and their state), `cas/manifests/<server_root_id>/`, or an object under `roots/<server_root_id>/` |
@@ -147,7 +147,7 @@ watermark. There is no separate watermark object. `MountLease` fields (`Formats/
 | `min_active_build_sequence` | the build-watermark floor; `UINT64_MAX` marks a farewell |
 | `gc_fenced` | set by the GC fence; terminal for this incarnation |
 | `write_attempt_id` | identity of one holder-originated body, see below |
-| `last_unclean_epoch` | see [the last unclean epoch](#last-unclean-epoch); absent in bodies of older builds |
+| `last_unclean_epoch` | see [the last unclean epoch](#last-unclean-epoch); absent in a body that lacks the field |
 
 Renewal rules:
 
@@ -344,8 +344,8 @@ To add a server, give it its own `cas_server_root_id` and a fresh `uuid` file.
 Each bump of the `epoch` counter also writes a fresh random 128-bit `allocation_nonce`. When the outcome of a
 counter write is unclear and the counter has moved since, the allocator counts the write as landed only if
 the stored bytes match its own exactly. Two starts of the same `server_uuid` that bump to the same value write
-different nonces, so they never both adopt one `writer_epoch`. A counter written by an older build has no
-nonce; such allocators can still collide with each other.
+different nonces, so they never both adopt one `writer_epoch`. An allocator that
+writes no nonce can still collide with another such allocator.
 
 The absent-epoch branch of `allocateWriterEpoch` fails closed:
 
@@ -397,7 +397,7 @@ every renewal, the farewell and a GC fence copy it (`lastUncleanEpochAfter`).
 | Predecessor body | New `last_unclean_epoch` |
 |---|---|
 | Farewell that carries the field | the predecessor's value |
-| Farewell without the field (an older build) | the predecessor's `writer_epoch` |
+| Farewell without the field | the predecessor's `writer_epoch` |
 | `Fenced`, `UncleanObserved` or `UncleanUnsafe` | the predecessor's `writer_epoch` |
 | No slot | the claimer's epoch minus 1 |
 
@@ -566,7 +566,7 @@ The operator procedure, the checks before a run and the rerun rule are on
 
 ## `system.cas_pool_members` {#mounts-table}
 
-A read-only view of the slot classification GC uses (`listMounts`). One `LIST` of `gc/server-roots/`, one
+A read-only view of the pool's mount slots (`listMounts`). `Expired` is a wall-clock diagnostic. `GC` does not fence a holder on it: it first observes the renewal token on its own monotonic clock (see [how others decide a holder is dead](#observation)). One `LIST` of `gc/server-roots/`, one
 `GET` per slot, and one owner `GET` per terminated or fenced slot; no writes. It fails open per row: an
 undecodable body, or an undecodable owner of a terminated or fenced slot, becomes `state = 'Corrupt'`, never
 an exception. It shows every server id in the pool, peers included. One row per slot and nothing else: a

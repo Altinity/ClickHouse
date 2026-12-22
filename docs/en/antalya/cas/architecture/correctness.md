@@ -15,7 +15,7 @@ This page is for developers of CAS. To run CAS you do not need it. Start at the 
 
 A change to safety-relevant behavior starts only when its `TLA+` model is green. Green means two things: every safety and liveness check holds, and every deliberately sabotaged variant (`sab_*`) violates the rule it targets. A sabotage that does not reproduce its counterexample is treated like a real violation: the model does not cover the case it claims to cover. So each rule below ships with the counterexample that appears when you remove it.
 
-The model sources are not part of this documentation branch. The table below names each model and says what it checks.
+The model sources are not in this repository. The table below names each model and says what it checks.
 
 ## Safety properties {#properties}
 
@@ -24,13 +24,13 @@ The model sources are not part of this documentation branch. The table below nam
 | No dangling reference | A committed ref never names a manifest or blob that is absent. |
 | No loss | GC never deletes an object that a live ref still reaches, including a body a writer is adopting right now. |
 | No return | A deleted incarnation is never current again. A delete names the token of the incarnation it condemned, so it cannot remove a replacement. |
-| One GC leader at a time | A leader that is alive and in the middle of a round is never displaced. A deposed leader cannot delete anything. |
-| One mount owner | Two servers never hold the writable mount of one server root. A reclaim trusts only a token it observed stable on its own monotonic clock. |
+| One GC publisher | Only one conditional commit can publish a GC generation. A contender takes the lease only after the lease and the heartbeat stay frozen for a full observation window. A displaced leader can still run work that durable state authorizes, but it cannot publish its stale generation or delete a newer blob incarnation. |
+| One mount owner | Two servers never hold the writable mount of one server root. A reclaim trusts only a token it observed stable on its own monotonic clock. This assumes the normal reclaim path and a unique server uuid per process: `unsafe_remount_no_delay` allows overlapping owners. |
 | Ref log is gap-free | Every committed ref transaction is found by reading the chain from the recovery base. A `LIST` is never the proof that an entry is durable. |
 
 ## Model → property → counterexample {#model-invariant-counterexample}
 
-| Model | What it proves | Counterexample it caught |
+| Model | What it proves | Counterexample the model checks |
 |---|---|---|
 | `CaIncarnationCore` | No dangling reference, no loss and no return, under concurrent writers and GC leaders. The safety spine of the GC core. Its journal and fence structure is an abstraction, not the current code | `sab_unconddelete`: an unconditional delete instead of the exact-token delete lets a stale delete kill a replacement incarnation |
 | `CaBlobPublishCore` | Blob publication: the `HEAD` is split from the unconditional write, equal content keeps one identity, every incarnation is fresh, a verbatim staged copy is made at most once, and readiness comes only after publication settles | Sabotages cover adoption of a condemned body, a stale exact delete, an ambiguous copy or `PUT` landing late, envelope reuse after a later miss, a lost fence and wrong content. The model lets the S3 client resend an identical envelope below the engine. On a content-ETag store the resend restores a condemned incarnation and a stale exact delete then removes it. For that reason blob creation is never resent |
@@ -58,7 +58,7 @@ These cases are known and accepted. `cas-fsck` reports a committed ref with no b
 - **A delete still in flight across a migration.** A blob delete that a stopped server sent, applied by the store after the tool's grace interval, can remove a body that a server of this build has just reused. A copy that repeats an old incarnation, sent by an older writer and applied after the migration, can do the same without any older delete.
 - **A suspended server.** The migration tool checks renewals, not processes. A server that was paused instead of stopped can send requests after the migration, or claim its slot again if it was paused inside its mount.
 - **An older reference.** A ref committed by an older server while a delete of its body was outstanding stays exposed, and so does a copy of that ref made later without a read of the body. Intents protect the reuse of a body, not refs that already name it.
-- **A server started during the migration.** A server that reads `_pool_meta` before step M8 and claims its slot after step M7 is reported by the recheck after M8. A claim after that recheck is reported only by the check after M9, which `--keep-markers` skips. A recheck sees only what changed when it sampled, so a late start can go unreported. Keep older builds stopped during the migration and after it.
+- **A server started during the migration.** A server that reads `_pool_meta` before step M8 and claims its slot after step M7 is reported by the recheck after M8. A claim after that recheck is reported only by the check after M9, which `--keep-markers` skips. A recheck sees only changes that already happened, so a late start can go unreported. Keep every other pool client stopped during admission and conversion, and keep servers whose build reads only below generation 4 stopped after it.
 
 ## Soak and chaos {#soak-and-chaos}
 

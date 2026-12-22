@@ -75,7 +75,7 @@ native same-store copy on a writable mount. If the destination blob is absent, t
 publication can copy the staged object verbatim. To replace a condemned blob or publish the same
 staged file again, CAS streams the payload with a fresh tag.
 
-Local staging covers `.bin` and `.mrk*`/`.cmrk*` files, `primary.idx` at the part root, `data.packed`
+Local staging covers `.bin`, `.mrk`, `.mrk2`, `.mrk3`, `.cmrk`, `.cmrk2` and `.cmrk3` files, `primary.idx` at the part root, `data.packed`
 and `data.packed.tmp`. They go to `.tmp` files in `cas_scratch_path`. The writer hashes each file as
 it writes it. A successful commit or the destruction of the transaction removes the files. Startup
 creates the directory and keeps existing files, so an abrupt stop can leave `.tmp` files behind. S3
@@ -167,13 +167,12 @@ manifest never loses an owner, so it is net zero.
 
 ## Crash points and their cleaners {#crash-points}
 
-This table is the single best summary of the design's crash-safety story: no row loses committed
-data or leaves a dangling reference. In C6 and C10 the part itself may take effect; C3 and C11
+No row of this table loses committed data or leaves a dangling reference. In C6 and C10 the part itself may take effect; C3 and C11
 leave only a precommit binding.
 
 | # | Crash window | Left behind | Who cleans it |
 |---|---|---|---|
-| C1 | During staging | Local temp files, or S3 staging objects | Local: unconditional cleanup plus buffer destructor. S3: the transaction deletes it on commit or abort (best-effort); after a crash, the next mount of the same `server_root_id` sweeps it, or `SYSTEM CAS DROP POOL MEMBER` drains it |
+| C1 | During staging | Local temp files, or S3 staging objects | Local: unconditional cleanup plus buffer destructor. S3: the transaction deletes it on commit or abort (best-effort); after a crash, the next writable start of the same `server_root_id` with `cas_staging_backend = s3` sweeps it, or `SYSTEM CAS DROP POOL MEMBER` drains it |
 | C2 | After `stageManifest`, before `precommitAdd` | An unreferenced manifest body | Writer's best-effort exact-token delete; durable backstop is the orphan-manifest sweep |
 | C3 | `precommitAdd` returned Unresolved | A possibly-live precommit binding | Intent recorded pre-append; `abandon` appends the exact removal, tolerating absence. The body is never writer-deleted |
 | C4 | Between `precommitAdd` and `promote` | A live precommit plus uploaded blobs | No resume path exists. Removed by `abandon`, else by the stale-precommit sweep that a later mount of the same server id runs. `GC` never removes a precommit |
@@ -193,8 +192,9 @@ What each client-visible message means is in
 Writing into an already-committed part — an `ALTER`-style metadata rewrite, or any standalone
 write against a committed source — never mutates the existing manifest. It writes a **new**
 manifest over the (possibly partly reused) blob set and moves the ref to it in one ref-log record.
-Unchanged columns are adopted by hash through a tokenless evidence dependency with no `HEAD` and no
-`GET`; changed columns are fresh uploads. A repoint therefore costs zero bytes moved for the
+Unchanged columns are adopted by *evidence*: the durable source manifest proves the blob
+(`BlobDependencyProof::TrustedManifest`, see [backend primitives](/antalya/cas/architecture/backend#interface)), so no
+`HEAD` and no `GET` is sent. Changed columns are fresh uploads. A repoint therefore costs zero bytes moved for the
 carry-forward portion of the file set — only the changed content re-uploads.
 
 ## Part removal {#part-removal}
@@ -210,7 +210,7 @@ write, whatever the number of files or projections. A crash leaves either the pa
 |---|---|
 | `INSERT` | Publish under the temporary name, then rename. Projections share the parent part's transaction |
 | Merge | A replicated merge renames before disk commit. A non-replicated merge commits first. `<proj>.tmp_proj → <proj>.proj` changes the path prefix inside the staged part |
-| Mutation | `createHardLink` per unchanged file: a source staged in *this* transaction copies the entry and its pending-blob record; a **committed** source records a tokenless evidence dependency with no `HEAD` and no `GET`. A mutation is a manifest rewrite where zero bytes move for the carry-forward |
+| Mutation | `createHardLink` per unchanged file: a source staged in *this* transaction copies the entry and its pending-blob record; a **committed** source is adopted by evidence, with no `HEAD` and no `GET`. A mutation is a manifest rewrite where zero bytes move for the carry-forward |
 | `ALTER` / metadata rewrites | Standalone writes into a committed part, i.e. a repoint |
 | Outdated-part removal | One ref drop, see [Part removal](#part-removal) |
 | `DROP PART` | The part becomes outdated and is removed as in [Part removal](#part-removal): one ref drop |
@@ -224,39 +224,41 @@ reachability root, and `UNFREEZE` releases its refs.
 
 ## Commit outcomes {#commit-outcomes}
 
-A failed ref log commit names its outcome in the message. The code, usually `NETWORK_ERROR` (210),
-does not tell the outcomes apart; the phrase does. Each phrase describes the ref log transaction that
-carried this part's change. A write blocked behind an earlier unresolved transaction (a wedged or
-`NeedsRecovery` lane) was never attempted. Its message names the earlier transaction's phrase.
-The operator actions are in [CAS commit errors](/antalya/cas/operations/troubleshooting#cas-commit-errors)
-and [failed insert](/antalya/cas/operations/health#failed-insert).
+A failed commit names its outcome in the message. The code, usually `NETWORK_ERROR` (210), does not
+tell the outcomes apart; the phrase does. What each phrase means for the rows and whether to retry or
+reconcile is on [failed insert](/antalya/cas/operations/health#failed-insert); a message with none of
+the known phrases may have committed. The table below says which step of the commit produces each
+phrase, in commit order.
 
-| Message contains | State | A retry |
+| Step | Code | Phrases |
 |---|---|---|
-| `nothing is durable, so a retry cannot duplicate this transaction` | The store refused the write, or it was refused before any request went out | Cannot duplicate this transaction |
-| `is UNCERTAIN`, `was not sent`, `was refused` (a manifest upload), or no phrase | The manifest upload gave up, or the error came before any ref log write. No ref log transaction was acknowledged | Cannot duplicate |
-| `CLOSED by a successor's tombstone` | A successor's tombstone holds the slot. The write was rejected for good (`INVALID_STATE`) | Safe. The lane resumes only under a later epoch |
-| `outcome is unknown` | A request may have gone out and nothing settled it. The lane stays wedged until the same key resolves | May duplicate. For a blocked write the unknown write is the earlier one |
-| `is durable but was not acknowledged` | The record landed (`txn <epoch>-<seq>`), then the install was refused. The next recovery installs it | May duplicate |
-| the same, with `the part is never published` | The same failure at the precommit step. The binding is later removed | The rows do not appear |
+| Admission of the disk operation | `ContentAddressedMetadataStorage::checkOpAdmitted` | `mount lease not held` |
+| Blob upload | `PartWriteTxn::ensureBlobPresent` | `remained ambiguous after` |
+| Manifest upload | `PartWriteTxn::stageManifest` | `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `nothing was named` |
+| Admission of the ref log append | `CasRefLedger::throwNotAdmitted`, `appendRefOpsOnRuntime`, `flushRefBatch` | `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS store is shutting down`, `CAS mount lost / lease expired`, `superseded by a self-remount` |
+| Opening the writer epoch for the append | `CasRefLedger::ensureEpochOpenForAppend` | `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CLOSED by a successor's tombstone` |
+| A lane blocked by an earlier unresolved transaction | `CasRefLedger::resolveWedgeOnce` | `this write was not attempted`, after the earlier transaction's own phrase |
+| The ref log write, precommit then commit | `CasRefLedger::commitRefChunk` | `nothing is durable`, `outcome is unknown`, `is durable but was not acknowledged`, `nothing was appended`, `CLOSED by a successor's tombstone`; at the precommit step also `the part is never published` |
+| A batched flush | `CasRefLedger::flushRefBatch` | `this item was not attempted` |
 
-An `INSERT` that writes several parts commits one part at a time. Earlier parts stay committed.
-No phrase proves that re-running the whole statement is duplicate-free.
+A blocked write was never attempted; its message carries the earlier transaction's phrase, and that
+phrase decides. An `INSERT` that writes several parts commits one part at a time. Earlier parts stay
+committed.
 
-In the last two rows the part is rolled back in memory. If a promoted ref survives until a restart,
-the engine decides what the part becomes:
+After `is durable but was not acknowledged` or `outcome is unknown` the part is rolled back in memory.
+An ordinary `INSERT` promotes the part under a temporary name, then renames it. Startup skips temporary
+names, so a ref that exists only under the temporary name is not loaded. If the final rename landed
+and the ref survives until a restart, the engine decides what the part becomes:
 
-- `MergeTree` loads it as active, and the rows appear.
+- `MergeTree` loads it as active.
 - `ReplicatedMergeTree` renames the part before the Keeper transaction, so the part has no Keeper
   entry. Startup finds an unexpected part and detaches it as `ignored_<part>`. The block id never
-  reached Keeper, so a retry is not deduplicated. A second copy appears only if someone attaches the
-  detached part.
+  reached Keeper, so a retry is not deduplicated against it.
 
-`non_replicated_deduplication_window` does not make a retry safe. `MergeTree` writes the block id to
-the deduplication log before the CAS commit and does not remove it when the commit fails. While the
-id stays in the log, a retry of the same block is skipped as a duplicate, and its rows appear only if
-the original write takes effect. A query that the client abandons shows code 236 (`ABORTED`) in
-`system.query_log`, not 210.
+`MergeTree` with `non_replicated_deduplication_window` above `0` records the block id in the
+deduplication log after the temporary part is committed and before it is renamed. The id stays in the
+log when the rename or a later step fails. While it stays, a retry of the same block is skipped as a
+duplicate. A query that the client abandons shows code 236 (`ABORTED`) in `system.query_log`, not 210.
 
 ## Cancellation {#cancellation}
 

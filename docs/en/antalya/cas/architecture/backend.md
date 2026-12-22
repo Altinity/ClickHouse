@@ -18,7 +18,7 @@ All CAS protocols (blobs, manifests, refs, mounts, GC) reach the object store th
 | Layer | Class | Owns |
 |---|---|---|
 | Transport | `Cas::Backend` (`CasBackend.h`) | One request to the store. No retries, no fence, no clock. |
-| Request engine | `CasRequests` and `CasOperation` (`CasRequests.h`) | The only caller of `Backend`. Fence checks, deadlines and the retry policy. |
+| Request engine | `CasRequests` and `CasOperation` (`CasRequests.h`) | Handles every ordinary pool operation. Fence checks, deadlines and the retry policy. Mount setup also asks `Backend` directly for its capability checks, because an admitted operation has no route back to it (`CasPool.cpp`). |
 
 Every present key has one current incarnation, named by an opaque `Token`. A conditional write or delete succeeds only against the token it names, or against absence.
 
@@ -184,7 +184,7 @@ The probe creates three keys, replaces one so its token is stale, and sends one 
 | `LOGICAL_ERROR`, `CAS_DELETE_MARKER`, an access or credentials error on the request, on one key or on a read, or an exception that is neither `DB::Exception` nor `Poco::Exception` | The mount fails |
 | Anything else (a rejected request, an unexpected valid outcome, a timeout, a missing key in the response, a refused write of a scratch key, a wrong state on read-back) | Logs `Conditional batch delete disabled for '<prefix>': <reason>`. GC deletes one key per request |
 
-Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. A mount that starts leading GC logs `CA GC: this mount leads GC; a conditional blob-delete request carries at most N keys`; `N` is 1 without a passed probe. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#phase-12-pending-deletes). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
+Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. A mount that starts leading GC logs `CA GC: this mount leads GC; a conditional blob-delete request carries at most N keys`; `N` is 1 without a passed probe. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#phase-13-pending-deletes). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
 
 ### Why each request is needed {#probe-why}
 
@@ -197,10 +197,10 @@ Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`,
 | Native same-store copy, with `cas_staging_backend = s3` | The first absent staged publication copies its complete object without a client-side fallback |
 | Exact-token delete | GC deletes only the incarnation it condemned, never a replacement |
 | Ranged same-store copy (`UploadPartCopy`), backups only | A `BACKUP` to an `S3(...)` destination on the pool's own endpoint copies a payload without its header. Optional, see [the copy path](/antalya/cas/operations/backup#copy-path) |
-| Ranged `GET` | One column file of a part costs one bounded read |
+| Ranged `GET` | A read of a blob-backed file asks for a bounded range of its blob, so no separate header read is needed |
 | `LIST` with a resumable cursor | GC discovery and the orphan-manifest sweep page through the pool without an index |
 | No versioning, no delete markers | A delete marker over a live key breaks exact-token semantics |
-| `GET` of an absent key answers `404` | Every blob reuse reads the intent of the body it found. `404` means no intent exists now. Any other answer, including `403`, fails the part write |
+| `GET` of an absent key answers `404` | Reusing a present body whose token has a canonical form reads the intent of that body. `404` means no intent exists now, so the body is reused. `200` means an intent exists, so the body is published again. Any other answer, including `403`, fails the part write. A body without a canonical token skips the read and is published again. Adopting a body by evidence from a committed manifest makes neither request |
 
 ## Blob publication requests {#blob-publication}
 
@@ -208,13 +208,4 @@ Blob publication is unconditional and does not use the single-attempt conditiona
 
 The request runs on a clone of the disk client (`S3ObjectStorage::objectCreationClient`) with the disk's `request_timeout_ms`, no adaptive first-attempt timeouts, and the connect timeout capped as for the control plane. `CreateMultipartUpload`, `UploadPart` and `UploadPartCopy` keep the disk client's retries.
 
-With `cas_staging_backend = s3` the disk needs `supportsCopyMode(ObjectStorageCopyMode::NativeOnly)`. A writable mount without it throws `NOT_IMPLEMENTED` and does not fall back to local staging.
-
-## Log queues {#log-queues}
-
-`ContentAddressedLog::createLogQueueEarly` creates the queues of the CAS system logs when a CAS disk mounts, before the logs start. The queue is process-wide and takes its settings from the log's config section when first created. They stay until restart.
-
-- Rows emitted before the log starts wait in the queue and enter the normal flush cycle when it starts.
-- The queue holds at most `max_size_rows` rows. Rows above that are dropped. The count is written to the server log when the queue is next drained, so never if the log never starts.
-- Rows after shutdown are dropped.
-- A server whose system logs never start keeps the rows in memory until it exits. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start.
+For the publication sequence and retry rules, see [blob publication](/antalya/cas/architecture/blob-protocol). For staging and the native copy requirement, see the [part lifecycle](/antalya/cas/architecture/part-lifecycle#protocol).

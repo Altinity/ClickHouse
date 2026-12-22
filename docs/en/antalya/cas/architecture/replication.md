@@ -28,7 +28,10 @@ Replication traffic never reads `gc/state` and never waits for a `GC` round.
 ## The handshake {#handshake}
 
 Only two of the three phases are round trips to the sender — the offer and the confirm. The
-publish and the promote are the receiver's own writes to the pool.
+publish and the promote are the receiver's own writes to the pool. The receiver adopts the blobs of the
+offered manifest by *evidence*: the durable source manifest proves each blob
+(`BlobDependencyProof::TrustedManifest`, see [backend primitives](/antalya/cas/architecture/backend#interface)), so it
+sends no `HEAD` and reads no bytes.
 
 ```mermaid
 sequenceDiagram
@@ -133,9 +136,15 @@ relink. Mechanism reasons are a manifest that does not decode (`CORRUPTED_DATA`)
 newer format version fails decode with `UNKNOWN_FORMAT_VERSION`; that error propagates and fails the fetch
 instead of falling back (`ContentAddressedMetadataStorage.cpp`, the relink prepare).
 
-An older sender compares the whole `cas_pool_uuid` value with its own pool id and sends no pool cookie. A
-receiver that advertises several pools gets bytes from it. A receiver with one pool advertises exactly one
-uuid, which such a sender matches, and the receiver relinks onto its single advertised pool.
+The receiver takes the pool of a relink offer from the `cas_pool_uuid` response cookie
+(`resolveOfferedCasPool`, `DataPartsExchangeCasRouting.cpp`):
+
+| Cookie | Pool the receiver relinks onto |
+|---|---|
+| names one of the advertised pools | that pool |
+| names a pool the receiver did not advertise | none: byte fetch |
+| absent, one pool advertised | the single advertised pool |
+| absent, several pools advertised | none: byte fetch |
 
 ## What actually seals "commit before release" {#relink-seal}
 

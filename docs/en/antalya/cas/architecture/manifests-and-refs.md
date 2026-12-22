@@ -114,7 +114,7 @@ watermark in its writer's mount lease to be considered for deletion. A missing l
 manifest regardless of its age. For a namespace in the catalog, the sweep also checks ownership
 and fold coverage. It rereads the catalog before fetching candidate bodies, as described below.
 The fold derives the blob-source retirements from each validated body. The `DeleteOrphanManifests`
-phase of the round ([orphan sweep](/antalya/cas/architecture/garbage-collection#phase-16-orphan-sweep))
+phase of the round ([orphan sweep](/antalya/cas/architecture/garbage-collection#phase-17-orphan-sweep))
 deletes that body after the round commits the retirements.
 
 The page reads an initial catalog cut `K0`. The mount floor applies to every candidate, including
@@ -316,7 +316,7 @@ acknowledgement: the lane checks it after the response and again inside the inst
 | Ref removal | 1: log `PUT` |
 | Terminal `RemoveNamespace` append | 2: catalog `GET`, log `PUT` |
 | First append of an epoch in a namespace | one more: the tombstone `PUT` |
-| `INSERT` of one part, blob requests not counted | 4: manifest `PUT`, then three log `PUT`s (precommit, promote, rename of the temporary name to the final name) |
+| `INSERT` of one part, blob requests not counted | about 4: manifest `PUT`, then three log `PUT`s (precommit, promote, rename of the temporary name to the final name) |
 
 The counts are for a warm namespace and one writer.
 
@@ -402,7 +402,7 @@ authoritative objects — there is no `LIST` anywhere in this path:
    (`kCasMaxRecoveryWalks`). A walk that restarts because the checkpoint moved or a snapshot vanished
    restarts at most 3 times. Corruption and logic errors fail at once.
 
-A quiet namespace costs 6 reads after admission, and 1 more request, the tombstone `PUT`, after an
+A quiet namespace costs about 6 reads after admission, and 1 more request, the tombstone `PUT`, after an
 unclean predecessor. The reads are the `_ckpt` twice, the base's log, the snapshot, the absent successor key
 and the catalog confirmation. A snapshot that is the first record of its epoch adds one read: the tombstone
 its backlink names. Cold admission adds 2 catalog reads that the 6 does not include.
@@ -442,10 +442,7 @@ The [events page](/antalya/metrics-and-events) lists every `CAS` event. These co
 
 ## Namespace removal {#namespace-removal}
 
-Namespace removal does not wait for the namespace to be physically empty. The writer changes the
-catalog row from `Live` to `Removing`, appends the exact removals plus `RemoveNamespace`, and deletes
-nothing itself. The `GC` fold attaches cleanup evidence to that life row. The pre-fold drain of a
-later `GC` round deletes the matching `Removing` row with an exact conditional delete, before any
-successor plan publishes. A perpetual namespace janitor and the orphan-manifest sweep reclaim the
-physical debris independently. A birth under the same name waits only for the catalog row to
-disappear.
+Removal does not wait for the namespace to be empty. The writer moves the catalog row to `Removing`
+and appends the removals plus `RemoveNamespace`. A later `GC` round erases the row with a conditional
+rewrite of `cas/ref_catalog`. The steps, what `GC` does and what disappears when are on
+[namespaces](/antalya/cas/architecture/namespaces#removal).

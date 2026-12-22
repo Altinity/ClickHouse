@@ -28,12 +28,12 @@ mirrored live-tree listing on a non-`Atomic` table.
 | Access kind | How it is served | S3 cost |
 |---|---|---|
 | Inline entry — small files such as `count.txt`, `columns.txt` | Decoded straight out of the manifest body | Zero additional operations |
-| Blob-backed file — `.bin`, marks, large `primary.idx` | Ranged `GET` bounded by `[header_len, header_len + blob_size)` | One `GET` per column file per part open |
+| Blob-backed file — `.bin`, marks, large `primary.idx` | Ranged `GET` bounded by `[blob_header_len, blob_header_len + blob_size)` | One bounded range per read. The request count depends on the ranges read, buffering and cache hits |
 | Verbatim file — `roots/…` objects | Plain object read, no `CAS` indirection | One `GET` |
 
 The full chain for a blob-backed file is: resolve the ref, read the manifest, look up the path,
 build a blob view plan, ranged `GET`, then `ReadBufferFromFileView`. Because the payload always
-starts at a pool-constant offset (the manifest's `blob_header_len`), no header parse is needed to
+starts at a pool-constant offset (`blob_header_len` in `_pool_meta`), no header parse is needed to
 locate content — see the [envelope format](/antalya/cas/architecture/storage-layout#envelope-format)
 on the storage-layout page. The view buffer reports a store "no such key" answer to
 [`system.cas_log`](/operations/system-tables/cas_log#missing-blob-bodies) and rethrows it unchanged.

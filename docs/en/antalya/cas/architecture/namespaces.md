@@ -71,7 +71,7 @@ Each row (`CatalogEntry`) carries:
 | `ns` | The namespace name |
 | `state` | `Creating`, `Live` or `Removing`; see below |
 | `incarnation` | The `life_id` for this row, nonzero, never reused |
-| `creator` | The fence identity of the mounted writer that creates this row: server id, writer epoch, admission fence generation. Present exactly when `state == Creating` |
+| `creator` | The identity of the mounted writer that creates this row: server id, writer epoch and the mount's fence generation at admission. The fence generation is a local counter that changes on every lease loss (see [the mount lease](/antalya/cas/architecture/mounts-and-leases#mount-lease)). Present exactly when `state == Creating` |
 | `removal_started_round` | The `GC` round observed when removal began. Present exactly when `state == Removing` |
 
 The stored state words `creating`, `live` and `removing` are append-only, like every stored enum in
@@ -184,7 +184,7 @@ Four operations remove a namespace through `CasRefLedger::dropNamespace`
 3. Append **one** ref-log transaction. It removes every current committed and precommit binding and ends with
    a terminal `RemoveNamespace` op.
 
-No admission check refuses a removal: it succeeds whenever the fence holds.
+The terminal `RemoveNamespace` transaction is exempt from the usual operation-count and per-operation limits, because it only shrinks state. It still needs mount admission, and it can fail on a catalog change or a store error.
 
 When the drop fails before the row is `Removing`, what happens to the lane depends on whether a write was sent:
 
@@ -245,9 +245,9 @@ ref-log body is unreadable. It counts `CASGCStuckRemovals` and the gauge `namesp
 | Object class | Reclaimed by | When |
 |---|---|---|
 | Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `ReconcileNamespaceCatalog` | The round after the fold that sealed cleanup evidence for this life |
-| Part manifest bodies | Ordinary owner-removal (phase 15, [`DeleteRemovedPartManifests`](/antalya/cas/architecture/garbage-collection#the-round)) for anything that had a committed or precommit binding, the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) for anything that never got that far | As each owning ref is dropped by the removal transaction itself, independent of the catalog row |
+| Part manifest bodies | `GC` phase 16, [`DeleteRemovedPartManifests`](/antalya/cas/architecture/garbage-collection#phase-16-manifest-deletes), for every manifest that had a committed or precommit binding. The [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) handles manifests that never acquired an owner | After `GC` commits the fold of the removal transaction, independent of the catalog row |
 | Blob bodies | The ordinary pipeline: condemn, delete the body, remove the intent | Whenever the manifests that named them stop being live, same as any other blob |
-| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor (phase 17, [`DeleteRemovedNamespaceObjects`](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` is absent from a fresh catalog cut. It skips every life the catalog still names |
+| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor (phase 18, [`DeleteRemovedNamespaceObjects`](/antalya/cas/architecture/garbage-collection#phase-18-namespace-cleanup)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` is absent from a fresh catalog cut. It skips every life the catalog still names |
 
 The janitor is leak-only: an ordinary failure leaves debris for its next page and does not fail the round, and
 it never blocks progress on an unreadable key. `SYSTEM CAS GC STOP` does not cancel it: the janitor stops

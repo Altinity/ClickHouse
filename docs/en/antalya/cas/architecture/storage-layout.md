@@ -51,7 +51,7 @@ Code names and user terms: `life_id` is the physical identity of a namespace, wh
 | `gc/server-roots/<server_root_id>/mount` | mount lease (incl. `min_active_build_sequence` watermark) | `cas_mount_lease` | mount |
 | `roots/<key>` | loose mountpoint object, verbatim | — (never interpreted) | upper layers |
 | `staging/<server_root_id>/<writer_epoch>/<leaf>` | S3-native upload staging scratch | — | writer of that server root |
-| `_probe/<u128hex>` | scratch object of the startup capability probe | — | probe, on a writable start |
+| `_probe/<u128hex>/…` | scratch objects of the startup capability probe, under one random prefix per mount | — | probe, on a writable start |
 | `blob-intents/_probe/…` | scratch object of the same probe under `blob-intents/` | — | probe, on a writable start |
 | `_tmp/<hex>.publish-<uuid>.tmp` | blob body being written on local object storage, renamed into `blobs/` when complete | — | writer; the writer removes it when the write fails. A leftover of a stopped process stays until deleted by hand |
 
@@ -67,7 +67,7 @@ shard for request-fan-out, unrelated to the separate `cas_gc_shards` GC-internal
 big-endian). Discovery LISTs use fixed prefixes: `cas/ns/stream/`, `cas/ns/`, `cas/manifests/`,
 `blobs/` (deliberately without the algorithm segment, so one recursive LIST covers every
 algorithm), `blob-intents/`, `roots/`, `gc/server-roots/`. `staging/` is a top-level sibling that no GC LIST ever
-touches. The owning server's next mount sweeps it, and so does `SYSTEM CAS DROP POOL MEMBER`. `_tmp/` is outside every discovery LIST too.
+touches. The owning server sweeps it at its next writable start with `cas_staging_backend = s3`, and `SYSTEM CAS DROP POOL MEMBER` drains it. `_tmp/` is outside every discovery LIST too.
 
 ## Envelope format {#envelope-format}
 
@@ -80,7 +80,7 @@ Every persisted CAS metadata object is text: a header line, a body, and an optio
 {"n":…}                                 <- optional trailer (record/entry count)
 ```
 
-`v` is the only version field. It is the compatibility generation the object needs: `1` for an ordinary object, `2` for a ref log that holds an owner move. A reader whose ceiling is below `v` rejects the object with `UNKNOWN_FORMAT_VERSION` before it reads the body. The same code rejects a body key with a `!` prefix that the reader does not know. A `.zst` key suffix means, exactly, that the
+`v` is the only version field. It is the [compatibility generation](#generations) the object needs: `1` for most objects; `2` for a ref log that holds an owner move; `3` for a ref log that carries `!next_epoch` or the `!prev_epoch`/`!prev_seq` backlink, and for each `_ckpt` the code writes; `4` for `gc/state` and for every deletion intent. A reader whose ceiling is below `v` rejects the object with `UNKNOWN_FORMAT_VERSION` before it reads the body. The same code rejects a body key with a `!` prefix that the reader does not know. A `.zst` key suffix means, exactly, that the
 object kind's compression policy is `Always`: the object is stored as one zstd frame with the
 checksum flag on, and its declared content size is checked against a per-kind cap before
 allocation. Always-small and deterministic kinds (`cas_ref_ckpt`, `cas_fold_seal`,
@@ -181,7 +181,7 @@ The header field `v` and the pool's `min_reader_generation` (in `_pool_meta`) us
 |---|---|
 | 1 | Base envelope, ref log and snapshots, blob bodies, GC state |
 | 2 | Committed-owner move in the ref log |
-| 3 | Forward-linked epoch tombstone, `prev_epoch_seal` backlink and the two-field `_ckpt`: the one-request ref append |
+| 3 | Forward-linked epoch tombstone (`!next_epoch`), the `!prev_epoch`/`!prev_seq` backlink and the two-field `_ckpt`: the one-request ref append |
 | 4 | [Deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent); `_pool_meta` records `token_dialect` |
 
 A mount never raises the floor. `cas-migrate-pool` raises it, one way, while no server runs. The tool is documented under [tools](/antalya/cas/reference/tools#output-migrate-pool).

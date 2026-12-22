@@ -54,7 +54,7 @@ Git gives the fastest model of `CAS`:
 The analogy breaks in two places:
 
 - Git objects are addressed locally, and `gc` runs against one repository with no concurrent writers. `CAS` objects live in a shared, multi-writer pool, and a `GC` round must reason about ambiguity: crashed writers, in-flight precommits, and writes whose outcome is unknown. The store itself is strongly consistent (the capability probe checks list-after-write).
-- Git has no precommit state. A `CAS` writer records a precommit for a part before it uploads the blobs. The promote record, which makes the part visible, comes after the blobs exist.
+- Git has no precommit state. A `CAS` writer records a precommit for a part before it uploads the blobs. The promote record, which publishes the part's ref, comes after the blobs exist. The table sees the part only after the engine adds it.
 
 ## The object model {#object-model}
 
@@ -80,18 +80,18 @@ graph TD
 |---|---|
 | No silent data loss | No path deletes an object that a committed reference still names. A delete needs proven unreachability, at an exact token |
 | Revival is re-upload only | A condemned blob is never revived by copying it, only by re-uploading the original bytes under a fresh identity |
-| Exact-token deletes | Every delete of a blob body or a control object names the exact incarnation it removes, never "the object at this key". Write-once metadata is deleted by key |
+| Exact-token deletes | A blob-body delete names the exact incarnation it removes, never "the object at this key". Write-once metadata (manifests, log objects) is deleted by key, after safety checks |
 | A token names its bytes | A repeated write token means unchanged bytes. The backend must never reuse a token over different content ([token contract](/antalya/cas/architecture/backend#token-contract)) |
 | Fail closed on ambiguity | An operation that may have landed is never treated as one that did not |
 | Only `GC` deletes blob bodies | A body delete follows the round that condemned the blob |
-| `GC` never invents history | Cleaning up an abandoned write is the writer's job, not `GC`'s |
+| `GC` never invents history | A writer tries to clean up its own abandoned write. `GC` reclaims abandoned work only where it can prove nothing references it, such as an orphan manifest |
 | Over-count only | A lost or duplicated `GC` fold can only delay a reclaim, never bring one forward |
 
 The [correctness page](/antalya/cas/architecture/correctness#properties) states the resulting properties (no dangling reference, no loss, no return) and the models that check them.
 
 ## What is shared and what is not {#positioning}
 
-Each server owns the catalog rows under its own identity and writes only its own state objects. That part is shared-nothing, as in `ReplicatedMergeTree`. `CAS` adds one shared resource: the blob content space, addressed by content hash.
+Each server owns the catalog rows under its own identity and writes only its own state objects. That part is shared-nothing, as in `ReplicatedMergeTree`. `CAS` adds shared resources: the blob content space, addressed by content hash, and the pool's catalog, control state and deletion intents.
 
 The blob space is conflict-free by construction. Two servers that write the same content write the same key and the same payload. Only the 256-byte blob header differs: it holds the build, the provenance and a fresh incarnation tag. A writer reuses an existing body after a `HEAD`, when no matching deletion intent exists, so there is nothing to reconcile. The only mutual exclusion `CAS` needs is a conditional write (create-if-absent, or compare-and-swap on a token) against a single object.
 
