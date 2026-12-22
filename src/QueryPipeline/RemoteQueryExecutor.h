@@ -303,9 +303,6 @@ public:
 
     bool isCancelled() const { LockAndBlocker lock(was_cancelled_mutex); return was_cancelled; }
 
-    /// Swarm cluster reads can append a second subquery to this executor after the first one ends.
-    bool canRetryUnreadTasks() const { return extension && extension->task_iterator && extension->task_iterator->supportRerunTask(); }
-
 private:
     RemoteQueryExecutor(
         const String & query_,

@@ -1114,7 +1114,7 @@ Pipe buildClusterFunctionRemotePipe(
 
 }
 
-void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & settings)
+void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
 {
     auto new_context = updateSettings(context->getSettingsRef());
 
@@ -1126,17 +1126,6 @@ void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const 
 
     createExtension();
 
-    /// The aggregation merge is built after this read step. A retry can append a second
-    /// bucket pass to the same remote source, so that merge must keep bucket states.
-    /// Mark the pipeline context: that is the context `MergingAggregatedStep` reads.
-    if (processed_stage == QueryProcessingStage::WithMergeableState)
-    {
-        if (settings.context)
-            settings.context->setSwarmAggregationRetryMerge(true);
-        else
-            context->setSwarmAggregationRetryMerge(true);
-    }
-
     auto pipe = buildClusterFunctionRemotePipe(
         query_to_send, getOutputHeader(), new_context, cluster, processed_stage, *extension, external_tables, log);
 
@@ -1144,6 +1133,15 @@ void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const 
         processors.emplace_back(processor);
 
     pipeline.init(std::move(pipe));
+
+    /// The aggregation merge is built after this read step. A retry can append a second
+    /// bucket pass to the same remote source, so that merge must keep bucket states.
+    if (processed_stage == QueryProcessingStage::WithMergeableState
+        && extension && extension->task_iterator
+        && extension->task_iterator->supportRerunTask())
+    {
+        pipeline.setSwarmAggregationRetryMerge(true);
+    }
 }
 
 ContextPtr ReadFromClusterQuery::createRemoteContext() const
@@ -1168,7 +1166,7 @@ ContextPtr ReadFromClusterQuery::createRemoteContext() const
     return remote_context;
 }
 
-void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & settings)
+void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
 {
     auto new_context = createRemoteContext();
 
@@ -1177,14 +1175,6 @@ void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, c
     auto extension = driver_storage->getTaskIteratorExtension(
         predicate, driver_filter.get(), new_context, cluster, driver_snapshot->metadata);
 
-    if (processed_stage == QueryProcessingStage::WithMergeableState)
-    {
-        if (settings.context)
-            settings.context->setSwarmAggregationRetryMerge(true);
-        else
-            context->setSwarmAggregationRetryMerge(true);
-    }
-
     auto pipe = buildClusterFunctionRemotePipe(
         query_to_send, getOutputHeader(), new_context, cluster, processed_stage, extension, external_tables, log);
 
@@ -1192,6 +1182,13 @@ void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, c
         processors.emplace_back(processor);
 
     pipeline.init(std::move(pipe));
+
+    if (processed_stage == QueryProcessingStage::WithMergeableState
+        && extension.task_iterator
+        && extension.task_iterator->supportRerunTask())
+    {
+        pipeline.setSwarmAggregationRetryMerge(true);
+    }
 }
 
 void ReadFromClusterQuery::describeActions(FormatSettings & format_settings) const

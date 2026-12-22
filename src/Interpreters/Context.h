@@ -415,9 +415,6 @@ protected:
 
     InsertionTableInfo insertion_table_info;  /// Saved information about insertion table in query context
     bool is_distributed = false;  /// Whether the current context it used for distributed query
-    /// Set while a swarm cluster read pipeline is built. The matching aggregation merge
-    /// must accept a second bucket pass from an unread-file retry.
-    mutable bool swarm_aggregation_retry_merge = false;
 
     String default_format;  /// Format, used when server formats data by itself and if query does not have FORMAT specification.
                             /// Thus, used in HTTP interface. If not specified - then some globally default format is used.
@@ -1257,9 +1254,6 @@ public:
 
     void setDistributed(bool is_distributed_) { is_distributed = is_distributed_; }
     bool isDistributed() const { return is_distributed; }
-
-    void setSwarmAggregationRetryMerge(bool value) const { swarm_aggregation_retry_merge = value; }
-    bool swarmAggregationRetryMerge() const { return swarm_aggregation_retry_merge; }
 
     bool isUnderRestore() const { return is_under_restore; }
     void setUnderRestore(bool under_restore) { is_under_restore = under_restore; }

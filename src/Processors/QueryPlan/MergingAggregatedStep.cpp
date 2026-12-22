@@ -110,11 +110,13 @@ void MergingAggregatedStep::transformPipeline(QueryPipelineBuilder & pipeline, c
     if (memory_efficient_merge_threads == 0)
         memory_efficient_merge_threads = max_threads;
 
-    const bool swarm_retry_merge = settings.context && settings.context->swarmAggregationRetryMerge();
+    const bool swarm_retry_merge = pipeline.getSwarmAggregationRetryMerge();
     /// The flag belongs to the cluster read that built this merge. Clear it so a later
     /// aggregation in the same pipeline build does not inherit the swarm retry path.
     if (swarm_retry_merge)
-        settings.context->setSwarmAggregationRetryMerge(false);
+    {
+        pipeline.setSwarmAggregationRetryMerge(false);
+    }
 
     if (memoryBoundMergingWillBeUsed() && !swarm_retry_merge)
     {

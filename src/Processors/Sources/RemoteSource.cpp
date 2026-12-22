@@ -182,61 +182,57 @@ std::optional<Chunk> RemoteSource::tryGenerate()
         was_query_sent = true;
     }
 
-    while (true)
+    Block block;
+
+    if (async_read)
     {
-        Block block;
+        auto res = query_executor->readAsync();
 
-        if (async_read)
+        if (res.getType() == RemoteQueryExecutor::ReadResult::Type::Nothing)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Got an empty packet from the RemoteQueryExecutor. This is a bug");
+
+        if (res.getType() == RemoteQueryExecutor::ReadResult::Type::FileDescriptor)
         {
-            auto res = query_executor->readAsync();
+            fd = res.getFileDescriptor();
+            is_async_state = true;
+            return Chunk();
+        }
 
-            if (res.getType() == RemoteQueryExecutor::ReadResult::Type::Nothing)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Got an empty packet from the RemoteQueryExecutor. This is a bug");
-
-            if (res.getType() == RemoteQueryExecutor::ReadResult::Type::FileDescriptor)
-            {
-                fd = res.getFileDescriptor();
-                is_async_state = true;
-                return Chunk();
-            }
-
-            if (res.getType() == RemoteQueryExecutor::ReadResult::Type::ParallelReplicasToken)
-            {
-                is_async_state = false;
-                return Chunk();
-            }
-
+        if (res.getType() == RemoteQueryExecutor::ReadResult::Type::ParallelReplicasToken)
+        {
             is_async_state = false;
-
-            block = res.getBlock();
-        }
-        else
-            block = query_executor->readBlock();
-
-        if (block.empty())
-        {
-            if (manually_add_rows_before_limit_counter)
-                rows_before_limit->add(rows);
-
-            query_executor->finish();
-            return {};
+            return Chunk();
         }
 
-        UInt64 num_rows = block.rows();
-        rows += num_rows;
-        Chunk chunk(block.getColumns(), num_rows);
+        is_async_state = false;
 
-        if (add_aggregation_info)
-        {
-            auto info = std::make_shared<AggregatedChunkInfo>();
-            info->bucket_num = block.info.bucket_num;
-            info->is_overflows = block.info.is_overflows;
-            info->out_of_order_buckets = block.info.out_of_order_buckets;
-            chunk.getChunkInfos().add(std::move(info));
-        }
-
-        return chunk;
+        block = res.getBlock();
     }
+    else
+        block = query_executor->readBlock();
+
+    if (block.empty())
+    {
+        if (manually_add_rows_before_limit_counter)
+            rows_before_limit->add(rows);
+        query_executor->finish();
+        return {};
+    }
+
+    UInt64 num_rows = block.rows();
+    rows += num_rows;
+    Chunk chunk(block.getColumns(), num_rows);
+
+    if (add_aggregation_info)
+    {
+        auto info = std::make_shared<AggregatedChunkInfo>();
+        info->bucket_num = block.info.bucket_num;
+        info->is_overflows = block.info.is_overflows;
+        info->out_of_order_buckets = block.info.out_of_order_buckets;
+        chunk.getChunkInfos().add(std::move(info));
+    }
+
+    return chunk;
 }
 
 void RemoteSource::onCancel() noexcept

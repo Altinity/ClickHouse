@@ -252,6 +252,11 @@ public:
     void setReadStreamCountWasReduced(bool value) { read_stream_count_was_reduced = value; }
     bool getReadStreamCountWasReduced() const { return read_stream_count_was_reduced; }
 
+    /// Set by a cluster read that can reopen a finished replica for unread files.
+    /// `MergingAggregatedStep` keeps bucket states until that read, including the retry, finishes.
+    void setSwarmAggregationRetryMerge(bool value) { swarm_aggregation_retry_merge = value; }
+    bool getSwarmAggregationRetryMerge() const { return swarm_aggregation_retry_merge; }
+
     void addResources(const QueryPlanResourceHolder & resources_) { resources.append(resources_); }
     void setQueryIdHolder(std::shared_ptr<QueryIdHolder> query_id_holder) { resources.query_id_holders.emplace_back(std::move(query_id_holder)); }
     void addContext(ContextPtr context) { resources.interpreter_context.emplace_back(std::move(context)); }
@@ -272,6 +277,7 @@ private:
 
     bool concurrency_control = false;
     bool read_stream_count_was_reduced = false;
+    bool swarm_aggregation_retry_merge = false;
 
     QueryStatusPtr process_list_element;
     ProgressCallback progress_callback = nullptr;
