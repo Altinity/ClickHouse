@@ -27,9 +27,9 @@ This page is for the reader who ran [two servers, one bucket](/antalya/cas/two-s
 
 Why: fresh data changes fast, and `GC` work grows with the number of parts and how fast they change. The cold tail changes slowly, and sharing between replicas pays most there.
 
-### Other layouts: not the supported one {#other-layouts}
+### Experimental layouts {#other-layouts}
 
-These layouts work, but they are experimental. Test them with your own load.
+These layouts work, but they are not generally available. Test them with your own load.
 
 | Layout | What to watch |
 |---|---|
