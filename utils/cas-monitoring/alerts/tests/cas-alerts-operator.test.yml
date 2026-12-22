@@ -22,7 +22,7 @@ tests:
           - exp_labels: {severity: warning, hostname: h1}
             exp_annotations:
               summary: "A CAS GC round failed on h1"
-              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures need action. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 5m
         alertname: CasGcRoundRunningTooLong
@@ -727,7 +727,7 @@ tests:
           - exp_labels: {severity: warning, hostname: h1}
             exp_annotations:
               summary: "A CAS GC round failed on h1"
-              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures need action. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 14m
         alertname: CasGcRoundsFailed

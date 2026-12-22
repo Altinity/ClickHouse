@@ -2193,7 +2193,7 @@
   {
    "type": "stat",
    "title": "Garbage age",
-   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2381,7 +2381,7 @@
   {
    "type": "stat",
    "title": "Live data",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2451,7 +2451,7 @@
   {
    "type": "stat",
    "title": "Garbage %",
-   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2533,7 +2533,7 @@
   {
    "type": "stat",
    "title": "Refs/byte",
-   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2604,7 +2604,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in the README of the kit, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
    "targets": [
     {
      "datasource": {
@@ -2684,7 +2684,7 @@
   {
    "type": "stat",
    "title": "Drops",
-   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes. With several disks, the largest count of one disk. Shows `unknown` when a selected disk shows no statistics or no count.",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in the README of the kit, section Panel notes. With several disks, the largest count of one disk. Shows `unknown` when a selected disk shows no statistics or no count.",
    "targets": [
     {
      "datasource": {
@@ -2834,7 +2834,7 @@
   {
    "type": "stat",
    "title": "Unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2937,7 +2937,7 @@
   {
    "type": "stat",
    "title": "Growth/day",
-   "description": "(estimate) Compares `Live data` near the start of the range with `Live data` near its end: (end - start) / time between them x 1 day. A minute counts when a server at the newest generation has both measurements in it; a minute where none has is no endpoint. Start: the last known minute in the first 15 minutes of the range; end: the last in the last 15 minutes. No sample outside the range counts. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "(estimate) Compares `Live data` near the start of the range with `Live data` near its end: (end - start) / time between them x 1 day. A minute counts when a server at the newest generation has both measurements in it; a minute where none has is no endpoint. Start: the last known minute in the first 15 minutes of the range; end: the last in the last 15 minutes. No sample outside the range counts. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -3830,7 +3830,7 @@
   {
    "type": "table",
    "title": "Garbage now: bytes, blobs, age",
-   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds; rounds x cas_gc_interval_sec estimates the wait for scheduled rounds and leaves out the round length. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds; rounds x cas_gc_interval_sec estimates the wait for scheduled rounds and leaves out the round length. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -4064,7 +4064,7 @@
   {
    "type": "table",
    "title": "Pool members by state",
-   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -4242,7 +4242,7 @@
   {
    "type": "timeseries",
    "title": "Throttling and object-store errors per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md).",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see the README of the kit.",
    "targets": [
     {
      "refId": "A",
@@ -4958,7 +4958,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -5230,7 +5230,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -5314,7 +5314,7 @@
   {
    "type": "timeseries",
    "title": "Most parts in one partition",
-   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",

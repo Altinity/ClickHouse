@@ -10,13 +10,15 @@
 # Placeholders to change before use:
 #   * Disk name: every per-disk metric ends in `_cas`. Replace `_cas` with your CAS disk name; characters outside
 #     [a-zA-Z0-9_:] become `_` (disk `my-disk` gives `_my_disk`). With several CAS disks, copy once per disk only the rules whose
-#     metric name ends in the disk name, and rename the copies. Rules on events or `up` are per server: keep one copy.
+#     metric name ends in the disk name, and the `CASNamespacesWedged` term of `CasRefAppendStuck`, and rename the copies.
+#     Other rules on events or `up` are per server: keep one copy.
 #   * Pool size: `CasPoolMemberMissing` uses 3. Set it to the number of writable servers in the pool.
 #   * Blob header: `CasGarbageShareHigh` uses 256, the default `blob_header_len` of a pool.
 #   * Backlog: `CasNamespaceBacklogGrowing` uses 50 dropped tables. Set it for the drop rate of your pool.
-#   * Pools: rules group by `namespace` and `chi`, so one copy judges each pool on its own and the alert carries both labels.
-#     Add `chi="..."` or `namespace="..."` to the selectors only to restrict a copy to one pool.
-#     `CasGcSchedulerMissing` is the exception: `absent` is true only when no pool exports the metric. Scope it to one pool with a selector.
+#   * Pools: rules group by `namespace` and `chi`, so one copy judges each installation on its own and the alert carries both labels.
+#     If an installation has several pools (one per shard), a healthy pool can hide a stalled one: load one copy per pool and
+#     add a `hostname` matcher for the servers of the pool to the selectors.
+#     `CasGcSchedulerMissing` always needs a selector: `absent` is true only when no pool exports the metric.
 #   * `runbook_url`: docs paths from the repository root. Replace them with your docs URL.
 #   * Scrape every 15 s and evaluate every 15 s: each group sets `interval: 15s`, which overrides the global
 #     `evaluation_interval` (1m by default). The one-minute windows need both. With a 60 s scrape a `[1m]` window holds
@@ -181,7 +183,7 @@ groups:
           severity: warning
         annotations:
           summary: "A CAS GC round failed on {{ $labels.hostname }}"
-          description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+          description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures need action. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
           runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - alert: CasGcRoundSlow
         expr: max by (namespace, chi) (chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_cas and on (namespace, chi, hostname) (chi_clickhouse_metric_CASGCIsLeader_cas == 1)) > 60

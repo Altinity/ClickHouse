@@ -99,7 +99,7 @@ Every rule has a `summary`, a `description` (what it means and what to check fir
 - **Pool size.** `CasPoolMemberMissing` uses `3`.
 - **Blob header.** `CasGarbageShareHigh` uses `256` for `blob_header_len`.
 - **Backlog.** `CasNamespaceBacklogGrowing` uses `50` dropped tables. Set it for the drop rate of your pool.
-- **Pools.** `cas-alerts-operator.yml` groups by `namespace` and `chi`, so one copy judges each pool on its own. `CasGcSchedulerMissing` is the exception: add a `chi` or `namespace` matcher to it. In `cas-alerts-prometheus.yml` add `job` or `instance` matchers if several pools share one Prometheus.
+- **Pools.** `cas-alerts-operator.yml` groups by `namespace` and `chi`, so one copy judges each installation on its own. If an installation has several pools (one per shard), a healthy pool can hide a stalled one: load one copy per pool and add a `hostname` matcher for its servers. `CasGcSchedulerMissing` always needs a matcher for one pool. In `cas-alerts-prometheus.yml` add `job` or `instance` matchers if several pools share one Prometheus.
 - **Several CAS disks.** Copy and rename only the rules whose metric name ends in the disk name: `CasWritesPaused`, the `GC` rules except `CasGcRoundsFailed` (a profile event: one copy per server), `CasPoolMemberMissing`, the pool statistics rules, `CasFsckProblem`, `CasFsckIncomplete`, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Rules on profile events, on `cas_requests_total` (no disk label) or on `up` are per server: keep one copy.
 - **Scrape and evaluate every 15 s.** The rule groups set `interval: 15s`, which overrides the global `evaluation_interval`. Keep it when you copy the rules. A 60 s scrape or a 1 m evaluation makes the one-minute windows miss bursts.
 - **Thresholds** assume `cas_gc_interval_sec` 60 and `cas_mount_lease_ttl_ms` 40000. `CasNoGcLeader` uses `for: 3m`, 3 times `cas_gc_interval_sec`: scale it with the interval. `CasGcSuccessStale` uses `120` s, two default intervals: derive yours from the interval plus your longest healthy round (`CASGCLastSuccessfulRoundDurationSeconds`).
@@ -148,7 +148,7 @@ jq -r '.. | objects | select(.id == 44 and has("targets")) | .targets[0].expr' d
 
 A cell appears at its first count, so a pool with no error has no `error` cell, and the first burst creates it at its final value. `rate` and `increase` need two samples and miss it: five errors between two scrapes give `absent, 5, 5`. `or vector(0)` turns a missing cell into zero for a dashboard but cannot recover the burst, and it hides a target that is down: monitor `up` separately.
 
-Three rules compare each cell with its value some time ago and count a missing cell as 0, so a first burst counts and a lone error does not:
+The rules in this table compare each cell with its value some time ago and count a missing cell as 0, so a first burst counts and a lone error does not:
 
 ```promql
 sum by (instance) (X - (X offset 1m or 0 * X)) >= 5 and on (instance) (up offset 1m == 1)

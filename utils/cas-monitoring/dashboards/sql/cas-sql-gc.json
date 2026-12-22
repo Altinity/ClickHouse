@@ -2850,7 +2850,7 @@
   {
    "type": "timeseries",
    "title": "Garbage arrival (estimate), bytes per second",
-   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. One line: condemned bytes summed over the selected disks, plus the deletions of the selected servers. The deletion counter has no disk label, so select one disk per pool and every CAS pool of the selected servers. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. One line: condemned bytes summed over the selected disks, plus the deletions of the selected servers. The deletion counter has no disk label, so select one disk per pool and every CAS pool of the selected servers. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -2960,7 +2960,7 @@
   {
    "type": "table",
    "title": "Pool inventory (latest GC statistics)",
-   "description": "NULL is unknown, never zero: the payload and manifest sums are unknown until a rebuild after an upgrade. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes.",
+   "description": "NULL is unknown, never zero: the payload and manifest sums are unknown until a rebuild after an upgrade. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
