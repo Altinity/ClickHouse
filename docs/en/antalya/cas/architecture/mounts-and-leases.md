@@ -131,7 +131,7 @@ next remount.
 
 Catalog rows and manifests of the old life are removed by GC over several rounds. An object under `roots/`
 is not reclaimed by GC. What the operator does for each refusal is in the
-[errors table of the servers page](/antalya/cas/operations/servers#errors).
+[server identity and members](/antalya/cas/reference/errors#identity-and-members).
 
 ## The mount lease {#mount-lease}
 
@@ -171,8 +171,8 @@ Renewal rules:
 - **Bounded renewals.** The startup re-anchor, the remount re-anchor and the background renewal of a pool
   opened for member removal end at the last confirmed lease minus the safety margin
   (`Retry::untilLeaseSafe`).
-- **Cadence.** The runtime starts a logical renewal every `cas_mount_renew_period_ms` (default 10 s); the
-  lease is `cas_mount_lease_ttl_ms` (default 40 s). The next beat is anchored at the committed body's
+- **Cadence.** The runtime starts a logical renewal every `cas_mount_renew_period_ms`; the
+  lease is `cas_mount_lease_ttl_ms`. The next beat is anchored at the committed body's
   pre-I/O `BOOTTIME` start. A slow recovery therefore triggers an immediate catch-up beat once the period
   has passed; it does not wait a full period after the response.
 - **Per-write recheck.** Every durable write or delete captures the fence generation at admission. It
@@ -234,37 +234,19 @@ confirmed lease.
 A renewal that needed a retry, and every terminal renewal, writes one `MountLeaseRenew` row to
 `system.cas_log`. A renewal that lands at the first attempt writes none.
 
-| `status`, `reason` | What the renewer saw | Effect |
-|---|---|---|
-| `Ok`, `OutcomeReadBack` | an exact `GET` proved that an attempt landed | lease kept, same epoch |
-| `Ok`, `AttemptRetried` | a later identical `PUT` landed, proven by its own 2xx | lease kept, same epoch |
-| `Conflict`, `SlotFenced` | a GC-fenced body of this `server_uuid` | terminal; remount with a fresh epoch |
-| `Conflict`, `SlotStateUncertain` | the same `(server_uuid, writer_epoch)` advanced past this renewal | terminal |
-| `Conflict`, `HolderEpochNewer` | a newer epoch of this `server_uuid` | terminal |
-| `Conflict`, `HolderForeign` | another `server_uuid` | terminal |
-| `Conflict`, `ObjectAbsent` | no slot: the pool prefix was removed or renamed outside `CAS` | terminal |
-| `Failed`, `LeaseDeadlineExceeded` | a bounded renewal reached the last confirmed lease minus the margin; counts `CASMountRenewalDeadlineExceeded` | terminal |
-| `Failed`, `RequestDeadlineExceeded` | a bounded renewal ran out of its request window (`cas_request_window_ms`) first | terminal |
-| `Failed`, `OutcomeUnresolved` | every attempt stayed ambiguous, or a refused precondition was read back as nothing | terminal |
-| `Failed`, `ServerStopping` | shutdown cancelled the renewal after a request was sent | terminal; no farewell |
-| `Failed`, `FenceLost` | another local loss, a remount park request or a terminal lifecycle closed admission | terminal |
-| `Failed`, `ErrorPermanent` | a local failure, or for a bounded renewal a store refusal | terminal |
-
-The mapping is `terminalVerdict` in `Pool/CasServerRoot.cpp`. A `Failed` row with an empty `reason` is a
-conflict whose slot body does not decode, or a terminal path that assigned no class; its `error` says which.
-The server log has the same split: `CAS mount renewal '<id>' recovered after N physical attempts` at `INFO`,
-`CAS mount renewal '<id>' fenced after N physical attempts` at `WARNING`.
+Only two of these rows keep the lease, with the same epoch: a read proved that an attempt landed
+(`OutcomeReadBack`), or a later identical attempt landed (`AttemptRetried`). Every other result is terminal: it ends
+the renewer and trips the mount fence. A server that is not stopping or forgetting the disk then remounts with a
+fresh epoch. The verdicts are
+`terminalVerdict` in `Pool/CasServerRoot.cpp`. A `Failed` row with an empty `reason` is a conflict whose slot body
+does not decode, or a terminal path that assigned no class; its `error` says which. What each row means, and the log lines beside them:
+[lease renewals and remounts](/antalya/cas/operations/debugging#trace-renewal-remount).
 
 A lease loss counts `CASMountLeasesLost` once: only the transition out of `Live` counts it
 (`CasMountRuntime::noteLeaseLost`). Each whole-chain remount attempt then writes one `MountRemount` row,
 numbered by `remount_number`. A failed attempt counts `CASMountRemountsFailed`, and its `error` starts with
 the step that failed (`owner_check`, `owner_claim`, `writer_epoch_allocate`, `mount_claim`, …). The chain is
 retried from the start: no per-step progress is kept.
-
-Log lines per renewal: each physical retry logs at `DEBUG`. A renewal that recovered after a retry logs one
-`INFO` line; a terminal one logs one `WARNING`. A write pause adds its one `WARNING`, and each whole-chain
-remount attempt logs one line. The operator view of the same rows is in
-[lease renewals and remounts](/antalya/cas/operations/debugging#trace-renewal-remount).
 
 ### How others decide a holder is dead {#observation}
 
@@ -566,23 +548,12 @@ The operator procedure, the checks before a run and the rerun rule are on
 
 ## `system.cas_pool_members` {#mounts-table}
 
-A read-only view of the pool's mount slots (`listMounts`). `Expired` is a wall-clock diagnostic. `GC` does not fence a holder on it: it first observes the renewal token on its own monotonic clock (see [how others decide a holder is dead](#observation)). One `LIST` of `gc/server-roots/`, one
-`GET` per slot, and one owner `GET` per terminated or fenced slot; no writes. It fails open per row: an
-undecodable body, or an undecodable owner of a terminated or fenced slot, becomes `state = 'Corrupt'`, never
-an exception. It shows every server id in the pool, peers included. One row per slot and nothing else: a
-disk without a mounted pool has no row. A failed listing fails the query. A `WHERE` on `disk_name` lists only
-the disks it keeps.
+[`system.cas_pool_members`](/operations/system-tables/cas_pool_members) is a read-only view of the pool's mount slots
+(`listMounts`). A read costs one `LIST` of `gc/server-roots/`, one `GET` per slot, and one owner `GET` per terminated or
+fenced slot. It fails open per row: an undecodable body gives a `Corrupt` row, never an exception. A failed listing
+fails the query.
 
-| Column | Notes |
-|---|---|
-| `disk_name`, `pool_id`, `server_root_id`, `is_local`, `hostname`, `process_id`, `server_uuid` | identity; `is_local` marks this server's own server id |
-| `writer_epoch`, `lease_renewal_number`, `lease_renewal_time`, `lease_expiration_time`, `build_sequence_watermark`, `is_fenced` | lease state (`DateTime64(3)` columns; the millisecond fields exist only in `MountLease` and the stored body); `build_sequence_watermark` is `NULL` after a farewell |
-| `state` | `Enum8`: `Live`, `Expired`, `Terminated`, `Fenced`, `Retired`, `Corrupt`. `Expired` is wall-clock arithmetic: expiry plus half of the reading server's lease. `Retired` is terminated or fenced with a tombstoned owner |
-| `is_retirement_verified` | `1` on a `Retired` row whose removal verified the retirement, else `0`; a rejoin needs `1`, a rerun is for `0` only |
+`Expired` is wall-clock arithmetic. `GC` never fences on it: see [how others decide a holder is dead](#observation).
 
-The state of this server's disk is in [`system.cas_disks`](/operations/system-tables/cas_disks). It is the SQL
-surface for the in-process `PoolLifecycle` runtime above (`state`, `state_detail`, `non_live_start_time`),
-the write admission of the mount lease, the running or last lease renewal (`is_lease_renewal_in_progress`,
-`lease_renewal_attempts`, `last_lease_renewal_error`) and the wedged namespaces. It is read from memory, so a
-not-live, never-started or forgotten disk still has a row, and it answers during a store outage. GC
-leadership and the last success are in [`system.cas_gc`](/operations/system-tables/cas_gc).
+This server's own lifecycle state is in [`system.cas_disks`](/operations/system-tables/cas_disks). It is read from
+memory, so it answers during a store outage.

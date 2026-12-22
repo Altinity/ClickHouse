@@ -153,7 +153,7 @@ dependency set on the owning thread, into a copy, committed by one no-throw swap
 task starts with blob `HEAD`; a present body without a deletion intent or a completed publication yields an
 explicit `Materialized` proof. A trusted source manifest instead yields `TrustedManifest` without
 blob I/O. Pool size is the
-server setting `cas_blob_upload_pool_size` (default 64).
+server setting [`cas_blob_upload_pool_size`](/antalya/cas/configuration#server-settings).
 
 **Step 4 — `promote`.** Sends no manifest request: the leaves recorded by `stageManifest` are the
 dependency set. It sets the commit
@@ -302,7 +302,7 @@ restart and leaves nothing in the pool. `FREEZE` publishes a real ref and is the
 A `Packed` part stores its files in one entry, `data.packed`. `MergeTree` picks the format from
 `min_bytes_for_full_part_storage`, `min_rows_for_full_part_storage` and
 `min_level_for_full_part_storage`, then applies the capability of the disk that receives the part.
-`cas_allow_packed_parts` (default `false`) sets that capability, and a disk that does not allow `Packed`
+`cas_allow_packed_parts` sets that capability, and a disk that does not allow `Packed`
 makes the part `Full` (`normalizePartFormatForDisk`, `MergeTreeDataPartBuilder::withPartStorageType`).
 A mutation keeps the format of its source and can turn `Packed` into `Full`, never the reverse. The
 capability controls creation only: existing `Packed` parts stay readable. Operator steps are in

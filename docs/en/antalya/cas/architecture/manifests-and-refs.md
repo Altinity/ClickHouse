@@ -114,7 +114,7 @@ watermark in its writer's mount lease to be considered for deletion. A missing l
 manifest regardless of its age. For a namespace in the catalog, the sweep also checks ownership
 and fold coverage. It rereads the catalog before fetching candidate bodies, as described below.
 The fold derives the blob-source retirements from each validated body. The `DeleteOrphanManifests`
-phase of the round ([orphan sweep](/antalya/cas/architecture/garbage-collection#phase-17-orphan-sweep))
+phase of the round ([orphan sweep](/antalya/cas/architecture/garbage-collection#delete-orphan-manifests))
 deletes that body after the round commits the retirements.
 
 The page reads an initial catalog cut `K0`. The mount floor applies to every candidate, including
@@ -181,20 +181,8 @@ each body with a version-checked `remove`. Each outcome emits a `ManifestDelete`
 `ObjectAbsent` when the `HEAD` finds no body, `Ok` with `ObjectAbsent` when the body is gone at removal, and
 `Failed` when the token changed; the last also fails the round with `CORRUPTED_DATA`.
 
-Operators can find rounds that retained undecodable bodies through
-`system.cas_gc_log` and the `phase_metrics['manifests_undecodable']` count on `PhaseFinish` rows for
-`DeleteOrphanManifests`:
-
-```sql
-SELECT event_time, gc_round_attempt_id,
-       phase_metrics['orphan_manifests_retained'] AS retained,
-       phase_metrics['manifests_undecodable'] AS undecodable
-FROM system.cas_gc_log
-WHERE event_type = 'PhaseFinish'
-  AND phase = 'DeleteOrphanManifests'
-  AND phase_metrics['manifests_undecodable'] > 0
-ORDER BY event_time DESC;
-```
+The `manifests_undecodable` key of the `DeleteOrphanManifests` row in
+[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#phase-metrics) counts the retained undecodable bodies.
 
 ## Source edges: how a manifest makes blobs live {#source-edges}
 
@@ -360,7 +348,7 @@ call it, and GC intake follows the same successor rule (`refChainSuccessor`).
 
 History ends at the first absent key on this chain, or at a terminal record. Keys are read by exact
 `GET` in successor order. A GC round's walk reads no key at or past the stop the round fixed before it started walking; see
-[the stop](/antalya/cas/architecture/garbage-collection#phase-8-fold-ref-intake). The record after a tombstone must name it in its backlink, and no other record carries a backlink.
+[the stop](/antalya/cas/architecture/garbage-collection#read-ref-changes). The record after a tombstone must name it in its backlink, and no other record carries a backlink.
 
 Cleanup deletes only logs strictly below the snapshot id read from `_ckpt`, and that id only grows. So a
 walk from a snapshot base re-reads `_ckpt` after its last read: an unchanged token proves that no
@@ -426,19 +414,8 @@ Then it reads the mount slot and answers `Yes` only if the slot is still held. O
 with a backoff until `cas_request_window_ms` is spent. A `No` is not proof of the negative. Only a
 `Yes` is fence-gated.
 
-## Counters of the ref lane {#ref-lane-counters}
-
-The [events page](/antalya/metrics-and-events) lists every `CAS` event. These count the states of this page:
-
-| Event | Counts |
-|---|---|
-| `CASRefAppendWedged` | Lanes wedged by an unknown `PUT` outcome, including a refused create whose occupant could not be read |
-| `CASRefAppendUnwedged` | Wedged lanes that later resolved to a durable record |
-| `CASRefNeedsRecovery` | Lanes moved to `NeedsRecovery` because a durable transaction could not be installed |
-| `CASRefAppendTombstoneWritten` | Tombstones written by the append lane before the first record of an epoch |
-| `CASRefRecoveryEpochSealed` | Tombstones written by recovery after an unclean end |
-| `CASRefAppendOccupantUnreadable` | Appends that found a different object at their derived id and could not read it to tell a successor's tombstone from a breach of mount write exclusivity. Sustained growth can hide a real breach, because the loud interference path needs a readable occupant |
-| `CASRefRecoveryStreamHole` | Recoveries that found a missing record below a same-epoch seal. Recovery restarts because a racing cleanup looks the same. A new increase together with a recovery failure that names the hole means corruption |
+The `CASRef*` counters of the states on this page are on the [events page](/antalya/metrics-and-events).
+`CASRefAppendWedged` also counts a refused create whose occupant could not be read.
 
 ## Namespace removal {#namespace-removal}
 

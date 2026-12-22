@@ -93,29 +93,9 @@ it. The part manifest is the other `PayloadHybrid` kind: text header, descriptor
 entry records, `{"n":…}` trailer, then a banner-framed raw payload zone for small inline file
 bytes.
 
-## Codec table {#codec-table}
+## Codecs {#codec-table}
 
-| Type string | Family | Compression |
-|---|---|---|
-| `cas_blob` | `PayloadHybrid` | never (raw, fixed offset) |
-| `cas_blob_meta` (legacy marker, no writer) | `Control` | never |
-| `cas_pool_meta` | `Control` | never |
-| `cas_ref_log` | `Control` | always (`.zst`) |
-| `cas_ref_snap` | `Control` | always (`.zst`) |
-| `cas_ref_ckpt` | `Control` | never |
-| `cas_ref_catalog` | `Control` | never |
-| `cas_part_manifest` | `PayloadHybrid` | always (`.zst`) |
-| `cas_run` | `RecordStream` | pinned raw |
-| `cas_fold_seal` | `Control` | pinned raw |
-| `cas_gc_state` | `Control` | never |
-| `cas_gc_hb` | `Control` | never |
-| `cas_gc_outcomes` | `Control` | always (`.zst`) |
-| `cas_fold_stats` | `Control` | always (`.zst`) |
-| `cas_gc_maintenance_state` | `Control` | never |
-| `cas_blob_intent` | `Control` | pinned raw |
-| `cas_owner` | `Control` | never |
-| `cas_epoch` | `Control` | never |
-| `cas_mount_lease` | `Control` | never |
+The family, the compression and the size caps of each object type are in `TRAITS`, `Formats/CasFormat.cpp`.
 
 "Pinned raw" objects (`cas_run`, `cas_fold_seal`, `cas_blob_intent`) need stable bytes across
 re-encodes for deterministic-artifact adoption, so their bytes are never recompressed once

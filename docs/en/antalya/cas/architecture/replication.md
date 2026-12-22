@@ -88,17 +88,8 @@ The slot check in gate 5 works like this:
 - A renewal that commits between the read and the check gives `Unknown` (`CASRelinkConfirmRefusedSlotMoved`), as does an absent slot or a pool with no renewer. A renewal that commits before the read gives `Yes`.
 - A failed read counts `CASRelinkConfirmRefusedSlotUnreadable` and answers `Unknown`, so a confirm never throws at its caller.
 
-Each cause of an `Unknown` answer has its own profile event (`src/Common/ProfileEvents.cpp`):
-
-| Event | The sender answered `Unknown` because |
-|---|---|
-| `CASRelinkConfirmRefusedRefMutationInFlight` | a queued or in-flight ref-lane mutation names the asked-about ref or the whole namespace. Expected under write load |
-| `CASRelinkConfirmRefusedLaneWedged` | the namespace's ref lane holds an unresolved append, until the next flush or a remount resolves it |
-| `CASRelinkConfirmRefusedLaneBroken` | the ref lane is `NeedsRecovery`, `Closed` or `Faulted`, or `Writing` with nothing carved. Outside induced faults, a lane defect |
-| `CASRelinkConfirmRefusedStateLockBusy` | the ref table's state lock was held; the confirm never waits for it |
-| `CASRelinkConfirmRefusedMountCannotSpeak` | the mount cannot speak for the namespace: its ref table is unrecovered, its catalog life was invalidated, a remount superseded its runtime, or its fence is lost |
-| `CASRelinkConfirmRefusedSlotMoved` | the ref ledger said yes, but the slot check above failed: absent, another holder, fenced, released, a renewal between read and check, a renewer replaced by a remount, or no renewer (a read-only mount) |
-| `CASRelinkConfirmRefusedSlotUnreadable` | the ref ledger said yes, but the slot read failed: a request error, a refused admission, or an undecodable body |
+Each cause of an `Unknown` answer has its own `CASRelinkConfirmRefused*` [event](/antalya/metrics-and-events).
+`Unknown` under write load is normal. Outside induced faults, `CASRelinkConfirmRefusedLaneBroken` is a defect.
 
 The byte-fetch fallback is bounded. It re-invokes the fetch with relink disabled
 (`allow_ca_relink = false`). The receiver then does not advertise its pool uuid, so the sender cannot offer a

@@ -244,14 +244,14 @@ ref-log body is unreadable. It counts `CASGCStuckRemovals` and the gauge `namesp
 
 | Object class | Reclaimed by | When |
 |---|---|---|
-| Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `ReconcileNamespaceCatalog` | The round after the fold that sealed cleanup evidence for this life |
-| Part manifest bodies | `GC` phase 16, [`DeleteRemovedPartManifests`](/antalya/cas/architecture/garbage-collection#phase-16-manifest-deletes), for every manifest that had a committed or precommit binding. The [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) handles manifests that never acquired an owner | After `GC` commits the fold of the removal transaction, independent of the catalog row |
+| Catalog row (`cas/ref_catalog` entry) | `GC`, [`ReconcileNamespaceCatalog`](/antalya/cas/architecture/garbage-collection#reconcile-namespace-catalog) | The round after the fold that sealed cleanup evidence for this life |
+| Part manifest bodies | `GC`, [`DeleteRemovedPartManifests`](/antalya/cas/architecture/garbage-collection#delete-removed-part-manifests), for every manifest that had a committed or precommit binding. The [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) handles manifests that never acquired an owner | After `GC` commits the fold of the removal transaction, independent of the catalog row |
 | Blob bodies | The ordinary pipeline: condemn, delete the body, remove the intent | Whenever the manifests that named them stop being live, same as any other blob |
-| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor (phase 18, [`DeleteRemovedNamespaceObjects`](/antalya/cas/architecture/garbage-collection#phase-18-namespace-cleanup)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` is absent from a fresh catalog cut. It skips every life the catalog still names |
+| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([`DeleteRemovedNamespaceObjects`](/antalya/cas/architecture/garbage-collection#delete-removed-namespace-objects)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` is absent from a fresh catalog cut. It skips every life the catalog still names |
 
 The janitor is leak-only: an ordinary failure leaves debris for its next page and does not fail the round, and
 it never blocks progress on an unreadable key. `SYSTEM CAS GC STOP` does not cancel it: the janitor stops
-when the round loses the lease or its 20 s budget runs out, and a stop waits for a running round. Cancelling
+when the round loses the lease or its time budget runs out, and a stop waits for a running round. Cancelling
 the query of a manual round ends the janitor too, and the round ends as `Cancelled` after its commit.
 
 ### Recreate while removing {#recreate-while-removing}

@@ -72,11 +72,8 @@ A model proves properties of its abstraction. It does not prove the `C++` is bug
 
 ## Test coverage {#test-coverage}
 
-| Layer | Covers |
-|---|---|
-| Unit tests (`gtest_cas*` files) | Formats, the write and read paths, the ref machinery, `GC`, recovery, the backend contract |
-| Integration tests (`tests/integration/test_cas_*`) | Shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more |
-| Stateless tests | Files with `cas` in the name: pool integrity, leftovers, fsck, GC. The whole standard suite also runs on a `CAS`-default server (next section) |
+Unit tests are `src/Disks/tests/gtest_cas*`, integration tests are `tests/integration/test_cas_*`. Stateless tests for
+`CAS` have `cas` in the name, and the whole stateless suite also runs on `CAS`, see below.
 
 ## The whole test suite, on CAS by default {#stateless-suite-on-cas}
 

@@ -66,8 +66,8 @@ A write ends as one of `Committed`, `Declined`, `Conflict`, `Refused` or `GaveUp
 |---|---|
 | Retry policies (`CasRetry.h`) | `standard`, `once`, `within`, `untilLeaseSafe`, `untilDefinitive` |
 | Backoff after a fault | uniform in `[0, min(5000, 200 << (attempt - 1))]` ms |
-| Window of one request | `cas_request_window_ms`, default 120000, counted from the start of that request |
-| Budget of one HTTP attempt | `cas_attempt_timeout_ms`, default 5000 |
+| Window of one request | `cas_request_window_ms`, counted from the start of that request |
+| Budget of one HTTP attempt | `cas_attempt_timeout_ms` |
 | Decisions of one conditional update | at most 100; then `NETWORK_ERROR`, message `did not converge after 100 decisions` |
 | Recovery walks of a table | at most 8; the eighth failure surfaces its own error |
 | Blob publication attempts | at most 8 (`CasPartWriteTxn.cpp`); each retry publishes a fresh envelope |
@@ -118,7 +118,7 @@ Do not set `If-Match`, `If-None-Match` or `x-goog-if-generation-match` with `<he
 
 The GCS dialect comes from client configuration (`http_client = gcs_hmac` or `gcp_oauth`), not from the endpoint host. It applies only to CAS's own conditional requests. Ordinary reads, writes, copies and blob publications on the same disk keep `ETag` semantics.
 
-- A conditional write is one `PUT`. A conditional `CompleteMultipartUpload` throws `LOGICAL_ERROR` in the rewrite, and the writer throws `NOT_IMPLEMENTED` before it starts a conditional multipart upload. `gcs_max_conditional_put_bytes` (default 1 GiB) bounds the size of a conditional `PUT`. It does not apply to blob publication.
+- A conditional write is one `PUT`. A conditional `CompleteMultipartUpload` throws `LOGICAL_ERROR` in the rewrite, and the writer throws `NOT_IMPLEMENTED` before it starts a conditional multipart upload. `gcs_max_conditional_put_bytes` bounds the size of a conditional `PUT`. It does not apply to blob publication.
 - On `gcs_hmac` every request goes through `prepareGcsRequestForGoog4Authentication`. It drops the AWS signing artifacts and resolves each `x-amz-*` header by a rule table: `x-amz-meta-*`, `storage-class`, `copy-source`, `copy-source-range` and `metadata-directive` map to `x-goog-*` names; `sdk-checksum-algorithm` and `checksum-*` are consumed; `x-amz-trailer` and `x-amz-decoded-content-length` (aws-chunked) are rejected. An `x-amz-*` header without a rule fails with `BAD_ARGUMENTS` naming it. Two configurations reach that refusal: server-side encryption, and a custom header set with `<header>`. Use an AWS-compatible endpoint for such a disk.
 - On `gcp_oauth` only a marked request is touched, by `prepareGcsRequestForOAuthAuthentication`. It removes the AWS signing artifacts, so the Bearer token is the only credential. Other `x-amz-*` headers pass unchanged.
 - Bucket versioning must be off, see [the capability probe](#capability-probe). `skip_access_check` is refused.
@@ -182,9 +182,9 @@ The probe creates three keys, replaces one so its token is stale, and sends one 
 |---|---|
 | All as expected | Logs `Conditional batch delete probe passed` |
 | `LOGICAL_ERROR`, `CAS_DELETE_MARKER`, an access or credentials error on the request, on one key or on a read, or an exception that is neither `DB::Exception` nor `Poco::Exception` | The mount fails |
-| Anything else (a rejected request, an unexpected valid outcome, a timeout, a missing key in the response, a refused write of a scratch key, a wrong state on read-back) | Logs `Conditional batch delete disabled for '<prefix>': <reason>`. GC deletes one key per request |
+| Anything else (a rejected request such as `NotImplemented`, `InvalidRequest`, `InvalidArgument` or `MalformedXML`, an unexpected valid outcome, a timeout, a missing key in the response, a refused write of a scratch key, a wrong state on read-back) | Logs `Conditional batch delete disabled for '<prefix>': <reason>`. GC deletes one key per request |
 
-Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. A mount that starts leading GC logs `CA GC: this mount leads GC; a conditional blob-delete request carries at most N keys`; `N` is 1 without a passed probe. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#phase-13-pending-deletes). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
+Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. A mount that starts leading GC logs `CA GC: this mount leads GC; a conditional blob-delete request carries at most N keys`; `N` is 1 without a passed probe. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#conditional-batch-delete). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
 
 ### Why each request is needed {#probe-why}
 

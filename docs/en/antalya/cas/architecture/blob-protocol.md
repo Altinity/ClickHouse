@@ -102,7 +102,7 @@ Ordered steps in `PartWriteTxn::ensureBlobPresent`:
 8. Retryable or ambiguous failures restart at `HEAD`, up to 8 attempts, each with a fresh envelope.
    The restart waits a backoff first (`Retry::backoff`). A deterministic failure, or a build that
    the mount does not admit any more, ends the loop at once. Each `HEAD` and intent `GET` has its own request
-   window (`cas_request_window_ms`, default 120 s). The loop has no time limit of its own; its limit
+   window (`cas_request_window_ms`). The loop has no time limit of its own; its limit
    is the 8 attempts. A started attempt can run longer: each creating request waits up to the disk's
    `request_timeout_ms`, and multipart part uploads keep their own retries. A write can therefore
    outlast one request window before it fails with a retryable error. The writer records no
@@ -144,10 +144,10 @@ is *proven* by hash equality, never *inferred* by a cheap signal, and re-hashing
 identity primitive wherever the correctness of a decision depends on it.
 
 The blob content hash is pluggable per pool, fixed at pool creation for new writes: `cas_blob_hash` selects
-`cityhash128` (default), `xxh3-128`, or `sha256` (`parseBlobHashAlgo`,
+`cityhash128`, `xxh3-128`, or `sha256` (`parseBlobHashAlgo`,
 `Primitives/CasBlobDigest.h`). A blob is identified by the pair `BlobRef = (BlobHashAlgo, digest)`,
 never by a bare digest — a bare digest is ambiguous once more than one algorithm can appear in a
-pool. `cas_blob_hash_allow_new` permits adding another algorithm to the `algos_used` set of an already-populated pool; it defaults to off. A writer picks one of the admitted algorithms. Equal payloads under two algorithms are two blobs.
+pool. `cas_blob_hash_allow_new` permits adding another algorithm to the `algos_used` set of an already-populated pool. A writer picks one of the admitted algorithms. Equal payloads under two algorithms are two blobs.
 
 `cityhash128` is not cryptographically collision-resistant. A pool whose users are mutually
 untrusted, and insert only through trusted servers, should run `sha256` — CAS enforces no policy choice here; the operator picks
