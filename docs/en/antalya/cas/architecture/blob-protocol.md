@@ -341,7 +341,7 @@ Three orderings make the conversion safe. The step names are those of the tool's
    before this write, the run starts again at M2. The tool then checks the mount slots, the `GC` lease and the
    heartbeat again (M7). It raises `_pool_meta` to generation 4 and checks them once more (M8). A member that moved is
    an error.
-3. **Markers go last.** No server of generation 4 reads them, so servers may start before M9. M9 removes each legacy
+3. **Markers go last.** No server of generation 4 reads them, so servers may start after M8, before M9 ends. M9 removes each legacy
    marker after a `HEAD`, conditional on the token that `HEAD` returned. A marker that changed in between stays.
    `cas-fsck --fix legacy-markers` does the same.
 

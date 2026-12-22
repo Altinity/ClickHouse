@@ -218,7 +218,8 @@ A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Search the
 1. If the code is `ABORTED` and the message says `gc/state moved during the round`, stop here: another leader took over. The next round retries.
 2. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that. What each message means: [bookkeeping refusals](/antalya/cas/architecture/garbage-collection#bookkeeping-refusals).
 3. If the message says that a fold seal is missing (`the adopted fold seal ... is missing`, `adopted parent seal ... is missing`), a rebuild fails too, with `this pool must be recreated`. The same holds for a seal that does not decode. [Stop `GC` on every server](#hold-gc) and file a bug.
-4. Otherwise run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease. It writes new records.
+4. If `gc/state` is absent or does not decode, first [check the fold seals](/antalya/cas/reference/statements#sql-gc-rebuild): a rebuild without them can lose live blobs.
+5. Run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease, or on any one server if `gc/state` is absent or does not decode. It writes new records.
 
 ## `Creating` rows in the catalog {#creating-catalog-rows}
 

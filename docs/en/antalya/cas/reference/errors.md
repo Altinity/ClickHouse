@@ -179,6 +179,7 @@ Fixes: [too many parts](/antalya/cas/operations/troubleshooting#inserts-too-many
 
 | Message contains | Where |
 |---|---|
+| `live ref names manifest at ... but its object is missing` | [A manifest is missing](/antalya/cas/operations/troubleshooting#missing-blob) |
 | `NoSuchKey`, `The specified key does not exist` on a key under `blobs/` | [A blob is missing](/antalya/cas/operations/troubleshooting#missing-blob) |
 | `CasProbe:` (bucket check at mount or pool creation) | [Bucket requirements](/antalya/cas/bucket-requirements#capability-table), [rights](/antalya/cas/bucket-requirements#rights) |
 | Refusals of `cas-migrate-pool` (`changed during the migration`, `could not be confirmed`, `cannot be decoded`, `records token dialect`, ...) | [Upgrade: if the tool refuses](/antalya/cas/operations/upgrade#refusals) |

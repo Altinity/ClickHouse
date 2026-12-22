@@ -767,7 +767,7 @@ again. For each table with a known position the log has a WARNING with the reaso
 **The new state:**
 
 - Holds that lie past the end of the replay stay. The others are resolved, because the parts after them were counted.
-  When `gc/state` names no seal and the listing shows none, the rebuild carries no hold (`PROCEEDING AS NEVER-SEALED`): an
+  When `gc/state` is lost or names no seal, and the listing shows none, the rebuild carries no hold (`PROCEEDING AS NEVER-SEALED`): an
   incomplete listing then leaves live blobs without protection.
 - There are no condemned rows. The intents stay, and both sweep cursors start again.
 - `snap_pruned_through` goes back below the oldest generation that holds a run of the replaced seal. So the prune

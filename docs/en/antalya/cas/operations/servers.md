@@ -17,7 +17,7 @@ This page covers the life of a [pool member](/antalya/cas/how-it-works#glossary)
 | Move a server to new hardware, keep its id | [Replace the hardware](#replace-hardware) |
 | Start a server under another id | [Start under a new server id](#new-id) |
 | Remove a server that is stopped or alive | [Checks](#remove-checks), then [live server](#remove-alive) |
-| Remove a server that died for good | [Checks](#remove-checks), then [dead server](#remove-dead) |
+| Remove a server that died for good, its disks are lost too | [Checks](#remove-checks), then [dead server](#remove-dead) |
 | Start a removed id again | [Bring a removed id back](#rejoin) |
 | Repeat a removal that did not finish | [Rerun rule](#rerun-rule) |
 | A start or a removal fails | [Errors](#errors) |
@@ -146,6 +146,8 @@ Then start under the new id: the server joins as a new member. When its tables a
 4. [Run the removal](#run-removal).
 
 ### The server is dead and will not return {#remove-dead}
+
+**If its disks survive, do not remove it: [move them to new hardware](#replace-hardware).** A removal loses every part that no other replica has.
 
 **Do the [checks](#remove-checks) first. The removal drops the member's tables for good.**
 

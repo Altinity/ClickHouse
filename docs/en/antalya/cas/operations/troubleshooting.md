@@ -76,7 +76,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 
 | You see | Likely cause | Go to |
 |---|---|---|
-| A server died and will not come back | Remove its member. Irreversible: do the checks first | [Remove a dead server](/antalya/cas/operations/servers#remove-dead) |
+| A server died and will not come back | If its disks survive, move them to new hardware. Remove the member only if they are lost | [A server died](#server-died) |
 | `SYSTEM CAS DROP POOL MEMBER` refuses: `alive or contended`, or returns `RetirementUnverified` | The lease is not terminal, or the run stopped early | [A server died](#server-died) |
 | A server keeps losing its mount lease and remounting | Renewals fail or are slow | [Renewal and remount](#mount-renewal-remount-flow) |
 
@@ -511,7 +511,7 @@ The wrong prefix keeps its copy of the data. `CAS` does not clean it up, and del
 
 ### A blob is missing from the store {#missing-blob}
 
-A query fails with an S3 `NoSuchKey` (`The specified key does not exist`) on a key under `blobs/`.
+A query fails with an S3 `NoSuchKey` (`The specified key does not exist`) on a key under `blobs/`. A missing manifest fails with `live ref names manifest at ... but its object is missing`: do the same, without step 2.
 
 1. **[Stop `GC` on every server of the pool](/antalya/cas/operations/debugging#hold-gc) first.** Do it before any scan: `GC STOP` waits for a running `FSCK`.
 2. List the failed reads:

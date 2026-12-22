@@ -32,7 +32,8 @@ Healthy: every writing server is `Live` with `is_read_only` = `0` and `can_write
 
 | I see | Go to |
 |---|---|
-| `state` is `WritesPaused` or not `Live`; or `INSERT` fails with code 210 | [Bad state A](#writes-paused) |
+| `state` is `IdentityLost` | Waiting does not help. Do not restart yet: [identity errors](/antalya/cas/reference/errors#identity-and-members) |
+| `state` is `WritesPaused` or another value that is not `Live`; or `INSERT` fails with code 210 | [Bad state A](#writes-paused) |
 | An `INSERT` failed with a CAS error: was the data written? | [Failed insert](#failed-insert) |
 | No `GC` leader, `Stopped`, garbage grows | [Bad state B](#gc-not-running), [E](#garbage-piling-up) |
 | A server does not answer, a member is `Expired` or `Fenced` | [Bad state C](#member-gone) |
@@ -352,7 +353,7 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 **Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read the rules below, then the section of your table engine: [`ReplicatedMergeTree`](#failed-insert-replicated) or [`MergeTree`](#failed-insert-mergetree).
 
 - **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`, but not for an `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0`.
-- **Several parts.** An `INSERT` that writes several parts (several partitions or blocks) commits them one at a time. Parts committed before the error stay. Re-running the whole `INSERT` writes them again, unless deduplication skips them.
+- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part. Otherwise reconcile.
 - **Materialized views.** A verdict is about the part of the table that failed. The source table and other views of the same `INSERT` can already hold their rows: check each table.
 - **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the outcome as unknown: on `ReplicatedMergeTree` like code 319, on `MergeTree` [reconcile](#failed-insert-reconcile).
 

@@ -260,7 +260,7 @@ Queues a rebuild of the `GC` state from the ref logs, the ref snapshots and the 
 - `gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD`;
 - a refusal from [`GC` refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
 
-**If `gc/state` is absent or does not decode, first make sure that a listing of `gc/gen/` in the pool shows `fold_seal` objects.** If the store hides them, the rebuild logs `PROCEEDING AS NEVER-SEALED` and loses the holds that protect live blobs, so `GC` can delete these blobs: [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc).
+**If `gc/state` is absent or does not decode, list the fold seals first:** `aws s3 ls s3://<bucket>/<pool prefix>/gc/gen/ --recursive | grep fold_seal`. **If the list is empty, do not rebuild:** [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). A rebuild that finds no seal logs `PROCEEDING AS NEVER-SEALED` and loses the holds that protect live blobs, so `GC` can delete these blobs.
 
 ```sql
 SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
@@ -331,7 +331,7 @@ The round fails, and its `RoundFinish` row has the error:
 |---|---|---|
 | `committed ref '<ns>/<ref>' names a missing or invalid part manifest` | A committed part has no readable manifest: data loss | Run `SYSTEM CAS FSCK` and [collect the evidence](/antalya/cas/operations/debugging#filing-a-bug) |
 | `live precommit '<ns>/<ref>' names part manifest <key>, which cannot be read` | The manifest of an unfinished part write is lost | Run again after the writer abandons the part, or after its server mounts again and removes the precommit. If that server never returns and all its data may go: [remove the member](#sql-drop-pool-member). If the writer commits the part instead, the next run reports data loss for that ref |
-| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal `gc/state` adopts is `MISSING`, or `UNDECODABLE (<error>)` | Keep `GC` stopped, change nothing, [file a bug](/antalya/cas/operations/debugging#filing-a-bug). `FORCE` does not help |
+| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal `gc/state` adopts is `MISSING`, or `UNDECODABLE (<error>)` | [Stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc), change nothing, [file a bug](/antalya/cas/operations/debugging#filing-a-bug). `FORCE` does not help |
 | `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The newest fold seal does not decode, or vanished | As above |
 | `gc/state changed under the rebuild (a competing writer) — re-run` | Another writer replaced `gc/state` first | Run the command again |
 | `CAS request did not complete (CAS GC rebuild: a GC round committed after the rebuild read the adopted fold seal` | A regular round committed meanwhile | Run the command again |
