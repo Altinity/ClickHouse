@@ -1,7 +1,7 @@
 ---
 description: 'What a content-addressed storage (CAS) pool keeps in the bucket: each key prefix, who writes and who deletes it, how big it gets, and what you must never touch.'
 sidebar_label: 'What is in the bucket'
-sidebar_position: 3
+sidebar_position: 8
 slug: /antalya/cas/bucket-layout
 title: 'What CAS Keeps in the Bucket'
 doc_type: 'reference'

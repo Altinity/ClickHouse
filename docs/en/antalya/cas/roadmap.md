@@ -1,123 +1,70 @@
 ---
-description: 'What CAS ships today, what is still planned, known platform limitations, and design directions deliberately not taken.'
-sidebar_label: 'Roadmap'
-sidebar_position: 7
+description: 'CAS status and limits: what CAS does not support and its known limits: refused configurations, statements that behave differently on a CAS disk, and operational hazards, each with what you see and what to do.'
+sidebar_label: 'Status and limits'
+sidebar_position: 9
 slug: /antalya/cas/roadmap
-title: 'CAS Roadmap'
-doc_type: 'guide'
+title: 'CAS Status and Limits'
+doc_type: 'reference'
 ---
 
-# CAS roadmap {#cas-roadmap}
+# Status and limits {#status-and-limits}
 
-CAS is experimental (see [status](/antalya/cas#status)): settings and the SQL surface can still change.
-This page tracks what already works, what is still ahead, and — since a project this deep in
-adversarial verification collects real dead ends — what was tried and deliberately not shipped.
+This page lists what `CAS` does not support and the limits you can hit. `CAS` is generally available as a cold tier of a storage policy (see the [overview](/antalya/cas#what-it-is-for)). Each row gives what you see and what to do.
 
-## Shipped {#shipped}
+## Platforms and configurations {#platforms}
 
-**Storage and object model.** Content-addressed blobs deduplicated across every replica sharing
-a pool; immutable part manifests; a pluggable blob-hash algorithm (`cityhash128` default,
-`xxh3-128`, or `sha256`) fixed per pool at creation for new writes; a text envelope on every object (JSON Lines for control data),
-with raw payload zones for blobs and manifests.
+| Limit | What you see | What to do |
+|---|---|---|
+| Azure Blob Storage | A writable disk does not start: `NOT_IMPLEMENTED`, `Azure does not support single-attempt listing requests` (the word after `single-attempt` can also be `metadata` or `removal`) | Use S3 |
+| A store that ignores conditional writes | The capability probe refuses the disk at start | Use a store that qualifies. See [bucket requirements](/antalya/cas/bucket-requirements) |
+| Versioning or soft delete on the pool path | Versioning: the probe usually refuses the disk. Soft delete is not detected: `GC` reports space as freed and the bill stays | Turn both off before the first start. See [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not) |
+| Google Cloud Storage | Not supported for production yet. Tests on real GCS are incomplete | See [platform support](/antalya/cas/bucket-requirements#platform-support) before you rely on it |
+| `encrypted` disk over a `CAS` disk | `NOT_IMPLEMENTED`: `Encrypted disk cannot wrap a content-addressed disk (<disk>). Use server-side encryption of the object storage instead` | Encrypt in the object store |
+| `SYSTEM RELOAD CONFIG` | A changed `CAS` disk setting is not applied | Restart the server. See [tuning](/antalya/cas/tuning) |
 
-**Write path.** Conditional writes for mutable metadata/control objects; mandatory blob `HEAD`
-followed by adoption or unconditional, multipart-capable publication; a bounded thread pool
-fanning out multi-blob part materialization in parallel; carry-forward on mutation for `Wide` parts
-(an untouched column is re-referenced, not re-hashed); experimental `Packed` parts, enabled explicitly through
-`cas_allow_packed_parts`, with each base or projection `data.packed` archive published as one CAS
-blob. `INSERT` and merge select `Packed` from the part-storage thresholds only when the actual
-destination disk allows it. A mutation preserves the source storage type, except that destination
-capability may change `Packed -> Full`; mutation does not provide `Full -> Packed` conversion.
+## Statements and table types {#statements}
 
-**Read path.** Ref resolution to manifest to ranged blob reads, with a manifest-decode cache and
-a part-folder view cache sitting on that path.
+| Limit | What you see | What to do |
+|---|---|---|
+| Persistent `Join` and `Set` tables (`persistent = 1`) | `INSERT` fails with `NOT_IMPLEMENTED`: `Autocommit writes are not supported for content part files on a content-addressed disk`. The rows of the failed `INSERT` stay visible until restart, then the table is empty | Keep the table on another disk. `Log`, `TinyLog` and `StripeLog` work |
+| `always_use_copy_instead_of_hardlinks = 1` on a table | A mutation never finishes: `system.mutations` shows `is_done = 0` and a `latest_fail_reason` with `NOT_IMPLEMENTED` | `ALTER TABLE db.t RESET SETTING always_use_copy_instead_of_hardlinks`. The stuck mutation then completes |
+| A repeated `FREEZE WITH NAME` | The second freeze succeeds. If a part with that name holds other files by then, the snapshot of the part lists the files of both versions | Use a new name for each freeze |
+| `Ordinary` database: table named `detached` or `moving` | `CREATE TABLE` fails with `not a part file path`. In a database named `detached`, the first `INSERT` fails with an exception: `moveDirectory ... has an unsupported shape` | Use an `Atomic` database |
+| `Ordinary` database: `CREATE TABLE` right after `DROP TABLE` of the same name | Fails for some minutes with `CAS write could not be committed (CAS namespace ... is Removing in the catalog ...)` | Retry `CREATE TABLE` later |
+| `Ordinary` database: `BACKUP` | Fails with `SUPPORT_IS_DISABLED`: `BACKUP via temporary hard links is not supported on a CAS disk yet; use an Atomic database` | Use an `Atomic` database |
+| Tables with a projection | The server keeps the small metadata files of every part it wrote since start in memory, about 2.7 KB per column, more with skip indexes. It matters only for wide tables (100 columns or more) with thousands of such parts | Merges release it. `DETACH TABLE` and `ATTACH TABLE`, or a restart, release all of it |
+| `use_reader_executor` | The setting has no effect on a `CAS` disk. Results are the same | None needed |
 
-**Replication.** Fetch by relink between replicas sharing a pool — a replicated fetch publishes a
-ref pointing at blobs the pool already has, with no blob payload bytes on the wire — with a publish-then-confirm
-protocol that closes the sender-crash and stale-cache races a naive relink would be exposed to.
+## Backup {#backups}
 
-**Garbage collection.** An 18-phase round built on a causal ack-floor (no separate fence-and-recheck
-phase); sharded folding (`cas_gc_shards`); condemn/spare bookkeeping; generation pruning with a
-configurable retention window; a dry-run mode and a rebuild path for recovery.
+`BACKUP` and `RESTORE` work, with these limits:
 
-**Mounts and identity.** Explicit `cas_server_root_id` per disk; a renewable mount lease with
-observation-based reclaim of an expired predecessor (never trusting a foreign body's wall-clock
-timestamp); clean decommission of a permanently departed pool member
-(`SYSTEM CAS DROP POOL MEMBER`).
+| Limit | What you see | What to do |
+|---|---|---|
+| A `CAS` disk as a backup destination | The `BACKUP` is rejected | Back up to `S3(...)`, `File` or another disk. See [backup](/antalya/cas/operations/backup#limitations) |
+| Sharing between backups and the pool | A backup does not keep pool sharing, so its size follows the logical files | Plan the destination size. See [backup](/antalya/cas/operations/backup) |
+| A snapshot that references pool objects without copying them | `CAS` does not offer one | Use `BACKUP` |
 
-**Backends.** AWS S3 (`ETag`-based conditional dialect) is validated. Google Cloud Storage's
-generation-token implementation and deterministic tests are complete, but its real-GCS release gate is
-open: the regular `gcs_hmac` live tests passed on an earlier build. The `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS. A capability probe runs when a writable disk starts and refuses a backend that does not enforce the
-conditions CAS depends on.
+## Pool format and upgrades {#pool-format}
 
-**Operability.** `system.cas_log`, `system.cas_gc_log`, `system.cas_gc`, `system.cas_disks`, and `system.cas_pool_members` for introspection;
-`clickhouse-disks` commands `cas-fsck`, `cas-inspect`, and `cas-gc-dryrun`; the
-`SYSTEM CAS` SQL control surface (`GC RUN`/`STOP`/`START`/`REBUILD`, `FSCK`, `FORGET`, `DROP POOL
-MEMBER`).
+| Limit | What you see | What to do |
+|---|---|---|
+| A pool written by 26.6 | A newer server cannot use it before the migration | Follow [upgrade from 26.6](/antalya/cas/operations/upgrade) |
+| A migrated pool | An older release refuses it from the step that raises the reader generation. A failed run after that step does not undo it | Copy the pool before you migrate, if you need a way back. See [upgrade from 26.6](/antalya/cas/operations/upgrade) |
+| A new server and a 26.6 server mount one pool during the migration | Not supported | Stop every 26.6 server that mounts the pool, run the tool, then start upgraded servers |
 
-**Coexistence.** `metadata_type = cas` is opt-in per disk; zero-copy replication keeps working
-unmodified on disks that do not opt in — see [why CAS exists](/antalya/cas/) for the fuller
-positioning.
+A pool written by 26.8 or a later release is opened by every later release.
 
-## In progress / planned {#in-progress}
+## Operational hazards {#hazards}
 
-- **GCS and Azure real-store validation.** The `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS. CI does not supply the credentials required by `test_gcs_live`, so its live cases are skipped;
-  Azure has no wired CAS conditional dialect. See [known limitations](#known-limitations) below.
-- **WORM deployments.** A read-only disk mode exists today; a fuller write-once story — a pool
-  served immutably, with pinned snapshots for read-only replicas — has a draft design and is not
-  yet implemented.
-- **Backup and restore.** See [Backups](#backups) below — this is further along as a design than as
-  an implementation.
-- **First-class local-disk pools.** Today a pool over local paths runs a minimal best-effort
-  emulation of the token-conditional mutable-object dialect. Blob publication materializes a whole
-  object and is serialized to retain a one-body memory bound. Making the
-  local mode efficient in its own right is under consideration: a local CAS tier is a natural target
-  for backups, pinned snapshots, and moving data between CAS tiers.
+Each hazard has one page that holds the procedure.
 
-## Known limitations {#known-limitations}
+| Hazard | What you see | Where to read |
+|---|---|---|
+| A wrong prefix | A writable disk pointed at an empty prefix creates a new pool, so tables look empty | Check the prefix before the first start. See [bucket requirements](/antalya/cas/bucket-requirements#must-not) |
+| Object store outage | After the mount lease lapses, an `INSERT`, a mutation wait or a replica fetch fails with `NETWORK_ERROR`: `mount lease not held; backing may be temporarily unreachable`. Replicas can differ in `count()` until they converge | [Writes are paused](/antalya/cas/operations/health#writes-paused) |
+| A failed `INSERT` | The `INSERT` returned an error, but the part may have committed. A blind retry can duplicate rows or skip rows | [What to do with a failed insert](/antalya/cas/operations/health#failed-insert) |
+| Delayed space reclamation | `DROP TABLE`, `DROP PARTITION` and merges free space only in later `GC` rounds | [Garbage does not pile up](/antalya/cas/operations/health#check-garbage) |
+| More requests than a plain S3 disk | `GC`, leases and logs send extra requests. Unless you set replicas to fetch merged parts, each replica runs each merge and uploads the result | [Tuning](/antalya/cas/tuning), [capacity and cost](/antalya/cas/operations/capacity) |
 
-- **Azure Blob Storage's REST API documents the equivalent conditional headers CAS needs, but no
-  CAS conditional-write dialect is wired up for it yet** — untested, not validated by the capability
-  probe. See [bucket requirements](/antalya/cas/bucket-requirements) and
-  [the backend page](/antalya/cas/architecture/backend) for the AWS/GCS dialects that are wired.
-- **Other S3-compatible object stores qualify only if they pass the capability probe** — a store
-  that silently ignores conditional writes is refused at mount time rather than trusted. Bucket
-  versioning must never have been enabled on plain S3. See [bucket requirements](/antalya/cas/bucket-requirements#capability-table).
-- **An `encrypted` disk wrapping a `CAS` disk is not supported yet** — the disk is rejected when it
-  is created (`Encrypted disk cannot wrap a content-addressed disk`). Layering a `cache` disk in front of `CAS` is the supported
-  wrapper shape (see [configuration](/antalya/cas/configuration)); encryption at rest currently has
-  to come from the object store side. Enabling `cas_allow_packed_parts` does not change this
-  limitation.
-- **Settings and the SQL surface can still change.** CAS is experimental: settings, `SYSTEM CAS`
-  statements, system tables and metric names can change between releases. The pool format is covered
-  by the [compatibility position](/antalya/cas#status): starting with 26.8 a later release reads a pool
-  written by an earlier one. See also [migration](/antalya/cas/operations/migration).
-
-## Backups {#backups}
-
-Ordinary `BACKUP` and `RESTORE` already work for a table on a `CAS` disk — see
-[backup](/antalya/cas/operations/backup) for how they behave and what the limits are. What follows is
-about the `CAS`-native model, which is a different thing.
-
-A `snapshot` / `mirror` / `fetch` / `restore` design is **approved but not implemented**. The
-model is deliberately git-shaped: `snapshot` is instant and free (like `git tag` — it references
-existing manifests, copies nothing); `mirror` is a continuous pull from a production pool into a
-backup pool (like `git push --mirror`); `fetch` is a selective pull from a backup pool into a
-fresh pool (a partial clone); `restore` is an in-pool relink (like `git checkout`, instant). One
-closure-walk-and-hash-verification primitive is meant to serve all three pool-to-pool movements.
-None of this is wired into the `BACKUP`/`RESTORE` SQL surface yet.
-
-## Deliberately rejected directions {#rejected}
-
-A short pointer list; the reasons and the counterexamples that drove each decision are in
-[design history](/antalya/cas/architecture/design-history).
-
-- A Merkle tree layer as a distinct object kind.
-- Epoch-based reclamation as the GC core.
-- An integer in-degree refcount instead of a folded edge set.
-- A persistent, append-only namespace registry for GC discovery.
-- Per-incarnation body keys as an alternative to an in-body incarnation tag.
-- A separate all-shard fence-and-recheck phase per GC round.
-- A sparse ref-id allocator with a certificate stack bolted on to prove completeness.
-- Extending zero-copy replication instead of building a new mechanism — CAS is an alternative to
-  zero-copy, not a replacement; both remain available.
+Back to the [overview](/antalya/cas).

@@ -1,7 +1,7 @@
 ---
 description: 'How BACKUP and RESTORE work for a table on a content-addressed disk: what holds the data during a backup, when the copy runs inside S3, and what is not supported yet.'
 sidebar_label: 'Backup'
-sidebar_position: 6
+sidebar_position: 3
 slug: /antalya/cas/operations/backup
 title: 'CAS Operations — Backup'
 doc_type: 'guide'
