@@ -293,7 +293,7 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 
 ### What it changes {#rebuild-effect}
 
-- It deletes no blob and no manifest, and condemns nothing. It can erase the catalog rows of finished table removals, like every round.
+- It deletes no blob and no manifest, and condemns nothing. It erases the catalog rows of finished table removals only when `gc/state` is readable and names a fold seal.
 - It drops every condemned row. Pending deletions of the pool start over. Deletion intents stay.
 - It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`. They stay until a part uses them again and drops them.
 - Parts removed after a table's last regular round can stay as `manifests_unreferenced` and `blobs_unaccounted` for tables it counts at the end of their ref log. The server log names each such table: ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the reason.
@@ -387,7 +387,7 @@ Refusals:
 | `SYSTEM CAS DROP POOL MEMBER: disk '<disk>' is not a content-addressed disk` | `BAD_ARGUMENTS` | Wrong disk |
 | `Content-addressed disk is opened read-only: SYSTEM CAS DROP POOL MEMBER is rejected` | `READONLY` | The disk is read-only |
 | `server_root_id '<id>' contains '/'` | `BAD_ARGUMENTS` | Ids with `/` cannot be removed |
-| `CAS decommission '<id>': pool member is alive or contended` | `ABORTED` | The member is not terminal yet. The message names the holder. Wait for the fence, then run again |
+| `CAS decommission '<id>': pool member is alive or contended` | `ABORTED` | The member is not terminal yet. The message names the holder. Wait for `Fenced`, then do [the checks](/antalya/cas/operations/servers#remove-checks) again before the next run |
 | `CAS decommission '<id>': the owner is now server_uuid=...` | `ABORTED` | Another server took the id meanwhile. Nothing was removed |
 | `CAS decommission '<id>': the owner was rewritten between the claim and the tombstone` | `ABORTED` | A rerun or a rejoin raced. Nothing was removed. Read the row of the id and follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 

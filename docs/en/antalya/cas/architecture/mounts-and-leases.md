@@ -208,8 +208,8 @@ remaining lease cannot cover one write: `2 × envelope + safety_margin` before t
 
 A confirmed renewal resumes writes under the same `writer_epoch` only if its start plus the lease leaves more
 than `2 × envelope + safety_margin`. A renewal confirmed later than that leaves writes paused, and the next
-one starts at once. Such a late renewal stores an `expires_at_ms` already in the past. GC still does not fence
-the slot for that: GC fences only a token it watched unchanged for its whole threshold. A clean shutdown
+one starts at once. GC does not fence the slot for a late renewal: it fences only a token it watched unchanged
+for its whole threshold. A clean shutdown
 during a pause skips the farewell, which has no lease room left, and leaves the slot for GC to observe.
 
 The times of these cutoffs with the defaults are in [lease timing](/antalya/cas/configuration#mount-lease-costs).
@@ -426,9 +426,10 @@ and counts `CASRemountHeldTransient`. A `_pool_meta` with another `pool_id` is `
 
 **Writable open** runs in a strict order (`Pool::open`, `Pool::mountWritable`):
 
-1. Prove that the prefix holds no residual data without `_pool_meta`.
-2. Run the capability probe under a random per-mount prefix.
-3. Create or validate `_pool_meta`.
+1. Prove that the prefix holds no residual data without `_pool_meta`. Check the generation and the token
+   dialect of an existing `_pool_meta`, before anything is written.
+2. Run the capability probe under a random per-mount prefix, unless `skip_access_check` is set.
+3. New pool: create the empty `cas/ref_catalog`, then `_pool_meta`. Existing pool: validate `_pool_meta`.
 4. `validateServerRootId`, then read the catalog.
 5. Claim the owner.
 6. `allocateWriterEpoch`.
@@ -500,9 +501,10 @@ are not reclaimed in the statement; they become eligible for an ordinary GC roun
 `status = 'Ok'` only when the owner carries a verified retirement. An owner that moved on to a later,
 unretired life after the tombstone (a rejoin, or another run's rollback) reports
 `status = 'RetirementUnverified'` with the warning `the owner moved on to life N`. Catalog rows that GC
-still has to delete are counted in `namespaces_pending_gc`, not reported as a failure. A rerun resumes over
-its own tombstone: the claim accepts a tombstoned owner of the victim's uuid, and the drain deletes what is
-left, `roots/<server_root_id>/` included.
+still has to delete are counted in `namespaces_pending_gc`, not reported as a failure. A rerun reads
+the owner again, accepts a tombstoned one, and deletes everything under the id, `roots/<server_root_id>/`
+included, also what a server wrote there after the last run. Follow the
+[rerun rule](/antalya/cas/operations/servers#rerun-rule) before each rerun.
 
 What a killed run leaves in `system.cas_pool_members`:
 

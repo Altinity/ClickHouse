@@ -108,7 +108,7 @@ A folding round runs these phases in this order. A round writes a row only for t
 | `AcquireLease` | Acquires, renews or observes the GC lease. The only phase of a round that does not lead. |
 | `ReconcileNamespaceCatalog` | Erases catalog rows whose removal finished. Cancels `Creating` rows whose creator cannot finish. |
 | `CheckMountLeases` | Classifies every mount lease and fences the expired ones. |
-| `PlanFold` | Lists the ref prefix once and decides whether the round folds or defers. A deferred round runs `DeleteRemovedNamespaceObjects` with deletion suppressed and ends: it deletes nothing (`is_deletion_suppressed = 1`). |
+| `PlanFold` | Lists the ref prefix once and decides whether the round folds or defers. A deferred round still runs `DeleteRemovedNamespaceObjects`, but deletes nothing. Its `RoundFinish` row has `is_deletion_suppressed = 0`. |
 | `LoadParentRuns` | Reads the runs of the parent fold seal for `ReclaimUnusedGenerations`. |
 | `GroupRefObjects` | Groups the listed ref objects by table. |
 | `LoadFoldState` | Reads the adopted fold seal and takes the parent fold state of each table from it. |

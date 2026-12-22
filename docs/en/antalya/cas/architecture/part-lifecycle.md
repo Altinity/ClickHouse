@@ -166,7 +166,7 @@ leave only a precommit binding.
 
 | # | Crash window | Left behind | Who cleans it |
 |---|---|---|---|
-| C1 | During staging | Local temp files, or S3 staging objects | Local: unconditional cleanup plus buffer destructor. S3: the transaction deletes it on commit or abort (best-effort); after a crash, the next writable start of the same `server_root_id` with `cas_staging_backend = s3` sweeps it, or `SYSTEM CAS DROP POOL MEMBER` drains it |
+| C1 | During staging | Local temp files, or S3 staging objects | Local: the end of the transaction removes the files. After an abrupt stop they stay in `cas_scratch_path`: [delete them](/antalya/cas/deployment#scratch) while the server is stopped. S3: the transaction deletes it on commit or abort (best-effort); after a crash, the next writable start of the same `server_root_id` with `cas_staging_backend = s3` sweeps it, or `SYSTEM CAS DROP POOL MEMBER` drains it |
 | C2 | After `stageManifest`, before `precommitAdd` | An unreferenced manifest body | Writer's best-effort exact-token delete; durable backstop is the orphan-manifest sweep |
 | C3 | `precommitAdd` returned Unresolved | A possibly-live precommit binding | Intent recorded pre-append; `abandon` appends the exact removal, tolerating absence. The body is never writer-deleted |
 | C4 | Between `precommitAdd` and `promote` | A live precommit plus uploaded blobs | No resume path exists. Removed by `abandon`, else by the stale-precommit sweep that a later mount of the same server id runs. `GC` never removes a precommit |
@@ -175,7 +175,7 @@ leave only a precommit binding.
 | C7 | A later part throws after earlier parts published | A partial multi-part commit | Precise rollback: drop only the refs this call created, matching the exact manifest — never clobbers a concurrent writer's repoint |
 | C8 | Transaction destroyed uncommitted | Open builds | The destructor abandons every build, only if the transaction did not commit |
 | C9 | Namespace dropped mid-build | — | One atomic flag; every further op fails closed at the alive check |
-| C10 | `promote` ref-log `PUT` committed, then the install was refused: the mount fence or the install admission failed after the create, or the table changed before installation | A durable promotion this server has not installed; the ref lane needs recovery | The next ref-log recovery installs it. The in-memory part was already rolled back, and part cleanup later drops the ref. A restart before that drop brings the part back on `MergeTree`; on `ReplicatedMergeTree` the part has no Keeper entry and startup detaches it as `ignored_<part>`. The client sees `is durable but was not acknowledged`. When the install was refused at the admission, the message says the write may still take effect; when the table changed before installation, it says only that the lane needs recovery. If a successor's tombstone already holds the slot, the `PUT` conflicts instead and nothing is durable: the client sees `INVALID_STATE` with `was CLOSED by a successor's`, the write was never acknowledged and the lane is closed |
+| C10 | `promote` ref-log `PUT` committed, then the install was refused: the mount fence or the install admission failed after the create, or the table changed before installation | A durable promotion this server has not installed; the ref lane needs recovery | The next ref-log recovery installs it. The in-memory part was already rolled back, and part cleanup later drops the ref. A restart before that drop loads only a ref that has its final name: see [commit outcomes](#commit-outcomes). The client sees `is durable but was not acknowledged`. When the install was refused at the admission, the message says the write may still take effect; when the table changed before installation, it says only that the lane needs recovery. If a successor's tombstone already holds the slot, the `PUT` conflicts instead and nothing is durable: the client sees `INVALID_STATE` with `was CLOSED by a successor's`, the write was never acknowledged and the lane is closed |
 | C11 | `precommitAdd` ref-log `PUT` committed, then the install was refused, as in C10 | A durable precommit binding this server has not installed | The next ref-log recovery installs the binding; the part is never published. `abandon`, else the stale-precommit sweep, removes it. The client sees `is durable but was not acknowledged` with `the part is never published`. A conflict with a successor's tombstone gives the same result as in C10 |
 
 What each client-visible message means is in
@@ -212,9 +212,8 @@ write, whatever the number of files or projections. A crash leaves either the pa
 | `RENAME TABLE` | Between `Atomic` databases the table keeps its UUID and namespace; nothing moves. A rename that involves an `Ordinary` database changes the namespace: every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic. A failure can leave the table split across both namespaces. Keep both sides as they are and escalate: an unchanged source does not make a rerun safe, and an existing destination can block it. See [the rename split](/antalya/cas/operations/troubleshooting#rename-split) |
 | `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
 
-`FREEZE` is the one operation that materializes real bytes into a genuinely separate shadow
-namespace rather than reusing a table's own ref names — that shadow namespace is a `GC`
-reachability root, and `UNFREEZE` releases its refs.
+`FREEZE` publishes refs to the same blobs in a separate shadow namespace. That namespace is a `GC`
+reachability root until `UNFREEZE` releases its refs. It is not an independent copy.
 
 ## Commit outcomes {#commit-outcomes}
 
@@ -237,12 +236,14 @@ under the temporary name. If the rename landed and the ref survives until a rest
 - `MergeTree` loads it as active. If a merge covered its block range before the restart, the part loads as outdated
   and is removed: its rows are gone.
 - `ReplicatedMergeTree` renames the part before the Keeper transaction, so the part has no Keeper entry. Startup
-  detaches it as `ignored_<part>`. The block id never reached Keeper, so a retry is not deduplicated against it.
+  detaches it as `ignored_<part>`. If such parts hold more than `replicated_max_ratio_of_wrong_parts` of the rows,
+  the table does not start: `TOO_MANY_UNEXPECTED_DATA_PARTS`. The block id never reached Keeper, so a retry
+  is not deduplicated against it.
 
-`MergeTree` with `non_replicated_deduplication_window` above `0` records the block id after the temporary part is
-committed and before the rename. The id stays when the rename or a later step fails. A retry of the same block is
-skipped as a duplicate while the id is in the deduplication window. A query that the client abandons shows code 236
-(`ABORTED`) in `system.query_log`, not 210.
+When the insert deduplicates and `non_replicated_deduplication_window` is above `0`, `MergeTree` records the block
+id after the temporary part is committed and before the rename. The id stays when the rename or a later step fails.
+A retry that also deduplicates skips the same block while the id is in the window. A query that the client
+abandons shows code 236 (`ABORTED`) in `system.query_log`, not 210.
 
 ## Cancellation {#cancellation}
 

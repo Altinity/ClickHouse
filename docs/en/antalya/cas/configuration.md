@@ -49,6 +49,7 @@ Put the key in the disk block, next to `metadata_type`.
                     <hot><disk>default</disk></hot>
                     <cold><disk>cas</disk></cold>
                 </volumes>
+                <move_factor>0</move_factor>
             </hot_cold>
         </policies>
     </storage_configuration>
@@ -176,7 +177,7 @@ The first server sets the hash of the pool with `cas_blob_hash`. The pool can ad
 | `cityhash128` (default), `xxh3-128` | 16 bytes | You trust everyone who can insert data |
 | `sha256` | 32 bytes | Users who do not trust each other insert data. Only `sha256` resists a crafted file with the same hash as another; manifests are larger |
 
-- A server that asks for a hash the pool has not admitted does not start: `CAS pool blob_hash mismatch: pool has {ch128}; config requests sha256` (`BAD_ARGUMENTS`). Set `cas_blob_hash` to a hash in `pool has {...}`. Set [`cas_blob_hash_allow_new`](#settings-identity) only to add the second hash on purpose.
+- A server that asks for a hash the pool has not admitted does not start: `CAS pool blob_hash mismatch: pool has {ch128}; config requests sha256` (`BAD_ARGUMENTS`). Set `cas_blob_hash` to a hash in `pool has {...}`: for `ch128` write `cityhash128`, for `xxh3` write `xxh3-128`. Set [`cas_blob_hash_allow_new`](#settings-identity) only to add the second hash on purpose.
 - An unknown value stops the start: `unknown cas_blob_hash config value 'md5'`.
 - Switching `cas_blob_hash` does not rewrite existing blobs.
 - Equal files under two hashes are two blobs.

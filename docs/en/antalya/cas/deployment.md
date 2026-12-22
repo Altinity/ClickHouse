@@ -103,6 +103,7 @@ Why: each pool has one `GC` leader. Its load grows with the writes and the metad
             <hot><disk>default</disk></hot>
             <cold><disk>cas_cache</disk></cold>
         </volumes>
+        <move_factor>0</move_factor>
     </hot_cold>
 </policies>
 ```
@@ -156,7 +157,7 @@ The small metadata files of a `Compact` part (`data.cmrk4`, `primary.cidx`, `col
 
 ## Example: three shards, two replicas {#example}
 
-Six servers. Each shard has its own pool, and the replicas of a shard share it. The files and the table are those of [two servers](/antalya/cas/two-servers#configure). Only `macros.xml` differs.
+Six servers. Each shard has its own pool, and the replicas of a shard share it. The files and the table are those of [two servers](/antalya/cas/two-servers#configure). `macros.xml` differs per server, the access key in `storage.xml` per shard.
 
 `macros.xml` on each server. Only these two values differ:
 
@@ -178,7 +179,7 @@ Six servers. Each shard has its own pool, and the replicas of a shard share it. 
 </clickhouse>
 ```
 
-`zookeeper.xml` and `storage.xml` are the same on all six servers. Keep `{shard}` in the `endpoint`. Then create the [table](/antalya/cas/two-servers#table) on every server.
+`zookeeper.xml` is the same on all six servers. In `storage.xml`, keep `{shard}` in the `endpoint` and give each shard an access key with rights on its own prefix only. Then create the [table](/antalya/cas/two-servers#table) on every server.
 
 Check on every server, as in [two servers](/antalya/cas/two-servers#start):
 

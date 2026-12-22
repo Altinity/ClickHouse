@@ -129,7 +129,7 @@ sequenceDiagram
 
 So an insert of a part with `n` blob files sends about `4 + 2n` requests, whether its blobs are new or reused. A reused blob sends no file bytes. A very large blob may take several requests (multipart upload).
 
-If the server cannot tell whether step 5 reached the store, the insert fails with `outcome is unknown`. The part may still appear. See [`CAS` commit errors](/antalya/cas/operations/troubleshooting#cas-commit-errors).
+If the server cannot tell whether step 5 or 6 reached the store, the insert fails with `outcome is unknown`. If step 6 did, the rows can appear after a restart (plain `MergeTree`). Before you retry, read [failed insert](/antalya/cas/operations/health#failed-insert).
 
 ### Merge and mutation {#merge}
 
@@ -181,7 +181,7 @@ Start the server with the same `cas_server_root_id` and the same `uuid` file as 
 2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for somewhat longer than the lease time ([lease timing](/antalya/cas/configuration#lease-cutoffs)), the leader **fences** it. With 60 s rounds, this is usually one to two minutes after the server died; a long round delays it. The row then shows `Fenced`, sometimes without `Expired` before it. A fenced server can never write again under its old lease.
 3. The other servers keep working. The dead server's refs stay, so its data stays in the pool.
 4. If the server comes back with its id and `uuid` file, it claims its mount lease again and continues.
-5. If it never comes back, remove it with `SYSTEM CAS DROP POOL MEMBER`. This drops its tables from the pool. Blobs that other servers use stay. Until then, the dead server's data keeps using space. Signs: [a server is gone](/antalya/cas/operations/health#member-gone). Procedure: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
+5. If it never comes back, its data keeps using space until you [remove the dead server](/antalya/cas/operations/servers#remove-dead). **It can hold the only copy of a part, and the removal drops its tables for good.** Blobs that other servers use stay. Signs: [a server is gone](/antalya/cas/operations/health#member-gone).
 
 For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [replication](/antalya/cas/architecture/replication), [mounts and leases](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle).
 
@@ -205,8 +205,8 @@ For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [rep
 
 **When space never returns:**
 
-- `GC` is stopped on every server that can lead. Fix: `SYSTEM CAS GC START <disk>`, or set `cas_gc_enabled` back to `true` and restart.
-- A `FREEZE` snapshot still uses the blobs. Fix: `SYSTEM UNFREEZE`.
+- `GC` is stopped on every server that can lead. [Find out why](/antalya/cas/operations/health#gc-not-running) before you start it again or restart a server.
+- A `FREEZE` snapshot still uses the blobs. Fix: [remove the snapshot](/antalya/cas/operations/backup#freeze).
 - A dead server was never removed from the pool. Fix: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
 - The bucket has soft delete: `GC` deletes the object, but the store keeps it until its retention ends. Fix: turn soft delete off for the prefix.
 

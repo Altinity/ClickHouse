@@ -728,8 +728,8 @@ Its phases are `AcquireLease`, `ReconcileNamespaceCatalog`, `ReplayOwners`, `Che
 `WritePoolStatistics` and `CommitRound` (`kRebuildRoundPhases`). Their `phase_number` is the position in this list.
 
 **It deletes no blob and no manifest, and it condemns nothing.** A part that is added after its table was read looks like
-garbage to the rebuild. So it cannot tell which unreferenced body is safe to delete. Like every round, it erases the
-catalog rows of finished removals.
+garbage to the rebuild. So it cannot tell which unreferenced body is safe to delete. It erases the catalog
+rows of finished removals only when `gc/state` names an adopted seal.
 
 **The lease.** On a readable `gc/state` the lease holder runs it, and renews the lease before each write of a run. When
 `gc/state` does not decode, or is absent on a pool with history, no lease exists. The rebuild then writes `gc/state` once,

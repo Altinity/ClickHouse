@@ -338,7 +338,8 @@ authoritative objects — there is no `LIST` anywhere in this path:
 6. **Tombstone.** If the stream is not terminal and the chain's last epoch `X` is below the live epoch
    and at or below `last_unclean_epoch`, recovery creates the tombstone before it installs the table.
    A conflict adopts the occupant (a predecessor's late record or a tombstone) and the walk continues
-   from it, at most 64 attempts per epoch. Recovery after a clean farewell writes nothing.
+   from it, at most 64 attempts per epoch. Above `last_unclean_epoch`, recovery writes
+   no tombstone.
 7. Re-read `_ckpt` after the last read or write. A token other than the one read in step 1, or the
    stamp's, restarts the walk from the new base: the slot a tombstone just filled may have been
    reclaimed by cleanup.
@@ -347,8 +348,8 @@ authoritative objects — there is no `LIST` anywhere in this path:
    (`kCasMaxRecoveryWalks`). A walk that restarts because the checkpoint moved or a snapshot vanished
    restarts at most 3 times. Corruption and logic errors fail at once.
 
-A quiet namespace costs about 6 reads after admission, and 1 more request, the tombstone `PUT`, after an
-unclean predecessor. The reads are the `_ckpt` twice, the base's log, the snapshot, the absent successor key
+A quiet namespace costs about 6 reads after admission, and 1 more request when recovery writes the tombstone.
+The reads are the `_ckpt` twice, the base's log, the snapshot, the absent successor key
 and the catalog confirmation. A snapshot that is the first record of its epoch adds one read: the tombstone
 its backlink names. Cold admission adds 2 catalog reads that the 6 does not include.
 
@@ -367,8 +368,9 @@ each discovered namespace, the replay itself is not `LIST`-driven — it is the 
 instead of a live mount. The relink-confirm handshake (see the
 [replication page](/antalya/cas/architecture/replication#relink-gates)) answers from the resident,
 warm, fence-live in-memory table. It makes no object-store request unless that table says `Yes`.
-Then it reads the mount slot and answers `Yes` only if the slot is still held. On `Unknown` it polls
-with a backoff until `cas_request_window_ms` is spent. A `No` is not proof of the negative. Only a
+Then it reads the mount slot and answers `Yes` only if the slot is still held. It makes one attempt.
+Only the check of a local copy source (`confirmPinnedRef`) can ask again on `Unknown`, until
+`cas_request_window_ms` is spent. A `No` is not proof of the negative. Only a
 `Yes` is fence-gated.
 
 The `CASRef*` counters of the states on this page are on the [events page](/antalya/metrics-and-events).

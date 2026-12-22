@@ -19,7 +19,7 @@ Requirements:
 
 ## Dashboards
 
-**Set `header_len` and `gc_interval_sec` to your pool's values. Set `system_events_show_zero_values = 1` for the exporter user (Prometheus set). Select one disk per pool.**
+**Set `header_len` and `gc_interval_sec` to your pool's values. Set `system_events_show_zero_values = 1` for the exporter user (Prometheus set). Show one pool at a time: one disk, and with one pool per shard the servers of one shard (see the setup notes).**
 
 Import each JSON file: Grafana, Dashboards, New, Import. Or provision the directories as file providers. Each file has a fixed `uid`, so a second import replaces the first.
 
@@ -37,7 +37,7 @@ Import each JSON file: Grafana, Dashboards, New, Import. Or provision the direct
 Setup notes:
 
 - `header_len` (default `256`, hidden) and `gc_interval_sec` (default `60`) are text boxes: change them under Variables in the dashboard settings. No table or metric exposes `blob_header_len` or `cas_gc_interval_sec`. `header_len` turns payload bytes into stored bytes (`Live data`, `Garbage %`, growth). `gc_interval_sec` turns an age in rounds into seconds (`Drop age`). A pool with other values reads wrong until you change them.
-- SQL set: `cluster` must name a cluster that lists every CAS server as a replica (panels use `clusterAllReplicas`). The SQL user needs `SELECT` on `system.cas_*`, `system.asynchronous_metrics`, `system.asynchronous_metric_log`, `system.metric_log`, `system.part_log`, `system.tables`, `system.clusters` and `system.one`. The incident dashboard also reads `system.dimensional_metrics`, `system.errors`, `system.parts` and `system.query_log`. `system.query_log` holds query text: grant it only to roles that may see it. Without a grant the matching panels fail and the rest keeps working.
+- SQL set: `cluster` must name a cluster that lists every server of the pool, and no server of another pool (panels use `clusterAllReplicas`). Point the datasource at a server of that pool. The SQL user needs `SELECT` on `system.cas_*`, `system.asynchronous_metrics`, `system.asynchronous_metric_log`, `system.metric_log`, `system.part_log`, `system.tables`, `system.clusters` and `system.one`. The incident dashboard also reads `system.dimensional_metrics`, `system.errors`, `system.parts` and `system.query_log`. `system.query_log` holds query text: grant it only to roles that may see it. Without a grant the matching panels fail and the rest keeps working.
 - SQL set, `Pool members that can hold GC back` and `Pool members by state` read `system.cas_pool_members`, which lists the bucket on every query. Each refresh costs store requests and runs on the datasource's server only. Refresh at 1 minute or slower.
 - SQL set, history queries ship generation samples from every server to the initiator. On a large cluster keep the refresh at 1 minute or slower.
 - SQL set, history panels match statistics to a generation by host, disk and second. `SYSTEM RELOAD ASYNCHRONOUS METRICS` in the same second as a scheduled update can pair a figure with the wrong generation. Totals have a gap where a selected disk has no statistics.
@@ -46,7 +46,8 @@ Setup notes:
 - The operator exporter does not export `system.dimensional_metrics` or histograms. `cas_requests_total` and latency percentiles exist only on the server's own endpoint.
 - Prometheus 3 shows an info icon on panels that apply `rate` or `increase` to `chi_clickhouse_event_*`. These series are counters: ignore it.
 - The pool statistics need the `statistics_*` columns of `system.cas_gc`. A server without them fails a SQL panel through `clusterAllReplicas` with an unknown-column error.
-- Several disks on one pool show the same figures. The SQL panels add the selected disks up: select one disk per pool. The Prometheus panels aggregate per pool (`namespace`, `chi`): pick one of each to see one pool. `All` matches every series that carries the label.
+- Several disks on one pool show the same figures. The SQL panels add the selected disks up: select one disk per pool. The Prometheus panels aggregate per installation (`namespace`, `chi`): pick one of each. `All` matches every series that carries the label.
+- **One pool per shard:** the shards use the same disk name, so the panels mix their pools. SQL set: use a `cluster` with one shard only; `host` is not enough, because many panels ignore it. Prometheus set: select the servers of one shard in `hostname`. `GC leaders`, `GC leaders per disk`, `Last GC`, `Round` and the `Fsck` tiles ignore `hostname` and cover all shards: read `Time since last good round, per host` instead, and expect one leader per shard.
 - Legends follow the panel width: a panel up to half the width lists the last value of each series under the plot, and a full-width panel with four or more series has a table on the right.
 - The `Server restarts` annotation is approximate. The Prometheus set marks each scrape at which `Uptime` is under 120 s, so one start gives several marks. The SQL set misses a restart that has no earlier sample in the range.
 - On the SQL overview, some tiles read a column of another tile's query: `≠1 leader` feeds `Last GC`, `GC failed`, `Garbage age`, `Live data`, `Garbage %`, `Refs/byte`, `Drop rounds`, `Drops`, `Drop age` and `Unknown sums`; `Fsck finds` feeds `Last fsck`, `Fsck result` and `Fsck scan`; `Safety` feeds `Refused`, `Store err` and `Throttled`. Keep the source tiles in the first row.
@@ -165,7 +166,7 @@ Notes for panels whose description is too long for a tooltip. A tile shows `unkn
 
 | Panel (set) | Note |
 |---|---|
-| `No pool` (Prometheus) | Counts hosts that lack every selected disk. The exact state is in `system.cas_disks`. A server that waits for its old lease at start has no mounted pool yet: [restart wait](../../docs/en/antalya/cas/operations/health.md#restart-wait). One tile per pool |
+| `No pool` (Prometheus) | Counts hosts that lack every selected disk. The exact state is in `system.cas_disks`. A server that waits for its old lease at start has no mounted pool yet: [restart wait](../../docs/en/antalya/cas/operations/health.md#restart-wait). One tile per installation |
 | `Down` (Prometheus) | Red above `0`. The `up` term counts only targets with the labels `namespace`, `chi` and `hostname`, as in `scrape-config-example.yml`. With the operator exporter the `fetch_errors` term covers each server. See [server gone](../../docs/en/antalya/cas/operations/health.md#member-gone) |
 | `Fsck finds` (Prometheus) | `no fsck result yet`: no scan since the servers started. A failed or partial scan with no findings shows in `Fsck result` and `Fsck scan`. Per disk the server with the newest scan decides, and the tile adds the disks up |
 | `Live data` (both) | What it counts: [size and garbage](../../docs/en/antalya/cas/operations/monitoring.md#size-garbage-dedup). Stays high after merges or mutations: [outdated parts](../../docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes). SQL: disks of one pool add up; select one |

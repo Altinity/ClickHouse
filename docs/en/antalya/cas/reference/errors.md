@@ -134,10 +134,10 @@ The server or the disk stops at start with one of these. Each fix is next to the
 | `CAS request budget rejected: the attempt envelope ... plus lease_safety_margin_ms ... must be strictly less than the mount lease TTL` | `BAD_ARGUMENTS` | A writable disk refuses to open. Lower the timeouts or raise the lease |
 | `CAS mount renewal cadence rejected: mount_renew_period_ms ...` | `BAD_ARGUMENTS` | Lower the renewal period or the timeouts, or raise the lease |
 | `server_root_id '...' is too long`, `uses a relative segment ('.' or '..')`, `uses the reserved segment '_files'` or `'_manifests'`, `server_root_id must be non-empty` | `BAD_ARGUMENTS` | An invalid server id: 1 to 255 bytes. A `/` is in [identity](#identity-and-members) |
-| `CAS pool blob_hash mismatch: pool has ...; config requests ...` | `BAD_ARGUMENTS` | The pool has not admitted the configured hash. Set `cas_blob_hash` to a hash the pool has (the names in `pool has {...}`). Set `cas_blob_hash_allow_new` only to add a second hash on purpose; the pool then keeps both for good: [one-way](/antalya/cas/configuration#settings-identity) |
+| `CAS pool blob_hash mismatch: pool has ...; config requests ...` | `BAD_ARGUMENTS` | The pool has not admitted the configured hash. Set `cas_blob_hash` to a hash in `pool has {...}`: for `ch128` write `cityhash128`, for `xxh3` write `xxh3-128`. Set `cas_blob_hash_allow_new` only to add a second hash on purpose; the pool then keeps both for good: [one-way](/antalya/cas/configuration#settings-identity) |
 | `unknown cas_blob_hash config value` | `BAD_ARGUMENTS` | Use `cityhash128`, `xxh3-128` or `sha256` |
 | `cas_staging_backend=s3 requires native-only same-store copy` | `NOT_IMPLEMENTED` | The store has no native same-store copy. Use `local` staging |
-| `pool prefix of N bytes leaves no room for blob intent keys` | `BAD_ARGUMENTS` | Shorten the pool prefix. The message gives the limit |
+| `pool prefix of N bytes leaves no room for blob intent keys` | `BAD_ARGUMENTS` | New pool: shorten the prefix; the message gives the limit. Existing pool: do not change its `endpoint`, [file a bug](/antalya/cas/operations/debugging#filing-a-bug) |
 
 ## Replication {#replication}
 

@@ -139,9 +139,9 @@ The receiver takes the pool of a relink offer from the `cas_pool_uuid` response 
 
 ## What actually seals "commit before release" {#relink-seal}
 
-The receiver's `+1`, its precommit, is durable **before** the sender is asked anything. Any removal of the
-sender's own ref is appended strictly after that `+1` is in the ref log. That order, T1 then T2 then T3, is
-the whole seal.
+The sender releases the part after the offer, so its ref can go at any time. The receiver's `+1`, its
+precommit, is durable **before** it asks for the confirm. A `yes` proves that the sender's ref still existed
+after that `+1`. Any other answer ends the relink. That order, T1 then T2 then T3, is the whole seal.
 
 A confirmed relink proves only that the source holds exactly this manifest at that moment. A relink also
 races `GC` like any writer: between the sender's offer and the receiver's promote, `GC` may condemn a blob
@@ -169,8 +169,11 @@ manifest, conditional on the manifest the caller resolved. Any other current bin
 `CAS_OWNERSHIP_CONFLICT`; a retried rename that finds the move already done is a no-op. For example, a move
 to a free `detached/<part>` name keeps the original manifest and its blob references.
 
-Across namespaces (`MOVE PARTITION TO TABLE`), or when the destination already exists from an earlier
+Across namespaces (a table rename that moves data), or when the destination already exists from an earlier
 attempt, `republishRef` publishes a manifest with equivalent entries under the destination ref: a **new**
 manifest id, with the blobs untouched and adopted by evidence. Then it drops the source ref while that still
 names the republished manifest. An existing destination is not overwritten: identical entries are reused,
 and different entries throw.
+
+`MOVE PARTITION TO TABLE` is not a rename: it clones the parts. On plain `MergeTree` the destination commits
+first, so a failure can leave the rows in both tables.

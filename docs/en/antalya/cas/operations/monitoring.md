@@ -354,7 +354,7 @@ The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in me
 
 ### Size, garbage and deduplication {#size-garbage-dedup}
 
-Each question has a panel on the overview and `GC` dashboards, a figure in `system.cas_gc` and a metric. The figures are as of the last adopted fold: compare `statistics_time` with `now`. Select one disk per pool.
+Each question has a panel on the overview and `GC` dashboards, a figure in `system.cas_gc` and a metric. The figures are as of the last adopted fold: compare `statistics_time` with `now`. Select one disk per pool and, with one pool per shard, one shard: see the setup notes in `utils/cas-monitoring/README.md`.
 
 | Question | Panel | Figure | What to know |
 |---|---|---|---|

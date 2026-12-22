@@ -241,7 +241,7 @@ Converts a pool written by release 26.6 for this release. It is one step of the 
 clickhouse-disks --config-file /etc/clickhouse-server/config.xml --disk cas --query 'cas-migrate-pool [--dry-run] [--grace-seconds N] [--keep-markers] [--concurrency N] [--trust-clean-markers]'
 ```
 
-- **Stop every server and tool of the pool first.** Once the tool prints that servers may start, the rest (removal of legacy markers) needs no downtime.
+- **Stop every server and tool of the pool first.** Once the tool prints that servers may start, the rest (removal of legacy markers) needs no downtime. On local object storage, keep the servers stopped until the tool exits, also in a rerun.
 - Run it through `--query`, alone. Every `CAS` disk of the process then skips its own pool open, so no other command can run in the same query.
 - The disk need not be read-only.
 - Every [refusal](/antalya/cas/operations/upgrade#refusals) exits non-zero and prints no summary. A rerun on a converted pool only removes markers; servers may run meanwhile.

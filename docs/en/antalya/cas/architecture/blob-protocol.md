@@ -257,8 +257,9 @@ Why this closes the race in both directions:
 - The intent outlives the body until a cut taken after `standing` was committed still shows no
   reference. Any writer that read the old body has its edge in that cut, so the blob is spared.
 - `GC` never removes an intent because a body is absent, and never in the job that deletes the
-  body. A request that is refused or unanswered fails the round before its commit and the row keeps
-  its state; a missing answer is never read as absence.
+  body. A refused request, or a `HEAD` or delete without an answer, fails the round before its commit and
+  the row keeps its state. An intent create without an answer leaves a `candidate` for a later round. A missing
+  answer is never read as absence.
 - A round whose destruction is suppressed (an anomaly, a hold, an incomplete frontier, a stop request, or a
   `gc/state` that does not show the leased version: another version, absent, or no answer with `NETWORK_ERROR`) deletes no body and no intent. Fresh condemnations and transitions still create
   intents and write rows; a carried `candidate` row waits for an unsuppressed round to create its intent.
@@ -341,8 +342,9 @@ Three orderings make the conversion safe. The step names are those of the tool's
    before this write, the run starts again at M2. The tool then checks the mount slots, the `GC` lease and the
    heartbeat again (M7). It raises `_pool_meta` to generation 4 and checks them once more (M8). A member that moved is
    an error.
-3. **Markers go last.** No server of generation 4 reads them, so servers may start after M8, before M9 ends. M9 removes each legacy
-   marker after a `HEAD`, conditional on the token that `HEAD` returned. A marker that changed in between stays.
+3. **Markers go last.** No server of generation 4 reads them, so servers may start after M8, before M9 ends. On
+   local object storage they wait until the tool exits. M9 removes each legacy marker after a `HEAD`,
+   conditional on the token that `HEAD` returned. A marker that changed in between stays.
    `cas-fsck --fix legacy-markers` does the same.
 
 By default a body that nothing condemns gets an intent too, also before the floor goes up (M4). `--trust-clean-markers`

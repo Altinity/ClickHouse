@@ -301,7 +301,7 @@ What each `event_type`, `status` and `reason` the server writes means. A combina
 | `NamespaceFoldHold` | `Failed` | `RefLogWitnessLost` | GC stopped reading the ref changes of a table because a record that proved later records exist disappeared. |
 | `NamespaceFoldHold` | `Failed` | `ReleasedManifestMissing` | GC stopped reading the ref changes of a table because the manifest of a removed part is missing. |
 | `PoolMemberRemove` | `Failed` |  | The removal of a pool member stopped with an error. |
-| `PoolMemberRemove` | `Failed` | `RetirementUnverified` | The pool member is not retired. Read the warnings. |
+| `PoolMemberRemove` | `Failed` | `RetirementUnverified` | The retirement is not verified, but the data of the member can already be gone. Follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule). |
 | `PrecommitRemove` | `Ok` | `WriterSuperseded` | The record of an unfinished part of an older incarnation of this server was removed. |
 | `PrecommitRemove` | `Skipped` | `ObjectAbsent` | The record of the unfinished part was not there, so nothing was removed. |
 | `PrecommitSkip` | `Skipped` | `WriterDead` | GC ignored the record of an unfinished part whose writer is proven gone. |

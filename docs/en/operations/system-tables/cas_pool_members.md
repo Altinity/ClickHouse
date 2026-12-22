@@ -81,7 +81,7 @@ ORDER BY server_root_id
 
 ### Members that are not live {#members-that-are-not-live}
 
-Every row here is a server that is down, stopped or removed. Check `Expired` rows first: the holder may be dead, slow or unreachable. Confirm that it is offline before a removal.
+A server with an `Expired` or `Fenced` lease can still run. Never remove a `Corrupt` member. Before any removal, do the [checks](/antalya/cas/operations/servers#remove-checks).
 
 ```sql
 SELECT server_root_id, state, hostname, lease_expiration_time, is_retirement_verified
