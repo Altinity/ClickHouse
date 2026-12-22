@@ -333,7 +333,7 @@ A row that stays `Removing`: see [stuck removal](#stuck-removal).
 
 **Will it catch up?** Compare the tables dropped per round with the tables erased per round.
 
-Dropped per minute, an estimate. Run it on every server that receives drops. It counts a drop once per replica and tables on other disks, and misses other operations that remove a table:
+Dropped per minute, an estimate. **Run it on every server and add the results:** each server logs only its own drops, and each replica of a table is a separate drop for `GC`. The query also counts tables on other disks, and misses other operations that remove a table:
 
 ```sql
 SELECT toStartOfMinute(event_time) AS minute, count() AS drops
@@ -345,7 +345,7 @@ ORDER BY minute;
 
 Erased per round: `tables_erased` of the query in [catalog and member cost per round](/antalya/cas/operations/debugging#gc-catalog-member-cost). It sums `phase_metrics['removing_rows_erased']` of the `ReconcileNamespaceCatalog` rows up to each good round: the figure the alert names.
 
-Multiply drops per minute by the minutes between two good rounds. Then read:
+Multiply drops per minute by the minutes between two good rounds. A backlog of about two such products is normal. Then read:
 
 - Erased is close to the drops of the previous round: `GC` keeps up. The backlog is bounded and falls to 0 about two rounds after the last drop. To shrink it, shorten the rounds: see the panel `Phase time and object-store requests over the range` on the SQL `GC` dashboard.
 - Erased is lower than drops, round after round: the backlog grows until the drops slow down.
