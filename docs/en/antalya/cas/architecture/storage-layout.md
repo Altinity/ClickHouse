@@ -24,12 +24,9 @@ prefix, and an old reader fails with `UNKNOWN_FORMAT_VERSION` instead of half-re
 
 ## Key table {#key-table}
 
-For the operator view of the same keys, see [what is in the bucket](/antalya/cas/bucket-layout). All key patterns are shown under the pool prefix. A **namespace** is the opaque per-table string
-under which one `MergeTree` table's part manifests and ref history live: for a live table it is
-the table's canonical disk path (`store/<xx>/<uuid>`, `@cas@`-marked) prefixed by the owning
-server's `server_root_id`, and a `FREEZE` backup gets its own
-`<server_root_id>/shadow/<backup>/…` namespace under that same root; `Cas::Layout` only validates a
-namespace's shape and never interprets its contents.
+For the operator view of the same keys, see [what is in the bucket](/antalya/cas/bucket-layout). All key patterns are shown under the pool prefix. A **namespace** is the opaque per-table string under which one `MergeTree` table's part manifests and ref history live. For a live table it is the table's canonical disk path (`store/<xx>/<uuid>`, `@cas@`-marked) prefixed by the owning server's `server_root_id`. A `FREEZE` backup gets its own `<server_root_id>/shadow/<backup>/…` namespace under that root. `Cas::Layout` validates a namespace's shape and never interprets its contents.
+
+Code names and user terms: `life_id` is the physical identity of a namespace, which the catalog (`cas/ref_catalog`) maps to the table's namespace. `server_root_id` is the server id. A `blob-intents/` object is a deletion intent. `ch128` in a key is the `cityhash128` hash algorithm.
 
 | Key pattern | Object | Codec | Writer |
 |---|---|---|---|
@@ -44,7 +41,7 @@ namespace's shape and never interprets its contents.
 | `cas/manifests/<namespace>/<epoch-hex>-<seq-hex>/<ordinal>.zst` | part manifest | `cas_part_manifest` | part build |
 | `gc/state` | GC state (incl. GC lease) | `cas_gc_state` | GC |
 | `gc/hb` | GC leader heartbeat | `cas_gc_hb` | GC |
-| `gc/maintenance_state` | leak-only namespace-janitor cursor | `cas_gc_maintenance_state` | future janitor |
+| `gc/maintenance_state` | cursor of the namespace janitor | `cas_gc_maintenance_state` | GC (namespace janitor) |
 | `gc/gen/<gen>/attempt/<att>/fold_seal` | fold seal (deterministic) | `cas_fold_seal` | GC |
 | `gc/gen/<gen>/attempt/<att>/fold_stats.zst` | advisory pool statistics of the fold | `cas_fold_stats` | GC |
 | `gc/gen/<gen>/attempt/<att>/blob_target/<shard>/<seq>` | GC source-edge run segment | `cas_run` | GC |
@@ -53,15 +50,15 @@ namespace's shape and never interprets its contents.
 | `gc/server-roots/<server_root_id>/epoch` | server-root epoch singleton | `cas_epoch` | mount |
 | `gc/server-roots/<server_root_id>/mount` | mount lease (incl. `min_active_build_sequence` watermark) | `cas_mount_lease` | mount |
 | `roots/<key>` | loose mountpoint object, verbatim | — (never interpreted) | upper layers |
-| `staging/<server_root_id>/…` | S3-native upload staging scratch | — | writer, own mount only |
+| `staging/<server_root_id>/<writer_epoch>/<leaf>` | S3-native upload staging scratch | — | writer of that server root |
 | `_probe/<u128hex>` | scratch object of the startup capability probe | — | probe, on a writable start |
 | `blob-intents/_probe/…` | scratch object of the same probe under `blob-intents/` | — | probe, on a writable start |
-| `_tmp/<hex>.publish-<uuid>.tmp` | blob body being written on local object storage, renamed into `blobs/` when complete | — | writer, when the write fails; a leftover of a stopped process stays until deleted by hand |
+| `_tmp/<hex>.publish-<uuid>.tmp` | blob body being written on local object storage, renamed into `blobs/` when complete | — | writer; the writer removes it when the write fails. A leftover of a stopped process stays until deleted by hand |
 
 `blob-intents/` holds the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent):
 the first four segments mirror the blob's own key, and `<dialect>/<tag-hex>` is the lowercase hex of the
 body's token, as the pool's token dialect (`etag`, `generation` or `emulated`, recorded in `_pool_meta`)
-renders it. Only `GC` and `cas-migrate-pool` create intents, and only `GC` deletes them.
+renders it. Only `GC` and `cas-migrate-pool` create intents, and only `GC` deletes them. A key is at most 1024 bytes and the part after the blob key reserves 356 of them, so the pool prefix is at most 668 bytes. Pool creation and `cas-migrate-pool` refuse a longer prefix with `BAD_ARGUMENTS`.
 
 `<algo>` is `ch128`, `xxh3`, or `sha256` — the hash algorithm is a path segment because one pool may
 legally hold blobs under several algorithms at once. `<hex[0:2]>` is a flat two-character S3 key
@@ -70,7 +67,7 @@ shard for request-fan-out, unrelated to the separate `cas_gc_shards` GC-internal
 big-endian). Discovery LISTs use fixed prefixes: `cas/ns/stream/`, `cas/ns/`, `cas/manifests/`,
 `blobs/` (deliberately without the algorithm segment, so one recursive LIST covers every
 algorithm), `blob-intents/`, `roots/`, `gc/server-roots/`. `staging/` is a top-level sibling that no GC LIST ever
-touches — it is reclaimed only by its own server's next mount. `_tmp/` is outside every discovery LIST too.
+touches. The owning server's next mount sweeps it, and so does `SYSTEM CAS DROP POOL MEMBER`. `_tmp/` is outside every discovery LIST too.
 
 ## Envelope format {#envelope-format}
 
@@ -83,15 +80,14 @@ Every persisted CAS metadata object is text: a header line, a body, and an optio
 {"n":…}                                 <- optional trailer (record/entry count)
 ```
 
-`v` is the only version field; a reader rejects `v` above what the build supports with
-`UNKNOWN_FORMAT_VERSION`, checked before the body. A `.zst` key suffix means, exactly, that the
+`v` is the only version field. It is the compatibility generation the object needs: `1` for an ordinary object, `2` for a ref log that holds an owner move. A reader whose ceiling is below `v` rejects the object with `UNKNOWN_FORMAT_VERSION` before it reads the body. The same code rejects a body key with a `!` prefix that the reader does not know. A `.zst` key suffix means, exactly, that the
 object kind's compression policy is `Always`: the object is stored as one zstd frame with the
 checksum flag on, and its declared content size is checked against a per-kind cap before
-allocation. Always-small and deterministic kinds (`cas_ref_ckpt`, `cas_blob_meta`, `cas_fold_seal`,
+allocation. Always-small and deterministic kinds (`cas_ref_ckpt`, `cas_fold_seal`,
 `cas_run`, …) are stored raw, with no `.zst` suffix.
 
 The blob envelope is a special case of the header/body shape: a JSON descriptor padded with ASCII
-spaces to a pool-constant `blob_header_len` (256 bytes, a `cas_pool_meta` field), terminated by
+spaces to a pool-constant `blob_header_len` (256 bytes by default, recorded in `_pool_meta`), terminated by
 `\n`, so the raw payload always starts at that fixed offset with no header parse needed to locate
 it. The part manifest is the other `PayloadHybrid` kind: text header, descriptor, sorted NDJSON
 entry records, `{"n":…}` trailer, then a banner-framed raw payload zone for small inline file
@@ -99,13 +95,10 @@ bytes.
 
 ## Codec table {#codec-table}
 
-Condensed from the authoritative traits table in `CasFormat.cpp` (`TRAITS`, asserted complete by
-`gtest_cas_text_format.cpp`).
-
 | Type string | Family | Compression |
-|---|---|---|---|
+|---|---|---|
 | `cas_blob` | `PayloadHybrid` | never (raw, fixed offset) |
-| `cas_blob_meta` | `Control` | never |
+| `cas_blob_meta` (legacy marker, no writer) | `Control` | never |
 | `cas_pool_meta` | `Control` | never |
 | `cas_ref_log` | `Control` | always (`.zst`) |
 | `cas_ref_snap` | `Control` | always (`.zst`) |
@@ -170,12 +163,25 @@ inline inside the manifest's raw payload zone, not a separate key.
 
 - `cas/ns/state/<life_id>/_ckpt` carries **no** `.zst` suffix: `cas_ref_ckpt`'s compression policy
   is `never`, while its `_log`/`_snap` siblings in the same `cas/ns/` tree compress `always`.
-- A generation 3 `_ckpt` holds two fields: `life_epoch`, set once when the namespace is created, and
+- `_ckpt` holds two fields: `life_epoch`, set once when the namespace is created, and
   `checkpoint_snapshot_id`, raised when a snapshot is published. It names the base of recovery and
   nothing else: no ref-log append writes it, and the end of a stream is found by reading the chain
-  from the base. Bodies of generations 1 and 2 also carry `committed_through` and `last_epoch_seal`;
-  they are read, never written.
+  from the base.
+- The legacy blob marker (`cas_blob_meta`, key `<blob key>.meta`) has no writer. `cas-migrate-pool` and `cas-inspect` read it; `cas-fsck --fix legacy-markers` removes it.
 - A ref-log object that is a tombstone (see [the ref table](/antalya/cas/architecture/manifests-and-refs#epoch-tombstone))
   has the same key shape as any other `_log` object.
 - The namespace-stream tree is `cas/ns/stream/` (immutable `_log`/`_snap` objects) and
   `cas/ns/state/` (mutable `_ckpt`, verbatim `_files/`).
+
+## Compatibility generations {#generations}
+
+The header field `v` and the pool's `min_reader_generation` (in `_pool_meta`) use one scale. A build reads and writes up to its ceiling, `G_BUILD = 4`. The pool floor tells every mount which generation the pool's objects need.
+
+| Generation | What it adds |
+|---|---|
+| 1 | Base envelope, ref log and snapshots, blob bodies, GC state |
+| 2 | Committed-owner move in the ref log |
+| 3 | Forward-linked epoch tombstone, `prev_epoch_seal` backlink and the two-field `_ckpt`: the one-request ref append |
+| 4 | [Deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent); `_pool_meta` records `token_dialect` |
+
+A mount never raises the floor. `cas-migrate-pool` raises it, one way, while no server runs. The tool is documented under [tools](/antalya/cas/reference/tools#output-migrate-pool).

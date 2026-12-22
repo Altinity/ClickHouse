@@ -13,84 +13,71 @@ doc_type: 'reference'
 This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
 :::
 
-`CAS` treats formal modelling as a pre-implementation gate, not after-the-fact documentation. No
-change to safety-relevant behavior starts until the relevant `TLA+` model is green, and
-"green" means every safety and liveness stage holds **and** every deliberately sabotaged variant
-(`sab_*`) violates the specific rule it targets. A sabotage that fails to reproduce its named
-counterexample is treated as seriously as a real violation — it means the model was not actually
-covering the case it claimed to cover. This is why every safety rule below ships with the
-counterexample that appears when you remove it.
+A change to safety-relevant behavior starts only when its `TLA+` model is green. Green means two things: every safety and liveness check holds, and every deliberately sabotaged variant (`sab_*`) violates the rule it targets. A sabotage that does not reproduce its counterexample is treated like a real violation: the model does not cover the case it claims to cover. So each rule below ships with the counterexample that appears when you remove it.
 
-The table lists each model that was checked, the invariant it proves, and the counterexample its
-sabotaged variant produces.
+The model sources are not part of this documentation branch. The table below names each model and says what it checks.
 
-## Model → invariant → counterexample {#model-invariant-counterexample}
+## Safety properties {#properties}
 
-| Model | Invariant it proves | Counterexample it caught |
+| Property | In plain words |
+|---|---|
+| No dangling reference | A committed ref never names a manifest or blob that is absent. |
+| No loss | GC never deletes an object that a live ref still reaches, including a body a writer is adopting right now. |
+| No return | A deleted incarnation is never current again. A delete names the token of the incarnation it condemned, so it cannot remove a replacement. |
+| One GC leader at a time | A leader that is alive and in the middle of a round is never displaced. A deposed leader cannot delete anything. |
+| One mount owner | Two servers never hold the writable mount of one server root. A reclaim trusts only a token it observed stable on its own monotonic clock. |
+| Ref log is gap-free | Every committed ref transaction is found by reading the chain from the recovery base. A `LIST` is never the proof that an entry is durable. |
+
+## Model → property → counterexample {#model-invariant-counterexample}
+
+| Model | What it proves | Counterexample it caught |
 |---|---|---|
-| `CaBlobPublishCore.tla` | Split `HEAD` from unconditional publication while preserving logical content, fresh incarnation identity, monotonic `publication_attempted`, fence safety, and readiness only after the publication is settled. A model of the earlier, marker-based publication; see `CaBlobIntentProtocol.tla` below | Sabotage configurations cover condemned adoption, stale exact delete, ambiguous copy/PUT landing, envelope reuse after a later miss, missing precommit/meta reconciliation, fence loss, and wrong-content publication; three witnesses prove the safe paths are reachable. The model also lets the S3 client resend an identical envelope below the engine: on a content-ETag store that resend restores a condemned incarnation, and a stale exact delete then removes it, which is why blob creation is never resent |
-| `CaIncarnationCore.tla` | `INV_NO_DANGLE`, `INV_NO_LOSS`, `INV_NO_RETURN` — the safety spine for the whole GC core | `sab_unconddelete`: replacing the exact-token delete with an unconditional one lets a stale delete kill a replacement incarnation |
-| `CaBuildRootPrecommit.tla` | `INV_NO_DANGLE_COMMITTED` — a committed manifest never references an absent blob | Reproduces the dangling-manifest hazard exactly: `WriteBlob → AdoptBlob → BuildDie → GcDelete → Commit` with no presence re-check publishes a manifest over a deleted blob |
-| `CaGcLeaseCore.tla` | `NoFalseSteal` — no leader steals leadership from a live, mid-round incumbent | Without the advisory heartbeat, a frozen `seq` during a round looks identical to a dead leader, and a second leader steals from the alive one |
-| `CaCasMountCore.tla` | Reclaim exclusivity for an expired mount | `sab_wallclockreclaim`: trusting the foreign mount body's wall-clock timestamp (instead of observing a stable token on the reclaimer's own monotonic clock) breaks exclusivity |
-| `CaB140DangleMerge.tla` | `INV_NO_LOSS` across a GC lease handoff | Trim-before-durable: a fold cursor trimmed from in-memory state (not the durable snapshot) skips a live edge across a lease handoff, and the referenced blob is deleted while still live |
-| `CaGcRootLocalPartManifestCore.tla` | `INV_NO_DANGLE` over the root-local part-manifest fold | `sab_lazyfenceunsafe`: reusing a stale parent fence position instead of a fresh all-shard fence dangles a live object |
-| `CaGcShardIncarnationCore.tla` | `INV_NO_DANGLING` — safety of registry-free namespace discovery | `sab_pathkeyedcursor`: dropping the per-shard incarnation from the fold cursor reintroduces an ABA hazard on delete-then-recreate at the same path |
-| `CaGcAckFloorZombie.tla` | `INV_NO_DANGLE` under two fully-interleaved GC leaders | `sab_eagerdelete`: a leader deleting rows it condemned in the same round, before they are `pending`, dangles when a deposed leader's pass overlaps a live one |
-| `CaGcRoundDeferCore.tla` | `NoOverDelete` — a deferred round may skip a rebuild only when nothing destructive is pending | `sab_graduate_on_stale`: dropping the "an unfolded delta covers this blob" guard lets a deferred round delete a blob its own unread history still protects |
-| `CaEdgeBeforeObserve.tla` | The writer/`GC` publish order is safe to simplify | `sab_late_edge`: allowing adoption before the precommit closure is durable (the pre-fix order) dangles |
-| `CaBlobIntentProtocol.tla` | A writer that adopts a body never sees it deleted: it adopts only on a missing deletion intent read after its precommit edge was durable, `GC` creates the intent before the body delete, removes it only after the body is gone and a later complete cut still shows no reference, and sends its decision `HEAD`s after the cut | Deleting an intent because the body is absent, without a cut that sees the writer in flight, loses a blob |
-| `CaRetiredInRunIntent.tla` | The same rules over a cut that may miss edges journalled after the previous adoption, and rounds whose destruction is suppressed | Running the body delete or the intent delete in a suppressed round loses a blob |
-| `CaBlobIntentMigration.tla` | The offline `cas-migrate-pool` steps: every crash point, a rerun, and the requests of older members that land after they stopped | Reordering the tool's steps is red: raising the reader floor before the intents exist, or removing the markers before the floor is raised |
-| `CaGcCondemnMarkerGate.tla` | A model of the earlier marker protocol, superseded by `CaBlobIntentProtocol.tla`: graduation read the marker and required `Condemned` at the entry's round or later | Swallowing a failed asynchronous condemn-marker write let a writer adopt a token a later graduation was about to delete |
-| `CaRefTableSnapshotLogCore.tla` | Dense, per-life ref ids with an `_ckpt` recovery frontier: a model of the earlier protocol, kept for the listing finding in the next column; the next row models the present protocol | `sab_scanistruth`: trusting a listing as the source of truth for "acked" reproduces the real production incident where a `LIST` omitted two already-durable, already-acknowledged ref entries |
-| `CaRefLogOnlyAppendCore.tla` | The present ref-log protocol: an append is one create-if-absent; a tombstone with a forward link joins two writer epochs, written by the first append of the new epoch and, after a possibly unclean end, by recovery before it trusts the table; GC resumes from a cursor without trusting a key that cleanup may have emptied | Removing any one rule produces a counterexample: a tombstone that is not create-if-absent, a new epoch that appends without closing the old one, a GC cursor that reads a key below the snapshot, a recovery that does not re-read the base after its last read or after its tombstone create. Two residuals are accepted: a recovery without the unclean-end rule leaves a window in which a late request deletes a blob the new writer serves, and a superseded writer whose lease check passes wrongly loses its own acknowledgement |
+| `CaIncarnationCore` | No dangling reference, no loss and no return, under concurrent writers and GC leaders. The safety spine of the GC core. Its journal and fence structure is an abstraction, not the current code | `sab_unconddelete`: an unconditional delete instead of the exact-token delete lets a stale delete kill a replacement incarnation |
+| `CaBlobPublishCore` | Blob publication: the `HEAD` is split from the unconditional write, equal content keeps one identity, every incarnation is fresh, a verbatim staged copy is made at most once, and readiness comes only after publication settles | Sabotages cover adoption of a condemned body, a stale exact delete, an ambiguous copy or `PUT` landing late, envelope reuse after a later miss, a lost fence and wrong content. The model lets the S3 client resend an identical envelope below the engine. On a content-ETag store the resend restores a condemned incarnation and a stale exact delete then removes it. For that reason blob creation is never resent |
+| `CaBlobIntentProtocol` | A writer that adopts a body never sees it deleted. It adopts only when the deletion intent is missing, read after its precommit edge was durable. GC creates the intent before the body delete, and removes it only after the body is gone and a later complete cut still shows no reference | Deleting an intent because the body is absent, without a cut that sees the writer in flight, loses a blob |
+| `CaRetiredInRunIntent` | The same rules over a cut that may miss edges journalled after the previous adoption, and over rounds whose destruction is suppressed | Running the body delete or the intent delete in a suppressed round loses a blob |
+| `CaBlobIntentMigration` | The offline `cas-migrate-pool` steps: every crash point, a rerun, and the requests of older members that land after they stopped | Reordering the steps is red: raising the reader floor before the intents exist, or removing the markers before the floor is raised |
+| `CaBuildRootPrecommit` | A committed manifest never references an absent blob | `WriteBlob → AdoptBlob → BuildDie → GcDelete → Commit` without a presence re-check publishes a manifest over a deleted blob |
+| `CaGcLeaseCore` | A leader is not stolen from while it is alive in a round | Without the advisory heartbeat, a frozen `seq` during a round looks like a dead leader, and a second leader steals from the live one |
+| `CaCasMountCore` | Reclaim exclusivity for an expired mount | `sab_wallclockreclaim`: trusting the wall-clock time in a foreign mount body, instead of a stable token observed on the reclaimer's monotonic clock, breaks exclusivity |
+| `CaB140DangleMerge` | No loss across a GC lease handoff | A fold cursor trimmed from memory instead of the durable snapshot skips a live edge across a handoff, and the live blob is deleted |
+| `CaGcRootLocalPartManifestCore` | No dangling reference in the part-manifest fold and the orphan sweep. Its separate fence and recheck phases are not in the current round | `sab_lazyfenceunsafe`: reusing a stale fence position instead of a fresh one dangles a live object |
+| `CaGcShardIncarnationCore` | Namespace discovery cannot confuse a deleted namespace with one re-created at the same path | `sab_pathkeyedcursor`: a fold cursor without the per-shard incarnation reintroduces that confusion |
+| `CaGcAckFloorZombie` | No dangling reference under two fully interleaved GC leaders | `sab_eagerdelete`: a leader that deletes rows it condemned in the same round, before they are `pending`, dangles when a deposed leader's pass overlaps a live one |
+| `CaGcRoundDeferCore` | A deferred round skips a rebuild only when nothing destructive is due | `sab_graduate_on_stale`: dropping the guard "an unfolded delta covers this blob" lets a deferred round delete a blob that its own unread history protects |
+| `CaEdgeBeforeObserve` | The writer and GC publish order is safe | `sab_late_edge`: adoption before the precommit closure is durable dangles |
+| `CaRefTableSnapshotLogCore` | Ref ids are dense and per life, and recovery starts from the `_ckpt` frontier | `sab_scanistruth`: trusting a listing as the proof that an entry is acked reproduces a production incident in which a `LIST` omitted two durable, acknowledged ref entries |
+| `CaRefLogOnlyAppendCore` | The ref-log protocol: an append is one create-if-absent; a tombstone with a forward link joins two writer epochs, written by the first append of the new epoch and, after a possibly unclean end, by recovery before it trusts the table; GC resumes from a cursor without trusting a key that cleanup may have emptied | Removing any one rule gives a counterexample: a tombstone that is not create-if-absent, a new epoch that appends without closing the old one, a GC cursor that reads a key below the snapshot, a recovery that does not re-read the base after its last read or after its tombstone create |
 
-## Soak and chaos: the empirical oracle {#soak-and-chaos}
+## Residual risks {#residual-risks}
 
-Model-checking and the soak/chaos harness catch different classes of error, and
-the design leans on both rather than either alone. `TLA+` proves a protocol's constraints before a
-line of `C++` exists — the two-coordinate namespace-incarnation proof and the build-root necessity
-proof were both design decisions made this way. The soak, running two `ReplicatedMergeTree`
-replicas against one shared pool under a seeded workload and a seeded fault injector, finds what an
-idealized model necessarily abstracts away: the dangling-manifest hazard and the condemned-body replacement orphan were
-both first observed live in `system.cas_log` during soak runs, before either got a focused model. Each
-quiesced soak checkpoint cross-checks `SQL` results against a model oracle and runs
-`clickhouse-disks --query 'cas-fsck'` plus `cas-gc-dryrun` (see [offline tools](/antalya/cas/operations/debugging#offline-tools)), asserting `blobs_missing=0` and `manifests_missing_or_mismatched=0`.
+These cases are known and accepted. `cas-fsck` reports a committed ref with no body.
 
-The relationship runs in both directions: the historical resurrect-reupload orphan (found in a soak run and
-root-caused via `system.cas_log`) got a focused `TLA+` reproduction that proved the fix and
-was then retired once a deterministic `gtest` (`CASGCLeak.ResurrectReplacedIncarnationReclaimed`)
-covered the same scenario for less ongoing cost — the model did its job as a pre-implementation
-gate and the regression coverage moved to the cheaper, faster tool. A model's proven-safe shape
-also becomes the thing a later soak scenario is written to stress. A `LIST` that omitted two already-durable ref entries, caught live by an instrumented
-probe rather than reproduced by brute-force enumeration, is the clearest example: it is what made
-`sab_scanistruth` a permanent, named counterexample rather than a one-off incident report.
+- **Recovery without the unclean-end rule.** A late request can delete a blob that the new writer serves.
+- **A superseded writer.** A writer whose lease check passes wrongly loses its own acknowledgement.
+- **A delete still in flight across a migration.** A blob delete that a stopped server sent, applied by the store after the tool's grace interval, can remove a body that a server of this build has just reused. A copy that repeats an old incarnation, sent by an older writer and applied after the migration, can do the same without any older delete.
+- **A suspended server.** The migration tool checks renewals, not processes. A server that was paused instead of stopped can send requests after the migration, or claim its slot again if it was paused inside its mount.
+- **An older reference.** A ref committed by an older server while a delete of its body was outstanding stays exposed, and so does a copy of that ref made later without a read of the body. Intents protect the reuse of a body, not refs that already name it.
+- **A server started during the migration.** A server that reads `_pool_meta` before step M8 and claims its slot after step M7 is reported by the recheck after M8. A claim after that recheck is reported only by the check after M9, which `--keep-markers` skips. A recheck sees only what changed when it sampled, so a late start can go unreported. Keep older builds stopped during the migration and after it.
 
-## What this buys a reader {#what-this-buys}
+## Soak and chaos {#soak-and-chaos}
 
-None of this proves the shipped `C++` is bug-free — a model proves properties of its abstraction. The implementation can change after the model was checked. What it does buy: every safety rule the models exercise has an explicit counterexample on
-record for the world where that rule is missing, and the corpus is itself periodically re-audited
-for faithfulness to the code — a model whose guarantee the code no longer needs is deleted rather
-than kept as false comfort.
+Model-checking and the soak harness catch different classes of error. `TLA+` proves a protocol's constraints before the `C++` exists. The soak runs two `ReplicatedMergeTree` replicas against one shared pool under a seeded workload and a seeded fault injector. It finds what an idealized model abstracts away. Each quiesced soak checkpoint compares `SQL` results with a model oracle and runs `clickhouse-disks --query 'cas-fsck'` and `cas-gc-dryrun` (see [offline tools](/antalya/cas/operations/debugging#offline-tools)). It asserts `blobs_missing=0` and `manifests_missing_or_mismatched=0`.
+
+A model's proven shape becomes the thing a soak scenario stresses. A scenario whose bug is cheap to catch in a deterministic `gtest` moves there: `CASGCLeak.ResurrectReplacedIncarnationReclaimed` covers the resurrect-reupload orphan for less ongoing cost than a model.
+
+## Limits of the proofs {#what-this-buys}
+
+A model proves properties of its abstraction. It does not prove the `C++` is bug-free, and the `C++` can change after the model was checked. The corpus is audited against the code from time to time. A model whose guarantee the code does not need is deleted.
 
 ## Test coverage {#test-coverage}
 
-The implementation was built test-first (TDD), and the coverage is correspondingly dense:
-
 | Layer | Volume |
 |---|---|
-| Unit tests (`gtest`, `CAS*` suites) | more than 4,000 test declarations across more than 180 files, covering formats, the write and read paths, the ref machinery, `GC`, recovery, and the backend contract |
-| Integration tests | More than 20 dedicated `test_cas_*` suites (shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more) |
-| Stateless tests | dozens of dedicated `CAS` tests (pool integrity, leftovers, fsck, GC), in addition to the whole standard suite running on a `CAS`-default server (below) |
+| Unit tests (`gtest`, `gtest_cas*` and `gtest_content*` files) | about 5,100 test declarations in 215 files: formats, the write and read paths, the ref machinery, `GC`, recovery, the backend contract |
+| Integration tests | 23 `test_cas_*` suites (shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more) |
+| Stateless tests | More than 300 test files with `cas` in the name (pool integrity, leftovers, fsck, GC), plus the whole standard suite on a `CAS`-default server (next section) |
 
 ## The whole test suite, on CAS by default {#stateless-suite-on-cas}
 
-Beyond the model corpus and the soak harness, the standard ClickHouse **stateless test suite runs
-green with `CAS` as the default `MergeTree` storage**: dedicated CI lanes
-(the `cas storage` and `cas s3 storage` job families — the latter covering ASan/TSan/MSan/UBSan
-and ARM against a real S3-compatible store) run every stateless test against a server whose default disk is
-a `CAS` pool. A small set of tests carries the `no-cas-storage` tag and is skipped in those lanes —
-tests that exercise a mechanism a content-addressed disk deliberately does not have (for example,
-`s3_plain` layouts or deliberately corrupted on-disk part chains). Everything else — the thousands
-of tests that define what `MergeTree` is supposed to do — passes unchanged on top of `CAS`.
+The standard stateless suite runs with `CAS` as the default `MergeTree` storage. The `cas storage` and `cas s3 storage` CI job families run every stateless test against a server whose default disk is a `CAS` pool. The second family covers ASan, TSan, MSan, UBSan and ARM against a real S3-compatible store. A few tests carry the `no-cas-storage` tag and are skipped there. They exercise a mechanism a content-addressed disk does not have, such as `s3_plain` layouts or deliberately corrupted on-disk part chains.

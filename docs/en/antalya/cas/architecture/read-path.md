@@ -47,7 +47,7 @@ decoding the whole body is cheaper than any partial-read machinery would be.
 | Cache | Keyed by | Setting | Default | What still hits the network |
 |---|---|---|---|---|
 | Manifest decode cache | `ManifestId` | `cas_manifest_decode_cache_bytes` | 128 MiB | Nothing on a hit; a miss enters read admission, which can fail before any request, and retries can send several `GET`s |
-| Part-folder view cache (`Cas::CachedPartFolderAccess`, `Parts/PartFolderAccess.h`) | Part ref key | `cas_part_folder_cache_bytes`, `cas_part_folder_cache_max_entries`, `cas_part_folder_cache_max_entry_bytes` | 64 MiB / 10 000 entries / 16 MiB | Nothing on a validated hit; a `ForceFresh` access bypasses the retained view and rebuilds from the manifest decode cache |
+| Part-folder view cache (`Cas::CachedPartFolderAccess`, `Parts/PartFolderAccess.h`) | Part ref key | `cas_part_folder_cache_bytes`, `cas_part_folder_cache_max_entries`, `cas_part_folder_cache_max_entry_bytes` | 64 MiB / 10 000 entries / 16 MiB | Nothing on a validated hit; `ForceFresh` and `StrictValidate` bypass the retained view and read through the manifest decode cache |
 
 The manifest decode cache is counted by `CASManifestDecodeCacheHits`, `CASManifestDecodeCacheMisses` and `CASManifestDecodeCacheEvictions`; a miss is one failed lookup with the cache enabled, counted before any request, so misses and `CASPartFolderManifestGets` do not match one to one.
 
@@ -66,19 +66,20 @@ flowchart TD
 ```
 
 On a miss, the `GET` is followed by the two identity checks in the diagram, each `CORRUPTED_DATA` on
-failure, and only a fully validated decode enters the cache. A live ref that names a missing body is
-detected on a miss, by the garbage collector before it deletes a manifest, and by `fsck`; a reader
-holding a cached decode for a manifest the collector has since removed sees a snapshot-consistent
-manifest and fails with a typed error when it reads a blob that is gone. Write paths that carry
-entries forward from a committed part (hardlinks, renames, single-file rewrites, relink) adopt the
-source blobs on the strength of the source ref's live edge, which the collector honours; deleting
-objects out of band, behind the collector's back, is outside that contract and is what `fsck`
-reports. Setting either cache's byte budget to `0` disables retention while leaving the
+failure, and only a fully validated decode enters the cache. A live ref that names a missing body is detected on a miss and by `fsck`. A reader that holds a cached decode of a manifest the collector has since removed sees a snapshot-consistent manifest. It fails with a typed error when it reads a blob that is gone.
+
+Write paths that carry entries forward from a committed part (hardlinks, renames, single-file rewrites, relink) adopt the source blobs on the strength of the source ref's live edge, which the collector honours. Deleting objects out of band is outside that contract, and `fsck` reports it. Setting either cache's byte budget to `0` disables retention while leaving the
 `GET`-and-validate sequence intact — a cache is purely an optimization, never a trust boundary.
 
-The part-folder view cache is invalidated on every promote and repoint, and is single-flight on a
-cold build: concurrent readers of the same not-yet-cached view coalesce into one build rather than
-racing independent `GET`s.
+A caller of the part-folder view picks a freshness:
+
+| Freshness | Used for | Retained view |
+|---|---|---|
+| `CachedForLoad` | repeated reads while a table loads its parts | used, after a check against a fresh ref resolve |
+| `ForceFresh` | reads of a mutable part, and the source reads of a write | bypassed |
+| `StrictValidate` | `fsck` and debug tools | bypassed, with a fresh resolve and a validated read |
+
+A ref resolve is answered from the in-memory ref table, so the check costs no request. A retained view is stale only if it names a different manifest id, and the resolve shows that. The cache is also invalidated on every promote, repoint and drop. A cold build is single-flight: concurrent readers of one uncached view share one build instead of sending independent `GET`s.
 
 ## Reads while a part is still being written {#in-flight-reads}
 
@@ -92,8 +93,4 @@ temporary part is never mistaken for a real, resolvable part.
 
 A read-only or diagnostic opener of a `CAS` disk (`cas-fsck`, `cas-gc-dryrun`, and similar tools)
 must not claim mount ownership, schedule `GC`, or mint writer state — a read-only open writes
-nothing and does not restrict the disk's credential. A mounted `Pool` caches its ref
-table and does not re-recover it on every read; a diagnostic tool that deliberately performs a
-fresh cold recovery on each pass can therefore observe a **less** stale ref table than a live
-mounted read, which is intentional for tools whose entire purpose is catching drift a live mount
-would not notice.
+nothing and does not restrict the disk's credential. A mounted `Pool` caches its ref table and does not re-recover it on every read. A diagnostic tool recovers cold on each pass, so it can see a **less** stale ref table than a live mounted read. That is intended: such tools exist to catch drift that a live mount would not notice.

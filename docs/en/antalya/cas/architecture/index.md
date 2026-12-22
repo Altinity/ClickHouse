@@ -36,9 +36,9 @@ Start with storage layout, then blob protocol, then part lifecycle.
 | [Garbage collection](/antalya/cas/architecture/garbage-collection) | Leadership, the round, sharding, cost, observability |
 | [Read path](/antalya/cas/architecture/read-path) | Ref resolution, manifest reads, ranged blob reads, the caches |
 | [Namespaces](/antalya/cas/architecture/namespaces) | Namespaces, `life_id`, the catalog, and their lifetime |
-| [Backend abstraction](/antalya/cas/architecture/backend) | Provider dialects for conditional writes, the capability probe |
+| [Backend abstraction](/antalya/cas/architecture/backend) | The transport seam and request engine, retries, token dialects, the capability probe |
 | [Correctness](/antalya/cas/architecture/correctness) | TLA+ models, counterexamples, soak methodology, test coverage |
-| [Design history](/antalya/cas/architecture/design-history) | The rejected designs and the reasons |
+| [Design decisions](/antalya/cas/architecture/design-history) | The rejected designs, the settled decisions and the reasons |
 
 ## The Git analogy {#git-analogy}
 
@@ -78,17 +78,16 @@ graph TD
 
 | Invariant | What it means |
 |---|---|
-| No silent data loss | No path may delete an object a committed reference still names |
+| No silent data loss | No path deletes an object that a committed reference still names. A delete needs proven unreachability, at an exact token |
 | Revival is re-upload only | A condemned blob is never revived by copying it, only by re-uploading the original bytes under a fresh identity |
 | Exact-token deletes | Every delete of a blob body or a control object names the exact incarnation it removes, never "the object at this key". Write-once metadata is deleted by key |
-| `TOKEN ⟹ CONTENT` | A repeated write token implies unchanged bytes. The backend must never let a token be reused over different content |
+| A token names its bytes | A repeated write token means unchanged bytes. The backend must never reuse a token over different content ([token contract](/antalya/cas/architecture/backend#token-contract)) |
 | Fail closed on ambiguity | An operation that may have landed is never treated as one that did not |
-| One content-delete site | Exactly one place in the codebase deletes a blob body, gated on a previously published `GC` round |
+| Only `GC` deletes blob bodies | A body delete follows the round that condemned the blob |
 | `GC` never invents history | Cleaning up an abandoned write is the writer's job, not `GC`'s |
 | Over-count only | A lost or duplicated `GC` fold can only delay a reclaim, never bring one forward |
-| No dangling ref | A live ref always resolves through present objects |
-| No loss | A delete requires proven unreachability at an exact token |
-| No return | A retired object identity is never valid again, though the same logical key can return under a new token |
+
+The [correctness page](/antalya/cas/architecture/correctness#properties) states the resulting properties (no dangling reference, no loss, no return) and the models that check them.
 
 ## What is shared and what is not {#positioning}
 
