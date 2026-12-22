@@ -21,6 +21,7 @@
 #include <chrono>
 #include <atomic>
 #include <future>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 
@@ -1173,6 +1174,140 @@ TEST(CASObjectStorageBackend, PublishBlobEmulatedLongSourceReadsOnlyDeclaredPayl
 
     EXPECT_EQ(state->bytes_exposed, 4u);
     EXPECT_EQ(readStorageObject(storage, physical_key), "old-complete-body");
+}
+
+namespace
+{
+
+/// Yields `first`, then blocks in the next read until `release` is ready, then yields `rest`. The wait is bounded: on
+/// expiry it sets `release_wait_expired` and fails the read.
+class GatedReadBuffer final : public DB::ReadBuffer
+{
+public:
+    GatedReadBuffer(String first_, String rest_, std::promise<void> & reached_, std::shared_future<void> release_,
+                    std::atomic<bool> & release_wait_expired_)
+        : DB::ReadBuffer(nullptr, 0)
+        , first(std::move(first_))
+        , rest(std::move(rest_))
+        , reached(reached_)
+        , release(std::move(release_))
+        , release_wait_expired(release_wait_expired_)
+    {
+    }
+
+private:
+    bool nextImpl() override
+    {
+        String * next = nullptr;
+        if (stage == 0)
+        {
+            next = &first;
+        }
+        else if (stage == 1)
+        {
+            reached.set_value();
+            if (release.wait_for(std::chrono::seconds(20)) != std::future_status::ready)
+            {
+                release_wait_expired = true;
+                throw std::runtime_error("GatedReadBuffer: the release never came");
+            }
+            next = &rest;
+        }
+        ++stage;
+        if (!next)
+            return false;
+        working_buffer = Buffer(next->data(), next->data() + next->size());
+        return true;
+    }
+
+    String first;
+    String rest;
+    std::promise<void> & reached;
+    std::shared_future<void> release;
+    std::atomic<bool> & release_wait_expired;
+    int stage = 0;
+};
+
+}
+
+/// A LIST of `blobs/` during an emulated publication shows no key of the half-written body: the temporary file is under
+/// the scratch prefix, which is empty again once the body is in place.
+TEST(CASObjectStorageBackend, EmulatedPublicationInFlightIsNotListedUnderBlobs)
+{
+    auto storage = DB::Cas::tests::makeLocalObjectStorageForTest();
+    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::EmulatedSingleProcess,
+        /*single_attempt_control_plane_=*/false, /*attempt_timeout_ms_=*/0, /*connect_timeout_cap_ms_=*/0, "p/_tmp/");
+    CasRequests requests = openRequestsForTest(backend);
+    const String key = "p/blobs/ch128/aa/aa00";
+    const String first = "first-half;";
+    const String rest = "second-half";
+
+    std::promise<void> reached;
+    std::promise<void> release;
+    std::shared_future<void> release_future = release.get_future().share();
+    std::future<void> reached_future = reached.get_future();
+    std::atomic<bool> release_wait_expired{false};
+    const BlobPublishRequest request{
+        .destination_key = key,
+        .publication = StreamingBlobPublication{
+            .payload_size = first.size() + rest.size(),
+            .fresh_envelope = "envelope;",
+            .open_payload = [&]
+            {
+                return std::make_unique<GatedReadBuffer>(first, rest, reached, release_future, release_wait_expired);
+            },
+            .expected_ref = DB::Cas::tests::idOf(first + rest)}};
+
+    std::exception_ptr publish_error;
+    std::thread publisher([&]
+    {
+        try
+        {
+            CasOperation op = requests.admit();
+            op.publish(request, Retry::once());
+        }
+        catch (...)
+        {
+            publish_error = std::current_exception();
+        }
+        /// Unblocks the wait below when the publication failed before it reached the gate.
+        try
+        {
+            reached.set_value();
+        }
+        catch (const std::future_error &) // NOLINT(bugprone-empty-catch)
+        {
+        }
+    });
+    SCOPE_EXIT({
+        if (publisher.joinable())
+        {
+            release.set_value();
+            publisher.join();
+        }
+    });
+    ASSERT_EQ(reached_future.wait_for(std::chrono::seconds(20)), std::future_status::ready) << "the publication never reached the gate";
+
+    CasOperation op = requests.admit();
+    const ListPage in_flight = op.list("p/blobs/", /*cursor*/ "", /*limit*/ 1000, Retry::once());
+    for (const ListedKey & listed : in_flight.keys)
+        ADD_FAILURE() << "listed during the publication: " << listed.key;
+    const ListPage scratch_in_flight = op.list("p/_tmp/", /*cursor*/ "", /*limit*/ 1000, Retry::once());
+    ASSERT_EQ(scratch_in_flight.keys.size(), 1u) << "positive control: the publication is in flight";
+    EXPECT_TRUE(scratch_in_flight.keys[0].key.starts_with("p/_tmp/aa00.publish-")) << scratch_in_flight.keys[0].key;
+
+    release.set_value();
+    publisher.join();
+    EXPECT_FALSE(release_wait_expired.load()) << "the publication's wait expired instead of observing the release";
+    ASSERT_FALSE(publish_error) << DB::getExceptionMessage(publish_error, false);
+
+    const ListPage published = op.list("p/blobs/", /*cursor*/ "", /*limit*/ 1000, Retry::once());
+    ASSERT_EQ(published.keys.size(), 1u);
+    EXPECT_EQ(published.keys[0].key, key);
+    EXPECT_TRUE(op.list("p/_tmp/", /*cursor*/ "", /*limit*/ 1000, Retry::once()).keys.empty());
+    const auto body = op.read(key, Retry::once());
+    ASSERT_TRUE(body);
+    EXPECT_EQ(body->bytes, "envelope;" + first + rest);
 }
 
 TEST(CASObjectStorageBackend, PublishBlobCopiesStagedBytesWithNativeOnlyDefaultRequestMode)

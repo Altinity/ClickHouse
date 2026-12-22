@@ -470,9 +470,8 @@ TEST(CASGCRoundDefer, DeferredRoundRetriesPartialJanitorPageAtForcedFoldWithoutP
     EXPECT_TRUE(completed.state->janitor_cursor.empty());
 }
 
-/// The same idle-defer property under a sharded blob-target GC (gc_shards=2): rowDecisionDue's loop
-/// over state.retired_refs and `listRefPrefix`'s discovery must both settle to "nothing due" once
-/// quiesced, regardless of how many gc-shards partition the retired bookkeeping.
+/// With `gc_shards = 2`, the first round folds the publish. The next round defers with the fixture's default
+/// thresholds, no changed ref-life rows, and no due decision in the adopted seal's per-shard `condemned_summary`.
 TEST(CASGCRoundDefer, IdleRoundDefersUnderShardedGc)
 {
     auto backend = std::make_shared<InMemoryBackend>();

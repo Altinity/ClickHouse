@@ -91,6 +91,9 @@ struct PoolConfig
     /// Blob target shards for GC. Default 1 (a single shard, i.e. no fan-out). Creation-time only;
     /// the pool is authoritative on reopen. This is the BLOB-HASH-prefix reducer axis.
     uint64_t gc_shards = 1;
+    /// The disk configuration sets `cas_gc_shards`. Only then does a count that differs from the stored one log a
+    /// warning: a server that keeps the default must not warn on every open of a pool created with more shards.
+    bool gc_shards_set_explicitly = false;
     /// Cursor-paced orphan part-manifest sweep. The LIST budget bounds cold-prefix enumeration
     /// per completed GC round; the delete budget separately bounds exact-token destructive work.
     uint64_t manifest_sweep_list_budget_keys = 1000;
@@ -652,7 +655,7 @@ public:
     /// ---- read side ----
     /// `audit` defaults to `Emit` so every existing caller reports the resolve unchanged; see
     /// `ResolveAudit`'s doc comment (`CasRefLedger.h`) for the one `Deferred` call site.
-    std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale = false,
+    std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name,
                                        ResolveAudit audit = ResolveAudit::Emit);
     /// `resolveRef` that also returns the table runtime it read (`CasRefLedger::resolveRefPinned`).
     std::optional<CasRefLedger::PinnedResolution> resolveRefPinned(const RootNamespace & ns, const String & ref_name);
@@ -818,10 +821,10 @@ public:
     void putNamespaceFile(const NamespaceLifeId & life, const String & name, const String & bytes);
     std::optional<String> getNamespaceFile(const NamespaceLifeId & life, const String & name);
     std::vector<String> listNamespaceFiles(const NamespaceLifeId & life);
-    /// Exact-token delete of one verbatim file (no-op when absent). Verbatim files are never
+    /// Exact-token delete of one verbatim file; false when it was absent when the call started. Verbatim files are never
     /// content-addressed, so a mid-life delete (a pruned mutation entry, a stale tmp) must reclaim
     /// the object NOW - the reachability GC never scans them.
-    void removeNamespaceFile(const NamespaceLifeId & life, const String & name);
+    bool removeNamespaceFile(const NamespaceLifeId & life, const String & name);
 
     /// ---- plain mountpoint objects ----
     /// A loose disk file (the startup write probe; anything written outside a `@cas@` archive) is a
@@ -835,7 +838,8 @@ public:
     /// a directory-shaped pool path (e.g. `store`, system.remote_data_paths traversal) returns false
     /// instead of a body read that would throw "Is a directory" (EISDIR).
     bool mountpointObjectExists(const String & key);
-    void removeMountpointObject(const String & key);
+    /// False when the object was absent when the call started.
+    bool removeMountpointObject(const String & key);
 
     /// Internal surface for PartWriteTxn (same TU family; not for the wiring):
     const PoolConfig & poolConfig() const { return config; }
@@ -917,9 +921,8 @@ public:
     /// call concurrently (serialized internally); also the synchronous test seam.
     bool tryRemountOnce();
 
-    /// Test seam: latch the private self-remount path directly. In production the runtime terminal
-    /// consumer calls `scheduleRemount`, while external loss paths may latch the same persistent worker.
-    /// Returns true iff an unhandled recovery generation exists after the call.
+    /// Test seam: latch the private self-remount path directly.
+    /// Returns true iff this call latched a recovery generation for started workers.
     bool scheduleRemountForTest();
     /// Test seam: how many times `scheduleRemount` has been ENTERED, counted
     /// unconditionally as its very first statement. This increments even under the default

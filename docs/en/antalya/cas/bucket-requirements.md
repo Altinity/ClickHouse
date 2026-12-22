@@ -84,11 +84,20 @@ Because that check is part of the mount battery, `skip_access_check = true` is r
 generation-token disk. Mount the disk read-only if you need to start before the access check can
 pass.
 
-**Incomplete multipart uploads.** With `cas_staging_backend = s3`, a process killed during a
-multipart upload leaves an incomplete upload under `staging/<server_root_id>/`. Object `LIST` does
-not show it, so neither the transaction's own delete nor the mount-start sweep can remove it, and its
-parts stay billed. Add an `AbortIncompleteMultipartUpload` lifecycle rule on the bucket (one day is
-enough: a staging upload completes within its own transaction or never).
+**Incomplete multipart uploads.** A server that stops during a multipart upload can leave unfinished parts under `<pool-prefix>/staging/<server_root_id>/<writer_epoch>/` when S3 staging is enabled, or under `<pool-prefix>/blobs/` when publishing through a multipart upload or multipart server-side copy. S3 object listings omit unfinished uploads, and S3 charges for their uploaded parts. Add an `AbortIncompleteMultipartUpload` lifecycle rule scoped to the pool's physical key prefix. The XML example is for Amazon S3 and uses one day. Choose a period longer than the longest upload or copy you expect to complete.
+
+```xml
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>cas-abort-incomplete-multipart</ID>
+    <Filter><Prefix>cas/</Prefix></Filter>
+    <Status>Enabled</Status>
+    <AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+  </Rule>
+</LifecycleConfiguration>
+```
+
+Set the filter prefix to the pool's effective key prefix followed by one `/`. That is the endpoint key including any `endpoint_subpath`, or the expanded `key_compatibility_prefix` when the disk sets it. For `https://bucket.s3.amazonaws.com/cas/`, it is `cas/`.
 
 ## Deletion intents {#deletion-intents}
 
@@ -137,7 +146,7 @@ Provisioning rules:
 - Let only the pool's servers and the `clickhouse-disks` commands in this documentation write or delete under the prefix.
 - Exclude completed pool objects from expiration, from Object Lock and other WORM retention and legal holds, from storage-class transitions that make an object unreadable without a restore, and from replication or sync into the prefix.
 
-The only exclusivity check runs when a pool is created. A writable start refuses to create a pool at a prefix that already holds other objects (`missing _pool_meta over a non-empty pool prefix`), except probe scratch and the empty catalog. The check is skipped when `_pool_meta` is readable. It lists only keys below the configured prefix. Creating `p` after `p/x` is refused. Creating `p/x` after `p` is not checked.
+The only exclusivity check runs when a pool is created. A writable start refuses to create a pool at a prefix that already holds other objects (`missing _pool_meta over a non-empty pool prefix`), except probe scratch, the empty catalog and, on local object storage only, files under `_tmp/`. The check is skipped when `_pool_meta` is readable. It lists only keys below the configured prefix. Creating `p` after `p/x` is refused. Creating `p/x` after `p` is not checked.
 
 What breaks:
 
@@ -239,15 +248,16 @@ deployment where the bucket is not local to the server.
 
 ## Platform support {#platform-support}
 
-The deterministic request-construction coverage is green, but the
-real-GCS release gate remains blocked
-until its credentialed OAuth and HMAC groups run against Google Cloud Storage. A fake service cannot
-establish acceptance of Google's multipart, native-copy, and exact-delete wire behavior.
+The deterministic request-construction coverage is green. The regular `gcs_hmac` live tests passed against real
+Google Cloud Storage in September 2026, on an earlier build. The release gate remains open: the `gcp_oauth`
+live tests and the held-delete and response-loss scenarios have not run against real Google Cloud Storage. CI does
+not supply the credentials required by `test_gcs_live`, so its live cases are skipped. A fake service cannot establish acceptance of Google's
+multipart, native-copy, and exact-delete wire behavior.
 
 | Platform | Status | Notes |
 |---|---|---|
 | AWS S3 | ✓ | Native `ETag`-based conditional dialect for mutable objects and exact deletion; blob publication is unconditional |
-| Google Cloud Storage | implementation complete; release gate pending | Generation-token dialect for mutable objects/native-token `HEAD`/exact deletion, opted into via `http_client = gcs_hmac` or `gcp_oauth`; blob publication uses ordinary copy/multipart. Real credentialed GCS groups have not run yet |
+| Google Cloud Storage | implementation complete; release gate pending | Generation-token dialect for mutable objects/native-token `HEAD`/exact deletion, opted into via `http_client = gcs_hmac` or `gcp_oauth`; blob publication uses ordinary copy/multipart. The regular `gcs_hmac` live tests passed on an earlier build. The `gcp_oauth` live tests and the held-delete and response-loss scenarios have not run against real GCS |
 | Azure Blob Storage | unsupported | A writable mount is refused with `NOT_IMPLEMENTED`: the Azure object storage does not provide the single-attempt request profile that conditional writes need |
 | Other S3-compatible stores | only with enforced conditional operations | A store that silently ignores required `If-None-Match` or `If-Match` conditions fails the mount probe. RustFS 1.0.6 passes both the required single-key checks and the optional per-object `ETag` check for `DeleteObjects`. Garage was evaluated and rejected because it silently ignores conditional operations. |
 

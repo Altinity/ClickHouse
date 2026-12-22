@@ -18,7 +18,7 @@ namespace DB::ErrorCodes
 namespace DB::Cas
 {
 
-/// The deadline of one offline tool run (`cas-fsck`, `cas-migrate-pool`), fixed once on the clock of the request plane
+/// The deadline of one `cas-fsck` or `SYSTEM CAS FSCK` run, fixed once on the clock of the request plane
 /// the tool sends through. The tool's checks and the engine's refusal of a late request read that one clock, so running
 /// out of time is the tool's `TIMEOUT_EXCEEDED`, never a failed request. Default-constructed: no deadline.
 /// It can also carry an interruption check that every `check` and `bound` runs first, so a caller that has no deadline
@@ -62,11 +62,21 @@ public:
         throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "{}: exceeded the deadline during '{}' — {}.", tool, phase, advice);
     }
 
-    /// Runs the interruption check, then throws `TIMEOUT_EXCEEDED` naming `phase` once the deadline has passed.
-    void check(std::string_view phase) const
+    /// Whether `withInterrupt` installed a check.
+    bool interruptible() const { return static_cast<bool>(interrupt); }
+
+    /// Runs the interruption check only, without the deadline: for a caller that is not at a scan point, such as the
+    /// request engine at a retry pause.
+    void throwIfInterrupted() const
     {
         if (interrupt)
             interrupt();
+    }
+
+    /// Runs the interruption check, then throws `TIMEOUT_EXCEEDED` naming `phase` once the deadline has passed.
+    void check(std::string_view phase) const
+    {
+        throwIfInterrupted();
         if (passed())
             throwExceeded(phase);
     }

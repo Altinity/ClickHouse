@@ -78,6 +78,8 @@ enum class FsckClass : uint8_t
                    /// the scan did not cover the namespace, so it is not clean. Also an unreferenced blob of a
                    /// GC shard whose snapshot rows were not
                    /// read: the refusal or the unread snapshot is the finding, and the blob is not examined.
+                   /// Also an object that would be unreferenced while a namespace is unchecked or chain-broken:
+                   /// that namespace may reference it.
     LifelessKey,   /// a namespace-tree key the `Layout` parsers refuse (a malformed/non-canonical shape,
                    /// including the un-incarnated layout), a key under `blobs/` that is no blob key of this
                    /// pool, OR a catalog incarnation that is
@@ -142,26 +144,28 @@ struct FsckObject
 
 /// Aggregate result of a read-only `runFsck` scan.
 ///
-/// The phases a scan reached. A field a phase measures is `NULL` until the phase starts, or until a listing finishes,
-/// so a scan stopped by its deadline or scoped to namespaces reports what it did not measure as unknown, not as 0.
+/// The phases a scan reached. A count a phase measures is `NULL` until the phase finishes, so a scan stopped by its
+/// deadline or scoped to namespaces reports what it did not measure as unknown, not as 0 or a lower bound. The counts of
+/// `--fix legacy-markers` are deletes done, shown from the start of the fix.
 /// Every flag starts unset: a report nobody filled in claims no measurement.
 struct FsckCoverage
 {
     bool namespaces_listed = false;         /// the namespace tree was listed in full: a scan of the whole pool only
-    bool refs_walked = false;               /// the ref walk started
-    bool reachable_checked = false;         /// the presence check of the referenced blobs started
+    bool refs_walked = false;               /// the ref walk finished
+    bool reachable_checked = false;         /// the presence check of the referenced blobs finished
     bool blobs_listed = false;              /// `blobs/` was listed in full: a scan of the whole pool only
     bool gc_snapshot_read = false;          /// the read of the GC snapshot runs started
     bool gc_snapshot_rows_read = false;     /// every snapshot row was read (no shard unread), or no snapshot exists: the classes below it can be told
-    bool unreferenced_classified = false;   /// the classification of the unreferenced blobs started
-    bool intents_listed = false;            /// the intent classification started
+    bool unreferenced_classified = false;   /// the classification of the unreferenced blobs finished
+    bool intents_listed = false;            /// the intents were all counted
     bool manifests_listed = false;          /// the manifest bodies of every namespace in scope were listed
     bool legacy_markers_fixed = false;      /// `--fix legacy-markers` started
+    bool creator_slots_read = false;        /// the creator slot of every `Creating` row in scope was read, or its failure counted
 };
 
 /// Reachability and byte counters describe the scan's authoritative-ref view. The detailed `objects` list is populated
-/// according to the scan's `detail` mode. In partial mode all counters are lower bounds over the portion walked before
-/// the deadline, and `clean` is false. `coverage` says which counters were measured at all.
+/// according to the scan's `detail` mode. In partial mode `clean` is false, and a finding counted before the deadline
+/// is a lower bound. `coverage` says which counters were measured in full.
 struct FsckReport
 {
     uint64_t reachable = 0;
@@ -207,6 +211,9 @@ struct FsckReport
     /// `pending` rows whose present body is the row's incarnation (see the `Pending*` classes of `FsckClass`).
     /// `pending_without_intent` is a hard finding.
     uint64_t pending_without_intent = 0;
+    /// Every `pending` suspect was settled by the second read of `gc/state`. Without it `pending_without_intent` is a
+    /// lower bound.
+    bool pending_without_intent_measured = false;
     uint64_t pending_intent_absent = 0;
     uint64_t pending_token_rejected = 0;
     /// `standing` rows over a body that is present with the row's token. Counted apart from `pending_gc`:
@@ -423,8 +430,8 @@ inline FsckReason fsckReason(const FsckReport & report)
 /// scan without `namespace_prefix`, `fix_concurrency` markers at a time. It is the scan's only repair: nothing deletes an
 /// intent or a body.
 /// `deadline` bounds the WHOLE scan, each request's retries included, and throws `TIMEOUT_EXCEEDED` when it passes —
-/// unless `partial_on_deadline` is set, in which case the accumulated lower-bound counts are returned instead,
-/// flagged via `FsckReport::partial`. `namespace_prefix`, if non-empty, scopes the scan to namespaces with this
+/// unless `partial_on_deadline` is set, in which case the report is returned instead, flagged via `FsckReport::partial`,
+/// with the counts of the unfinished phases left unmeasured. `namespace_prefix`, if non-empty, scopes the scan to namespaces with this
 /// prefix and skips the pool-wide unreachable classification (dangling-only mode). `read_creator_slots` reads the
 /// mount slot of each `Creating` row's creator, once per creator and epoch, to fill `creating_rows`,
 /// `stalled_creating` and `creating_unproven`; without it they stay empty and no slot is read.
@@ -446,8 +453,17 @@ FsckReport runFsck(Pool & store, bool detail, FsckProgress on_progress = {},
 /// `stale_edge_verdict`) fail closed on absence by design.
 String formatFsckSummary(const FsckReport & report);
 
-/// The note on blobs inside the normal GC deletion pipeline, or empty when there are none. No trailing newline.
+/// The note on blobs inside the normal GC deletion pipeline, or empty when there are none or the scan did not measure
+/// them. No trailing newline.
 String formatFsckPipelineNote(const FsckReport & report);
+
+/// Whether the scan measured the GC backlog classes: every namespace walked and the GC snapshot rows read. Their cells
+/// are `NULL` otherwise, and a blob of an unwalked namespace would read as unreferenced.
+bool fsckBacklogClassesMeasured(const FsckReport & report);
+
+/// Whether the scan also settled every `pending` row: the classes a `pending` row can fall into (`pending_gc`,
+/// `pending_intent_absent`, `pending_token_rejected`) are `NULL` otherwise.
+bool fsckPendingClassesMeasured(const FsckReport & report);
 
 /// The note on one `Creating` row: its creator, the slot status and what GC does about it. No trailing newline.
 String formatFsckCreatingRow(const FsckCreatingRow & row);
@@ -462,9 +478,9 @@ std::span<const ReportField<FsckReport>> fsckSqlFields();
 
 struct LegacyMarkerRemoval
 {
-    uint64_t deleted = 0;
+    uint64_t deleted = 0;   /// a delete answered "gone" after an earlier attempt of it failed included
     uint64_t changed = 0;   /// replaced between its `HEAD` and the delete, and left
-    uint64_t absent = 0;    /// no marker at `HEAD`, or gone at the delete
+    uint64_t absent = 0;    /// no marker at `HEAD`, or removed by another remover before the delete
 };
 
 /// The one removal of legacy markers, for `cas-migrate-pool` and `cas-fsck --fix legacy-markers`. Of `keys` it deletes

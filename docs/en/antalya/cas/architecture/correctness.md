@@ -44,7 +44,7 @@ sabotaged variant produces.
 
 ## Soak and chaos: the empirical oracle {#soak-and-chaos}
 
-Model-checking and the soak/chaos harness (a soak harness outside this repository) catch different classes of error, and
+Model-checking and the soak/chaos harness catch different classes of error, and
 the design leans on both rather than either alone. `TLA+` proves a protocol's constraints before a
 line of `C++` exists — the two-coordinate namespace-incarnation proof and the build-root necessity
 proof were both design decisions made this way. The soak, running two `ReplicatedMergeTree`
@@ -52,24 +52,20 @@ replicas against one shared pool under a seeded workload and a seeded fault inje
 idealized model necessarily abstracts away: the dangling-manifest hazard and the condemned-body replacement orphan were
 both first observed live in `system.cas_log` during soak runs, before either got a focused model. Each
 quiesced soak checkpoint cross-checks `SQL` results against a model oracle and runs
-`clickhouse-disks --query 'cas-fsck'` plus `cas-gc-dryrun`, asserting `blobs_missing=0` and `manifests_missing_or_mismatched=0`.
+`clickhouse-disks --query 'cas-fsck'` plus `cas-gc-dryrun` (see [offline tools](/antalya/cas/operations/debugging#offline-tools)), asserting `blobs_missing=0` and `manifests_missing_or_mismatched=0`.
 
 The relationship runs in both directions: the historical resurrect-reupload orphan (found in a soak run and
 root-caused via `system.cas_log`) got a focused `TLA+` reproduction that proved the fix and
 was then retired once a deterministic `gtest` (`CASGCLeak.ResurrectReplacedIncarnationReclaimed`)
 covered the same scenario for less ongoing cost — the model did its job as a pre-implementation
 gate and the regression coverage moved to the cheaper, faster tool. A model's proven-safe shape
-also becomes the thing a later soak scenario is written to stress. The `0x1430c`
-incident — a `LIST` that omitted two already-durable ref entries, caught live by an instrumented
-probe rather than reproduced by brute-force enumeration — is the clearest example: it is what made
+also becomes the thing a later soak scenario is written to stress. A `LIST` that omitted two already-durable ref entries, caught live by an instrumented
+probe rather than reproduced by brute-force enumeration, is the clearest example: it is what made
 `sab_scanistruth` a permanent, named counterexample rather than a one-off incident report.
 
 ## What this buys a reader {#what-this-buys}
 
-None of this proves the shipped `C++` is bug-free — a model proves its own abstraction, and several
-entries in the index are annotated `MIXED` or `DRIFTED` where the concrete mechanism has moved on
-from what a model checks, with the audit trail kept precisely so that gap is visible rather than
-implied. What it does buy: every safety rule in the GC core has an explicit counterexample on
+None of this proves the shipped `C++` is bug-free — a model proves properties of its abstraction. The implementation can change after the model was checked. What it does buy: every safety rule the models exercise has an explicit counterexample on
 record for the world where that rule is missing, and the corpus is itself periodically re-audited
 for faithfulness to the code — a model whose guarantee the code no longer needs is deleted rather
 than kept as false comfort.
@@ -80,8 +76,8 @@ The implementation was built test-first (TDD), and the coverage is corresponding
 
 | Layer | Volume |
 |---|---|
-| Unit tests (`gtest`, `CAS*` suites) | ~1,900 test cases across ~130 files, covering formats, the write and read paths, the ref machinery, `GC`, recovery, and the backend contract |
-| Integration tests | 10 dedicated `test_cas_*` suites (shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more) |
+| Unit tests (`gtest`, `CAS*` suites) | more than 4,000 test declarations across more than 180 files, covering formats, the write and read paths, the ref machinery, `GC`, recovery, and the backend contract |
+| Integration tests | More than 20 dedicated `test_cas_*` suites (shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more) |
 | Stateless tests | dozens of dedicated `CAS` tests (pool integrity, leftovers, fsck, GC), in addition to the whole standard suite running on a `CAS`-default server (below) |
 
 ## The whole test suite, on CAS by default {#stateless-suite-on-cas}

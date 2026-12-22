@@ -343,6 +343,41 @@ TEST(CASWriteResult, OrThrowMapsEveryAlternative)
         [&] { orThrow(WriteResult{unresolved}, "t"); });
 }
 
+TEST(CASWriteResult, RetryLaterExceptionPtrHasTheCodeAndMessageOfTheThrowingForm)
+{
+    const String expected_message = "CAS write could not be committed (settle read lost); retrying later";
+    {
+        bool thrown = false;
+        try
+        {
+            throwCasWriteRetryLater("settle read lost");
+        }
+        catch (const DB::Exception & e)
+        {
+            thrown = true;
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            EXPECT_EQ(e.message(), expected_message);
+        }
+        EXPECT_TRUE(thrown);
+    }
+    {
+        const std::exception_ptr error = makeCasWriteRetryLaterExceptionPtr("settle read lost");
+        ASSERT_TRUE(error);
+        bool thrown = false;
+        try
+        {
+            std::rethrow_exception(error);
+        }
+        catch (const DB::Exception & e)
+        {
+            thrown = true;
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            EXPECT_EQ(e.message(), expected_message);
+        }
+        EXPECT_TRUE(thrown);
+    }
+}
+
 TEST(CASRequests, GaveUpAttemptsThrowsRetryLaterWithTheDecisionCount)
 {
     const GaveUp capped{
@@ -2902,6 +2937,24 @@ TEST(CASRequests, AMalformedRequestIsRefusedWithoutAReissue)
     EXPECT_TRUE(clock.sleeps.empty());
 }
 
+TEST(CASRequests, AnEntityTooLargeAnswerIsRefusedWithoutAReissue)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    backend->failNextWriteWith("k", s3Error(Aws::S3::S3Errors::UNKNOWN, "EntityTooLarge"));
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    WriteResult result = op.create("k", "v", Retry::standard());
+    const auto * refused = std::get_if<Refused>(&result);
+    ASSERT_NE(refused, nullptr);
+    EXPECT_EQ(refused->store_error, DB::ErrorCodes::S3_ERROR);
+    EXPECT_EQ(backend->writeTotal(), 1u);
+    EXPECT_EQ(backend->getTotal(), 0u);
+    EXPECT_EQ(backend->refreshCredentialsCalls(), 0u);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
 TEST(CASRequests, AnAccessDenialNoRefreshCanFixIsRefusedOnTheFirstAttempt)
 {
     FakeClock clock;
@@ -3263,6 +3316,30 @@ TEST(CASRequests, AnUnmodeledStoreErrorOnAReadIsReissuedNotSurfaced)
     EXPECT_EQ(clock.sleeps.size(), 1u);
 }
 
+TEST(CASRequests, AnUnmodeledStoreErrorOnAWriteIsSettledAndReissued)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    const Etag seen = *orThrow(op.create("k", "v1", Retry::standard()), "create");
+    backend->resetCounts();
+
+    /// Same vendor-code case as the read twin: `UNKNOWN` is the SDK's code for every error it does not
+    /// model, so a write that fails with it and an unrecognized vendor error name is settled by a read and
+    /// reissued, never refused.
+    backend->failNextWriteWith("k", s3Error(Aws::S3::S3Errors::UNKNOWN, "SomeVendorCode"));
+    WriteResult result = op.replace("k", "v2", seen, Retry::standard());
+    const auto * committed = std::get_if<Committed>(&result);
+    ASSERT_NE(committed, nullptr);
+    EXPECT_EQ(committed->attempts_sent, 2u);
+    EXPECT_FALSE(committed->resolved_by_read);
+    EXPECT_EQ(backend->writeTotal(), 2u);
+    EXPECT_EQ(backend->getTotal(), 1u);
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+    EXPECT_EQ(backend->refreshCredentialsCalls(), 0u);
+}
+
 #endif
 
 /// A write reserves TWO request envelopes, not one: the attempt, and the read that settles it if the
@@ -3598,7 +3675,7 @@ TEST(CASRequestsConnectHint, ReissueMeetsPreconditionAndAdoptsOwnBytes)
         backend->resetCounts();
         bool thrown = false;
         /// Runs after the write lands and before the caller ever sees a value, with no lock held --
-        /// `InMemoryBackend::applyWrite` (CasInMemoryBackend.cpp) calls it right there.
+        /// `InMemoryBackend::applyWrite` (`src/Disks/tests/gtest_cas_in_memory_backend.cpp`) calls it right there.
         backend->onWriteCommitted("k", [&]
         {
             if (!thrown)

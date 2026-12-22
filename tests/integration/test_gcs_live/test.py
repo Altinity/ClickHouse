@@ -19,8 +19,9 @@ Two things in particular can only be settled here:
 ## Gating
 
 Every live group is opt-in through environment variables and skips cleanly when they are absent.
-The two credential-free helper regressions run by default, but they use only local files and a
-synthetic query result. No test that touches a real bucket or issues billable requests runs by default.
+The credential-free helper regressions are in `test_offline_helpers.py`, outside this module's cluster
+fixture; they use only local files and fake nodes. No test that touches a real bucket or issues billable
+requests runs by default.
 
   - `GCS_LIVE_BUCKET`             — required for any group. A bucket the caller is willing to have
                                     objects created and deleted in.
@@ -116,7 +117,6 @@ So the outbound header set stays with the unit tests. What is left for this gate
 acceptance is the part a unit test structurally cannot reach.
 """
 
-import hashlib
 import html
 import json
 import os
@@ -130,7 +130,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from helpers.cluster import ClickHouseCluster, ClickHouseInstance
+from helpers.cluster import ClickHouseCluster
+
+from .evidence import (
+    BATCH_DELETE_LOG_PATTERN,
+    _cas_event_generation_evidence,
+    _cas_events,
+    _cas_generation_domain,
+)
 
 BUCKET = os.environ.get("GCS_LIVE_BUCKET", "")
 BASE_PREFIX = os.environ.get("GCS_LIVE_PREFIX", "clickhouse-gcs-live-gate")
@@ -220,7 +227,6 @@ AMBIGUITY_SUBPREFIX = {
 # either a normal one-shot PUT or ordinary multipart; mutable CAS objects keep this ceiling.
 FORMER_CONDITIONAL_PUT_CAP = 5 * 1024 * 1024
 LIVE_LARGE_VALUE_ITEMS = 400000
-BATCH_DELETE_LOG_PATTERN = r"Objects with paths \["
 
 cluster = ClickHouseCluster(__file__)
 
@@ -529,67 +535,8 @@ def _create(node, disk, table=None):
     return table
 
 
-def _opaque_generation_evidence(node, query):
-    """Keep raw generations in a hidden frame and return only domain evidence plus one-way digests."""
-    __tracebackhide__ = True
-    node.query("SYSTEM FLUSH LOGS")
-    raw = node.query(query)
-    generations = [line.strip().strip('"') for line in raw.strip().splitlines() if line.strip()]
-    return (
-        len(generations),
-        bool(generations) and all(generation.startswith("generation:") and generation[len("generation:"):].isdigit() for generation in generations),
-        tuple(hashlib.sha256(generation.encode("utf-8")).hexdigest() for generation in generations),
-    )
-
-
-def _cas_generation_domain(node, disk):
-    """Whether this disk recorded generations and every recorded value belongs to the numeric domain."""
-    __tracebackhide__ = True
-    count, all_numeric, _digests = _opaque_generation_evidence(
-        node,
-        "SELECT DISTINCT object_version FROM system.cas_log WHERE disk_name = '{}' AND object_version != '' FORMAT TSV".format(disk),
-    )
-    return count > 0, all_numeric
-
-
-def _cas_event_generation_evidence(node, disk, blob_hash, event_type, status=""):
-    """Return count, numeric-domain evidence, and an opaque digest for one CAS event generation."""
-    __tracebackhide__ = True
-    clauses = [
-        "disk_name = '{}'".format(disk),
-        "blob_hash = '{}'".format(blob_hash),
-        "event_type = '{}'".format(event_type),
-        "object_version != ''",
-    ]
-    if status:
-        clauses.append("status = '{}'".format(status))
-    count, all_numeric, digests = _opaque_generation_evidence(
-        node,
-        "SELECT object_version FROM system.cas_log WHERE {} ORDER BY event_time_microseconds FORMAT TSV".format(" AND ".join(clauses)),
-    )
-    return count, all_numeric, digests[0] if count == 1 else ""
-
-
 def _query_id(scenario, auth_mode):
     return "task10_{}_{}_{}".format(scenario, auth_mode, RUN_ID)
-
-
-def _cas_events(node, disk, query_id="", event_types=(), blob_hash=""):
-    """Return attributable CAS events without ever reading configuration or authentication data."""
-    __tracebackhide__ = True
-    node.query("SYSTEM FLUSH LOGS")
-    clauses = ["disk_name = '{}'".format(disk)]
-    if query_id:
-        clauses.append("query_id = '{}'".format(query_id))
-    if event_types:
-        clauses.append("event_type IN ({})".format(", ".join("'{}'".format(event_type) for event_type in event_types)))
-    if blob_hash:
-        clauses.append("blob_hash = '{}'".format(blob_hash))
-    raw = node.query("SELECT event_type, blob_hash, status, reason, payload_bytes, transport FROM system.cas_log WHERE {} ORDER BY event_time_microseconds FORMAT JSONEachRow".format(" AND ".join(clauses)))
-    events = [json.loads(line) for line in raw.splitlines() if line]
-    for event in events:
-        event.pop("object_version", None)
-    return events
 
 
 def _ordinary_etag_domain(node, probe):
@@ -611,7 +558,7 @@ def _query_profile_events(node, query_id, names):
     return json.loads(raw)
 
 
-def _assert_every_blob_head_answered(node, query_id):
+def _assert_every_blob_head_answered(node, query_id, native_copies=0):
     profile = _query_profile_events(
         node,
         query_id,
@@ -619,9 +566,10 @@ def _assert_every_blob_head_answered(node, query_id):
     )
     heads = profile["S3HeadObject"]
     assert heads > 0, profile
-    # The only `HEAD`s of an insert are its blob `HEAD`s. Each blob is written after a `HEAD` miss or reused after
-    # a hit; a failed `HEAD` would be an extra call.
-    assert profile["CASBlobsWritten"] + profile["CASBlobsReused"] == heads, profile
+    # Each blob is written after a `HEAD` miss or reused after a hit; a failed `HEAD` would be an extra call. A native
+    # copy of a staged body sends one more `HEAD`: `S3ObjectStorage::copyObject` reads the source size to choose between
+    # one `CopyObject` and a multipart copy.
+    assert profile["CASBlobsWritten"] + profile["CASBlobsReused"] + native_copies == heads, (profile, native_copies)
     return profile
 
 
@@ -1247,7 +1195,6 @@ def test_live_cas_native_staged_copy_is_first_absent_publication(auth_mode, stag
     _create_payload_table(node, table, staged_disk)
     query_id = _query_id("staged", auth_mode)
     node.query(_small_payload_insert(table, auth_mode, "native-staged"), query_id=query_id)
-    _assert_every_blob_head_answered(node, query_id)
     put_events = _cas_events(node, staged_disk, query_id=query_id, event_types=("BlobWrite",))
     target = _largest_blob_write(put_events)
     assert target["reason"] == ""
@@ -1255,83 +1202,13 @@ def test_live_cas_native_staged_copy_is_first_absent_publication(auth_mode, stag
     copy_profile = _query_profile_events(node, query_id, ("S3CopyObject",))
     copy_publications = [event for event in put_events if event["transport"] == "server_side_copy"]
     assert copy_publications, "the staged statement emitted no successful native publication"
+    _assert_every_blob_head_answered(node, query_id, native_copies=len(copy_publications))
     assert copy_profile["S3CopyObject"] == len(copy_publications), (
         copy_profile,
         len(copy_publications),
     )
     assert int(node.query("SELECT count() FROM {}".format(table))) == 64
     node.query("DROP TABLE {} SYNC".format(table))
-
-
-def test_batch_delete_log_pattern_matches_literal_prefix_via_grep_in_log(tmp_path):
-    """The ordinary batch-delete matcher must survive `grep_in_log`'s regex-mode `zgrep`."""
-    representative = "Objects with paths [/bucket/prefix/plain/a] were removed from S3"
-    absent = "Object with path /bucket/prefix/plain/a was removed from S3"
-    (tmp_path / "batch.log").write_text(representative + "\n", encoding="utf-8")
-    (tmp_path / "absent.log").write_text(absent + "\n", encoding="utf-8")
-
-    instance = object.__new__(ClickHouseInstance)
-    instance.logs_dir = str(tmp_path)
-
-    matched = instance.grep_in_log(
-        BATCH_DELETE_LOG_PATTERN,
-        from_host=True,
-        filename="batch.log",
-        only_latest=True,
-    )
-    missing = instance.grep_in_log(
-        BATCH_DELETE_LOG_PATTERN,
-        from_host=True,
-        filename="absent.log",
-        only_latest=True,
-    )
-    assert matched.strip() == representative
-    assert missing == ""
-
-
-def test_generation_evidence_does_not_cross_the_test_frame_boundary():
-    """CAS generations stay inside traceback-hidden helpers; callers receive redacted evidence."""
-
-    class GenerationEvidenceProbeNode:
-        def query(self, query):
-            if "FORMAT JSONEachRow" in query:
-                return '{"event_type":"BlobCondemn","blob_hash":"probe-hash","object_version":"generation:0","status":"Ok","reason":"","payload_bytes":null,"transport":""}\n'
-            return '"generation:0"\n'
-
-    node = GenerationEvidenceProbeNode()
-    events = _cas_events(
-        node,
-        "probe-disk",
-        event_types=("BlobCondemn",),
-        blob_hash="probe-hash",
-    )
-    assert events == [
-        {
-            "event_type": "BlobCondemn",
-            "blob_hash": "probe-hash",
-            "status": "Ok",
-            "reason": "",
-            "payload_bytes": None,
-            "transport": "",
-        }
-    ]
-
-    seen, all_numeric = _cas_generation_domain(node, "probe-disk")
-    assert seen is True
-    assert all_numeric is True
-
-    count, numeric, generation_digest = _cas_event_generation_evidence(
-        node,
-        "probe-disk",
-        "probe-hash",
-        "BlobCondemn",
-        status="Ok",
-    )
-    assert count == 1
-    assert numeric is True
-    assert len(generation_digest) == 64
-    assert all(character in string.hexdigits for character in generation_digest)
-    assert not any(value == "generation:0" or '"object_version":"generation:0"' in repr(value) for value in locals().values()), "a raw generation reached the focused test frame"
 
 
 @pytest.mark.parametrize("auth_mode,staged_disk", CAS_STAGED_CASES)

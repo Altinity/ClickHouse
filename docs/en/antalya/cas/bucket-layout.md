@@ -35,7 +35,8 @@ All objects of one pool live under one path: the `endpoint` of the `CAS` disk. O
 ├── gc/                          GC state, GC rounds, server leases
 ├── roots/                       loose files ClickHouse keeps outside parts
 ├── staging/                     upload scratch (only with cas_staging_backend = s3)
-└── _probe/                      short-lived test objects of the startup check
+├── _probe/                      short-lived test objects of the startup check
+└── _tmp/                        blobs being written (only on local object storage)
 ```
 
 ## Each prefix {#prefixes}
@@ -55,8 +56,25 @@ All objects of one pool live under one path: the `endpoint` of the `CAS` disk. O
 | `roots/<server_root_id>/` | Loose files outside parts. A new pool has none | Servers | The server, when ClickHouse removes the file. `SYSTEM CAS DROP POOL MEMBER` removes what is left of a member |
 | `staging/<server_root_id>/` | Upload scratch | That server, only with `cas_staging_backend = s3` | That server on commit and on abort. At its next start, only when `cas_staging_backend = s3` is still set. `SYSTEM CAS DROP POOL MEMBER` removes what is left. Switching to local staging can strand old scratch. Unfinished multipart uploads need an `AbortIncompleteMultipartUpload` rule |
 | `_probe/`, `blob-intents/_probe/` | Test objects of the startup check | Each writable server at start, unless the disk sets `skip_access_check` | The same check |
+| `_tmp/` | Blobs being written, on a pool over local object storage. A finished blob is renamed into `blobs/` | The server, on `INSERT`, merge and mutation | The server, when the write fails. A file left by a process that stopped mid-write stays: no reader uses it. Delete it by hand while the server is stopped |
 
 `<algo>` is `ch128`, `xxh3` or `sha256`. `<xx>` is the first two characters of the hash.
+
+### Temporary files of older builds {#older-publication-temporaries}
+
+An older build wrote the temporary file of a blob next to the blob, on a pool over local object storage:
+`blobs/<algo>/<xx>/<hash>.publish-<uuid>.tmp`. Such a file stays after an upgrade. No start, `GC` round or
+`cas-migrate-pool` run removes it. Until it is removed, every full scan reports
+a nonzero `keys_unparsable`: `SYSTEM CAS FSCK` returns `status = Failed`, and `cas-fsck` exits 1.
+
+To remove these files:
+
+1. Stop every process that uses the pool: the server and any `clickhouse-disks` run.
+2. List them: `find <pool>/blobs -type f -name '*.publish-*.tmp'`.
+3. Check that each listed name is `<hash>.publish-<uuid>.tmp`, under `blobs/<algo>/<xx>/`.
+4. Delete the listed files.
+5. Check the pool: run `cas-fsck` now, while every process is still stopped, or start the server and run
+   `SYSTEM CAS FSCK`. Do not run `cas-fsck` on the pool of a running server.
 
 ## Which part files become blobs {#which-files}
 
@@ -81,7 +99,7 @@ Objects per part with default settings:
 |---|---|---|
 | `Compact` (one `data.bin` for all columns) | 1: `data.bin`. Its marks are in the manifest | 1 |
 | `Wide` (files per column) | At least 2 per column: data and marks. A `String` column adds 2 more | 1 |
-| `Packed` (see [tuning](/antalya/cas/tuning#packed-parts)) | 1: `data.packed`, plus projections | 1, plus projections |
+| `Packed` (see [enabling `Packed` parts](/antalya/cas/configuration#enabling-packed-parts)) | 1: `data.packed`, plus projections | 1, plus projections |
 
 A blob is shared. When two parts have a file with the same bytes, both use one blob.
 

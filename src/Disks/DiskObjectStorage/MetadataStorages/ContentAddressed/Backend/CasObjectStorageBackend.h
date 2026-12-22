@@ -1,6 +1,7 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestBudget.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <deque>
 #include <map>
@@ -69,9 +70,11 @@ public:
     /// leaves the storage's own timeout in place. `connect_timeout_cap_ms` caps the connect portion of
     /// that same attempt (0 = no cap), frozen by the mount at open. All three are supplied by the mount
     /// that opens the pool; the defaults are what a narrow unit test constructing a bare backend gets.
+    /// `emu_publication_temp_prefix_` is the logical prefix for `EmulatedSingleProcess` publication temporaries; a mount
+    /// passes its pool's `Layout::publicationTempPrefix`. Native mode does not use it.
     ObjectStorageBackend(ObjectStoragePtr object_storage_, Mode mode_,
                          bool single_attempt_control_plane_ = false, uint64_t attempt_timeout_ms_ = 0,
-                         uint64_t connect_timeout_cap_ms_ = 0);
+                         uint64_t connect_timeout_cap_ms_ = 0, String emu_publication_temp_prefix_ = String(Layout::kPublicationTempDir) + "/");
 
     /// Read the whole object, or return `nullopt` if it is absent. Native mode reads the incarnation
     /// value out of the GET response itself, so no HEAD precedes it; a not-found race is reported as
@@ -291,6 +294,7 @@ private:
     /// root), so each backend instance is physically isolated — a real object store likewise scopes keys
     /// to a bucket/prefix. The token map is keyed by the LOGICAL key (prefix-independent).
     const String emu_root;             /// object_storage->getCommonKeyPrefix() captured at construction
+    const String emu_publication_temp_prefix;
     String emuPath(const String & key) const;   /// logical key -> physical object-storage path
 
     /// The caller holds `emu_mutex` for all five helpers below, preserving the exists/read and
@@ -300,13 +304,13 @@ private:
     /// Write a body as the new incarnation of `key` and return its freshly minted token (the
     /// object's own post-write etag — see emuMintToken).
     String emuWrite(const String & key, const String & bytes);
-    /// Write a complete blob body to a sibling temporary local object, then atomically replace `key`
-    /// and advance any existing same-ETag disambiguator. A failure before the rename leaves the old
-    /// destination and its token state untouched and cleans the temporary.
-    /// Streams `envelope` + exactly `payload_size` bytes of `payload` into a temporary sibling of
-    /// `key`, then renames it into place -- nothing is visible at the destination until the byte count
-    /// has been validated, and the rename keeps publication atomic. Takes `emu_mutex` itself (for the
-    /// rename + token-state bump only); the caller must NOT hold it.
+    /// Write a complete blob body to a temporary local object under `emu_publication_temp_prefix`, then atomically
+    /// replace `key` and advance any existing same-ETag disambiguator. A failure before the rename leaves the
+    /// old destination and its token state untouched and cleans the temporary.
+    /// Streams `envelope` + exactly `payload_size` bytes of `payload` into the temporary, then renames it into
+    /// place -- nothing is visible at the destination until the byte count has been validated, and the rename
+    /// keeps publication atomic. Takes `emu_mutex` itself (for the rename + token-state bump only); the
+    /// caller must NOT hold it.
     void emuPublishBlobAtomically(const String & key, const StreamingBlobPublication & publication, ReadBuffer & payload);
     /// Caller holds emu_mutex: the token bookkeeping after a delete at `key`.
     void emuForgetDeletedToken(const String & key);
