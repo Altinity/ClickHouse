@@ -9,6 +9,8 @@
 
 #include <Common/EventFD.h>
 
+#include <vector>
+
 namespace DB
 {
 
@@ -60,6 +62,17 @@ private:
     size_t rows = 0;
     bool manually_add_rows_before_limit_counter = false;
     std::atomic_bool preprocessed_packet = false;
+
+    /// An unread-file retry restarts two-level bucket numbers on this source. Hold those chunks
+    /// until the executor, including the retry, is finished, then emit them in bucket order.
+    bool hold_aggregation_chunks = false;
+    bool flushing_aggregation_chunks = false;
+    std::vector<Chunk> held_aggregation_chunks;
+    size_t next_held_aggregation_chunk = 0;
+
+    bool aggregationFlushPending() const;
+    void prepareHeldAggregationChunks();
+    Chunk popHeldAggregationChunk();
 #if defined(OS_LINUX) || defined(OS_DARWIN)
     EventFD startup_event_fd;
 #endif

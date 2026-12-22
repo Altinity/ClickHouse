@@ -2728,6 +2728,69 @@ def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
             _restore_swarm_node(worker)
 
 
+def test_graceful_shutdown_retry_two_level_group_by_keeps_bucket_stream(started_cluster):
+    """A retry subquery must not restart two-level buckets on the same remote source.
+
+    `s0_0_1` pauses after it has taken a file. The other replicas finish their own files,
+    and the initiator can merge buckets from those finished streams. Killing `s0_0_1`
+    sends the unread files to a replica that already finished. That replica's new
+    subquery numbers buckets from the start again. The query must still return the
+    same groups as a local read.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    failpoint = "object_storage_cluster_pause_after_read_task"
+    group_by = f"""
+        SELECT name, value % 4 AS bucket, count()
+        FROM {{source}}
+        GROUP BY name, bucket
+        ORDER BY name, bucket
+    """
+    expected = initiator.query(
+        group_by.format(source=f"s3({GRACEFUL_S3_ARGS})")
+        + """
+        SETTINGS group_by_two_level_threshold = 1, group_by_two_level_threshold_bytes = 1
+        """
+    )
+    query = (
+        group_by.format(source=f"s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})")
+        + """
+        SETTINGS max_threads = 3,
+            lock_object_storage_task_distribution_ms = 0,
+            distributed_aggregation_memory_efficient = 1,
+            group_by_two_level_threshold = 1,
+            group_by_two_level_threshold_bytes = 1
+        """
+    )
+    result = {}
+    worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    query_thread = _start_query_thread(initiator, query, result)
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
+        _wait_until(
+            lambda: int(
+                other.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0,
+            60,
+            "the other worker never finished its secondary query",
+        )
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        assert result.get("value") == expected, result
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        else:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+        query_thread.join(timeout=30)
+
+
 def test_graceful_shutdown_stop_without_drain_then_kill(started_cluster):
     """`SYSTEM STOP SWARM MODE` does not wait for in-flight files.
 

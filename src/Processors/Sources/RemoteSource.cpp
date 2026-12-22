@@ -11,6 +11,8 @@
 
 #include <Processors/Transforms/SortChunksBySequenceNumber.h>
 
+#include <algorithm>
+
 namespace DB
 {
 
@@ -28,9 +30,18 @@ RemoteSource::RemoteSource(RemoteQueryExecutorPtr executor, bool add_aggregation
 {
     /// Add AggregatedChunkInfo if we expect DataTypeAggregateFunction as a result.
     const auto & sample = getPort().getHeader();
+    bool has_aggregate_function = false;
     for (auto & type : sample.getDataTypes())
+    {
         if (typeid_cast<const DataTypeAggregateFunction *>(type.get()))
+        {
             add_aggregation_info = true;
+            has_aggregate_function = true;
+        }
+    }
+
+    /// Plain cluster reads also set add_aggregation_info. Only aggregation states carry bucket numbers.
+    hold_aggregation_chunks = has_aggregate_function && query_executor->canRetryUnreadTasks();
 
     /// Progress method will be called on Progress packet.
     query_executor->setProgressCallback([this](const Progress & value)
@@ -93,7 +104,9 @@ ISource::Status RemoteSource::prepare()
     if (is_async_state)
         return Status::Async;
 
-    if (query_executor->isFinished())
+    /// The executor reports finished at the end of the remote stream, before the last held
+    /// aggregation chunk has been pushed. Finishing the port here would drop that chunk.
+    if (query_executor->isFinished() && !aggregationFlushPending() && !has_input)
     {
         getPort().finish();
         return Status::Finished;
@@ -154,11 +167,86 @@ void RemoteSource::onAsyncJobReady()
         is_async_state = false;
 }
 
+bool RemoteSource::aggregationFlushPending() const
+{
+    return hold_aggregation_chunks
+        && (!flushing_aggregation_chunks || next_held_aggregation_chunk < held_aggregation_chunks.size());
+}
+
+void RemoteSource::prepareHeldAggregationChunks()
+{
+    auto chunkBucket = [](const Chunk & chunk)
+    {
+        if (const auto info = chunk.getChunkInfos().get<AggregatedChunkInfo>())
+            return info->bucket_num;
+        return Int32(-1);
+    };
+    auto chunkOverflow = [](const Chunk & chunk)
+    {
+        if (const auto info = chunk.getChunkInfos().get<AggregatedChunkInfo>())
+            return info->is_overflows;
+        return false;
+    };
+
+    /// The first subquery and the retry subquery each number buckets from the start.
+    /// A stable sort keeps same-bucket chunks together and never moves a lower bucket after a higher one.
+    std::stable_sort(
+        held_aggregation_chunks.begin(),
+        held_aggregation_chunks.end(),
+        [&](const Chunk & left, const Chunk & right)
+        {
+            const bool left_overflow = chunkOverflow(left);
+            const bool right_overflow = chunkOverflow(right);
+            if (left_overflow != right_overflow)
+                return !left_overflow;
+            return chunkBucket(left) < chunkBucket(right);
+        });
+
+    /// Columns can still be `ColumnBLOB` here. `UnmarshallBlocksTransform` runs after this source,
+    /// and `ColumnBLOB` cannot append rows. Same-bucket chunks stay separate and adjacent.
+    /// `GroupingAggregatedTransform` accepts more than one chunk of the current bucket.
+    for (auto & chunk : held_aggregation_chunks)
+    {
+        auto info = std::make_shared<AggregatedChunkInfo>();
+        if (const auto current = chunk.getChunkInfos().get<AggregatedChunkInfo>())
+        {
+            info->bucket_num = current->bucket_num;
+            info->is_overflows = current->is_overflows;
+        }
+        /// The emitted stream is ordered by bucket, so delayed-bucket marks from either subquery are stale.
+        info->out_of_order_buckets.clear();
+        chunk.getChunkInfos().extract<AggregatedChunkInfo>();
+        chunk.getChunkInfos().add(std::move(info));
+    }
+
+    next_held_aggregation_chunk = 0;
+}
+
+Chunk RemoteSource::popHeldAggregationChunk()
+{
+    Chunk chunk = std::move(held_aggregation_chunks[next_held_aggregation_chunk]);
+    ++next_held_aggregation_chunk;
+    if (next_held_aggregation_chunk == held_aggregation_chunks.size())
+    {
+        held_aggregation_chunks.clear();
+        next_held_aggregation_chunk = 0;
+        query_executor->finish();
+    }
+    return chunk;
+}
+
 std::optional<Chunk> RemoteSource::tryGenerate()
 {
     /// onCancel() will do the cancel if the query was sent.
     if (isCancelled())
         return {};
+
+    if (flushing_aggregation_chunks)
+    {
+        if (next_held_aggregation_chunk < held_aggregation_chunks.size())
+            return popHeldAggregationChunk();
+        return {};
+    }
 
     if (!was_query_sent)
     {
@@ -182,57 +270,75 @@ std::optional<Chunk> RemoteSource::tryGenerate()
         was_query_sent = true;
     }
 
-    Block block;
-
-    if (async_read)
+    while (true)
     {
-        auto res = query_executor->readAsync();
+        Block block;
 
-        if (res.getType() == RemoteQueryExecutor::ReadResult::Type::Nothing)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Got an empty packet from the RemoteQueryExecutor. This is a bug");
-
-        if (res.getType() == RemoteQueryExecutor::ReadResult::Type::FileDescriptor)
+        if (async_read)
         {
-            fd = res.getFileDescriptor();
-            is_async_state = true;
-            return Chunk();
-        }
+            auto res = query_executor->readAsync();
 
-        if (res.getType() == RemoteQueryExecutor::ReadResult::Type::ParallelReplicasToken)
-        {
+            if (res.getType() == RemoteQueryExecutor::ReadResult::Type::Nothing)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Got an empty packet from the RemoteQueryExecutor. This is a bug");
+
+            if (res.getType() == RemoteQueryExecutor::ReadResult::Type::FileDescriptor)
+            {
+                fd = res.getFileDescriptor();
+                is_async_state = true;
+                return Chunk();
+            }
+
+            if (res.getType() == RemoteQueryExecutor::ReadResult::Type::ParallelReplicasToken)
+            {
+                is_async_state = false;
+                return Chunk();
+            }
+
             is_async_state = false;
-            return Chunk();
+
+            block = res.getBlock();
+        }
+        else
+            block = query_executor->readBlock();
+
+        if (block.empty())
+        {
+            if (manually_add_rows_before_limit_counter)
+                rows_before_limit->add(rows);
+
+            if (hold_aggregation_chunks)
+            {
+                prepareHeldAggregationChunks();
+                flushing_aggregation_chunks = true;
+                if (next_held_aggregation_chunk < held_aggregation_chunks.size())
+                    return popHeldAggregationChunk();
+            }
+
+            query_executor->finish();
+            return {};
         }
 
-        is_async_state = false;
+        UInt64 num_rows = block.rows();
+        rows += num_rows;
+        Chunk chunk(block.getColumns(), num_rows);
 
-        block = res.getBlock();
+        if (add_aggregation_info)
+        {
+            auto info = std::make_shared<AggregatedChunkInfo>();
+            info->bucket_num = block.info.bucket_num;
+            info->is_overflows = block.info.is_overflows;
+            info->out_of_order_buckets = block.info.out_of_order_buckets;
+            chunk.getChunkInfos().add(std::move(info));
+        }
+
+        if (hold_aggregation_chunks)
+        {
+            held_aggregation_chunks.push_back(std::move(chunk));
+            continue;
+        }
+
+        return chunk;
     }
-    else
-        block = query_executor->readBlock();
-
-    if (block.empty())
-    {
-        if (manually_add_rows_before_limit_counter)
-            rows_before_limit->add(rows);
-        query_executor->finish();
-        return {};
-    }
-
-    UInt64 num_rows = block.rows();
-    rows += num_rows;
-    Chunk chunk(block.getColumns(), num_rows);
-
-    if (add_aggregation_info)
-    {
-        auto info = std::make_shared<AggregatedChunkInfo>();
-        info->bucket_num = block.info.bucket_num;
-        info->is_overflows = block.info.is_overflows;
-        info->out_of_order_buckets = block.info.out_of_order_buckets;
-        chunk.getChunkInfos().add(std::move(info));
-    }
-
-    return chunk;
 }
 
 void RemoteSource::onCancel() noexcept
