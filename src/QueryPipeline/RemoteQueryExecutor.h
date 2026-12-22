@@ -79,6 +79,14 @@ struct ClusterReplicaEndpoints
     };
 
     std::vector<Endpoint> endpoints;
+
+    /// Take one pooled connection for a cluster replica, skipping an unavailable endpoint.
+    /// A remote replica is pinged before the pooled connection is used. The local replica is not:
+    /// pinging it cannot discover a dead peer.
+    static std::vector<IConnectionPool::Entry> getOneConnection(
+        const ConnectionPoolWithFailoverPtr & pool,
+        const Context & context,
+        bool is_local);
 };
 
 /// This class allows one to launch queries on remote replicas of one shard and get results

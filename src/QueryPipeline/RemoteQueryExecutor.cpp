@@ -77,7 +77,6 @@ namespace ErrorCodes
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
     extern const int NETWORK_ERROR;
     extern const int ACCESS_DENIED;
-    extern const int CANNOT_READ_ALL_DATA;
 }
 
 namespace FailPoints
@@ -114,6 +113,23 @@ ThrottlerPtr getThrottler(const ContextPtr & context)
         throttler = user_level_throttler;
 
     return throttler;
+}
+
+std::vector<IConnectionPool::Entry> ClusterReplicaEndpoints::getOneConnection(
+    const ConnectionPoolWithFailoverPtr & pool,
+    const Context & context,
+    bool is_local)
+{
+    const Settings & current_settings = context.getSettingsRef();
+    auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
+    return pool->getMany(
+        timeouts,
+        current_settings,
+        PoolMode::GET_ONE,
+        {},
+        /*skip_unavailable_endpoints=*/true,
+        /*priority_func=*/{},
+        /*ping_pooled_connection=*/!is_local);
 }
 
 
@@ -1095,10 +1111,9 @@ bool RemoteQueryExecutor::restartRetrySubquery()
             || !extension->replica_endpoints->endpoints[*retry_replica].pool)
         {
             extension->task_iterator->abandonRetryReplica(*retry_replica);
+            /// `abandonRetryReplica` throws if unread files remain and no replica can take them.
             if (!extension->task_iterator->retryRequested())
-                throw Exception(
-                    ErrorCodes::CANNOT_READ_ALL_DATA,
-                    "Cannot read all data: every connected replica finished while some files were still unread");
+                return false;
             continue;
         }
 
@@ -1118,20 +1133,9 @@ bool RemoteQueryExecutor::restartRetrySubquery()
         replica_has_processed_data.clear();
         retry_pending = false;
 
-        const bool ping_pooled_connection = !endpoint.is_local;
-        create_connections = [this, pool = endpoint.pool, ping_pooled_connection](AsyncCallback)
+        create_connections = [this, pool = endpoint.pool, is_local = endpoint.is_local](AsyncCallback)
         {
-            const Settings & current_settings = context->getSettingsRef();
-            auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
-            auto connection_entries = pool->getMany(
-                timeouts,
-                current_settings,
-                PoolMode::GET_ONE,
-                {},
-                /*skip_unavailable_endpoints=*/true,
-                /*priority_func=*/{},
-                ping_pooled_connection);
-
+            auto connection_entries = ClusterReplicaEndpoints::getOneConnection(pool, *context, is_local);
             auto res = std::make_unique<MultiplexedConnections>(std::move(connection_entries), context, nullptr);
             if (extension && extension->replica_info)
                 res->setReplicaInfo(*extension->replica_info);
@@ -1153,10 +1157,9 @@ bool RemoteQueryExecutor::restartRetrySubquery()
         }
 
         extension->task_iterator->abandonRetryReplica(*retry_replica);
+        /// `abandonRetryReplica` throws if unread files remain and no replica can take them.
         if (!extension->task_iterator->retryRequested())
-            throw Exception(
-                ErrorCodes::CANNOT_READ_ALL_DATA,
-                "Cannot read all data: every connected replica finished while some files were still unread");
+            return false;
     }
 }
 

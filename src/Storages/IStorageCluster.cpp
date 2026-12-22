@@ -1042,8 +1042,6 @@ Pipe buildClusterFunctionRemotePipe(
     const bool add_agg_info = processed_stage == QueryProcessingStage::WithMergeableState;
     const auto & current_settings = new_context->getSettingsRef();
 
-    auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
-
     size_t replica_index = 0;
     auto replica_endpoints = std::make_shared<ClusterReplicaEndpoints>();
     auto max_replicas_to_use = static_cast<UInt64>(cluster->getShardsInfo().size());
@@ -1067,15 +1065,7 @@ Pipe buildClusterFunctionRemotePipe(
         /// closing the socket otherwise stays in the pipeline and the query waits for
         /// `receive_timeout`. No `Pong` within `sync_request_timeout` drops that socket and opens
         /// one new connection. The handshake on that connection is capped by `sync_request_timeout`.
-        const bool ping_pooled_connection = !shard_info.isLocal();
-        auto try_results = shard_info.pool->getMany(
-            timeouts,
-            current_settings,
-            PoolMode::GET_ONE,
-            {},
-            /*skip_unavailable_endpoints=*/true,
-            /*priority_func=*/{},
-            ping_pooled_connection);
+        auto try_results = ClusterReplicaEndpoints::getOneConnection(shard_info.pool, *new_context, shard_info.isLocal());
 
         if (try_results.empty())
             continue;
