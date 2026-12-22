@@ -129,12 +129,12 @@ Who needs what:
 
 ### Deletion intents {#deletion-intents}
 
-`blob-intents/` holds one small object per blob that `GC` condemned. These rights apply on that prefix:
+`blob-intents/` holds one small object per blob that `GC` condemned. The [conversion of a 26.6 pool](/antalya/cas/operations/upgrade) writes one for each blob. These rights apply on that prefix:
 
 | Request | Permission | Who | Notes |
 |---|---|---|---|
 | `GET` of a key that does not exist must answer `404` | `s3:GetObject` and `s3:ListBucket` | every writer | Without the list right S3 answers `403`, and every reuse of an existing blob fails |
-| `PUT` with `If-None-Match: *` | `s3:PutObject` | the `GC` leader | Creates the intent |
+| `PUT` with `If-None-Match: *` | `s3:PutObject` | the `GC` leader, `cas-migrate-pool` | Creates the intent |
 | `LIST` | `s3:ListBucket` | the `GC` leader, `cas-fsck` | |
 | `DELETE` without a condition, single and batch | `s3:DeleteObject` | the `GC` leader | A policy that allows only a delete with `If-Match` refuses it, and every round that must delete an intent fails |
 
@@ -189,7 +189,7 @@ The probe reads no lifecycle, retention, replication or access policy. You provi
 - **Expiration and storage-class transition rules** on the pool prefix. The only rule you may add is the [abort rule](#multipart-rule).
 - **Object Lock, retention and legal holds** on pool objects. A refused delete fails the `GC` round with `CAS gc: delete chunk job failed`, and the log repeats `CA GC round failed (will retry next tick)`.
 - **Replication or sync into or out of the prefix, object by object, while a server of the pool runs.** A copy follows no write order, so it can hold a part whose blob is missing. The [upgrade](/antalya/cas/operations/upgrade#recovery-copy) copies the pool with every server stopped. For a second copy of the data, use `BACKUP` to a destination outside the pool prefix. Replication between servers of one pool is not affected.
-- **Another writer** under the prefix: a second pool, a sync script, a tool. A foreign body under a blob key is reused unread when its size matches. A body of another size fails the insert with `CORRUPTED_DATA`.
+- **Another writer** under the prefix: a second pool, a sync script, a tool. A foreign body under a blob key can be reused unread when its size matches. A body of another size fails the insert with `CORRUPTED_DATA`.
 - **Versioning and soft delete** on the prefix. Deletes leave markers or copies, and `GC` frees no space.
 - **Deleting pool objects by hand or by rule.** This is unsupported. `CAS` does not detect it as the cause of a loss and does not repair it.
 

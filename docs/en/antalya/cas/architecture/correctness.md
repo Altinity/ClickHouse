@@ -72,11 +72,11 @@ A model proves properties of its abstraction. It does not prove the `C++` is bug
 
 ## Test coverage {#test-coverage}
 
-| Layer | Volume |
+| Layer | Covers |
 |---|---|
-| Unit tests (`gtest`, `gtest_cas*` and `gtest_content*` files) | about 5,100 test declarations in 215 files: formats, the write and read paths, the ref machinery, `GC`, recovery, the backend contract |
-| Integration tests | 23 `test_cas_*` suites (shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more) |
-| Stateless tests | More than 300 test files with `cas` in the name (pool integrity, leftovers, fsck, GC), plus the whole standard suite on a `CAS`-default server (next section) |
+| Unit tests (`gtest_cas*` files) | Formats, the write and read paths, the ref machinery, `GC`, recovery, the backend contract |
+| Integration tests (`tests/integration/test_cas_*`) | Shared pools, `GC` on S3, sharded `GC`, relink replication, fault-injected `INSERT` recovery, member decommission, and more |
+| Stateless tests | Files with `cas` in the name: pool integrity, leftovers, fsck, GC. The whole standard suite also runs on a `CAS`-default server (next section) |
 
 ## The whole test suite, on CAS by default {#stateless-suite-on-cas}
 

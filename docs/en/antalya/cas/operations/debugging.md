@@ -365,8 +365,8 @@ The server log, at the default level, has no line for the first retry. Each retr
 | `Failed`, `OutcomeUnresolved` | No attempt settled before the renewal gave up |
 | `Failed`, `ServerStopping` | A shutdown cancelled the renewal. Expected during a clean shutdown |
 | `Failed`, `FenceLost` | Writes were closed meanwhile: another lease loss, a remount that parked the server, or `SYSTEM CAS FORGET` |
-| `Failed`, `ErrorPermanent` | A local failure, or the store proved the write did not apply. The background renewal tries again |
-| `Failed`, empty `reason` | A defect: [file a bug](#filing-a-bug) with the rows around it |
+| `Failed`, `ErrorPermanent` | A local failure. In a renewal at start or remount, also a refusal by the store. The mount is fenced: a running server remounts, a starting one does not start the disk |
+| `Failed`, empty `reason` | The mount lease object does not decode, or an unclassified failure: `error` says which. The mount is fenced. [File a bug](#filing-a-bug) with the rows around it |
 
 **Who fenced this server.** Take `server_root_id` of the affected server from `system.cas_pool_members` (`is_local = 1`). On each possible `GC` leader, search `system.cas_log` for `event_type = 'MountFence'` with that `server_root_id`: its `hostname` is the server that fenced it. On the fenced server, a `MountRemount` row follows.
 
@@ -494,7 +494,7 @@ SELECT metric, value FROM system.asynchronous_metrics WHERE metric LIKE 'CASFsck
 | `status` | `Ok` | Nothing. The scan covered the pool and found no hard finding |
 | `status` | `Failed` | Read `first_failure_reason` and the columns below |
 | `first_failure_reason` | `ScanPartial` | The scan did not cover every table (`namespaces_unchecked` above `0`). Run it again. Treat only a repeat as a finding |
-| `blobs_missing`, `manifests_missing_or_mismatched` | above `0` | Data loss. Do not change the pool. [Collect the evidence](#filing-a-bug) and get the per-object list with [`cas-fsck --detail`](/antalya/cas/reference/tools#cas-fsck). Then restore from a [backup](/antalya/cas/operations/backup) |
+| `blobs_missing`, `manifests_missing_or_mismatched` | above `0` | Data loss. [Stop `GC` on every server](#hold-gc) first, then change nothing on the pool. [Collect the evidence](#filing-a-bug) and get the per-object list with [`cas-fsck --detail`](/antalya/cas/reference/tools#cas-fsck). Then restore from a [backup](/antalya/cas/operations/backup) |
 | `blobs_pending_without_intent` | above `0` | `GC` would delete bodies without warning writers. [Stop `GC` on every server of the pool](#hold-gc) at once, then file a bug. Do not recreate an intent by hand |
 | `namespaces_chain_broken`, `gc_runs_corrupted` | above `0` | A table's ref log has a hole, or `GC` refuses its own runs. File a bug. For `gc_runs_corrupted`, see [`GC` refuses its bookkeeping](#gc-bookkeeping-corrupt) |
 | `keys_unparsable`, `intents_malformed` | above `0` | Keys that no server writes, or an unreadable catalog entry. Do not delete them by hand. File a bug with the `--detail --verify-intents` output. A `<hash>.publish-<uuid>.tmp` key under `blobs/` is not a bug: see [upgrade](/antalya/cas/operations/upgrade) |

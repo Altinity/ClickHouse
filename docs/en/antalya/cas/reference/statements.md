@@ -28,7 +28,7 @@ This page lists every `SYSTEM CAS` statement of a [`CAS`](/antalya/cas/how-it-wo
 - **`ON CLUSTER`.** Runs the statement on every host, against that host's disk of the same name. It returns the distributed DDL status, not the statement's own row.
 - **Output.** `clickhouse-client` prints a row without column names. For named columns, set the format in the client: `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`.
 - **No `FORMAT` clause.** A `FORMAT` clause after a `SYSTEM` statement is a syntax error.
-- **Disk state.** `FSCK`, `GC RUN`, `GC REBUILD` and `GC START` refuse a disk that is not `Live` in `system.cas_disks`. `GC STOP` and `FORGET` work in any state.
+- **Disk state.** Before `FSCK`, `GC RUN`, `GC REBUILD` and `GC START`, wait until the disk is `Live` in `system.cas_disks`. They fail while the mount lease is lost. `GC STOP` and `FORGET` work in any state.
 
 Errors that any statement can return:
 
@@ -222,7 +222,7 @@ SYSTEM CAS GC RUN [ON CLUSTER cluster_name] [cas]
 ```
 
 - **Privilege:** `SYSTEM CAS GC RUN`.
-- **Run it on:** the `GC` leader (`is_leader = 1` in `system.cas_gc`). On another server it returns `status = 'NotLeader'`, zero counts and no error.
+- **Run it on:** the `GC` leader (`is_leader = 1` in `system.cas_gc`). If another server holds the `GC` lease, the run returns `status = 'NotLeader'`, zero counts and no error. **If the lease is free, the run takes it on any server, and can delete.**
 - **Returns:** one [row](#output-gc-run) per disk. A failed round throws its exception and returns no row.
 - **Without a disk name:** one round on each `CAS` disk of the server, in turn. A read-only or `GC`-disabled disk throws, possibly after earlier disks already ran. Name the disk. On a server with no `CAS` disk it fails with `No content-addressed disks are configured on this node`.
 - **Repeat:** safe, but read the log of the last round first.
@@ -230,7 +230,7 @@ SYSTEM CAS GC RUN [ON CLUSTER cluster_name] [cas]
 What it does:
 
 - It runs also while `GC` is stopped with `SYSTEM CAS GC STOP`. `STOP` pauses only the background scheduler. Avoid manual runs while `GC` is held for an investigation.
-- It never takes a `GC` lease that another server holds. It renews its own lease and takes a free one.
+- It never takes a `GC` lease that another server holds.
 - It creates an absent `gc/state` only on a pool with no `GC` history (`gc/gen/` empty) and only if this server's scheduler has not seen one before; otherwise it fails with `CORRUPTED_DATA`. Avoid manual runs after `gc/state` was lost: use [`GC REBUILD`](#sql-gc-rebuild).
 - On a large backlog a round can take over 30 minutes. If the client's `receive_timeout` (300 s by default) expires first, the client disconnects, but the round goes on and may delete. Raise `receive_timeout`.
 - To see a deletion backlog drain, wait for an `Ok` round after which `blobs_condemned` in `system.cas_gc` is `0`.
@@ -283,7 +283,7 @@ SYSTEM CAS GC START [ON CLUSTER cluster_name] cas
 `START`:
 
 - Does not take back `GC` leadership. The next round competes for the lease as usual.
-- Refuses a read-only disk, a disk with `GC` disabled, and a disk that is not `Live`.
+- Refuses a read-only disk, a disk with `GC` disabled, and a disk whose mount lease is lost.
 
 How to confirm: while a stopped round ends, `system.cas_gc` shows `state = 'Running'` and `gc_stopped_since` `NULL`, and `is_leader` can read `0` or `1`. After it, `state = 'Stopped'`.
 
@@ -326,11 +326,11 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 - A second command joins the queued request. The `FORCE` flags are combined: the answer shows the result in `is_forced`. The server log line of the command says when it joined.
 - A queued request is one attempt. `SYSTEM CAS GC STOP`, `SYSTEM CAS FORGET`, a pool that turned terminal, a shutdown, or a scheduler that failed to start drop it, with one warning in the server log. A request taken and then refused is logged when the round ends. Only a crash of the process loses it without a line. Run the command again.
 - A rebuild has no time limit. `SYSTEM CAS GC STOP` stops it.
-- A rebuild stopped before its commit leaves `gc/state` as it was. Once the commit was sent, the new baseline may be in use although the round reports `Cancelled`.
+- A rebuild stopped before its commit leaves the old baseline in use. Once the commit was sent, the new baseline may be in use although the round reports `Cancelled`.
 
 ### What it changes {#rebuild-effect}
 
-- It deletes no blob and no manifest, and condemns nothing. Like every round, it erases the catalog rows of finished table removals.
+- It deletes no blob and no manifest, and condemns nothing. If `gc/state` is readable, it also erases the catalog rows of finished table removals, like every round.
 - It drops every condemned row. Pending deletions of the pool start over. Deletion intents stay.
 - It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`.
 - Parts removed after a table's last regular round can stay as `manifests_unreferenced` and `blobs_unaccounted` for tables it counts at the end of their ref log. The server log names each such table: ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the reason.
@@ -414,7 +414,7 @@ SYSTEM CAS DROP POOL MEMBER '<server_id>' FROM DISK 'cas'
 - **The member:** must be `Terminated` or `Fenced` in `system.cas_pool_members`. A hard-killed member shows `Live` or `Expired` until the `GC` leader fences it. A member whose mount lease object (`mount`) is absent, while its `owner` and `epoch` exist, is also claimed.
 - **Before you run it:** do [the checks](/antalya/cas/operations/servers#remove-checks). Removing `a` also removes a member `a/b`.
 - **Space:** it removes references only. `GC` deletes the blobs in later rounds.
-- **Returns:** one [row](#output-drop-pool-member). Per-object failures are warnings in the row, not exceptions.
+- **Returns:** one [row](#output-drop-pool-member), with some failures as `warnings`. An exception can stop the run after part of the work: then there is no row.
 - **Repeat:** a rerun finishes tables already `Removing`. Rerun only under the rules on [add and remove servers](/antalya/cas/operations/servers#rerun-rule).
 
 Refusals:

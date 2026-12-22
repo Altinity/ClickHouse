@@ -32,6 +32,8 @@ Code 210 `NETWORK_ERROR` unless stated. The refusal is a state, not damage: the 
 
 **If the message also holds a phrase of [commit outcome](#commit-outcome)** (`is durable but was not acknowledged`, `outcome is unknown`, `this write was not attempted`), that phrase decides, and the rows below do not apply.
 
+The advice about rows is for a plain `MergeTree` table. `ReplicatedMergeTree`: [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
+
 | Message contains | Meaning | Fix |
 |---|---|---|
 | `refused until the mount lease renewal is confirmed` | The lease has too little time left, so reads and writes of the disk are refused. Refused before a request was sent, unless the message also has a commit phrase | A failed `INSERT`: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). [Writes paused](/antalya/cas/operations/health#writes-paused) |
@@ -47,7 +49,11 @@ Code 210 `NETWORK_ERROR` unless stated. The refusal is a state, not damage: the 
 
 ## Commit outcome {#commit-outcome}
 
-These messages say whether the rows of a failed write can still appear. The full table, its order and the reconcile steps are on [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree); the first phrase of that table that the message contains decides. The verdict words below are the same. The code, usually 210 `NETWORK_ERROR`, does not tell the cases apart. `ReplicatedMergeTree`: [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
+These messages say whether the rows of a failed write can still appear. The code, usually 210 `NETWORK_ERROR`, does not tell the cases apart.
+
+**`ReplicatedMergeTree`: the verdicts below do not apply.** See [the replicated case](/antalya/cas/operations/health#failed-insert-replicated).
+
+Plain `MergeTree`: the full table, its order and the reconcile steps are on [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree). The first phrase of that table that the message contains decides. The verdict words below are the same.
 
 | Message contains | Code | Verdict |
 |---|---|---|
@@ -64,9 +70,9 @@ These messages say whether the rows of a failed write can still appear. The full
 | `nothing was named` | `NETWORK_ERROR` | A part manifest upload failed. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `is UNCERTAIN: ... attempt(s) sent` | `NETWORK_ERROR` | A part manifest upload gave up. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | A manifest upload was refused. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
-| `remained ambiguous after 8 attempts` | `NETWORK_ERROR` | A blob upload failed 8 times. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
+| `remained ambiguous after` | `NETWORK_ERROR` | A blob upload used all its attempts. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `impossible foreign interference` | `CORRUPTED_DATA` | Another writer's object at this table's key. The server remounts. [Wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
-| `did not converge after 100 decisions` | `NETWORK_ERROR` | A conditional write lost 100 races with other writers: about 67 to 84 s of pauses, see [slow writes](/antalya/cas/operations/troubleshooting#slow-writes) |
+| `did not converge after ... decisions` | `NETWORK_ERROR` | A conditional write lost too many races with other writers: see [slow writes](/antalya/cas/operations/troubleshooting#slow-writes) |
 | `did not converge after ... walks` | `NETWORK_ERROR` | Recovery of a table's ref log kept restarting. The next touch retries |
 | `the operation is no longer admitted` | `NETWORK_ERROR` | Unless the message also has a phrase above: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 
@@ -86,12 +92,14 @@ These messages say whether the rows of a failed write can still appear. The full
 
 The server does not start, or `system.cas_disks.state` is `IdentityLost`. Procedures are on [add and remove servers](/antalya/cas/operations/servers).
 
+**Before you use a new `cas_server_root_id`:** the server then starts empty and does not see the cold parts of the old id. Do the checks in [start under a new server id](/antalya/cas/operations/servers#new-id) first.
+
 | Message contains | Code | Meaning | Fix |
 |---|---|---|---|
 | `CAS server-root '...' is owned by a different server` | `CORRUPTED_DATA` | The server id belongs to another `uuid`: the `uuid` file was regenerated, or two servers share the id | Restore the `uuid` file, or use a new `cas_server_root_id`. [Two servers: mistakes](/antalya/cas/two-servers#mistakes) |
 | `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | The id has data but no owner record. Restoring the `uuid` file does not help | Use a new `cas_server_root_id` |
 | `contains '/'` | `BAD_ARGUMENTS` | The server id has a `/`. Such ids are refused | Use an id without `/`. [Add and remove servers](/antalya/cas/operations/servers#id-with-slash) |
-| `identity lost — the pool sentinels are absent, or the owner moved to another life; access fails loud` | `INVALID_STATE` | Every statement on the disk fails; `system.cas_disks.state` is `IdentityLost`. The log line `entered IdentityLost` gives the cause (next two rows) | Restart the server, or `SYSTEM CAS FORGET`. Decide first if an empty rejoin is wanted |
+| `identity lost — the pool sentinels are absent, or the owner moved to another life; access fails loud` | `INVALID_STATE` | Every statement on the disk fails; `system.cas_disks.state` is `IdentityLost`. The log line `entered IdentityLost` gives the cause (next two rows) | Decide first if an empty rejoin is wanted. Then restart the server, or run `SYSTEM CAS FORGET` |
 | `was decommissioned while this process was fenced` | log line `entered IdentityLost` | `SYSTEM CAS DROP POOL MEMBER` removed this id while the process was paused or cut off. It writes nothing more. A restart rejoins the id only if the removal finished and left no old data | Stop the server. [Add and remove servers](/antalya/cas/operations/servers) |
 | `the owner moved from life ... to life ...` | log line `entered IdentityLost` | A rejoin or a rolled back removal changed the owner while this process was fenced | Restart the server |
 | `data root replaced by a foreign pool (pool_id mismatch)` | `INVALID_STATE` | The pool prefix now holds another pool | Check `endpoint`: [different `pool_id`](/antalya/cas/operations/troubleshooting#pool-id-differs). A restart registers the name again |
@@ -130,19 +138,19 @@ The server or the disk stops at start with one of these. Each fix is next to the
 | `Unknown setting '...'` | `UNKNOWN_SETTING` | A misspelt key, or a key this release does not have |
 | `cas_gc_interval_sec, cas_gc_shards and cas_gc_io_concurrency must be >= 1` | `BAD_ARGUMENTS` | A zero in one of the three |
 | `cas_gc_snapshot_generations_to_keep = 0 (keep every generation) is no longer accepted` | `BAD_ARGUMENTS` | Set a large number. `1` loads as `2` with a warning |
-| `gc_bulk_delete_chunk_keys must be between 1 and 1000`, the same for `gc_blob_delete_initial_chunk_keys`; `gc_blob_delete_max_keys_in_flight must be at least 1`; `cas_intent_sweep_list_budget_keys must be between 1 and ...` | `BAD_ARGUMENTS` | A value outside its range |
+| `gc_bulk_delete_chunk_keys must be between`, the same for `gc_blob_delete_initial_chunk_keys`; `gc_blob_delete_max_keys_in_flight must be at least 1`; `cas_intent_sweep_list_budget_keys must be between` | `BAD_ARGUMENTS` | A value outside its range |
 | `cas_attempt_timeout_ms must be >= 1`, `cas_mount_lease_ttl_ms must be >= 1`, `cas_mount_renew_period_ms must be >= 1` | `BAD_ARGUMENTS` | A zero |
 | `cas_blob_upload_pool_size must not be 0` | `BAD_ARGUMENTS` | A zero |
-| `cas_mount_lease_ttl_ms=... exceeds the maximum of 600000 ms; using 600000 ms` | warning | The lease is cut to 10 minutes |
+| `cas_mount_lease_ttl_ms=... exceeds the maximum of` | warning | The lease is cut to 10 minutes |
 | `CAS request budget rejected: request_window_ms (...) must be larger than ...` | `BAD_ARGUMENTS` | Raise `cas_request_window_ms` above twice the attempt envelope (once for a read-only disk), or lower `cas_attempt_timeout_ms` or the disk `connect_timeout_ms` |
 | `CAS request budget rejected: the attempt envelope ... plus lease_safety_margin_ms ... must be strictly less than the mount lease TTL` | `BAD_ARGUMENTS` | A writable disk refuses to open. Lower the timeouts or raise the lease |
 | `CAS mount renewal cadence rejected: mount_renew_period_ms ...` | `BAD_ARGUMENTS` | Lower the renewal period or the timeouts, or raise the lease |
 | `CAS request budget rejected: attempt_timeout_ms must be at least 1` | `BAD_ARGUMENTS` | A zero attempt timeout |
-| `server_root_id '...' is too long (N > 255 bytes)`, `uses a relative segment ('.' or '..')`, `uses the reserved segment '_files'` or `'_manifests'`, `server_root_id must be non-empty` | `BAD_ARGUMENTS` | An invalid server id. A `/` is in [identity](#identity-and-members) |
+| `server_root_id '...' is too long`, `uses a relative segment ('.' or '..')`, `uses the reserved segment '_files'` or `'_manifests'`, `server_root_id must be non-empty` | `BAD_ARGUMENTS` | An invalid server id: 1 to 255 bytes. A `/` is in [identity](#identity-and-members) |
 | `CAS pool blob_hash mismatch: pool has ...; config requests ...` | `BAD_ARGUMENTS` | The pool has not admitted the configured hash. Set `cas_blob_hash` to a hash the pool has (the names in `pool has {...}`). Set `cas_blob_hash_allow_new` only to add a second hash on purpose; the pool then keeps both for good: [one-way](/antalya/cas/configuration#settings-identity) |
 | `unknown cas_blob_hash config value` | `BAD_ARGUMENTS` | Use `cityhash128`, `xxh3-128` or `sha256` |
 | `cas_staging_backend=s3 requires native-only same-store copy` | `NOT_IMPLEMENTED` | The store has no native same-store copy. Use `local` staging |
-| `pool prefix of N bytes leaves no room for blob intent keys; the limit is 668` | `BAD_ARGUMENTS` | Shorten the pool prefix |
+| `pool prefix of N bytes leaves no room for blob intent keys` | `BAD_ARGUMENTS` | Shorten the pool prefix. The message gives the limit |
 
 ## Replication {#replication}
 

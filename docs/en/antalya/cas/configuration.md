@@ -75,7 +75,7 @@ Every setting of the `CAS` layers is in exactly one group. This page is the only
 
 | Group | Settings |
 |---|---|
-| **Decide at deployment.** Set before the first production insert. `endpoint`, `cas_server_root_id`, `cas_blob_hash` and `cas_gc_shards` cannot change later; the others can. [Plan a deployment](/antalya/cas/deployment#decide) gives the recommendation | `endpoint`, `cas_server_root_id`, `cas_blob_hash`, `cas_gc_shards`, `cas_scratch_path`, `http_keep_alive_timeout`, `http_keep_alive_max_requests`, `path` and `max_size` of an optional `type=cache` disk; table settings `min_bytes_for_wide_part` and `execute_merges_on_single_replica_time_threshold` |
+| **Decide at deployment.** Set before the first production insert. `endpoint`, `cas_server_root_id` and `cas_gc_shards` cannot change later; the others can. A changed `cas_blob_hash` applies to new blobs only. [Plan a deployment](/antalya/cas/deployment#decide) gives the recommendation | `endpoint`, `cas_server_root_id`, `cas_blob_hash`, `cas_gc_shards`, `cas_scratch_path`, `http_keep_alive_timeout`, `http_keep_alive_max_requests`, `path` and `max_size` of an optional `type=cache` disk; table settings `min_bytes_for_wide_part` and `execute_merges_on_single_replica_time_threshold` |
 | **Change only for a stated reason.** The default fits the supported layout. The last column of the row names the reason | `cas_mount_lease_ttl_ms`, `cas_mount_renew_period_ms`, `cas_lease_safety_margin_ms`, `cas_attempt_timeout_ms`, `cas_request_window_ms`, `connect_timeout_ms`; `cas_staging_backend`; the four cache sizes; `cas_gc_interval_sec`, `cas_gc_snapshot_generations_to_keep`, `cas_gc_io_concurrency`, `cas_gc_blob_delete_initial_chunk_keys`, `cas_gc_blob_delete_max_keys_in_flight`; `cas_blob_hash_allow_new`, `cas_allow_packed_parts`; `gcs_max_conditional_put_bytes`, `search_orphaned_parts_disks`, the write bandwidth limits; server settings `cas_blob_upload_pool_size` and `cas_log_max_manifest_entries` |
 | **Keep the default in production.** | `cas_gc_enabled` (never `false`), `cas_unsafe_remount_no_delay`, `skip_access_check`, `cas_gc_bulk_delete_chunk_keys` and the twelve settings under [limits and budgets](#advanced-gc-pacing-settings), except three budgets for the first rounds [after an upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) |
 
@@ -169,7 +169,7 @@ These settings cap the work of one `GC` round. Keep the defaults, except as [the
 
 ### Choosing the hash {#choosing-blob-hash}
 
-`cas_blob_hash` is fixed when the pool is created. The blob key shows it: `blobs/ch128/...` for `cityhash128`, `blobs/xxh3/...`, `blobs/sha256/...`.
+The first server sets the hash of the pool with `cas_blob_hash`. The pool can admit another hash later, and then keeps both for good. The blob key shows the hash: `blobs/ch128/...` for `cityhash128`, `blobs/xxh3/...`, `blobs/sha256/...`.
 
 | `cas_blob_hash` | Digest | Choose it when |
 |---|---|---|
@@ -178,7 +178,7 @@ These settings cap the work of one `GC` round. Keep the defaults, except as [the
 
 - A server that asks for a hash the pool has not admitted does not start: `CAS pool blob_hash mismatch: pool has {ch128}; config requests sha256` (`BAD_ARGUMENTS`). Set `cas_blob_hash` to a hash in `pool has {...}`. Set [`cas_blob_hash_allow_new`](#settings-identity) only to add the second hash on purpose.
 - An unknown value stops the start: `unknown cas_blob_hash config value 'md5'`.
-- A pool accepts any hash it already holds. Switching `cas_blob_hash` does not rewrite existing blobs.
+- Switching `cas_blob_hash` does not rewrite existing blobs.
 - Equal files under two hashes are two blobs.
 - With a hash other than `sha256`, a user can craft a file that shares a blob with another file. One of the two then reads the wrong bytes.
 

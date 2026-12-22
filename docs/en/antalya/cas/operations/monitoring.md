@@ -126,7 +126,7 @@ A short list for a first pass. The full list of CAS events and metrics is in [An
 | `CASGCIsStopped` (async) | `0` | `GC` is stopped on this server |
 | `CASGCLastSuccessAgeSeconds` (async) | small on the leader | Absent until the server's first round as leader. Only the leader keeps it small |
 | `CASGCRoundRunningSeconds` (async) | below your longest round | A growing value is a round stuck in a request or a phase |
-| `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate means no progress: read `last_error` in `system.cas_gc` |
+| `CASGCRoundsFailed` | `0`, or rare | A round ended `Failed`. A steady rate needs action: read `last_error` in `system.cas_gc`. If `statistics_generation` does not grow either, `GC` makes no progress |
 | `CASGCRoundsCancelled` | follows `SYSTEM CAS GC STOP` and shutdown | A rate without these is a finding |
 | `CASRequestReissue` | follows store trouble and write contention | The request engine retried a request. A retry that succeeds raises only this |
 | `CASRequestGaveUp` | `0` | A write ended without a proven outcome, or was refused before any request was sent. It also counts background work, so it can be far above the number of failed statements. It does not count the deletes of `GC`: for them read `CASGCRoundsFailed`. First check: the failed statements, [failed insert](/antalya/cas/operations/health#failed-insert) |
@@ -170,7 +170,7 @@ What it does not count: reads of part data, staging uploads, capability checks a
 
 `S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer that a CAS request declares as expected (a missing key, a failed own condition). A missing bucket normally counts; a `HEAD` that expects a missing key excludes every `404`, because its answer has no body that tells a missing bucket from a missing key. The exact list is on [Antalya events](/antalya/metrics-and-events#cas-requests-total).
 
-**The first burst.** A cell appears at its first count, so a pool with no error has no `error` cell, and the first burst creates it at its final value. `rate` and `increase` miss it. Three rules count a missing cell as `0` to catch it: see the section "First burst" of `utils/cas-monitoring/README.md`.
+**The first burst.** A cell appears at its first count, so a pool with no error has no `error` cell, and the first burst creates it at its final value. `rate` and `increase` miss it. Some rules count a missing cell as `0` to catch it: see the section "First burst" of `utils/cas-monitoring/README.md`.
 
 To find the cause, read `system.errors` (codes such as `S3_ERROR` or `NETWORK_ERROR`) and the `error` column of `system.blob_storage_log`. Neither says which CAS call failed: the labels do. Some rows of `system.errors` are normal on a healthy pool: [messages that look like errors but are normal](/antalya/cas/operations/troubleshooting#normal-noise). A `Delete` row of `system.blob_storage_log` for a CAS blob has `data_size = 18446744073709551615` (size not known): do not sum it.
 
@@ -219,8 +219,8 @@ With `alertstate="pending"` the same query also shows conditions that did not la
 Scope and timing:
 
 - **Scrape and evaluate every 15 s.** The rule groups set `interval: 15s`, which overrides the global `evaluation_interval`. With a 60 s scrape an `increase(...[1m])` window holds one sample, so `CasConnectFailures` cannot fire. With a slower scrape one failed sample can fire `CasWritesPaused` and `CasServerDown`.
-- **One pool per Prometheus, or add a label.** Metric names do not name the pool. If several pools share one Prometheus, add a label that selects one pool (for example `job="cas-pool-a"`) to every selector of the built-in file. Without it, one healthy pool can mask a stalled pool.
-- **Several CAS disks:** copy and rename only the rules whose metric name ends in the disk name. Rules on profile events, on `cas_requests_total` or on `up` are per server: keep one copy.
+- **Scope the pool rules to one pool.** Metric names do not name the pool, so one healthy pool can hide a stalled one. If several pools share one Prometheus, load one copy of these rules per pool. Built-in file: add a label that selects the pool, for example `job="cas-pool-a"`, to every selector. Operator file: `namespace` and `chi` name an installation, not a pool. With one pool per shard, add a `hostname` matcher for the servers of the pool.
+- **Several CAS disks:** copy and rename only the rules whose metric name ends in the disk name, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Other rules on profile events, on `cas_requests_total` or on `up` are per server: keep one copy.
 - **Thresholds assume** `cas_gc_interval_sec` 60 and `cas_mount_lease_ttl_ms` 40000.
 - **Silent when scrapes are lost.** Rules that describe the servers that report stay silent if every scrape is lost. Alert on `up` first: `CasServerDown` does it.
 - In `/api/v1/alerts`, `activeAt` is when the condition began. The alert fires `for` later.
@@ -303,7 +303,7 @@ Notes:
 
 ### Pool statistics {#pool-statistics-alerts}
 
-All seven rules have severity `ticket`. The thresholds of the garbage and backlog rules are starting values: tune them. None fires on the age of the statistics alone, because a quiet pool publishes no new ones. First look, on each server:
+These rules have severity `ticket`. The thresholds of the garbage and backlog rules are starting values: tune them. None fires on the age of the statistics alone, because a quiet pool publishes no new ones. First look, on each server:
 
 ```sql
 SELECT disk_name, is_leader, statistics_generation, statistics_time, blobs_referenced, manifests_owned,
@@ -402,9 +402,9 @@ When the group is known again, it logs `CAS GC: the blob sums of the pool are kn
 | `step_failed` | Either | A statistics step threw. The earlier WARNING `CAS GC pool statistics: ... failed, the statistics of this fold are unknown` has the exception |
 | `arithmetic` | Either | A figure overflowed, fell below `0` or broke an invariant (referenced blobs above references, or distinct payload bytes above reference payload bytes). Both figures of the pair are `NULL` |
 
-**Before a planned rebuild, let regular rounds run until `CASPoolBlobsCondemnedOldestAgeRounds` has no value.** A rebuild drops the rows of condemned candidates, and their bodies stay in the bucket as garbage ([what a rebuild does](#pool-statistics-rebuild)).
+**Before a planned rebuild, let regular rounds run until, on the leader, `blobs_condemned_oldest_age_rounds` is `NULL` and `blobs_condemned` is a number.** If both are `NULL`, the server has no statistics: wait. A rebuild drops the rows of condemned candidates, and their bodies stay in the bucket as garbage ([what a rebuild does](#pool-statistics-rebuild)).
 
-**What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It makes all eight sums known again, except for `seal_over_cap`, where the new seal has the same size and drops them again. A sum stays unknown across later folds until a rebuild.
+**What to do:** run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It recounts all eight sums. Then check that they are not `NULL`: with `seal_over_cap` the new seal drops them again, and a failed statistics step leaves them unknown. A sum stays unknown across later folds until a rebuild.
 
 #### What a rebuild does {#pool-statistics-rebuild}
 

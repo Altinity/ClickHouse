@@ -1422,23 +1422,6 @@ unreclaimed. The budgets are disk settings; their types, defaults and ranges are
 - One round does not clear a backlog even so: a blob that gets its intent in a round loses its body in a later
   round, and the sweep and prune caps stay finite.
 
-| Setting | Default | Phase | What it bounds; what happens at the cap |
-|---|---:|---|---|
-| `cas_gc_round_intent_create_budget` | 0 | 10 | Intent creates per round over every shard. A blob over the cap stays a `candidate`; resume order in [condemnation and deletion](#condemn-delete) |
-| `cas_gc_round_redelete_budget` | 0 | 10, 12 | Untouched `pending` rows whose body `HEAD` is sent per round, which bounds body deletes; resume order in [condemnation and deletion](#condemn-delete) |
-| `cas_intent_sweep_list_budget_keys` | 999 | 9 | Keys of `blob-intents/` listed per round; `1` to `999`, one `LIST` response |
-| `cas_gc_round_outcome_entry_budget` | 0 | 12 | Outcome-log entries per round. Overflow drops only audit rows |
-| `cas_gc_round_prefix_wholesale_budget` | 20000 | 13 | Listed objects the retention prune may process per round, gone ones included. The prune resumes next round |
-| `cas_gc_round_handoff_prefix_wholesale_budget` | 0 | 14 | Listed objects the hand-off reclaim may process per round, reserved apart from the prune's budget. At the cap the rest of the prefix is never revisited: leave it at `0` |
-| `cas_gc_round_ref_cleanup_budget` | 0 | 18 | Covered `_log` / `_snap` deletes per round. The rest is planned again next round |
-| `cas_orphan_manifest_sweep_interval_sec` | 3600 | 4 | Wait after a completed traversal; see [the sweep schedule](#orphan-sweep-schedule). `0` removes the wait |
-| `cas_manifest_sweep_list_budget_keys` | 1000 | 10 | Keys the orphan-manifest sweep lists per page; `0` pauses the sweep and keeps its cursor |
-| `cas_manifest_sweep_delete_budget_keys` | 100 | 10, 16 | Candidates per sweep page; `0` lists without nominating |
-| `cas_gc_round_sweep_namespace_budget` | 20 | 10 | Namespaces whose protection view the sweep builds per page |
-| `cas_gc_round_sweep_recovery_op_budget` | 5000 | 10 | Committed-tail ref-log reads the sweep's recovery walk may spend per round |
-| `cas_gc_bulk_delete_chunk_keys` | 1000 | 12, 15, 17, 18 | Keys per conditional blob-delete request (upper limit of the [adaptive size](#gc-blob-delete-request-size)) and per ordinary batch of write-once keys: intents, manifests, ref logs and snapshots. `1` to `1000`, capped by the backend limit of the operation |
-| `cas_gc_io_concurrency` | 48 | 8, 10, 12, 17 | Threads of the GC I/O pool of one disk; see below |
-
 **What runs on the GC I/O pool** (`cas_gc_io_concurrency`): the fold's read-ahead of checkpoints, ref logs,
 manifests and the `HEAD`s of untouched `pending` rows at zero and of spared rows (phases 8 and 10); the `HEAD` and
 intent create of each blob that reached zero and has no row, and the create of each row whose decision is a create

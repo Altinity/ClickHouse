@@ -22,7 +22,7 @@ You move `MergeTree` data between a plain disk and a `CAS` disk with a storage p
 
 ## Add a CAS disk next to an existing disk {#add-disk}
 
-Put both disks in one storage policy, as two volumes. The recommended shape layers a `type=cache` disk over the `CAS` disk, and the volume names the **cache** disk. Bucket and credentials: [bucket requirements](/antalya/cas/bucket-requirements). Disk settings: [settings reference](/antalya/cas/configuration#disk-config).
+Put both disks in one storage policy, as two volumes. The example puts a `type=cache` disk over the `CAS` disk, and the volume names the **cache** disk. When to use a cache: [caches](/antalya/cas/deployment#caches). Bucket and credentials: [bucket requirements](/antalya/cas/bucket-requirements). Disk settings: [settings reference](/antalya/cas/configuration#disk-config).
 
 ```xml
 <clickhouse>
@@ -66,7 +66,7 @@ Put both disks in one storage policy, as two volumes. The recommended shape laye
 Then:
 
 1. **Restart the server.** Check that `system.disks` lists the new disk.
-2. Keep `move_factor` at `0`. For a policy with several volumes the default is `0.1`: when a disk in a non-last volume has under 10 % free space, `MergeTree` moves parts to the next volume in the background. `0` keeps every move under your control.
+2. Keep `move_factor` at `0`. For a policy with several volumes the default is `0.1`: when a disk in a non-last volume has under 10 % free space, `MergeTree` moves parts to the next volume in the background. `0` stops only these free-space moves. TTL moves still run.
 3. Check the move TTLs of the table before you widen its policy: `SHOW CREATE TABLE events`.
 
 ## Put an existing table on the policy {#widen-policy}
@@ -143,12 +143,12 @@ A move is **per replica**.
 - `MOVE PARTITION` acts on the replica where you run it.
 - A move TTL acts on each replica for its own parts.
 - A replica you skip keeps the part where it was. Run the statement on each replica, one after the other, and wait on each until `system.parts` shows the part on the new disk.
-- Replicas on one pool share blobs: a blob already in the pool is not uploaded again ([`CASBlobsReused`](/antalya/metrics-and-events#cas-objects)).
+- Replicas on one pool share blobs: a blob already in the pool is normally not uploaded again ([`CASBlobsReused`](/antalya/metrics-and-events#cas-objects)).
 - A replica that fetches a part chooses the disk from its own policy and free space. Check `system.parts` on each replica.
 
 ## What a move costs {#cost}
 
-A move with `CAS` on either side reads every byte of the part from the source and writes it to the target through the server. The store does no copy of its own. Blobs that the pool already holds are not uploaded again, but the source part is still read. Request counts: [plain against CAS](/antalya/cas/operations/capacity#plain-vs-cas); bytes: [measured traffic](/antalya/cas/operations/capacity#measured).
+A move with `CAS` on either side reads every byte of the part from the source and writes it to the target through the server. The store does no copy of its own. Blobs that the pool already holds are normally not uploaded again, but the source part is still read. Request counts: [plain against CAS](/antalya/cas/operations/capacity#plain-vs-cas); bytes: [measured traffic](/antalya/cas/operations/capacity#measured).
 
 ## Move data back off CAS {#rollback}
 

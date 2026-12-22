@@ -50,7 +50,7 @@ Have all of this ready while the 26.6 servers still run:
 - **The copy bucket.** A second bucket in the same store that meets the [bucket requirements](/antalya/cas/bucket-requirements). One host has the `aws` CLI with a credential for both buckets.
 - **Disk space for the archives** of step 4 on every host: `sudo du -sh /etc/clickhouse-server /var/lib/clickhouse LOCAL_DISK_PATH`. The hot tier can make the archive the longest part of the downtime.
 - **Packages.** This release, and 26.6.8.20004 for a rollback, on every host.
-- **`--grace-seconds`.** Read the `GC` interval (default `60`): `sudo grep -rn gc_interval_sec /etc/clickhouse-server/`. Above `240`, step 7 needs `--grace-seconds N`: `N` replaces the default wait, so make it at least half the interval and at least `cas_request_window_ms` / 1000 of every server.
+- **`--grace-seconds`.** Read the `GC` interval on every server (default `60`): `sudo grep -rn gc_interval_sec /etc/clickhouse-server/`. If the largest is above `240`, step 7 needs `--grace-seconds N` with `N` = half of it.
 - **Configuration keys.** Check the keys of the [step 5 tables](#config-keys) now: `sudo grep -rn -E 'cas_gc_snapshot_generations_to_keep|cas_gc_meta_pool_size|cas_gc_round_graduation_budget|cas_attempt_timeout_ms|connect_timeout_ms|cas_server_root_id' /etc/clickhouse-server/`
 - **A read-only configuration file** for `cas-gc-rebuild`, for [that refusal](#gc-state-refused): [how to write it](/antalya/cas/reference/tools#before-you-run).
 - **Rollback access.** The credential of every server must read and write `COPY_BUCKET`.
@@ -129,13 +129,14 @@ The [rollback](#rollback) restores this copy. A copy of a running pool is not co
 
 ```bash
 # Replace BUCKET, POOL_PREFIX and COPY_BUCKET. For a store other than AWS S3, add --endpoint-url URL to each command.
-aws s3 sync s3://BUCKET/POOL_PREFIX/ s3://COPY_BUCKET/POOL_PREFIX/; echo "sync exit code $?"
-aws s3 ls s3://BUCKET/POOL_PREFIX/ --recursive | awk '{print $4, $3}' | sort > pool-objects.txt
-aws s3 ls s3://COPY_BUCKET/POOL_PREFIX/ --recursive | awk '{print $4, $3}' | sort > copy-objects.txt
-diff pool-objects.txt copy-objects.txt && echo "copy matches"
+aws s3 sync s3://BUCKET/POOL_PREFIX/ s3://COPY_BUCKET/POOL_PREFIX/ &&
+aws s3 ls s3://BUCKET/POOL_PREFIX/ --recursive > pool-list.txt &&
+aws s3 ls s3://COPY_BUCKET/POOL_PREFIX/ --recursive > copy-list.txt &&
+diff <(awk '{$1=$2=""; print}' pool-list.txt | sort) <(awk '{$1=$2=""; print}' copy-list.txt | sort) &&
+echo "copy matches"
 ```
 
-The sync exit code must be `0`, and the last line must be `copy matches`: every key with the same size. If not, run `aws s3 sync` again. If they still differ, stop here.
+The last line must be `copy matches`: the sync and both listings succeeded, and every key has the same size. If it is missing, run the commands again. If it is still missing, stop here.
 
 **One archive per host**, on every host: the configuration (step 5 changes it), the data directory and the local disks of the storage policy.
 
@@ -208,7 +209,7 @@ If the line says more than `0 mount slot(s) not terminal`, read the `M2 (dry run
 ### Step 7: convert {#convert}
 
 Options, from your [preparation](#prepare):
-- **The 26.6 `GC` interval is above 240 s:** add `--grace-seconds N`. For an interval of 600: `--query 'cas-migrate-pool --grace-seconds 300'`. `M2` then waits `N` × 1000 ms instead of the default, so `N` must also be at least `cas_request_window_ms` / 1000.
+- **The largest 26.6 `GC` interval is above 240 s:** add `--grace-seconds N`, half of that interval. For 600: `--query 'cas-migrate-pool --grace-seconds 300'`. `N` replaces the default wait of 120 s: never use a smaller number.
 - **Otherwise:** no options.
 - **Never `--trust-clean-markers`:** it is not safe on a pool where a 26.6 `GC` ran.
 
@@ -246,11 +247,13 @@ After the line `M8: the pool is migrated: servers of this build may start now`, 
 sudo systemctl enable --now clickhouse-server
 ```
 
-Servers may run while `M9` removes the old markers. Keep client traffic stopped until the [checks](#checks) pass.
+Servers may run while `M9` removes the old markers. On local object storage, wait until the tool has exited. Keep client traffic stopped until the [checks](#checks) pass.
 
 ## If the tool refuses {#refusals}
 
 A refusal exits non-zero and prints no summary line.
+
+**Keep every server stopped and read `min_reader_generation` first ([command](#who-needs-it)).** Only at `1` can you go back to 26.6. At `3` or `4` ignore every advice below to go back or to use 26.6: see [if the conversion stops](#interrupted).
 
 | Message contains | Action |
 |---|---|
@@ -267,7 +270,7 @@ A refusal exits non-zero and prints no summary line.
 
 ### The `GC` state cannot be converted {#gc-state-refused}
 
-26.6 can still open the pool. The step 4 copy has the same `GC` state and does not help. What to do depends on the message.
+**This section is for `min_reader_generation` = `1` only.** At `3` no release opens the pool: keep every server stopped and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). The step 4 copy has the same `GC` state and does not help.
 
 If it says `Recover gc/state with the build that last ran GC on this pool`:
 
@@ -297,9 +300,9 @@ Keep every server stopped. Read `min_reader_generation` in `_pool_meta` ([comman
 |---|---|---|---|
 | `1` | Opens the pool | Refuses | Run the tool again, or [go back to 26.6](#back-before-m6) |
 | `3` | Refuses | Refuses | Run the tool again |
-| `4` | Refuses | Starts | Start the servers (step 8). Run the tool again to remove the markers left |
+| `4` | Refuses | Starts | The tool printed `M8: the pool is migrated`: start the servers (step 8). It did not: first check on every host that no 26.6 process uses the pool ([step 3](#stop)), then start them. The last check for a running server did not finish, and a rerun does not repeat it. A rerun only removes the markers left |
 
-Run the same command with the same options. Every step can be repeated.
+To run the tool again, use the same command with the same options.
 
 ## After the upgrade {#after}
 

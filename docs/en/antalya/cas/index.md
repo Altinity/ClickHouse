@@ -70,7 +70,21 @@ To use a pool that a release 26.6 server wrote, follow [upgrade from 26.6](/anta
 
 ## Map of the pages {#map}
 
-The table lists every page.
+The tables list every page.
+
+**Something is wrong**
+
+| What happened | Read |
+|---|---|
+| An alert fired | [Alert rules](/antalya/cas/operations/monitoring#alert-rules): meaning and first action of each rule |
+| Writes stopped or fail on one server | [Writes are paused](/antalya/cas/operations/health#writes-paused) |
+| An `INSERT` failed with a CAS message: was the data written? | [Failed insert](/antalya/cas/operations/health#failed-insert) |
+| The bucket grows while the tables stay the same size | [Bucket grows](/antalya/cas/operations/troubleshooting#bucket-grows) |
+| Fix a problem from its symptom or message | [Troubleshooting](/antalya/cas/operations/troubleshooting) |
+| Look up an error message: code, meaning, fix | [CAS error messages](/antalya/cas/reference/errors) |
+| Investigate a failure with the log tables, and file a bug | [Investigation](/antalya/cas/operations/debugging) |
+
+**Set up**
 
 | I want to | Read |
 |---|---|
@@ -80,24 +94,25 @@ The table lists every page.
 | Run two servers on one bucket | [Two servers, one bucket](/antalya/cas/two-servers) |
 | Run one server with a `CAS` cold tier on S3 | [One server only](/antalya/cas/two-servers#one-server) |
 | Choose a layout, pools, server ids, caches and the settings to decide before production | [Plan a deployment](/antalya/cas/deployment) |
+| Choose the lease time | [Choosing the lease](/antalya/cas/configuration#lease-choice) |
+| See what is not available | [Status and limits](/antalya/cas/roadmap) |
+
+**Operate and look up**
+
+| I want to | Read |
+|---|---|
 | Check that a running pool is healthy | [Health checks](/antalya/cas/operations/health) |
-| An alert fired | [Alert rules](/antalya/cas/operations/monitoring#alert-rules): meaning and first action of each rule |
-| An `INSERT` failed with a CAS message: was the data written? | [Failed insert](/antalya/cas/operations/health#failed-insert) |
-| The bucket grows while the tables stay the same size | [Bucket grows](/antalya/cas/operations/troubleshooting#bucket-grows) |
 | Build dashboards and alerts | [Monitoring](/antalya/cas/operations/monitoring). Ready-made Grafana dashboards and Prometheus rules: `utils/cas-monitoring/` in a checkout of your version; see its `README.md` |
 | Estimate bucket size and request cost | [Capacity and cost](/antalya/cas/operations/capacity) |
 | Upgrade a 26.6 pool | [Upgrade from 26.6](/antalya/cas/operations/upgrade) |
 | Back up and restore a table | [Backup and restore](/antalya/cas/operations/backup) |
 | Move data onto or off `CAS`, or add a `CAS` disk to a table | [Move data to and from CAS](/antalya/cas/operations/migration) |
 | Add a server or a replica, replace hardware, remove a server | [Add and remove servers](/antalya/cas/operations/servers) |
-| Fix a problem from its symptom or message | [Troubleshooting](/antalya/cas/operations/troubleshooting) |
-| Investigate a failure with the log tables, and file a bug | [Investigation](/antalya/cas/operations/debugging) |
 | Look up a setting: type, default, range | [Settings reference](/antalya/cas/configuration) |
+| Change a setting (needs a restart) | [Set a CAS disk setting](/antalya/cas/configuration#disk-config) |
 | Look up a `SYSTEM CAS` statement: syntax, privilege, output | [`SYSTEM CAS` statements](/antalya/cas/reference/statements) |
 | Look up an offline `clickhouse-disks` command: flags, output, exit codes | [Offline tools](/antalya/cas/reference/tools) |
 | Look up a system table | [`cas_disks`](/operations/system-tables/cas_disks) (disk state), [`cas_pool_members`](/operations/system-tables/cas_pool_members) (servers), [`cas_gc`](/operations/system-tables/cas_gc) (`GC` now), [`cas_gc_log`](/operations/system-tables/cas_gc_log) (`GC` rounds), [`cas_log`](/operations/system-tables/cas_log) (part writes, mounts) |
 | Look up a metric or an event | Which to watch: [key metrics](/antalya/cas/operations/monitoring#key-metrics). All of them: [events](/antalya/metrics-and-events#cas), [metrics](/antalya/metrics-and-events#cas-metrics) |
-| Look up an error message: code, meaning, fix | [CAS error messages](/antalya/cas/reference/errors) |
 | Know which objects are in the bucket | [What is in the bucket](/antalya/cas/bucket-layout) |
-| See what is not available | [Status and limits](/antalya/cas/roadmap) |
 | Read the mechanisms | [Architecture, for developers](/antalya/cas/architecture/) |

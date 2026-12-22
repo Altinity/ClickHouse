@@ -28,10 +28,10 @@ doc_type: 'guide'
 BACKUP TABLE t TO S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
 ```
 
-Check: `status` must be `BACKUP_CREATED`.
+Check with the `id` that `BACKUP` returned: `status` must be `BACKUP_CREATED`.
 
 ```sql
-SELECT name, status, error FROM system.backups ORDER BY start_time DESC LIMIT 1;
+SELECT name, status, error FROM system.backups WHERE id = '<returned id>';
 ```
 
 - **Destination:** `S3`, `Disk`, `File` or an archive. A `CAS` disk is rejected ([limitations](#limitations)).
@@ -79,7 +79,7 @@ RESTORE TABLE t FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'se
 
 - **One part, one commit.** Each part is published as one manifest and one ref, or not at all. A half-restored part never shows in the pool.
 - **The policy comes from the backup.** The restored table has the storage policy of the backed-up definition. Parts land on the volume that policy picks for a new part, usually the first. Move them with `MOVE PARTITION`: [move data](/antalya/cas/operations/migration#move-partition).
-- **Restore onto `CAS` never copies inside `S3`.** Only the `CAS` write path builds the manifest and the blobs. Files are read from the backup and written by the server. Content that the pool already holds is not uploaded again: it hashes to the existing blob.
+- **Restore onto `CAS` never copies inside `S3`.** Only the `CAS` write path builds the manifest and the blobs. Files are read from the backup and written by the server. Content that the pool already holds is normally not uploaded again: it hashes to the existing blob.
 - **A replicated table under a new name** fails when its Keeper path and replica name resolve to those of an existing table. Compare with `zookeeper_path` and `replica_name` of the original in `system.replicas`.
 
 ## Verify a backup {#verify}
@@ -87,6 +87,8 @@ RESTORE TABLE t FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'se
 A backup is good when a restore returns the same data.
 
 **Replicated table:** do this check on a server with its own Keeper, else the restore can fail with `REPLICA_ALREADY_EXISTS` ([restore](#restore)).
+
+**Use a table that does not change during the check.** An insert, a mutation, a TTL delete or a merge that removes rows changes the numbers.
 
 1. Take the check numbers of the table:
 

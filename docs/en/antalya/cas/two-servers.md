@@ -73,8 +73,8 @@ Put three files in `/etc/clickhouse-server/config.d/` on each server. Only `macr
 <clickhouse>
     <zookeeper>
         <node>
-            <host>127.0.0.1</host> <!-- change: your Keeper host -->
-            <port>41101</port> <!-- change: your Keeper port -->
+            <host>KEEPER_HOST</host> <!-- change: your Keeper host -->
+            <port>2181</port> <!-- change: your Keeper port -->
         </node>
     </zookeeper>
 </clickhouse>
@@ -91,9 +91,9 @@ Put three files in `/etc/clickhouse-server/config.d/` on each server. Only `macr
                 <object_storage_type>s3</object_storage_type>
                 <metadata_type>cas</metadata_type>
                 <cas_server_root_id>{replica}</cas_server_root_id> <!-- the server id: unique per server -->
-                <endpoint>http://127.0.0.1:41100/casdocs/cas/{shard}/</endpoint> <!-- change: your bucket -->
-                <access_key_id>casdocs</access_key_id> <!-- change -->
-                <secret_access_key>casdocs-secret</secret_access_key> <!-- change -->
+                <endpoint>https://BUCKET.s3.amazonaws.com/POOL_PREFIX/{shard}/</endpoint> <!-- change: BUCKET and POOL_PREFIX -->
+                <access_key_id>ACCESS_KEY_ID</access_key_id> <!-- change -->
+                <secret_access_key>SECRET_ACCESS_KEY</secret_access_key> <!-- change -->
                 <http_keep_alive_timeout>30</http_keep_alive_timeout>
                 <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
             </cas>
@@ -178,7 +178,7 @@ SELECT policy_name, volume_name, disks FROM system.storage_policies WHERE policy
    └─────────────┴─────────────┴─────────────┘
 ```
 
-Both rows `Live` with an equal `pool_id` mean the servers share one pool. A different `pool_id` means a different prefix: see [common mistakes](#mistakes).
+Both rows `Live`, with an equal `pool_id` and the same expanded `endpoint`, mean the servers share one pool. A copy of a pool has the same `pool_id`, so compare the `endpoint` too. A different `pool_id` means another pool: see [common mistakes](#mistakes).
 
 ## Create a replicated table with a TTL move {#table}
 
@@ -272,7 +272,7 @@ Server 2 uploaded nothing: it found every blob in the pool and used it. Now coun
 
 ```sql
 SELECT count() AS objects, formatReadableSize(sum(_size)) AS size
-FROM s3('http://127.0.0.1:41100/casdocs/cas/01/blobs/**', 'casdocs', 'casdocs-secret', 'RawBLOB'); -- change: URL, key, secret
+FROM s3('https://BUCKET.s3.amazonaws.com/POOL_PREFIX/01/blobs/**', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'RawBLOB'); -- change: URL, key, secret
 ```
 
 ```text
@@ -300,8 +300,8 @@ The bucket holds 19.54 MiB for two replicas that each report 19.54 MiB. Without 
 |---|---|---|
 | `CREATE TABLE` fails with `All connection tries failed while connecting to ZooKeeper` (`KEEPER_EXCEPTION`) | The Keeper does not answer on the host and port of `zookeeper.xml`. A Keeper in a container may listen on its loopback only. | Fix the host or port. Check from the server host. |
 | The server does not start: `No macro 'replica' in config while processing substitutions in '{replica}'` (`NO_ELEMENTS_IN_CONFIG`) | `macros.xml` has no `replica` macro, and `cas_server_root_id` uses it. | Define the macro, or write a literal server id. |
-| The server does not start: `CAS server-root 'server-1' is owned by a different server ... refusing to claim` (`CORRUPTED_DATA`) | Two servers have the same server id, or this server lost its `uuid` file. | Give each server its own `replica` macro. After a lost `uuid` file, restore the file, or start under a new `cas_server_root_id`; the objects of the old id stay in the pool. |
-| The server starts, but `pool_id` differs between the servers | A typo in the prefix, or a different `{shard}` value. The server opened a new empty pool. | First check for inserts made on the wrong prefix: their rows are not visible after the fix. Then make the `endpoint` equal on both, restart, and compare `pool_id`: see [troubleshooting](/antalya/cas/operations/troubleshooting#pool-id-differs). |
+| The server does not start: `CAS server-root 'server-1' is owned by a different server ... refusing to claim` (`CORRUPTED_DATA`) | Two servers have the same server id, or this server lost its `uuid` file. | Give each server its own `replica` macro. After a lost `uuid` file, restore the file. A new `cas_server_root_id` starts empty, and the cold parts stay under the old id: read [start under a new server id](/antalya/cas/operations/servers#new-id) first. |
+| The server starts, but `pool_id` differs between the servers | A typo in the prefix, or a different `{shard}` value. The server opened a new empty pool. | First check for inserts made on the wrong prefix, also into replicated tables: their rows are not visible after the fix. Then make the `endpoint` equal on both, restart, and compare `pool_id`: see [troubleshooting](/antalya/cas/operations/troubleshooting#pool-id-differs). |
 | Tables look empty or parts are broken after `endpoint` changed on an existing disk | A new `endpoint` opens another pool. It does not hold the old parts, and they do not move. | Restore the old `endpoint` and restart. To use another pool, create a new disk, policy and table. |
 | The server does not start: `both <key> and cas_<key> are set; remove the unprefixed one` (`BAD_ARGUMENTS`) | One key is set in both spellings. | Keep one spelling. |
 | The table is read only: `No metadata in ZooKeeper for /clickhouse/tables/02/events` | The `shard` macro differs between the replicas, so the Keeper path differs too. | Set the same `shard` value on both replicas. |

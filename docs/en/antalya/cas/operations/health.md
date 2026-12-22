@@ -1,5 +1,5 @@
 ---
-description: 'Seven checks that tell whether a content-addressed storage (CAS) pool is healthy, and what to do in the five common bad states.'
+description: 'Checks that tell whether a content-addressed storage (CAS) pool is healthy, and what to do in the common bad states.'
 sidebar_label: 'Health'
 sidebar_position: 1
 slug: /antalya/cas/operations/health
@@ -28,7 +28,7 @@ SELECT hostName() AS host, state, is_leader, last_success_time, blobs_condemned_
 FROM clusterAllReplicas('<cluster>', system.cas_gc) WHERE disk_name = 'cas';
 ```
 
-Healthy: every writing server is `Live` with `is_read_only` = `0` and `can_write` = `1`; exactly one `is_leader` = `1` per pool (with one pool per shard: per shard); no `Stopped`; `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 and not above yesterday's value.
+Healthy: every writing server is `Live` with `is_read_only` = `0` and `can_write` = `1`; exactly one `is_leader` = `1` per pool (with one pool per shard: per shard); no `Stopped`; `last_success_time` on the leader is a few minutes old at most; `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 and not above yesterday's value. **If `last_success_time` is old, the garbage figures can be frozen: go to [check 4](#check-gc-rounds).**
 
 | I see | Go to |
 |---|---|
@@ -268,6 +268,8 @@ SELECT server_root_id, hostname, state, server_uuid, writer_epoch FROM system.ca
 - `system.cas_pool_members`: the row of the server is `Expired` about 60 s after its last renewal with default settings. A `GC` round can fence it first or later, and the row then shows `Fenced`.
 - The server does not answer.
 
+**If the server is lost but its disks survive, do not remove it: [move them to new hardware](/antalya/cas/operations/servers#replace-hardware).** A removal loses every part that no other replica has.
+
 **The server will come back.** Start it. After a hard kill it waits before it mounts: [the restart wait](#restart-wait).
 
 **The server is gone for good.** **Removing it is irreversible: it drops every table this server owned in the pool. Do the [checks](/antalya/cas/operations/servers#remove-checks) first, run it once, on one other live member, never with `ON CLUSTER`. The row must be `Terminated` or `Fenced`; `Expired` is refused.**
@@ -349,13 +351,37 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 
 ## A failed `INSERT`: was the data written? {#failed-insert}
 
-**Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read these rules first.
+**Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read the rules below, then the section of your table engine: [`ReplicatedMergeTree`](#failed-insert-replicated) or [`MergeTree`](#failed-insert-mergetree).
 
 - **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0`.
 - **Several parts.** An `INSERT` that writes several parts (several partitions or blocks) commits them one at a time. Parts committed before the error stay. Re-running the whole `INSERT` writes them again, unless deduplication skips them.
-- **`ReplicatedMergeTree`:** see [the replicated case](#failed-insert-replicated) below.
 - **Materialized views.** A verdict is about the part of the table that failed. The source table and other views of the same `INSERT` can already hold their rows: check each table.
-- **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the `INSERT` as an unknown outcome: [reconcile](#failed-insert-reconcile).
+- **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the outcome as unknown: on `ReplicatedMergeTree` like code 319, on `MergeTree` [reconcile](#failed-insert-reconcile).
+
+### `ReplicatedMergeTree` {#failed-insert-replicated}
+
+**Never attach `detached/ignored_<part>` or `detached/unexpected_<part>` after the `INSERT` was retried.** That duplicates its rows.
+
+| Error | Rows of this part appear? | Do |
+|---|---|---|
+| A CAS commit error: any phrase of the [`MergeTree` table](#failed-insert-mergetree) | No. It failed before the `Keeper` write | Retry when `state` is `Live`. The retry is not deduplicated against the failed part and does not duplicate rows |
+| `UNKNOWN_STATUS_OF_INSERT` (code 319) | Maybe: the part can be committed and visible already | If deduplication still covers the `INSERT` (below), retry the same block with the same data and `insert_deduplication_token`. If not, or if you cannot tell: [reconcile](#failed-insert-replicated-reconcile) |
+
+**Deduplication covers the `INSERT`** only if it was on for both attempts, and the table still remembers the block. The table forgets a block after `replicated_deduplication_window_seconds` (1 hour by default), or earlier, when `replicated_deduplication_window` newer blocks (10000 by default) came after it. A busy table can reach the second limit in minutes.
+
+#### Reconcile a `ReplicatedMergeTree` table {#failed-insert-replicated-reconcile}
+
+A restart does not settle a code 319, and rows that you see on one replica do not prove a commit.
+
+1. Stop the client from retrying this `INSERT`. Wait until `state` is `Live` in `system.cas_disks` and `Keeper` answers.
+2. Wait for the server to check the part by itself. The message can name the delay. Then `parts_to_check` in `system.replicas` is `0`.
+3. Run `SYSTEM SYNC REPLICA <table>` on every replica.
+4. Compare the rows of the failed `INSERT` with the source, on every replica.
+5. Resubmit only the confirmed missing rows, with a new `insert_deduplication_token`.
+
+After a CAS commit error, a part that reached its final name in the pool moves to `detached/ignored_<part>` at the next restart. A part that reached only its temporary name is deleted. If such parts hold more than half of the table's rows, the table does not start: `TOO_MANY_UNEXPECTED_DATA_PARTS`.
+
+A table whose later writes fail with `this write was not attempted`: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
 ### `MergeTree` {#failed-insert-mergetree}
 
@@ -363,20 +389,20 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 
 Find the first phrase of this list that the message contains. One message can hold another inside brackets, so the order matters: the first match decides.
 
-| Message contains | Rows of this part appear? | Can a retry duplicate them? | Do: no deduplication | Do: table deduplicates inserts |
+| Message contains | Rows of this part appear? | Can a retry duplicate them? | Do: `MergeTree` without deduplication | Do: `MergeTree` with deduplication |
 |---|---|---|---|---|
 | `this write was not attempted` | No. An earlier write to this table is not settled, or the table needs recovery | No | Retry when `state` is `Live`. Reconcile any earlier `INSERT` to this table that had an unknown outcome | Reconcile |
 | `the part is never published` | No | No | Retry | Retry |
 | `is durable but was not acknowledged` | Maybe, after the next restart | Yes | Reconcile | Reconcile |
 | `outcome is unknown` | Maybe, after the next restart | Yes | Reconcile | Reconcile |
 | `nothing is durable`, `CLOSED by a successor's tombstone`, `this item was not attempted` | No | No | Retry when `state` is `Live` | Reconcile |
-| `nothing was named`, `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `remained ambiguous after 8 attempts` | No | No | Retry | Retry |
+| `nothing was named`, `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `remained ambiguous after` | No | No | Retry | Retry |
 | `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | No | No | Retry when `state` is `Live` | Reconcile |
 | `mount lease not held`, or none of these | Maybe, after the next restart | Yes | Reconcile | Reconcile |
 
 **"Maybe, after the next restart"** means: the rows appear only if the last commit step landed, and only after a restart. A part that reached only its temporary name is deleted at the start. A merge before the restart can make a landed part obsolete; its rows are then gone. Do not count rows before the restart: you would resubmit them, and the original part would then appear as duplicates.
 
-### Reconcile {#failed-insert-reconcile}
+#### Reconcile a `MergeTree` table {#failed-insert-reconcile}
 
 1. Stop the client from retrying this `INSERT`. Where you can, stop other writes to the table and run `SYSTEM STOP MERGES <table>`. The restart turns merges on again.
 2. Wait until `state` is `Live` in `system.cas_disks`.
@@ -390,16 +416,3 @@ Find the first phrase of this list that the message contains. One message can ho
 
 5. Resubmit only the confirmed missing rows. On a table that deduplicates inserts, give the resubmission a new `insert_deduplication_token`, or it is skipped.
 6. Run the count again. It must equal the source.
-
-### `ReplicatedMergeTree` {#failed-insert-replicated}
-
-**Never attach `detached/ignored_<part>` or `detached/unexpected_<part>` after the `INSERT` was retried.** That duplicates its rows.
-
-| Error | Rows of this part appear? | Do |
-|---|---|---|
-| A CAS commit error: any phrase of the `MergeTree` table | No. It failed before the `Keeper` write | Retry when `state` is `Live`. The retry is not deduplicated against the failed part and does not duplicate rows |
-| `UNKNOWN_STATUS_OF_INSERT` (code 319) | Maybe: the part can be committed and visible already | Retry the same block with the same data and `insert_deduplication_token`, within `replicated_deduplication_window_seconds` (1 hour by default). Deduplication skips it if it was committed. Do not use a new token. With `insert_deduplicate = 0`, or later: [reconcile](#failed-insert-reconcile) |
-
-After a CAS commit error, a part that reached its final name in the pool moves to `detached/ignored_<part>` at the next restart. A part that reached only its temporary name is deleted. If such parts hold more than half of the table's rows, the table does not start: `TOO_MANY_UNEXPECTED_DATA_PARTS`.
-
-A table whose later writes fail with `this write was not attempted`: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors).

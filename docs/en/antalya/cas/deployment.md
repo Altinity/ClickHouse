@@ -59,7 +59,7 @@ Why: each pool has one `GC` leader. Its load grows with the writes and the metad
 - The id identifies a server in its pool. Within one pool, no two servers may share an id.
 - The id is 1 to 255 bytes after macro expansion. It has no `/`, and is not `.`, `..`, `_files` or `_manifests`.
 - **Never change an id** after the first start. A changed id starts an empty subtree. The objects of the old id stay in the pool.
-- The pool binds the id to the server's `uuid` file, `/var/lib/clickhouse/uuid`. Keep it across restarts and rebuilds. **Never copy it to another server.** A server with an id but a different `uuid` is refused: ``CAS server-root '<id>' is owned by a different server``. After a lost file, restore it, or start under a new id.
+- The pool binds the id to the server's `uuid` file, `/var/lib/clickhouse/uuid`. Keep it across restarts and rebuilds. **Never copy it to another server.** A server with an id but a different `uuid` is refused: ``CAS server-root '<id>' is owned by a different server``. After a lost file, restore it. A new id starts empty: read [start under a new server id](/antalya/cas/operations/servers#new-id) first.
 - An unset macro stops the start: ``No macro 'replica' in config``.
 
 ## Scratch space {#scratch}

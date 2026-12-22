@@ -15,6 +15,7 @@ This page covers the life of a [pool member](/antalya/cas/how-it-works#glossary)
 |---|---|
 | Add a server, or a replica of a table | [Add a server](#add-server), [add a replica](#add-replica) |
 | Move a server to new hardware, keep its id | [Replace the hardware](#replace-hardware) |
+| Start a server under another id | [Start under a new server id](#new-id) |
 | Remove a server that is stopped or alive | [Checks](#remove-checks), then [live server](#remove-alive) |
 | Remove a server that died for good | [Checks](#remove-checks), then [dead server](#remove-dead) |
 | Start a removed id again | [Bring a removed id back](#rejoin) |
@@ -36,7 +37,7 @@ This page covers the life of a [pool member](/antalya/cas/how-it-works#glossary)
    ```
 
 3. Start the server. Its id is fixed from this first start: never change it, never give one id to two servers.
-4. Check that it joined. `pool_id` must equal the `pool_id` of the other servers, and both rows must be `Live`:
+4. Check that it joined. `pool_id` and the expanded `endpoint` must equal those of the other servers (a copy of a pool has the same `pool_id`), and both rows must be `Live`:
 
    ```sql
    SELECT disk_name, server_root_id, pool_id, state FROM system.cas_disks;
@@ -53,7 +54,7 @@ This page covers the life of a [pool member](/antalya/cas/how-it-works#glossary)
       └────────────────┴──────────┴───────┘
    ```
 
-A different `pool_id` means a different prefix and a new, empty pool. Stop the server before it takes writes and fix the `endpoint`. If it took writes: [different `pool_id`](/antalya/cas/operations/troubleshooting#pool-id-differs).
+A different `pool_id` means another pool, usually a new, empty one at a wrong prefix. Stop the server before it takes writes and fix the `endpoint`. If it took writes: [different `pool_id`](/antalya/cas/operations/troubleshooting#pool-id-differs).
 
 ## Add a replica of a table {#add-replica}
 
@@ -67,7 +68,7 @@ TTL event_date + INTERVAL 7 DAY TO VOLUME 'cold'
 SETTINGS storage_policy = 'hot_cold';
 ```
 
-A part that is on the `CAS` disk of the source arrives by [relink fetch](/antalya/cas/how-it-works#replica-fetch): the manifest moves, no blob bytes move. A part on the hot volume of the source moves as bytes, as on any disk. To see which one happened, run on the new server:
+A part that is on the `CAS` disk of the source normally arrives by [relink fetch](/antalya/cas/how-it-works#replica-fetch): the manifest moves, no blob bytes move. A part on the hot volume of the source moves as bytes, as on any disk. To see which one happened, run on the new server:
 
 ```sql
 SYSTEM SYNC REPLICA events;
@@ -87,7 +88,7 @@ SELECT sumIf(value, event = 'CASBlobsWrittenBytes') AS uploaded_bytes, sumIf(val
 To keep the id, the new machine must carry the `uuid` file of the old one. The pool refuses any other server under that id.
 
 1. Stop the old server. After a hard kill, the new server waits for the old lease to end: see [restart wait](/antalya/cas/operations/health#restart-wait).
-2. Copy the whole data directory (`/var/lib/clickhouse`) and the path of every local disk of the storage policy. They hold the `uuid` file, the table definitions and the hot-volume parts. The `CAS` disk holds only the cold parts. **If you copy only `uuid` and the table metadata, a table with no other replica loses its hot parts.** A replicated table fetches them again from another replica.
+2. Copy the whole data directory (`/var/lib/clickhouse`) and the path of every local disk of the storage policy. They hold the `uuid` file, the table definitions and the hot-volume parts. The `CAS` disk holds only the cold parts. **If you copy only `uuid` and the table metadata, the hot parts are lost, except those that another replica has.**
 3. Keep `cas_server_root_id` and `endpoint`. Start the new server. Never run old and new together.
 4. Check that the row of the id in `system.cas_pool_members` is `Live` with the old `server_uuid`.
 
@@ -97,9 +98,18 @@ A machine without the file fails at start:
 CORRUPTED_DATA: CAS server-root 'server-2' is owned by a different server (owner server_uuid=ba85e04e..., ours=c7e55ccd...) — refusing to claim. ...
 ```
 
-Restore the file and start again. If the file is lost for good, start under a new `cas_server_root_id`: the server joins as a new member. Then [remove the old id](#remove). The removal deletes the old id's parts that no other replica has: do the [checks](#remove-checks) first.
+Restore the file and start again. If the file is lost for good: [start under a new server id](#new-id).
 
-**Pool of one member:** start under the new id first. Only a running `GC` leader fences a hard-killed old id.
+## Start under a new server id {#new-id}
+
+**A server with a new `cas_server_root_id` starts empty. Its cold parts stay under the old id, and its tables do not see them.** Before you change the id:
+
+1. Make sure that another replica or a backup holds every cold part of the old id. A replicated table can have parts that no other replica has fetched: do [check 3](#remove-checks).
+2. If the old id may hold the only copy of a part, do not change the id and do not remove the old one. Restore the `uuid` file, or contact your support channel.
+
+Then start under the new id: the server joins as a new member. When its tables are complete, [remove the old id](#remove).
+
+**Pool of one member:** start under the new id before the removal. Only a running `GC` leader fences a hard-killed old id.
 
 ## Remove a server {#remove}
 
@@ -116,7 +126,7 @@ Restore the file and start again. If the file is lost for good, start under a ne
 
 ### The server is alive {#remove-alive}
 
-**Do the [checks](#remove-checks) first. The removal drops the member's tables for good.**
+**Read all [checks](#remove-checks) first. The removal drops the member's tables for good.** Do check 3 while the server runs, and check 2 after it stopped.
 
 1. Stop clients that write to it.
 2. On each other replica, run `SYSTEM SYNC REPLICA <table>` for every replicated table, and read check 3 again. The replicas fetch from this server, so do it before you stop it.
@@ -168,7 +178,7 @@ The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0`
 1. On another live member, run the statement. Both arguments are quoted strings. Syntax and output columns: [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/reference/statements#sql-drop-pool-member). Start `clickhouse-client` with `--format Vertical` to see the column names.
 
    ```sql
-   SYSTEM CAS DROP POOL MEMBER 'server-2' FROM DISK 'cas'; -- change: the id, the disk
+   SYSTEM CAS DROP POOL MEMBER '<dead server id>' FROM DISK 'cas'; -- change: the id, the disk
    ```
 
    ```text
@@ -186,11 +196,11 @@ The same checks and the same [rerun rule](#rerun-rule) apply. The tool exits `0`
    mount_objects_deleted:      0
    ```
 
-2. Read `status` and `warnings`. `Ok` means the retirement is verified. A failure on one object is a warning, not an exception. On `RetirementUnverified` or any warning, follow the [rerun rule](#rerun-rule).
+2. Read `status` and `warnings`. `Ok` means the retirement is verified. An exception can stop the run after part of the work: then there is no row. On an exception, `RetirementUnverified` or any warning, follow the [rerun rule](#rerun-rule).
 3. For each replicated table, remove the member's replica from Keeper, from a live replica. Otherwise Keeper keeps the dead replica and its queue ([`SYSTEM DROP REPLICA`](/sql-reference/statements/system#drop-replica)). Use the replica name of the table: the second argument of its engine, usually the `{replica}` macro of the removed server. Keeper lists the names under `<zookeeper_path>/replicas` (`zookeeper_path` is in `system.replicas`):
 
    ```sql
-   SYSTEM DROP REPLICA 'server-2' FROM TABLE events; -- change: the replica name, the table
+   SYSTEM DROP REPLICA '<replica name>' FROM TABLE events; -- change: the replica name, the table
    ```
 
 ### Check the result {#after-removal}
@@ -222,24 +232,32 @@ When space returns: [capacity](/antalya/cas/operations/capacity#space-returns).
 
 ### Rerun rule {#rerun-rule}
 
-A run with `status` `Ok` and empty `warnings` is finished: skip this section. Rerun the statement only to resume an interrupted removal. Decide from the row of the id in `system.cas_pool_members` and the `warnings` of the last run:
+**A rerun deletes everything under the id, also what a server wrote there after the last run.** So `Retired` alone does not allow a rerun: the store can apply the removal's owner write late, after a server started with the id.
+
+A run with `status` `Ok` and empty `warnings` is finished: skip this section. In every other case:
+
+1. Keep the id stopped, and make sure that no other removal of it runs.
+2. On the server that ran the removal, read the `writer_epoch` of the last run and the row of the id:
+
+   ```sql
+   SYSTEM FLUSH LOGS;
+   SELECT event_time, writer_epoch FROM system.cas_log WHERE event_type = 'PoolMemberRemoveStart' AND disk_name = 'cas' AND server_root_id = '<id>' ORDER BY event_time DESC LIMIT 1;
+   SELECT state, is_retirement_verified, server_uuid, writer_epoch FROM system.cas_pool_members WHERE disk_name = 'cas' AND server_root_id = '<id>';
+   ```
+
+3. Take the first row that matches. The removal raises `writer_epoch` too, so compare with the epoch of the removal and not with the older value from [check 1](#remove-checks).
 
 | You see | Do |
 |---|---|
 | `Retired`, `is_retirement_verified = 1` | Finished. No rerun needed. One exception: an object under `roots/<id>/` that appeared later, see [errors](#errors) |
-| `Retired`, `is_retirement_verified = 0`, and no other removal of the id runs now | Rerun to resume. No server can have used the id: a start refuses an unverified retirement |
-| A warning with `read the owner object`, `the owner moved on`, `could not confirm the admin claim`, `could not read the owner back` or `could not re-read the owner` | Do not rerun yet, even if another warning says `rerun`: a server may have used the id. Read the row of the id and use the next four rows |
-| After such a warning: `Retired` | Use the first two rows |
-| After such a warning: `Live` or `Expired` | A server runs under the id. Do not rerun |
-| After such a warning: `Terminated` or `Fenced`, `server_uuid` and `writer_epoch` as written down in [check 1](#remove-checks) | No server used the id. Do the checks, then rerun: it is a new removal |
-| After such a warning: `Terminated` or `Fenced`, another `server_uuid` or a higher `writer_epoch` | A server used the id after the removal began: a rerun would delete its tables. Do not rerun. Report the `warnings`, the row and the object `gc/server-roots/<id>/owner` |
-| Warning `the admin claim was lost during the drain` | The tombstone stays. Do not start a server with this id. Check that the row is `Retired`, then use the first two rows |
-| A warning that ends with `; rerun` | Check that the row is `Retired`, then use the first two rows |
-| Warning `the tombstone was rolled back` | The id is not retired. A new run is a new removal, with the [checks](#remove-checks) |
-| `Fenced` or `Terminated`, owner not retired, after a run that was killed early | The run deleted nothing. The next run is a new removal, with the checks |
-| `Live` or `Expired` | It belongs to whoever owns the id now. The statement refuses it |
+| `Live` or `Expired` | A server or a removal holds the id. Do not rerun. If it was a killed removal, wait for `Fenced` and start again at step 2 |
+| The two `writer_epoch` values differ, `server_uuid` is not the one from check 1, or the state is `Retired` and there is no `PoolMemberRemoveStart` row | A server may have used the id: a rerun would delete its data. Do not rerun. Keep the id stopped. Save the `warnings`, the server log, both results and the object `gc/server-roots/<id>/owner`, and contact your support channel |
+| `Retired`, `is_retirement_verified = 0` | No server used the id after the last run. Rerun to resume |
+| `Terminated` or `Fenced` | The id is not retired. The next run is a new removal: do the [checks](#remove-checks) first |
 
-**Late tombstone.** The store can apply the removal's owner write after the statement reported an error. If a server started with this id after the tombstone time printed in its start error, do not rerun: the rerun would delete what that server wrote. Leave the pool as it is, do not edit the owner object, and contact your support channel.
+- Do steps 1 to 3 again before each further rerun.
+- A statement refused with `pool member is alive or contended` removed nothing. This rule does not apply to it.
+- `cas-drop-member` writes no `PoolMemberRemoveStart` row. Rerun it only if you know that no server started with the id after the last run. If you do not know, contact your support channel.
 
 ## Bring a removed id back {#rejoin}
 
@@ -266,11 +284,11 @@ Steps:
       └────────┴─────────────┴────────────┘
    ```
 
-The replica fetches its parts again. Parts that are on `CAS` at the source relink.
+The replica fetches its parts again. Parts that are on `CAS` at the source normally relink.
 
 ## Fix a server id that contains `/` {#id-with-slash}
 
-A `cas_server_root_id` that contains `/`, also through a macro, stops the disk. Use an id without `/`, for example `shard-01-replica-a` for `shard-01/replica-a`, and restart. The objects of the old id stay in the pool and keep their blobs. Neither the statement nor `cas-drop-member` accepts an id with `/`, so neither can reclaim them. Never remove a member whose id is the part before the `/` of such an id: the removal deletes the old id's data too.
+A `cas_server_root_id` that contains `/`, also through a macro, stops the disk. **The cold parts of the old id do not move to the new one: read [start under a new server id](#new-id) first.** Then use an id without `/`, for example `shard-01-replica-a` for `shard-01/replica-a`, and restart. The objects of the old id stay in the pool and keep their blobs. Neither the statement nor `cas-drop-member` accepts an id with `/`, so neither can reclaim them. Never remove a member whose id is the part before the `/` of such an id: the removal deletes the old id's data too.
 
 ## Errors {#errors}
 
@@ -280,15 +298,15 @@ Match by the text. More rows and codes: [error messages](/antalya/cas/reference/
 |---|---|---|---|
 | `pool member is alive or contended` | `ABORTED` | The statement; the lease is not terminal | Wait for `Terminated` or `Fenced`: [dead server](#remove-dead) |
 | `server_root_id '<id>' contains '/'` | `BAD_ARGUMENTS` | Start, or the statement | [Id with `/`](#id-with-slash) |
-| `is owned by a different server` | `CORRUPTED_DATA` | Start | Restore the `uuid` file, or use a new id: [replace the hardware](#replace-hardware) |
-| `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | Start | Use a new `cas_server_root_id`. A restored `uuid` file does not help |
+| `is owned by a different server` | `CORRUPTED_DATA` | Start | Restore the `uuid` file: [replace the hardware](#replace-hardware). If it is lost: [new server id](#new-id) |
+| `has no owner anchor but its data subtree is non-empty` | `CORRUPTED_DATA` | Start | A restored `uuid` file does not help. [Start under a new server id](#new-id) |
 | `is retired but data of its previous life remains: catalog rows` or `: manifests` | `ABORTED` | Start after a removal | Run `SYSTEM CAS GC RUN 'cas'` on the leader, then restart. It can take several rounds |
 | `is retired but data of its previous life remains: an object under roots/<id>/ appeared after the drain` | `ABORTED` | Start after a removal | Do not delete the object by hand, although the message says so. Check that the row of the id is still `Retired` with `is_retirement_verified = 1`. Then run `SYSTEM CAS DROP POOL MEMBER` for the id again on another member: it deletes what is under `roots/<id>/`. Then restart |
 | `the decommission is not finished` | `CORRUPTED_DATA` | Start | Finish the removal under the [rerun rule](#rerun-rule), then restart |
 | `is retired and its mount slot is held` | `ABORTED` | Start | A removal still runs, or `GC` has not fenced its lease. Restart later |
 | `kept changing during 4 rejoin attempts` | `ABORTED` | Start | Another start or removal rewrote the owner. Restart |
 | `has no server uuid, so it does not rejoin it` | `CORRUPTED_DATA` | A process that is not a server start, so it has no server UUID. A server without a `uuid` file creates a new one | Start the id from a server, or use a new id |
-| `is retired but its epoch object is missing`, `... its mount object is missing` | `CORRUPTED_DATA` | Start | The id cannot rejoin. Use a new id |
-| `was decommissioned while this process was fenced` | Log only | A process that was paused during a removal of its id | The disk is `IdentityLost` in `system.cas_disks` and writes nothing more. A restart rejoins it empty: decide that first |
+| `is retired but its epoch object is missing`, `... its mount object is missing` | `CORRUPTED_DATA` | Start | The id cannot rejoin. [Start under a new server id](#new-id) |
+| `was decommissioned while this process was fenced` | Log only | A process that was paused during a removal of its id | The disk is `IdentityLost` in `system.cas_disks` and writes nothing more. A restart rejoins it empty, and only if the removal finished and left no old data: [bring a removed id back](#rejoin) |
 
 Next: [health checks](/antalya/cas/operations/health). All pages: [overview](/antalya/cas).

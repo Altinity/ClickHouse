@@ -190,7 +190,7 @@ Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`,
 
 | Requirement | Why |
 |---|---|
-| Read-after-write on a fresh key | Recovery listings and point reads must see what was just written |
+| Read-after-write on a fresh key | Point reads must see what was just written: recovery and GC read records by exact key |
 | Conditional create | Write-once creation of manifests and control and log objects |
 | Conditional overwrite | The one mutual-exclusion primitive: mount leases, `gc/state` |
 | Unconditional complete-object publication | An absent or condemned body is replaced atomically |

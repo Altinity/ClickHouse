@@ -16,7 +16,7 @@ doc_type: 'reference'
 | [`cas-fsck`](#cas-fsck) | Check the pool; list every object with its class | Nothing. `--fix legacy-markers` deletes `.meta` markers | Yes: no lease, reads only |
 | [`cas-gc-dryrun`](#cas-gc-dryrun) | Preview what the next `GC` round may delete | Nothing | Yes: no lease, reads only |
 | [`cas-inspect`](#cas-inspect) | Decode one object of the pool to JSON | Nothing | Yes: no lease, reads only |
-| [`cas-drop-member`](#cas-drop-member) | Remove a stopped pool member when no server of the pool runs. Not on local object storage | The member's `owner`, `epoch` and `mount` objects. Deletes its tables, staging and `roots/<id>/` objects | Yes, like the SQL statement. It refuses a member that is not `Terminated` or `Fenced` |
+| [`cas-drop-member`](#cas-drop-member) | Remove a stopped pool member when no server of the pool runs. Not on local object storage | The member's `owner`, `epoch` and `mount` objects. Deletes its tables, staging and `roots/<id>/` objects | Yes, like the SQL statement. It refuses a member whose mount lease is `Live` or `Expired` |
 | [`cas-migrate-pool`](#cas-migrate-pool) | Convert a pool for this release during the [upgrade from 26.6](/antalya/cas/operations/upgrade). Not for routine use | Deletion intents, control objects, the pool format. Deletes `.meta` markers | No. Stop every server and tool of the pool first |
 
 On a pool on local object storage, every command needs the servers of that pool stopped: two processes on one local pool are not supported.
@@ -219,7 +219,7 @@ clickhouse-disks -C inspect.xml --disk cas --query "cas-inspect '<raw-object-key
 
 ## `cas-drop-member` {#cas-drop-member}
 
-Removes a stopped pool member, like [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/reference/statements#sql-drop-pool-member). Use it when no server of the pool runs. The tool does not fence: it refuses a member that is not `Terminated` or `Fenced`. After a hard kill of the pool's only member, start that server once, stop it cleanly, then run the tool: [dead server](/antalya/cas/operations/servers#remove-dead). The checks before it and the rerun rule are on [add and remove servers](/antalya/cas/operations/servers#remove-checks): they apply to the tool too.
+Removes a stopped pool member, like [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/reference/statements#sql-drop-pool-member). Use it when no server of the pool runs. The tool does not fence: it refuses a member whose mount lease is `Live` or `Expired`. **It claims a member whose `mount` object is absent: first make sure that no server runs under that id.** After a hard kill of the pool's only member, start that server once, stop it cleanly, then run the tool: [dead server](/antalya/cas/operations/servers#remove-dead). The checks before it and the rerun rule are on [add and remove servers](/antalya/cas/operations/servers#remove-checks): they apply to the tool too.
 
 ```bash
 clickhouse-disks -C inspect.xml --disk cas --query "cas-drop-member '<server_id>'"
@@ -253,7 +253,7 @@ clickhouse-disks --config-file /etc/clickhouse-server/config.xml --disk cas --qu
 | Option | Effect |
 |---|---|
 | `--dry-run` | Writes and deletes nothing. Reads what the conversion reads and checks that `GET` and `LIST` are allowed under `blob-intents/`. It does not check the rights to create and delete: the real run checks those before it writes anything |
-| `--grace-seconds N` | How long no mount lease and no `GC` lease may move before the tool converts anything. Default: `120`, or the disk's `cas_request_window_ms` when longer. Maximum `604800`. Rule: at least half the old servers' `cas_gc_interval_sec`, and at least their `cas_request_window_ms` |
+| `--grace-seconds N` | How long no mount lease and no `GC` lease may move before the tool converts anything. Default: `120`, or the disk's `cas_request_window_ms` when longer. Maximum `604800`. A value replaces the default. Rule: at least `120`, and at least half the largest `cas_gc_interval_sec` of the old servers |
 | `--keep-markers` | Stops once the pool is converted and leaves the legacy markers. A rerun, or `cas-fsck --fix legacy-markers`, removes them |
 | `--concurrency N` | Requests in flight while markers are read, intents created and markers removed. Absent or `0`: the disk's `cas_gc_io_concurrency` (`48` by default) |
 | `--trust-clean-markers` | Writes a deletion intent only for a blob that a marker or a `GC` row condemns, not for every blob. Ignored below reader generation `3`. Only for a pool where no `GC` ran before the conversion and `gc/state` was never rebuilt. With a wrong pool, a late delete from an old server can leave a committed part with no blob |

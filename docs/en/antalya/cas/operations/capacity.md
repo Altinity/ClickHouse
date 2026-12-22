@@ -100,7 +100,7 @@ Where to see it: `blobs_condemned`, `blobs_condemned_oldest_age_rounds` (a value
 |---|---|---|
 | Insert | A manifest `PUT`, a precommit, a promote and a rename record (a `PUT` each, shared by concurrent writes to one table), and per blob file a `HEAD`, then a `PUT` (new) or a `GET` of the intent (existing). See [insert](/antalya/cas/how-it-works#insert) | Parts and blob files |
 | Merge, mutation | The same for the result. Each replica runs the merge itself unless it fetches | Merges, replicas |
-| Move to or from `CAS` (`MOVE PARTITION`, TTL move) | The insert sequence. Every byte is read from the source through the server. Blobs the pool already holds are not uploaded again | Bytes moved |
+| Move to or from `CAS` (`MOVE PARTITION`, TTL move) | The insert sequence. Every byte is read from the source through the server. Blobs the pool already holds are normally not uploaded again | Bytes moved |
 | Replica fetch on one pool | No blob bytes when the relink works. See [replica fetch](/antalya/cas/how-it-works#replica-fetch) | Parts fetched |
 | Idle writable disk | One conditional `PUT` per `cas_mount_renew_period_ms` (10,000 ms): 6 a minute | Writable disks |
 | `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount lease object, and a `GET` of `gc/state`. A fold adds about 2 `GET`s per live table, changed or not, and a `GET` per new record and per manifest. Deletes add a `HEAD` per blob and conditional `DELETE` requests, several keys each where the store allows. A follower reads `gc/state` and `gc/hb` | Rounds, live tables, reference objects, drops |
@@ -133,7 +133,7 @@ These runs measured bytes at the network interface of the store. They report no 
 | Plain `S3` disk to `CAS`, `cas_staging_backend = s3`, repeated move | 361.5 MB | 360.9 MB |
 | `CAS` to plain `S3` disk | 180.6 MB | 180.5 MB |
 
-A move between two plain `S3` disks sends almost nothing through the server, and a move with `CAS` on either side sends the whole part. Blobs that the pool already holds are not uploaded again, but the source part is still read. With `cas_staging_backend = s3` the traffic doubled in this run.
+A move between two plain `S3` disks sends almost nothing through the server, and a move with `CAS` on either side sends the whole part. Blobs that the pool already holds are normally not uploaded again, but the source part is still read. With `cas_staging_backend = s3` the traffic doubled in this run.
 
 **Creating and dropping tables about 28 times a second, from 16 concurrent loops, made one `GC` round last 1013 s.** Do not run that rate on one pool. Conditions: one server, local object storage, plain `MergeTree`, `cas_gc_interval_sec = 20`, 4 other tables inserting every 0.5 s, 900 s of load:
 
