@@ -11,7 +11,7 @@ doc_type: 'guide'
 
 `CAS` is a disk type for `MergeTree` tables on object storage such as S3. It stores each large part file once in the bucket, under a name that is the hash of its content. Servers that share one bucket path (a pool) share these files, so replicas hold one copy of the data. All `CAS` metadata is in the bucket. `CAS` stores nothing in `Keeper`.
 
-`CAS` ships in Altinity Antalya builds. To try it, follow the [quick start](/antalya/cas/quick-start). To see how it works, read [how CAS works](/antalya/cas/how-it-works).
+`CAS` is part of Altinity Antalya builds. Start here, in this order: [quick start](/antalya/cas/quick-start), [bucket requirements](/antalya/cas/bucket-requirements), [two servers](/antalya/cas/two-servers), [health checks](/antalya/cas/operations/health). To see how it works, read [how CAS works](/antalya/cas/how-it-works).
 
 ## What it is for {#what-it-is-for}
 
@@ -48,7 +48,7 @@ Do not use `CAS` in these cases:
 
 What `CAS` does not change:
 
-- The store gets more requests than with a plain S3 disk. `GC`, leases and logs send extra requests, and each replica runs its own merge unless you let one replica merge and the others fetch (`execute_merges_on_single_replica_time_threshold`). See [tuning](/antalya/cas/tuning).
+- The store gets more requests than with a plain S3 disk. `GC`, leases and logs send extra requests, and each replica runs its own merge unless you let one replica merge and the others fetch (`execute_merges_on_single_replica_time_threshold`). See [merges on replicas](/antalya/cas/deployment#merges).
 - Equal rows inside different parts are not shared. Only whole files with equal bytes are.
 - Anyone who can write or delete under the pool path can damage the pool. Guard the bucket credential like an admin password.
 
@@ -68,7 +68,7 @@ To use a pool that a release 26.6 server wrote, follow [upgrade from 26.6](/anta
 
 ## Map of the pages {#map}
 
-Start here, in this order: [quick start](/antalya/cas/quick-start), [bucket requirements](/antalya/cas/bucket-requirements), [two servers](/antalya/cas/two-servers), [health in five minutes](/antalya/cas/operations/health). The table lists every page.
+The table lists every page.
 
 | I want to | Read |
 |---|---|
@@ -76,22 +76,22 @@ Start here, in this order: [quick start](/antalya/cas/quick-start), [bucket requ
 | Understand the ideas and the terms | [How CAS works](/antalya/cas/how-it-works) |
 | Check that my bucket qualifies | [Bucket requirements](/antalya/cas/bucket-requirements) |
 | Run two servers on one bucket | [Two servers, one bucket](/antalya/cas/two-servers) |
-| Choose a layout, server ids and caches | [Tuning](/antalya/cas/tuning) |
-| Check that a running pool is healthy | [Health in five minutes](/antalya/cas/operations/health) |
+| Choose a layout, pools, server ids and caches before production | [Plan a deployment](/antalya/cas/deployment) |
+| Check that a running pool is healthy | [Health checks](/antalya/cas/operations/health) |
 | Build dashboards and alerts | [Monitoring](/antalya/cas/operations/monitoring). Ready-made Grafana dashboards and Prometheus rules: `utils/cas-monitoring/` in a checkout of your version; see its `README.md` |
 | Estimate bucket size and request cost | [Capacity and cost](/antalya/cas/operations/capacity) |
 | Upgrade a 26.6 pool | [Upgrade from 26.6](/antalya/cas/operations/upgrade) |
-| Back up and restore a table | [Backup](/antalya/cas/operations/backup) |
-| Move data onto or off `CAS` | [Migration: move a partition](/antalya/cas/operations/migration#move-partition) |
-| Add a server to a pool, or remove one | [Migration: removing a pool member](/antalya/cas/operations/migration#decommission) |
+| Back up and restore a table | [Backup and restore](/antalya/cas/operations/backup) |
+| Move data onto or off `CAS`, or add a `CAS` disk to a table | [Move data to and from CAS](/antalya/cas/operations/migration) |
+| Add a server or a replica, replace hardware, remove a server | [Add and remove servers](/antalya/cas/operations/servers) |
 | Fix a problem from its symptom or message | [Troubleshooting](/antalya/cas/operations/troubleshooting) |
-| Investigate a failure and file a bug | [Debugging](/antalya/cas/operations/debugging) |
-| Look up a setting | [Configuration](/antalya/cas/configuration) |
-| Look up a `SYSTEM CAS` statement | [Debugging: SQL commands](/antalya/cas/operations/debugging#sql-commands) |
-| Look up an offline `clickhouse-disks` command | [Debugging: offline tools](/antalya/cas/operations/debugging#offline-tools) |
+| Investigate a failure with the log tables, and file a bug | [Investigation](/antalya/cas/operations/debugging) |
+| Look up a setting: type, default, range | [Settings reference](/antalya/cas/configuration) |
+| Look up a `SYSTEM CAS` statement: syntax, privilege, output | [`SYSTEM CAS` statements](/antalya/cas/reference/statements) |
+| Look up an offline `clickhouse-disks` command: flags, output, exit codes | [Offline tools](/antalya/cas/reference/tools) |
 | Look up a system table | [`cas_disks`](/operations/system-tables/cas_disks), [`cas_pool_members`](/operations/system-tables/cas_pool_members), [`cas_gc`](/operations/system-tables/cas_gc), [`cas_gc_log`](/operations/system-tables/cas_gc_log), [`cas_log`](/operations/system-tables/cas_log) |
-| Look up a metric or an event | [Monitoring: key metrics](/antalya/cas/operations/monitoring#key-metrics) |
-| Look up an error message | [Troubleshooting](/antalya/cas/operations/troubleshooting) |
+| Look up a metric or an event | Which to watch: [key metrics](/antalya/cas/operations/monitoring#key-metrics). All of them: [events](/antalya/metrics-and-events#cas), [metrics](/antalya/metrics-and-events#cas-metrics) |
+| Look up an error message: code, meaning, fix | [CAS error messages](/antalya/cas/reference/errors) |
 | Know which objects are in the bucket | [What is in the bucket](/antalya/cas/bucket-layout) |
 | See what is not available | [Status and limits](/antalya/cas/roadmap) |
 | Read the mechanisms | [Architecture, for developers](/antalya/cas/architecture/) |

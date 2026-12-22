@@ -345,8 +345,12 @@ If a check fails, keep writes stopped, [file a bug](/antalya/cas/operations/debu
 
   ```text
   0	NotLeader
-  3	Ok
+  7	Ok
+  8	Ok
+  9	TooFewChanges
   ```
+
+  The round numbers continue from the 26.6 rounds, so your numbers differ. `TooFewChanges` is normal: the leader led, but too few tables changed to fold. [Status meanings](/operations/system-tables/cas_gc_log#statuses).
 
 - **Pool statistics are `NULL`.** Columns of `system.cas_gc` such as `blobs_referenced` stay `NULL`; the log says `cause parent_seal_without_sums`. See [fill the pool statistics](#fill-statistics).
 - **Uploads follow the [write bandwidth limits](/antalya/cas/configuration#write-bandwidth-limits).** 26.6 did not limit `CAS` uploads.

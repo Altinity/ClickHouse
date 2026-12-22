@@ -47,7 +47,7 @@ is a startup error.
 The id may not contain `/`, and this holds for an id that already owns its owner object too: decommission
 and the staging sweep select a member's objects by key prefix, so a member `a/b` would be drained by a
 decommission of `a`. A server whose id contains `/` refuses to open the disk; see
-[recreating a member whose id contains `/`](/antalya/cas/operations/migration#recreate-id-with-slash).
+[recreating a member whose id contains `/`](/antalya/cas/operations/servers#id-with-slash).
 
 ## The owner claim {#owner-claim}
 
@@ -119,7 +119,7 @@ of the old life that is still running stops in `IdentityLost` at its next remoun
 
 For `previous life remains`, catalog rows and manifests are removed by GC over several rounds. First check that no one stopped GC on purpose (a manual run and a restart bypass a stop; see [GC does not run](/antalya/cas/operations/health#gc-not-running)). Then wait for background cleanup, or run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
 (`is_leader = 1` in `system.cas_gc`), and restart after the cleanup. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin. Do not delete it by hand: it can belong to another member. Escalate.
-The operator rule for rerunning a decommission is in [bringing a member back](/antalya/cas/operations/migration#rejoin-rerun-rule).
+The operator rule for rerunning a decommission is in [bringing a member back](/antalya/cas/operations/servers#rerun-rule).
 
 ## The mount lease {#mount-lease}
 
@@ -395,7 +395,7 @@ keeps `owner`, `epoch` and `mount` and removes only data, in six steps:
    the owner does not read back as the tombstone, the run fails without a farewell: the victim restarts only
    after GC fences the admin's slot or its own start sees the lease hold still for the observation threshold.
    A tombstone applied later than that is the case in which the
-   [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule) forbids a rerun.
+   [rerun rule](/antalya/cas/operations/servers#rerun-rule) forbids a rerun.
 3. Confirm the slot still holds the admin's claim. A claim lost before the drain rolls the tombstone back,
    unless the owner was already retired before this run. A claim lost during the drain keeps the tombstone:
    the drain may have removed data, and the tombstone keeps the member from mounting over it. Every failed
@@ -409,7 +409,7 @@ keeps `owner`, `epoch` and `mount` and removes only data, in six steps:
 unretired life after the tombstone (a rejoin, or another run's rollback) reports `status = 'RetirementUnverified'` with
 the warning `the owner moved on to life N`. Catalog rows GC still has to delete are reported as
 `namespaces_pending_gc`, not as a failure. The operator reruns only after `status = 'RetirementUnverified'`, under the
-[rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule); a rerun refused as alive or contended
+[rerun rule](/antalya/cas/operations/servers#rerun-rule); a rerun refused as alive or contended
 waits until GC fences the previous run's slot: at least about one mount lease TTL plus 5 % plus one renewal period, with no fixed upper bound (a GC leader must be running). A later start under that `server_root_id` rejoins it as an empty member once the retirement is
 verified and drained ([rejoin](#rejoin)).
 

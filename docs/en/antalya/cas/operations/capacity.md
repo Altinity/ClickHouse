@@ -19,7 +19,7 @@ Use this page to size a pool and to find what sends requests to its bucket. Each
 | Manifest | One per part | `cas/manifests/` | The file list plus the small files, `zstd`-compressed |
 | Ref log record | Three per new part (precommit, promote, rename to the final part name) and one per removal. Concurrent writes to one table can share a record | `cas/ns/stream/` | Small. `GC` deletes records it has folded |
 | Deletion intent | One per condemned blob, until a round after the body delete | `blob-intents/` | Small |
-| Control and staging objects | A few per pool and server. Staging files exist only with `cas_staging_backend = s3` | `gc/`, `cas/ref_catalog`, `_pool_meta`, `staging/` | Small, except staging files and some `GC` objects that grow with the pool |
+| Control and staging objects | A few per pool and server. Staging files exist only with `cas_staging_backend = s3` | `gc/`, `cas/ref_catalog`, `_pool_meta`, `staging/`, `roots/` | Small, except some `GC` objects that grow with the pool. A staging file or a loose file under `roots/` is as large as the file; staging can hold whole uploads |
 
 A file becomes a blob when it is column data (`.bin`), marks (`.mrk`, `.mrk2`, `.mrk3`, `.cmrk`, `.cmrk2`, `.cmrk3`), `primary.idx`, `data.packed`, or any file above 1 MiB. Other files up to 1 MiB, such as `count.txt`, `checksums.txt`, `primary.cidx` and the `data.cmrk4` marks of a `Compact` part, go inside the manifest, up to 16 MiB per manifest.
 
@@ -28,6 +28,8 @@ A file becomes a blob when it is column data (`.bin`), marks (`.mrk`, `.mrk2`, `
 | `Compact` | 1: `data.bin` |
 | `Wide` | At least 2 per column (data and marks). A `String` column adds 2 more |
 | `Packed` (experimental, off by default) | 1: `data.packed` |
+
+The files of a projection are in the manifest of its part, under the projection directory, and follow the same rules. A projection adds its own blobs, not a manifest.
 
 ## Bucket size against data size {#bucket-size}
 
@@ -42,7 +44,7 @@ The bucket holds each unique file once, plus a header per blob, the manifests, t
 | `blobs_listed_stored_bytes` | Every blob body in the bucket, used or not | `SYSTEM CAS FSCK` |
 | `inline_payload_bytes`, `manifests_owned_stored_bytes` | Small files inside manifests, and the manifests | `system.cas_gc` |
 
-Saving from sharing: `blob_references_payload_bytes - blobs_referenced_payload_bytes`. Unused bytes in `blobs/`: `blobs_listed_stored_bytes - blobs_reachable_stored_bytes`, which includes writes in flight. Blobs outside the `GC` view are counted in `blobs_unaccounted`, with no byte figure. See [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
+Saving from sharing: `blob_references_payload_bytes - blobs_referenced_payload_bytes`. Unused bytes in `blobs/`: `blobs_listed_stored_bytes - blobs_reachable_stored_bytes`, which includes writes in flight. The scan is not a snapshot, so this is not a promised saving: compare scans of the same scope on a quiet pool. Blobs outside the `GC` view are counted in `blobs_unaccounted`, with no byte figure. See [reading the unreferenced counters](/antalya/cas/reference/statements#fsck-unreferenced).
 
 The cheap figures come from the last `GC` fold and send no request. `NULL` means unknown, not zero:
 
@@ -58,7 +60,7 @@ SELECT
 FROM system.cas_gc
 ```
 
-The scan measures the bucket. It reads the manifest of every part, so run it off-peak. See [how long it runs](/antalya/cas/operations/debugging#fsck-duration):
+The scan measures the bucket. It reads the manifest of every part, so run it off-peak. See [how long it runs](/antalya/cas/reference/statements#fsck-duration):
 
 ```bash
 clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"

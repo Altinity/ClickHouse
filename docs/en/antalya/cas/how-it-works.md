@@ -55,7 +55,7 @@ Two facts follow from this model:
 - Only identical files are shared. Equal rows inside different files are not.
 - Space returns some time after a `DROP`, not at once. See [garbage collection](#garbage-collection).
 
-Which files become blobs, and how many objects a part has, is on [what is in the bucket](/antalya/cas/bucket-layout#which-files).
+Which files become blobs is on [what is in the bucket](/antalya/cas/bucket-layout#which-files). How many objects a part has is on [objects of a part](/antalya/cas/operations/capacity#objects-of-a-part).
 
 For developers: [object model](/antalya/cas/architecture/#object-model), [manifests and refs](/antalya/cas/architecture/manifests-and-refs).
 
@@ -133,7 +133,7 @@ If the server cannot tell whether step 5 reached the store, the insert fails wit
 
 ### Merge and mutation {#merge}
 
-1. A merge reads the source parts from the pool, or from a [`cache` disk](/antalya/cas/tuning#caches) if the table has one.
+1. A merge reads the source parts from the pool, or from a [`cache` disk](/antalya/cas/deployment#caches) if the table has one.
 2. It writes the new part like an insert. Merged files usually differ from the source files, so they become new blobs.
 3. The source parts stay until `old_parts_lifetime` (8 min, 480 s, by default) has passed. Then the server removes each one with one ref log record.
 4. A later `GC` round deletes the blobs that no part uses any more.
@@ -181,7 +181,7 @@ Start the server with the same `cas_server_root_id` and the same `uuid` file as 
 2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for the lease time plus 5 % plus one renewal period (52 s with the defaults), the leader **fences** it. With 60 s rounds, this happens one to two minutes after the server died. The row then shows `Fenced`. A fenced server can never write again under its old lease.
 3. The other servers keep working. The dead server's refs stay, so its data stays in the pool.
 4. If the server comes back with its id and `uuid` file, it claims its slot again and continues.
-5. If it never comes back, remove it with `SYSTEM CAS DROP POOL MEMBER`. This drops its tables from the pool. Blobs that other servers use stay. Until then, the dead server's data keeps using space. Procedure: [a server is gone](/antalya/cas/operations/health#member-gone).
+5. If it never comes back, remove it with `SYSTEM CAS DROP POOL MEMBER`. This drops its tables from the pool. Blobs that other servers use stay. Until then, the dead server's data keeps using space. Signs: [a server is gone](/antalya/cas/operations/health#member-gone). Procedure: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
 
 For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [replication](/antalya/cas/architecture/replication), [mounts and leases](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle).
 

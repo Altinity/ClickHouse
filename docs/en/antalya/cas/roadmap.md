@@ -20,7 +20,7 @@ This page lists what `CAS` does not support and the limits you can hit. `CAS` is
 | Versioning or soft delete on the pool path | Versioning: the probe usually refuses the disk. Soft delete is not detected: `GC` reports space as freed and the bill stays | Turn both off before the first start. See [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not) |
 | Google Cloud Storage | Not supported for production yet. Tests on real GCS are incomplete | See [platform support](/antalya/cas/bucket-requirements#platform-support) before you rely on it |
 | `encrypted` disk over a `CAS` disk | `NOT_IMPLEMENTED`: `Encrypted disk cannot wrap a content-addressed disk (<disk>). Use server-side encryption of the object storage instead` | Encrypt in the object store |
-| `SYSTEM RELOAD CONFIG` | A changed `CAS` disk setting is not applied | Restart the server. See [tuning](/antalya/cas/tuning) |
+| `SYSTEM RELOAD CONFIG` | A changed `CAS` disk setting is not applied | Restart the server. See [set a CAS disk setting](/antalya/cas/configuration#disk-config) |
 
 ## Statements and table types {#statements}
 
@@ -65,6 +65,6 @@ Each hazard has one page that holds the procedure.
 | Object store outage | After the mount lease lapses, an `INSERT`, a mutation wait or a replica fetch fails with `NETWORK_ERROR`: `mount lease not held; backing may be temporarily unreachable`. Replicas can differ in `count()` until they converge | [Writes are paused](/antalya/cas/operations/health#writes-paused) |
 | A failed `INSERT` | The `INSERT` returned an error, but the part may have committed. A blind retry can duplicate rows or skip rows | [What to do with a failed insert](/antalya/cas/operations/health#failed-insert) |
 | Delayed space reclamation | `DROP TABLE`, `DROP PARTITION` and merges free space only in later `GC` rounds | [Garbage does not pile up](/antalya/cas/operations/health#check-garbage) |
-| More requests than a plain S3 disk | `GC`, leases and logs send extra requests. Unless you set replicas to fetch merged parts, each replica runs each merge and uploads the result | [Tuning](/antalya/cas/tuning), [capacity and cost](/antalya/cas/operations/capacity) |
+| More requests than a plain S3 disk | `GC`, leases and logs send extra requests. Unless you set replicas to fetch merged parts, each replica runs each merge and uploads the result | [Merges on replicas](/antalya/cas/deployment#merges), [capacity and cost](/antalya/cas/operations/capacity) |
 
 Back to the [overview](/antalya/cas).
