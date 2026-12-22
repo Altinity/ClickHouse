@@ -29,7 +29,7 @@ Why: fresh data changes fast, and `GC` work grows with the number of parts and h
 
 ### Other layouts: not the supported one {#other-layouts}
 
-These layouts work. They are not generally available and the docs do not recommend them. Test with your own load.
+These layouts work, but they are experimental. Test them with your own load.
 
 | Layout | What to watch |
 |---|---|
