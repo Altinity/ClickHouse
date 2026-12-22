@@ -37,7 +37,7 @@ A row is a copy of this server's GC scheduler state. Reading the table sends no 
 | `gc_id` | `String` | Id of this server's GC scheduler for the disk, as in `system.cas_gc_log`. Empty when `Disabled`. |
 | `state` | `Enum8` | State of the scheduler. See [States](#states). |
 | `gc_stopped_since` | `Nullable(DateTime)` | When the scheduler stopped (`SYSTEM CAS GC STOP`, or its loop exited). A second stop keeps the first time. `NULL` unless `Stopped`. Kept in memory: a restart clears it. |
-| `is_leader` | `UInt8` | `1` if this server believes it leads `GC`. A hint of this server only: confirm with `leader_server_root_id` and `leader_gc_id`. Set when a round takes the lease. Cleared on stop, by a round that ends without the lease, and by a scheduled round that fails for a non-transient reason. A failed manual round leaves it unchanged. |
+| `is_leader` | `UInt8` | `1` if this server believes it leads `GC`. It is a hint for this server only: confirm with `leader_server_root_id` and `leader_gc_id`. Set when a round takes the lease. Cleared by a stop, by a round that ends without the lease, and by a scheduled round that fails for a non-transient reason. A failed manual round leaves it unchanged. |
 | `last_tick_time` | `Nullable(DateTime)` | Last tick of the scheduler. A round started by `SYSTEM CAS GC RUN` is not a tick. |
 | `next_tick_time` | `Nullable(DateTime)` | Next tick. `NULL` when stopped and while a round attempt runs. |
 | `leader_gc_id` | `String` | The GC lease owner this server last read. Empty before its first round attempt. |
@@ -79,7 +79,7 @@ Empty or `NULL` unless `state` is `Running`.
 
 ### Pool statistics {#pool-statistics}
 
-Figures from the last GC fold that the pool adopted. All are `Nullable(UInt64)`. They are the same on every server of the pool. The same figures are the asynchronous metrics `CASPool*` (see [metrics](/antalya/metrics-and-events#cas-async-metrics)) and are explained in [monitoring](/antalya/cas/operations/monitoring#pool-statistics).
+Figures from the last GC fold that the pool adopted. All are `Nullable(UInt64)`. They belong to one generation; servers see a new generation at different times. The same figures are the asynchronous metrics `CASPool*` (see [metrics](/antalya/metrics-and-events#cas-async-metrics)) and are explained in [monitoring](/antalya/cas/operations/monitoring#pool-statistics).
 
 | Column | Meaning |
 |---|---|
@@ -88,7 +88,7 @@ Figures from the last GC fold that the pool adopted. All are `Nullable(UInt64)`.
 | `namespaces_live` | Tables in state `Live` in the catalog. |
 | `namespaces_creating` | Tables in state `Creating`. |
 | `namespaces_removing` | Tables in state `Removing`: dropped, not yet dismantled by GC. |
-| `namespaces_stuck_removing` | Tables `Removing` for at least `gc_stuck_removal_rounds` rounds without cleanup evidence. |
+| `namespaces_stuck_removing` | Tables `Removing` for at least 10 GC rounds without cleanup evidence. 10 is built in, not a setting. |
 | `namespaces_removing_oldest_age_rounds` | GC rounds since the oldest `Removing` table was dropped. `NULL` when none is `Removing`, and when its drop round is unknown. |
 | `namespaces_held` | Tables whose ref log the fold could not read to its end and held. |
 | `server_roots_live` | Server ids that GC counted as live. A dead mount counts as live until GC has observed it long enough. |
@@ -204,3 +204,5 @@ SELECT disk_name, last_round_status, last_round_end_time, last_error_code, last_
     last_success_time, too_few_changes_rounds
 FROM system.cas_gc
 ```
+
+All CAS pages: [overview](/antalya/cas).

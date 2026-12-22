@@ -136,7 +136,7 @@ One row. `cas-fsck` prints the same names as one line; names marked "Tool only" 
 | `manifests_missing_or_mismatched` | `Nullable(UInt64)` | **Hard finding.** Committed refs whose manifest is absent or not their own |
 | `namespaces_chain_broken` | `Nullable(UInt64)` | **Hard finding.** Tables whose ref log has a proven hole |
 | `gc_runs_corrupted` | `Nullable(UInt64)` | **Hard finding.** `GC` runs and fold seals that a `GC` round refuses as corrupt |
-| `keys_unparsable` | `Nullable(UInt64)` | **Hard finding.** Keys no server writes, and ambiguous catalog entries. A `<hash>.publish-<uuid>.tmp` key under `blobs/` is a temporary file a 26.6 server left on local object storage: see [upgrade from 26.6](/antalya/cas/operations/upgrade) |
+| `keys_unparsable` | `Nullable(UInt64)` | **Hard finding.** Keys no server writes, and ambiguous catalog entries. For a `<hash>.publish-<uuid>.tmp` key under `blobs/`, follow [upgrade from 26.6](/antalya/cas/operations/upgrade) |
 | `intents_malformed` | `Nullable(UInt64)` | **Hard finding.** Keys under `blob-intents/` that are no intent key; with `--verify-intents` also intents with wrong bytes |
 | `checks_failed` | `UInt64` | **Hard finding.** Reads that failed: an intent or its body, a manifest for the stale-reference check, the `GC` state, a creator's mount lease object |
 | `blobs_pending_without_intent` | `Nullable(UInt64)` | **Hard finding.** `pending` rows whose intent is absent while the body is present: `GC` would delete it without warning writers. Stop `GC` on every server |
@@ -177,7 +177,7 @@ One row. `cas-fsck` prints the same names as one line; names marked "Tool only" 
 
 `blobs_unreferenced` counts present blobs that no ref names. It is an estimate of garbage, valid only for a complete scan with `status = 'Ok'`. Some of it belongs to writes in flight. It promises no reclamation.
 
-Three columns count common parts of it. They overlap and do not add up to the total.
+Three columns count classes of it. A blob counts in at most one of them. They do not add up to the total: the scan has other classes too.
 
 | Column | Meaning | Reclaimed? |
 |---|---|---|
@@ -189,7 +189,7 @@ No column gives the bytes of one class. All unreferenced bytes: `blobs_listed_st
 
 ### Intent classes {#fsck-intent-classes}
 
-A [deletion intent](/antalya/cas/how-it-works#glossary) outlives its blob until a later `GC` round. The scan classifies intents from their keys and deletes nothing. `SYSTEM CAS FSCK` never reads the bytes of an intent; `cas-fsck --verify-intents` does.
+A [deletion intent](/antalya/cas/how-it-works#glossary) outlives its blob until a later `GC` round. The scan classifies intents from their keys and deletes nothing. `SYSTEM CAS FSCK` reads an intent only to check that a `pending` row has one; `cas-fsck --verify-intents` checks the bytes of every intent.
 
 Findings among the intent classes, and what to do:
 
@@ -199,7 +199,17 @@ Findings among the intent classes, and what to do:
 | `checks_failed` | A read of an intent, its body, the `GC` state or a creator's lease object failed | A denied `GET` or `HEAD` lands here. Fix the store or the rights and run again. A denied `LIST` of `blob-intents/` fails the whole scan |
 | `blobs_pending_without_intent` | A `pending` row, intent absent, body present | See [hard findings](#fsck-hard-findings). Report it with `--detail` |
 
-Not findings, no action: `intents_listed`, `intents_current`, `intents_replaced` (`GC` removes the intent once no part references the blob), `intents_body_gone` (normal after a delete), `blobs_pending_intent_absent`, `blobs_pending_token_rejected` (`GC` never deletes such a body), `blobs_standing_present` (investigate only if it persists), `legacy_markers` ([`cas-fsck --fix legacy-markers`](/antalya/cas/reference/tools#cas-fsck) removes them). Their meaning is in the [column table](#output-fsck).
+Not findings, no action. Their meaning is in the [column table](#output-fsck).
+
+| Column | Note |
+|---|---|
+| `intents_listed`, `intents_current` | Counts only |
+| `intents_replaced` | `GC` removes the intent once no part references the blob |
+| `intents_body_gone` | Normal after a delete |
+| `blobs_pending_intent_absent` | Counts only |
+| `blobs_pending_token_rejected` | `GC` never deletes such a body |
+| `blobs_standing_present` | Investigate only if it persists |
+| `legacy_markers` | [`cas-fsck --fix legacy-markers`](/antalya/cas/reference/tools#cas-fsck) removes them |
 
 For developers: [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete).
 
@@ -221,7 +231,7 @@ What it does:
 
 - It runs also while `GC` is stopped with `SYSTEM CAS GC STOP`. `STOP` pauses only the background scheduler. Avoid manual runs while `GC` is held for an investigation.
 - It never takes a `GC` lease that another server holds. It renews its own lease and takes a free one.
-- It creates an absent `gc/state` only if this server's scheduler has not seen one before; otherwise it fails with `CORRUPTED_DATA`. Avoid manual runs after `gc/state` was lost: use [`GC REBUILD`](#sql-gc-rebuild).
+- It creates an absent `gc/state` only on a pool with no `GC` history (`gc/gen/` empty) and only if this server's scheduler has not seen one before; otherwise it fails with `CORRUPTED_DATA`. Avoid manual runs after `gc/state` was lost: use [`GC REBUILD`](#sql-gc-rebuild).
 - On a large backlog a round can take over 30 minutes. If the client's `receive_timeout` (300 s by default) expires first, the client disconnects, but the round goes on and may delete. Raise `receive_timeout`.
 - To see a deletion backlog drain, wait for an `Ok` round after which `blobs_condemned` in `system.cas_gc` is `0`.
 
@@ -283,7 +293,7 @@ For developers: [the operational surface of `GC`](/antalya/cas/architecture/garb
 
 ## `SYSTEM CAS GC REBUILD` {#sql-gc-rebuild}
 
-Queues a rebuild of the `GC` state from the ref logs, the ref snapshots and the manifests they name. Use it only when regular rounds fail on their own bookkeeping:
+Queues a rebuild of the `GC` state from the ref logs, the ref snapshots and the manifests they name. Use `FORCE` to restore [unknown pool statistics](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). Otherwise use it only when regular rounds fail on their own bookkeeping:
 
 - `gc/state` does not decode;
 - `gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD`;
@@ -297,7 +307,7 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 - **Run it on:** the server that holds the `GC` lease: its `gc_id` equals `leader_gc_id` in `system.cas_gc`. `leader_gc_id` can be empty or stale. When `gc/state` is absent or does not decode, no server holds the lease: run it on any one server. Its scheduler must run: run `SYSTEM CAS GC START` there first.
 - **`ON CLUSTER`:** do not. Run it once, on one server. Two servers that rebuild a lost state at once write the same generation, and the slower one can fail with `CORRUPTED_DATA`.
 - **Returns:** one [row](#output-gc-rebuild) with `status = 'Queued'`. It does not wait.
-- **The pool stays in service.** Reads, inserts and merges go on. No regular round runs until the rebuild round ends.
+- **The pool stays in service.** Reads, inserts and merges go on. The scheduler of this server runs the rebuild instead of its next regular round.
 - **Progress:** `system.cas_gc` shows `trigger = 'Rebuild'` and the running `phase`. The outcome is the `RoundFinish` row with `trigger = 'Rebuild'` in `system.cas_gc_log`. See [after a stop or a rebuild](/antalya/cas/operations/debugging#gc-stop-rebuild-outcome).
 
 ### When `FORCE` is needed {#rebuild-force}
@@ -322,12 +332,12 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 
 - It deletes no blob and no manifest, and condemns nothing. Like every round, it erases the catalog rows of finished table removals.
 - It drops every condemned row. Pending deletions of the pool start over. Deletion intents stay.
-- It does not reclaim a blob that no reference names after it. `cas-fsck` counts it in `blobs_unaccounted`.
+- It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`.
 - Parts removed after a table's last regular round can stay as `manifests_unreferenced` and `blobs_unaccounted` for tables it counts at the end of their ref log. The server log names each such table: ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the reason.
 - It does not free a blob counted in `blobs_with_stale_references`. The bytes stay.
 - After it commits, rounds work again, on any server that opens the pool.
 
-While `gc/state` does not parse, every regular round fails with `CORRUPTED_DATA`, `CANNOT_PARSE_ESCAPE_SEQUENCE` or `TOO_DEEP_RECURSION`, and a `DROP TABLE` of a `Live` table fails too. The rebuild replaces such a state. Do not use `DROP TABLE` to test for this damage: a drop that resumes a `Removing` table reads no `gc/state`.
+While `gc/state` does not parse, every regular round fails with `CORRUPTED_DATA`, `CANNOT_PARSE_ESCAPE_SEQUENCE` or `TOO_DEEP_RECURSION`, and the removal of a `Live` table fails too. In an `Atomic` database `DROP TABLE` returns, and the server retries the removal in the background. The rebuild replaces such a state. Do not use `DROP TABLE` to test for this damage: a drop that resumes a `Removing` table reads no `gc/state`.
 
 For developers: what the rebuild counts and where, in [garbage collection](/antalya/cas/architecture/garbage-collection#rebuild).
 
@@ -401,7 +411,7 @@ SYSTEM CAS DROP POOL MEMBER '<server_id>' FROM DISK 'cas'
 - **Privilege:** `SYSTEM CAS DROP POOL MEMBER`.
 - **Arguments:** both are quoted string literals.
 - **Run it on:** one live server of the pool, once. Never with `ON CLUSTER`: every host would run it against its own disk of that name, possibly in another pool.
-- **The member:** must be `Terminated` or `Fenced` in `system.cas_pool_members`. A hard-killed member shows `Live` or `Expired` until the `GC` leader fences it. A member whose mount lease object (`mount`) is absent is also claimed.
+- **The member:** must be `Terminated` or `Fenced` in `system.cas_pool_members`. A hard-killed member shows `Live` or `Expired` until the `GC` leader fences it. A member whose mount lease object (`mount`) is absent, while its `owner` and `epoch` exist, is also claimed.
 - **Before you run it:** do [the checks](/antalya/cas/operations/servers#remove-checks). Removing `a` also removes a member `a/b`.
 - **Space:** it removes references only. `GC` deletes the blobs in later rounds.
 - **Returns:** one [row](#output-drop-pool-member). Per-object failures are warnings in the row, not exceptions.
@@ -416,7 +426,7 @@ Refusals:
 | `server_root_id '<id>' contains '/'` | `BAD_ARGUMENTS` | Ids with `/` cannot be removed |
 | `CAS decommission '<id>': pool member is alive or contended` | `ABORTED` | The member is not terminal yet. The message names the holder. Wait for the fence, then run again |
 | `CAS decommission '<id>': the owner is now server_uuid=...` | `ABORTED` | Another server took the id meanwhile. Nothing was removed |
-| `CAS decommission '<id>': the owner was rewritten between the claim and the tombstone` | `ABORTED` | A rerun or a rejoin raced. Nothing was removed. Run again |
+| `CAS decommission '<id>': the owner was rewritten between the claim and the tombstone` | `ABORTED` | A rerun or a rejoin raced. Nothing was removed. Read the row of the id and follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 
 The offline twin is [`cas-drop-member`](/antalya/cas/reference/tools#cas-drop-member).
 
@@ -430,7 +440,7 @@ The counts describe the work of this run, whatever `status` is.
 | `server_root_id` | `String` | The member removed |
 | `status` | `LowCardinality(String)` | `Ok`: removal verified. `RetirementUnverified`: the run stopped before that; `warnings` say why |
 | `warnings` | `Array(String)` | Per-object failures and notes |
-| `namespaces_removed` | `UInt64` | Tables this run dropped. Their catalog rows stay `Removing` until `GC` deletes them |
+| `namespaces_removed` | `UInt64` | Tables this run dropped. A `Creating` row goes at once; the others stay `Removing` until `GC` deletes them |
 | `namespaces_already_removed` | `UInt64` | Catalog rows already `Removing`. Their refs are not in the counts below |
 | `namespaces_pending_gc` | `UInt64` | Catalog rows `GC` still has to delete. They need no rerun |
 | `refs_removed` | `UInt64` | Committed refs of the member removed |
@@ -438,3 +448,5 @@ The counts describe the work of this run, whatever `status` is.
 | `manifests_deleted` | `UInt64` | Leftover manifests of the member deleted |
 | `staging_objects_deleted` | `UInt64` | Staging objects of the member deleted |
 | `mount_objects_deleted` | `UInt64` | Loose objects of the member under `roots/<id>/` deleted. Never the mount lease object |
+
+All pages: [overview](/antalya/cas).

@@ -75,9 +75,9 @@ Every setting of the `CAS` layers is in exactly one group. This page is the only
 
 | Group | Settings |
 |---|---|
-| **Decide at deployment.** Set before the first production insert. Later the setting is ignored, starts an empty pool or subtree, or cannot be undone. [Plan a deployment](/antalya/cas/deployment#decide) gives the recommendation | `endpoint`, `cas_server_root_id`, `cas_blob_hash`, `cas_gc_shards`, `cas_scratch_path`, `http_keep_alive_timeout`, `http_keep_alive_max_requests`, `path` and `max_size` of an optional `type=cache` disk; table settings `min_bytes_for_wide_part` and `execute_merges_on_single_replica_time_threshold` |
+| **Decide at deployment.** Set before the first production insert. `endpoint`, `cas_server_root_id`, `cas_blob_hash` and `cas_gc_shards` cannot change later; the others can. [Plan a deployment](/antalya/cas/deployment#decide) gives the recommendation | `endpoint`, `cas_server_root_id`, `cas_blob_hash`, `cas_gc_shards`, `cas_scratch_path`, `http_keep_alive_timeout`, `http_keep_alive_max_requests`, `path` and `max_size` of an optional `type=cache` disk; table settings `min_bytes_for_wide_part` and `execute_merges_on_single_replica_time_threshold` |
 | **Change only for a stated reason.** The default fits the supported layout. The last column of the row names the reason | `cas_mount_lease_ttl_ms`, `cas_mount_renew_period_ms`, `cas_lease_safety_margin_ms`, `cas_attempt_timeout_ms`, `cas_request_window_ms`, `connect_timeout_ms`; `cas_staging_backend`; the four cache sizes; `cas_gc_interval_sec`, `cas_gc_snapshot_generations_to_keep`, `cas_gc_io_concurrency`, `cas_gc_blob_delete_initial_chunk_keys`, `cas_gc_blob_delete_max_keys_in_flight`; `cas_blob_hash_allow_new`, `cas_allow_packed_parts`; `gcs_max_conditional_put_bytes`, `search_orphaned_parts_disks`, the write bandwidth limits; server settings `cas_blob_upload_pool_size` and `cas_log_max_manifest_entries` |
-| **Never change.** Leave at the default | `cas_gc_enabled` (never `false`), `cas_unsafe_remount_no_delay`, `skip_access_check`, `cas_gc_bulk_delete_chunk_keys` and the twelve settings under [limits and budgets](#advanced-gc-pacing-settings), except three budgets for the first rounds [after an upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) |
+| **Keep the default in production.** | `cas_gc_enabled` (never `false`), `cas_unsafe_remount_no_delay`, `skip_access_check`, `cas_gc_bulk_delete_chunk_keys` and the twelve settings under [limits and budgets](#advanced-gc-pacing-settings), except three budgets for the first rounds [after an upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) |
 
 ## Disk settings {#disk-settings}
 
@@ -134,13 +134,13 @@ Notes on `cas_staging_backend = s3`:
 | `cas_gc_interval_sec` | `UInt64` | `60` | at least 1 | Seconds between `GC` rounds | Space should return sooner (shorter interval), or the request traffic should drop (longer) |
 | `cas_gc_snapshot_generations_to_keep` | `UInt64` | `3` | at least 2; `1` loads as `2` with a warning; `0` is refused | `GC` snapshot generations kept. To keep very many, set a large number | Rarely |
 | `cas_gc_io_concurrency` | `UInt64` | `48` | at least 1; `1 =` sequential | Threads of the `GC` request pool, per disk. `clickhouse-disks cas-migrate-pool --concurrency` defaults to it | The store answers `SlowDown`: set `16`. Or a big backlog drains too slowly |
-| `cas_gc_bulk_delete_chunk_keys` | `UInt64` | `1000` | 1 to 1000 | Most keys in one `GC` delete request | Rarely |
+| `cas_gc_bulk_delete_chunk_keys` | `UInt64` | `1000` | 1 to 1000 | Most keys in one `GC` delete request | Never: `GC` also respects the store's limit |
 | `cas_gc_blob_delete_initial_chunk_keys` | `UInt64` | `8` | 1 to 1000 | Keys per conditional blob-delete request that `GC` starts with. It adapts to the store while `GC` runs. See [blob-delete size](#gc-blob-delete-request-size) | A store where batches cost more per key than single deletes: `1` |
 | `cas_gc_blob_delete_max_keys_in_flight` | `UInt64` | `3072` | at least 1 | Keys one `GC` keeps in concurrent blob-delete requests | The store answers `SlowDown`: lower it |
 
 ### Limits and budgets {#advanced-gc-pacing-settings}
 
-These settings cap the work of one `GC` round. Never change them, except as [the upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) says. Where a cap is `0 =` unbounded, a round with a backlog can run long and delays the fence of a dead server. A capped phase carries the rest to the next round.
+These settings cap the work of one `GC` round. Keep the defaults, except as [the upgrade from 26.6](/antalya/cas/operations/upgrade#config-keys) says. Where a cap is `0 =` unbounded, a round with a backlog can run long and delays the fence of a dead server. A capped phase carries the rest to the next round.
 
 | Setting | Type | Default | Range | Meaning |
 |---|---|---|---|---|
@@ -230,7 +230,7 @@ The disk refuses to open writable unless all three hold:
 2. `cas_mount_renew_period_ms` + 2 × envelope + `cas_lease_safety_margin_ms` < `cas_mount_lease_ttl_ms`
 3. `cas_request_window_ms` > 2 × envelope (a read-only disk: > envelope)
 
-With the defaults, rule 2 leaves 14 s of scheduling slack, and the envelope must stay below 14 s: a disk `connect_timeout_ms` of `0` or of 4500 ms or more refuses to open. Lower the connect timeout, or raise the lease.
+With the defaults, rule 2 leaves 14 s of scheduling slack. The envelope must stay below 14 s. A disk `connect_timeout_ms` of `0`, or of 4500 ms or more, refuses to open. Lower the connect timeout, or raise the lease.
 
 ### Lease cutoffs: what happens when renewal fails {#lease-cutoffs}
 
@@ -271,7 +271,7 @@ These keys are not `CAS` settings, but `CAS` depends on them.
 
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
-| `endpoint` | disk | none | Pool prefix. At most 668 bytes after macro expansion. A changed value is a different, empty pool |
+| `endpoint` | disk | none | Pool prefix (with `key_template`: `key_compatibility_prefix`). At most 668 bytes after macro expansion. A changed value opens another pool, a new empty one if nothing is there |
 | `http_keep_alive_timeout` | disk | `5` | Seconds a connection stays open. Set `30` |
 | `http_keep_alive_max_requests` | disk | `100` | Requests per connection. Set `10000` |
 | `connect_timeout_ms` | disk | `1000` | Connect timeout of the S3 client. Part of the attempt envelope |
@@ -340,3 +340,5 @@ The line lists every `cas_*` disk setting in the order of the source, then `skip
 
 - ``CAS request budget in effect: ...`` shows the envelope and the write reserve.
 - ``CAS pool `<prefix>`: reader generation 4, token dialect etag`` shows the pool format and token dialect (`etag`, `generation` or `emulated`) when the pool opens.
+
+All pages: [overview](/antalya/cas).

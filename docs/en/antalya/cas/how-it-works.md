@@ -15,8 +15,8 @@ This page explains the main ideas of `CAS` well enough to run it. Read it after 
 
 A `MergeTree` part is a folder of files. On a `CAS` disk, the files of a part become three kinds of objects in the bucket:
 
-- **Blob.** One large part file, such as column data (`.bin`) or marks. The object name is the hash of the file content. Equal files get the same name, so the pool stores them once.
-- **Manifest.** The file list of one part. It names the blob of each large file. Small files (up to 1 MiB each, 16 MiB per part) are stored inside the manifest itself.
+- **Blob.** One part file stored as one object: column data (`.bin`), marks, `primary.idx`, or any file above 1 MiB. The object name is the hash of the file content. Equal files get the same name, so the pool stores them once.
+- **Manifest.** The file list of one part. It names the blob of each blob file. Other files (up to 1 MiB each, 16 MiB per part) are stored inside the manifest itself.
 - **Ref.** A pointer from a part name, such as `all_1_1_0`, to its manifest. Each table on each server has its own refs. Refs are stored as records in a log, the **ref log**.
 
 ```mermaid
@@ -71,14 +71,14 @@ When a server opens the pool for writing, it **mounts** it:
 2. It claims its mount lease: the object `gc/server-roots/<server id>/mount`.
 3. It starts the **mount lease**. The server renews it every 10 s (`cas_mount_renew_period_ms`). One renewal makes the lease valid for 40 s (`cas_mount_lease_ttl_ms`).
 
-A server writes to the pool only while its lease is valid. If renewals fail, for example during a network outage, the server pauses writes before the lease ends. `system.cas_disks` then shows `state = 'WritesPaused'`. Writes resume after the next successful renewal. See [writes are paused](/antalya/cas/operations/health#writes-paused).
+A server writes to the pool only while its lease is valid. If renewals fail, for example during a network outage, the server pauses writes before the lease ends. `system.cas_disks` then shows `state = 'WritesPaused'`. Writes resume after a renewal that leaves enough lease time. See [writes are paused](/antalya/cas/operations/health#writes-paused).
 
 A disk with `<readonly>true</readonly>` opens the pool without a mount. It claims no mount lease, writes nothing and runs no `GC`.
 
 ### Why several servers can share one pool {#why-sharing-works}
 
 - **Blobs never conflict.** Two servers that write the same content use the same key. A blob that already exists is reused.
-- **Each server writes only its own metadata.** A server writes its manifests and its lease under its server id, and refs only for its own tables. No other server changes them.
+- **Each server writes only its own metadata.** A server writes its manifests and its lease under its server id, and refs only for its own tables. Only the `GC` leader, when it fences a dead server, and member removal change another server's objects.
 - **Shared objects change only by conditional writes.** The catalog and the `GC` state are shared. A conditional write succeeds only if the object is still in the state the writer read. So two servers can never overwrite each other's change.
 - **One server deletes.** Only the `GC` leader deletes blobs, and a pool has one leader at a time.
 
@@ -98,10 +98,10 @@ For developers: [mounts and leases](/antalya/cas/architecture/mounts-and-leases)
 sequenceDiagram
     participant S as Server
     participant P as Pool prefix in the bucket
-    S->>S: Write the part files to local scratch and hash the large files
+    S->>S: Write the part files to local scratch and hash the blob files
     S->>P: PUT the manifest
     S->>P: PUT a ref log record, the precommit
-    loop each large file
+    loop each blob file
         S->>P: HEAD the blob
         alt blob is absent
             S->>P: PUT the blob
@@ -118,16 +118,16 @@ sequenceDiagram
     S->>P: PUT a ref log record, the rename to the final part name
 ```
 
-1. The server builds the part as usual. Large files go to local scratch space first (`cas_scratch_path`). The server hashes each large file.
+1. The server builds the part as usual. Blob files go to local scratch space first (`cas_scratch_path`). The server hashes each blob file.
 2. It writes the manifest (one `PUT`).
 3. It writes a **precommit** record to the ref log (one `PUT`). The precommit tells `GC` that the blobs of this manifest are in use, even before the part is visible.
-4. For each large file, it sends a `HEAD` for the blob.
+4. For each blob file, it sends a `HEAD` for the blob.
    - Blob absent: one `PUT`.
    - Blob exists: one `GET` of its deletion intent. With no intent, the server reuses the blob and sends no bytes. If the intent exists, `GC` marked the blob, so the server uploads it again (one more `PUT`).
 5. It writes the **promote** record (one `PUT`). Now the part exists.
 6. It renames the part from its temporary name to its final name: one more ref log record.
 
-So an insert of a part with `n` large files sends about `4 + 2n` requests, whether its blobs are new or reused. A reused blob sends no file bytes. A very large blob may take several requests (multipart upload).
+So an insert of a part with `n` blob files sends about `4 + 2n` requests, whether its blobs are new or reused. A reused blob sends no file bytes. A very large blob may take several requests (multipart upload).
 
 If the server cannot tell whether step 5 reached the store, the insert fails with `outcome is unknown`. The part may still appear. See [`CAS` commit errors](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
@@ -156,7 +156,7 @@ The drop delay of an `Atomic` database is `database_atomic_delay_before_drop_tab
 
 ### Replica fetch {#replica-fetch}
 
-When two replicas of a `ReplicatedMergeTree` table use disks on the same pool, a fetch moves no blob bytes. This is a **relink fetch**:
+When two replicas of a `ReplicatedMergeTree` table use disks on the same pool, a fetch normally moves no blob bytes. This is a **relink fetch**:
 
 1. The receiver asks the sender for the part and says which pools it uses.
 2. The sender sees that both are on the same pool. It sends the manifest, with its small files, instead of the file bytes.
@@ -178,7 +178,7 @@ Start the server with the same `cas_server_root_id` and the same `uuid` file as 
 ### A server that dies {#server-dies}
 
 1. Its lease stops renewing. About 60 s after its last renewal (with the defaults), `system.cas_pool_members` shows its row as `Expired`.
-2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for the lease time plus 5 % plus one renewal period (52 s with the defaults), the leader **fences** it. With 60 s rounds, this happens one to two minutes after the server died. The row then shows `Fenced`. A fenced server can never write again under its old lease.
+2. The `GC` leader checks the lease in each round. When the lease has stayed unchanged for the lease time plus 5 % plus one renewal period (52 s with the defaults), the leader **fences** it. With 60 s rounds, this is usually one to two minutes after the server died; a long round delays it. The row then shows `Fenced`, sometimes without `Expired` before it. A fenced server can never write again under its old lease.
 3. The other servers keep working. The dead server's refs stay, so its data stays in the pool.
 4. If the server comes back with its id and `uuid` file, it claims its mount lease again and continues.
 5. If it never comes back, remove it with `SYSTEM CAS DROP POOL MEMBER`. This drops its tables from the pool. Blobs that other servers use stay. Until then, the dead server's data keeps using space. Signs: [a server is gone](/antalya/cas/operations/health#member-gone). Procedure: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
@@ -244,13 +244,13 @@ What `CAS` does not do:
 
 ## Glossary {#glossary}
 
-Terms are in alphabetical order. "Related to" names a term that is often confused with this one.
+Terms are in alphabetical order. "See also" names terms that are often confused with this one.
 
-| Term | Meaning | Related to |
+| Term | Meaning | See also |
 |---|---|---|
-| Blob | One large part file stored as one object. Its name is the hash of the content. Stored once per pool | Manifest names blobs. A blob is shared by every part that has the same file |
+| Blob | One part file stored as one object. Its name is the hash of the content. Stored once per pool and hash algorithm | Manifest names blobs. A blob is shared by every part that has the same file |
 | Blob header | 256 bytes in front of the file bytes in every blob | Blob |
-| Bucket | An object store bucket. It can hold several pools | Bucket ⊃ pool prefix. One pool prefix = one pool |
+| Bucket | An object store bucket. It can hold several pools | Pool prefix. A bucket can hold several pool prefixes; one prefix is one pool |
 | Candidate, pending, standing | The states of a condemned blob inside `GC`: intent not yet confirmed, intent written and body still there, body deleted and intent still there | Condemned. Deletion intent |
 | Catalog | The list of tables in the pool, with the state of each: `Creating`, `Live`, `Removing`. Object `cas/ref_catalog` | Namespace: one catalog row per namespace |
 | Condemned | A blob that no part uses and that `GC` marked for deletion with a deletion intent. Deleted in a later round | Deletion intent. Garbage |
@@ -263,9 +263,9 @@ Terms are in alphabetical order. "Related to" names a term that is often confuse
 | `GC` | Garbage collection: the process that deletes unused blobs, manifests and old ref log records | `GC` leader, `GC` round |
 | `GC` leader | The one server of a pool that does the `GC` work. It holds the `GC` lease in `gc/state` | Mount lease: a different lease. `is_leader` in `system.cas_gc` |
 | `GC` round | One run of `GC`, every `cas_gc_interval_sec` seconds on each server. Only the leader's round does work | Fold: one step of a round |
-| Hash algorithm | The hash that names blobs, set by `cas_blob_hash` when the pool is created: `cityhash128` (default), `xxh3-128` or `sha256`. In object keys these are `ch128`, `xxh3` and `sha256` | Blob. Same setting on every server of the pool |
+| Hash algorithm | The hash that names blobs, set by `cas_blob_hash` when the pool is created: `cityhash128` (default), `xxh3-128` or `sha256`. In object keys these are `ch128`, `xxh3` and `sha256` | Blob. A pool can admit more than one: see [choosing the hash](/antalya/cas/configuration#choosing-blob-hash) |
 | Inline file | A small file (up to 1 MiB) stored inside the manifest, not as a blob | Manifest |
-| Manifest | The file list of one part version. It names a blob for each large file and holds the small files | Ref points to a manifest. Blob |
+| Manifest | The file list of one part version. It names a blob for each blob file and holds the other files | Ref points to a manifest. Blob |
 | Member removal | Dropping a server's tables from the pool with `SYSTEM CAS DROP POOL MEMBER`. The member then shows `Retired` | Pool member. Other pages say "decommission" |
 | Mount | A server opening the pool for writing: it claims and starts its mount lease | Server id: the name of the mount lease object. A read-only disk does not mount |
 | Mount lease | A time-limited right of one server to write to the pool. Renewed every 10 s, valid 40 s. Object `gc/server-roots/<server id>/mount`, the mount lease object | `GC` lease: a different lease. Fence |
@@ -273,10 +273,10 @@ Terms are in alphabetical order. "Related to" names a term that is often confuse
 | Orphan manifest | A manifest that no ref log record names, left by a write that stopped early. `GC` deletes it later | Manifest |
 | `Packed` part | A part stored as one archive file, `data.packed`, which becomes one blob. Off by default (`cas_allow_packed_parts`) | Blob |
 | Pool | All `CAS` objects under one pool prefix. Servers that share a pool share blobs | Pool prefix: where the pool lives. Pool member |
-| Pool format generation | The version of the object formats of a pool | An upgrade can require a migration of the pool |
+| Pool format generation | The version of the object formats of a pool | An upgrade can require a conversion of the pool: see [upgrade](/antalya/cas/operations/upgrade) |
 | Pool id | The unique id of a pool, in `_pool_meta`. A relink fetch needs the same pool id on both replicas | Pool |
 | Pool member | A server id that has a mount lease object in the pool. Listed in `system.cas_pool_members` | Server id. Removed with `SYSTEM CAS DROP POOL MEMBER` |
-| Pool prefix | The path in the bucket where a pool lives: the path of the disk's `endpoint` | Bucket ⊃ pool prefix. Prefixes of two pools must not overlap |
+| Pool prefix | The path in the bucket where a pool lives: the path of the disk's `endpoint` | Bucket. Prefixes of two pools must not overlap |
 | Precommit | A ref log record that reserves a part name for a manifest before its blobs are written. It keeps the blobs safe from `GC` | Promote |
 | Promote | The ref log record that makes a part visible. Written after all blobs exist | Precommit |
 | Ref | A pointer from a part name to its manifest | Ref log. Manifest |
@@ -288,5 +288,5 @@ Terms are in alphabetical order. "Related to" names a term that is often confuse
 | Token dialect | How the store marks object versions for conditional writes: `etag`, `generation` or `emulated`. One per pool | Conditional write |
 | Tombstone | A record that closes the writes of an earlier writer epoch in a ref log. A removed member's `owner` object has one too | Ref log. Member removal |
 | Wedged namespace | A table whose last ref log write has an unknown result. Its writes fail with a retryable error until the server resolves it. Developer pages call its ref log a "lane" | Ref log. Shown in `system.cas_disks` |
-| Write reserve | The lease time a server must have left to start a write: two attempt time limits (`cas_attempt_timeout_ms` plus the connect time limit) plus `cas_lease_safety_margin_ms`. Shown as `write_reserve_ms` in the server log | Mount lease. Below it, writes pause |
+| Write reserve | The lease time a server must have left to start a write: two [attempt envelopes](/antalya/cas/configuration#lease-quantities) plus `cas_lease_safety_margin_ms`. An envelope is `cas_attempt_timeout_ms` plus twice the connect cap. Shown as `write_reserve_ms` in the server log | Mount lease. Below it, writes pause |
 | Writer epoch | A counter that grows each time a server mounts. It orders the writes of one server id | Mount |

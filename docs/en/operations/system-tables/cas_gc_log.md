@@ -56,7 +56,7 @@ The round in flight is in [`system.cas_gc`](/operations/system-tables/cas_gc).
 | `gc_id` | `String` | Id of the GC scheduler that ran the round. |
 | `gc_round_attempt_id` | `String` | Id of the attempt. Every row of the attempt carries it, and so do its rows in [`system.cas_log`](/operations/system-tables/cas_log). It exists also for an attempt that never led or never committed. |
 | `gc_round_number` | `UInt64` | The GC round the attempt works toward. `0` until the attempt knows it: a folding round when it holds the GC lease, a rebuild during `ReplayOwners`. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed. |
-| `gc_generation` | `Nullable(UInt64)` | On a `RoundFinish` row, the generation the attempt wrote with the GC state. `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read `system.cas_gc` or run another round. A `Failed` or `Cancelled` row can have it: the exception came after the commit. |
+| `gc_generation` | `Nullable(UInt64)` | On a `RoundFinish` row: the generation the attempt wrote with the GC state. `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read `system.cas_gc` or run another round. A `Failed` or `Cancelled` row can have a value: the exception came after the commit. |
 | `trigger` | `LowCardinality(String)` | `Scheduled`, `Manual` or `Rebuild`. |
 | `blobs_newly_condemned` | `UInt64` | Blobs the attempt marked for deletion. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies. |
@@ -90,7 +90,7 @@ The round in flight is in [`system.cas_gc`](/operations/system-tables/cas_gc).
 | `RoundFinish` | `Failed` | An exception ended the round, or a rebuild refused. `error` says why. A refusal that throws has its code in `error_code`. Any other refusal has `0`. |
 | `RoundFinish` | `Cancelled` | A stop ended the round: `SYSTEM CAS GC STOP`, a killed or timed-out manual query, or the disk's shutdown. |
 
-- A round with deletion suppressed is still `Ok`. See `is_deletion_suppressed`.
+- A round that folds with deletion suppressed ends `Ok`. A deferred round also deletes nothing, and ends `TooFewChanges`. Read `status` and `is_deletion_suppressed` together.
 - The next scheduled round retries a failed fold. A refused rebuild is not retried: its request is consumed.
 - A rebuild that found another server holding the GC lease is `NotLeader`. A rebuild refused for any other reason, such as `gc/state` readable again without `FORCE` or changed under the rebuild, is `Failed` with the refusal in `error`.
 - These codes clear without intervention: `S3_ERROR`, `NETWORK_ERROR`, `TIMEOUT_EXCEEDED`, `SOCKET_TIMEOUT` (the store refused or timed out), `ABORTED` (another GC leader moved the GC state), and `MEMORY_LIMIT_EXCEEDED` (a manual round hit the query's memory limit). Any other code needs a look.

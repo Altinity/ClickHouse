@@ -23,7 +23,7 @@ This page is for the reader who ran [two servers, one bucket](/antalya/cas/two-s
 
 ## The layout {#layout}
 
-**Use `CAS` as the cold tier of a storage policy.** The hot tier is a local disk. A TTL rule or `MOVE PARTITION` sends older parts to the `CAS` volume. This is the layout that is [generally available](/antalya/cas#what-it-is-for), and every example in these docs uses it.
+**Use `CAS` as the cold tier of a storage policy.** The hot tier is a local disk. A TTL rule or `MOVE PARTITION` sends older parts to the `CAS` volume. This is the layout that is [generally available](/antalya/cas#what-it-is-for), and the production examples use it.
 
 Why: fresh data changes fast, and `GC` work grows with the number of parts and how fast they change. The cold tail changes slowly, and sharing between replicas pays most there.
 
@@ -49,7 +49,7 @@ Why: each pool has one `GC` leader. Its load grows with the writes and the metad
 - The expanded `endpoint` must be the same on every replica of the shard, and different between shards.
 - It is the pool prefix: at most 668 bytes after macro expansion. The first start on a new prefix checks it.
 - A prefix must not lie inside another pool's prefix. `CAS` does not detect it.
-- A changed `endpoint` on an existing disk is a different, empty pool. The old parts stay where they were.
+- A changed `endpoint` on an existing disk opens another pool, usually empty. The old parts stay where they were.
 - Each pool's credential is its trust boundary. Give the key rights on one prefix only: see [rights](/antalya/cas/bucket-requirements#rights) and [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not).
 
 ## Server ids {#server-ids}
@@ -242,3 +242,5 @@ SELECT disk_name, server_root_id, pool_id, state FROM system.cas_disks;
 Each server shows one row for its disk with `state` `Live`. The two replicas of a shard show the same `pool_id` and different `server_root_id` values. Different shards show different `pool_id` values. A shard whose replicas show different ids has a typo in the `endpoint` or a different `shard` macro: see [common mistakes](/antalya/cas/two-servers#mistakes).
 
 Then add the [merge threshold](#merges) and the [`Compact` limit](#compact-parts) to the table settings, and run the [checks before production](/antalya/cas/two-servers#before-production).
+
+Next: [health checks](/antalya/cas/operations/health). All pages: [overview](/antalya/cas).

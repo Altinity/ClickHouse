@@ -11,7 +11,7 @@ doc_type: 'guide'
 
 `CAS` is a disk type for `MergeTree` tables on object storage such as S3. It stores each large part file once in the bucket, under a name that is the hash of its content. Servers that share one bucket path (a pool) share these files, so replicas hold one copy of the data. All `CAS` metadata is in the bucket. `CAS` stores nothing in `Keeper`.
 
-`CAS` is part of Altinity Antalya builds. Start here, in this order: [quick start](/antalya/cas/quick-start), [bucket requirements](/antalya/cas/bucket-requirements), [two servers](/antalya/cas/two-servers), [health checks](/antalya/cas/operations/health). To see how it works, read [how CAS works](/antalya/cas/how-it-works).
+`CAS` is part of Altinity Antalya builds. Trial on one server: [quick start](/antalya/cas/quick-start). Production: [bucket requirements](/antalya/cas/bucket-requirements), then [two servers](/antalya/cas/two-servers), then [health checks](/antalya/cas/operations/health). Background: [how CAS works](/antalya/cas/how-it-works).
 
 ## What it is for {#what-it-is-for}
 
@@ -21,7 +21,7 @@ doc_type: 'guide'
 | `CAS` as the only storage of a table | Possible, not recommended, not generally available |
 | Servers added and removed dynamically on one shared pool | Possible, not recommended, not generally available |
 
-The docs and the examples use the cold tier layout.
+The production examples use the cold tier layout. The quick start uses one `CAS` disk for a trial.
 
 On a cluster with many shards, use one pool per shard: put `{shard}` in the pool prefix. Each pool has one `GC` leader, and its load grows with the writes and the metadata changes of every server on the pool. One pool per shard keeps that load per shard.
 
@@ -77,8 +77,11 @@ The table lists every page.
 | Check that my bucket qualifies | [Bucket requirements](/antalya/cas/bucket-requirements) |
 | Run two servers on one bucket | [Two servers, one bucket](/antalya/cas/two-servers) |
 | Run one server with a `CAS` cold tier on S3 | [One server only](/antalya/cas/two-servers#one-server) |
-| Choose a layout, pools, server ids and caches before production | [Plan a deployment](/antalya/cas/deployment) |
+| Choose a layout, pools, server ids, caches and the settings to decide before production | [Plan a deployment](/antalya/cas/deployment) |
 | Check that a running pool is healthy | [Health checks](/antalya/cas/operations/health) |
+| An alert fired | [Alert rules](/antalya/cas/operations/monitoring#alert-rules): meaning and first action of each rule |
+| An `INSERT` failed with a CAS message: was the data written? | [Failed insert](/antalya/cas/operations/health#failed-insert) |
+| The bucket grows while the tables stay the same size | [Bucket grows](/antalya/cas/operations/troubleshooting#bucket-grows) |
 | Build dashboards and alerts | [Monitoring](/antalya/cas/operations/monitoring). Ready-made Grafana dashboards and Prometheus rules: `utils/cas-monitoring/` in a checkout of your version; see its `README.md` |
 | Estimate bucket size and request cost | [Capacity and cost](/antalya/cas/operations/capacity) |
 | Upgrade a 26.6 pool | [Upgrade from 26.6](/antalya/cas/operations/upgrade) |
@@ -90,7 +93,7 @@ The table lists every page.
 | Look up a setting: type, default, range | [Settings reference](/antalya/cas/configuration) |
 | Look up a `SYSTEM CAS` statement: syntax, privilege, output | [`SYSTEM CAS` statements](/antalya/cas/reference/statements) |
 | Look up an offline `clickhouse-disks` command: flags, output, exit codes | [Offline tools](/antalya/cas/reference/tools) |
-| Look up a system table | [`cas_disks`](/operations/system-tables/cas_disks), [`cas_pool_members`](/operations/system-tables/cas_pool_members), [`cas_gc`](/operations/system-tables/cas_gc), [`cas_gc_log`](/operations/system-tables/cas_gc_log), [`cas_log`](/operations/system-tables/cas_log) |
+| Look up a system table | [`cas_disks`](/operations/system-tables/cas_disks) (disk state), [`cas_pool_members`](/operations/system-tables/cas_pool_members) (servers), [`cas_gc`](/operations/system-tables/cas_gc) (`GC` now), [`cas_gc_log`](/operations/system-tables/cas_gc_log) (`GC` rounds), [`cas_log`](/operations/system-tables/cas_log) (part writes, mounts) |
 | Look up a metric or an event | Which to watch: [key metrics](/antalya/cas/operations/monitoring#key-metrics). All of them: [events](/antalya/metrics-and-events#cas), [metrics](/antalya/metrics-and-events#cas-metrics) |
 | Look up an error message: code, meaning, fix | [CAS error messages](/antalya/cas/reference/errors) |
 | Know which objects are in the bucket | [What is in the bucket](/antalya/cas/bucket-layout) |

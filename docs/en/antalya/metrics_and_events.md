@@ -123,7 +123,7 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 | `CASGCFoldsSuppressed` | `Number` | GC folds that ran with blob and deletion-intent deletion switched off: an anomaly, an incomplete reference frontier, a held table, an unconfirmed parent, or a stop request during the intake. See `is_deletion_suppressed` in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#columns). |
 | `CASGCNamespaceCleanupLeaks` | `Number` | Dropped tables whose objects the GC janitor could not confirm as reclaimed, because `HEAD` or a delete failed. Each is logged. It only leaves objects behind: it does not stop GC. |
 | `CASGCRetiredBodyDeleteFailed` | `Number` | `pending` rows with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
-| `CASGCStuckRemovals` | `Number` | Times GC planning saw a `Removing` table that had been removing for at least `gc_stuck_removal_rounds` rounds (default 10) without cleanup evidence. Diagnostic only. |
+| `CASGCStuckRemovals` | `Number` | Times GC planning saw a `Removing` table that had been removing for at least 10 rounds (built in, not a setting) without cleanup evidence. Diagnostic only. |
 | `CASGCReadAheadHits` | `Number` | GC reads started ahead of the fold. Counted once per read family per round. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
 | `CASGCReadAheadMisses` | `Number` | GC reads the fold made inline because nothing had started them ahead. All reads at `cas_gc_io_concurrency` 1. |
 | `CASGCReadAheadWasted` | `Number` | GC reads started ahead and never taken by the fold, for example reads past a hold or past the end of the time slice. |
@@ -150,7 +150,7 @@ These counters cover ref-log appends, recovery, snapshots, and reachability edge
 | `CASRefCatalogConflictPause` | `Number` | Pauses of the ref catalog update loop after it lost a race to another writer with no transport fault. The first clean loss of a run has no pause and is not counted. |
 | `CASRefCheckpointNotAdvanced` | `Number` | Ref-table snapshot publications whose `_ckpt` checkpoint could not be advanced (fenced out, refused, contended or failed). The snapshot is durable but not yet used for cleanup. Recovery replays from an older base. |
 | `CASRefCleanupStoppedAuthorityUnverified` | `Number` | Ref cleanup passes stopped because the catalog or `gc/state` could not be read, `gc/state` was absent, or the catalog was ambiguous. The warning in the log names the cause. |
-| `CASRefNeedsRecovery` | `Number` | Ref append lanes moved to `NeedsRecovery` because a durable transaction could not be installed. Such a lane refuses writes, snapshots and confirmation until durable replay completes. Recovery can already be complete: read the current `namespaces_wedged` in `system.cas_disks`. |
+| `CASRefNeedsRecovery` | `Number` | Ref append lanes moved to `NeedsRecovery` because a durable transaction could not be installed. Such a lane refuses writes, snapshots and confirmation until durable replay completes. Recovery can already be complete: check the log for recovery warnings. `namespaces_wedged` in `system.cas_disks` counts unresolved appends only and can be `0` while recovery is required. |
 | `CASRefQueueWaitMicroseconds` | `Microseconds` | Total time ref writers spent from enqueue to the completion of their batch. Compare its rate with `CASRefBatchedMutations` and store latency before blaming contention. |
 | `CASRefRecoveryEpochSealed` | `Number` | Ref tombstones written by recovery, only when the epoch a chain ends in may have ended uncleanly. Growth follows unclean restarts. |
 | `CASRefRecoveryRetries` | `Number` | Ref-table recovery attempts retried after a transient store error. A nonzero value means transient store trouble during table startup. |
@@ -185,8 +185,8 @@ window.
 | `CASMountLeasesLost` | `Number` | Losses of an operational mount lease (`Live` to not live), counted once per loss and recovery. |
 | `CASMountWritePauses` | `Number` | Pauses of writes on this server because the mount lease had too little time left, counted once per lease deadline under which writes were seen paused. A pause that ends before a renewal, a metrics update or a read of `system.cas_disks` is not counted. A pause after the lease was lost is in `CASMountLeasesLost`. Alert on the asynchronous metric `CASDiskIsLive`: this counter shows how often it happened. |
 | `CASMountRenewalRetries` | `Number` | Physical conditional renewal `PUT`s sent after the first attempt of one logical lease renewal. |
-| `CASAdmissionRefusedReads` | `Number` | Reads of table refs (listing parts, opening part files, checking a table exists) refused because the mount lease had too little time left or was lost, or the table runtime was detached. The query fails with code 210. For a short lease, a retry after the next confirmed renewal helps. A rate above zero means the lease is not renewed in time: see `CASMountWritePauses` and `system.cas_disks`. Reads fail in the last `cas_lease_safety_margin_ms` before the deadline even when they need no store request. A read of a table that is not loaded yet is not counted. |
-| `CASAdmissionRefusedWrites` | `Number` | Write-path admissions (publishing, committing or removing parts and tables, recovering table refs) refused for the same causes. The query fails with code 210. One insert can count more than once. An `INSERT` refused earlier, at the manifest upload, is counted in `CASRequestGaveUp` and `CASRetryLater` instead. |
+| `CASAdmissionRefusedReads` | `Number` | Reads of table refs (listing parts, opening part files, checking a table exists) refused because the mount lease had too little time left or was lost, or the table runtime was detached. The query fails with code 210. For a short lease, a retry after the next confirmed renewal helps. A rate above zero means the lease is not renewed in time: see `CASMountWritePauses` and `system.cas_disks`. Reads fail in the last `cas_lease_safety_margin_ms` before the deadline even when they need no store request. A read of a table that is not loaded yet is not counted. One query can count several refusals when it retries or reads several tables. |
+| `CASAdmissionRefusedWrites` | `Number` | Write-path admissions (publishing, committing or removing parts and tables, recovering table refs) refused for the same causes. The query fails with code 210. One insert can count more than once. A refusal during ref recovery that a read triggered counts here, not in `CASAdmissionRefusedReads`. An `INSERT` refused earlier, at the manifest upload, is counted in `CASRequestGaveUp` and `CASRetryLater` instead. |
 | `CASMountRenewalDeadlineExceeded` | `Number` | Bounded lease renewals (start-up and remount re-anchors, and the background renewal of a member removal) stopped by the lease-safety deadline. Growth means the last confirmed lease had too little safe time for another attempt. |
 
 #### Remount {#cas-remount}
@@ -208,7 +208,7 @@ These counters cover the shared CAS request engine: attempts, reissues, refusals
 | `CASRequestGaveUp` | `Number` | Writes that ended without a proven outcome: at a deadline, on a lost mount fence, at the attempt cap, or unresolved. A nonzero value means callers are asked to retry later. Includes a write refused before any request was sent, and a write proven durable that then lost its admission. |
 | `CASRequestRefused` | `Number` | Writes the store refused and proved never applied: a malformed request, an entity too large, or an access or credential denial that got no credential refresh. |
 | `CASRequestReissue` | `Number` | Retries the request engine admits, immediate or after a pause. A counted retry can end before another request is sent. |
-| `CASRetryLater` | `Number` | CAS retry-later errors created on this server (`NETWORK_ERROR` with a message ending in `retrying later`), once even when several callers share one error. A failure counted in `CASRequestGaveUp` is counted here again when it becomes this error. Chart `rate(ClickHouseProfileEvents_CASRetryLater[5m])`. Do not add it to `CASRequestGaveUp`. |
+| `CASRetryLater` | `Number` | CAS retry-later errors created on this server (`NETWORK_ERROR` with a message ending in `retrying later`), once even when several callers share one error. A failure counted in `CASRequestGaveUp` is counted here again when it becomes this error. Chart `rate(ClickHouseProfileEvents_CASRetryLater[5m])`. Do not add it to `CASRequestGaveUp`. The matching warnings are rate limited to one per 30 seconds per kind: count the event, not log lines. |
 
 #### Hot-key lane {#cas-hot-key}
 
@@ -529,7 +529,7 @@ when its figure is unknown.
 | Metric | Counts | Also absent when |
 | --- | --- | --- |
 | `CASPoolNamespacesLive`, `CASPoolNamespacesCreating`, `CASPoolNamespacesRemoving` | Tables in the catalog by state | |
-| `CASPoolNamespacesStuckRemoving` | Tables `Removing` for at least `gc_stuck_removal_rounds` rounds without cleanup evidence | |
+| `CASPoolNamespacesStuckRemoving` | Tables `Removing` for at least 10 `GC` rounds without cleanup evidence. 10 is built in, not a setting | |
 | `CASPoolNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest `Removing` table was dropped. See [dropped tables waiting](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No table is `Removing`, or its drop round is unknown |
 | `CASPoolNamespacesHeld` | Tables whose ref log the fold did not read to its end | |
 | `CASPoolServerRootsLive`, `CASPoolServerRootsFenced` | Server ids GC counts as live, and server ids it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | |
@@ -557,7 +557,7 @@ seal stores, so they survive a restart and a change of leader. A new pool starts
   `blobs_reachable_stored_bytes`.
 
 The `CASFsck*` metrics are numbers of the last `SYSTEM CAS FSCK` this server ran. Each is `CASFsck` plus a field of the
-result in `PascalCase`, with `gc` as `GC`. The fields are in [`FSCK` output](/antalya/cas/operations/debugging#output-fsck).
+result in `PascalCase`, with `gc` as `GC`. The fields are in [`FSCK` output](/antalya/cas/reference/statements#output-fsck).
 Only the fields in the table above are metrics. They are absent until the server runs a scan, and a restart clears
 them. Other servers of the pool never have them. A scan that fails with an exception keeps the previous numbers and raises
 `CASFsckRunsFailed`. A scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. `CASFsckStatus`

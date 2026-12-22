@@ -66,15 +66,15 @@ Every fact of a row is in a typed column. Select rows with `event_type`, `status
 | `gc_condemn_round_number` | `UInt64` | GC round that condemned the blob. |
 | `remount_number` | `UInt64` | Ordinal of the remount the event belongs to. |
 | `lease_renewal_number` | `UInt64` | Sequence of the mount lease renewal. |
-| `lease_write_id` | `String` | Write attempt of the mount lease renewal. |
+| `lease_write_id` | `String` | First 12 hex digits of the write attempt id of the mount lease renewal. Correlate with `server_root_id`, `writer_epoch` and `lease_renewal_number`. |
 | `payload_bytes` | `Nullable(UInt64)` | Data bytes the object carries. On a manifest row with `is_files_truncated = 0`, `payload_bytes = arraySum(files.payload_bytes)`. |
 | `stored_bytes` | `Nullable(UInt64)` | Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body. |
-| `duration_microseconds` | `Nullable(UInt64)` | Duration of the operation, measured with millisecond precision. |
+| `duration_microseconds` | `Nullable(UInt64)` | Duration of the operation in microseconds. Some events measure it in whole milliseconds. |
 | `attempts` | `Nullable(UInt64)` | Attempts made for the thing the row reports. `NULL` when not counted. A read or `HEAD` counts requests sent, a write counts write attempts (the reads that settle a write are not counted), a `NamespaceFoldHold` row counts hold attempts. See [Attempts by event](#attempts). |
 | `transport` | `LowCardinality(String)` | How a `BlobWrite` sent the body: `streaming` or `server_side_copy`. |
 | `files_count` | `UInt64` | Files of the manifest. The full count, also when `files` is cut. |
 | `is_files_truncated` | `UInt8` | `1` when `files` was cut to [`cas_log_max_manifest_entries`](/antalya/cas/configuration#server-settings). |
-| `files` | `Nested` | Files of the manifest, at most `cas_log_max_manifest_entries`: `files.name`, `files.storage`, `files.payload_bytes`, `files.blob_hash`. |
+| `files` | `Nested` | Files of the manifest, at most `cas_log_max_manifest_entries`. Each subcolumn below is an array, in the same order: `Array(String)`, `Array(Enum8)`, `Array(UInt64)`, `Array(String)`. |
 | `files.name` | `String` | Path of the file in the part. |
 | `files.storage` | `Enum8` | `inline`: the bytes are in the manifest. `blob`: the bytes are in a blob. |
 | `files.payload_bytes` | `UInt64` | Data bytes of the file. |
@@ -86,7 +86,7 @@ Every fact of a row is in a typed column. Select rows with `event_type`, `status
 |---|---|
 | `ManifestWrite` | Write attempts of the manifest `PUT`. |
 | `ManifestRead` | `GET` requests sent for the manifest. Rows exist only for reads that failed: a read that needed retries and then succeeded leaves no row. |
-| `BlobWrite`, `BlobReuse`, `BlobIntentObserve` | Publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did. `HEAD` requests are not counted here: see `BlobProbe`. |
+| `BlobWrite`, `BlobReuse`, `BlobIntentObserve` | Publications the part write sent for the blob so far: `PUT`, multipart upload or server-side copy. `NULL` when it sent none. `HEAD` requests are not counted here: see `BlobProbe`. `BlobReuse` with `attempts = 1`: an earlier publication of this write failed, and the next `HEAD` found the body. That publication landed, or another writer's did. |
 | `BlobProbe` | `HEAD` requests sent. At least `2` on an `Ok` row. |
 | `NamespaceFoldHold` | Hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position. |
 | `PrecommitAdd`, `RefPublish`, `RefRepoint`, `RefMove`, `RefDrop`, `PrecommitRemove` | Write attempts of the ref-log append that carried the change. Rows with the same `ref_log_id` share the value: do not sum it over rows. `NULL` on `PrecommitRemove` with `reason` `ObjectAbsent` or `WriterSuperseded`. |

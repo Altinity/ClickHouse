@@ -42,17 +42,20 @@ This page answers questions about a [`CAS`](/antalya/cas/how-it-works#glossary) 
 
 **Do this first when a finding says data may be lost.** Stop `GC` while you look at an object that must not be condemned or deleted. A stop on one server does not protect the object: another server can take over `GC`, and a manual `SYSTEM CAS GC RUN` still runs on a stopped scheduler.
 
-1. Run `SYSTEM CAS GC STOP cas` on every server that can lead the pool. Make sure nobody runs `SYSTEM CAS GC RUN`.
+1. Run this on every server that can lead the pool. Make sure nobody runs `SYSTEM CAS GC RUN`.
+
+    ```sql
+    SYSTEM CAS GC STOP cas;
+    ```
+
 2. Wait until each `STOP` returns. It waits for the round in flight.
 3. Check that `system.cas_gc` shows `state = 'Stopped'` on each of them. Write down which servers you stopped.
-4. Do not restart these servers while you investigate: a restart starts `GC` again.
-5. When you have clearance to let deletion go on, run `SYSTEM CAS GC START cas` on exactly the servers you stopped.
+4. Investigate. Do not restart these servers meanwhile: a restart starts `GC` again.
+5. Start `GC` again only when you have clearance to let deletion go on, and only on the servers you stopped:
 
-```sql
-SYSTEM CAS GC STOP cas;
--- investigate, for example: cas-inspect the key of one blob
-SYSTEM CAS GC START cas;
-```
+    ```sql
+    SYSTEM CAS GC START cas;
+    ```
 
 What a stop interrupts and what it does not: [`GC STOP` and `START`](/antalya/cas/reference/statements#sql-gc-stop-start).
 
@@ -126,7 +129,7 @@ ORDER BY event_time DESC LIMIT 10;
 | You see | It means | Do |
 |---|---|---|
 | `last_success_time` is `NULL` | This server has not finished a round as [`GC` leader](/antalya/cas/how-it-works#glossary) since it started | Run the queries on the leader. `leader_server_root_id` names it when known |
-| `is_leader = 0` | Another server leads `GC` for this pool | Run the queries on the leader. A manual run can still take a free lease here |
+| `is_leader = 0` | This server does not lead `GC`. If no server of the pool shows `1`, the pool has no leader | Run the queries on the leader. A manual run can still take a free lease here |
 | `state = 'Stopped'` | `SYSTEM CAS GC STOP` ran here, or the scheduler stopped by itself: look for `the queued request is dropped` and `entered IdentityLost` or `Vanished` in the server log | See [`GC STOP` and `START`](/antalya/cas/reference/statements#sql-gc-stop-start) |
 | `blobs_newly_condemned` grows, `blobs_scheduled_for_deletion` stays `0` | Blobs are [condemned](/antalya/cas/how-it-works#glossary), but their [deletion intents](/antalya/cas/how-it-works#glossary) are never confirmed | Check `CASGCIntentCreatesUnconfirmed` and the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
 | `status = 'Failed'`, `error` has a store error about `blob-intents/` | The store refuses an intent create or delete | Fix the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
@@ -172,7 +175,7 @@ LIMIT 5 BY disk_name;
 
 ## One `GC` round {#gc-round-detail}
 
-Every round attempt writes to [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) a `RoundStart` row, one `PhaseFinish` row per phase it reached, and a `RoundFinish` row. `gc_round_attempt_id` links them. A phase row has the phase's `duration_microseconds`, `ProfileEvents` and `phase_metrics`.
+Every round attempt writes to `system.cas_gc_log` a `RoundStart` row, one `PhaseFinish` row per phase it reached, and a `RoundFinish` row. `gc_round_attempt_id` links them. A phase row has the phase's `duration_microseconds`, `ProfileEvents` and `phase_metrics`.
 
 One attempt, in order:
 
@@ -365,6 +368,8 @@ The server log, at the default level, has no line for the first retry. Each retr
 | `Failed`, `ErrorPermanent` | A local failure, or the store proved the write did not apply. The background renewal tries again |
 | `Failed`, empty `reason` | A defect: [file a bug](#filing-a-bug) with the rows around it |
 
+**Who fenced this server.** Take `server_root_id` of the affected server from `system.cas_pool_members` (`is_local = 1`). On each possible `GC` leader, search `system.cas_log` for `event_type = 'MountFence'` with that `server_root_id`: its `hostname` is the server that fenced it. On the fenced server, a `MountRemount` row follows.
+
 Writes resume after an `Ok` renewal only if it left enough lease time; see [writes paused](/antalya/cas/operations/health#writes-paused).
 
 A `MountRemount` row is one whole remount attempt, numbered by `remount_number`. `Ok` restored `Live` under the new `writer_epoch`. For `Failed`, `error` starts with the step where it stopped. Other statuses and reasons: [`system.cas_log` reasons](/operations/system-tables/cas_log#reasons).
@@ -478,6 +483,12 @@ clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"
 
 ### Read the result {#output-fsck}
 
+The server that ran the last scan shows its numbers without a new scan:
+
+```sql
+SELECT metric, value FROM system.asynchronous_metrics WHERE metric LIKE 'CASFsck%' ORDER BY metric;
+```
+
 | Column | Value | Do |
 |---|---|---|
 | `status` | `Ok` | Nothing. The scan covered the pool and found no hard finding |
@@ -519,3 +530,5 @@ Collect these before you change anything on the pool. The live views show only t
 9. If you can repeat it: the exact `CREATE TABLE`, `INSERT` and `ALTER` statements that trigger it.
 
 Save a table to a file with `clickhouse-client --format TSVWithNames --query "SELECT * FROM system.cas_disks" > cas_disks.tsv`.
+
+All pages: [overview](/antalya/cas).

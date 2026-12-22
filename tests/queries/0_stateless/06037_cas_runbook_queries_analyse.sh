@@ -40,6 +40,8 @@ PAGES=(
 # statement fails the test.
 SKIP=(
     "antalya/cas/two-servers.md|SELECT count() AS objects, formatReadableSize(sum(_size)) AS size|reads the bucket through s3(), so the analysis would connect to the store"
+    "antalya/cas/operations/health.md|SELECT hostName() AS host, disk_name, state, is_read_only, write_admission_remaining_milliseconds > 0 AS can_write|clusterAllReplicas() needs a cluster of the server config; the same columns are analysed in the one-server block above it"
+    "antalya/cas/operations/health.md|SELECT hostName() AS host, state, is_leader, last_success_time, blobs_condemned_oldest_age_rounds|clusterAllReplicas() needs a cluster of the server config; the same columns are analysed in the one-server block above it"
 )
 
 WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}"

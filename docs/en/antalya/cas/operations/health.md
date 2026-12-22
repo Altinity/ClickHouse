@@ -11,16 +11,33 @@ doc_type: 'guide'
 
 Run these checks to see whether a CAS pool is healthy. Each check is one query, one metric and one alert rule. Terms are in the [glossary](/antalya/cas/how-it-works#glossary). All pages: [overview](/antalya/cas).
 
-**Short on time? Look at checks 1, 2 and 3 every morning:** the disk accepts writes, one server leads `GC`, garbage does not pile up.
+**Daily check: checks 1, 2 and 3.** The disk accepts writes, one server leads `GC`, garbage does not pile up. On one server:
+
+```sql
+SELECT disk_name, state, is_read_only, write_admission_remaining_milliseconds > 0 AS can_write FROM system.cas_disks;
+SELECT disk_name, state, is_leader, last_success_time, blobs_condemned_oldest_age_rounds FROM system.cas_gc;
+```
+
+On all servers at once ([find `<cluster>`](#check-gc-leader)):
+
+```sql
+-- change: <cluster>, the disk name
+SELECT hostName() AS host, disk_name, state, is_read_only, write_admission_remaining_milliseconds > 0 AS can_write
+FROM clusterAllReplicas('<cluster>', system.cas_disks) WHERE disk_name = 'cas';
+SELECT hostName() AS host, state, is_leader, last_success_time, blobs_condemned_oldest_age_rounds
+FROM clusterAllReplicas('<cluster>', system.cas_gc) WHERE disk_name = 'cas';
+```
+
+Healthy: every writing server is `Live` with `is_read_only` = `0` and `can_write` = `1`; exactly one `is_leader` = `1` per pool (with one pool per shard: per shard); no `Stopped`; `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 and not above yesterday's value.
 
 | I see | Go to |
 |---|---|
-| `state` is not `Live`, `WritesPaused`, `INSERT` fails with code 210 | [Bad state A](#writes-paused) |
+| `state` is `WritesPaused` or not `Live`; or `INSERT` fails with code 210 | [Bad state A](#writes-paused) |
 | An `INSERT` failed with a CAS error: was the data written? | [Failed insert](#failed-insert) |
 | No `GC` leader, `Stopped`, garbage grows | [Bad state B](#gc-not-running), [E](#garbage-piling-up) |
 | A server does not answer, a member is `Expired` or `Fenced` | [Bad state C](#member-gone) |
 | A server does not finish its start after a hard kill | [Restart wait](#restart-wait) |
-| `S3ReadRequestsThrottling` rises | [Bad state D](#store-throttling) |
+| `S3ReadRequestsThrottling` or `S3ReadRequestsErrors` rises | [Bad state D](#store-throttling) |
 | `system.cas_log` or `system.cas_gc_log` do not exist | [Enable the log tables](/antalya/cas/operations/monitoring#enable-logs) |
 
 ## The checks {#checks}
@@ -62,12 +79,18 @@ SELECT disk_name, state, is_leader, last_success_time FROM system.cas_gc;
 
 Healthy, across all servers of the pool:
 
-- Exactly one server has `is_leader` = `1`, with `state` `Idle` or `Running`. The others show `Follower`.
+- Exactly one server of the pool has `is_leader` = `1`, with `state` `Idle` or `Running`. The others show `Follower`. `is_leader` is what each server believes: compare all servers of the pool.
 - On the leader, `last_success_time` is recent. No server shows `Stopped`.
 
-To see all servers in one query, use `clusterAllReplicas('<cluster>', system.cas_gc)`. `<cluster>` is a cluster of `remote_servers` in the server config: `SELECT DISTINCT cluster FROM system.clusters`. `cas_gc_interval_sec` (60 s by default) is a wait between rounds, not a schedule. After a leader stops, another server takes over in about 1 to 2 minutes with the default interval.
+To see every server in one query, use `clusterAllReplicas('<cluster>', system.cas_gc)`. `<cluster>` is a cluster of `remote_servers` in the server config. Find it with:
 
-`Stopped`, or no leader at all, means `GC` does not run: [bad state B](#gc-not-running).
+```sql
+SELECT DISTINCT cluster FROM system.clusters;
+```
+
+`cas_gc_interval_sec` (60 s by default) is the wait between rounds. After a leader stops, another server takes over in 1 to 2 minutes.
+
+No leader in the pool means `GC` does not run. `Stopped` stops only the scheduler of that server. Both: [bad state B](#gc-not-running).
 
 ### Check 3. Garbage does not pile up {#check-garbage}
 
@@ -79,7 +102,7 @@ SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_oldest_age_r
 FROM system.cas_gc;
 ```
 
-Read `statistics_time` first: the other columns are as of that time. A quiet pool publishes no new statistics, so an old `statistics_time` alone is not a failure. Healthy: `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 rounds and not growing, and rounds succeed (check 4). To see growth, compare with the value of the previous morning. 120 rounds is about 2 hours with the default 60 s interval.
+**Healthy: `blobs_condemned_oldest_age_rounds` is `NULL`, or below 120 rounds and not growing, and rounds succeed (check 4).** 120 rounds is about 2 hours at the default 60 s interval. Compare with yesterday's value. Read `statistics_time` first: the other columns are as of that time. A quiet pool publishes no new statistics, so an old `statistics_time` alone is not a failure.
 
 - `garbage_share` is approximate and a lower bound. It uses a blob header of 256 bytes (`blob_header_len`) and leaves out blobs that no part references but `GC` has not condemned yet.
 - `NULL` means the figure is unknown: [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). A `NULL` age means no candidate waits, or no statistics. An unknown value has no metric. It is never `0`.
@@ -109,7 +132,7 @@ Healthy:
 
 **What to do:**
 
-- A leader with no good round yet is normal for a few minutes after a restart. `CasGcNoFirstSuccess` fires after 10 min of it: read `last_error` in `system.cas_gc` on the leader.
+- A leader with no good round yet is normal for a few minutes after a restart. `CasGcNoFirstSuccess` fires when a server leads and no server has reported a good round for 10 min: read `last_error` in `system.cas_gc` on the leader.
 - Repeated `Failed` rows on the leader: read the `error` column of those rows, then follow [bad state B](#gc-not-running). Store errors in it: [bad state D](#store-throttling).
 
 ### Check 5. All servers are in the pool {#check-members}
@@ -126,10 +149,10 @@ Compare the rows with the list of `cas_server_root_id` values you expect to writ
 |---|---|
 | `Live` | Healthy. One row per expected writer |
 | `Terminated` | The server stopped cleanly. Check that you expect it |
-| `Expired` | The wall time is past the lease expiry plus half of the observer's `cas_mount_lease_ttl_ms`. The server may be dead or only slow |
+| `Expired` | The lease ended more than half of `cas_mount_lease_ttl_ms` ago, as the reading server sees it. The server may be dead or only slow |
 | `Fenced` | The lease was durably revoked, by `GC` or by the server itself. It does not prove that the process is dead |
 | `Retired` | The server id was removed from the pool. `is_retirement_verified` = `1` means the removal is complete, `0` means it is not: [bad state C](#member-gone) |
-| `Corrupt` | The mount body does not decode. Do not remove the member: see [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) |
+| `Corrupt` | The mount body, or the owner object of a stopped member, does not decode. Do not remove the member: see [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) |
 
 A dead server shows `Live`, then `Expired` or `Fenced`. `Fenced` can come first.
 
@@ -155,13 +178,21 @@ The query returns the share of failed attempts since server start (`NULL`: no tr
 
 ## Bad state A. Writes are paused {#writes-paused}
 
+First look, on the server that refuses writes:
+
+```sql
+SELECT disk_name, state, state_detail, write_admission_remaining_milliseconds, last_lease_renewal_error FROM system.cas_disks;
+```
+
 **What you see:**
 
 - `system.cas_disks`: `state` = `WritesPaused`, `write_admission_remaining_milliseconds` = `0`.
 - Prometheus: `CASDiskIsLive_cas` = `0`, `CASDiskWritesPaused_cas` = `1`, the event `CASMountWritePauses` rises.
 - `INSERT` fails with code 210 (`NETWORK_ERROR`). A `SELECT` of column data fails the same way, later than writes. `SELECT count()` can still work.
-- Table refs are refused for the last `cas_lease_safety_margin_ms` before the lease deadline. The message says `reads and writes of this disk are refused until the mount lease renewal is confirmed; retry the query then`. A failed `INSERT` can carry this text inside a commit phrase: read [failed insert](#failed-insert) before you retry it.
+- **Before you retry a failed `INSERT`, read [failed insert](#failed-insert).** The message can hold the refusal text inside a commit phrase.
+- Table refs are refused for the last `cas_lease_safety_margin_ms` before the lease deadline. The message says `reads and writes of this disk are refused until the mount lease renewal is confirmed; retry the query then`.
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, for example `PUT pool/gc/server-roots/node1/mount: ... No route to host`.
+- How close a renewal came to the deadline: `remaining_confirmed_budget_ms` in the log line `CAS mount renewal '<id>' recovered after ...` (`system.text_log`, logger `CasMountLeaseRenewer`).
 
 `state_detail` names the cause:
 
@@ -189,62 +220,6 @@ HAVING min_is_live = 0
 ORDER BY minute;
 ```
 
-### Failed insert {#failed-insert}
-
-**Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read these rules first.
-
-- **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0`.
-- **Several parts.** An `INSERT` that writes several parts (several partitions or blocks) commits them one at a time. Parts committed before the error stay. Re-running the whole `INSERT` writes them again, unless deduplication skips them.
-- **`ReplicatedMergeTree`:** see [the replicated case](#failed-insert-replicated) below.
-- **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the `INSERT` as an unknown outcome: [reconcile](#failed-insert-reconcile).
-
-#### `MergeTree` {#failed-insert-mergetree}
-
-**On a table that deduplicates inserts, a plain retry can lose rows.** The table records the block before the last commit step and keeps the record if that step fails. A retry of the same block is then reported as success and writes nothing. The log has `Block with ID ... already exists as part ...; ignoring it`. Use the last column.
-
-Find the first phrase of this list that the message contains. One message can hold another inside brackets, so the order matters: the first match decides.
-
-| Message contains | Rows of this part appear? | Can a retry duplicate them? | Do: no deduplication | Do: table deduplicates inserts |
-|---|---|---|---|---|
-| `this write was not attempted` | No. An earlier write to this table is not settled, or the table needs recovery | No | Retry when `state` is `Live`. Reconcile any earlier `INSERT` to this table that had an unknown outcome | Reconcile |
-| `the part is never published` | No | No | Retry | Retry |
-| `is durable but was not acknowledged` | Maybe, after the next restart | Yes | Reconcile | Reconcile |
-| `outcome is unknown` | Maybe, after the next restart | Yes | Reconcile | Reconcile |
-| `nothing is durable`, `CLOSED by a successor's tombstone`, `this item was not attempted` | No | No | Retry when `state` is `Live` | Reconcile |
-| `nothing was named`, `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `remained ambiguous after 8 attempts` | No | No | Retry | Retry |
-| `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | No | No | Retry when `state` is `Live` | Reconcile |
-| `mount lease not held`, or none of these | Maybe, after the next restart | Yes | Reconcile | Reconcile |
-
-**"Maybe, after the next restart"** means: the rows appear only if the last commit step landed, and only after a restart. A part that reached only its temporary name is deleted at the start. A merge before the restart can make a landed part obsolete; its rows are then gone. Count only after the restart: a count before it leads to a resubmission, and then to duplicates when the original part appears.
-
-##### Reconcile {#failed-insert-reconcile}
-
-1. Stop the client from retrying this `INSERT`. Where you can, stop other writes to the table and run `SYSTEM STOP MERGES <table>`. The restart turns merges on again.
-2. Wait until `state` is `Live` in `system.cas_disks`.
-3. Restart the server. The restart settles the outcome: a part that landed becomes visible, and one that did not is deleted. Wait until `state` is `Live` again.
-4. Count the rows of the failed `INSERT` and compare with the source. If the rows have a unique key, compare the keys, not only the count:
-
-    ```sql
-    -- change: the table, and a condition that selects exactly the rows of the failed INSERT
-    SELECT count() FROM events WHERE event_date = '2026-12-22' AND event_id BETWEEN 1000 AND 1999;
-    ```
-
-5. Resubmit only the confirmed missing rows. On a table that deduplicates inserts, give the resubmission a new `insert_deduplication_token`, or it is skipped.
-6. Run the count again. It must equal the source.
-
-#### `ReplicatedMergeTree` {#failed-insert-replicated}
-
-**Never attach `detached/ignored_<part>` or `detached/unexpected_<part>` after the `INSERT` was retried.** That duplicates its rows.
-
-| Error | Rows of this part appear? | Do |
-|---|---|---|
-| A CAS commit error: any phrase of the `MergeTree` table | No. It failed before the `Keeper` write | Retry when `state` is `Live`. The retry is not deduplicated against the failed part and does not duplicate rows |
-| `UNKNOWN_STATUS_OF_INSERT` (code 319) | Maybe: the part can be committed and visible already | Retry the same block with the same data and `insert_deduplication_token`. Deduplication skips it if it was committed. Do not use a new token |
-
-After a CAS commit error, a part that reached its final name in the pool moves to `detached/ignored_<part>` at the next restart. A part that reached only its temporary name is deleted.
-
-A table whose later writes fail with `this write was not attempted`: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors).
-
 ## Bad state B. `GC` does not run {#gc-not-running}
 
 **What you see:**
@@ -253,11 +228,16 @@ A table whose later writes fail with `this write was not attempted`: [wedged tab
 - Prometheus: `CASGCIsStopped_cas` = `1` on a stopped server, `CASGCIsLeader_cas` sums to `0`. `CASGCLastSuccessAgeSeconds_cas` grows or is absent.
 - The numbers of check 3 do not change. Space in the bucket keeps growing.
 
-**Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool was replaced, lost its identity or is being forgotten. `Disabled` instead of `Stopped` means the disk has no `GC` scheduler: `GC` is switched off in the config (`cas_gc_enabled`), the disk is read-only, its pool is not mounted, or `SYSTEM CAS FORGET` ran on this server ([`system.cas_gc`](/operations/system-tables/cas_gc)). A pool on which no server runs a scheduler collects no garbage.
+**Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself (the pool was replaced, lost its identity or is being forgotten). `Disabled` instead of `Stopped` means the disk has no `GC` scheduler: `cas_gc_enabled` is off, the disk is read-only, its pool is not mounted, or `SYSTEM CAS FORGET` ran on this server ([`system.cas_gc`](/operations/system-tables/cas_gc)). A pool where no server runs a scheduler collects no garbage.
 
 **What to do:**
 
-1. A `Stopped` server is not a pool outage: another server can lead. Check across the pool which server leads and when `GC` last succeeded (checks 2 and 4).
+1. A `Stopped` server is not a pool outage: another server can lead. On each server, see which server leads and when `GC` last succeeded:
+
+    ```sql
+    SELECT disk_name, state, is_leader, gc_stopped_since, last_success_time, last_error FROM system.cas_gc;
+    ```
+
 2. Find out why `GC` was stopped. `gc_stopped_since` in `system.cas_gc` (or `CASGCStoppedSeconds_cas`) says since when. `SYSTEM CAS GC STOP` writes no row to `system.cas_log`: search the query log of each server.
 
     ```sql
@@ -276,6 +256,12 @@ A table whose later writes fail with `this write was not attempted`: [wedged tab
 
 ## Bad state C. A server is gone {#member-gone}
 
+First look, on a live server of the pool:
+
+```sql
+SELECT server_root_id, hostname, state, server_uuid, writer_epoch FROM system.cas_pool_members WHERE disk_name = 'cas';
+```
+
 **What you see:**
 
 - `system.cas_pool_members`: the row of the server is `Expired` about 60 s after its last renewal with default settings. A `GC` round can fence it first or later, and the row then shows `Fenced`.
@@ -283,9 +269,9 @@ A table whose later writes fail with `this write was not attempted`: [wedged tab
 
 **The server will come back.** Start it. After a hard kill it waits before it mounts: [the restart wait](#restart-wait).
 
-**The server is gone for good.** Remove it from the pool with `SYSTEM CAS DROP POOL MEMBER`.
+**The server is gone for good.** **Removing it is irreversible: it drops every table this server owned in the pool. Do the [checks](/antalya/cas/operations/servers#remove-checks) first, run it once, on one other live member, never with `ON CLUSTER`. The row must be `Terminated` or `Fenced`; `Expired` is refused.**
 
-**Irreversible. It drops every table that this server owned in the pool. Do the [checks](/antalya/cas/operations/servers#remove-checks) first, run it once, on one other live member, never with `ON CLUSTER`.** The row must be `Terminated` or `Fenced`: `Expired` is not enough. Procedure and rerun rule: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
+Then remove it with `SYSTEM CAS DROP POOL MEMBER`, as in [remove a dead server](/antalya/cas/operations/servers#remove-dead).
 
 ### Restart wait after a hard kill {#restart-wait}
 
@@ -293,7 +279,9 @@ A table whose later writes fail with `this write was not attempted`: [wedged tab
 
 A server that died without releasing its mount lease waits at its next start until its old mount lease object has stayed unchanged for a fixed time. The disk is created only after the wait.
 
-- **How long:** about 51 s from the process start with default settings (a 47 s window, sampled every 5 s, plus about 4 s of start). During the wait the port is closed: a client gets `Connection refused` (code 210). With a 600 s lease: about 635 s. The window is lease time + 5 % + half the renewal period: see [lease timing](/antalya/cas/configuration#mount-lease-costs).
+- **How long:** about 51 s from the process start, with default settings. With a 600 s lease: about 635 s.
+- **During the wait** the port is closed: a client gets `Connection refused` (code 210).
+- **Why 51 s:** a 47 s window (the longer of this server's and the stored lease time, + 5 % + half the renewal period), sampled every 5 s, plus about 4 s of start. See [lease timing](/antalya/cas/configuration#mount-lease-costs).
 - **Find the lease time** of the dead server on a surviving one:
 
     ```sql
@@ -303,12 +291,21 @@ A server that died without releasing its mount lease waits at its next start unt
     WHERE disk_name = 'cas' AND server_root_id = 'replica-2';
     ```
 
-- **What resets the wait:** a restart during the wait starts it from zero: wait it out. A change of the old mount lease object (its holder renewing it) also restarts the count. At the fourth change the start stops and reports a live holder.
+- **A restart during the wait** starts it from zero. Wait it out.
+- **A change of the old mount lease object** (its holder renewing it) also restarts the count. At the fourth change the start stops and reports a live holder.
 - **After the start:** a new `MountClaim` row with a higher `writer_epoch` shows the claim. Its `reason` is `HolderShutDown` after a clean shutdown, and `HolderObservedDead` or `HolderFenced` after a hard kill. After a hard kill an extra row `Ok` / `SlotOwnedBySelf` follows `HolderObservedDead`.
-- Code 210 after the server has started is not the restart wait: the lease was lost again, see [bad state A](#writes-paused).
+- Code 210 after the server has started is not the restart wait. Read the full message and `state` in `system.cas_disks`: [bad state A](#writes-paused).
 - `cas_unsafe_remount_no_delay` skips the wait for a mount lease object with this server's own `server_uuid`. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
 
-## Bad state D. The store answers 429 or 503 {#store-throttling}
+## Bad state D. The store throttles or fails requests {#store-throttling}
+
+First look: the latest errors of the server.
+
+```sql
+SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10;
+```
+
+**Timeouts and 5xx answers (no 429 or 503):** follow [slow writes](/antalya/cas/operations/troubleshooting#slow-writes).
 
 **What you see:**
 
@@ -317,7 +314,7 @@ A server that died without releasing its mount lease waits at its next start unt
 - Dashboard panel "Throttling (429 and 503) per second" (`cas-prom-overview`) or "Throttling and object-store errors per second" (`cas-sql-overview`).
 - `system.cas_gc_log`: `phase_metrics['delete_blob_throttle_answers']` above `0` in `DeleteScheduledBlobs` rows, for `GC` deletes.
 - Writes slow down. If lease renewals fail, `last_lease_renewal_error` names the request.
-- `system.cas_log` does not show throttling: it records decisions, not store retries.
+- `system.cas_log` does not show throttling. It records retried lease renewals and retried or failed blob `HEAD` requests (`BlobProbe`), not every store retry.
 
 **Is it over?** Take the rate of the two events, for example `rate(ClickHouseProfileEvents_S3ReadRequestsThrottling[1m])`. It is `0` when nothing was throttled. A total says nothing about now.
 
@@ -337,3 +334,60 @@ A server that died without releasing its mount lease waits at its next start unt
 3. Wait for the normal delays. Source parts of a merge stay for `old_parts_lifetime` (8 minutes by default) and their blobs become garbage only after that. A deletion needs an intent in one round and the delete in a later round. See [outdated parts](/antalya/cas/operations/troubleshooting#outdated-parts-hold-bytes) and [when space returns](/antalya/cas/operations/capacity).
 4. If condemned blobs wait for a deletion intent that `GC` cannot confirm, read the events `CASGCIntentCreatesUnconfirmed` and `CASGCFoldsSuppressed` and the store errors (check 7, [bad state D](#store-throttling)).
 5. Many dropped tables waiting: [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting).
+
+## A failed `INSERT`: was the data written? {#failed-insert}
+
+**Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read these rules first.
+
+- **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0`.
+- **Several parts.** An `INSERT` that writes several parts (several partitions or blocks) commits them one at a time. Parts committed before the error stay. Re-running the whole `INSERT` writes them again, unless deduplication skips them.
+- **`ReplicatedMergeTree`:** see [the replicated case](#failed-insert-replicated) below.
+- **Materialized views.** A verdict is about the part of the table that failed. The source table and other views of the same `INSERT` can already hold their rows: check each table.
+- **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the `INSERT` as an unknown outcome: [reconcile](#failed-insert-reconcile).
+
+### `MergeTree` {#failed-insert-mergetree}
+
+**On a table that deduplicates inserts, a plain retry can lose rows.** The table records the block before the last commit step and keeps the record if that step fails. A retry of the same block is then reported as success and writes nothing. The log has `Block with ID ... already exists as part ...; ignoring it`. Use the last column.
+
+Find the first phrase of this list that the message contains. One message can hold another inside brackets, so the order matters: the first match decides.
+
+| Message contains | Rows of this part appear? | Can a retry duplicate them? | Do: no deduplication | Do: table deduplicates inserts |
+|---|---|---|---|---|
+| `this write was not attempted` | No. An earlier write to this table is not settled, or the table needs recovery | No | Retry when `state` is `Live`. Reconcile any earlier `INSERT` to this table that had an unknown outcome | Reconcile |
+| `the part is never published` | No | No | Retry | Retry |
+| `is durable but was not acknowledged` | Maybe, after the next restart | Yes | Reconcile | Reconcile |
+| `outcome is unknown` | Maybe, after the next restart | Yes | Reconcile | Reconcile |
+| `nothing is durable`, `CLOSED by a successor's tombstone`, `this item was not attempted` | No | No | Retry when `state` is `Live` | Reconcile |
+| `nothing was named`, `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `remained ambiguous after 8 attempts` | No | No | Retry | Retry |
+| `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CAS store is shutting down` | No | No | Retry when `state` is `Live` | Reconcile |
+| `mount lease not held`, or none of these | Maybe, after the next restart | Yes | Reconcile | Reconcile |
+
+**"Maybe, after the next restart"** means: the rows appear only if the last commit step landed, and only after a restart. A part that reached only its temporary name is deleted at the start. A merge before the restart can make a landed part obsolete; its rows are then gone. Do not count rows before the restart: you would resubmit them, and the original part would then appear as duplicates.
+
+### Reconcile {#failed-insert-reconcile}
+
+1. Stop the client from retrying this `INSERT`. Where you can, stop other writes to the table and run `SYSTEM STOP MERGES <table>`. The restart turns merges on again.
+2. Wait until `state` is `Live` in `system.cas_disks`.
+3. Restart the server. The restart settles the outcome: a part that landed becomes visible, and one that did not is deleted. Wait until `state` is `Live` again.
+4. Count the rows of the failed `INSERT` and compare with the source. If the rows have a unique key, compare the keys, not only the count:
+
+    ```sql
+    -- change: the table, and a condition that selects exactly the rows of the failed INSERT
+    SELECT count() FROM events WHERE event_date = '2026-12-22' AND event_id BETWEEN 1000 AND 1999;
+    ```
+
+5. Resubmit only the confirmed missing rows. On a table that deduplicates inserts, give the resubmission a new `insert_deduplication_token`, or it is skipped.
+6. Run the count again. It must equal the source.
+
+### `ReplicatedMergeTree` {#failed-insert-replicated}
+
+**Never attach `detached/ignored_<part>` or `detached/unexpected_<part>` after the `INSERT` was retried.** That duplicates its rows.
+
+| Error | Rows of this part appear? | Do |
+|---|---|---|
+| A CAS commit error: any phrase of the `MergeTree` table | No. It failed before the `Keeper` write | Retry when `state` is `Live`. The retry is not deduplicated against the failed part and does not duplicate rows |
+| `UNKNOWN_STATUS_OF_INSERT` (code 319) | Maybe: the part can be committed and visible already | Retry the same block with the same data and `insert_deduplication_token`, within `replicated_deduplication_window_seconds` (1 hour by default). Deduplication skips it if it was committed. Do not use a new token. With `insert_deduplicate = 0`, or later: [reconcile](#failed-insert-reconcile) |
+
+After a CAS commit error, a part that reached its final name in the pool moves to `detached/ignored_<part>` at the next restart. A part that reached only its temporary name is deleted. If such parts hold more than half of the table's rows, the table does not start: `TOO_MANY_UNEXPECTED_DATA_PARTS`.
+
+A table whose later writes fail with `this write was not attempted`: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors).

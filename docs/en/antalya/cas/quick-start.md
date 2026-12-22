@@ -92,7 +92,7 @@ Expected output:
 ```
 
 - `Live` means the disk is open and not paused. A read-only disk is also `Live`: `is_read_only` tells you.
-- Any other `state` means a problem. `state_detail` says why. See [health in five minutes](/antalya/cas/operations/health).
+- Any other `state` means a problem. `state_detail` says why. See [health checks](/antalya/cas/operations/health).
 
 ## Step 4. Create a table and insert rows {#create-table}
 
@@ -153,7 +153,7 @@ Expected output on a single server:
 - `TooFewChanges` instead of `Ok` is also fine: the round had little to do.
 - Right after the start, `state` is `Follower`, `is_leader` is `0`, and `last_round_status` is `NULL`. That is fine: the first round runs within about one minute.
 - On a pool of several servers, one server is the leader. The others show `Follower` and `NotLeader`.
-- Any other `last_round_status`: see [health in five minutes](/antalya/cas/operations/health).
+- Any other `last_round_status`: see [health checks](/antalya/cas/operations/health).
 
 ## Step 7. Clean up {#clean-up}
 
@@ -163,7 +163,7 @@ DROP TABLE events SYNC;
 
 The table disappears at once. The space comes back after later `GC` rounds, one round every `cas_gc_interval_sec` (60 seconds by default). See [what is in the bucket](/antalya/cas/bucket-layout#who-deletes).
 
-To remove the trial, delete `/etc/clickhouse-server/config.d/cas.xml` and `/var/lib/clickhouse/cas_pool/`, then restart the server.
+To remove the trial, stop the server, delete `/etc/clickhouse-server/config.d/cas.xml` and `/var/lib/clickhouse/cas_pool/`, then start the server.
 
 ## What just happened {#what-happened}
 
@@ -176,5 +176,5 @@ Garbage collection deletes the blobs that no part uses any more; see [garbage co
 ## Next steps {#next}
 
 - Build the supported layout, two replicas with a `CAS` cold tier on S3: [two servers, one bucket](/antalya/cas/two-servers).
-- Check a running disk: [health in five minutes](/antalya/cas/operations/health).
+- Check a running disk: [health checks](/antalya/cas/operations/health).
 - Read how it works: [how CAS works](/antalya/cas/how-it-works).

@@ -96,31 +96,32 @@ Where to see it: `blobs_condemned`, `blobs_condemned_oldest_age_rounds` (a value
 
 | Source | Requests | Grows with |
 |---|---|---|
-| Insert | A manifest `PUT`, a precommit, a promote and a rename record (a `PUT` each, shared by concurrent writes to one table), then per blob file a `HEAD` and a `PUT` (new) or a `GET` of the intent (existing). See [insert](/antalya/cas/how-it-works#insert) | Parts and blob files |
+| Insert | A manifest `PUT`, a precommit, a promote and a rename record (a `PUT` each, shared by concurrent writes to one table), and per blob file a `HEAD`, then a `PUT` (new) or a `GET` of the intent (existing). See [insert](/antalya/cas/how-it-works#insert) | Parts and blob files |
 | Merge, mutation | The same for the result. Each replica runs the merge itself unless it fetches | Merges, replicas |
-| Move to or from `CAS` (`MOVE PARTITION`, TTL move) | The insert sequence. Every byte is read from the source and written to the target through the server | Bytes moved |
-| Replica fetch on one pool | No blob bytes. See [replica fetch](/antalya/cas/how-it-works#replica-fetch) | Parts fetched |
+| Move to or from `CAS` (`MOVE PARTITION`, TTL move) | The insert sequence. Every byte is read from the source through the server. Blobs the pool already holds are not uploaded again | Bytes moved |
+| Replica fetch on one pool | No blob bytes when the relink works. See [replica fetch](/antalya/cas/how-it-works#replica-fetch) | Parts fetched |
 | Idle writable disk | One conditional `PUT` per `cas_mount_renew_period_ms` (10,000 ms): 6 a minute | Writable disks |
-| `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount lease object, and a `GET` of `gc/state`. A fold adds a `GET` per new record and per manifest. Deletes add `HEAD` and `DELETE` per blob. A follower reads `gc/state` | Rounds, reference objects, drops |
+| `GC` round | The leader sends a `LIST` of `cas/ns/stream/` (one request per 999 keys), a `GET` per mount lease object, and a `GET` of `gc/state`. A fold adds a `GET` per new record and per manifest. Deletes add a `HEAD` per blob and conditional `DELETE` requests, several keys each where the store allows. A follower reads `gc/state` and `gc/hb` | Rounds, reference objects, drops |
 | First open of a table | A `GET` per ref log object it replays | Log length |
-| `SELECT` from `system.remote_data_paths`, `SYSTEM CAS FSCK` | A walk of the pool | Pool size |
+| `SELECT` from `system.remote_data_paths` | A walk of every part of the disk on this server | Parts |
+| `SYSTEM CAS FSCK` | A walk of the pool | Pool size |
 
 ### Plain `S3` disk against `CAS` {#plain-vs-cas}
 
-Per operation, for one part. Counted from the code, not measured as requests. One measured `INSERT` of a `Wide` part wrote 1 manifest, 7 blobs and 3 ref log records (local object storage, build 26.8.65.20001.altinityantalya).
+Typical requests per operation, for one part, counted from the code. Retries, multipart uploads, a blob that `GC` condemned (one more `PUT`) and ref log records shared by concurrent writes change the count.
 
 | Operation | Plain `S3` disk | `CAS` |
 |---|---|---|
-| One `INSERT` | A `PUT` per file of the part, small files included | A `HEAD` and a `PUT` per new blob file, a `GET` of the intent per existing one; small files in one manifest `PUT`; 3 ref log `PUT`s |
+| One `INSERT` | A `PUT` per file of the part, small files included | Per blob file a `HEAD`, then a `PUT` (new) or a `GET` of the intent (existing); small files in one manifest `PUT`; 3 ref log `PUT`s |
 | One merge | The same as an `INSERT` for the result part, on each replica | The same as an `INSERT` for the result part, on each replica that merges |
-| One `SELECT` of a cold part | A `GET` per file range read | The same, on the blob of each file |
-| One replica fetch | No zero-copy replication by default: all bytes of the part come from the other replica, then a `PUT` per file | Relink fetch on one pool: a manifest `PUT` and ref log `PUT`s, no blob bytes |
+| One `SELECT` of a cold part | A `GET` per file range read | The same, on the blob of each file. Files inside the manifest need no extra request |
+| One replica fetch | No zero-copy replication by default: all bytes of the part come from the other replica, then a `PUT` per file | Relink fetch on one pool: a manifest `PUT` and ref log `PUT`s, no blob bytes. Without relink: the bytes, then the insert sequence |
 
 On AWS S3, `PUT`, `COPY`, `POST` and `LIST` are billed as `PUT`-class requests; `GET` and `HEAD` as `GET`-class.
 
 ### Measured traffic {#measured}
 
-These runs measured bytes at the network interface of the store. They report no request counts. One `Wide` part of 171.7 MiB (20 files), one table with one storage policy, `MOVE PARTITION` of that part, build 26.8.57.20001.altinityantalya, RustFS 1.0.7 as the store:
+These runs measured bytes at the network interface of the store. They report no request counts. One `Wide` part of 171.7 MiB (20 files), one table with one storage policy, `MOVE PARTITION` of that part, measured on a local S3-compatible store:
 
 | Move | Into the store | Out of the store |
 |---|---|---|
@@ -132,7 +133,7 @@ These runs measured bytes at the network interface of the store. They report no 
 
 A move between two plain `S3` disks sends almost nothing through the server, and a move with `CAS` on either side sends the whole part. Blobs that the pool already holds are not uploaded again, but the source part is still read. With `cas_staging_backend = s3` the traffic doubled in this run.
 
-**Creating and dropping tables about 28 times a second, from 16 concurrent loops, made one `GC` round last 1013 s.** Do not run that rate on one pool. Conditions: one server, local object storage, plain `MergeTree`, `cas_gc_interval_sec = 20`, 4 other tables inserting every 0.5 s, 900 s of load, build 26.8.65.20001.altinityantalya:
+**Creating and dropping tables about 28 times a second, from 16 concurrent loops, made one `GC` round last 1013 s.** Do not run that rate on one pool. Conditions: one server, local object storage, plain `MergeTree`, `cas_gc_interval_sec = 20`, 4 other tables inserting every 0.5 s, 900 s of load:
 
 | Churn | Create and drop cycles per second | Longest round | Dropped tables waiting in the catalog |
 |---|---|---|---|
@@ -168,7 +169,7 @@ On an idle pool, the rows that grow are `server_root` with `compare_and_swap` (l
 
 - **Projection memory.** Tables with projections and 100 columns or more keep the small metadata files of the parts written since the start in memory. It matters with thousands of parts. Merges release it. See [status and limits](/antalya/cas/roadmap#statements).
 - **Delayed reclamation.** Dropped data stays until later `GC` rounds, and heavy table churn makes rounds longer. See [garbage does not pile up](/antalya/cas/operations/health#check-garbage).
-- **Duplicate merge traffic.** Each replica runs each merge and sends the requests for its result. To let one replica merge and the others fetch, set `execute_merges_on_single_replica_time_threshold` (on replicated tables, above your usual merge time) or `always_fetch_merged_part`. Replicas can still merge, so budget for repeated merges. See [merge and mutation](/antalya/cas/how-it-works#merge).
+- **Duplicate merge traffic.** Each replica runs each merge and sends the requests for its result. To let one replica merge and the others fetch, set `execute_merges_on_single_replica_time_threshold` (on replicated tables, above your usual merge time) or `always_fetch_merged_part`. Keep at least one replica without `always_fetch_merged_part`. Replicas can still merge, so budget for repeated merges. See [merge and mutation](/antalya/cas/how-it-works#merge).
 - **Cold start.** A table with a long ref log opens slowly. `SELECT` from `system.remote_data_paths` can run for minutes on a large pool.
 
 ## Next {#next}

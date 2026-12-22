@@ -33,11 +33,11 @@ You need:
 - A Keeper (or ZooKeeper) for `ReplicatedMergeTree`. `CAS` itself keeps nothing in Keeper.
 - Two servers that run an Altinity Antalya build, and can reach the bucket and the Keeper.
 
-### One server only {#one-server}
+## One server only {#one-server}
 
 The same steps work on one server with S3:
 
-- Use `storage.xml` as shown, with a literal `endpoint` (no `{shard}`) and a literal `cas_server_root_id`. Skip `macros.xml` and `zookeeper.xml`.
+- Use `storage.xml` from [configure both servers](#configure) with two changes: `<cas_server_root_id>server-1</cas_server_root_id>` and an `endpoint` without `{shard}`, for example `https://BUCKET.s3.amazonaws.com/POOL_PREFIX/`. Skip `macros.xml` and `zookeeper.xml`.
 - Create the table with `ENGINE = MergeTree` and the same `ORDER BY`, `TTL` and `SETTINGS`. Skip the steps on server 2.
 - The bucket check in [check that the replicas share the blobs](#verify) shows the objects of this one server.
 
@@ -220,18 +220,20 @@ FROM system.parts WHERE database = currentDatabase() AND table = 'events' AND ac
 
 ## Move the data to the cold tier {#move}
 
-After 7 days, TTL moves the rows by itself. Each replica moves its own copy in the background. **Rows older than the TTL go to `cold` at insert.** Insert today's date, as above, to see the move.
+TTL moves a part by itself once all its rows are older than 7 days. Each replica moves its own copy in the background. **A part whose rows are all older than the TTL goes to `cold` at insert.** Insert today's date, as above, to see the move.
 
 To move now, run the statement on each replica, one after the other. A move is not replicated: a replica you skip keeps the part on `hot`. `tuple()` names the single partition of a table without `PARTITION BY`.
 
-1. On server 1, run the statement. Wait until `system.parts` shows the part on `cas` there.
-2. On server 2, run the same statement.
+**Run it on server 1 first, then on server 2.** The numbers in the next section assume that order.
 
 ```sql
 ALTER TABLE events MOVE PARTITION tuple() TO VOLUME 'cold';
 ```
 
-Run the `system.parts` query again on both servers. The part is on `cas` on both. Move server 1 first: the numbers in the next section assume that order.
+1. Server 1: run it, then run the `system.parts` query above until the part is on `cas`.
+2. Server 2: run it.
+
+Run the `system.parts` query again on both servers. The part is on `cas` on both.
 
 ```text
    ┌─name──────┬─disk_name─┬───rows─┬─size──────┐
@@ -241,7 +243,7 @@ Run the `system.parts` query again on both servers. The part is on `cas` on both
 
 ## Check that the replicas share the blobs {#verify}
 
-Equal row counts prove nothing here. Two numbers prove it: what each server uploaded, and what the bucket holds. The event counters count from the start of the server.
+Equal row counts prove nothing here. On a fresh pool with no other load, two numbers prove it: what each server uploaded, and what the bucket holds. The event counters count from the start of the server, for all tables.
 
 ```sql
 SELECT sumIf(value, event = 'CASBlobsWrittenBytes') AS uploaded_bytes,
@@ -260,7 +262,7 @@ FROM system.events WHERE event LIKE 'CASBlobs%';
    └────────────────┴──────────────┘
 ```
 
-Server 2 uploaded nothing. It found every blob in the pool and used it. Now count what the pool holds. This one-time check puts the pool credential into the query text. Run it once, as an administrator. Users must not hold the pool credential: see [rights](/antalya/cas/bucket-requirements#rights).
+Server 2 uploaded nothing: it found every blob in the pool and used it. Now count what the pool holds. **The next query puts the pool credential into the query text. Run it once, as an administrator.** Users must not hold the pool credential: see [rights](/antalya/cas/bucket-requirements#rights).
 
 ```sql
 SELECT count() AS objects, formatReadableSize(sum(_size)) AS size
@@ -273,9 +275,9 @@ FROM s3('http://127.0.0.1:41100/casdocs/cas/01/blobs/**', 'casdocs', 'casdocs-se
    └─────────┴───────────┘
 ```
 
-The bucket holds 19.54 MiB for two replicas that each report 19.54 MiB. Without sharing it would hold about 39 MiB. The URL is `<endpoint>blobs/**` with the macros expanded.
+The bucket holds 19.54 MiB for two replicas that each report 19.54 MiB. Without sharing it would hold about 39 MiB. The URL is `<endpoint>blobs/**` with the macros expanded. The query counts every blob of the pool, also unused ones.
 
-## Check before production {#before-production}
+## Before production {#before-production}
 
 - Check the bucket against the [requirements](/antalya/cas/bucket-requirements#checklist), including the lifecycle rule for incomplete uploads.
 - Run the [daily health checks](/antalya/cas/operations/health) and set up [monitoring and alerts](/antalya/cas/operations/monitoring).
@@ -293,11 +295,13 @@ The bucket holds 19.54 MiB for two replicas that each report 19.54 MiB. Without 
 | `CREATE TABLE` fails with `All connection tries failed while connecting to ZooKeeper` (`KEEPER_EXCEPTION`) | The Keeper does not answer on the host and port of `zookeeper.xml`. A Keeper in a container may listen on its loopback only. | Fix the host or port. Check from the server host. |
 | The server does not start: `No macro 'replica' in config while processing substitutions in '{replica}'` (`NO_ELEMENTS_IN_CONFIG`) | `macros.xml` has no `replica` macro, and `cas_server_root_id` uses it. | Define the macro, or write a literal server id. |
 | The server does not start: `CAS server-root 'server-1' is owned by a different server ... refusing to claim` (`CORRUPTED_DATA`) | Two servers have the same server id, or this server lost its `uuid` file. | Give each server its own `replica` macro. After a lost `uuid` file, restore the file, or start under a new `cas_server_root_id`; the objects of the old id stay in the pool. |
-| The server starts, but `pool_id` differs between the servers | A typo in the prefix, or a different `{shard}` value. The server opened a new empty pool. | Make the `endpoint` equal on both, restart, and compare `pool_id`. The stray prefix can hold objects that `CAS` does not clean up: see [troubleshooting](/antalya/cas/operations/troubleshooting#pool-id-differs). |
-| Tables look empty or parts are broken after `endpoint` changed on an existing disk | A new `endpoint` is a new pool. It does not hold the old parts, and they do not move. | Restore the old `endpoint` and restart. To use another pool, create a new disk, policy and table. |
+| The server starts, but `pool_id` differs between the servers | A typo in the prefix, or a different `{shard}` value. The server opened a new empty pool. | First check for inserts made on the wrong prefix: their rows are not visible after the fix. Then make the `endpoint` equal on both, restart, and compare `pool_id`: see [troubleshooting](/antalya/cas/operations/troubleshooting#pool-id-differs). |
+| Tables look empty or parts are broken after `endpoint` changed on an existing disk | A new `endpoint` opens another pool. It does not hold the old parts, and they do not move. | Restore the old `endpoint` and restart. To use another pool, create a new disk, policy and table. |
 | The server does not start: `both <key> and cas_<key> are set; remove the unprefixed one` (`BAD_ARGUMENTS`) | One key is set in both spellings. | Keep one spelling. |
 | The table is read only: `No metadata in ZooKeeper for /clickhouse/tables/02/events` | The `shard` macro differs between the replicas, so the Keeper path differs too. | Set the same `shard` value on both replicas. |
 | ``Unknown storage policy `hot_cold` `` (`UNKNOWN_POLICY`) on `CREATE TABLE` | The policy is missing on this server, or its file was not loaded. | Put `storage.xml` on every server and restart. |
 | `ALTER TABLE ... MOVE` fails with ``No such volume `x` in storage policy `hot_cold` `` (`UNKNOWN_VOLUME`), or `CREATE TABLE` fails with ``No such volume `x` for given storage policy`` (`BAD_TTL_EXPRESSION`) | The volume name does not match the policy. | Use the names of `system.storage_policies`. |
 | A part is on `cas` on server 1 and on `default` on server 2 | A move runs on one replica only. | Run the `ALTER TABLE ... MOVE` on every replica. |
 | `All parts of partition 'all' are already on volume 'cold'` (`UNKNOWN_DISK`) | The move has nothing to do. | None. The check of `system.parts` shows the result. |
+
+Next: [health checks](/antalya/cas/operations/health). All pages: [overview](/antalya/cas).

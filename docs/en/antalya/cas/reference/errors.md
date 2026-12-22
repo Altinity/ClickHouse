@@ -66,7 +66,7 @@ These messages say whether the rows of a failed write can still appear. The full
 | `was refused: this server no longer holds the mount it was admitted under` | `NETWORK_ERROR` | A manifest upload was refused. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `remained ambiguous after 8 attempts` | `NETWORK_ERROR` | A blob upload failed 8 times. Rows: no. Retry. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 | `impossible foreign interference` | `CORRUPTED_DATA` | Another writer's object at this table's key. The server remounts. [Wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
-| `did not converge after 100 decisions` | `NETWORK_ERROR` | A conditional write lost 100 races with other writers |
+| `did not converge after 100 decisions` | `NETWORK_ERROR` | A conditional write lost 100 races with other writers: about 67 to 84 s of pauses, see [slow writes](/antalya/cas/operations/troubleshooting#slow-writes) |
 | `did not converge after ... walks` | `NETWORK_ERROR` | Recovery of a table's ref log kept restarting. The next touch retries |
 | `the operation is no longer admitted` | `NETWORK_ERROR` | Unless the message also has a phrase above: rows: no. Retry when `state` is `Live`; deduplicating table: Reconcile. [Failed insert](/antalya/cas/operations/health#failed-insert-mergetree) |
 
@@ -103,8 +103,8 @@ The server does not start, or `system.cas_disks.state` is `IdentityLost`. Proced
 | `kept changing during ... rejoin attempts` | `ABORTED` | The owner or the lease changed under every attempt | Restart to try again |
 | `is retired but its mount object is missing` or `... its epoch object is missing` | `CORRUPTED_DATA` | The id cannot rejoin | Use a new `cas_server_root_id` |
 | `pool member is alive or contended` | `ABORTED` | `SYSTEM CAS DROP POOL MEMBER` refused: the member's lease is not terminal. No force variant | Wait for `Terminated` or `Fenced`. [Remove a dead server](/antalya/cas/operations/servers#remove-dead) |
-| `the tombstone was rolled back` | warning of `DROP POOL MEMBER` | The claim was lost before the drain. Nothing was removed | Rerun. See the rerun rule on [add and remove servers](/antalya/cas/operations/servers#rerun-rule) |
-| `the admin claim was lost during the drain` | warning of `DROP POOL MEMBER` | Part of the member's data may be gone. The member must not start | Rerun under the rerun rule |
+| `the tombstone was rolled back` | warning of `DROP POOL MEMBER` | The claim was lost before the drain. Nothing was removed | A rerun is a new removal: do the checks. See the rerun rule on [add and remove servers](/antalya/cas/operations/servers#rerun-rule) |
+| `the admin claim was lost during the drain` | warning of `DROP POOL MEMBER` | Part of the member's data may be gone. The member must not start | Check that the row is `Retired`, then follow the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 | `the owner moved on to life` | warning of `DROP POOL MEMBER` | A rejoin or another run changed the owner after this run's tombstone | Read `system.cas_pool_members` before you rerun |
 | `the admin claim was lost after the tombstone` | warning of `DROP POOL MEMBER` | The claim was lost after the tombstone. The rest of the text says whether the tombstone was rolled back | Read `system.cas_pool_members`, then the [rerun rule](/antalya/cas/operations/servers#rerun-rule) |
 
@@ -127,7 +127,7 @@ The server or the disk stops at start with one of these. Each fix is next to the
 | `Expected `cas_server_root_id` in config for a content-addressed disk` | `NO_ELEMENTS_IN_CONFIG` | The key is missing. Add it |
 | `both ... and cas_... are set; remove the unprefixed one` | `BAD_ARGUMENTS` | One key in two spellings. Keep the `cas_` one |
 | `is set more than once` | `BAD_ARGUMENTS` | A key repeated in the disk block |
-| an unknown `cas_` key | `UNKNOWN_SETTING` | A misspelt key, or a key this release does not have |
+| `Unknown setting '...'` | `UNKNOWN_SETTING` | A misspelt key, or a key this release does not have |
 | `cas_gc_interval_sec, cas_gc_shards and cas_gc_io_concurrency must be >= 1` | `BAD_ARGUMENTS` | A zero in one of the three |
 | `cas_gc_snapshot_generations_to_keep = 0 (keep every generation) is no longer accepted` | `BAD_ARGUMENTS` | Set a large number. `1` loads as `2` with a warning |
 | `gc_bulk_delete_chunk_keys must be between 1 and 1000`, the same for `gc_blob_delete_initial_chunk_keys`; `gc_blob_delete_max_keys_in_flight must be at least 1`; `cas_intent_sweep_list_budget_keys must be between 1 and ...` | `BAD_ARGUMENTS` | A value outside its range |
@@ -149,7 +149,7 @@ The server or the disk stops at start with one of these. Each fix is next to the
 | Message contains | Code | Meaning | Fix |
 |---|---|---|---|
 | `Source ... did not prove it still holds the manifest it offered for part ... by relink; the relink is abandoned and the fetch will be retried later` | `NO_REPLICA_HAS_PART` | A relink fetch was not confirmed by the source. Logged at information level | None. Normal when it stops: [normal messages](/antalya/cas/operations/troubleshooting#normal-noise) |
-| `CAS_OWNERSHIP_CONFLICT` | code name | A writer found a part name bound to other content | [Investigation](/antalya/cas/operations/debugging#ownership-conflict) |
+| `CAS_OWNERSHIP_CONFLICT` | code name | A part name is bound to other content, or the expected binding was moved or dropped meanwhile | [Investigation](/antalya/cas/operations/debugging#ownership-conflict) |
 
 ## Check tool and GC {#fsck-and-gc}
 
@@ -197,3 +197,5 @@ Fixes: [too many parts](/antalya/cas/operations/troubleshooting#inserts-too-many
 | `cas-gc-dryrun: ...` | [`cas-gc-dryrun`](/antalya/cas/reference/tools#cas-gc-dryrun) |
 | Other refusals of `cas-migrate-pool` | [Offline tools: refusals](/antalya/cas/reference/tools#output-migrate-pool-refusals) |
 | `Autocommit writes are not supported for content part files`, `BACKUP via temporary hard links is not supported on a CAS disk yet`, `not a part file path` | [Status and limits](/antalya/cas/roadmap#statements) |
+
+All pages: [overview](/antalya/cas).

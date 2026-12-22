@@ -9,9 +9,9 @@ doc_type: 'guide'
 
 # Upgrade from 26.6 {#upgrade-from-26-6}
 
-**The conversion is offline and one-way.** A [pool](/antalya/cas/how-it-works#glossary) written by release 26.6 must be converted once before a server of this release can use it. After the point of no return (the `M6` line of step 7), no 26.6 server can open the pool. The only way back is the [recovery copy](#recovery-copy) of step 4. Plan for at least three minutes of downtime plus the copy. **On AWS S3 the copy and the rollback are untested: rehearse both on a small test pool first.**
+**The conversion is offline and one-way.** A [pool](/antalya/cas/how-it-works#glossary) written by release 26.6 must be converted once before a server of this release can use it. Once step 7 raises `min_reader_generation` in `_pool_meta` above `1` (line `M6: reader floor raised to 3`), no 26.6 server can open the pool. The only way back is the [recovery copy](#recovery-copy) of step 4. Plan for at least three minutes of downtime plus the copy. **On AWS S3 the copy and the rollback are untested: rehearse both on a small test pool first.**
 
-The conversion tool ("the tool") is `cas-migrate-pool`, a command of `clickhouse-disks`. Its output calls the conversion "migration". "This release" on this page is 26.8 or later.
+The conversion tool ("the tool") is `cas-migrate-pool`, a command of `clickhouse-disks`. This page calls what it does "conversion"; the tool's output says "migration". "This release" on this page is 26.8 or later.
 
 ## Who needs this page {#who-needs-it}
 
@@ -50,7 +50,7 @@ Have all of this ready while the 26.6 servers still run:
 - **The copy bucket.** A second bucket in the same store that meets the [bucket requirements](/antalya/cas/bucket-requirements). One host has the `aws` CLI with a credential for both buckets.
 - **Disk space for the archives** of step 4 on every host: `sudo du -sh /etc/clickhouse-server /var/lib/clickhouse LOCAL_DISK_PATH`. The hot tier can make the archive the longest part of the downtime.
 - **Packages.** This release, and 26.6.8.20004 for a rollback, on every host.
-- **`--grace-seconds`.** Read the `GC` interval (default `60`): `sudo grep -rn gc_interval_sec /etc/clickhouse-server/`. Above `240`, step 7 needs `--grace-seconds N`, `N` at least half the interval.
+- **`--grace-seconds`.** Read the `GC` interval (default `60`): `sudo grep -rn gc_interval_sec /etc/clickhouse-server/`. Above `240`, step 7 needs `--grace-seconds N`: `N` replaces the default wait, so make it at least half the interval and at least `cas_request_window_ms` / 1000 of every server.
 - **Configuration keys.** Check the keys of the [step 5 tables](#config-keys) now: `sudo grep -rn -E 'cas_gc_snapshot_generations_to_keep|cas_gc_meta_pool_size|cas_gc_round_graduation_budget|cas_attempt_timeout_ms|connect_timeout_ms|cas_server_root_id' /etc/clickhouse-server/`
 - **A read-only configuration file** for `cas-gc-rebuild`, for [that refusal](#gc-state-refused): [how to write it](/antalya/cas/reference/tools#before-you-run).
 - **Rollback access.** The credential of every server must read and write `COPY_BUCKET`.
@@ -61,7 +61,7 @@ Have all of this ready while the 26.6 servers still run:
 The pool is down from step 3 until the tool prints `M8: the pool is migrated` in step 7:
 
 - The bucket copy and the archives of step 4.
-- A wait of 120 s, or `cas_request_window_ms` or `--grace-seconds` if larger. A killed server adds the rest of its lease.
+- A wait of `--grace-seconds` × 1000 ms when given. Without it, 120 s or `cas_request_window_ms`, whichever is larger. A killed server adds about 43 s with the default `cas_mount_lease_ttl_ms`; the `M2` line `fenced if it does not renew for N ms` prints the wait.
 - One `HEAD` and one `PUT` per blob, 48 at a time (`cas_gc_io_concurrency`).
 
 Measured on RustFS, an S3-compatible store: 121 s for 14 blobs, 164 s with a killed server, 301 s with `--grace-seconds 300`, 191 s for 45 677 blobs on a busy host.
@@ -90,9 +90,9 @@ Stop inserts first. Keep the 26.6 servers running. On one 26.6 server:
 SYSTEM CAS FSCK 'cas'
 ```
 
-`dangling`, `corrupted_runs`, `chain_broken`, `lifeless_keys` and `unchecked` must be `0`. These are the 26.6 column names; this release names the columns differently ([output](/antalya/cas/reference/statements#output-fsck)). If not, do not convert: keep running 26.6 and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). This is the last check: `cas-fsck` of this release refuses a 26.6 pool.
+Expected: one row; `dangling`, `corrupted_runs`, `chain_broken`, `lifeless_keys` and `unchecked` are `0`. These are the 26.6 column names; this release names the columns differently ([output](/antalya/cas/reference/statements#output-fsck)). If not, do not convert: keep running 26.6 and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). This is the last check: `cas-fsck` of this release refuses a 26.6 pool.
 
-Record the row counts on every server. A table that is not replicated exists on one server only.
+Record the row counts on every server. A table that is not replicated exists on one server only. For `ReplacingMergeTree` and other engines whose merges remove rows, also record `SELECT count() FROM db.table FINAL`.
 
 ```sql
 SELECT database, table, sum(rows) FROM system.parts
@@ -123,16 +123,19 @@ pgrep -a clickhouse
 
 The [rollback](#rollback) restores this copy. A copy of a running pool is not consistent, so make it now.
 
-**The bucket**, once, under the **same prefix**. `GC` state names objects by the full key, so a copy under another prefix fails: `object pool1/gc/gen/3/attempt/3/blob_target/0/0 is absent`.
+**On AWS S3, rehearse this copy and the rollback on a small test pool first** (see [prepare](#prepare)). A copy can give objects new ETags. From the 26.6 code, 26.6 then keeps the blobs it condemned before the stop as unused objects. Table data is not affected.
+
+**The bucket**, once, under the **same prefix**, into a `COPY_BUCKET` that holds nothing under that prefix. `GC` state names objects by the full key, so a copy under another prefix fails: `object pool1/gc/gen/3/attempt/3/blob_target/0/0 is absent`.
 
 ```bash
 # Replace BUCKET, POOL_PREFIX and COPY_BUCKET. For a store other than AWS S3, add --endpoint-url URL to each command.
-aws s3 sync s3://BUCKET/POOL_PREFIX/ s3://COPY_BUCKET/POOL_PREFIX/
-aws s3 ls s3://BUCKET/POOL_PREFIX/ --recursive | wc -l
-aws s3 ls s3://COPY_BUCKET/POOL_PREFIX/ --recursive | wc -l
+aws s3 sync s3://BUCKET/POOL_PREFIX/ s3://COPY_BUCKET/POOL_PREFIX/; echo "sync exit code $?"
+aws s3 ls s3://BUCKET/POOL_PREFIX/ --recursive | awk '{print $4, $3}' | sort > pool-objects.txt
+aws s3 ls s3://COPY_BUCKET/POOL_PREFIX/ --recursive | awk '{print $4, $3}' | sort > copy-objects.txt
+diff pool-objects.txt copy-objects.txt && echo "copy matches"
 ```
 
-The two counts must be equal. If not, run `aws s3 sync` again. If they still differ, stop here.
+The sync exit code must be `0`, and the last line must be `copy matches`: every key with the same size. If not, run `aws s3 sync` again. If they still differ, stop here.
 
 **One archive per host**, on every host: the configuration (step 5 changes it), the data directory and the local disks of the storage policy.
 
@@ -143,8 +146,6 @@ sudo tar -C / -cf /backup/clickhouse-$(hostname).tar etc/clickhouse-server var/l
 ```
 
 A `BACKUP` replaces neither part: it holds table files, not the pool.
-
-**On AWS S3, rehearse first** (see [prepare](#prepare)). A copy can give objects new ETags. From the 26.6 code, 26.6 then keeps the blobs it condemned before the stop as unused objects. Table data is not affected.
 
 ### Step 5: install this release and fix the configuration {#config-keys}
 
@@ -181,7 +182,7 @@ Without the three budgets, the first rounds of the new [`GC` leader](/antalya/ca
 
 ### Step 6: dry run {#dry-run}
 
-On host A:
+On host A (the one host you chose in [prepare](#prepare)):
 
 ```bash
 # Replace the configuration path and the disk name cas.
@@ -202,18 +203,18 @@ status=Skipped reason_code=DryRun min_reader_generation=1 ...
 If the line says more than `0 mount slot(s) not terminal`, read the `M2 (dry run): server root '<id>' ...` lines.
 
 - **The process still runs:** stop it (step 3), then run step 6 again.
-- **The server was killed:** go to step 7. The tool waits out its lease and fences it. Add up to 43 s to the downtime.
+- **The server was killed:** go to step 7. The tool waits out its lease and fences it. With the default lease this adds about 43 s, once for all killed servers.
 
 ### Step 7: convert {#convert}
 
 Options, from your [preparation](#prepare):
-- **The 26.6 `GC` interval is above 240 s:** add `--grace-seconds N`. For an interval of 600: `--query 'cas-migrate-pool --grace-seconds 300'`. `M2` then waits `N` × 1000 ms.
+- **The 26.6 `GC` interval is above 240 s:** add `--grace-seconds N`. For an interval of 600: `--query 'cas-migrate-pool --grace-seconds 300'`. `M2` then waits `N` × 1000 ms instead of the default, so `N` must also be at least `cas_request_window_ms` / 1000.
 - **Otherwise:** no options.
 - **Never `--trust-clean-markers`:** it is not safe on a pool where a 26.6 `GC` ran.
 
-**Run it only when the bucket copy and every archive of step 4 are complete.** If the tool stops before the `M6` line, you can still [go back to 26.6](#back-before-m6). After it, only the [rollback to the copy](#rollback-to-copy) remains.
+**Run it only when the bucket copy and every archive of step 4 are complete.** The point of no return is the write of the reader floor in `M6`. If the tool stops, read `min_reader_generation`, not the last printed line: at `1` you can still [go back to 26.6](#back-before-m6); at `3` or `4` only the [rollback to the copy](#rollback-to-copy) remains.
 
-On host A:
+On host A (the one host you chose in [prepare](#prepare)):
 
 ```bash
 # Replace the configuration path and the disk name cas. Add --grace-seconds N inside the quotes if you need it.
@@ -233,9 +234,11 @@ M9: 14 marker(s) removed, 0 already gone, 0 left because they changed during the
 migration complete
 ```
 
-Up to `M6` the tool writes only [deletion intents](/antalya/cas/how-it-works#glossary), which 26.6 ignores, a probe object it deletes again, and the `gc_fenced` flag in the mount lease object of a killed server (the `N fenced` count of the `M2` line). The tool exits with `0` after `migration complete`. If it stops otherwise (a refusal, Ctrl-C, a closed SSH session), keep every server stopped and see [if the tool refuses](#refusals) or [if the conversion stops](#interrupted).
+Up to `M6` the tool writes only these: [deletion intents](/antalya/cas/how-it-works#glossary), which 26.6 ignores; a probe object it deletes again; the `gc_fenced` flag in the mount lease object of a killed server (the `N fenced` count of the `M2` line). The tool exits with `0` after `migration complete`. Any other stop (a refusal, Ctrl-C, a closed SSH session): keep every server stopped and see [if the tool refuses](#refusals) or [if the conversion stops](#interrupted).
 
 ### Step 8: start the servers {#start}
+
+**Replicated tables: after this start, a [rollback to the copy](#rollback-to-copy) can lose their rows.** Merges and fetches run without clients and change the part list in Keeper, which the copy does not hold.
 
 After the line `M8: the pool is migrated: servers of this build may start now`, run on every host:
 
@@ -264,13 +267,17 @@ A refusal exits non-zero and prints no summary line.
 
 ### The `GC` state cannot be converted {#gc-state-refused}
 
-26.6 can still open the pool. The step 4 copy has the same `GC` state and does not help. If the message names `cas-gc-rebuild`:
+26.6 can still open the pool. The step 4 copy has the same `GC` state and does not help. What to do depends on the message.
+
+If it says `Recover gc/state with the build that last ran GC on this pool`:
 
 1. On host A, install 26.6.8.20004 again.
 2. Run `clickhouse-disks --config-file READ_ONLY_CONFIG_FILE --disk DISK_NAME --query 'cas-gc-rebuild'`, with a separate configuration file: copy the `CAS` disk from the server configuration, set `<readonly>true</readonly>` on it and give it a writable `<path>` ([details](/antalya/cas/reference/tools#before-you-run)).
 3. Install this release again and repeat steps 4 to 7.
 
-Otherwise [go back before `M6`](#back-before-m6) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
+If it says `restore the pool from a consistent backup`: `cas-gc-rebuild` cannot recover this pool. Keep every server stopped, or start them with a read-only disk. **Do not start a writable 26.6 server with `GC` enabled:** its `GC` starts again from zero, without the holds that protect blobs in use. Restore a copy of the pool made while its `gc/state` was intact, and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
+
+Any other message: [go back before `M6`](#back-before-m6) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
 
 ## If the new server does not start: the pool is not converted {#skipped}
 
@@ -329,7 +336,7 @@ SYSTEM CAS FSCK 'cas'
 <Information> CasPool: CAS pool `pool1`: reader generation 4, token dialect etag
 ```
 
-Run the row-count query of [step 1](#check-with-26-6) on every server: the counts must be equal. Merges of `ReplacingMergeTree` and similar engines can lower a count: compare those with `SELECT count() FROM db.table FINAL`.
+Run the row-count queries of [step 1](#check-with-26-6) on every server: the counts must be equal. Merges of `ReplacingMergeTree` and similar engines can lower the `system.parts` count: for those, compare the `FINAL` counts.
 
 If a check fails, keep writes stopped, [file a bug](/antalya/cas/operations/debugging#filing-a-bug) and decide about a [rollback](#rollback).
 
@@ -341,7 +348,7 @@ If a check fails, keep writes stopped, [file a bug](/antalya/cas/operations/debu
   SELECT is_leader, gc_id, leader_gc_id FROM system.cas_gc WHERE disk_name = 'cas';
   ```
 
-- **The first `GC` round of the leader is `NotLeader`.** This is not an error: the 26.6 lease is still recorded. The next round leads. Other servers show only `NotLeader`. On the leader:
+- **On a pool where 26.6 ran `GC`, the first `GC` round of the leader is `NotLeader`.** This is not an error: the 26.6 lease is still recorded. A later round, normally the next, leads. Other servers show only `NotLeader`. On the leader:
 
   ```sql
   SELECT gc_round_number, status FROM system.cas_gc_log WHERE event_type = 'RoundFinish' ORDER BY event_time_microseconds;
@@ -358,7 +365,7 @@ If a check fails, keep writes stopped, [file a bug](/antalya/cas/operations/debu
 
 - **Pool statistics are `NULL`.** Columns of `system.cas_gc` such as `blobs_referenced` stay `NULL`; the log says `cause parent_seal_without_sums`. See [fill the pool statistics](#fill-statistics).
 - **Uploads follow the [write bandwidth limits](/antalya/cas/configuration#write-bandwidth-limits).** 26.6 did not limit `CAS` uploads.
-- **System tables.** `system.cas_log_N` and `system.cas_gc_log_N` keep the 26.6 rows. `system.cas_mounts` is replaced by `system.cas_disks`, `system.cas_pool_members` and `system.cas_gc`.
+- **System tables.** `system.cas_log_N` and `system.cas_gc_log_N` keep the 26.6 rows. `system.cas_mounts` is replaced by `system.cas_disks`, `system.cas_pool_members` and `system.cas_gc`. Check dashboards and alerts written for 26.6: columns, status values and units of these tables changed, and an old name can read as empty or zero.
 - **More objects and requests.** `blob-intents/` holds about one small object per blob. The first leading rounds delete the blobs that 26.6 condemned.
 
 ### Optional: fill the pool statistics {#fill-statistics}
@@ -405,7 +412,7 @@ Only for a pool over local object storage. A write that 26.6 did not finish can 
 
 ### Go back before `M6` {#back-before-m6}
 
-`min_reader_generation` is `1`: the tool stopped before the `M6` line. The tool wrote only the items listed under [step 7](#convert). A 26.6 server whose mount lease the tool fenced starts normally: it takes a new writer epoch at once, without a wait. On every host:
+`min_reader_generation` is `1`: the tool did not raise the reader floor. The tool wrote only the items listed under [step 7](#convert). A 26.6 server whose mount lease the tool fenced starts normally: it takes a new writer epoch at once, without a wait. On every host:
 
 1. Check that nothing uses the pool, as in step 3.
 2. Install 26.6.8.20004 again.
@@ -420,7 +427,9 @@ Only for a pool over local object storage. A write that 26.6 did not finish can 
 
 ### Roll back to the copy {#rollback-to-copy}
 
-After the `M6` line only the step 4 copy can go back. Every write since step 4 is lost.
+At `min_reader_generation` `3` or `4` only the step 4 copy can go back. Every write since step 4 is lost.
+
+**Replicated tables: stop here if any insert, merge, mutation or fetch ran on them on this release.** Keeper is not part of the copy. These operations change the part list in Keeper, and the copy lacks those parts. 26.6 then logs `Part ... is lost forever`, and the table stays writable without those rows.
 
 1. On every host: `sudo systemctl disable --now clickhouse-server`. Check as in step 3.
 2. Install 26.6.8.20004 again.
@@ -437,4 +446,4 @@ After the `M6` line only the step 4 copy can go back. Every write since step 4 i
 4. In the disk `<endpoint>`, replace `BUCKET` with `COPY_BUCKET` and keep the prefix. Do not copy the copy back over the converted pool: the objects of this release would stay beside the 26.6 objects.
 5. On one host, run `sudo systemctl enable --now clickhouse-server` and `SYSTEM CAS FSCK 'cas'`: `dangling`, `corrupted_runs`, `chain_broken`, `lifeless_keys` and `unchecked` must be `0`, as in [step 1](#check-with-26-6). Then start the other hosts and the clients.
 
-**Replicated tables:** Keeper is not part of the copy. Inserts, merges, mutations and fetches on servers of this release change the part list in Keeper, and the copy lacks those parts. Roll back a replicated table only if none of them ran on it. After a test rollback with such inserts, 26.6 logged `Part ... is lost forever`; the table stayed writable without those rows.
+Next: [health checks](/antalya/cas/operations/health). All pages: [overview](/antalya/cas).

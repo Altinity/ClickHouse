@@ -9,7 +9,7 @@ doc_type: 'reference'
 
 # Status and limits {#status-and-limits}
 
-This page lists what `CAS` does not support and the limits you can hit. `CAS` is generally available as a cold tier of a storage policy (see the [overview](/antalya/cas#what-it-is-for)). Each row gives what you see and what to do.
+This page lists what `CAS` does not support and the limits you can hit. `CAS` is generally available as the cold tier of a storage policy whose hot tier is on local disks (see the [overview](/antalya/cas#what-it-is-for)). Each row gives what you see and what to do.
 
 ## Platforms and configurations {#platforms}
 
@@ -18,7 +18,7 @@ This page lists what `CAS` does not support and the limits you can hit. `CAS` is
 | Azure Blob Storage | A writable disk does not start: `NOT_IMPLEMENTED`, `Azure does not support single-attempt listing requests` (the word after `single-attempt` can also be `metadata` or `removal`) | Use S3 |
 | A store that ignores conditional writes | The capability probe refuses the disk at start | Use a store that qualifies. See [bucket requirements](/antalya/cas/bucket-requirements) |
 | Versioning or soft delete on the pool path | Versioning: the probe usually refuses the disk. Soft delete is not detected: `GC` reports space as freed and the bill stays | Turn both off before the first start. See [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not) |
-| Google Cloud Storage | Not supported for production yet. Tests on real GCS are incomplete | See [platform support](/antalya/cas/bucket-requirements#platform-support) before you rely on it |
+| Google Cloud Storage | Not supported for production yet | See [platform support](/antalya/cas/bucket-requirements#platform-support) before you rely on it |
 | `encrypted` disk over a `CAS` disk | `NOT_IMPLEMENTED`: `Encrypted disk cannot wrap a content-addressed disk (<disk>). Use server-side encryption of the object storage instead` | Encrypt in the object store |
 | `SYSTEM RELOAD CONFIG` | A changed `CAS` disk setting is not applied | Restart the server. See [set a CAS disk setting](/antalya/cas/configuration#disk-config) |
 
@@ -43,17 +43,11 @@ This page lists what `CAS` does not support and the limits you can hit. `CAS` is
 |---|---|---|
 | A `CAS` disk as a backup destination | The `BACKUP` is rejected | Back up to `S3(...)`, `File` or another disk. See [backup](/antalya/cas/operations/backup#limitations) |
 | Sharing between backups and the pool | A backup does not keep pool sharing, so its size follows the logical files | Plan the destination size. See [backup](/antalya/cas/operations/backup) |
-| A snapshot that references pool objects without copying them | `CAS` does not offer one | Use `BACKUP` |
+| `FREEZE` as a backup | It keeps a snapshot inside the pool, not an independent copy | Use `BACKUP`. See [`FREEZE`](/antalya/cas/operations/backup#freeze) |
 
 ## Pool format and upgrades {#pool-format}
 
-| Limit | What you see | What to do |
-|---|---|---|
-| A pool written by 26.6 | A newer server cannot use it before the migration | Follow [upgrade from 26.6](/antalya/cas/operations/upgrade) |
-| A migrated pool | An older release refuses it from the step that raises the reader generation. A failed run after that step does not undo it | Copy the pool before you migrate, if you need a way back. See [upgrade from 26.6](/antalya/cas/operations/upgrade) |
-| A new server and a 26.6 server mount one pool during the migration | Not supported | Stop every 26.6 server that mounts the pool, run the tool, then start upgraded servers |
-
-A pool written by 26.8 or a later release is opened by every later release.
+A pool written by 26.6 must be converted before a newer server uses it: follow [upgrade from 26.6](/antalya/cas/operations/upgrade). Every later release opens a pool written by 26.8 or later.
 
 ## Operational hazards {#hazards}
 

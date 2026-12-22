@@ -16,7 +16,7 @@ doc_type: 'reference'
 | [`cas-fsck`](#cas-fsck) | Check the pool; list every object with its class | Nothing. `--fix legacy-markers` deletes `.meta` markers | Yes: no lease, reads only |
 | [`cas-gc-dryrun`](#cas-gc-dryrun) | Preview what the next `GC` round may delete | Nothing | Yes: no lease, reads only |
 | [`cas-inspect`](#cas-inspect) | Decode one object of the pool to JSON | Nothing | Yes: no lease, reads only |
-| [`cas-drop-member`](#cas-drop-member) | Remove a stopped pool member when no server of the pool runs | The member's `owner`, `epoch` and `mount` objects. Deletes its tables, staging and `roots/<id>/` objects | Yes, like the SQL statement. It refuses a member that is not `Terminated` or `Fenced` |
+| [`cas-drop-member`](#cas-drop-member) | Remove a stopped pool member when no server of the pool runs. Not on local object storage | The member's `owner`, `epoch` and `mount` objects. Deletes its tables, staging and `roots/<id>/` objects | Yes, like the SQL statement. It refuses a member that is not `Terminated` or `Fenced` |
 | [`cas-migrate-pool`](#cas-migrate-pool) | Convert a pool for this release during the [upgrade from 26.6](/antalya/cas/operations/upgrade). Not for routine use | Deletion intents, control objects, the pool format. Deletes `.meta` markers | No. Stop every server and tool of the pool first |
 
 On a pool on local object storage, every command needs the servers of that pool stopped: two processes on one local pool are not supported.
@@ -96,7 +96,7 @@ clickhouse-disks -C inspect.xml --disk cas --query 'cas-fsck [--detail] [--verif
 |---|---|
 | `--detail` | Adds one line per object: class, key, size. Needed for `blobs_with_stale_references` |
 | `--verify-intents` | Reads every deletion intent and sends a `HEAD` of its blob: up to two requests per intent. Whole-pool scan only. Raise `--timeout` on a large pool |
-| `--namespace PREFIX` | Checks only tables whose namespace starts with `PREFIX`. Skips the listing of blobs and intents, so their counts are `NULL` |
+| `--namespace PREFIX` | Checks only tables whose namespace starts with `PREFIX`, with a `HEAD` of each blob they name. Skips the pool-wide listing of blobs and intents, so those counts are `NULL` |
 | `--timeout N` | Stops the scan after `N` seconds with an error. Default `600`; `0` means no limit |
 | `--partial` | On timeout, prints the counts of finished phases with `is_partial=1`. Still exits `1` |
 | `--fix legacy-markers` | Deletes `.meta` markers left from an older pool format, and nothing else. Whole-pool scan only. Refused on a local object storage: [`cas-migrate-pool`](#cas-migrate-pool) removes them there |
@@ -145,7 +145,7 @@ Exit status `1`, with the message on stderr, when:
 
 ## `cas-gc-dryrun` {#cas-gc-dryrun}
 
-Lists the condemned rows that the current `GC` state records, with no lease and no write. Use it to see what `GC` is about to delete.
+Lists the unreferenced and condemned blobs that the current `GC` state records, with no lease and no write. Use it to see what `GC` is about to delete.
 
 ```bash
 clickhouse-disks -C inspect.xml --disk cas --query 'cas-gc-dryrun'
@@ -210,7 +210,7 @@ clickhouse-disks -C inspect.xml --disk cas --query "cas-inspect '<raw-object-key
 ```
 
 - The argument is the full object key in the bucket, not a ClickHouse path.
-- A blob prints only its header.
+- A blob prints only its header, but the tool downloads the whole blob. Check its size first.
 - A deletion intent under `blob-intents/` prints the blob and the version it names.
 - A fold seal prints each table's coverage (`last_folded_ref_id` or `null`, and `never_folded`), and for a `clamped` row the `hold` with its reason.
 - A mount lease object (`gc/server-roots/<server id>/mount`) prints its fields.
@@ -226,6 +226,7 @@ clickhouse-disks -C inspect.xml --disk cas --query "cas-drop-member '<server_id>
 ```
 
 - The disk must be read-only in the tool's configuration. The tool makes its own claim on the member.
+- It cannot work on local object storage: a read-only local disk refuses the claim's writes.
 - It refuses a member that is alive, with the same messages as the statement.
 - Its claim mounts the pool writable, so it refuses a pool that is not converted: see [upgrade from 26.6](/antalya/cas/operations/upgrade).
 - It never admits a new hash algorithm into the pool. Set `cas_blob_hash` in the tool's configuration to the algorithm the pool already records.
@@ -243,11 +244,11 @@ clickhouse-disks --config-file /etc/clickhouse-server/config.xml --disk cas --qu
 - **Stop every server and tool of the pool first.** Once the tool prints that servers may start, the rest (removal of legacy markers) needs no downtime.
 - Run it through `--query`, alone. Every `CAS` disk of the process then skips its own pool open, so no other command can run in the same query.
 - The disk need not be read-only.
-- Every refusal exits `1` and prints no summary.
+- Every refusal exits non-zero and prints no summary. A rerun on a converted pool only removes markers; servers may run meanwhile.
 
 ### Options {#output-migrate-pool-options}
 
-**`--trust-clean-markers` can lose data on a pool that ran a 26.6 `GC`.** The [upgrade](/antalya/cas/operations/upgrade#convert) procedure never uses it.
+**`--trust-clean-markers` can lose data.** The [upgrade](/antalya/cas/operations/upgrade#convert) procedure never uses it.
 
 | Option | Effect |
 |---|---|
@@ -255,7 +256,7 @@ clickhouse-disks --config-file /etc/clickhouse-server/config.xml --disk cas --qu
 | `--grace-seconds N` | How long no mount lease and no `GC` lease may move before the tool converts anything. Default: `120`, or the disk's `cas_request_window_ms` when longer. Maximum `604800`. Rule: at least half the old servers' `cas_gc_interval_sec`, and at least their `cas_request_window_ms` |
 | `--keep-markers` | Stops once the pool is converted and leaves the legacy markers. A rerun, or `cas-fsck --fix legacy-markers`, removes them |
 | `--concurrency N` | Requests in flight while markers are read, intents created and markers removed. Absent or `0`: the disk's `cas_gc_io_concurrency` (`48` by default) |
-| `--trust-clean-markers` | Writes a deletion intent only for a blob that a marker or a `GC` row condemns, not for every blob. Only for a pool that never ran a 26.6 `GC` and never had `gc/state` rebuilt. With a wrong pool, a late delete from an old server can leave a committed part with no blob |
+| `--trust-clean-markers` | Writes a deletion intent only for a blob that a marker or a `GC` row condemns, not for every blob. Ignored below reader generation `3`. Only for a pool where no `GC` ran before the conversion and `gc/state` was never rebuilt. With a wrong pool, a late delete from an old server can leave a committed part with no blob |
 
 The tool checks the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) and the token form of the store also when the disk sets `skip_access_check`.
 
@@ -268,7 +269,7 @@ Progress lines first, then one summary line of `name=value` pairs, then `migrati
 | `status` | `Enum8` | `Skipped` for a dry run, else `Ok`. `Conflict`, `Deferred` and `Failed` do not occur: a run that cannot convert the pool throws |
 | `reason_code` | `LowCardinality(String)` | `None`: completed. `DryRun`. `MarkersKept`: converted, markers left by `--keep-markers` |
 | `min_reader_generation` | `UInt64` | Pool format generation at the start. `4` means an earlier run converted the pool |
-| `probes_run` | `UInt64` | `1` when the run sent the rights probe write |
+| `probes_run` | `UInt64` | `1` when the store capability probe ran; `0` with `skip_access_check`. The `blob-intents/` probe is not counted |
 | `slots_read` | `UInt64` | Mount lease objects read to check that no member renews |
 | `blobs_condemned_read` | `UInt64` | Condemned rows read from the `GC` state |
 | `legacy_markers_read` | `UInt64` | Markers read and recognized. A rerun that only removes markers reports `0`: read `legacy_markers_deleted` |
@@ -281,7 +282,7 @@ Progress lines first, then one summary line of `name=value` pairs, then `migrati
 | `legacy_markers_changed` | `UInt64` | Markers that changed before their delete and were left. A rerun removes them |
 | `legacy_markers_absent` | `UInt64` | Markers already gone at the first try |
 | `is_migrated` | `UInt8` | `1` when the pool is at generation `4` |
-| `is_completed` | `UInt8` | `1` when the pool is converted and all markers are removed |
+| `is_completed` | `UInt8` | `1` when the pool is converted and marker removal finished. Markers in `legacy_markers_changed` are still left |
 
 ### Refusals {#output-migrate-pool-refusals}
 
@@ -294,3 +295,5 @@ The common refusals and their actions are on the upgrade page: [if the tool refu
 | `cas-migrate-pool must be the only command of --query` | Another command is in the same query | Run the tool in a query of its own |
 | `CasProbe: the store refused the create of '<key>': <message>` | The store refuses writes: a read-only local object storage, or no write right | Run the tool on a disk the store lets write |
 | `reading the legacy marker ... at M4` | A marker needs a newer reader, or its read failed | Only fences and the intents of earlier pages were written. Find out which server wrote the marker before you go on |
+
+All pages: [overview](/antalya/cas).

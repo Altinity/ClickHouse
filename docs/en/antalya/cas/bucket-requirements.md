@@ -13,6 +13,13 @@ A `CAS` pool needs a bucket that enforces conditional writes, never had versioni
 
 ## Checklist {#checklist}
 
+Quick checks: the first command must print nothing; the second must show no rule for the pool prefix except the [abort rule](#multipart-rule). Then start the disk writable: its probe tests the first two rows.
+
+```bash
+aws s3api get-bucket-versioning --bucket BUCKET            # change: BUCKET
+aws s3api get-bucket-lifecycle-configuration --bucket BUCKET
+```
+
 The writable mount runs a capability probe (see [capability table](#capability-table)). A store that does not meet a probed requirement is refused.
 
 | Requirement | How to check | What breaks if it is not met |
@@ -37,8 +44,8 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 | Store | Status | Notes |
 |---|---|---|
 | AWS S3 | ✓ | The reference. Mutable objects use `ETag` conditions. Blob publication is unconditional |
-| Google Cloud Storage | implementation complete; release gate pending | Tests on real GCS are incomplete: the `gcs_hmac` tests passed, the `gcp_oauth` tests and the held-delete and response-loss scenarios have not run. Needs `http_client = gcs_hmac` or `gcp_oauth`. See [GCS](#gcs) |
-| Other S3-compatible stores | only with enforced conditional operations | A store that ignores `If-None-Match` or `If-Match` fails the probe. RustFS 1.0.6 passes the required checks and the optional per-object `ETag` check for `DeleteObjects`. Garage was evaluated and rejected: it ignores conditional operations |
+| Google Cloud Storage | not generally available | Needs `http_client = gcs_hmac` or `gcp_oauth`. See [GCS](#gcs) |
+| Other S3-compatible stores | only with enforced conditional operations | A store that ignores `If-None-Match` or `If-Match` fails the probe (Garage does) |
 | Azure Blob Storage | unsupported | A writable mount fails with `NOT_IMPLEMENTED` |
 | Local object storage | tests and development | Not for production |
 
@@ -56,7 +63,12 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 | Ranged `GET`, `UploadPartCopy`, multipart publication | | No. Check them on a new store yourself |
 | Same token means same bytes; a token never recurs | | No |
 
-A mount that leads `GC` logs `a conditional blob-delete request carries at most N keys`. `N` is 1 when the batch check did not pass. A pass of the batch-delete check logs `Conditional batch delete probe passed`. A store that fails it logs `Conditional batch delete disabled for ...` with the reason, and the mount goes on with one key per delete request. The check is skipped, with the same one-key effect, on GCS and when the store cannot delete 4 keys in one request (`support_batch_delete = false`, or `objects_chunk_size_to_delete` below 4). The log then says `Conditional batch delete probe skipped`.
+The batch-delete check in the log:
+
+- A mount that leads `GC` logs `a conditional blob-delete request carries at most N keys`. `N` is 1 when the batch check did not pass.
+- Passed: `Conditional batch delete probe passed`.
+- Failed: `Conditional batch delete disabled for ...` with the reason. The mount goes on with one key per delete request.
+- Skipped, with the same one-key effect: on GCS, or when the store cannot delete 4 keys in one request (`support_batch_delete = false`, or `objects_chunk_size_to_delete` below 4). The log says `Conditional batch delete probe skipped`.
 
 ## Rights {#rights}
 
@@ -104,7 +116,7 @@ Who needs what:
 - **Writable server.** The whole policy. Any writable server with `cas_gc_enabled` on (the default) can lead `GC`, and the leader deletes objects that other servers wrote. A server that passes the mount but may not delete fails every round it leads.
 - **Read-only server and the `cas-fsck`, `cas-inspect` and `cas-gc-dryrun` tools.** `s3:ListBucket` and `s3:GetObject`. These tools need a disk with `<readonly>true</readonly>` and send no writes. `cas-fsck --fix legacy-markers` is the exception: it deletes objects and needs `s3:DeleteObject`.
 - **`cas-migrate-pool` and `cas-drop-member`.** The writable policy.
-- **`BACKUP` to an `S3(...)` destination on the same endpoint.** `s3:GetObject` on the pool prefix. On the destination prefix: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`. A destination must lie outside the pool prefix.
+- **`BACKUP` to an `S3(...)` destination on the same endpoint.** `s3:GetObject` on the pool prefix. On the destination prefix: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`. A destination must lie outside the pool prefix. The copy inside S3 sends its upload requests with the pool credential, so that credential also needs `s3:PutObject` on the destination; without it the copy goes through the server.
 
 ### Deletion intents {#deletion-intents}
 
@@ -147,7 +159,7 @@ Status is in [supported stores](#platform-support). What you must do:
 Limits to plan for:
 
 - GCS limits writes to one object name to about one per second (Google does not publish the value). The pool catalog `cas/ref_catalog` is one name.
-- Creating a table's namespace writes the catalog twice, at `CREATE TABLE` or at the first write to the table. `DROP TABLE` writes it once. Plan for about one catalog write per second per pool. Inserts, merges and mutations do not write it.
+- Creating a table's namespace writes the catalog twice, at `CREATE TABLE` or at the first write to the table. `DROP TABLE` writes it once, and `GC` writes it once more when it erases the row. Plan for about one catalog write per second per pool. Inserts, merges and mutations do not write it.
 - Raise the write rate gradually: Google advises no faster than doubling in 20 minutes. `429`, `408` and `5xx` answers are retried.
 - GCS has no `UploadPartCopy`. A `BACKUP` to an `S3(...)` destination on the same endpoint then copies through the server, which is slower but correct. See [backup](/antalya/cas/operations/backup).
 - When the bucket is far from the server, put a `cache` disk in front of the `CAS` disk. A `CAS` disk with no `cache` disk in front pays one round trip per column file.
@@ -159,7 +171,7 @@ The credential that can write the prefix is as strong as a cluster administrator
 - Control objects (owner, epoch, mount lease, `gc/state`) have no writer identity. A credential that can write them can remove a member, fence its writes or claim its mount lease.
 - A principal that can delete under the prefix can remove blobs, manifests and refs of tables it does not own. Grant write and delete rights separately.
 - `CAS` adds no encryption. Use encryption at rest of the store. A principal that can read the prefix can read the table data.
-- SQL users do not hold the bucket credential. They can still use it through an `s3` table function, an `S3` table, a named collection or another disk that uses the same credential. Keep the pool's write credential out of those. For untrusted users set `s3_allow_server_credentials_in_user_queries = 0` in their profile and mark it `readonly` in the constraints. The setting is off by default, but a user can enable it, and `compatibility` with an older version enables it. Static keys in a named collection are not covered.
+- **For untrusted users, set `s3_allow_server_credentials_in_user_queries = 0` in their profile and mark it `readonly` in the constraints.** SQL users do not hold the bucket credential, but they can still use it through an `s3` table function, an `S3` table, a named collection or another disk that uses the same credential. Keep the pool's write credential out of those. The setting is off by default, but a user can enable it, and `compatibility` with an older version enables it. Static keys in a named collection are not covered.
 
 ## What must not run on the bucket {#must-not}
 
@@ -167,7 +179,7 @@ The probe reads no lifecycle, retention, replication or access policy. You provi
 
 - **Expiration and storage-class transition rules** on the pool prefix. The only rule you may add is the [abort rule](#multipart-rule).
 - **Object Lock, retention and legal holds** on pool objects. A refused delete fails the `GC` round with `CAS gc: delete chunk job failed`, and the log repeats `CA GC round failed (will retry next tick)`.
-- **Replication or sync into or out of the prefix, object by object.** A copy follows no write order, so it can hold a part whose blob is missing. For a second copy of the data, use `BACKUP` to a destination outside the pool prefix. Replication between servers of one pool is not affected.
+- **Replication or sync into or out of the prefix, object by object, while a server of the pool runs.** A copy follows no write order, so it can hold a part whose blob is missing. The [upgrade](/antalya/cas/operations/upgrade#recovery-copy) copies the pool with every server stopped. For a second copy of the data, use `BACKUP` to a destination outside the pool prefix. Replication between servers of one pool is not affected.
 - **Another writer** under the prefix: a second pool, a sync script, a tool. A foreign body under a blob key is reused unread when its size matches. A body of another size fails the insert with `CORRUPTED_DATA`.
 - **Versioning and soft delete** on the prefix. Deletes leave markers or copies, and `GC` frees no space.
 - **Deleting pool objects by hand or by rule.** This is unsupported. `CAS` does not detect it as the cause of a loss and does not repair it.

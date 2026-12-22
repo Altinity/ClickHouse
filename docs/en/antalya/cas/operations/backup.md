@@ -9,7 +9,7 @@ doc_type: 'guide'
 
 # Backup and restore {#backup}
 
-`BACKUP` and `RESTORE` work for a table on a content-addressed (`CAS`) disk. A backup is a copy of the table's files. It holds no pool objects, and it restores onto a disk of any type. `CAS` has no snapshot that points at pool objects without copying them: see [status and limits](/antalya/cas/roadmap#backups).
+`BACKUP` and `RESTORE` work for a table on a content-addressed (`CAS`) disk. A backup is a copy of the table's files. It holds no pool objects, and it restores onto a disk of any type. [`FREEZE`](#freeze) keeps a snapshot inside the pool, but it is not a backup.
 
 | I want to | Go to |
 |---|---|
@@ -22,13 +22,21 @@ doc_type: 'guide'
 
 ## Take a backup {#take}
 
+**Replicated table: run `SYSTEM SYNC REPLICA <table>` first, on the server where you run `BACKUP`.**
+
 ```sql
 BACKUP TABLE t TO S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
 ```
 
+Check: `status` must be `BACKUP_CREATED`.
+
+```sql
+SELECT name, status, error FROM system.backups ORDER BY start_time DESC LIMIT 1;
+```
+
 - **Destination:** `S3`, `Disk`, `File` or an archive. A `CAS` disk is rejected ([limitations](#limitations)).
 - **Database:** `Atomic`. The `Ordinary` engine fails with `SUPPORT_IS_DISABLED`: its backup pins files with hard links, which object storage lacks.
-- **Replicated table:** `BACKUP` without `ON CLUSTER` reads the parts of the replica where it runs. Run `SYSTEM SYNC REPLICA` there first.
+- **Replicated table:** `BACKUP` without `ON CLUSTER` reads the parts of the replica where it runs.
 - **Size:** the backup holds the logical files, not the pool objects. Within one backup, files with the same size and checksum are stored once (`deduplicate_files`, on by default). An incremental backup (`base_backup`) takes unchanged files from its base. Plan the destination for the full table size.
 - **Restart:** a server restart ends a running backup. It leaves nothing in the pool. Start it again.
 
@@ -40,9 +48,9 @@ BACKUP TABLE t TO S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secre
 | `S3(...)` on the same endpoint as the pool (the bucket can differ) | A blob larger than 5 MiB is copied inside `S3` with `UploadPartCopy`, with no bytes through the server. Smaller blobs and the files inside manifests go through the server |
 | `Disk(...)`, also an `s3` disk on the same endpoint | Always through the server. `allow_s3_native_copy` and `s3_allow_multipart_copy` have no effect |
 
-A blob object has a header and a payload. The copy reads only the payload range. `S3` accepts a byte range in `UploadPartCopy` only from a source object larger than 5 MiB, and answers `InvalidRequest` otherwise. In a table with small parts most blobs are below the limit.
+A blob object has a header and a payload. The copy reads only the payload range. `S3` accepts a byte range in `UploadPartCopy` only from a source object larger than 5 MiB, and answers `InvalidRequest` otherwise. The limit counts the whole blob object, header included, and no setting lowers it. In a table with small parts most blobs are below the limit.
 
-The copy inside `S3` needs the credentials of the pool disk to read the source and the credentials of the `BACKUP` to write the destination. The server falls back to copying through itself, and takes the full transfer, in four cases:
+The copy inside `S3` runs with the credentials of the pool disk: they must read the pool and write the backup destination (multipart upload). The server copies through itself instead, and takes the full transfer, in four cases:
 
 - the blob is 5 MiB or smaller;
 - the query sets `s3_allow_multipart_copy = 0`;
@@ -57,6 +65,8 @@ BACKUP TABLE t TO S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secre
 
 ## Restore {#restore}
 
+**A replicated table restored under a new name fails with `REPLICA_ALREADY_EXISTS` when its Keeper path and replica name are still in use, usually by the original.**
+
 ```sql
 RESTORE TABLE t AS t_restored FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'secret'); -- change: URL, key, secret
 ```
@@ -70,13 +80,13 @@ RESTORE TABLE t FROM S3('https://bucket.s3.amazonaws.com/backups/b1', 'key', 'se
 - **One part, one commit.** Each part is published as one manifest and one ref, or not at all. A half-restored part never shows in the pool.
 - **The policy comes from the backup.** The restored table has the storage policy of the backed-up definition. Parts land on the volume that policy picks for a new part, usually the first. Move them with `MOVE PARTITION`: [move data](/antalya/cas/operations/migration#move-partition).
 - **Restore onto `CAS` never copies inside `S3`.** Only the `CAS` write path builds the manifest and the blobs. Files are read from the backup and written by the server. Content that the pool already holds is not uploaded again: it hashes to the existing blob.
-- **A replicated table** cannot be restored under a new name on a server that still has the original: the Keeper path is the same, and the statement fails with `REPLICA_ALREADY_EXISTS`.
+- **A replicated table under a new name** fails when its Keeper path and replica name resolve to those of an existing table. Compare with `zookeeper_path` and `replica_name` of the original in `system.replicas`.
 
 ## Verify a backup {#verify}
 
 A backup is good when a restore returns the same data.
 
-**Replicated table:** do this check on a server with its own Keeper, else the restore fails with `REPLICA_ALREADY_EXISTS` ([restore](#restore)).
+**Replicated table:** do this check on a server with its own Keeper, else the restore can fail with `REPLICA_ALREADY_EXISTS` ([restore](#restore)).
 
 1. Take the check numbers of the table:
 
@@ -105,7 +115,7 @@ A backup is good when a restore returns the same data.
 3. Check that the backup ended. `status` must be `BACKUP_CREATED`; otherwise `error` says why:
 
    ```sql
-   SELECT name, status, error FROM system.backups ORDER BY start_time DESC LIMIT 1;
+   SELECT name, status, error FROM system.backups WHERE id = '3f4cbdf7-7841-4efe-b411-09aca6d97f7a'; -- change: the id of step 2
    ```
 
 4. Restore under a new name. `status` must be `RESTORED`:
@@ -142,7 +152,7 @@ A backup is good when a restore returns the same data.
 ALTER TABLE fz FREEZE WITH NAME 'f1'; -- change: table, a name not used before
 ```
 
-- **Use a new name for each `FREEZE`.** A repeated name succeeds on `CAS`, and a part with the same name that holds other files by then lists the files of both versions. Keep a list of your names.
+- **Use a new name for each `FREEZE`.** A repeated name succeeds on `CAS`. A part with the same name that holds other files at the second `FREEZE` then lists the files of both versions. Keep a list of your names.
 - **Remove a snapshot with `SYSTEM UNFREEZE`.** It needs `enable_system_unfreeze` set to `true` in the server configuration. Without it the statement fails with `SUPPORT_IS_DISABLED`.
 
 ```sql
@@ -158,6 +168,8 @@ SYSTEM UNFREEZE WITH NAME 'f1';
 | A `CAS` disk as destination, or any disk-level write of a part file outside a part transaction | `NOT_IMPLEMENTED`: `Autocommit writes are not supported for content part files on a content-addressed disk`. A backup mirrors a table's data directory, so its files count as part files. Small files in the manifest, such as `checksums.txt`, are accepted | Back up to `S3`, `File` or another disk |
 | `Ordinary` database | `SUPPORT_IS_DISABLED` | Use `Atomic` |
 | Pool sharing in the backup | Its size follows the logical files, less `deduplicate_files` and the incremental base | Size the destination |
-| Native snapshot of the pool | Not available | Use `BACKUP` |
+| `FREEZE` as a backup | A snapshot inside the pool, not an independent copy | Use `BACKUP` |
 | A blob of 5 MiB or smaller, `GCS`, `s3_allow_multipart_copy = 0`, `AccessDenied` | The copy goes through the server | Plan for the full transfer |
 | The store refuses `UploadPartCopy` with an error other than `AccessDenied` | The `BACKUP` fails | Add `SETTINGS s3_allow_multipart_copy = 0` to the `BACKUP` |
+
+Next: [health checks](/antalya/cas/operations/health). All pages: [overview](/antalya/cas).

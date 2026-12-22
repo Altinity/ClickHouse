@@ -9,7 +9,7 @@ doc_type: 'guide'
 
 # Move data to and from CAS {#migration}
 
-You move `MergeTree` data between a plain disk and a `CAS` disk with a storage policy that has a volume on each. Adding the disk changes nothing by itself: a part moves only when you move it, or when a move TTL or a free-space rule does. To convert a pool that an older release wrote, see [upgrade](/antalya/cas/operations/upgrade).
+You move `MergeTree` data between a plain disk and a `CAS` disk with a storage policy that has a volume on each. With the first volume on local disks, this is the [generally available](/antalya/cas#what-it-is-for) layout. Adding the disk changes nothing by itself: a part moves only when you move it, or when a move TTL or a free-space rule does. To convert a pool that an older release wrote, see [upgrade](/antalya/cas/operations/upgrade).
 
 | I want to | Go to |
 |---|---|
@@ -17,7 +17,7 @@ You move `MergeTree` data between a plain disk and a `CAS` disk with a storage p
 | Put an existing table on the new policy | [Widen the policy](#widen-policy) |
 | Move data onto `CAS` | [Move to `CAS`](#move-partition), [TTL move](#ttl-move) |
 | Move a replicated table | [Replicas](#replicas) |
-| Move back, or undo the migration | [Move back](#rollback) |
+| Move data back off `CAS` | [Move back](#rollback) |
 | Know what a move costs | [Cost](#cost) |
 
 ## Add a CAS disk next to an existing disk {#add-disk}
@@ -34,8 +34,8 @@ Put both disks in one storage policy, as two volumes. The recommended shape laye
                 <metadata_type>cas</metadata_type>
                 <cas_server_root_id>{replica}</cas_server_root_id> <!-- unique per server -->
                 <endpoint>https://bucket.s3.amazonaws.com/cas/{shard}/</endpoint> <!-- change: your pool prefix -->
-                <access_key_id>...</access_key_id> <!-- change -->
-                <secret_access_key>...</secret_access_key> <!-- change -->
+                <access_key_id>YOUR_ACCESS_KEY</access_key_id> <!-- change -->
+                <secret_access_key>YOUR_SECRET_KEY</secret_access_key> <!-- change -->
                 <http_keep_alive_timeout>30</http_keep_alive_timeout>
                 <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
             </cas>
@@ -65,8 +65,8 @@ Put both disks in one storage policy, as two volumes. The recommended shape laye
 
 Then:
 
-1. **Restart the server.** It reads a new disk only at start.
-2. Keep `move_factor` at `0`. A policy with more than one volume defaults to `0.1`: when a disk in a non-last volume has under 10 % free space, `MergeTree` moves parts to the next volume in the background. `0` keeps every move under your control.
+1. **Restart the server.** Check that `system.disks` lists the new disk.
+2. Keep `move_factor` at `0`. For a policy with several volumes the default is `0.1`: when a disk in a non-last volume has under 10 % free space, `MergeTree` moves parts to the next volume in the background. `0` keeps every move under your control.
 3. Check the move TTLs of the table before you widen its policy: `SHOW CREATE TABLE events`.
 
 ## Put an existing table on the policy {#widen-policy}
@@ -74,10 +74,11 @@ Then:
 A new table takes the policy at creation: `SETTINGS storage_policy = 'tiered'`. For an existing table, change the setting. This is a metadata change:
 
 ```sql
+-- change: the table, the policy
 ALTER TABLE events MODIFY SETTING storage_policy = 'tiered';
 ```
 
-The new policy must contain every volume of the old one, by name. A table on the policy `default` has the volume `default`, so `tiered` above keeps a volume of that name. A policy without it fails the statement. Example: a policy `hot_cold` with the volumes `hot` and `cold` fails:
+The new policy must contain every volume of the old one, by name, with its disks. A table on the policy `default` has the volume `default`, so `tiered` above keeps a volume of that name. A policy without it fails the statement. Example: a policy `hot_cold` with the volumes `hot` and `cold` fails:
 
 ```text
 Code: 36. DB::Exception: New storage policy `hot_cold` shall contain volumes of the old storage policy `default`. (BAD_ARGUMENTS)
@@ -124,27 +125,36 @@ A policy can only grow. A table cannot go back to a policy without the `CAS` vol
 
 ## Move by TTL {#ttl-move}
 
-A move TTL moves parts in the background, and rows that are already older than the TTL go to `CAS` at insert:
+A move TTL moves whole parts in the background: a part moves when all its rows are past the TTL. A part whose rows are all past it at insert goes to `CAS` at once.
+
+**`MODIFY TTL` replaces every TTL rule of the table. Run `SHOW CREATE TABLE events` first and repeat the rules you keep in the statement.**
 
 ```sql
+-- change: the table, the column, the interval, the volume; add the rules you keep
 ALTER TABLE events MODIFY TTL event_date + INTERVAL 30 DAY TO VOLUME 'cas_volume';
 ```
 
-`MODIFY TTL` replaces the whole TTL of the table: repeat your existing rules in the statement. It also applies to the parts already in the table: those past the TTL move in the background. The rule stays active, so it moves a part back to `CAS` after you moved it off. [Remove it](#rollback) before a move back.
+It also applies to the parts already in the table: those past the TTL move in the background. The rule stays active, so it moves a part back to `CAS` after you moved it off. [Remove it](#rollback) before a move back.
 
 ## Replicated tables {#replicas}
 
-A move is **per replica**. `MOVE PARTITION` acts on the replica where you run it; a move TTL acts on each replica for its own parts. A replica you skip keeps the part where it was. Run the statement on each replica, one after the other, and wait on each until `system.parts` shows the part on the new disk. Replicas on one pool share the blobs: a blob already in the pool is not uploaded again ([`CASBlobsReused`](/antalya/cas/two-servers#verify)). A replica that fetches a part chooses its own disk for it: a part from the hot volume of the source arrives on the hot volume.
+A move is **per replica**.
+
+- `MOVE PARTITION` acts on the replica where you run it.
+- A move TTL acts on each replica for its own parts.
+- A replica you skip keeps the part where it was. Run the statement on each replica, one after the other, and wait on each until `system.parts` shows the part on the new disk.
+- Replicas on one pool share blobs: a blob already in the pool is not uploaded again ([`CASBlobsReused`](/antalya/metrics-and-events#cas-objects)).
+- A replica that fetches a part chooses the disk from its own policy and free space. Check `system.parts` on each replica.
 
 ## What a move costs {#cost}
 
-A move with `CAS` on either side reads every byte of the part from the source and writes it to the target through the server, with no copy inside the store. Blobs that the pool already holds are not uploaded again, but the source part is still read. Numbers and request counts: [capacity](/antalya/cas/operations/capacity#measured).
+A move with `CAS` on either side reads every byte of the part from the source and writes it to the target through the server. The store does no copy of its own. Blobs that the pool already holds are not uploaded again, but the source part is still read. Request counts: [plain against CAS](/antalya/cas/operations/capacity#plain-vs-cas); bytes: [measured traffic](/antalya/cas/operations/capacity#measured).
 
-## Move back, and undo the migration {#rollback}
+## Move data back off CAS {#rollback}
 
 The move is symmetric: name the old volume or disk. Data stays readable throughout.
 
-1. Remove the move TTL, so that it does not move the parts back: `ALTER TABLE events REMOVE TTL`.
+1. Remove the move rule, so that it does not move the parts back. If the table has other TTL rules, run `MODIFY TTL` with those rules only. `ALTER TABLE events REMOVE TTL` removes all rules.
 2. List the partitions of the table that are on `CAS`:
 
    ```sql
@@ -160,4 +170,6 @@ The move is symmetric: name the old volume or disk. Data stays readable througho
 
 4. Run the query of step 2 again on each replica. It must return no rows.
 
-5. The blobs are not deleted by the move. Dropping the last refs makes them eligible, and `GC` removes them in later rounds, as after a `DROP`: [when space returns](/antalya/cas/operations/capacity#space-returns). The `CAS` volume stays in the table's policy and costs nothing while it is empty. No statement removes a volume from a table's policy, and a config reload refuses a policy that lost one (`New storage policy ... shall contain volumes of the old storage policy`). To be rid of it, copy the rows into a new table on the old policy with `INSERT INTO ... SELECT`.
+5. The blobs are not deleted by the move. Dropping the last refs makes them eligible, and `GC` removes them in later rounds, as after a `DROP`: [when space returns](/antalya/cas/operations/capacity#space-returns). The `CAS` volume stays in the table's policy. Empty, it holds no table data, but the mounted disk still renews its lease and runs `GC` rounds. No statement removes a volume from a table's policy, and a config reload refuses a policy that lost one (`New storage policy ... shall contain volumes of the old storage policy`). To remove it, copy the rows into a new table on the old policy with `INSERT INTO ... SELECT`.
+
+Next: [capacity and cost](/antalya/cas/operations/capacity). All pages: [overview](/antalya/cas).

@@ -18,7 +18,7 @@ All objects of one [CAS](/antalya/cas/how-it-works#glossary) pool live under one
   - what the documented statements and tools delete: `SYSTEM CAS DROP POOL MEMBER`, [`cas-drop-member`](/antalya/cas/reference/tools#cas-drop-member), `cas-fsck --fix legacy-markers`, [`cas-migrate-pool`](/antalya/cas/reference/tools#cas-migrate-pool).
 - Do not add lifecycle rules, except `AbortIncompleteMultipartUpload`.
 - Do not turn on versioning, Object Lock, retention, legal holds or soft delete for the prefix.
-- Do not replicate or sync the prefix object by object. For a second copy, use `BACKUP`.
+- Do not replicate or sync the prefix object by object while a server of the pool runs. For a second copy, use `BACKUP`.
 - Do not let a second pool, a sync job or a script write under the prefix.
 
 `CAS` cannot detect or repair objects removed outside its protocol. Details: [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not).
@@ -100,4 +100,4 @@ Only the `GC` leader deletes your data. A drop or a merge removes refs first. Bl
 - `staging/`: the server cleans its scratch at start only while `cas_staging_backend = s3` is set. Switching to local staging can strand old scratch. Unfinished multipart uploads need an `AbortIncompleteMultipartUpload` rule.
 - `_tmp/`: a file left by a process that stopped mid-write stays, and no reader uses it. You may delete such files while the server of the pool is stopped.
 - The exact key formats are in [storage layout](/antalya/cas/architecture/storage-layout).
-- The access rights each server needs are in [the trust boundary](/antalya/cas/bucket-requirements#trust-boundary).
+- The access rights each server needs are in [rights](/antalya/cas/bucket-requirements#rights).
