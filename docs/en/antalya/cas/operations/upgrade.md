@@ -270,7 +270,7 @@ A refusal exits non-zero and prints no summary line.
 
 ### The `GC` state cannot be converted {#gc-state-refused}
 
-**This section is for `min_reader_generation` = `1` only.** The step 4 copy usually has the same damaged `GC` state and does not help. At `3` no release opens the pool: keep every server stopped and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
+**This section is for `min_reader_generation` = `1` only.** The step 4 copy usually has the same damaged `GC` state and does not help. At `3` no release opens the pool: keep every server stopped, [roll back to the copy](#rollback-to-copy) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
 
 If it says `Recover gc/state with the build that last ran GC on this pool`:
 

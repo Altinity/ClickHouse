@@ -367,14 +367,14 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 | A CAS commit error: any phrase of the [`MergeTree` table](#failed-insert-mergetree) | No. It failed before the `Keeper` write | Retry when `state` is `Live`. The retry is not deduplicated against the failed part and does not duplicate rows |
 | `UNKNOWN_STATUS_OF_INSERT` (code 319) | Maybe: the part can be committed and visible already | If deduplication still covers the `INSERT` (below), repeat the whole `INSERT` unchanged: same data, same order, same block settings, same `insert_deduplication_token`. Never send only the failed block: it can be skipped as a duplicate of another one. If not, or if you cannot tell: [reconcile](#failed-insert-replicated-reconcile) |
 
-**Deduplication covers the `INSERT`** only if it was on for both attempts, and the table still remembers all its blocks. The table forgets a block after `replicated_deduplication_window_seconds` (1 hour by default), or earlier, when `replicated_deduplication_window` newer blocks (10000 by default) came after it. A busy table can reach the second limit in minutes.
+**Deduplication covers the `INSERT`** only if it was on for both attempts, and the table still remembers all its blocks. The table forgets a block after `replicated_deduplication_window_seconds` (1 hour by default), or earlier, when `replicated_deduplication_window` newer blocks (10000 by default) came after it. A busy table can reach the second limit in minutes. For an `INSERT ... SELECT` without `ORDER BY ALL`, always reconcile: a token does not fix the order of the rows.
 
 #### Reconcile a `ReplicatedMergeTree` table {#failed-insert-replicated-reconcile}
 
 Rows that you see on one replica do not prove a commit.
 
-1. Stop the client from retrying this `INSERT`, and make sure that the query is gone from `system.processes`. Wait until `state` is `Live` in `system.cas_disks` and `Keeper` answers.
-2. Wait for the server to check the part by itself. The message can name the delay. Then `parts_to_check` in `system.replicas` is `0`. With `insert_quorum`, wait also until the other replicas have the part or the server detached it.
+1. Stop the client from retrying this `INSERT`, and make sure that it is gone from `system.processes`. An async insert (the default) runs there as a separate `INSERT` with another query id. Wait until `state` is `Live` in `system.cas_disks` and `Keeper` answers.
+2. Wait for the server to check the part by itself. The message can name the delay. Then `parts_to_check` in `system.replicas` is `0`.
 3. Run `SYSTEM SYNC REPLICA <table>` on every replica.
 4. Compare the rows of the failed `INSERT` with the source, on every replica.
 5. Resubmit only the confirmed missing rows, with a new `insert_deduplication_token`.

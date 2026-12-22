@@ -186,7 +186,7 @@ Background merges and running mutations retry by themselves. Their failures need
 
 1. Run `SYSTEM STOP MERGES <table>` at once. A merge before the restart can remove rows. It can also leave parts that intersect, and then the table does not load.
 2. Wait until the store answers and `state` in `system.cas_disks` is `Live`.
-3. Only after a failed `RENAME COLUMN`: copy the column's data to another table first. The restart can run the mutation, and the data can be lost.
+3. Only after a failed `RENAME COLUMN`: first copy the column to another table, under its old name and together with the columns that identify a row. The restart can run the mutation, and the data can be lost.
 4. Restart the server. The restart turns merges and mutations on again.
 5. Compare the table with what you expect: `SHOW CREATE TABLE`, `system.mutations`, `system.parts`, `system.detached_parts`. Read this table before you repeat a statement:
 
