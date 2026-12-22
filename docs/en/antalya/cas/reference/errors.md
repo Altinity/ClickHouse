@@ -30,7 +30,7 @@ Paste a distinctive phrase of the message into the page search: most rows give a
 
 Code 210 `NETWORK_ERROR` unless stated. The refusal is a state, not damage: the server refuses until the lease is confirmed again. See [bad state A](/antalya/cas/operations/health#writes-paused).
 
-**A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides if the rows can appear and what to do.** A failed `ALTER`: see [failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter). For any other statement, a phrase of [commit outcome](#commit-outcome) in the same message decides, not the rows below.
+**A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides if the rows can appear and what to do.** A failed `ALTER`, `TRUNCATE` or `KILL MUTATION`: see [failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter). For any other statement, a phrase of [commit outcome](#commit-outcome) in the same message decides, not the rows below.
 
 | Message contains | Meaning | Fix |
 |---|---|---|
