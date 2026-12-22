@@ -411,6 +411,8 @@ Only for a pool over local object storage. A write that 26.6 did not finish can 
 
 ## Rollback {#rollback}
 
+**If you made the archives twice ([step 6](#dry-run)):** take `etc/clickhouse-server` from the first archive and all other paths from the second.
+
 ### Go back before `M6` {#back-before-m6}
 
 `min_reader_generation` is `1`: the tool did not raise the reader floor. The tool wrote only the items listed under [step 7](#convert). A 26.6 server whose mount lease the tool fenced starts normally: it takes a new writer epoch at once, without a wait. On every host:

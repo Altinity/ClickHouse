@@ -51,7 +51,7 @@ A pool written by 26.6 must be converted before a newer server uses it: follow [
 
 From 26.8 on:
 
-- Every later release opens a pool written by 26.8 or later. In rare cases a release can require an offline migration first. It then documents the migration and ships the tool.
+- Later releases open a pool written by 26.8 or later. The exception: in rare cases a release requires an offline migration first. It then documents the migration and ships the tool.
 - You can downgrade, but not below 26.8: if a release brings a format that an older release cannot read, a setting keeps the older write format.
 
 ## Operational hazards {#hazards}

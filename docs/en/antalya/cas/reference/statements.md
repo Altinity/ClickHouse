@@ -320,7 +320,7 @@ The command throws and returns no row:
 When the lease is held elsewhere:
 
 1. Find the holder: `leader_gc_id` and `leader_server_root_id` in `system.cas_gc`, and the server whose `gc_id` equals `leader_gc_id`.
-2. Run the rebuild on that server. If `GC` is stopped there, [find out why](/antalya/cas/operations/health#gc-not-running) before you start it.
+2. If `GC` is stopped on that server, [find out why](/antalya/cas/operations/health#gc-not-running), then start it. Run the rebuild there.
 3. If no server has that `gc_id`, the holder restarted. Keep a scheduler running, wait until it takes the lease, then run the command there.
 
 ### Errors of the rebuild round {#rebuild-errors}
