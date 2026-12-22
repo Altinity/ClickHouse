@@ -275,18 +275,18 @@ TEST(CASDiskMetrics, NoFsckSampleNoMetrics)
 namespace
 {
 
-constexpr std::string_view kMonitoringPage = "docs/en/antalya/cas/operations/monitoring.md";
+constexpr std::string_view kMetricsPage = "docs/en/antalya/metrics_and_events.md";
 
 /// The page text. The test runs from the build directory or the repository root, so it looks for the page in the
 /// current directory and its parents.
-String monitoringPage()
+String metricsPage()
 {
     namespace fs = std::filesystem;
     fs::path dir = fs::current_path();
-    while (!fs::exists(dir / kMonitoringPage) && dir.has_parent_path() && dir != dir.parent_path())
+    while (!fs::exists(dir / kMetricsPage) && dir.has_parent_path() && dir != dir.parent_path())
         dir = dir.parent_path();
-    std::ifstream file(dir / kMonitoringPage);
-    EXPECT_TRUE(file.is_open()) << kMonitoringPage << " is not reachable from " << fs::current_path();
+    std::ifstream file(dir / kMetricsPage);
+    EXPECT_TRUE(file.is_open()) << kMetricsPage << " is not reachable from " << fs::current_path();
     std::stringstream text;
     text << file.rdbuf();
     return text.str();
@@ -294,24 +294,30 @@ String monitoringPage()
 
 }
 
-/// Every metric these producers can emit has a table row in the pool statistics section of the monitoring page, and a row names a
-/// metric only if some producer emits it. It does not check what a row says.
-TEST(CASDiskMetricsDocs, EveryMetricHasARowInThePoolStatisticsSection)
+/// Every metric these producers can emit has a table row in the asynchronous metrics section of the metrics page. The section
+/// also lists metrics other code emits, so a row is checked in the other direction only when it names a pool statistic or
+/// an `fsck` figure, the two families whose producers are all listed here. It does not check what a row says.
+TEST(CASDiskMetricsDocs, EveryMetricHasARowInTheAsynchronousMetricsSection)
 {
     const FsckReport report = coveredFsckReport();
     std::set<String> emitted = namesOf(poolStatisticsMetrics(fullHead(), kWrittenAtMs));
     emitted.merge(namesOf(lastSuccessfulRoundDurationMetrics(1)));
     emitted.merge(namesOf(namespacesWedgedMetrics(0)));
     emitted.merge(namesOf(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs)));
+    emitted.merge(namesOf(writeAdmissionMetrics(true, false, 1000)));
+    GcLiveState stopped;
+    stopped.state = GcLiveState::State::Stopped;
+    stopped.stopped_since = std::chrono::steady_clock::now();
+    emitted.merge(namesOf(gcSchedulerMetrics(stopped, std::chrono::steady_clock::now())));
 
     std::set<String> documented;
-    std::stringstream lines(monitoringPage());
+    std::stringstream lines(metricsPage());
     String line;
     bool in_section = false;
     while (std::getline(lines, line))
     {
-        if (line.starts_with("## "))
-            in_section = line.contains("{#pool-statistics}");
+        if (line.starts_with("#"))
+            in_section = line.contains("{#cas-async-metrics}");
         if (!in_section || !line.starts_with("| `CAS"))
             continue;
         const size_t cell_end = line.find(" | ");
@@ -327,9 +333,10 @@ TEST(CASDiskMetricsDocs, EveryMetricHasARowInThePoolStatisticsSection)
 
     EXPECT_FALSE(documented.empty());
     for (const String & name : emitted)
-        EXPECT_TRUE(documented.contains(name)) << name << " has no row in the pool statistics section";
+        EXPECT_TRUE(documented.contains(name)) << name << " has no row in the asynchronous metrics section";
     for (const String & name : documented)
-        EXPECT_TRUE(emitted.contains(name)) << name << " is in the pool statistics section and no producer emits it";
+        if (name.starts_with("CASPool") || name.starts_with("CASFsck"))
+            EXPECT_TRUE(emitted.contains(name)) << name << " is in the asynchronous metrics section and no producer emits it";
 }
 
 TEST(CASDiskMetrics, GcRoundRunningSecondsIsZeroWithoutARoundAndTheAgeOfTheAttemptWithOne)
