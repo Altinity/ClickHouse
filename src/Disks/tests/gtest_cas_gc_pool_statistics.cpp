@@ -3638,7 +3638,7 @@ bool anyLifeHeld(Scenario & s)
 }
 
 /// Seeded random histories with `FORCE` rebuilds at random points after the first fold. A precommit whose manifest
-/// lands later holds its table, so a rebuild can count that table at the end of its chain and the others at their
+/// is absent holds its table, so a rebuild can count that table at the end of its chain and the others at their
 /// cursors; a snapshot can lie above a table's cursor. Every fold with no table held equals both oracles. After
 /// quiescence nothing owned is deleted, no garbage is left but the keys `may_stay` names, and a further rebuild
 /// changes nothing.
@@ -3686,8 +3686,8 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
                     tables.push_back(table);
             return tables;
         };
-        /// Precommits whose manifest is not written yet: the fold holds their table at the first of them until it
-        /// lands. Each is kept with the operation that added it.
+        /// Precommits whose manifest is absent, as if lost after it was written: the fold holds their table at the
+        /// first of them until the manifest is back. Each is kept with the operation that added it.
         std::map<String, Churn::Precommit> bodiless;
         std::map<String, int> bodiless_since;
         /// The owners at the start of the operation, and those it landed.
@@ -3881,7 +3881,7 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
             }
             else if (kind < 21 && !bodiless.empty())
             {
-                executed = "manifest lands";
+                executed = "manifest restored";
                 land(bodiless.begin()->first);
             }
             else if (kind < 22 && snapshotTable(h, tableNamespace(), bodiless))
@@ -3929,7 +3929,7 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
         std::cout << " " << name << "=" << count;
     std::cout << std::endl;
     for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename", "freeze", "unfreeze",
-                              "drop table", "rebuild", "restart", "fold", "bodiless precommit", "manifest lands", "snapshot",
+                              "drop table", "rebuild", "restart", "fold", "bodiless precommit", "manifest restored", "snapshot",
                               "rebuild over a held table"})
         EXPECT_GT(kinds[name], 0u) << name << " never happened";
 }
@@ -4330,7 +4330,7 @@ TEST(CASGCRebuild, TableRebuiltAtTheChainEndWithoutAWindowWarns)
     }
 }
 
-/// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
+/// A precommit whose manifest is absent (lost after it was written), removed after the last fold: the fold skipped the
 /// precommit, and the fold after the rebuild skips its removal too. The rebuild keeps the table at its cursor without
 /// a warning, and reclaims a committed part removed in the same window.
 TEST(CASGCRebuild, RemovedPrecommitThatNeverActivatedKeepsItsTableAtTheCursor)

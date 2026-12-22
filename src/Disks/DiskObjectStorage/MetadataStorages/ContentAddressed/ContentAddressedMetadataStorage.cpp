@@ -1050,7 +1050,7 @@ void ContentAddressedMetadataStorage::stopAndDrainForTeardown() noexcept
     /// background round is refused at its next request rather than joined at its end.
     if (old_pool)
         old_pool->beginTeardown();
-    guarded([&] { if (old_scheduler) old_scheduler->stop(); }, "CAS storage teardown: stopping GC");
+    guarded([&] { if (old_scheduler) old_scheduler->stop("teardown"); }, "CAS storage teardown: stopping GC");
     guarded([&] { old_part_access.reset(); }, "CAS storage teardown: releasing part access");
     guarded([&]
     {
@@ -1136,32 +1136,37 @@ void ContentAddressedMetadataStorage::forgetDisk()
 
     /// Run the fence-first protocol on the pool. The GC-stop callback stops+joins the (detached) scheduler
     /// at spec §5 step 3/4; the scheduler is destroyed when the local `scheduler` leaves this scope.
-    pool->forgetDisk([&scheduler] { if (scheduler) scheduler->stop(); }, reason);
+    pool->forgetDisk([&scheduler] { if (scheduler) scheduler->stop("the pool is being forgotten"); }, reason);
+}
+
+void ContentAddressedMetadataStorage::signalGcSchedulerStop()
+{
+    std::shared_ptr<Cas::CasGcScheduler> running;
+    {
+        std::lock_guard lock(pointer_mutex);
+        running = gc_scheduler;
+    }
+    if (running)
+        running->requestStop("GC STOP");
 }
 
 void ContentAddressedMetadataStorage::gcStop()
 {
-    /// SYSTEM CAS GC STOP (spec §6): stop ONLY the background GC scheduler. STOP-IN-PLACE --
-    /// the scheduler object is RETAINED in the member (contrast `forgetDisk`/`shutdown`, which `std::move`
-    /// it out and destroy it): a later `gcStart` must re-enter the SAME instance so its `gc_id` + lease
-    /// observation history survive. Keeping it in the member also keeps `gcHealth` reading the (stopped)
-    /// state truthfully, rather than "no GC".
-    /// A lifecycle-control verb: serialized against FSCK / forget / GC START by `lifecycle_mutex`, and
-    /// against a concurrent synchronous GC round by `gc_scheduler_mutex` (a round holds the latter, so this
-    /// waits it out). It does NOT consult `checkOpAdmitted` -- stopping GC works on ANY disk state, including
-    /// a not-live/Vanished one (stopping the reclaimer on a sick disk is a legitimate operator action).
+    /// SYSTEM CAS GC STOP: stops ONLY the background GC scheduler, in place. The scheduler object stays in the
+    /// member (unlike `forgetDisk`/`shutdown`, which move it out): a later `gcStart` re-enters the same instance,
+    /// so its `gc_id` and lease observation history survive and `gcHealth` reads the stopped state.
+    /// Promise: STOP cancels the round that runs when the command arrives. It does not bound when the query
+    /// returns: it waits for the lifecycle commands ahead of it.
+    /// Serialized against FSCK, FORGET and START by `lifecycle_mutex`, and against a synchronous round by
+    /// `gc_scheduler_mutex`. It does not consult `checkOpAdmitted`: stopping GC works on any disk state.
+    /// Signals twice. The first signal precedes every wait, so a rebuild with no time bound ends even while FSCK, or
+    /// a START queued behind a manual round, holds `lifecycle_mutex`. The second, under `lifecycle_mutex`, reaches a
+    /// round that a restart admitted after the first.
+    signalGcSchedulerStop();
+    if (gc_stop_after_early_signal_hook_for_test)
+        gc_stop_after_early_signal_hook_for_test();
     std::lock_guard lifecycle(lifecycle_mutex);
-    /// Signal the stop before waiting for `gc_scheduler_mutex`: a manual round holds it while it waits for the
-    /// scheduler's round, which can be a rebuild with no time bound; the stop ends that round.
-    {
-        std::shared_ptr<Cas::CasGcScheduler> running;
-        {
-            std::lock_guard lock(pointer_mutex);
-            running = gc_scheduler;
-        }
-        if (running)
-            running->requestStop();
-    }
+    signalGcSchedulerStop();
     std::lock_guard round_lock(gc_scheduler_mutex);
 
     /// Snapshot the scheduler under `pointer_mutex` by COPY (never `std::move`): leave it in the member.
@@ -1183,7 +1188,7 @@ void ContentAddressedMetadataStorage::gcStop()
     /// `stop()` joins the worker + heartbeat threads and clears the in-process leadership hint. Runs OUTSIDE
     /// `pointer_mutex` (it joins threads). Idempotent: a second STOP finds an already-stopped scheduler and
     /// `stop()` is a safe no-op.
-    snapshot->stop();
+    snapshot->stop("GC STOP");
 }
 
 void ContentAddressedMetadataStorage::gcStart()

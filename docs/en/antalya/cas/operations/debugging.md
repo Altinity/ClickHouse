@@ -106,6 +106,29 @@ A round that logs `destructive work SUPPRESSED this pass ... frontier INCOMPLETE
 catalog holds N row(s), none walkable/provable: N `Creating`, ...)` found only `Creating` rows in `cas/ref_catalog`:
 see [`Creating` rows in the catalog](#creating-catalog-rows).
 
+### Deduplication efficiency and GC progress {#dedup-and-gc-progress}
+
+Deduplication: the payload bytes of all blob references against the payload bytes of the distinct referenced blobs. A ratio above 1 means references share blobs; replicas of one table count as sharing. The figures come from the last adopted fold and are `NULL` when unknown (see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums)).
+
+```sql
+SELECT disk_name, statistics_time,
+       blobs_referenced_payload_bytes AS distinct_payload_bytes,
+       blob_references_payload_bytes AS referenced_payload_bytes,
+       blob_references_payload_bytes / nullIf(blobs_referenced_payload_bytes, 0) AS deduplication_by_bytes
+FROM system.cas_gc
+WHERE disk_name = 'cas' AND statistics_generation IS NOT NULL;
+```
+
+GC progress: the last rounds with their outcome, duration and deletions. A run of `Failed` rounds, or `blob_delete_failures` above `0`, is where to look first.
+
+```sql
+SELECT event_time, trigger, status, duration_microseconds / 1000000 AS duration_seconds,
+       blobs_deleted, manifests_deleted, blob_delete_failures
+FROM system.cas_gc_log
+WHERE event_type = 'RoundFinish' AND disk_name = 'cas'
+ORDER BY event_time DESC LIMIT 20;
+```
+
 ### `Creating` rows in the catalog {#creating-catalog-rows}
 
 The first mutating access to a namespace (`CREATE TABLE`, an `INSERT`, a `FREEZE`, a part move) adds its row
@@ -522,6 +545,12 @@ SYSTEM CAS GC START cas;
 round whose final intake poll sees the request ends its ref intake at the next step. After the intake that round deletes no blob bodies, deletion intents, ref logs, manifests or snapshot generations. Catalog rows cleaned up before the fold may already be erased. A round already past its final intake
 poll finishes normally, deletes included. `STOP` waits for the request in flight and for the rest of that round. The next round continues from the cursors the
 stopped one reached. `STOP` does not interrupt a manual `SYSTEM CAS GC RUN`; it waits until that round ends.
+
+`STOP` signals the scheduler's round before it waits for any other lifecycle command (`FSCK`, `START`, a manual `RUN`), so a running rebuild ends at its next stop check even when those are queued. This is a promise about the round that runs when `STOP` arrives, not about when the query returns.
+
+- **Known limit.** Two `START` commands, a rebuild and a manual round issued during one `STOP` can admit a round after `STOP`'s first signal. `STOP` can then wait for that round, and a rebuild has no time limit. Run `STOP` again to cancel it. Any other lifecycle command that runs between that `START` and `STOP`, `FSCK` included, delays `STOP`'s second signal the same way.
+- **State while it ends.** From the signal until the round ends, `system.cas_gc` shows `state = 'Running'` and `gc_stopped_since` `NULL`. `is_leader` can read 0 or 1 until the round is joined.
+- **A waiting manual round is not cancelled.** It runs its own round once the rebuild ends.
 See [a stop request](/antalya/cas/architecture/garbage-collection#phase-8-fold-ref-intake) for what a stop does not interrupt. See the [operational surface](/antalya/cas/architecture/garbage-collection#operational-surface)
 table for the full command list.
 
@@ -535,7 +564,7 @@ with GC history; run SYSTEM CAS GC REBUILD`, or a refusal from [GC refuses its b
 SYSTEM CAS GC REBUILD FORCE cas;
 ```
 
-- **Where.** On the server that holds the GC lease (`is_leader = 1` in `system.cas_gc`). When `gc/state` is absent or
+- **Where.** On the server that holds the GC lease: its `gc_id` equals `leader_gc_id` in `system.cas_gc`, and `leader_gc_id` can be empty or stale. The scheduler there must be running, so run `SYSTEM CAS GC START` first. When `gc/state` is absent or
   does not decode, no server holds the lease: run it on any one server. Two servers that rebuild a lost state at once
   write the same generation and attempt, and the slower one can fail with `CORRUPTED_DATA`. With `ON CLUSTER` the command returns the distributed DDL status, so run it once, on one server.
 - **Answer.** One row with `status = 'Queued'`; the columns are in [command output](#output-gc-rebuild). The command
@@ -545,8 +574,20 @@ SYSTEM CAS GC REBUILD FORCE cas;
 - **Progress.** `system.cas_gc` shows `trigger = 'Rebuild'` and the live `phase`. The outcome is the `RoundFinish` row
   with `trigger = 'Rebuild'` in `system.cas_gc_log`. The figures of the new baseline are in `phase_metrics` of that
   round's `ReplayOwners` row.
-- **Not kept.** A queued request is one attempt. It is lost on `SYSTEM CAS GC STOP`, on a restart and when its round
-  fails; the server log then says `the request is dropped`. Run the command again. A stopped round commits nothing.
+- **Waiting.** The request waits in memory until the scheduler's next tick takes it. A second command joins the
+  queued request: the flags are OR-ed, and the answer shows the result in `is_forced`. The server log line of the
+  command says when it joined.
+- **Not kept.** A queued request is one attempt. Each of these drops it with one warning in the server log,
+  ``CAS GC rebuild on disk '<disk>': the queued request is dropped: <reason>``, with `(FORCE)` after `request` when
+  the request was forced: `SYSTEM CAS GC STOP` (reason `GC STOP`); `SYSTEM CAS FORGET` (`the pool is being
+  forgotten`, or `the pool is terminal or being forgotten` when the scheduler's loop sees the intent first); a
+  terminal pool (`the pool is terminal or being forgotten`); a server shutdown or the disk's teardown (`teardown`); a
+  scheduler that failed to start (`the scheduler failed to start`). A request the scheduler took and then could not
+  run is logged when the round ends: `the rebuild did not run`, with the refusal, or because this server no longer
+  holds the GC lease. A round that fails after it started logs `the request is dropped`. Only the death of the
+  process loses the request without a line. Run the command again. A rebuild stopped before its commit request
+  leaves `gc/state` as it was. Once the commit request was sent, the new baseline may be adopted although
+  the round reports `Cancelled`; neither that row nor `last_success_time` shows it.
 
 The `phase_metrics` keys of the rebuild's `ReplayOwners` row:
 
@@ -558,7 +599,7 @@ The `phase_metrics` keys of the rebuild's `ReplayOwners` row:
 | `precommits_live` | Unfinished parts counted. |
 | `blob_references` | References from those parts to blobs. |
 | `adopted_seal_generation` | Generation of the fold seal the rebuild read holds from. Absent when it read none. |
-| `is_forced` | `1` when the command ran with `FORCE`. |
+| `is_forced` | `1` when the rebuild ran with `FORCE`: the command had it, or a request it joined had. |
 | `is_baseline_absent` | `1` when the rebuild found no earlier fold seal and carried no hold forward. |
 
 When `FORCE` is needed:
@@ -635,7 +676,7 @@ The command refuses with an exception and returns no row:
 | `Content-addressed disk is opened read-only: GC rebuild is rejected` | The disk has `<readonly>true</readonly>` |
 | `CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first` | `SYSTEM CAS GC STOP` ran on this server |
 | `CAS GC rebuild refused: gc/state is readable; FORCE replaces a readable baseline` | `FORCE` was not given |
-| `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; either another server holds it (run the command there) or this server restarted and another server won the lease (read is_leader in system.cas_gc on each server and run the command where it is 1)` | Another server leads GC, or this server restarted and another server won the lease. Run the command on the server where `is_leader = 1` in `system.cas_gc`. The server root is named only when this server shows pool statistics that leader wrote |
+| `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; either another server holds it (run the command there) or this server restarted and another server won the lease (compare gc_id with leader_gc_id in system.cas_gc on each server; leader_gc_id can be empty or stale). REBUILD needs a running scheduler on the lease holder, so run SYSTEM CAS GC START there first` | Another server leads GC, or this server restarted and another server won the lease. Run the command on the server whose `gc_id` equals `leader_gc_id` in `system.cas_gc`, after `SYSTEM CAS GC START` there. If no server has that `gc_id`, the holder restarted and has a new one: keep a scheduler running, its loop takes the lease once the old one stops moving, then run the command there. The server root is named only when this server shows pool statistics that leader wrote |
 | An `UNKNOWN_FORMAT_VERSION` error | `gc/state` was written by a newer build (also: it holds a mandatory field this build does not know) or is below generation 4; it is never replaced |
 
 The round fails, and its `RoundFinish` row carries the error:
@@ -764,7 +805,7 @@ One row. The command queues the rebuild and returns without waiting: the GC sche
 | `disk_name` | `String` | Disk the rebuild is queued on. |
 | `gc_id` | `String` | GC identity of this server's scheduler, which runs the round. |
 | `status` | `LowCardinality(String)` | `Queued`: the request is accepted, not done. |
-| `is_forced` | `UInt8` | `1` when the command ran with `FORCE`. |
+| `is_forced` | `UInt8` | `1` when the queued request is forced: this command had `FORCE`, or a request it joined had. |
 
 ### `SYSTEM CAS FSCK` and `cas-fsck` {#output-fsck}
 

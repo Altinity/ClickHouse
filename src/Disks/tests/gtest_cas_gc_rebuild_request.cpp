@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -382,7 +383,7 @@ TEST(CASGcScheduler, RebuildRequestRunsAsTheNextRound)
     EXPECT_EQ(queued.gc_id, gc_id);
     EXPECT_TRUE(queued.is_forced);
     ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
-    sched.stop();
+    sched.stop("test");
 
     const std::vector<Rec> attempt = sink.lastAttemptOf(Rec::Trigger::Rebuild);
     ASSERT_FALSE(attempt.empty());
@@ -445,7 +446,7 @@ TEST(CASGCRebuildRound, NonLeaderRefusesAndWritesNothing)
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed] - failed_before, 0u)
         << "`Ok` and `NotLeader` rounds are not failures";
     /// Stopping the leader can legitimately cancel a periodic round that is in flight, so the refusal is measured from here.
-    leader.stop();
+    leader.stop("test");
     const uint64_t failed_after_stop = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
     const uint64_t cancelled_after_stop = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled];
 
@@ -457,7 +458,7 @@ TEST(CASGCRebuildRound, NonLeaderRefusesAndWritesNothing)
     EXPECT_FALSE(journalHasWrites(*backend));
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed], failed_after_stop) << "a refused request is not a round";
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled], cancelled_after_stop);
-    follower.stop();
+    follower.stop("test");
     EXPECT_EQ(RowSink::finishes(sink_b.snapshot(), Rec::Trigger::Rebuild), 0u);
 }
 
@@ -491,10 +492,10 @@ TEST(CASGCRebuildRound, FollowerDoesNotStealDuringALongRound)
     follower.start();
     /// The steal needs two ticks of the follower that see neither the lease nor the heartbeat move.
     ASSERT_TRUE(sink_b.waitForFinishes(3));
-    follower.stop();
+    follower.stop("test");
     gate.release();
     ASSERT_TRUE(sink_a.waitForFinishes(1, Rec::Trigger::Rebuild));
-    leader.stop();
+    leader.stop("test");
 
     for (const Rec & r : sink_b.snapshot())
         if (r.event_type == Rec::EventType::RoundFinish)
@@ -516,7 +517,7 @@ TEST(CASGCRebuildRequest, StoppedSchedulerRefusesNamingGcStart)
         EXPECT_EQ(refusal.code(), DB::ErrorCodes::BAD_ARGUMENTS);
         EXPECT_NE(refusal.message().find("SYSTEM CAS GC START"), String::npos) << refusal.message();
         sched.start();
-        sched.stop();
+        sched.stop("test");
     }
     EXPECT_TRUE(sink.snapshot().empty());
 }
@@ -537,7 +538,7 @@ TEST(CASGCRebuildRequest, ReadableStateWithoutForceRefuses)
     EXPECT_NE(refusal.message().find("gc/state is readable; FORCE replaces a readable baseline"), String::npos)
         << refusal.message();
     requestedRound(sched, sink);
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u);
 }
 
@@ -563,7 +564,7 @@ TEST(CASGCRebuildRequest, AbsentStateIsQueuedWithoutForce)
     EXPECT_GE(state.snap_generation, 1u);
 
     requestedRound(sched, sink);
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(finishOf(sink.snapshot()).trigger, Rec::Trigger::Scheduled);
     EXPECT_EQ(finishOf(sink.snapshot()).status, Rec::Status::Ok) << finishOf(sink.snapshot()).error;
 }
@@ -589,7 +590,7 @@ TEST(CASGCRebuildRequest, NewerStateFormatRefuses)
         const DB::Exception refusal = refusalOf([&] { sched.queueRebuild(force); });
         EXPECT_EQ(refusal.code(), DB::ErrorCodes::UNKNOWN_FORMAT_VERSION) << refusal.message();
     }
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u);
     EXPECT_EQ(*bytesAt(*backend, layout.gcStateKey()), stored);
 }
@@ -617,7 +618,7 @@ TEST(CASGCRebuildRequest, StateBelowGenerationFourRefuses)
         EXPECT_NE(refusal.message().find("gc/state is at generation 3 in a generation 4 pool"), String::npos)
             << refusal.message();
     }
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u);
     EXPECT_EQ(*bytesAt(*backend, layout.gcStateKey()), stored);
 }
@@ -649,7 +650,7 @@ TEST(CASGCRebuildRequest, UndecodableStateIsQueuedWithoutForce)
     EXPECT_EQ(fin.gc_round_number, rebuilt.round);
 
     requestedRound(sched, sink);
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(finishOf(sink.snapshot()).trigger, Rec::Trigger::Scheduled);
     EXPECT_EQ(finishOf(sink.snapshot()).status, Rec::Status::Ok) << finishOf(sink.snapshot()).error;
     EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part a"));
@@ -689,7 +690,7 @@ TEST(CASGCRebuildRequest, StateWithAParseErrorOfItsOwnCodeIsRebuilt)
         catch (const DB::Exception & e)
         {
             ADD_FAILURE() << "the request was refused: " << e.message();
-            sched.stop();
+            sched.stop("test");
             continue;
         }
         ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
@@ -697,7 +698,7 @@ TEST(CASGCRebuildRequest, StateWithAParseErrorOfItsOwnCodeIsRebuilt)
         EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
         const GcState rebuilt = stateOf(*backend, layout);
         EXPECT_GT(rebuilt.snap_generation, adopted.snap_generation);
-        sched.stop();
+        sched.stop("test");
     }
 }
 
@@ -717,7 +718,7 @@ TEST(CASGCRebuildRequest, LostStateIsQueuedOnAServerThatNeverLed)
         leader.start();
         requestedRound(leader, sink_a);
         const String leader_id = leader.liveState().gc_id;
-        leader.stop();
+        leader.stop("test");
         if (garbage)
         {
             overwrite(*backend, layout.gcStateKey(), "not a gc/state");
@@ -736,7 +737,7 @@ TEST(CASGCRebuildRequest, LostStateIsQueuedOnAServerThatNeverLed)
         const Rec fin = finishOf(sink_b.lastAttemptOf(Rec::Trigger::Rebuild));
         EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
         const String other_id = other.liveState().gc_id;
-        other.stop();
+        other.stop("test");
         ASSERT_NE(other_id, leader_id);
         EXPECT_EQ(u128ToHex(stateOf(*backend, layout).lease.owner), other_id);
         EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part a"));
@@ -754,6 +755,7 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheLeaseGoneIsDropped)
     const UInt128 other = hexToU128("0000000000000000000000000000beef");
 
     std::atomic<bool> take_lease{false};
+    ScopedLogCapture capture("test::gc", "warning");
     RowSink sink;
     CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
     sched.setBeforeTickLockHookForTest([&]
@@ -775,9 +777,10 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheLeaseGoneIsDropped)
     EXPECT_NE(fin.error.find("another GC leader holds the lease"), String::npos) << fin.error;
     EXPECT_FALSE(fin.gc_generation.has_value());
     EXPECT_EQ(stateOf(*backend, layout).lease.owner, other);
+    EXPECT_EQ(capture.count("the rebuild did not run, this server no longer holds the GC lease"), 1u) << capture.captured();
 
     requestedRound(sched, sink);
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(finishOf(sink.snapshot()).trigger, Rec::Trigger::Scheduled) << "the request was kept";
     EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 1u);
 }
@@ -791,6 +794,7 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheStateHealthyFails)
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
     const Layout & layout = store->layout();
     publishPart(store, kNs, "a", "the blob of part a");
+    ScopedLogCapture capture("test::gc", "warning");
     RowSink sink;
     CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
     std::atomic<bool> repair{false};
@@ -810,7 +814,7 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheStateHealthyFails)
     sched.queueRebuild(/*force*/ false);
     ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
     const uint64_t failed_after = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
-    sched.stop();
+    sched.stop("test");
     ASSERT_FALSE(repair.load()) << "the tick did not repair the state";
     const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
     EXPECT_EQ(fin.status, Rec::Status::Failed);
@@ -819,6 +823,7 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheStateHealthyFails)
     EXPECT_EQ(fin.error_code, 0);
     EXPECT_NE(fin.error.find("gc/state is readable; FORCE replaces a readable baseline"), String::npos) << fin.error;
     EXPECT_FALSE(fin.gc_generation.has_value());
+    EXPECT_EQ(capture.count("the rebuild did not run: " + fin.error), 1u) << capture.captured();
 }
 
 /// The same request whose tick finds the state readable again, with a run of its seal gone, refuses too: the request
@@ -853,7 +858,7 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsAReadableStateWithAMissingRunFails)
     repair = true;
     sched.queueRebuild(/*force*/ false);
     ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
-    sched.stop();
+    sched.stop("test");
     ASSERT_FALSE(repair.load()) << "the tick did not repair the state";
     const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
     EXPECT_EQ(fin.status, Rec::Status::Failed);
@@ -887,7 +892,7 @@ TEST(CASGCRebuildRound, StopWithAQueuedRequestDropsIt)
     sched.requestRoundSoon();
     ASSERT_TRUE(gate.waitReached());
     sched.queueRebuild(/*force*/ true);
-    std::thread stopper([&] { sched.stop(); });
+    std::thread stopper([&] { sched.stop("test"); });
     while (!sched.stopRequested())
         std::this_thread::yield();
     gate.release();
@@ -895,7 +900,7 @@ TEST(CASGCRebuildRound, StopWithAQueuedRequestDropsIt)
 
     sched.start();
     requestedRound(sched, sink);
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(finishOf(sink.snapshot()).trigger, Rec::Trigger::Scheduled);
     for (const Rec & r : sink.snapshot())
         EXPECT_NE(r.trigger, Rec::Trigger::Rebuild) << "the dropped request ran";
@@ -938,7 +943,7 @@ TEST(CASGCRebuildRound, RefusedRebuildIsNotASuccessInTheHealth)
         ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
         const uint64_t failed_after = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
         const CasGcScheduler::GcHealth health = sched.gcHealth();
-        sched.stop();
+        sched.stop("test");
         const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
         EXPECT_EQ(fin.status, refused ? Rec::Status::Failed : Rec::Status::Ok) << fin.error;
         EXPECT_EQ(failed_after - failed_before, refused ? 1u : 0u);
@@ -980,7 +985,7 @@ TEST(CASGCRebuildRound, RegularRoundAfterTheRebuildReclaims)
         requestedRound(sched, sink);
         reclaimed = !bodyReads(*backend, layout, dropped);
     }
-    sched.stop();
+    sched.stop("test");
     EXPECT_TRUE(reclaimed);
     EXPECT_TRUE(bodyReads(*backend, layout, kept));
 }
@@ -1013,7 +1018,7 @@ TEST(CASGCRebuildRound, LiveStateShowsThePhaseWhileHeld)
     const GcLiveState live = sched.liveState();
     gate.release();
     ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
-    sched.stop();
+    sched.stop("test");
 
     EXPECT_EQ(live.state, GcLiveState::State::Running);
     EXPECT_EQ(live.trigger, Rec::Trigger::Rebuild);
@@ -1087,7 +1092,7 @@ TEST(CASGCRebuildRound, AttemptsComeFromTheLeaseSequence)
 
         publishPartOfBlobs(store, kNs, "b", payloadsNamed("b", 24));
         requestedRound(sched, sink);
-        sched.stop();
+        sched.stop("test");
         const Rec fin = finishOf(sink.snapshot());
         EXPECT_EQ(fin.trigger, Rec::Trigger::Scheduled);
         EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
@@ -1155,7 +1160,7 @@ TEST(CASGCRebuildRound, SchedulerShowsTheRebuiltStatistics)
 
     sched.queueRebuild(/*force*/ true);
     ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
-    sched.stop();
+    sched.stop("test");
     ASSERT_EQ(finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild)).status, Rec::Status::Ok);
     const GcState rebuilt = stateOf(*backend, layout);
     const auto shown = sched.poolStatistics().head;
@@ -1243,7 +1248,7 @@ TEST(CASGCRebuildRound, SchedulerStopEndsTheRoundWithNothingCommitted)
     {
         if (n != stop_at)
             return;
-        stopper.emplace([&] { sched.stop(); });
+        stopper.emplace([&] { sched.stop("test"); });
         /// The stop flips the scheduler's state before it joins this thread.
         while (!sched.stopRequested())
             std::this_thread::yield();
@@ -1958,7 +1963,7 @@ TEST(CASGCRebuildRound, StopEndsTheRetriesOfTheReadsSentAhead)
         SCOPE_EXIT({ --reads_in_flight; });
         std::call_once(stopping, [&]
         {
-            stopper.emplace([&] { sched.stop(); });
+            stopper.emplace([&] { sched.stop("test"); });
             while (!sched.stopRequested())
                 std::this_thread::yield();
         });
@@ -2016,7 +2021,7 @@ TEST(CASGCRebuildRound, StopEndsTheRetriesOfTheReadsBeforeTheLease)
             return;
         std::call_once(stopping, [&]
         {
-            stopper.emplace([&] { sched.stop(); });
+            stopper.emplace([&] { sched.stop("test"); });
             while (!sched.stopRequested())
                 std::this_thread::yield();
         });
@@ -2072,7 +2077,7 @@ TEST(CASGCRebuildRound, TransientErrorAfterTheStopIsRecordedAsTheStop)
             return;
         std::call_once(stopping, [&]
         {
-            stopper.emplace([&] { sched.stop(); });
+            stopper.emplace([&] { sched.stop("test"); });
             while (!sched.stopRequested())
                 std::this_thread::yield();
         });
@@ -2091,4 +2096,329 @@ TEST(CASGCRebuildRound, TransientErrorAfterTheStopIsRecordedAsTheStop)
     const GcState after = stateOf(*backend, layout);
     EXPECT_EQ(after.snap_generation, adopted.snap_generation);
     EXPECT_EQ(after.snap_attempt, adopted.snap_attempt);
+}
+
+namespace
+{
+
+/// Any dropped-request line; the two below add the force mark and the reason.
+constexpr std::string_view kDroppedLine = "CAS GC rebuild on disk 'ca': the queued request";
+constexpr std::string_view kForcedDroppedLine = "the queued request (FORCE) is dropped: ";
+constexpr std::string_view kUnforcedDroppedLine = "the queued request is dropped: ";
+
+/// Waits for the loop's own exit to log the dropped request, so that a later `stop` cannot be the one that took it.
+bool waitForDroppedLine(const ScopedLogCapture & capture)
+{
+    const auto deadline = std::chrono::steady_clock::now() + kWaitBound;
+    while (capture.count(kDroppedLine) == 0)
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+/// Parks the loop's next tick before it takes a request, so a test queues one the loop cannot take.
+struct ParkedTick
+{
+    Gate gate;
+    std::atomic<bool> armed{true};
+
+    void arm(CasGcScheduler & sched)
+    {
+        sched.setBeforeTickLockHookForTest([this]
+        {
+            if (armed.exchange(false))
+                gate.hold();
+        });
+    }
+};
+
+}
+
+/// A `start` that follows `requestStop` without a `stop` must not report the leadership of the previous run.
+TEST(CASGCRebuildRequest, StartAfterStopSignalClearsLeadershipHint)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    ASSERT_TRUE(sched.runOneRoundNow().acquired_lease);
+    ASSERT_TRUE(sched.liveState().is_leader);
+
+    sched.requestStop("test stop signal");
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached()) << "the restarted loop must be parked before its first round";
+    EXPECT_FALSE(sched.liveState().is_leader) << "the restarted scheduler has not acquired the lease yet";
+
+    parked.gate.release();
+    sched.stop("test");
+}
+
+/// STOP takes a request the loop has not taken, and says so once.
+TEST(CASGCRebuildRequest, QueuedRequestDroppedByStopIsLoggedOnce)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ScopedLogCapture capture("test::gc", "warning");
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    EXPECT_FALSE(sched.queueRebuild(/*force*/ true).joined);
+    sched.requestStop("test stop signal");
+    EXPECT_EQ(capture.count(String(kForcedDroppedLine) + "test stop signal"), 1u) << capture.captured();
+    sched.requestStop("test stop signal");
+    parked.gate.release();
+    sched.stop("test");
+    EXPECT_EQ(capture.count(kDroppedLine), 1u) << capture.captured();
+    EXPECT_EQ(capture.prioritiesOf(kDroppedLine), std::vector<Poco::Message::Priority>{Poco::Message::PRIO_WARNING});
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u) << "the dropped request ran";
+}
+
+/// A pool that turned terminal while a request waited: the loop's exit takes the request and logs it once.
+TEST(CASGCRebuildRequest, QueuedRequestDroppedOnTerminalPoolIsLoggedOnce)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ScopedLogCapture capture("test::gc", "warning");
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    sched.queueRebuild(/*force*/ true);
+    store->setLifecycleForTest(PoolLifecycle::VanishedForgotten);
+    parked.gate.release();
+    ASSERT_TRUE(waitForDroppedLine(capture));
+    sched.stop("test");
+    EXPECT_EQ(capture.count(String(kForcedDroppedLine) + "the pool is terminal or being forgotten"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count(kDroppedLine), 1u) << capture.captured();
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u) << "the dropped request ran";
+}
+
+/// The loop's exit on the pool's teardown takes the request too.
+TEST(CASGCRebuildRequest, QueuedRequestDroppedOnTeardownIsLoggedOnce)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ScopedLogCapture capture("test::gc", "warning");
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    sched.queueRebuild(/*force*/ true);
+    store->beginTeardown();
+    parked.gate.release();
+    ASSERT_TRUE(waitForDroppedLine(capture));
+    sched.stop("test");
+    EXPECT_EQ(capture.count(String(kForcedDroppedLine) + "teardown"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count(kDroppedLine), 1u) << capture.captured();
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u) << "the dropped request ran";
+}
+
+/// A published FORGET intent: the loop's own exit or the pool's `stop` takes the request, whichever is first. One line.
+TEST(CASGCRebuildRequest, QueuedRequestDroppedByForgetIsLoggedOnce)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ScopedLogCapture capture("test::gc", "warning");
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    sched.queueRebuild(/*force*/ true);
+    store->publishVanishedIntentForTest();
+    parked.gate.release();
+    ASSERT_TRUE(waitForDroppedLine(capture));
+    sched.stop("test");
+    EXPECT_EQ(capture.count(kDroppedLine), 1u) << capture.captured();
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u) << "the dropped request ran";
+}
+
+/// The FORGET callback's `stop` takes the request while the loop is parked before its tick, so the line names the
+/// callback's reason, once.
+TEST(CASGCRebuildRequest, QueuedRequestDroppedByTheForgetCallbackNamesItsReason)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ScopedLogCapture capture("test::gc", "warning");
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    sched.queueRebuild(/*force*/ true);
+    auto forgetting = std::async(std::launch::async, [&]
+    {
+        store->forgetDisk([&] { sched.stop("the pool is being forgotten"); }, "test forget");
+    });
+    /// `stop` joins the parked loop, so the gate opens only after the callback logged.
+    const bool logged_while_parked = waitForDroppedLine(capture);
+    parked.gate.release();
+    EXPECT_NO_THROW(forgetting.get());
+    EXPECT_TRUE(logged_while_parked);
+    EXPECT_EQ(capture.count(String(kForcedDroppedLine) + "the pool is being forgotten"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count(kDroppedLine), 1u) << capture.captured();
+}
+
+/// A request queued without `FORCE` is logged without the mark.
+TEST(CASGCRebuildRequest, DroppedUnforcedRequestHasNoForceMark)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ASSERT_FALSE(bytesAt(*backend, store->layout().gcStateKey()).has_value()) << "an absent state admits a request without FORCE";
+    ScopedLogCapture capture("test::gc", "warning");
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    EXPECT_FALSE(sched.queueRebuild(/*force*/ false).is_forced);
+    sched.requestStop("test stop signal");
+    parked.gate.release();
+    sched.stop("test");
+    EXPECT_EQ(capture.count(String(kUnforcedDroppedLine) + "test stop signal"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count(kDroppedLine), 1u) << capture.captured();
+}
+
+/// A second request joins the first, and its report carries the effective flag: the OR of the two.
+TEST(CASGCRebuildRequest, SecondRequestReportsTheEffectiveForceFlag)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ASSERT_FALSE(bytesAt(*backend, store->layout().gcStateKey()).has_value());
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    const RebuildRequestReport first = sched.queueRebuild(/*force*/ true);
+    EXPECT_TRUE(first.is_forced);
+    EXPECT_FALSE(first.joined);
+    const RebuildRequestReport second = sched.queueRebuild(/*force*/ false);
+    EXPECT_TRUE(second.is_forced) << "the stored request is forced";
+    EXPECT_TRUE(second.joined);
+
+    parked.gate.release();
+    ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+    sched.stop("test");
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 1u) << "the joined requests run as one rebuild";
+}
+
+/// A forced request that joins an unforced one makes the queued request forced, and the rebuild runs with `FORCE`.
+TEST(CASGCRebuildRequest, ForcedRequestJoiningAnUnforcedOneRunsForced)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    ASSERT_FALSE(bytesAt(*backend, store->layout().gcStateKey()).has_value()) << "an absent state admits a request without FORCE";
+    RowSink sink;
+    ParkedTick parked;
+    SCOPE_EXIT({ parked.gate.release(); });
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    parked.arm(sched);
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_TRUE(parked.gate.waitReached());
+
+    const RebuildRequestReport first = sched.queueRebuild(/*force*/ false);
+    EXPECT_FALSE(first.is_forced);
+    EXPECT_FALSE(first.joined);
+    const RebuildRequestReport second = sched.queueRebuild(/*force*/ true);
+    EXPECT_TRUE(second.is_forced);
+    EXPECT_TRUE(second.joined);
+
+    parked.gate.release();
+    ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+    sched.stop("test");
+    const std::vector<Rec> attempt = sink.lastAttemptOf(Rec::Trigger::Rebuild);
+    std::optional<UInt64> is_forced;
+    for (const Rec & r : attempt)
+        if (r.event_type == Rec::EventType::PhaseFinish && r.phase == gcPhaseName(GcPhase::ReplayOwners))
+            if (const auto it = r.phase_metrics.find(GcKey::is_forced); it != r.phase_metrics.end())
+                is_forced = it->second;
+    EXPECT_EQ(is_forced, std::optional<UInt64>(1)) << "the rebuild ran without FORCE";
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 1u) << "the joined requests run as one rebuild";
+}
+
+/// After the loop exited no request is admitted.
+TEST(CASGCRebuildRequest, RequestAfterLoopExitIsRefused)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    RowSink sink;
+    CasGcScheduler sched(store, std::chrono::seconds(1), "test::gc", "ca", sink.logger());
+    sched.start();
+    store->setLifecycleForTest(PoolLifecycle::VanishedForgotten);
+    sched.requestRoundSoon();
+    ASSERT_TRUE(sched.waitForTerminalSelfExitForTest(kWaitBound));
+
+    const DB::Exception refusal = refusalOf([&] { sched.queueRebuild(/*force*/ true); });
+    EXPECT_EQ(refusal.code(), DB::ErrorCodes::BAD_ARGUMENTS);
+    sched.stop("test");
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u);
+}
+
+/// The loop empties the slot when it takes the request, so a second request can wait while the first rebuild runs.
+TEST(CASGCRebuildRequest, RequestQueuedWhileARebuildRuns)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    publishPart(store, kNs, "a", "the blob of part a");
+    Gate gate;
+    std::atomic<bool> hold_once{true};
+    RowSink sink;
+    sink.on_row = [&](const Rec & r)
+    {
+        if (isRebuildPhaseRow(r, GcPhase::AcquireLease) && hold_once.exchange(false))
+            gate.hold();
+    };
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    SCOPE_EXIT({ gate.release(); });
+    sched.start();
+    sched.queueRebuild(/*force*/ true);
+    ASSERT_TRUE(gate.waitReached());
+
+    EXPECT_FALSE(sched.queueRebuild(/*force*/ true).joined) << "the loop took the first request";
+    gate.release();
+    ASSERT_TRUE(sink.waitForFinishes(2, Rec::Trigger::Rebuild));
+    sched.stop("test");
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 2u);
 }

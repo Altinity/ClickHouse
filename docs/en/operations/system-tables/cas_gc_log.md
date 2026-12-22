@@ -234,7 +234,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `ReplayOwners` | `precommits_live` | Unfinished parts counted. |
 | `ReplayOwners` | `blob_references` | References from those parts to blobs. |
 | `ReplayOwners` | `adopted_seal_generation` | Generation of the fold seal the rebuild read holds from. Absent when it read none. |
-| `ReplayOwners` | `is_forced` | 1 when `SYSTEM CAS GC REBUILD` ran with `FORCE`. |
+| `ReplayOwners` | `is_forced` | 1 when the rebuild ran with `FORCE`: the `SYSTEM CAS GC REBUILD` command had it, or a request it joined had. |
 | `ReplayOwners` | `is_baseline_absent` | 1 when the rebuild found no earlier fold seal and carried no hold forward. |
 
 The `*_reads_ahead`, `*_reads_inline` and `*_wait_microseconds` keys depend on `cas_gc_io_concurrency`: at `1` the

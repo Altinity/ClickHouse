@@ -659,6 +659,10 @@ public:
     /// default; production installs none.
     void setGcVerbAdmitWindowHookForTest(std::function<void()> fn) { gc_verb_admit_window_hook_for_test = std::move(fn); }
 
+    /// Test-only seam (inert in production): called by `gcStop` after its first stop signal and before it waits for
+    /// `lifecycle_mutex`, so a test can park STOP there while other lifecycle commands run.
+    void setGcStopAfterEarlySignalHookForTest(std::function<void()> fn) { gc_stop_after_early_signal_hook_for_test = std::move(fn); }
+
     /// Test-only: sees every round-log row the storage's own scheduler emits (Start, Phase, Finish),
     /// before and independently of the system-log path -- which a unit-test storage (null `Context`)
     /// does not have at all. Lets a test park a synchronous round on a phase row while it holds
@@ -697,6 +701,9 @@ public:
     }
 
 private:
+    /// Asks the scheduler, if any, to stop its running round; takes only `pointer_mutex`.
+    void signalGcSchedulerStop();
+
     /// A single coherent snapshot of the pool and its cached part-folder facade, taken under ONE
     /// `pointer_mutex` acquisition (see `poolAccess()`) so no caller can observe `pool` from one mount
     /// generation and `part_access` from another -- the two used to be fetched by two separate calls
@@ -901,6 +908,7 @@ private:
     /// TOCTOU tests). Empty in production; a `const` GC verb reads it and calls the const-qualified
     /// `std::function::operator()`, so it needs no `mutable`.
     std::function<void()> gc_verb_admit_window_hook_for_test;
+    std::function<void()> gc_stop_after_early_signal_hook_for_test;
     std::function<void(const Cas::GcRoundLogRecord &)> gc_round_row_hook_for_test;
 };
 

@@ -7471,7 +7471,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         while (true)
         {
             const std::vector<OwnerRead> owner_reads
-                = planOwnerReads(st, ns, window ? &*window : nullptr, owners_at_cursor);
+                = planOwnerReads(st, ns, window ? &*window : nullptr, std::move(owners_at_cursor));
             size_t next_owned_hint = 0;
             const auto hint_owned = [&]
             {

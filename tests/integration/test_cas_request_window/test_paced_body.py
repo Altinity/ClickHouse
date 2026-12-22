@@ -185,6 +185,6 @@ def test_list_failure_releases_the_reader(servers):
     with pytest.raises(RuntimeError, match="list failed"):
         with paced.resume_paced_on_exit(control, record):
             raise RuntimeError("list failed")
-    with pytest.raises(AssertionError, match="resume.*complete"):
+    with pytest.raises(AssertionError, match="failed to resume paced PUT"):
         with paced.resume_paced_on_exit(control, record):
             pass
