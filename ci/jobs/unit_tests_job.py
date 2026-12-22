@@ -23,7 +23,10 @@ if __name__ == "__main__":
         # run on a slower machine regularly exceeded the previous 45-minute budget, blaming
         # whichever test happened to be running at that moment. Keep several tens of minutes
         # of headroom (the praktika job-level timeout is 5 hours).
-        command_launcher = "timeout -s INT -v 90m gdb -batch -ex 'handle all nostop' -ex 'set print thread-events off' -ex run -ex bt -ex 'thread apply all bt' -arg"
+        # NOTE (carlosfelipeor): raised from 90 to 150 minutes. Under MSan the run takes about 45 minutes
+        # on a fast runner and about 75 on a slow one, and the CAS GC tests of #3144 added about 12 more
+        # (20 on a slow runner), so a slow runner went past 90 minutes and the job was killed.
+        command_launcher = "timeout -s INT -v 150m gdb -batch -ex 'handle all nostop' -ex 'set print thread-events off' -ex run -ex bt -ex 'thread apply all bt' -arg"
     else:
         command_launcher = ""
 
