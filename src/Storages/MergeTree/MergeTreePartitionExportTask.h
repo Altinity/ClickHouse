@@ -97,6 +97,9 @@ struct MergeTreePartitionExportTask
     std::optional<String> iceberg_partition_timezone;
     std::optional<UInt64> min_bytes_to_use_direct_io;
 
+    /// See `ExportReplicatedMergeTreePartitionManifest::iceberg_partition_source`.
+    std::optional<String> iceberg_partition_source;
+
     size_t partsCount() const { return parts.size(); }
 
     size_t partsToDo() const
@@ -205,6 +208,8 @@ struct MergeTreePartitionExportTask
             json.set("parquet_row_group_size_bytes", *parquet_row_group_size_bytes);
         if (iceberg_partition_timezone)
             json.set("iceberg_partition_timezone", *iceberg_partition_timezone);
+        if (iceberg_partition_source)
+            json.set("iceberg_partition_source", *iceberg_partition_source);
         if (schema_match_mode)
             json.set("schema_match_mode", String(magic_enum::enum_name(*schema_match_mode)));
         if (ignore_extra_source_columns)
@@ -302,6 +307,8 @@ struct MergeTreePartitionExportTask
             task.parquet_row_group_size_bytes = json->getValue<UInt64>("parquet_row_group_size_bytes");
         if (json->has("iceberg_partition_timezone"))
             task.iceberg_partition_timezone = json->getValue<String>("iceberg_partition_timezone");
+        if (json->has("iceberg_partition_source"))
+            task.iceberg_partition_source = json->getValue<String>("iceberg_partition_source");
         /// Left unset (nullopt) for tasks created before these fields existed - such tasks were
         /// always scheduled under the old, strict column-matching check, so callers should treat
         /// an absent value as `POSITION` with `ignore_extra_source_columns = false`.
