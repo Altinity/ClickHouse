@@ -55,10 +55,11 @@ public:
     }
     /// Replicas that actually received a remote query. Called once, before those queries start.
     virtual void setExpectedReplicas(size_t /* replica_count */) {}
-    /// A replica finished its secondary query. Unread files stay available for a retry.
-    virtual void replicaFinished(size_t /* number_of_current_replica */) {}
+    /// A replica finished its secondary query. Returns true only for the reader that owns the retry.
+    virtual bool replicaFinished(size_t /* number_of_current_replica */) { return false; }
     /// A replica was lost before it returned any data. Its files were already rescheduled.
-    virtual void replicaLost(size_t /* number_of_current_replica */) {}
+    /// Returns true only for the reader that owns the retry.
+    virtual bool replicaLost(size_t /* number_of_current_replica */) { return false; }
     /// True when no replica is still reading and unread files can be sent to a finished replica.
     virtual bool retryRequested() const { return false; }
     /// Replica number whose node should run the next secondary query. Empty when no candidate remains.

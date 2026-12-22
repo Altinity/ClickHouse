@@ -88,6 +88,7 @@ namespace FailPoints
     extern const char remote_query_executor_receive_pause[];
     extern const char remote_query_executor_send_query_pause[];
     extern const char cluster_function_read_task_response_send_pause[];
+    extern const char remote_query_executor_pause_after_replica_report[];
 }
 
 ThrottlerPtr getThrottler(const ContextPtr & context)
@@ -1037,12 +1038,18 @@ void RemoteQueryExecutor::reportReplicaDone(bool lost)
         return;
 
     replica_finish_reported = true;
-    if (lost)
-        extension->task_iterator->replicaLost(extension->replica_info->number_of_current_replica);
-    else
-        extension->task_iterator->replicaFinished(extension->replica_info->number_of_current_replica);
+    /// Ownership is decided under the distributor lock. A later shared-flag check would let a
+    /// second reader observe the same retry and fail the query when that retry is already claimed.
+    const bool should_retry = lost
+        ? extension->task_iterator->replicaLost(extension->replica_info->number_of_current_replica)
+        : extension->task_iterator->replicaFinished(extension->replica_info->number_of_current_replica);
 
-    if (extension->task_iterator->retryRequested())
+    /// Test-only pause after the finish report, so two readers can both reach this point.
+    fiu_do_on(FailPoints::remote_query_executor_pause_after_replica_report, {
+        FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_replica_report);
+    });
+
+    if (should_retry)
     {
         finished = false;
         retry_pending = true;

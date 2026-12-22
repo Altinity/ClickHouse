@@ -356,20 +356,32 @@ void StorageObjectStorageStableTaskDistributor::setExpectedReplicas(size_t repli
     retry_exhausted_replicas.clear();
     tasks_taken_since_claim.clear();
     retry_requested = false;
+    retry_taken = false;
     for (size_t replica = 0; replica < replica_count; ++replica)
         running_replicas.insert(replica);
 }
 
-void StorageObjectStorageStableTaskDistributor::replicaFinished(size_t number_of_current_replica)
+bool StorageObjectStorageStableTaskDistributor::replicaFinished(size_t number_of_current_replica)
 {
     std::lock_guard lock(mutex);
     replicaDoneLocked(number_of_current_replica, false);
+    return takeRetryOwnershipLocked();
 }
 
-void StorageObjectStorageStableTaskDistributor::replicaLost(size_t number_of_current_replica)
+bool StorageObjectStorageStableTaskDistributor::replicaLost(size_t number_of_current_replica)
 {
     std::lock_guard lock(mutex);
     replicaDoneLocked(number_of_current_replica, true);
+    return takeRetryOwnershipLocked();
+}
+
+bool StorageObjectStorageStableTaskDistributor::takeRetryOwnershipLocked()
+{
+    if (!retry_requested || retry_taken)
+        return false;
+
+    retry_taken = true;
+    return true;
 }
 
 bool StorageObjectStorageStableTaskDistributor::retryRequested() const
@@ -393,11 +405,13 @@ std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryRepli
         running_replicas.insert(replica);
         tasks_taken_since_claim[replica] = 0;
         retry_requested = false;
+        retry_taken = false;
         LOG_INFO(log, "Retrying unread files on replica {}", replica);
         return replica;
     }
 
     retry_requested = false;
+    retry_taken = false;
     throwIfUnreadFilesRemainLocked();
     return std::nullopt;
 }

@@ -47,14 +47,15 @@ public:
     void rescheduleTasksFromReplica(size_t number_of_current_replica);
 
     void setExpectedReplicas(size_t replica_count);
-    void replicaFinished(size_t number_of_current_replica);
-    void replicaLost(size_t number_of_current_replica);
+    bool replicaFinished(size_t number_of_current_replica);
+    bool replicaLost(size_t number_of_current_replica);
     bool retryRequested() const;
     std::optional<size_t> claimRetryReplica();
     void abandonRetryReplica(size_t number_of_current_replica);
 
 private:
     void replicaDoneLocked(size_t number_of_current_replica, bool lost) TSA_REQUIRES(mutex);
+    bool takeRetryOwnershipLocked() TSA_REQUIRES(mutex);
     void decideRetryLocked() TSA_REQUIRES(mutex);
     void queueRemainingIteratorFilesLocked() TSA_REQUIRES(mutex);
     bool hasRetryCandidateLocked() const TSA_REQUIRES(mutex);
@@ -86,6 +87,8 @@ private:
     std::unordered_set<size_t> retry_exhausted_replicas;
     std::unordered_map<size_t, size_t> tasks_taken_since_claim;
     bool retry_requested = false;
+    /// Only one reader may start the retry for a given `retry_requested` decision.
+    bool retry_taken = false;
     /// Set when any worker in this query cannot carry `retry_after_us`. Further tasks skip the lock.
     std::atomic<bool> task_retry_disabled{false};
 

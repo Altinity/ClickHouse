@@ -723,13 +723,13 @@ public:
     {
         task_distributor.setExpectedReplicas(replica_count);
     }
-    void replicaFinished(size_t number_of_current_replica) override
+    bool replicaFinished(size_t number_of_current_replica) override
     {
-        task_distributor.replicaFinished(number_of_current_replica);
+        return task_distributor.replicaFinished(number_of_current_replica);
     }
-    void replicaLost(size_t number_of_current_replica) override
+    bool replicaLost(size_t number_of_current_replica) override
     {
-        task_distributor.replicaLost(number_of_current_replica);
+        return task_distributor.replicaLost(number_of_current_replica);
     }
     bool retryRequested() const override
     {

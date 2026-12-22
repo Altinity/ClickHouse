@@ -2559,6 +2559,76 @@ def test_graceful_shutdown_kill_resends_unread_files_to_finished_node(started_cl
         query_thread.join(timeout=30)
 
 
+def _paused_replica_report_readers(initiator):
+    value = initiator.query(
+        "SELECT count() FROM system.stack_trace "
+        "WHERE arrayExists("
+        "x -> addressToSymbol(x) LIKE '%notifyPauseAndWaitForResume%', trace) "
+        "SETTINGS allow_introspection_functions = 1"
+    ).strip()
+    return int(value) if value else 0
+
+
+def test_graceful_shutdown_concurrent_replica_reports_retry_once(started_cluster):
+    """Two readers that report completion together must start only one retry subquery.
+
+    `s0_0_1` pauses after it has taken a file. `s0_1_0` finishes and its initiator reader
+    pauses after the finish report. Killing `s0_0_1` makes the second reader report the loss
+    and pause at the same point. Both readers are then released together. Only one of them
+    may open the retry subquery, and the query must still return every row.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    expected = int(_graceful_expected_count(initiator))
+    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    report_failpoint = "remote_query_executor_pause_after_replica_report"
+    result = {}
+    worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
+    initiator.query(f"SYSTEM ENABLE FAILPOINT {report_failpoint}")
+    # Two pipeline threads are required: the first reader pauses inside the report, and the
+    # second reader must still be able to observe the kill and pause at the same failpoint.
+    query = (
+        _slow_remote_select()
+        + " , lock_object_storage_task_distribution_ms = 0, max_threads = 2"
+    )
+    query_thread = _start_http_stream(initiator, query, result)
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
+        _wait_until(
+            lambda: int(
+                other.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0,
+            60,
+            "the other worker never finished its secondary query",
+        )
+        initiator.query(f"SYSTEM WAIT FAILPOINT {report_failpoint} PAUSE", timeout=60)
+        assert len(_streamed_result_rows(result)) < expected, result
+        worker.stop_clickhouse(kill=True)
+        _wait_until(
+            lambda: _paused_replica_report_readers(initiator) >= 2,
+            30,
+            "both replica readers never paused after their completion reports",
+        )
+        # Disable, rather than notify: the retry subquery reports completion too, and a still
+        # enabled pause would stop that second report after both readers have already resumed.
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {report_failpoint}")
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        assert len(_streamed_result_rows(result)) == expected, result
+    finally:
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {report_failpoint}")
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        else:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        query_thread.join(timeout=30)
+
+
 def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
     """A new query after the middle cluster node is killed must still return every row.
 
