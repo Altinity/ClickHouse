@@ -47,7 +47,7 @@ Every fact of a row is in a typed column. Select rows with `event_type`, `status
 | `error` | `String` | Runtime detail of the event, such as an exception message. |
 | `disk_name` | `LowCardinality(String)` | Content-addressed disk the event belongs to. |
 | `server_root_id` | `LowCardinality(String)` | Server root the event is about: the fenced or removed member on a row about another pool member, otherwise the server that made the row. The server that made the row is `hostname` with `disk_name`. |
-| `namespace` | `LowCardinality(String)` | Namespace of the table the event concerns. For a table in an `Atomic` database it holds the table UUID: `toUUIDOrNull(extract(namespace, '/store/[0-9a-f]{3}/([0-9a-f-]{36})'))`. |
+| `namespace` | `LowCardinality(String)` | Namespace of the table the event concerns. It starts with the server id of the server that owns the table. For a table in an `Atomic` database it holds the table UUID: `toUUIDOrNull(extract(namespace, '/store/[0-9a-f]{3}/([0-9a-f-]{36})'))`. |
 | `namespace_life_id` | `String` | Incarnation of the namespace, 32 lowercase hex characters. |
 | `ref_name` | `String` | Part name (ref) the event concerns. On a `RefMove`, the new name. |
 | `manifest_id` | `String` | Manifest, as `<writer_epoch>:<build_sequence>:<manifest_ordinal>`. Unique within `namespace`. |

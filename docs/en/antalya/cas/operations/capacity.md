@@ -70,6 +70,8 @@ Replace `cas` with your disk name. While `GC` is stopped everywhere, `system.cas
 
 ## When space returns after a delete {#space-returns}
 
+**Drop a replicated table on every replica, or use `ON CLUSTER`.** The space stays while one replica still has the table. To check, run `SELECT count() FROM system.tables WHERE name = '<table>'` on the others.
+
 Space returns in later `GC` rounds, not at the delete. A blob goes through these steps:
 
 1. The refs go away. `DROP PARTITION` and `DROP PART` remove each part with one ref log record. `DROP TABLE` waits `database_atomic_delay_before_drop_table_sec` (480 s) unless it has `SYNC`. The source parts of a merge wait `old_parts_lifetime` (480 s).

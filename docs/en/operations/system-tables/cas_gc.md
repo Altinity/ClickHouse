@@ -108,7 +108,9 @@ Figures from the last GC fold that the pool adopted. All are `Nullable(UInt64)`.
 
 All figures from `namespaces_live` on are `NULL` while this server shows no statistics (also for a disk whose pool was forgotten or replaced, which keeps its row) and when the figure is unknown. They are never `0` for unknown. The eight figures from `blobs_referenced` to `inline_payload_bytes` can be unknown after some folds, until a rebuild: see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums).
 
-While GC is stopped on every server, the statistics do not advance, and `blobs_condemned` does not show the garbage that piles up. Measure it with `SYSTEM CAS FSCK`.
+A follower can show the figures of an earlier generation for a round or two: compare `statistics_generation`.
+
+While GC is stopped on every server, or its rounds fail, the statistics do not advance, and `blobs_condemned` does not show the garbage that piles up. Measure it with `SYSTEM CAS FSCK`.
 
 ## Live values {#live-values}
 

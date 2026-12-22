@@ -208,6 +208,14 @@ The two rule files in `utils/cas-monitoring/alerts/` hold the rules below. Each 
 
 Then load them as the section "Load the rules" of `utils/cas-monitoring/README.md` says.
 
+**First step of an incident: list the alerts of the last hours, not only of this moment.** An alert that fired and ended is not in `/api/v1/alerts`, and it is often the one that names the cause. In Prometheus:
+
+```promql
+max_over_time(ALERTS{alertname=~"Cas.*", alertstate="firing"}[3h])
+```
+
+With `alertstate="pending"` the same query shows conditions that were true for less than `for`: an early sign.
+
 Scope and timing:
 
 - **Scrape and evaluate every 15 s.** The rule groups set `interval: 15s`, which overrides the global `evaluation_interval`. With a 60 s scrape an `increase(...[1m])` window holds one sample, so `CasConnectFailures` cannot fire. With a slower scrape one failed sample can fire `CasWritesPaused` and `CasServerDown`.
@@ -332,7 +340,7 @@ A figure that is not known has no metric and is `NULL` in `system.cas_gc`. It is
 
 ### How fresh the statistics are {#pool-statistics-freshness}
 
-- Rounds refresh the statistics. While `GC` is stopped on every server they freeze, and `CASPoolBlobsCondemned` can read `0` with garbage in the bucket. `SYSTEM CAS FSCK` measures the bucket: [reading the unreferenced counters](/antalya/cas/reference/statements#fsck-unreferenced).
+- Rounds refresh the statistics. While `GC` is stopped on every server, or its rounds fail, they freeze, and `CASPoolBlobsCondemned` can read `0` with garbage in the bucket. `SYSTEM CAS FSCK` measures the bucket: [reading the unreferenced counters](/antalya/cas/reference/statements#fsck-unreferenced).
 - Servers can differ for a while. Equal `CASPoolStatisticsGeneration` means the same fold: compare it before you compare numbers.
 - A round that defers its fold writes nothing: the values stay.
 - A blob whose last reference ends in a round gets its deletion intent in that round and loses its body in the next round at the earliest.

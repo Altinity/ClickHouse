@@ -60,7 +60,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 |---|---|---|
 | The bucket grows while the tables stay the same size | `GC` stopped, outdated parts, drops waiting, a `FREEZE` snapshot | [Bucket grows](#bucket-grows) |
 | Stored bytes stay high after a merge or a mutation | Outdated parts stay until `old_parts_lifetime` ends | [Outdated parts](#outdated-parts-hold-bytes) |
-| Space does not return after `DROP TABLE` | Normal for a few `GC` rounds: the table waits in `Removing` | [Dropped tables waiting](#dropped-tables-waiting) |
+| Space does not return after `DROP TABLE` | Another replica still has the table: drop it on every replica. Otherwise normal for a few `GC` rounds: the table waits in `Removing` | [Dropped tables waiting](#dropped-tables-waiting) |
 | `GC` does not run: `Stopped`, no leader, `CasNoGcLeader`, `CasGcStopped` | Someone stopped `GC`, or no server can lead | [`GC` does not run](/antalya/cas/operations/health#gc-not-running) |
 | `namespaces_removing` grows and its oldest age stays 1 to 3 rounds | Drops arrive faster than rounds erase them | [Backlog grows](#dropped-tables-growing) |
 | `CAS GC namespace removal is stuck`, or `CasNamespaceRemovalStuck` | A removal did not finish | [Stuck removal](#stuck-removal) |
@@ -115,6 +115,27 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 1. During a burst, read `last_lease_renewal_error` and `lease_renewal_attempts` in `system.cas_disks`.
 2. Afterwards, read `system.cas_log` with `event_type = 'MountLeaseRenew'` (not `status != 'Ok'`): `reason = 'AttemptRetried'` marks the retried renewals. Read `cas_requests_total` with `object = 'server_root'`, `request = 'compare_and_swap'`, `outcome = 'error'`.
 3. Fix latency, throttling or timeouts for small conditional writes.
+
+**Pauses in every cycle, for minutes or hours.** A renewal that takes more than about 12 s pauses writes once per cycle: with the default lease, writes stop 24 s after the start of the last good renewal, and the next good one comes too late. The lease is not lost, there is no remount, and `writer_epoch` stays the same. It ends when renewals are fast again.
+
+- **The store is slow for small writes.** Fix the store or the path to it.
+- **The network link is full.** One large upload, merge or scan can slow the renewal down while the store is healthy. Compare the traffic of the server with the speed of its link. Set `http_keep_alive_timeout` to `30` on the disk, and `max_remote_write_network_bandwidth_for_server` below the link speed: see [settings of other layers](/antalya/cas/configuration#other-layer-settings).
+- **You cannot make it faster.** You can raise `cas_mount_lease_ttl_ms`. Read the cost first: [choosing the lease](/antalya/cas/configuration#lease-choice).
+
+Never write the mount lease object by hand, also not as a test. A foreign write there makes the server lose its lease.
+
+## A server was paused or frozen {#vm-pause}
+
+A virtual machine that is suspended, migrated or out of CPU for longer than the lease looks like a failed server. It recovers by itself.
+
+**What you see, in this order:**
+
+1. The other servers show it as `Expired`, or as `Fenced` if a `GC` round started late enough. If it led `GC`, another server takes over in 1 to 2 minutes.
+2. When it runs again, it refuses reads and writes with code 210 until its lease is valid. The log has `writes are paused since`. A lost lease means a remount with a higher `writer_epoch`.
+3. Its `Keeper` session has expired, so replicated tables are read-only for a short time.
+4. If it led `GC`, it can log one `Failed` round with code 236 (`ABORTED`) and `gc/state moved`, with errors about missing records before it. It worked from an old view, and the newer leader refused its result.
+
+**What to do:** wait for `Live` in `system.cas_disks`. Then check on the new leader that the next round is `Ok` and `namespaces_held` is `0`. Decide about failed `INSERT` queries from their messages: [failed insert](/antalya/cas/operations/health#failed-insert). Find out why the machine stopped: `CAS` does not record it.
 
 ## Slow writes without an exception {#slow-writes}
 
@@ -298,7 +319,8 @@ A short wait is normal: space returns after it ([when space returns](/antalya/ca
 | `namespaces_stuck_removing` | How many wait 10 rounds or more with no cleanup evidence. 10 is built in, not a setting |
 
 - A value is `NULL` when unknown: no statistics yet, no table in `Removing`, or a drop whose round is unknown. `namespaces_stuck_removing` above 0 with a `NULL` age is possible for a table dropped before the first `GC` round.
-- The values come from the last round that wrote statistics. They freeze while `GC` is stopped, so an age that does not grow can mean a stopped `GC`. Check `state` in `system.cas_gc` first.
+- The values come from the last round that wrote statistics. They freeze while `GC` is stopped **and while its rounds fail**, so an age that does not grow can mean that `GC` makes no progress. Read `state`, `last_round_status` and `statistics_time` in `system.cas_gc` first.
+- A `DROP` also deletes objects of the table. While the store refuses deletes, the drop fails with code 210, the log says `Cannot drop table ... Will retry later.`, and the server tries again. `DROP TABLE ... SYNC` waits all this time. `KILL QUERY` ends only the waiting: the server still drops the table in the background.
 - Prometheus names: [counts of the pool](/antalya/cas/operations/monitoring#pool-statistics-counts).
 
 A row that stays `Removing`: see [stuck removal](#stuck-removal).
@@ -354,11 +376,14 @@ Prometheus cannot show this: it has `Live` and `Fenced` only. The SQL overview d
 
 A removal turned the table's catalog row `Removing` and did not finish. These four operations remove a table: `DROP TABLE`, the last step of a table rename that moves data, `SYSTEM UNFREEZE`, `SYSTEM CAS DROP POOL MEMBER`. While the row is `Removing`, writes are refused and reads see no data after a restart or remount. The data stays in the bucket until the removal completes. The warning starts after 10 `GC` rounds and repeats every round.
 
+**Which server and table?** The warning names `<server id>/store/<3 hex>/<table UUID>@cas@`. The first part is the `cas_server_root_id` of the server that owns the table.
+
 No tool returns the row to `Live`. The fix depends on the operation:
 
 | Operation | Fix |
 |---|---|
 | `DROP TABLE` in an `Atomic` database | The server retries the drop and logs `Cannot drop table ... Will retry later.`. A retry that succeeds finishes the removal. A warning that persists means the retry keeps failing: read its error |
+| `DROP TABLE`, and the server that ran it is down | Start that server: only it can finish its removal. The row goes a few `GC` rounds after the start. Do not run `SYSTEM CAS DROP POOL MEMBER` for this. Other tables are not affected |
 | `DROP TABLE` in an `Ordinary` database | The failed drop re-attaches the table. Run `DROP TABLE` again |
 | `SYSTEM CAS DROP POOL MEMBER` | Rerun it under the rerun rule on [add and remove servers](/antalya/cas/operations/servers#rerun-rule) |
 | `SYSTEM UNFREEZE WITH NAME` | A rerun finishes the removal only while another table under that backup name still has a part. Otherwise [file a bug](/antalya/cas/operations/debugging#filing-a-bug) |
