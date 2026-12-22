@@ -824,17 +824,6 @@ def _coverage_family_decision(job_name):
             else:
                 _add_pipeline_note(Labels.CI_COVERAGE)
 
-    # With `ci-coverage` or `ci-llvm-coverage` (or changed coverage code) the coverage jobs run these
-    # configurations themselves. `ci-no-coverage` wins over both for the coverage jobs, so with both
-    # labels the replacement jobs still run.
-    if (
-        job_name in COVERAGE_REPLACEMENT_JOBS
-        and _info_cache.pr_number > 0
-        and _llvm_coverage_requested()
-        and Labels.CI_NO_COVERAGE not in _info_cache.pr_labels
-    ):
-        return True, "Skipped: the LLVM coverage jobs run this configuration"
-
     # The replacement jobs keep the rule the coverage jobs had before they became opt-in: this also
     # fires whenever a PR has no build-digest-affecting changes (i.e. it only touches tests/docs/CI
     # scripts) AND does not touch the test pipeline's own code (`_has_coverage_pipeline_changes`).
