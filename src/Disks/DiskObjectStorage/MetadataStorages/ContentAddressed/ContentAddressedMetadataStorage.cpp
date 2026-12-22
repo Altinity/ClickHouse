@@ -1436,7 +1436,7 @@ CasOpAdmission ContentAddressedMetadataStorage::checkOpAdmitted(CasOpClass op) c
     /// `IdentityLost` and the terminal `Vanished*` states carry the typed per-reason [D5] message the pool
     /// owns (single source). A SETTLED `Vanished` pool answers `Probe`/`Remove` truthfully without touching
     /// it; `IdentityLost` (sentinels absent, no auto-recovery) has NO benign answer -- every class
-    /// fails loud with the "recover by restart or FORGET; a matching-sentinel restore does not auto-revive"
+    /// fails loud with the "find out why the identity changed before a restart"
     /// diagnosis. So the truth-absent short-circuit is gated on the Vanished states specifically.
     const bool settled_vanished = lc == Cas::PoolLifecycle::VanishedReplaced
         || lc == Cas::PoolLifecycle::VanishedForgotten;
