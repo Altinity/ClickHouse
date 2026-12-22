@@ -54,6 +54,9 @@ static struct InitFiu
     REGULAR(unresponsive_pooled_connection) \
     REGULAR(pooled_connection_ping_timeout) \
     PAUSEABLE(swarm_mode_before_task_request) \
+    PAUSEABLE(remote_query_executor_receive_pause) \
+    PAUSEABLE(remote_query_executor_send_query_pause) \
+    PAUSEABLE(cluster_function_read_task_response_send_pause) \
     REGULAR(cluster_discovery_faults) \
     REGULAR(cluster_discovery_unregister_fail) \
     ONCE(cluster_discovery_retry_signal_fail) \

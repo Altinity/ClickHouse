@@ -4,6 +4,8 @@ import os
 import shutil
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import pytest
@@ -2240,4 +2242,325 @@ def test_stop_swarm_mode_does_not_admit_new_task(started_cluster):
     finally:
         worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
         worker.query("SYSTEM START SWARM MODE")
+        query_thread.join(timeout=30)
+
+
+GRACEFUL_S3_ARGS = (
+    "'http://minio1:9001/root/data/graceful/*', "
+    f"'minio', '{minio_secret_key}', 'CSV', 'value UInt32, name String'"
+)
+
+
+def _graceful_count_sql(cluster_name, extra_select="count()"):
+    return f"SELECT {extra_select} FROM s3Cluster('{cluster_name}', {GRACEFUL_S3_ARGS})"
+
+
+def _graceful_expected_count(initiator):
+    return initiator.query(f"SELECT count() FROM s3({GRACEFUL_S3_ARGS})")
+
+
+def _start_query_thread(initiator, sql, result, settings=None):
+    def run_query():
+        try:
+            result["value"] = initiator.query(sql, timeout=120, settings=settings)
+        except QueryRuntimeException as ex:
+            result["error"] = str(ex)
+
+    thread = threading.Thread(target=run_query)
+    thread.start()
+    return thread
+
+
+def _restore_swarm_node(node):
+    node.start_clickhouse()
+    node.query("SYSTEM START SWARM MODE")
+
+
+def _disable_failpoint(node, failpoint):
+    node.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+
+
+def _pause_then_kill_worker(initiator, worker, failpoint, sql, settings=None):
+    """Park the initiator at `failpoint`, kill `worker`, then let the query finish."""
+    result = {}
+    initiator.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    query_thread = _start_query_thread(initiator, sql, result, settings=settings)
+    try:
+        initiator.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
+        # Give the worker time to write a header or task request that the paused
+        # initiator has not read yet. Killing now resets the socket instead of
+        # closing it cleanly.
+        time.sleep(1)
+        worker.stop_clickhouse(kill=True)
+        # Let the reset reach the initiator before the paused send or receive resumes.
+        time.sleep(1)
+        _disable_failpoint(initiator, failpoint)
+        query_thread.join(timeout=60)
+        assert not query_thread.is_alive()
+        return result
+    finally:
+        _disable_failpoint(initiator, failpoint)
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        query_thread.join(timeout=30)
+
+
+def test_graceful_shutdown_async_receive_reset_before_data(started_cluster):
+    """Kill a worker while the initiator is paused before reading any packet.
+
+    The unread header or task request makes the close a `NETWORK_ERROR` reset.
+    No data block has been processed, so the query must still return the full count.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    expected = _graceful_expected_count(initiator)
+    result = _pause_then_kill_worker(
+        initiator,
+        worker,
+        "remote_query_executor_receive_pause",
+        _graceful_count_sql("cluster_remote"),
+    )
+    assert "error" not in result, result.get("error")
+    assert result["value"] == expected
+
+
+def test_graceful_shutdown_sync_receive_reset_before_data(started_cluster):
+    """Same receive-reset window on the synchronous remote read path."""
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    expected = _graceful_expected_count(initiator)
+    result = _pause_then_kill_worker(
+        initiator,
+        worker,
+        "remote_query_executor_receive_pause",
+        _graceful_count_sql("cluster_remote"),
+        settings={
+            "async_socket_for_remote": 0,
+            "async_query_sending_for_remote": 0,
+        },
+    )
+    assert "error" not in result, result.get("error")
+    assert result["value"] == expected
+
+
+def test_graceful_shutdown_kill_while_sending_query(started_cluster):
+    """Kill a worker after the connection is up and before the query is sent."""
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    expected = _graceful_expected_count(initiator)
+    result = _pause_then_kill_worker(
+        initiator,
+        worker,
+        "remote_query_executor_send_query_pause",
+        _graceful_count_sql("cluster_remote"),
+    )
+    assert "error" not in result, result.get("error")
+    assert result["value"] == expected
+
+
+def test_graceful_shutdown_kill_while_sending_read_task_response(started_cluster):
+    """Kill a worker after it asked for a task and before the initiator writes the response.
+
+    Both remote workers are parked on the send pause, so neither has received a file yet.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    expected = _graceful_expected_count(initiator)
+    result = _pause_then_kill_worker(
+        initiator,
+        worker,
+        "cluster_function_read_task_response_send_pause",
+        _graceful_count_sql("cluster_remote"),
+    )
+    assert "error" not in result, result.get("error")
+    assert result["value"] == expected
+
+
+def _wait_until(predicate, timeout_sec, message):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(0.2)
+    raise AssertionError(message)
+
+
+def _worker_query_running(worker):
+    value = worker.query(
+        "SELECT count() FROM system.processes WHERE query LIKE '%graceful%'"
+    ).strip()
+    return bool(value) and int(value) > 0
+
+
+def _worker_read_rows(worker):
+    value = worker.query(
+        "SELECT sum(read_rows) FROM system.processes WHERE query LIKE '%graceful%'"
+    ).strip()
+    return int(value) if value else 0
+
+
+def _streamed_result_rows(result):
+    text = result.get("partial") or result.get("value") or ""
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or "DB::Exception" in line or line.startswith("Code:"):
+            continue
+        rows.append(line)
+    return rows
+
+
+def _start_http_stream(node, sql, result):
+    """Read the query over HTTP so the test can see rows before the query finishes."""
+
+    def run_query():
+        url = f"http://{node.ip_address}:8123/"
+        request = urllib.request.Request(url, data=sql.encode("utf-8"), method="POST")
+        chunks = []
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                while True:
+                    # One byte at a time: the whole result is smaller than a typical
+                    # read size, and a larger read waits until the query finishes.
+                    chunk = response.read(1)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    result["partial"] = b"".join(chunks).decode("utf-8", errors="replace")
+            body = result.get("partial", "")
+            if "DB::Exception" in body:
+                result["error"] = body
+            else:
+                result["value"] = body
+        except urllib.error.HTTPError as ex:
+            body = ex.read().decode("utf-8", errors="replace")
+            result["partial"] = b"".join(chunks).decode("utf-8", errors="replace")
+            result["error"] = body or str(ex)
+        except Exception as ex:
+            result["partial"] = b"".join(chunks).decode("utf-8", errors="replace")
+            result["error"] = str(ex)
+
+    thread = threading.Thread(target=run_query)
+    thread.start()
+    return thread
+
+
+def _slow_remote_select():
+    return f"""
+        SELECT value, name, sleep(1)
+        FROM s3Cluster('cluster_remote', {GRACEFUL_S3_ARGS})
+        SETTINGS max_threads = 1, max_block_size = 1
+    """
+
+
+def test_graceful_shutdown_kill_after_data_fails_query(started_cluster):
+    """A kill after the client has already received a result row must fail the query.
+
+    Rescheduling would hide a partial result, so this unsuccessful case is the contract.
+    `cluster_remote` has two workers. The other worker is stopped from taking tasks, so
+    every returned row comes from the worker that is then killed.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    result = {}
+    other.query("SYSTEM STOP SWARM MODE")
+    query_thread = _start_http_stream(initiator, _slow_remote_select(), result)
+    try:
+        _wait_until(
+            lambda: len(_streamed_result_rows(result)) > 0 and _worker_query_running(worker),
+            30,
+            "client never received a result row from the active worker",
+        )
+        assert _worker_query_running(worker), "worker finished before the kill"
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=60)
+        assert not query_thread.is_alive()
+        assert "error" in result, result
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        other.query("SYSTEM START SWARM MODE")
+        query_thread.join(timeout=30)
+
+
+def test_graceful_shutdown_kill_before_first_result_row(started_cluster):
+    """Kill the only active worker after it started reading and before the client got a row.
+
+    `read_rows` can advance while `sleep` still holds the first result block. A kill in
+    that window must not finish as a silent incomplete success.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    expected = int(_graceful_expected_count(initiator))
+    result = {}
+    other.query("SYSTEM STOP SWARM MODE")
+    query_thread = _start_http_stream(initiator, _slow_remote_select(), result)
+    try:
+        _wait_until(
+            lambda: _worker_read_rows(worker) > 0 and len(_streamed_result_rows(result)) == 0,
+            30,
+            "worker never started reading before the first result row",
+        )
+        assert len(_streamed_result_rows(result)) == 0, result
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=60)
+        assert not query_thread.is_alive()
+        if "error" in result:
+            return
+        assert len(_streamed_result_rows(result)) == expected, result
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        other.query("SYSTEM START SWARM MODE")
+        query_thread.join(timeout=30)
+
+
+def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
+    """A new query after the middle cluster node is killed must still return every row.
+
+    `cluster_simple` enumerates `s0_0_1` between `s0_0_0` and `s0_1_0`, so skipping
+    the dead node must not drop files assigned to the remaining replica.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    expected = _graceful_expected_count(initiator)
+    try:
+        worker.query("SYSTEM STOP SWARM MODE")
+        worker.stop_clickhouse(kill=True)
+        result = initiator.query(_graceful_count_sql("cluster_simple"), timeout=60)
+        assert result == expected
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+
+
+def test_graceful_shutdown_stop_without_drain_then_kill(started_cluster):
+    """`SYSTEM STOP SWARM MODE` does not wait for in-flight files.
+
+    Killing immediately after stop, while a slow query is still reading, is expected
+    to fail. The operator has to drain before the kill.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    result = {}
+    other.query("SYSTEM STOP SWARM MODE")
+    query_thread = _start_http_stream(initiator, _slow_remote_select(), result)
+    try:
+        _wait_until(
+            lambda: len(_streamed_result_rows(result)) > 0 and _worker_query_running(worker),
+            30,
+            "client never received a result row from the active worker",
+        )
+        worker.query("SYSTEM STOP SWARM MODE")
+        assert _worker_query_running(worker), "worker finished before the kill"
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=60)
+        assert not query_thread.is_alive()
+        assert "error" in result, result
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        other.query("SYSTEM START SWARM MODE")
         query_thread.join(timeout=30)

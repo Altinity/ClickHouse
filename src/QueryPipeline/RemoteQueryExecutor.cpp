@@ -84,6 +84,9 @@ namespace FailPoints
     extern const char remote_query_executor_cancel_before_send[];
     extern const char remote_query_executor_receive_packet_pause[];
     extern const char remote_query_executor_finish_drain_pause[];
+    extern const char remote_query_executor_receive_pause[];
+    extern const char remote_query_executor_send_query_pause[];
+    extern const char cluster_function_read_task_response_send_pause[];
 }
 
 ThrottlerPtr getThrottler(const ContextPtr & context)
@@ -518,6 +521,12 @@ void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, As
 
     established = true;
 
+    /// Park after the connection is up and before the query is sent, so a test can
+    /// kill the peer on the send path rather than the receive path.
+    fiu_do_on(FailPoints::remote_query_executor_send_query_pause, {
+        FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_send_query_pause);
+    });
+
     auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(settings);
     ClientInfo modified_client_info = context->getClientInfo();
 
@@ -717,6 +726,13 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
             in_receive_packet_window = true;
             FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_receive_packet_pause);
             in_receive_packet_window = false;
+        });
+
+        /// Parks every replica reader before the next packet, including the first one.
+        /// A kill while this is paused leaves unread bytes on the initiator socket, which
+        /// turns the peer close into `NETWORK_ERROR` rather than a clean EOF.
+        fiu_do_on(FailPoints::remote_query_executor_receive_pause, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_receive_pause);
         });
 
         Packet packet;
@@ -1007,6 +1023,11 @@ void RemoteQueryExecutor::processReadTaskRequest()
     auto response = (*extension->task_iterator)(
         extension->replica_info->number_of_current_replica,
         connections->getServerAntalyaProtocolVersion());
+    /// Park after the task is chosen and before the response is written. The worker is
+    /// waiting on this connection, so a kill here fails on send rather than receive.
+    fiu_do_on(FailPoints::cluster_function_read_task_response_send_pause, {
+        FailPointInjection::notifyPauseAndWaitForResume(FailPoints::cluster_function_read_task_response_send_pause);
+    });
     connections->sendClusterFunctionReadTaskResponse(*response);
 }
 
