@@ -727,6 +727,22 @@ public:
     {
         task_distributor.replicaFinished(number_of_current_replica);
     }
+    void replicaLost(size_t number_of_current_replica) override
+    {
+        task_distributor.replicaLost(number_of_current_replica);
+    }
+    bool retryRequested() const override
+    {
+        return task_distributor.retryRequested();
+    }
+    std::optional<size_t> claimRetryReplica() override
+    {
+        return task_distributor.claimRetryReplica();
+    }
+    void abandonRetryReplica(size_t number_of_current_replica) override
+    {
+        task_distributor.abandonRetryReplica(number_of_current_replica);
+    }
 
     ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, UInt64 antalya_protocol_version) const override
     {

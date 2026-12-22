@@ -106,6 +106,7 @@ namespace FailPoints
 {
 extern const char object_storage_source_pause_before_virtual_columns[];
 extern const char swarm_mode_before_task_request[];
+extern const char object_storage_cluster_pause_after_read_task[];
 }
 
 namespace ErrorCodes
@@ -2617,6 +2618,10 @@ ObjectInfoPtr StorageObjectStorageSource::ReadTaskIterator::takeNextObject(bool 
 
         auto object_info = task->getObjectInfo();
         resolveObjectStorageIfNeeded(object_info);
+        /// Test-only pause after this worker has taken a file and before it reads that file.
+        fiu_do_on(FailPoints::object_storage_cluster_pause_after_read_task, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::object_storage_cluster_pause_after_read_task);
+        });
         return object_info;
     }
 }

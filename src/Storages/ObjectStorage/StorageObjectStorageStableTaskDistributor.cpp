@@ -122,7 +122,10 @@ DistributedReadTask StorageObjectStorageStableTaskDistributor::getNextTask(size_
             connection_to_files[file_replica_idx].push_back(file);
         }
         else
+        {
             processed_file_list_ptr->second.push_back(file);
+            ++tasks_taken_since_claim[number_of_current_replica];
+        }
     }
 
     return DistributedReadTask{.object = std::move(file), .retry_after_us = std::nullopt};
@@ -348,30 +351,138 @@ void StorageObjectStorageStableTaskDistributor::setExpectedReplicas(size_t repli
 {
     std::lock_guard lock(mutex);
     expected_replicas = replica_count;
+    running_replicas.clear();
+    finished_replicas.clear();
+    retry_exhausted_replicas.clear();
+    tasks_taken_since_claim.clear();
+    retry_requested = false;
+    for (size_t replica = 0; replica < replica_count; ++replica)
+        running_replicas.insert(replica);
 }
 
 void StorageObjectStorageStableTaskDistributor::replicaFinished(size_t number_of_current_replica)
 {
     std::lock_guard lock(mutex);
-    finished_replicas.insert(number_of_current_replica);
+    replicaDoneLocked(number_of_current_replica, false);
+}
+
+void StorageObjectStorageStableTaskDistributor::replicaLost(size_t number_of_current_replica)
+{
+    std::lock_guard lock(mutex);
+    replicaDoneLocked(number_of_current_replica, true);
+}
+
+bool StorageObjectStorageStableTaskDistributor::retryRequested() const
+{
+    std::lock_guard lock(mutex);
+    return retry_requested;
+}
+
+std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryReplica()
+{
+    std::lock_guard lock(mutex);
+    if (!retry_requested)
+        return std::nullopt;
+
+    for (const auto & [replica, _] : replica_to_files_to_be_processed)
+    {
+        if (!finished_replicas.contains(replica) || retry_exhausted_replicas.contains(replica))
+            continue;
+
+        finished_replicas.erase(replica);
+        running_replicas.insert(replica);
+        tasks_taken_since_claim[replica] = 0;
+        retry_requested = false;
+        LOG_INFO(log, "Retrying unread files on replica {}", replica);
+        return replica;
+    }
+
+    retry_requested = false;
     throwIfUnreadFilesRemainLocked();
+    return std::nullopt;
+}
+
+void StorageObjectStorageStableTaskDistributor::abandonRetryReplica(size_t number_of_current_replica)
+{
+    std::lock_guard lock(mutex);
+    running_replicas.erase(number_of_current_replica);
+    finished_replicas.insert(number_of_current_replica);
+    retry_exhausted_replicas.insert(number_of_current_replica);
+    decideRetryLocked();
+}
+
+void StorageObjectStorageStableTaskDistributor::replicaDoneLocked(size_t number_of_current_replica, bool lost)
+{
+    running_replicas.erase(number_of_current_replica);
+    finished_replicas.erase(number_of_current_replica);
+    if (lost)
+        retry_exhausted_replicas.insert(number_of_current_replica);
+    else
+        finished_replicas.insert(number_of_current_replica);
+
+    if (!lost && running_replicas.empty())
+    {
+        queueRemainingIteratorFilesLocked();
+        /// A replica that took no file cannot make progress on the unread files.
+        if (tasks_taken_since_claim[number_of_current_replica] == 0 && !unprocessed_files.empty())
+            retry_exhausted_replicas.insert(number_of_current_replica);
+    }
+    decideRetryLocked();
+}
+
+void StorageObjectStorageStableTaskDistributor::decideRetryLocked()
+{
+    retry_requested = false;
+    if (expected_replicas == 0 || !running_replicas.empty())
+        return;
+
+    queueRemainingIteratorFilesLocked();
+    if (unprocessed_files.empty())
+        return;
+
+    if (hasRetryCandidateLocked())
+    {
+        retry_requested = true;
+        return;
+    }
+
+    throwIfUnreadFilesRemainLocked();
+}
+
+void StorageObjectStorageStableTaskDistributor::queueRemainingIteratorFilesLocked()
+{
+    if (iterator_exhausted)
+        return;
+
+    while (true)
+    {
+        ObjectInfoPtr object_info = iterator->next(0);
+        if (!object_info)
+        {
+            iterator_exhausted = true;
+            break;
+        }
+
+        auto file_identifier = getSchedulingIdentifier(object_info, send_over_whole_archive);
+        auto file_replica_idx = getReplicaForFile(file_identifier);
+        unprocessed_files.emplace(file_identifier, std::make_pair(object_info, file_replica_idx));
+        connection_to_files[file_replica_idx].push_back(object_info);
+    }
+}
+
+bool StorageObjectStorageStableTaskDistributor::hasRetryCandidateLocked() const
+{
+    for (const auto & [replica, _] : replica_to_files_to_be_processed)
+    {
+        if (finished_replicas.contains(replica) && !retry_exhausted_replicas.contains(replica))
+            return true;
+    }
+    return false;
 }
 
 void StorageObjectStorageStableTaskDistributor::throwIfUnreadFilesRemainLocked()
 {
-    if (expected_replicas == 0 || finished_replicas.size() < expected_replicas)
-        return;
-
-    /// No replica asked for a task, so the iterator may still be unopened even when the listing is empty.
-    if (!iterator_exhausted)
-    {
-        if (iterator->next(0))
-            throw Exception(
-                ErrorCodes::CANNOT_READ_ALL_DATA,
-                "Cannot read all data: every connected replica finished while some files were still unread");
-        iterator_exhausted = true;
-    }
-
+    queueRemainingIteratorFilesLocked();
     if (!unprocessed_files.empty())
         throw Exception(
             ErrorCodes::CANNOT_READ_ALL_DATA,

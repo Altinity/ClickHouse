@@ -2516,6 +2516,49 @@ def test_graceful_shutdown_kill_before_first_result_row(started_cluster):
         query_thread.join(timeout=30)
 
 
+def test_graceful_shutdown_kill_resends_unread_files_to_finished_node(started_cluster):
+    """Unread files of a killed worker are read by a new subquery on the node that already finished.
+
+    `s0_0_1` pauses after it has taken a file and before it returns a row. `s0_1_0` finishes
+    its own files and ends its secondary query. Killing `s0_0_1` must not fail the query:
+    the initiator sends the unread files to `s0_1_0` in a new secondary query.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    expected = int(_graceful_expected_count(initiator))
+    failpoint = "object_storage_cluster_pause_after_read_task"
+    result = {}
+    worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    # The paused worker still looks active, so the other worker must not wait for its files.
+    query = _slow_remote_select() + " , lock_object_storage_task_distribution_ms = 0"
+    query_thread = _start_http_stream(initiator, query, result)
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
+        _wait_until(
+            lambda: int(
+                other.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0,
+            60,
+            "the other worker never finished its secondary query",
+        )
+        assert len(_streamed_result_rows(result)) < expected, result
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        assert len(_streamed_result_rows(result)) == expected, result
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        else:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+        query_thread.join(timeout=30)
+
+
 def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
     """A new query after the middle cluster node is killed must still return every row.
 

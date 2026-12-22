@@ -1045,6 +1045,7 @@ Pipe buildClusterFunctionRemotePipe(
     auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
 
     size_t replica_index = 0;
+    auto replica_endpoints = std::make_shared<ClusterReplicaEndpoints>();
     auto max_replicas_to_use = static_cast<UInt64>(cluster->getShardsInfo().size());
     if (current_settings[Setting::max_parallel_replicas] > 1)
         max_replicas_to_use = std::min(max_replicas_to_use, current_settings[Setting::max_parallel_replicas].value);
@@ -1079,7 +1080,9 @@ Pipe buildClusterFunctionRemotePipe(
         if (try_results.empty())
             continue;
 
-        IConnections::ReplicaInfo replica_info{.number_of_current_replica = replica_index++};
+        IConnections::ReplicaInfo replica_info{.number_of_current_replica = replica_index};
+        replica_endpoints->endpoints.push_back(ClusterReplicaEndpoints::Endpoint{.pool = shard_info.pool, .is_local = shard_info.isLocal()});
+        ++replica_index;
 
         auto remote_query_executor = std::make_shared<RemoteQueryExecutor>(
             std::vector<IConnectionPool::Entry>{try_results.front()},
@@ -1091,7 +1094,10 @@ Pipe buildClusterFunctionRemotePipe(
             external_tables.has_value() ? *external_tables : Tables(),
             processed_stage,
             nullptr,
-            RemoteQueryExecutor::Extension{.task_iterator = extension.task_iterator, .replica_info = std::move(replica_info)},
+            RemoteQueryExecutor::Extension{
+                .task_iterator = extension.task_iterator,
+                .replica_info = std::move(replica_info),
+                .replica_endpoints = replica_endpoints},
             shard_info.pool);
 
         remote_query_executor->setLogger(log);
@@ -1109,6 +1115,7 @@ Pipe buildClusterFunctionRemotePipe(
 
     /// The task iterator sees only the replicas that connected. A replica that later finishes
     /// without reading its files must not leave the query successful with those files unread.
+    /// A finished replica that is still active can take those files in a new secondary query.
     if (extension.task_iterator)
         extension.task_iterator->setExpectedReplicas(replica_index);
 

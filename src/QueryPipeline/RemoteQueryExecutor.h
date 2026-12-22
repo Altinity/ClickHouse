@@ -11,6 +11,8 @@
 #include <Interpreters/StorageID.h>
 #include <sys/types.h>
 #include <atomic>
+#include <optional>
+#include <vector>
 
 
 namespace DB
@@ -53,10 +55,29 @@ public:
     }
     /// Replicas that actually received a remote query. Called once, before those queries start.
     virtual void setExpectedReplicas(size_t /* replica_count */) {}
-    /// A replica finished normally or was lost before it returned any data.
-    /// When every expected replica has finished, unread files must fail the query.
+    /// A replica finished its secondary query. Unread files stay available for a retry.
     virtual void replicaFinished(size_t /* number_of_current_replica */) {}
+    /// A replica was lost before it returned any data. Its files were already rescheduled.
+    virtual void replicaLost(size_t /* number_of_current_replica */) {}
+    /// True when no replica is still reading and unread files can be sent to a finished replica.
+    virtual bool retryRequested() const { return false; }
+    /// Replica number whose node should run the next secondary query. Empty when no candidate remains.
+    virtual std::optional<size_t> claimRetryReplica() { return std::nullopt; }
+    /// The claimed replica connected or read nothing. It is not tried again until some replica takes a file.
+    virtual void abandonRetryReplica(size_t /* number_of_current_replica */) {}
     virtual ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, UInt64 /*antalya_protocol_version*/) const = 0;
+};
+
+/// Connection pools of the replicas that took part in a cluster read, indexed by replica number.
+struct ClusterReplicaEndpoints
+{
+    struct Endpoint
+    {
+        ConnectionPoolWithFailoverPtr pool;
+        bool is_local = false;
+    };
+
+    std::vector<Endpoint> endpoints;
 };
 
 /// This class allows one to launch queries on remote replicas of one shard and get results
@@ -79,6 +100,7 @@ public:
         std::shared_ptr<TaskIterator> task_iterator = nullptr;
         std::shared_ptr<ParallelReplicasReadingCoordinator> parallel_reading_coordinator = nullptr;
         std::optional<IConnections::ReplicaInfo> replica_info = {};
+        std::shared_ptr<ClusterReplicaEndpoints> replica_endpoints = nullptr;
     };
 
     /// Takes a connection pool for a node (not cluster)
@@ -326,6 +348,8 @@ private:
       */
     bool finished = false;
     bool replica_finish_reported = false;
+    /// Set when this executor must open a new secondary query for unread files.
+    bool retry_pending = false;
 
     /** Test-only. True only while this executor's reading thread is parked at the
       * `remote_query_executor_receive_packet_pause` failpoint, so that the drain pause in
@@ -415,7 +439,10 @@ private:
     ReadResult processPacket(Packet packet);
 
     /// Tell the shared task iterator that this replica will not read any more files.
-    void reportReplicaFinished();
+    void reportReplicaDone(bool lost);
+    /// Open a new secondary query on a replica that already finished, so it can read the unread files.
+    /// Returns false when the query was cancelled.
+    bool restartRetrySubquery();
 };
 
 ThrottlerPtr getThrottler(const ContextPtr & context);

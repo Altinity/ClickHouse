@@ -48,8 +48,16 @@ public:
 
     void setExpectedReplicas(size_t replica_count);
     void replicaFinished(size_t number_of_current_replica);
+    void replicaLost(size_t number_of_current_replica);
+    bool retryRequested() const;
+    std::optional<size_t> claimRetryReplica();
+    void abandonRetryReplica(size_t number_of_current_replica);
 
 private:
+    void replicaDoneLocked(size_t number_of_current_replica, bool lost) TSA_REQUIRES(mutex);
+    void decideRetryLocked() TSA_REQUIRES(mutex);
+    void queueRemainingIteratorFilesLocked() TSA_REQUIRES(mutex);
+    bool hasRetryCandidateLocked() const TSA_REQUIRES(mutex);
     void throwIfUnreadFilesRemainLocked() TSA_REQUIRES(mutex);
     size_t getReplicaForFile(const String & file_path);
     ObjectInfoPtr getPreQueuedFile(size_t number_of_current_replica);
@@ -70,10 +78,14 @@ private:
     Poco::Timestamp::TimeDiff lock_object_storage_task_distribution_us;
     std::unordered_map<size_t, std::list<ObjectInfoPtr>> replica_to_files_to_be_processed;
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     bool iterator_exhausted = false;
     size_t expected_replicas = 0;
+    std::unordered_set<size_t> running_replicas;
     std::unordered_set<size_t> finished_replicas;
+    std::unordered_set<size_t> retry_exhausted_replicas;
+    std::unordered_map<size_t, size_t> tasks_taken_since_claim;
+    bool retry_requested = false;
     /// Set when any worker in this query cannot carry `retry_after_us`. Further tasks skip the lock.
     std::atomic<bool> task_retry_disabled{false};
 

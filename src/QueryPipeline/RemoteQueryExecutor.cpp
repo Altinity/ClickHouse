@@ -77,6 +77,7 @@ namespace ErrorCodes
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
     extern const int NETWORK_ERROR;
     extern const int ACCESS_DENIED;
+    extern const int CANNOT_READ_ALL_DATA;
 }
 
 namespace FailPoints
@@ -695,6 +696,9 @@ Block RemoteQueryExecutor::readBlock()
 
 RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 {
+    if (retry_pending && !restartRetrySubquery())
+        return ReadResult(Block());
+
     if (!sent_query)
     {
         sendQuery();
@@ -713,6 +717,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 
     while (true)
     {
+        if (retry_pending && !restartRetrySubquery())
+            return ReadResult(Block());
+
         {
             LockAndBlocker lock(was_cancelled_mutex);
             if (was_cancelled)
@@ -768,6 +775,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 
         auto anything = processPacket(std::move(packet));
 
+        if (retry_pending)
+            continue;
+
         if (anything.getType() == ReadResult::Type::Data || anything.getType() == ReadResult::Type::ParallelReplicasToken)
             return anything;
     }
@@ -776,6 +786,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 {
 #if defined(OS_LINUX) || defined(OS_DARWIN)
+    if (retry_pending && !restartRetrySubquery())
+        return ReadResult(Block());
+
     if (!read_context)
     {
         LockAndBlocker lock(was_cancelled_mutex);
@@ -790,6 +803,19 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 
     while (true)
     {
+        /// `restartRetrySubquery` sends a new query and must not run under `was_cancelled_mutex`.
+        if (retry_pending)
+        {
+            if (!restartRetrySubquery())
+                return ReadResult(Block());
+            /// The previous read context belonged to the finished connection.
+            read_context = std::make_unique<ReadContext>(
+                *this,
+                /*suspend_when_query_sent*/ false,
+                read_packet_type_separately);
+            continue;
+        }
+
         LockAndBlocker lock(was_cancelled_mutex);
         if (was_cancelled)
             return ReadResult(Block());
@@ -805,6 +831,8 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 
             packet_in_progress = false;
             auto read_result = processPacket(read_context->getPacket());
+            if (retry_pending)
+                continue;
             if (read_result.getType() == ReadResult::Type::Data || read_result.getType() == ReadResult::Type::ParallelReplicasToken)
                 return read_result;
         }
@@ -834,6 +862,8 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
             return ReadResult(read_context->getFileDescriptor());
 
         auto read_result = processPacket(read_context->getPacket());
+        if (retry_pending)
+            continue;
         if (read_result.getType() == ReadResult::Type::Data || read_result.getType() == ReadResult::Type::ParallelReplicasToken)
             return read_result;
     }
@@ -905,7 +935,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
             if (!connections->hasActiveConnections())
             {
                 finished = true;
-                reportReplicaFinished();
+                reportReplicaDone(false);
+                if (retry_pending)
+                    return ReadResult(ReadResult::Type::Nothing);
                 /// TODO: Replace with Type::Finished
                 return ReadResult(Block{});
             }
@@ -973,7 +1005,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
                 {
                     finished = true;
                     extension->task_iterator->rescheduleTasksFromReplica(extension->replica_info->number_of_current_replica);
-                    reportReplicaFinished();
+                    reportReplicaDone(true);
+                    if (retry_pending)
+                        return ReadResult(ReadResult::Type::Nothing);
                     return ReadResult(Block{});
                 }
             }
@@ -992,7 +1026,7 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
     return ReadResult(ReadResult::Type::Nothing);
 }
 
-void RemoteQueryExecutor::reportReplicaFinished()
+void RemoteQueryExecutor::reportReplicaDone(bool lost)
 {
     /// `readAsync` calls `processPacket` while holding `was_cancelled_mutex`, so this
     /// must not call `isCancelled`. A cancelled query drains without reporting, and an
@@ -1003,7 +1037,98 @@ void RemoteQueryExecutor::reportReplicaFinished()
         return;
 
     replica_finish_reported = true;
-    extension->task_iterator->replicaFinished(extension->replica_info->number_of_current_replica);
+    if (lost)
+        extension->task_iterator->replicaLost(extension->replica_info->number_of_current_replica);
+    else
+        extension->task_iterator->replicaFinished(extension->replica_info->number_of_current_replica);
+
+    if (extension->task_iterator->retryRequested())
+    {
+        finished = false;
+        retry_pending = true;
+    }
+}
+
+bool RemoteQueryExecutor::restartRetrySubquery()
+{
+    if (!extension || !extension->task_iterator || !extension->replica_info || !extension->replica_endpoints)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot retry unread cluster files without replica endpoints");
+
+    while (true)
+    {
+        {
+            LockAndBlocker lock(was_cancelled_mutex);
+            if (was_cancelled)
+                return false;
+        }
+
+        auto retry_replica = extension->task_iterator->claimRetryReplica();
+        if (!retry_replica)
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Unread cluster files remain, but no replica was claimed for the retry");
+
+        if (*retry_replica >= extension->replica_endpoints->endpoints.size()
+            || !extension->replica_endpoints->endpoints[*retry_replica].pool)
+        {
+            extension->task_iterator->abandonRetryReplica(*retry_replica);
+            if (!extension->task_iterator->retryRequested())
+                throw Exception(
+                    ErrorCodes::CANNOT_READ_ALL_DATA,
+                    "Cannot read all data: every connected replica finished while some files were still unread");
+            continue;
+        }
+
+        const auto & endpoint = extension->replica_endpoints->endpoints[*retry_replica];
+        extension->replica_info->number_of_current_replica = *retry_replica;
+
+        read_context.reset();
+        connections.reset();
+#if defined(OS_LINUX) || defined(OS_DARWIN)
+        packet_in_progress = false;
+#endif
+        sent_query = false;
+        finished = false;
+        established = false;
+        replica_finish_reported = false;
+        got_data_from_replica = false;
+        replica_has_processed_data.clear();
+        retry_pending = false;
+
+        const bool ping_pooled_connection = !endpoint.is_local;
+        create_connections = [this, pool = endpoint.pool, ping_pooled_connection](AsyncCallback)
+        {
+            const Settings & current_settings = context->getSettingsRef();
+            auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
+            auto connection_entries = pool->getMany(
+                timeouts,
+                current_settings,
+                PoolMode::GET_ONE,
+                {},
+                /*skip_unavailable_endpoints=*/true,
+                /*priority_func=*/{},
+                ping_pooled_connection);
+
+            auto res = std::make_unique<MultiplexedConnections>(std::move(connection_entries), context, nullptr);
+            if (extension && extension->replica_info)
+                res->setReplicaInfo(*extension->replica_info);
+            return res;
+        };
+
+        sendQuery();
+
+        if (connections && connections->size() > 0 && sent_query && !finished)
+        {
+            LOG_INFO(log, "Started a new secondary query on replica {} to read unread cluster files", *retry_replica);
+            return true;
+        }
+
+        extension->task_iterator->abandonRetryReplica(*retry_replica);
+        if (!extension->task_iterator->retryRequested())
+            throw Exception(
+                ErrorCodes::CANNOT_READ_ALL_DATA,
+                "Cannot read all data: every connected replica finished while some files were still unread");
+    }
 }
 
 void RemoteQueryExecutor::processReadTaskRequest()
