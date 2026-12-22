@@ -333,6 +333,14 @@
   message: 'Client timed out!'
   check_types:
   - asan
+# RocksDB prints this to stderr when io_uring_setup returns EINVAL: the fork's runners have kernel 5.15,
+# where io_uring lacks the features it asks for (the same reason the Silk unit tests are excluded).
+- name: 04330_rocksdb_truncate_drop_null_ptr
+  reason: 'KNOWN - io_uring unavailable on runner kernel 5.15 (RocksDB prints CreateIOUring failed)'
+  message: 'CreateIOUring failed: Invalid argument'
+- name: 05558_unique_key_dense_index_load_validation
+  reason: 'KNOWN - io_uring unavailable on runner kernel 5.15 (RocksDB prints CreateIOUring failed)'
+  message: 'CreateIOUring failed: Invalid argument'
 
 
 # Regex rules should be ordered from most specific to least specific.

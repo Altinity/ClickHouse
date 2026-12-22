@@ -869,6 +869,18 @@ class Targeting:
         if not coverage_lines:
             self._coverage_regions = []
             return []
+        # NOTE (blau-ai): the fork's CIDB has no LLVM coverage exports (the coverage jobs are
+        # disabled here), so `validate_snapshots` rejects them ("Missing healthy coverage shards").
+        # Select only the changed and previously failed tests then, instead of an ERROR that
+        # drops every job gated on the targeted ones. Canary and selector failures still raise.
+        try:
+            self.coverage_snapshots()
+        except ValueError as ex:
+            print(f"WARNING: coverage-based test selection unavailable: {ex}")
+            self.selection_diagnostics["coverage_unavailable"] = str(ex)
+            self.selection_diagnostics["canary"] = {"status": "SKIPPED"}
+            self._coverage_regions = []
+            return []
         self.check_coverage_canary()
         queries = build_candidate_queries(
             coverage_lines, hunk_ranges or {}, self.coverage_snapshots(), self.config
