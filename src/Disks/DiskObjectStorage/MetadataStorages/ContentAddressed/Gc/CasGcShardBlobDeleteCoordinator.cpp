@@ -479,36 +479,39 @@ void ShardBlobDeleteCoordinator::recordKnownDeleteOutcomes(const InFlightDeleteC
     }
 }
 
-bool ShardBlobDeleteCoordinator::requeueOrRecordFailure(
+void ShardBlobDeleteCoordinator::requeueUnansweredEntries(
     InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result, PartialDeleteResults && partial_results)
 {
     auto & unanswered_blob_entry_positions = partial_results.unanswered_blob_entry_positions;
-    if (request_result.failure == ChunkFailure::Requeue && !unanswered_blob_entry_positions.empty())
-    {
-        /// A partial answer keeps the original chunk size as the limit for this retry.
-        /// The controller can still choose a smaller chunk for the unanswered keys.
-        size_t max_keys_per_chunk = chunk.chunk_params.keys;
-        if (partial_results.has_known_answers)
-            chunk.onPartlyAnswered(blob_chunk_size);
-        else
-            max_keys_per_chunk = chunk.onFailed(blob_chunk_size);
-        const size_t keys_to_requeue = unanswered_blob_entry_positions.size();
-        if (test_hooks.worker_hook)
-            test_hooks.worker_hook(BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
-        delete_queue.pending_work.push_front(PendingDeleteWork{
-            .blob_entry_positions = std::move(unanswered_blob_entry_positions),
-            .max_keys_per_chunk = max_keys_per_chunk,
-            .is_retry = true});
-        delete_queue.queued_keys += keys_to_requeue;
-        diagnostics.recordRequeue(request_result.error);
-        return false;
-    }
+    /// A partial answer keeps the original chunk size as the limit for this retry.
+    /// The controller can still choose a smaller chunk for the unanswered keys.
+    size_t max_keys_per_chunk = chunk.chunk_params.keys;
+    if (partial_results.has_known_answers)
+        chunk.onPartlyAnswered(blob_chunk_size);
+    else
+        max_keys_per_chunk = chunk.onFailed(blob_chunk_size);
 
+    const size_t keys_to_requeue = unanswered_blob_entry_positions.size();
+    if (test_hooks.worker_hook)
+        test_hooks.worker_hook(BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
+    delete_queue.pending_work.push_front(PendingDeleteWork{
+        .blob_entry_positions = std::move(unanswered_blob_entry_positions),
+        .max_keys_per_chunk = max_keys_per_chunk,
+        .is_retry = true});
+    delete_queue.queued_keys += keys_to_requeue;
+    diagnostics.recordRequeue(request_result.error);
+}
+
+bool ShardBlobDeleteCoordinator::handleFinalChunkFailure(
+    InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result, const PartialDeleteResults & partial_results)
+{
     if (request_result.failure == ChunkFailure::Exhausted)
         chunk.onFailed(blob_chunk_size);
     else
         chunk.onAbandoned(blob_chunk_size);
+
     /// A delete marker on another key can fail the request even when every key has an answer.
+    const auto & unanswered_blob_entry_positions = partial_results.unanswered_blob_entry_positions;
     const size_t first_blob_entry_position = unanswered_blob_entry_positions.empty()
         ? chunk.blob_entry_positions.front()
         : unanswered_blob_entry_positions.front();
@@ -545,10 +548,12 @@ void ShardBlobDeleteCoordinator::completeChunk(InFlightDeleteChunk & chunk, cons
         const uint64_t lowerings_before = blob_chunk_size.lowerings();
 
         recordKnownDeleteOutcomes(chunk, request_result);
-        if (request_error)
-            stopped_wave = requeueOrRecordFailure(chunk, request_result, std::move(partial_results));
-        else
+        if (!request_error)
             chunk.onAnswered(blob_chunk_size, request_result.elapsed_us, attempt_timeout_ms);
+        else if (request_result.failure == ChunkFailure::Requeue && unanswered_keys != 0)
+            requeueUnansweredEntries(chunk, request_result, std::move(partial_results));
+        else
+            stopped_wave = handleFinalChunkFailure(chunk, request_result, partial_results);
 
         attempt_stats.attempts_no_response += request_result.stats.attempts_no_response;
         attempt_stats.keys_resent += request_result.stats.keys_resent;

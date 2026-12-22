@@ -181,9 +181,12 @@ private:
     void completeChunk(InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result);
     void recordKnownDeleteOutcomes(const InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result)
         TSA_REQUIRES(blob_chunk_mutex);
-    /// Returns true only when this request calls for stopping the wave.
-    bool requeueOrRecordFailure(
+    void requeueUnansweredEntries(
         InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result, PartialDeleteResults && partial_results)
+        TSA_REQUIRES(blob_chunk_mutex);
+    /// Returns true only when this request calls for stopping the wave.
+    bool handleFinalChunkFailure(
+        InFlightDeleteChunk & chunk, const ChunkRequestResult & request_result, const PartialDeleteResults & partial_results)
         TSA_REQUIRES(blob_chunk_mutex);
     void recordBlobEntryDeleteOutcome(size_t blob_entry_position_in_wave, Removal delete_outcome) TSA_REQUIRES(blob_chunk_mutex);
     void recordFailedRequest(
