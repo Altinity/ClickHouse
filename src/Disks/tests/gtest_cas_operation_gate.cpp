@@ -264,7 +264,7 @@ TEST(CASOperationGate, EveryClassThrowsRetryableTransientOnTransientNotLive)
 }
 
 /// (d2) `IdentityLost` is TERMINAL — the sentinels are gone, nothing auto-recovers — so it keeps the 668
-/// (`INVALID_STATE`) class and its own richer [D5] diagnosis ("identity lost … restart or FORGET").
+/// (`INVALID_STATE`) class and its own richer [D5] diagnosis ("identity lost … find out why before a restart").
 /// Nothing about the transient re-coding may leak here: a terminal state that read as retryable would
 /// make every consumer spin forever on a disk that will never come back.
 TEST(CASOperationGate, EveryClassThrows668OnIdentityLost)

@@ -287,7 +287,7 @@ What each `event_type`, `status` and `reason` the server writes means. A combina
 | `MountRemount` | `Deferred` | `HolderMaybeAlive` | The mount lease is held by an incarnation of this server not yet proven dead; the remount is retried. |
 | `MountRemount` | `Deferred` | `PoolStateUnknown` | The pool state could not be established; the remount is retried. |
 | `MountRemount` | `Failed` |  | The remount failed with an error; it is retried. |
-| `MountRemount` | `Failed` | `PoolIdentityLost` | The pool identity objects are gone; only a restart can recover. |
+| `MountRemount` | `Failed` | `PoolIdentityLost` | The pool identity objects are gone, and the disk does not recover on its own. Before you restart, read [identity errors](/antalya/cas/reference/errors#identity-and-members): the server can come back with an empty disk. |
 | `MountRemount` | `Failed` | `PoolUnreachable` | The server could not read the pool identity; the remount is retried. |
 | `MountRemount` | `Skipped` | `ForgetInProgress` | The server did not remount because the disk is being forgotten. |
 | `MountRemount` | `Skipped` | `PoolVanished` | The server did not try to remount because the pool is gone for good. |
