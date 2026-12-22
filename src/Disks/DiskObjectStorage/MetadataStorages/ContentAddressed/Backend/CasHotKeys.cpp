@@ -267,7 +267,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     const auto declined = [&]
     {
         if (base)
-            remember(key, *base);
+            remember(key, base->bytes, base->etag);
         return Declined{state.last_seen};
     };
     const bool retried_after_a_pause = on_loss == OnLoss::SubmitAgain && !policy.single_attempt;
@@ -312,7 +312,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     }
 
     std::visit(detail::Overload{
-        [&](const Committed & committed) { remember(key, Object{*candidate, committed.etag}); },
+        [&](const Committed & committed) { remember(key, *candidate, committed.etag); },
         [&](const Conflict & conflict)
         {
             /// A caller that retries a `Conflict` pauses first, and a body read before that pause would
@@ -320,7 +320,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
             const bool retried = retried_after_a_pause && !conflict.observed_stop;
             const auto * object = std::get_if<Object>(&conflict.seen);
             if (object && !retried)
-                remember(key, *object);
+                remember(key, object->bytes, object->etag);
             else
                 forget(key);
         },
@@ -339,24 +339,23 @@ std::optional<Object> CasHotKeys::cached(const String & key) const
     return std::nullopt;
 }
 
-void CasHotKeys::remember(const String & key, Object object) noexcept
+void CasHotKeys::remember(const String & key, const String & bytes, const Etag & etag) noexcept
 {
     if (!cache)
         return;
     try
     {
-        if (cache_fill_hook_for_test)
-            cache_fill_hook_for_test();
         /// Computed here, where a throw (allocation, `Etag::render`) is still just a failed fill: never
         /// zero, since the key, the incarnation and the containers weigh something even when the object
         /// is empty, so the byte budget bounds the entry count as well as the bytes.
-        const size_t weight = key.size() + object.bytes.size() + object.etag.render().size() + 64;
+        const size_t weight = key.size() + bytes.size() + etag.render().size() + 64;
         /// An object above the budget is not a hint worth evicting everything else for.
         if (weight > cache_budget_bytes)
         {
             forget(key);
             return;
         }
+        Object object = copy_for_cache_for_test ? copy_for_cache_for_test(bytes, etag) : Object{bytes, etag};
         auto remembered = std::make_shared<Remembered>(Remembered{std::move(object), weight});
         cache->set(key, remembered);
     }

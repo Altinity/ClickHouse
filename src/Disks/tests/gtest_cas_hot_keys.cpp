@@ -853,10 +853,10 @@ TEST(CASHotKeys, TheCacheForgetsWhatItCannotVouchFor)
     EXPECT_EQ(reads(), before);
 
     /// A fill that throws after a landed write: the result stands, the next hold reads.
-    hot_keys.cache_fill_hook_for_test = [] { throw std::bad_alloc(); };
+    hot_keys.copy_for_cache_for_test = [](const String &, const Etag &) -> Object { throw std::bad_alloc(); };
     before = reads();
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(6))));
-    hot_keys.cache_fill_hook_for_test = {};
+    hot_keys.copy_for_cache_for_test = {};
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(7))));
     EXPECT_EQ(reads(), before + 1);
     DB::Cas::tests::expectBytes(*backend, "k", kFinalBytes);

@@ -69,7 +69,7 @@ std::optional<CatalogResolution> CatalogLifecycleReconciler::cancelStalledCreati
     if (cancelled)
     {
         ++cancelled_creating;
-        retired_lives.push_back(NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation));
+        progress.retired_lives.push_back(NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation));
         LOG_INFO(getLogger("CatalogLifecycleReconciler"),
             "CAS GC catalog drain: cancelled the `Creating` row of namespace '{}': its creator '{}' at writer epoch {} "
             "cannot finish it", observed.ns.string(), observed.creator->server_root_id, observed.creator->writer_epoch);
@@ -98,16 +98,8 @@ std::optional<CatalogEntry> CatalogLifecycleReconciler::selectEligible(
                 return entry;
             continue;
         }
-        if (entry.state != NsState::Removing)
-            continue;
-
-        const auto parent_row = adopted_parent.ref_lives.find(entry.incarnation);
-        if (parent_row == adopted_parent.ref_lives.end()
-            || !parent_row->second.cleanup_evidence
-            || parent_row->second.coverage.hold)
-            continue;
-
-        return entry;
+        if (CasRefCatalog::isCompletedRemoving(entry, adopted_parent))
+            return entry;
     }
     return std::nullopt;
 }
@@ -136,6 +128,8 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
         .final_catalog_cut = std::nullopt};
     CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
 
+    catalog.life_index.throwIfAmbiguous("CAS catalog lifecycle reconciliation");
+    uint32_t passes_without_progress = 0;
     for (;;)
     {
         throwIfQueryStopped();
@@ -158,6 +152,9 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
             return result;
         }
 
+        if (passes_without_progress >= kCasMaxDecisions)
+            throwDidNotConverge("CAS completed-removal catalog drain", kCasMaxDecisions, "passes without progress");
+
         if (eligible->state == NsState::Creating)
         {
             if (const auto stopped = cancelStalledCreating(*eligible, refresh_authority, catalog))
@@ -169,41 +166,19 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
             continue;
         }
 
-        bool acknowledged = false;
-        CasRefCatalog::CompletedRemovingDeleteResult delete_result
-            = CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-                op, layout, std::move(catalog), *eligible, adopted_parent,
-                [&] { refresh_authority(Retry::standard()); }, before_erase,
-                [&](const NamespaceLifeId & life)
-                {
-                    acknowledged = true;
-                    ++completed_erases;
-                    retired_lives.push_back(life);
-                });
-        if (!delete_result.catalog_snapshot)
-            throw Exception(ErrorCodes::LOGICAL_ERROR,
-                "CAS catalog lifecycle reconciliation returned no catalog resolution snapshot");
-
-        if (!acknowledged && delete_result.invalidated_life)
-            retired_lives.push_back(*delete_result.invalidated_life);
-        if (!acknowledged && delete_result.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted)
-            ++completed_erases;
-        catalog = std::move(*delete_result.catalog_snapshot);
+        const size_t retired_before = progress.retired_lives.size();
+        const auto batch = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(
+            op, layout, catalog, adopted_parent, refresh_authority, before_erase, progress);
         result.catalog_resolution = resolveExactRow(catalog, *eligible);
-
-        if (delete_result.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut)
+        if (batch.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut)
         {
             result.authority_status = AuthorityStatus::FencedOut;
             return result;
         }
-        if (delete_result.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::ProofRefused)
-            throw Exception(ErrorCodes::LOGICAL_ERROR,
-                "CAS catalog lifecycle reconciliation selected namespace '{}' without matching no-hold cleanup evidence",
-                eligible->ns.string());
-        if (result.catalog_resolution == CatalogResolution::ExactRowStillPresent)
-            throwCasRequestRetryLater(fmt::format(
-                "CAS catalog lifecycle reconciliation left completed-removal namespace '{}' present",
-                eligible->ns.string()));
+        if (progress.retired_lives.size() != retired_before)
+            passes_without_progress = 0;
+        else
+            ++passes_without_progress;
     }
 }
 

@@ -151,14 +151,6 @@ public:
         conflict_next_catalog_cas = true;
     }
 
-    /// Lets `allowed` conditional writes of `key` through, then throws from every further one.
-    void failCatalogCasesAfter(const String & key, size_t allowed)
-    {
-        std::lock_guard lock(control_mutex);
-        catalog_key = key;
-        catalog_cas_budget = allowed;
-    }
-
     void waitForBlockedCatalogCas()
     {
         std::unique_lock lock(control_mutex);
@@ -238,12 +230,6 @@ public:
                 lose_next_catalog_cas_response = false;
                 lose_response = true;
             }
-            if (conditional && key == catalog_key && catalog_cas_budget)
-            {
-                if (*catalog_cas_budget == 0)
-                    throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected catalog write failure");
-                --*catalog_cas_budget;
-            }
             if (conditional && key == catalog_key && conflict_next_catalog_cas)
             {
                 conflict_next_catalog_cas = false;
@@ -286,7 +272,6 @@ private:
     bool release_catalog_cas = false;
     bool lose_next_catalog_cas_response = false;
     bool conflict_next_catalog_cas = false;
-    std::optional<size_t> catalog_cas_budget;
     String after_read_key;
     std::function<void()> after_read_hook;
 };
@@ -430,7 +415,7 @@ CompletedRemovingFixture seedCompletedRemoving(
 
 void seedCompletedRemovingBatch(
     CasOperation & op, const PoolPtr & store, const UInt128 & lease_owner,
-    size_t count)
+    size_t count, uint64_t proof_attempt = 1)
 {
     const Layout & layout = store->layout();
     std::vector<CatalogEntry> entries;
@@ -463,6 +448,13 @@ void seedCompletedRemovingBatch(
             .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}}});
     for (uint64_t shard = 0; shard < store->poolConfig().gc_shards; ++shard)
         parent.condemned_summary.emplace(shard, CondemnedSummary{});
+    if (proof_attempt != 1)
+    {
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            op.create(layout.foldSealKey(1, proof_attempt), encodeFoldSeal(parent), Retry::once())));
+        for (auto & [_, row] : parent.ref_lives)
+            row.cleanup_evidence.reset();
+    }
     ASSERT_TRUE(std::holds_alternative<Committed>(op.create(layout.foldSealKey(1, 1), encodeFoldSeal(parent), Retry::once())));
 
     GcState state;
@@ -3016,6 +3008,7 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     ASSERT_NE(row_it, seal.ref_lives.end());
     ASSERT_TRUE(row_it->second.cleanup_evidence.has_value());
     EXPECT_EQ(row_it->second.cleanup_evidence->remove_txn_id, (RefTxnId{1, 2}));
+    EXPECT_EQ(CasRefCatalog::lifeIfCataloged(op, layout, removed), std::optional<NamespaceLifeId>{life});
     EXPECT_TRUE(op.head(ckpt_key, Retry::once()).has_value());
     for (const String & key : backend->touchedKeys())
         EXPECT_EQ(key.find("/_cleanup/"), String::npos) << key;
@@ -3031,13 +3024,16 @@ TEST(CASGCFrontierGate, CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanito
     /// janitor is attributed the delete via its OWN phase counters -- never inferred from end-state
     /// absence, which would not distinguish "the janitor did it" from "something else did".
     std::map<String, UInt64> janitor_metrics;
-    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    auto restarted = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "restarted", .gc_fold_max_defer_rounds = 0});
+    Gc next_round(restarted, kGc);
+    next_round.setPhaseSink([&](const GcPhaseRecord & rec)
     {
         if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
             janitor_metrics = rec.metrics;
     });
-    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
-    gc.setPhaseSink({});
+    ASSERT_TRUE(runRegularRoundReclaiming(next_round).acquired_lease);
+    next_round.setPhaseSink({});
 
     EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
     EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, removed));
@@ -3221,30 +3217,153 @@ TEST(CASCatalogLifecycleReconciler, EmptyCatalogReturnsAuthoritativeCompleteCut)
 TEST(CASCatalogLifecycleReconciler, DeletesEligibleRowsFromReturnedResolutionCuts)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
-    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
-    CasRequests requests = openRequestsForTest(backend);
+    CasHotKeys lane(1024 * 1024);
+    CasRequests requests(backend, Fence::open(), {}, {}, &lane, kDefaultRequestWindowMs);
     CasOperation op = requests.admit();
-    const Layout & layout = store->layout();
-    constexpr size_t deletes = 3;
-    seedCompletedRemovingBatch(op, store, kGc, deletes);
-    const auto parent_object = op.read(layout.foldSealKey(1, 1), Retry::once());
-    ASSERT_TRUE(parent_object);
-    const CasFoldSeal parent = decodeFoldSeal(parent_object->bytes);
+    const Layout layout("drain");
+    CasRefCatalog::initializeEmptyForNewPool(op, layout);
+    RefCatalog catalog;
+    CasFoldSeal parent;
+    std::vector<NamespaceLifeId> retired;
+    std::vector<CatalogEntry> survivors;
+    for (size_t i = 0; i < 100; ++i)
+    {
+        CatalogEntry entry{
+            .ns = RootNamespace{fmt::format("00/drain-{:03}@cas@", i)},
+            .state = NsState::Removing, .incarnation = UInt128{i + 1}, .removal_started_round = i};
+        catalog.entries.push_back(entry);
+        if (i < 80)
+            retired.push_back(NamespaceLifeId::fromCatalogEntry(entry.ns, entry.incarnation));
+        else
+            survivors.push_back(entry);
+        if (i < 90)
+        {
+            auto & state = parent.ref_lives[entry.incarnation];
+            state.cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
+            if (i >= 80)
+                state.coverage.hold = RefHold{.offending_position = RefTxnId{1, 2}};
+        }
+    }
+    const auto initial = CasRefCatalog::read(op, layout);
+    ASSERT_TRUE(initial.etag);
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(
+        layout.refCatalogKey(), encodeRefCatalog(catalog), *initial.etag, Retry::once())));
+    backend->pinConditionalBatchDeleteSupport(false);
+    ASSERT_EQ(backend->conditionalBatchDeleteKeyLimit(), 1u);
     backend->clearJournal();
     backend->resetCounts();
 
+    size_t cache_fills = 0;
+    lane.copy_for_cache_for_test = [&](const String &, const Etag &) -> Object
+    {
+        ++cache_fills;
+        throw std::bad_alloc();
+    };
     CatalogLifecycleReconciler reconciler(op, layout, parent, noCreatorProvedTerminal);
     const CatalogLifecycleReconcileResult result = reconciler.reconcile(noAuthorityRefresh, noRetirementRecord);
 
     EXPECT_EQ(result.authority_status, AuthorityStatus::Authoritative);
     EXPECT_EQ(result.catalog_resolution, CatalogResolution::DrainComplete);
-    EXPECT_EQ(reconciler.completedErases(), deletes);
-    ASSERT_EQ(reconciler.retiredLives().size(), deletes);
+    EXPECT_EQ(reconciler.completedErases(), 80u);
+    EXPECT_EQ(reconciler.retiredLives(), retired);
     ASSERT_TRUE(result.final_catalog_cut);
-    EXPECT_TRUE(result.final_catalog_cut->catalog.entries.empty());
+    EXPECT_EQ(result.final_catalog_cut->catalog.entries, survivors);
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 1u);
+    EXPECT_EQ(backend->deleteTotal(), 0u);
+    EXPECT_EQ(cache_fills, 1u);
+    EXPECT_EQ(lane.cacheEntriesForTest(), 0u);
     const std::vector<String> journal = backend->journalSnapshot();
     const String catalog_get = "get " + layout.refCatalogKey();
-    EXPECT_EQ(std::count(journal.begin(), journal.end(), catalog_get), deletes + 1);
+    const auto write = std::find(journal.begin(), journal.end(), "cas_begin " + layout.refCatalogKey());
+    ASSERT_NE(write, journal.end());
+    EXPECT_EQ(std::count(write, journal.end(), catalog_get), 1);
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, survivors);
+}
+
+/// Settlement on different bytes proves disappearance of A and replacement of B, including when
+/// leadership moves before the operation can make another request.
+TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplacementAfterAnUnknownWrite)
+{
+    enum class Reply { Confirmed, LostAndMatched, LostAndReplaced, FencedAfterMatch, FencedAfterReplacement };
+    for (const auto reply : {Reply::Confirmed, Reply::LostAndMatched, Reply::LostAndReplaced,
+                             Reply::FencedAfterMatch, Reply::FencedAfterReplacement})
+    {
+        SCOPED_TRACE(static_cast<int>(reply));
+        auto backend = std::make_shared<DrainRaceBackend>();
+        CasHotKeys lane(1024 * 1024);
+        CasRequests requests(backend, Fence::open(), {}, {}, &lane, kDefaultRequestWindowMs);
+        bool admitted = true;
+        auto op = requests.admit([&] { return admitted; });
+        const bool fence = reply == Reply::FencedAfterMatch || reply == Reply::FencedAfterReplacement;
+        const bool replaced_before_match = reply == Reply::LostAndReplaced || reply == Reply::FencedAfterReplacement;
+        const Layout layout("replacement");
+        const String key = layout.refCatalogKey();
+        const CatalogEntry a{.ns = RootNamespace{"a"}, .state = NsState::Removing,
+                             .incarnation = UInt128{1}, .removal_started_round = 0};
+        const CatalogEntry b{.ns = RootNamespace{"b"}, .state = NsState::Removing,
+                             .incarnation = UInt128{2}, .removal_started_round = 0};
+        const CatalogEntry successor{.ns = b.ns, .state = NsState::Live, .incarnation = UInt128{3}};
+        CasFoldSeal parent;
+        for (const auto & row : {a, b})
+            parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
+        ASSERT_TRUE(std::holds_alternative<Committed>(op.create(key, encodeRefCatalog(RefCatalog{{a, b}}), Retry::once())));
+        size_t replacements = 0;
+        const auto replace = [&]
+        {
+            ++replacements;
+            const auto cut = CasRefCatalog::read(op, layout);
+            ASSERT_TRUE(cut.catalog.entries.empty());
+            ASSERT_TRUE(std::holds_alternative<Committed>(
+                op.replace(key, encodeRefCatalog(RefCatalog{{successor}}), *cut.etag, Retry::once())));
+        };
+        if (replaced_before_match)
+        {
+            backend->loseNextCatalogCasResponse(key);
+            backend->onWriteCommitted(key, [&]
+            {
+                backend->onWriteCommitted(key, {});
+                replace();
+            });
+        }
+        else
+        {
+            if (reply != Reply::Confirmed)
+                backend->loseNextCatalogCasResponse(key);
+            // The lane fills its hint after the write engine returns Committed.
+            lane.copy_for_cache_for_test = [&](const String & bytes, const Etag & etag)
+            {
+                replace();
+                return Object{bytes, etag};
+            };
+        }
+        if (fence)
+        {
+            backend->afterReadOf(key, [&]
+            {
+                const auto journal = backend->journalSnapshot();
+                if (std::find(journal.begin(), journal.end(), "cas_response_lost " + key) != journal.end())
+                    admitted = false;
+            });
+        }
+        auto cut = CasRefCatalog::read(op, layout);
+        backend->clearJournal();
+        CasRefCatalog::CompletedRemovingProgress progress;
+        const auto result = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(op, layout, cut, parent, {}, {}, progress);
+        EXPECT_TRUE(result.sent_any);
+        EXPECT_EQ(result.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut, fence);
+        EXPECT_EQ(admitted, !fence);
+        if (reply == Reply::FencedAfterMatch)
+            EXPECT_TRUE(cut.catalog.entries.empty());
+        else
+            EXPECT_EQ(cut.catalog.entries, (std::vector<CatalogEntry>{successor}));
+        EXPECT_EQ(replacements, reply == Reply::FencedAfterMatch ? 0u : 1u);
+        EXPECT_EQ(progress.completed_erases, replaced_before_match ? 1u : 2u);
+        EXPECT_EQ(progress.retired_lives, (std::vector<NamespaceLifeId>{
+            NamespaceLifeId::fromCatalogEntry(a.ns, a.incarnation), NamespaceLifeId::fromCatalogEntry(b.ns, b.incarnation)}));
+        const auto journal = backend->journalSnapshot();
+        EXPECT_EQ(std::count(journal.begin(), journal.end(), "cas_response_lost " + key), reply == Reply::Confirmed ? 0 : 1);
+        EXPECT_EQ(std::count(journal.begin(), journal.end(), "cas_begin " + key), 1 + replacements);
+    }
 }
 
 /// The retirement announcement precedes the erase of its row: a record made afterwards leaves a
@@ -3291,14 +3410,14 @@ TEST(CASCatalogLifecycleReconciler, ReturnsRetiredLifeWhenAuthorityMovesAfterRes
     ASSERT_TRUE(parent_object);
     const CasFoldSeal parent = decodeFoldSeal(parent_object->bytes);
 
-    /// Admission is lost after the erase has been resolved: the second catalog read of the drain is
+    /// Admission is lost after the erase has been resolved: the third catalog read of the drain is
     /// the resolution cut, so the row is already gone when the loop's next verdict finds no admission.
     size_t catalog_reads = 0;
     bool authority_held = true;
     CasOperation fenced_op = requests.admit([&] { return authority_held; });
     backend->afterReadOf(layout.refCatalogKey(), [&]
     {
-        if (++catalog_reads == 2)
+        if (++catalog_reads == 3)
             authority_held = false;
     });
 
@@ -3323,16 +3442,18 @@ TEST(CASCatalogLifecycleReconciler, RecordsAnAcknowledgedEraseWhoseResolutionRea
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
     const Layout & layout = store->layout();
-    const CompletedRemovingFixture fixture = seedCompletedRemoving(op, store, kGc);
+    seedCompletedRemovingBatch(op, store, kGc, 80);
+    std::vector<NamespaceLifeId> expected;
+    for (const auto & entry : CasRefCatalog::read(op, layout).catalog.entries)
+        expected.push_back(NamespaceLifeId::fromCatalogEntry(entry.ns, entry.incarnation));
     const auto parent_object = op.read(layout.foldSealKey(1, 1), Retry::once());
     ASSERT_TRUE(parent_object);
     const CasFoldSeal parent = decodeFoldSeal(parent_object->bytes);
 
-    /// The first catalog read selects the row; the second is the erase's resolution read.
-    size_t catalog_reads = 0;
+    const auto writes = backend->putOverwriteCount(layout.refCatalogKey());
     backend->afterReadOf(layout.refCatalogKey(), [&]
     {
-        if (++catalog_reads == 2)
+        if (backend->putOverwriteCount(layout.refCatalogKey()) > writes)
             throw std::runtime_error("injected resolution read failure");
     });
 
@@ -3340,10 +3461,9 @@ TEST(CASCatalogLifecycleReconciler, RecordsAnAcknowledgedEraseWhoseResolutionRea
     EXPECT_THROW(reconciler.reconcile(noAuthorityRefresh, noRetirementRecord), std::runtime_error);
     backend->afterReadOf(layout.refCatalogKey(), {});
 
-    ASSERT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, fixture.ns)) << "the erase landed";
-    EXPECT_EQ(reconciler.completedErases(), 1u);
-    EXPECT_EQ(reconciler.retiredLives(),
-        std::vector<NamespaceLifeId>{NamespaceLifeId::fromCatalogEntry(fixture.ns, fixture.life_id)});
+    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
+    EXPECT_EQ(reconciler.completedErases(), 80u);
+    EXPECT_EQ(reconciler.retiredLives(), expected);
 }
 
 TEST(CASCatalogLifecycleReconciler, InitialFenceLossReportsEligibleRowStillPresent)
@@ -3387,7 +3507,7 @@ TEST(CASCatalogLifecycleReconciler, RetriesFromTheMandatoryConflictResolutionCut
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
     const Layout & layout = store->layout();
-    seedCompletedRemoving(op, store, kGc);
+    seedCompletedRemovingBatch(op, store, kGc, 2);
     const auto parent_object = op.read(layout.foldSealKey(1, 1), Retry::once());
     ASSERT_TRUE(parent_object);
     const CasFoldSeal parent = decodeFoldSeal(parent_object->bytes);
@@ -3396,19 +3516,18 @@ TEST(CASCatalogLifecycleReconciler, RetriesFromTheMandatoryConflictResolutionCut
     backend->conflictNextCatalogCas(layout.refCatalogKey());
 
     CatalogLifecycleReconciler reconciler(op, layout, parent, noCreatorProvedTerminal);
-    size_t announcements = 0;
+    std::vector<NamespaceLifeId> announcements;
     const CatalogLifecycleReconcileResult result = reconciler.reconcile(
-        noAuthorityRefresh, [&](const NamespaceLifeId &) { ++announcements; });
+        noAuthorityRefresh, [&](const NamespaceLifeId & life) { announcements.push_back(life); });
 
     EXPECT_EQ(result.authority_status, AuthorityStatus::Authoritative);
     EXPECT_EQ(result.catalog_resolution, CatalogResolution::DrainComplete);
-    EXPECT_EQ(reconciler.completedErases(), 1);
-    EXPECT_EQ(announcements, 1) << "one announcement per life, however many erase attempts it takes";
+    EXPECT_EQ(reconciler.completedErases(), 2);
+    EXPECT_EQ(announcements, reconciler.retiredLives()) << "one announcement per life, however many erase attempts it takes";
     const std::vector<String> journal = backend->journalSnapshot();
     const String catalog_get = "get " + layout.refCatalogKey();
     EXPECT_EQ(std::count(journal.begin(), journal.end(), catalog_get), 4)
-        << "selection, the refused write's own resolve read, the mandatory resolution cut the retry "
-           "reuses, and the committed erase's resolution -- the catalog takes no cut of its own";
+        << "selection, fresh bases for both attempts, and the committed batch resolution";
 }
 
 /// A failing announcement aborts the drain before any erase is sent: no record means no erase.
@@ -3419,18 +3538,30 @@ TEST(CASCatalogLifecycleReconciler, AFailingAnnouncementSendsNoErase)
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
     const Layout & layout = store->layout();
-    seedCompletedRemoving(op, store, kGc);
+    seedCompletedRemovingBatch(op, store, kGc, 2);
     const auto parent_object = op.read(layout.foldSealKey(1, 1), Retry::once());
     ASSERT_TRUE(parent_object);
     const CasFoldSeal parent = decodeFoldSeal(parent_object->bytes);
+    const auto rows = CasRefCatalog::read(op, layout).catalog.entries;
+    ASSERT_EQ(rows.size(), 2u);
     backend->resetCounts();
+    std::vector<NamespaceLifeId> announced;
 
     CatalogLifecycleReconciler reconciler(op, layout, parent, noCreatorProvedTerminal);
     EXPECT_THROW(
-        (void)reconciler.reconcile(noAuthorityRefresh, [](const NamespaceLifeId &) { throw std::runtime_error("record failed"); }),
+        (void)reconciler.reconcile(noAuthorityRefresh, [&](const NamespaceLifeId & life)
+        {
+            announced.push_back(life);
+            if (announced.size() == 2)
+                throw std::runtime_error("record failed");
+        }),
         std::runtime_error);
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0) << "the erase must not be sent";
-    EXPECT_FALSE(CasRefCatalog::read(op, layout).catalog.entries.empty()) << "the row must still be cataloged";
+    EXPECT_EQ(announced, (std::vector<NamespaceLifeId>{NamespaceLifeId::fromCatalogEntry(rows[0].ns, rows[0].incarnation),
+        NamespaceLifeId::fromCatalogEntry(rows[1].ns, rows[1].incarnation)}));
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, rows);
+    EXPECT_EQ(reconciler.completedErases(), 0u);
+    EXPECT_TRUE(reconciler.retiredLives().empty());
 }
 
 /// The leader is deposed after its first cancel. Its cached authority still reads true when it selects
@@ -3584,6 +3715,91 @@ bool waitForLaneDepth(const CasOperation & op, const String & key, size_t depth,
     }
     return true;
 }
+}
+
+TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBackgroundStop)
+{
+    enum class End { Stop, FenceLoss, Deadline };
+    for (const auto end : {End::Stop, End::FenceLoss, End::Deadline})
+    {
+        SCOPED_TRACE(static_cast<int>(end));
+        auto backend = std::make_shared<DrainRaceBackend>();
+        FakeClock clock;
+        CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+        auto op = requests.admit();
+        const Layout layout("queue");
+        const auto key = layout.refCatalogKey();
+        const CatalogEntry row{.ns = RootNamespace{"a"}, .state = NsState::Removing,
+                               .incarnation = UInt128{1}, .removal_started_round = 0};
+        ASSERT_TRUE(std::holds_alternative<Committed>(op.create(key, encodeRefCatalog(RefCatalog{{row}}), Retry::once())));
+        auto cut = CasRefCatalog::read(op, layout);
+        const auto token = cut.etag;
+        CasFoldSeal parent;
+        parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
+        std::latch holding(1);
+        std::latch release(1);
+        std::thread holder([&]
+        {
+            (void)op.hotKeys().submit(key, op, Retry::standard(), [&](const auto &) -> std::optional<String>
+            {
+                holding.count_down();
+                release.wait();
+                return std::nullopt;
+            });
+        });
+        holding.wait();
+        backend->resetCounts();
+        std::atomic<bool> stopped = false;
+        CasRefCatalog::CompletedRemovingProgress progress;
+        std::optional<CasRefCatalog::CompletedRemovingBatchResult> outcome;
+        int code = 0;
+        auto wait = std::async(std::launch::async, [&]
+        {
+            size_t checks = 0;
+            auto waiter = requests.admit([&]
+            {
+                // Sample both conditions in one queue admission check.
+                if (++checks == 2 && !stopped.exchange(true) && end == End::Deadline)
+                    clock.now.fetch_add(kDefaultRequestWindowMs + 1);
+                return !stopped || end != End::FenceLoss;
+            });
+            const auto owner = OwnerScope::background([&]
+            {
+                if (stopped)
+                    throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped catalog waiter");
+            });
+            try
+            {
+                outcome = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(waiter, layout, cut, parent, {}, {}, progress);
+            }
+            catch (const DB::Exception & e)
+            {
+                code = e.code();
+            }
+        });
+        const auto ready = wait.wait_for(std::chrono::seconds(5));
+        release.count_down();
+        holder.join();
+        wait.get();
+        ASSERT_EQ(ready, std::future_status::ready);
+        EXPECT_TRUE(stopped);
+        if (end == End::FenceLoss)
+        {
+            ASSERT_TRUE(outcome);
+            EXPECT_EQ(outcome->outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
+            EXPECT_FALSE(outcome->sent_any);
+        }
+        else
+            EXPECT_FALSE(outcome);
+        EXPECT_EQ(code, end == End::Stop ? DB::ErrorCodes::ABORTED : end == End::Deadline ? DB::ErrorCodes::NETWORK_ERROR : 0);
+        ASSERT_TRUE(cut.etag);
+        ASSERT_TRUE(token);
+        EXPECT_TRUE(identicalToken(*cut.etag, *token));
+        EXPECT_EQ(cut.catalog.entries, (std::vector<CatalogEntry>{row}));
+        EXPECT_TRUE(progress.retired_lives.empty());
+        EXPECT_EQ(backend->getCount(key), 0u);
+        EXPECT_EQ(backend->putOverwriteCount(key), 0u);
+    }
 }
 
 /// The leader queues for the catalog lane behind another writer of this server and is deposed while it
@@ -4058,7 +4274,7 @@ TEST(CASGCFrontierGate, ADeposedLeaderErasesNoCatalogRow)
 /// authorise both erases: the erase count and the surviving-row count below are what catch that,
 /// since an unrefreshed drain sends a second erase and empties the catalog under a lease this leader
 /// no longer owns.
-TEST(CASGCFrontierGate, ALeaderDeposedBetweenTwoErasesStopsAfterTheFirst)
+TEST(CASGCFrontierGate, DepositionAfterTheBatchLeavesBothRowsErased)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
@@ -4070,9 +4286,7 @@ TEST(CASGCFrontierGate, ALeaderDeposedBetweenTwoErasesStopsAfterTheFirst)
         RootNamespace{"00/drain-batch-0@cas@"}, RootNamespace{"00/drain-batch-1@cas@"}};
     const uint64_t catalog_writes_before = backend->putOverwriteCount(layout.refCatalogKey());
 
-    /// The hook runs after every catalog read, and the first read it sees with an erase already behind
-    /// it is the resolution read that closed erase one -- exactly the window between the two erases.
-    /// Nothing before the drain reads or writes the catalog, so no earlier read can trip this.
+    /// Depose the leader during the resolution read of the acknowledged batch.
     bool deposed = false;
     backend->afterReadOf(layout.refCatalogKey(), [&]
     {
@@ -4093,13 +4307,12 @@ TEST(CASGCFrontierGate, ALeaderDeposedBetweenTwoErasesStopsAfterTheFirst)
         << "a leader deposed inside its own drain must not finish the round";
     EXPECT_TRUE(deposed) << "the round must have reached a catalog read after its first erase";
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_writes_before + 1)
-        << "one erase reached the store; the second was refused before it was sent";
+        << "the two rows shared one catalog write";
     size_t still_cataloged = 0;
     for (const RootNamespace & ns : seeded)
         if (CasRefCatalog::lifeIfCataloged(op, layout, ns))
             ++still_cataloged;
-    EXPECT_EQ(still_cataloged, 1u)
-        << "one row was erased before the deposition; the other survives it";
+    EXPECT_EQ(still_cataloged, 0u);
 }
 
 /// A drain that throws after erasing a row still reports that row: the phase record is what an
@@ -4114,7 +4327,12 @@ TEST(CASGCFrontierGate, AnAbortedDrainReportsTheRowsItErased)
     CasOperation op = requests.admit();
     const Layout & layout = store->layout();
     seedCompletedRemovingBatch(op, store, kGc, /*count=*/2);
-    backend->failCatalogCasesAfter(layout.refCatalogKey(), /*allowed=*/1);
+    const auto writes = backend->putOverwriteCount(layout.refCatalogKey());
+    backend->afterReadOf(layout.refCatalogKey(), [&]
+    {
+        if (backend->putOverwriteCount(layout.refCatalogKey()) > writes)
+            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Injected catalog resolution failure");
+    });
 
     std::optional<std::map<String, UInt64>> drain_metrics;
     Gc gc(store, kGc);
@@ -4128,7 +4346,7 @@ TEST(CASGCFrontierGate, AnAbortedDrainReportsTheRowsItErased)
 
     ASSERT_TRUE(drain_metrics.has_value()) << "the drain phase emits its record even when it throws";
     ASSERT_TRUE(drain_metrics->contains(GcKey::removing_rows_erased)) << "the aborted drain reports its erase count";
-    EXPECT_EQ(drain_metrics->at(GcKey::removing_rows_erased), 1u);
+    EXPECT_EQ(drain_metrics->at(GcKey::removing_rows_erased), 2u);
 }
 
 TEST(CASGCFrontierGate, HealthyRebuildUsesTheCatalogLifecycleReconciler)
@@ -4246,6 +4464,8 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
     const Layout & layout = store->layout();
     const UInt128 leader_b = hexToU128("00000000000000000000000000000002");
     const CompletedRemovingFixture fixture = seedCompletedRemoving(op, store, kGc);
+    auto store_b = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "new-leader", .gc_fold_max_defer_rounds = 0});
     backend->clearJournal();
     backend->blockNextCatalogCas(layout.refCatalogKey());
 
@@ -4276,7 +4496,7 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
     std::map<String, UInt64> janitor_metrics_b;
     try
     {
-        Gc gc_b(store, leader_b);
+        Gc gc_b(store_b, leader_b);
         gc_b.setPhaseSink([&](const GcPhaseRecord & rec)
         {
             if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
@@ -4511,11 +4731,72 @@ INSTANTIATE_TEST_SUITE_P(
         return parameter.param == CompetingCatalogOutcome::Absent ? "Absent" : "Replacement";
     });
 
-/// One initial full catalog read selects the first row; each successful erase's mandatory resolution
-/// read becomes the next selection snapshot. Therefore N uncontended deletes cost N+1 reads before
-/// the hot LIST. The round then takes one post-LIST walk-plan cut and, later in the separate
-/// `DeleteRemovedNamespaceObjects` phase, one post-page janitor cut.
-TEST(CASGCFrontierGate, CompletedRemovalDrainUsesNPlusOneCatalogReads)
+TEST(CASGCFrontierGate, CompletedRowsProvedOnlyByAnUnadoptedAttemptStayCataloged)
+{
+    auto backend = std::make_shared<DrainRaceBackend>();
+    auto store = openPoolForTest(backend, 0);
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    const auto & layout = store->layout();
+    seedCompletedRemovingBatch(op, store, kGc, 2, /*proof_attempt=*/99);
+    const auto before = CasRefCatalog::read(op, layout).catalog;
+    backend->resetCounts();
+    Gc gc(store, kGc);
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0u);
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog, before);
+}
+
+TEST(CASGCFrontierGate, ConflictingCatalogWritesBoundTheDrainBeforeListing)
+{
+    auto backend = std::make_shared<DrainRaceBackend>();
+    auto store = openPoolForTest(backend, 0);
+    const auto clock = VirtualRetryClock::installOn(store);
+    auto external_requests = openRequestsForTest(backend);
+    auto external = external_requests.admit();
+    const Layout & layout = store->layout();
+    seedCompletedRemovingBatch(external, store, kGc, 2);
+    const auto key = layout.refCatalogKey();
+    const RootNamespace peer{"z"};
+    const CatalogEntry other{.ns = peer, .state = NsState::Live, .incarnation = UInt128{1000}};
+    CasRefCatalog::casAdmitEntry(external, layout, 1, other);
+    size_t attempts = 0;
+    size_t lose = kCasMaxDecisions;
+    bool racing = false;
+    backend->onBeforeWrite(key, [&]
+    {
+        if (racing || ++attempts > lose)
+            return;
+        racing = true;
+        auto cut = CasRefCatalog::read(external, layout);
+        ASSERT_EQ(cut.catalog.entries.back().ns, peer);
+        ++cut.catalog.entries.back().incarnation;
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            external.replace(key, encodeRefCatalog(cut.catalog), *cut.etag, Retry::once())));
+        racing = false;
+    });
+
+    backend->clearJournal();
+    Gc first(store, kGc);
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { first.runRegularRound(); });
+    ASSERT_EQ(attempts, kCasMaxDecisions);
+    const auto journal = backend->journalSnapshot();
+    EXPECT_EQ(std::count(journal.begin(), journal.end(), "list " + layout.casRefsPrefix()), 0);
+    EXPECT_EQ(CasRefCatalog::read(external, layout).catalog.entries.size(), 3u);
+
+    attempts = 0;
+    lose = kCasMaxDecisions - 1;
+    Gc next(store, kGc);
+    ASSERT_TRUE(runRegularRoundReclaiming(next).acquired_lease);
+    backend->onBeforeWrite(key, {});
+    EXPECT_EQ(attempts, kCasMaxDecisions);
+    const auto remaining = CasRefCatalog::read(external, layout).catalog.entries;
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_EQ(remaining.front().ns, peer);
+    EXPECT_EQ(remaining.front().incarnation, other.incarnation + UInt128{2 * kCasMaxDecisions - 1});
+}
+
+TEST(CASGCFrontierGate, CompletedRemovalBatchReadsTheCatalogThreeTimesBeforeListing)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
@@ -4535,7 +4816,8 @@ TEST(CASGCFrontierGate, CompletedRemovalDrainUsesNPlusOneCatalogReads)
     ASSERT_LT(stream_list, journal.size());
     const String catalog_get = "get " + layout.refCatalogKey();
     EXPECT_EQ(std::count(journal.begin(), journal.begin() + static_cast<ptrdiff_t>(stream_list), catalog_get),
-        deletes + 1);
+        3);
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 1u);
     const size_t walk_plan_cut = findJournalAfter(journal, catalog_get, stream_list);
     ASSERT_LT(walk_plan_cut, journal.size());
     /// Between the hot walk-plan cut and the janitor's own page, the orphan-manifest sweep -- ANOTHER
@@ -4558,8 +4840,8 @@ TEST(CASGCFrontierGate, CompletedRemovalDrainUsesNPlusOneCatalogReads)
            "post-drain catalog reads";
     EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u);
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 1u);
-    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), deletes + 4)
-        << "N+1 drain reads, one post-hot-LIST walk-plan cut, one orphan-manifest-sweep cut (now that "
+    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), 6u)
+        << "Three drain reads, one post-hot-LIST walk-plan cut, one orphan-manifest-sweep cut (now that "
            "the proved-empty gate has opened, unlocking that destructive family too), and one separate "
            "post-janitor-page cut";
 }
@@ -4857,10 +5139,11 @@ CatalogEntry failBirthAfterStep1(const PoolPtr & store, CasOperation & op, const
 {
     CasHotKeys & lane = store->mountRequests().admit().hotKeys();
     bool fired = false;
-    lane.cache_fill_hook_for_test = [&]
+    lane.copy_for_cache_for_test = [&](const String & bytes, const Etag & etag)
     {
         if (!std::exchange(fired, true))
             expireLease(store);
+        return Object{bytes, etag};
     };
     const uint64_t generation = store->fenceGeneration();
     bool threw = false;
@@ -4873,7 +5156,7 @@ CatalogEntry failBirthAfterStep1(const PoolPtr & store, CasOperation & op, const
         threw = true;
         EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR) << e.message();
     }
-    lane.cache_fill_hook_for_test = {};
+    lane.copy_for_cache_for_test = {};
     restoreLease(store);
     EXPECT_TRUE(fired) << "the hook on the step 1 commit did not run";
     EXPECT_TRUE(threw) << "the birth must fail after its step 1";
@@ -5005,14 +5288,15 @@ TEST(CASOwnCreatingCancel, ASiblingParkedInsideCompletionKeepsItsLife)
     CasHotKeys & lane = store->mountRequests().admit().hotKeys();
     std::optional<CatalogEntry> b_step1;
     bool park_armed = false;
-    lane.cache_fill_hook_for_test = [&]
+    lane.copy_for_cache_for_test = [&](const String & bytes, const Etag & etag)
     {
         if (std::exchange(park_armed, true))
-            return;
+            return Object{bytes, etag};
         CasOperation hook_op = requests.admit();
         b_step1 = catalogRow(hook_op, layout, b);
         if (b_step1)
             backend->parkNextWriteOf(layout.refCkptKey(NamespaceLifeId::fromCatalogEntry(b, b_step1->incarnation)));
+        return Object{bytes, etag};
     };
     std::atomic<bool> b_returned = false;
     std::thread sibling([&]
@@ -5037,7 +5321,7 @@ TEST(CASOwnCreatingCancel, ASiblingParkedInsideCompletionKeepsItsLife)
     lane.enter_after_lane_hook_for_test = {};
     backend->releaseKeyWrite();
     sibling.join();
-    lane.cache_fill_hook_for_test = {};
+    lane.copy_for_cache_for_test = {};
     ASSERT_TRUE(b_parked) << "the sibling did not park in its `_ckpt` create";
     ASSERT_TRUE(b_step1);
 
@@ -5910,7 +6194,7 @@ TEST(CASGCFrontierGate, StoppedDrainReconcilerStillResolvesAttemptedErase)
     std::atomic<bool> resolution_read_failed{false};
     backend->afterReadOf(layout.refCatalogKey(), [&]
     {
-        if (++catalog_reads == 2)
+        if (++catalog_reads == 3)
         {
             resolution_read_failed = true;
             throw Poco::TimeoutException("the erase's resolution read is lost");
@@ -5938,7 +6222,7 @@ TEST(CASGCFrontierGate, StoppedDrainReconcilerStillResolvesAttemptedErase)
     backend->afterReadOf(layout.refCatalogKey(), {});
 
     ASSERT_TRUE(resolution_read_failed);
-    EXPECT_EQ(catalog_reads, 3u) << "selection, the failed resolution read and its reissue";
+    EXPECT_EQ(catalog_reads, 4u) << "selection, the lane base, the failed resolution read and its reissue";
     EXPECT_EQ(completed_erases, 1u);
     EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(seed_op, layout, fixture.ns)) << "the erase landed and was observed";
 }
@@ -6010,7 +6294,7 @@ std::vector<String> journalAfter(const std::vector<String> & journal, size_t fro
 /// A scheduled round stopped between two erases of its pre-fold drain: the first erase and its resolution
 /// read complete, nothing follows them, and the round ends `Stopped` without its listing or commit. The
 /// next activation drains the row left.
-TEST(CASGCFrontierGate, StopBetweenErasesSkipsSecondAndFold)
+TEST(CASGCFrontierGate, StopAfterTheBatchSkipsTheFold)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
@@ -6062,7 +6346,7 @@ TEST(CASGCFrontierGate, StopBetweenErasesSkipsSecondAndFold)
     for (const RootNamespace & ns : seeded)
         if (CasRefCatalog::lifeIfCataloged(op, layout, ns))
             ++still_cataloged;
-    EXPECT_EQ(still_cataloged, 1u);
+    EXPECT_EQ(still_cataloged, 0u);
 
     const auto finishes = [&]
     {
@@ -6115,7 +6399,7 @@ TEST(CASGCFrontierGate, StopAfterLostEraseSettlesWithoutResend)
     ASSERT_FALSE(journal.empty());
     EXPECT_EQ(journal.back(), "get " + catalog_key) << "the drain sent more after resolving the lost erase";
     const auto row_count = CasRefCatalog::read(op, layout).catalog.entries.size();
-    EXPECT_EQ(row_count, 1u) << "the settled erase landed; the second row stays";
+    EXPECT_EQ(row_count, 0u) << "the settled batch erased both rows";
 }
 
 /// A drain whose owner stopped during the first of several creator probes probes no other creator. A

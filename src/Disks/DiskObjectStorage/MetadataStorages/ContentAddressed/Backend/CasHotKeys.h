@@ -55,7 +55,7 @@ public:
     /// `base`, nothing (`Declined`), or a refusal by exception. `base` is absent when the key does not
     /// exist; a caller that refuses to bootstrap throws there. A `decide` may be run twice, and a
     /// later run on a fresh read is the decision that counts; it issues no write through this lane;
-    /// its reads go through `op`; it reads `base->bytes` and never `base->etag`.
+    /// the lane owns the write precondition. A Start::Read decision may retain the ETag with its read snapshot.
     using Decide = std::function<std::optional<String>(const std::optional<Object> &)>;
 
     /// One hold on `key`: wait for the turn, obtain a base, run `decide`, one engine write, remember; a
@@ -84,8 +84,8 @@ public:
     /// TEST SEAM: runs under `mutex` after the key's lane was found or created and before the item
     /// is queued; a throw here is the enqueue's allocation failing.
     std::function<void()> enter_after_lane_hook_for_test;
-    /// TEST SEAM: runs inside `remember` before the cache is filled; a throw here is the fill failing.
-    std::function<void()> cache_fill_hook_for_test;
+    /// TEST SEAM: replaces the allocation and copy of the cache-owned object.
+    std::function<Object(const String &, const Etag &)> copy_for_cache_for_test;
 
 private:
     /// One queued submission, on its caller's stack: the caller's own guard is the only thing that
@@ -120,7 +120,7 @@ private:
     void leave(const String & key, Item & item, bool entered_hold, uint64_t entered_ms, CasOperation & op) noexcept;
 
     std::optional<Object> cached(const String & key) const;
-    void remember(const String & key, Object object) noexcept;
+    void remember(const String & key, const String & bytes, const Etag & etag) noexcept;
     void forget(const String & key) noexcept;
 
     mutable std::mutex mutex;                        /// `mutable` for the const test seams

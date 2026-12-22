@@ -39,7 +39,7 @@ struct CatalogLifecycleReconcileResult
 /// Settles catalog rows that are safe to remove: a `Removing` row an already-adopted parent fold seal
 /// proved complete, and a `Creating` row whose creator fence is terminal.
 ///
-/// This component owns eligible-row selection and the catalog `N + 1` drain. Selecting a `Creating` row
+/// This component owns eligible-row selection and the batched catalog drain. Selecting a `Creating` row
 /// reads its creator's mount slot, once per creator and epoch per drain. It neither discovers the parent
 /// seal nor performs a hot ref LIST, ref walk, fold, publication, or physical deletion. Runtime
 /// invalidation is the caller's `before_erase` and `retiredLives`.
@@ -78,7 +78,7 @@ public:
 
     /// `Removing` rows erased: erases the store acknowledged, plus erases whose resolution read found the row
     /// absent after an unacknowledged attempt; each erase counts once.
-    uint64_t completedErases() const { return completed_erases; }
+    uint64_t completedErases() const { return progress.completed_erases; }
 
     /// `Creating` rows whose cancel returned `Cancelled`.
     uint64_t cancelledCreating() const { return cancelled_creating; }
@@ -87,7 +87,7 @@ public:
     /// `Removing` life was announced to `before_erase` first, and an admission that began after that
     /// announcement saw no retirement, so the caller announces these lives again. A `Creating` life is
     /// here only once its cancellation returned `Cancelled`.
-    const std::vector<NamespaceLifeId> & retiredLives() const { return retired_lives; }
+    const std::vector<NamespaceLifeId> & retiredLives() const { return progress.retired_lives; }
 
 private:
     std::optional<CatalogEntry> selectEligible(const CasRefCatalog::Snapshot & catalog);
@@ -112,9 +112,8 @@ private:
     /// Namespaces whose `Creating` row this drain already tried. Each is tried once, so a row that
     /// keeps changing under the attempt cannot hold the drain; it waits for the next round.
     std::set<String> creating_tried;
-    uint64_t completed_erases = 0;
+    CasRefCatalog::CompletedRemovingProgress progress;
     uint64_t cancelled_creating = 0;
-    std::vector<NamespaceLifeId> retired_lives;
 };
 
 }

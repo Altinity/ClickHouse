@@ -8196,12 +8196,8 @@ CatalogLifecycleReconcileResult Gc::drainCompletedRemoving(
         throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", failure);
     }
 
-    /// The drain erases catalog rows, so its operation carries this leader's authority as its
-    /// liveness: `CatalogLifecycleReconciler` and `deleteCompletedRemovingAtSnapshot` decide
-    /// `FencedOut` from `op.admitted()`, and the GC plane's fence is open, so without this the verdict
-    /// would be a constant TRUE and a deposed leader would keep erasing. The refresh below runs at the
-    /// top of every erase attempt, so a leader deposed between two erases of one drain stops before the
-    /// second -- the single reading taken here would otherwise authorise all of them.
+    /// The GC plane's fence is open. Re-read leader authority in each catalog decision, after waiting
+    /// for local writers, and at the final verdict before the round uses the resulting catalog.
     const uint64_t admitted_generation = leased_state.lease.seq;
     refreshAuthority(admitted_generation);
     CasOperation op = store->openRequests().admit([this] { return authority_held; });

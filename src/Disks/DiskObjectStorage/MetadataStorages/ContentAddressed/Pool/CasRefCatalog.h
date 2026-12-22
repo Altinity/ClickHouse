@@ -7,6 +7,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <functional>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace DB::Cas
@@ -139,38 +140,37 @@ public:
         std::optional<NamespaceLifeId> invalidated_life;
         /// The catalog cut this call ends on. After an attempted erase it is the mandatory resolution
         /// read's snapshot, which the GC drain feeds directly into its next deterministic selection.
-        /// On `FencedOut` it is instead the cut the call was GIVEN: an operation whose admission is
-        /// gone cannot issue the resolution read, so the erase's own effect is left unreported. Proof
+        /// On `FencedOut` it is the latest complete cut obtained before the loss of admission. Proof
         /// refusal performs no read at all and leaves this absent.
         std::optional<Snapshot> catalog_snapshot;
 
         bool operator==(CompletedRemovingDeleteOutcome expected) const { return outcome == expected; }
     };
 
-    /// Exact-CAS-deletes `observed` only when it is a complete `Removing` row and the authoritative
-    /// adopted parent carries cleanup evidence, but no hold, in the row keyed by the same opaque life
-    /// id. The whole parent seal is consumed so a caller cannot separate the life id from its proof or
-    /// reduce the proof to a caller-computed boolean. `op`'s admission is checked after every fresh
-    /// catalog read and before every attempted erase. The erase is conditioned on the incarnation of
-    /// `catalog_snapshot`, and the mandatory resolution snapshot is returned in the result so a
-    /// catalog-only drain can select the next row without an intervening read.
-    ///
-    /// `refresh_authority` runs once before every attempt: before the first one's checks, and for each
-    /// later one right after its pause, before the catalog read that attempt is conditioned on, unless
-    /// a background owner stopped during that pause. It is not a verdict -- the verdict stays `op.admitted()` -- but that liveness may be
-    /// a cached flag its holder refreshes from a fact this loop cannot see, and one reading taken
-    /// before the first erase must not authorise the rest. A caller whose liveness needs no refresh
-    /// passes a no-op and says so.
-    ///
-    /// `before_erase`, when set, receives the life once, after admission is confirmed and before the
-    /// first erase is sent. It lets a caller record the retirement while the row still exists: a
-    /// record made after the erase leaves a window in which the life is gone but unrecorded. An
-    /// exception from it propagates and no erase is sent. A caller that records nothing passes an empty
-    /// function and says so.
-    ///
-    /// `erase_acknowledged`, when set, receives the life once the store acknowledged its erase, before
-    /// the resolution read: that read may throw, or the call may end `FencedOut` or `EntryChanged`, and
-    /// a caller counting completed erases must not lose this one.
+    struct CompletedRemovingProgress
+    {
+        std::set<std::pair<String, UInt128>> announced;
+        std::vector<NamespaceLifeId> retired_lives;
+        uint64_t completed_erases = 0;
+    };
+
+    static bool isCompletedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent);
+
+    struct CompletedRemovingBatchResult
+    {
+        CompletedRemovingDeleteOutcome outcome;
+        /// Includes prior attempts of this batch, even if admission was lost waiting for a retry.
+        bool sent_any;
+    };
+
+    /// Recompute the batch on the lane's fresh catalog. Replace the caller's cut with the last
+    /// authoritative observation and retain progress even if the post-write read fails.
+    static CompletedRemovingBatchResult deleteCompletedRemovingBatchAtSnapshot(
+        CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
+        const std::function<void(const Retry &)> & refresh_authority,
+        const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress);
+
+    /// Single-row form with an exact entry precondition and the same resolution and admission rules.
     static CompletedRemovingDeleteResult deleteCompletedRemovingAtSnapshot(
         CasOperation & op, const Layout & layout, Snapshot catalog_snapshot,
         const CatalogEntry & observed, const CasFoldSeal & authoritative_parent,

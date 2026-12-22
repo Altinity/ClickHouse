@@ -9,6 +9,7 @@
 #include <fmt/format.h>
 #include <algorithm>
 #include <exception>
+#include <span>
 #include <variant>
 
 namespace ProfileEvents
@@ -44,11 +45,18 @@ namespace
 
 /// Every non-committed alternative of a catalog write, as the exception its meaning already implies.
 /// `Declined` cannot reach here: `create` never declines, and no `decide` in this file returns
-/// nothing to write.
+/// nothing to write outside the GC drain, which handles that result separately.
 [[noreturn]] void throwCatalogWriteFailure(WriteResult result, const String & what)
 {
     orThrow(std::move(result), what);
     throw Exception(ErrorCodes::LOGICAL_ERROR, "{}: the write was declined, which this call cannot produce", what);
+}
+
+CasRefCatalog::Snapshot decodeCatalogSnapshot(const Object & object)
+{
+    RefCatalog catalog = decodeRefCatalog(object.bytes);
+    CatalogLifeIndex index(catalog);
+    return {.catalog = std::move(catalog), .etag = object.etag, .life_index = std::move(index)};
 }
 
 CasRefCatalog::Snapshot readOptionalForBootstrap(CasOperation & op, const Layout & layout,
@@ -61,9 +69,7 @@ CasRefCatalog::Snapshot readOptionalForBootstrap(CasOperation & op, const Layout
         return CasRefCatalog::Snapshot{
             .catalog = empty, .etag = std::nullopt, .life_index = CatalogLifeIndex(empty)};
     }
-    RefCatalog catalog = decodeRefCatalog(got->bytes);
-    return CasRefCatalog::Snapshot{
-        .catalog = catalog, .etag = got->etag, .life_index = CatalogLifeIndex(catalog)};
+    return decodeCatalogSnapshot(*got);
 }
 
 }
@@ -545,155 +551,237 @@ CasRefCatalog::BeginRemovingOutcome CasRefCatalog::beginRemoving(
     return BeginRemovingOutcome::Transitioned;
 }
 
-CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-    CasOperation & op, const Layout & layout, Snapshot catalog_snapshot,
-    const CatalogEntry & observed, const CasFoldSeal & authoritative_parent,
-    const std::function<void()> & refresh_authority,
-    const std::function<void(const NamespaceLifeId &)> & before_erase,
-    const std::function<void(const NamespaceLifeId &)> & erase_acknowledged)
+bool CasRefCatalog::isCompletedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent)
 {
-    if (observed.state != NsState::Removing || !observed.removal_started_round)
-        return {
-            .outcome = CompletedRemovingDeleteOutcome::ProofRefused,
-            .invalidated_life = std::nullopt,
-            .catalog_snapshot = std::nullopt};
+    if (entry.state != NsState::Removing || !entry.removal_started_round)
+        return false;
+    const auto it = adopted_parent.ref_lives.find(entry.incarnation);
+    return it != adopted_parent.ref_lives.end() && it->second.cleanup_evidence && !it->second.coverage.hold;
+}
 
-    const auto parent_it = authoritative_parent.ref_lives.find(observed.incarnation);
-    if (parent_it == authoritative_parent.ref_lives.end()
-        || !parent_it->second.cleanup_evidence
-        || parent_it->second.coverage.hold)
-        return {
-            .outcome = CompletedRemovingDeleteOutcome::ProofRefused,
-            .invalidated_life = std::nullopt,
-            .catalog_snapshot = std::nullopt};
+namespace
+{
 
-    const NamespaceLifeId old_life
-        = NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation);
-    const auto resolved_result = [&](CompletedRemovingDeleteOutcome outcome)
+using EraseOutcome = CasRefCatalog::CompletedRemovingDeleteOutcome;
+
+/// Both sequences have the catalog's canonical namespace order.
+template <typename Visit>
+void visitRemovingLives(const RefCatalog & catalog, std::span<NamespaceLifeId> lives, Visit visit)
+{
+    auto row = catalog.entries.begin();
+    for (auto & life : lives)
     {
-        const auto current_it = findEntry(catalog_snapshot.catalog, observed.ns);
-        const bool old_life_still_cataloged = current_it != catalog_snapshot.catalog.entries.end()
-            && current_it->incarnation == observed.incarnation;
-        return CompletedRemovingDeleteResult{
-            .outcome = outcome,
-            .invalidated_life = old_life_still_cataloged
-                ? std::nullopt
-                : std::optional<NamespaceLifeId>{old_life},
-            .catalog_snapshot = std::move(catalog_snapshot)};
-    };
+        while (row != catalog.entries.end() && row->ns.string() < life.ns.string())
+            ++row;
+        visit(life, row != catalog.entries.end() && row->ns == life.ns ? &*row : nullptr);
+    }
+}
 
-    const Retry policy = Retry::standard();
-
-    bool retirement_announced = false;
-    uint32_t clean_losses = 0;
-    /// Each request binds its own window, so only the count ends a loop that keeps losing the catalog.
-    for (uint32_t attempt = 0; attempt < kCasMaxDecisions; ++attempt)
+/// Keep the still-cataloged lives until the next observation. A successor retires the old life,
+/// but only an absent name counts as an erase when the write was unacknowledged.
+void resolveRemovingLives(
+    const RefCatalog & catalog, std::vector<NamespaceLifeId> & pending, CasRefCatalog::CompletedRemovingProgress & progress)
+{
+    auto retained = pending.begin();
+    visitRemovingLives(catalog, pending, [&](NamespaceLifeId & life, const CatalogEntry * row)
     {
-        /// So the admission consulted below is not one reading taken before the first attempt. A later
-        /// attempt refreshes right after its pause, below.
-        if (refresh_authority && attempt == 0)
-            refresh_authority();
-
-        catalog_snapshot.life_index.throwIfAmbiguous("CAS completed-removal deletion");
-        /// A caller-supplied cut without an incarnation cannot state a precondition, and an erase that
-        /// fell back to an unconditional write would delete whatever a concurrent writer had put there.
-        if (!catalog_snapshot.etag)
-            throwMandatoryCatalogAbsent(layout.refCatalogKey());
-        const auto observed_it = findEntry(catalog_snapshot.catalog, observed.ns);
-        if (observed_it == catalog_snapshot.catalog.entries.end() || *observed_it != observed)
-            return resolved_result(CompletedRemovingDeleteOutcome::EntryChanged);
-
-        /// Nothing is attempted without admission, and a refusal here has sent nothing.
-        if (!op.admitted())
-            return resolved_result(CompletedRemovingDeleteOutcome::FencedOut);
-
-        if (before_erase && !retirement_announced)
+        if (row && row->incarnation == life.incarnation)
         {
-            before_erase(old_life);
-            retirement_announced = true;
+            if (&*retained != &life)
+                *retained = std::move(life);
+            ++retained;
         }
+        else
+        {
+            progress.completed_erases += !row;
+            progress.retired_lives.push_back(std::move(life));
+        }
+    });
+    pending.erase(retained, pending.end());
+}
 
-        RefCatalog candidate = catalog_snapshot.catalog;
-        candidate.entries.erase(candidate.entries.begin() + (observed_it - catalog_snapshot.catalog.entries.begin()));
-        WriteResult erase = op.replace(layout.refCatalogKey(), encodeRefCatalog(candidate),
-                                       *catalog_snapshot.etag, policy);
-        if (erase_acknowledged && std::holds_alternative<Committed>(erase))
-            erase_acknowledged(old_life);
+CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
+    CasOperation & op, const Layout & layout, CasRefCatalog::Snapshot & cut, const CasFoldSeal & parent,
+    const std::function<void(const Retry &)> & refresh, const std::function<void(const NamespaceLifeId &)> & before_erase,
+    CasRefCatalog::CompletedRemovingProgress & progress, const CatalogEntry * exact = nullptr,
+    const std::function<void(const NamespaceLifeId &)> & acknowledged = {})
+{
+    const String key = layout.refCatalogKey();
+    const Retry policy = Retry::standard();
+    std::vector<NamespaceLifeId> pending;
+    uint32_t clean_losses = 0;
+    bool sent_any = false;
+    for (uint32_t attempt = 1; attempt <= kCasMaxDecisions; ++attempt)
+    {
+        const auto decide = [&](const std::optional<Object> & base) -> std::optional<String>
+        {
+            if (!base)
+                throwMandatoryCatalogAbsent(key);
+            cut = decodeCatalogSnapshot(*base);
+            cut.life_index.throwIfAmbiguous("CAS completed-removal deletion");
+            resolveRemovingLives(cut.catalog, pending, progress);
+            pending.clear();
+            if (!op.admitted())
+                return std::nullopt;
+            if (refresh)
+                refresh(policy);
+            if (!op.admitted())
+                return std::nullopt;
 
-        /// The erase saw its query stop on a failure: no further erase follows it.
-        const auto * conflict = std::get_if<Conflict>(&erase);
-        const bool erase_again = conflict && !conflict->observed_stop;
-        /// Pause before the read: that read is the snapshot the next erase is conditioned on, and a
-        /// write landing during a pause taken after it would refuse that erase every time.
-        /// A clean refusal is paced by the run of consecutive clean ones, which a refusal that settled a transport
-        /// fault ends; that one is paced by the fault schedule. No erase follows the last attempt, so nothing waits for it.
-        /// The next attempt's refresh follows the pause and precedes the read, so no request sits between
-        /// that read and the erase on it. A stopped background owner makes no next attempt, so it skips it.
-        if (erase_again && attempt + 1 < kCasMaxDecisions)
+            RefCatalog survivors;
+            survivors.entries.reserve(cut.catalog.entries.size());
+            for (const auto & row : cut.catalog.entries)
+            {
+                throwIfQueryStopped();
+                if ((!exact || *exact == row) && CasRefCatalog::isCompletedRemoving(row, parent))
+                    pending.push_back(NamespaceLifeId::fromCatalogEntry(row.ns, row.incarnation));
+                else
+                    survivors.entries.push_back(row);
+            }
+            if (pending.empty())
+                return std::nullopt;
+
+            progress.retired_lives.reserve(progress.retired_lives.size() + pending.size());
+            for (const auto & life : pending)
+                if (before_erase && progress.announced.emplace(life.ns.string(), life.incarnation).second)
+                    before_erase(life);
+            return encodeRefCatalog(survivors);
+        };
+
+        WriteResult result = op.hotKeys().submit(key, op, policy, decide, CasHotKeys::Start::Read,
+            attempt == kCasMaxDecisions ? CasHotKeys::OnLoss::End : CasHotKeys::OnLoss::SubmitAgain);
+        sent_any |= attemptsSent(result) != 0;
+        const bool committed = std::holds_alternative<Committed>(result);
+        const size_t first_ack = progress.retired_lives.size();
+        if (committed)
+        {
+            progress.completed_erases += pending.size();
+            for (auto & life : pending)
+                progress.retired_lives.push_back(std::move(life));
+            pending.clear();
+            if (acknowledged)
+                for (size_t i = first_ack; i < progress.retired_lives.size(); ++i)
+                    acknowledged(progress.retired_lives[i]);
+        }
+        const auto * conflict = std::get_if<Conflict>(&result);
+        const auto * gave_up = std::get_if<GaveUp>(&result);
+        // A completed observation remains evidence if the next submission fails or the fence moves.
+        const Observation * observed = conflict ? &conflict->seen : nullptr;
+        if (gave_up && gave_up->sent_any)
+            observed = &gave_up->last_seen;
+        if (observed)
+        {
+            if (const auto * object = std::get_if<Object>(observed))
+            {
+                cut = decodeCatalogSnapshot(*object);
+                cut.life_index.throwIfAmbiguous("CAS completed-removal resolution");
+                resolveRemovingLives(cut.catalog, pending, progress);
+            }
+            else if (std::holds_alternative<ProvenAbsent>(*observed))
+                throwMandatoryCatalogAbsent(key);
+        }
+        if (gave_up && gave_up->why == GaveUp::Why::FenceLost)
+            return {EraseOutcome::FencedOut, sent_any};
+        if (gave_up && !gave_up->sent_any)
+            throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
+        if (!op.admitted())
+            return {EraseOutcome::FencedOut, sent_any};
+        if (std::holds_alternative<Declined>(result))
+            return {EraseOutcome::EntryChanged, sent_any};
+
+        if (conflict && pending.empty())
+            return {EraseOutcome::EntryChanged, sent_any};
+        const bool retry = conflict && !conflict->observed_stop;
+        if (retry && attempt < kCasMaxDecisions && !ownerStopRequested())
         {
             if (conflict->any_ambiguous)
             {
                 clean_losses = 0;
-                op.sleepFor(Retry::backoff(attempt + 1));
+                op.sleepFor(Retry::backoff(attempt));
             }
-            else if (const uint64_t pause_ms = Retry::conflictBackoff(++clean_losses); pause_ms > 0)
-                op.sleepFor(pause_ms);
-            if (refresh_authority && !backgroundStopRequested())
-                refresh_authority();
+            else if (const uint64_t pause = Retry::conflictBackoff(++clean_losses))
+                op.sleepFor(pause);
+            if (!op.admitted())
+                return {EraseOutcome::FencedOut, sent_any};
+            if (!ownerStopRequested())
+                continue; // The next lane base resolves this attempt after the pause.
         }
 
-        /// An operation whose admission is gone cannot issue the resolution read either, so the call
-        /// ends HERE and reports the cut it was given rather than a fresh one. There is nothing further
-        /// this actor may learn, and nothing further it may do.
-        if (!op.admitted())
-            return resolved_result(CompletedRemovingDeleteOutcome::FencedOut);
-
-        /// The response to a conditional erase is not authority for what became durable. Resolve every
-        /// attempted erase through one complete catalog read. This snapshot is also the next
-        /// retry/selection cut, so no second read separates them.
         try
         {
-            /// Owed to the attempted erase: a landed erase must be observed.
             const auto owed = OwnerScope::owed();
-            catalog_snapshot = read(op, layout, policy);
+            cut = CasRefCatalog::read(op, layout, policy);
+            cut.life_index.throwIfAmbiguous("CAS completed-removal resolution");
         }
         catch (...)
         {
-            /// The erase may still land, so a stopped owner's failed read keeps its "outcome unknown" exit. A local
-            /// fault says nothing about the erase and propagates unchanged.
-            const auto * gave_up = std::get_if<GaveUp>(&erase);
             if (gave_up && gave_up->why == GaveUp::Why::Unresolved && gave_up->sent_any && ownerStopRequested()
                 && !isLocalFault(std::current_exception()))
-                throwCatalogWriteFailure(std::move(erase), fmt::format(
-                    "CAS ref catalog erase for namespace '{}'", observed.ns.string()));
+                throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
             throw;
         }
 
-        const auto current_it = findEntry(catalog_snapshot.catalog, observed.ns);
-        const bool old_life_still_cataloged = current_it != catalog_snapshot.catalog.entries.end()
-            && current_it->incarnation == observed.incarnation;
-        if (!old_life_still_cataloged)
-            return resolved_result(current_it == catalog_snapshot.catalog.entries.end()
-                ? CompletedRemovingDeleteOutcome::Deleted
-                : CompletedRemovingDeleteOutcome::EntryChanged);
-
-        /// The row survived the attempt. Only a refused precondition may be tried again against the
-        /// mandatory resolution snapshot above; every other alternative is terminal for this call, and
-        /// a commit the resolution read contradicts is reported rather than believed.
-        if (!erase_again)
+        if (committed)
         {
-            if (std::holds_alternative<Committed>(erase))
-                throwCasWriteRetryLater(fmt::format(
-                    "CAS ref catalog erase for namespace '{}' reported committed, but a complete resolution read "
-                    "still observed incarnation {}",
-                    observed.ns.string(), u128ToHex(observed.incarnation)));
-            throwCatalogWriteFailure(std::move(erase), fmt::format(
-                "CAS ref catalog erase for namespace '{}'", observed.ns.string()));
+            visitRemovingLives(cut.catalog, std::span(progress.retired_lives).subspan(first_ack),
+                [](const NamespaceLifeId & life, const CatalogEntry * row)
+                {
+                    if (row && row->incarnation == life.incarnation)
+                        throwCasWriteRetryLater(fmt::format(
+                            "CAS ref catalog erase reported committed, but a complete resolution read still observed incarnation {} of namespace '{}'",
+                            u128ToHex(life.incarnation), life.ns.string()));
+                });
+            return {EraseOutcome::Deleted, sent_any};
         }
+        resolveRemovingLives(cut.catalog, pending, progress);
+        if (pending.empty())
+            return {EraseOutcome::EntryChanged, sent_any};
+        if (!retry)
+            throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
+        throwIfQueryStopped();
         throwIfBackgroundStopped();
     }
+    throwDidNotConverge("CAS completed-removal catalog erase", kCasMaxDecisions, "attempts");
+}
 
-    throwDidNotConverge(fmt::format("CAS ref catalog erase for namespace '{}'", observed.ns.string()), kCasMaxDecisions, "attempts");
+}
+
+CasRefCatalog::CompletedRemovingBatchResult CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(
+    CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
+    const std::function<void(const Retry &)> & refresh_authority,
+    const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress)
+{
+    if (!catalog.etag)
+        throwMandatoryCatalogAbsent(layout.refCatalogKey());
+    catalog.life_index.throwIfAmbiguous("CAS completed-removal deletion");
+    return eraseCompletedRemoving(op, layout, catalog, adopted_parent, refresh_authority, before_erase, progress);
+}
+
+CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemovingAtSnapshot(
+    CasOperation & op, const Layout & layout, Snapshot catalog, const CatalogEntry & observed,
+    const CasFoldSeal & authoritative_parent, const std::function<void()> & refresh_authority,
+    const std::function<void(const NamespaceLifeId &)> & before_erase,
+    const std::function<void(const NamespaceLifeId &)> & erase_acknowledged)
+{
+    if (!isCompletedRemoving(observed, authoritative_parent))
+        return {EraseOutcome::ProofRefused, std::nullopt, std::nullopt};
+    catalog.life_index.throwIfAmbiguous("CAS completed-removal deletion");
+    if (!catalog.etag)
+        throwMandatoryCatalogAbsent(layout.refCatalogKey());
+    CompletedRemovingProgress progress;
+    auto row = findEntry(catalog.catalog, observed.ns);
+    EraseOutcome outcome = EraseOutcome::EntryChanged;
+    if (row != catalog.catalog.entries.end() && *row == observed)
+        outcome = eraseCompletedRemoving(op, layout, catalog, authoritative_parent,
+            [&](const Retry &) { if (refresh_authority) refresh_authority(); }, before_erase, progress, &observed, erase_acknowledged).outcome;
+    row = findEntry(catalog.catalog, observed.ns);
+    const bool absent = row == catalog.catalog.entries.end();
+    std::optional<NamespaceLifeId> retired;
+    if (absent || row->incarnation != observed.incarnation)
+        retired = NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation);
+    if (outcome != EraseOutcome::FencedOut && retired)
+        outcome = absent && progress.completed_erases ? EraseOutcome::Deleted : EraseOutcome::EntryChanged;
+    return {outcome, std::move(retired), std::move(catalog)};
 }
 
 CasRefCatalog::StalledCreatingCancelOutcome CasRefCatalog::cancelStalledCreating(
