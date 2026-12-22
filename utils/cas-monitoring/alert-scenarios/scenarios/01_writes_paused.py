@@ -10,6 +10,7 @@ EXTRA = {
     "CasMountLeaseTrouble",
     "CasMountsFencedByGC",
     "CasPoolMemberMissing",
+    "CasWritesPausedRepeatedly",
 }
 
 

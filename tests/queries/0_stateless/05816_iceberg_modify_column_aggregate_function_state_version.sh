@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest
-# `MODIFY COLUMN` of an Iceberg table cannot change the state version of an `AggregateFunction` column,
+# `MODIFY COLUMN` of an Iceberg table cannot change the aggregate function or the state version of an `AggregateFunction` column,
 # because the existing data files would be read with the new state layout.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -38,6 +38,12 @@ check
 echo "explicit version 0"
 (${CLIENT} --query "
     ALTER TABLE ${TABLE} MODIFY COLUMN q AggregateFunction(0, quantileDeterministic(0.5), Float64, UInt64)" 2>&1 || true) \
+    | grep -q "BAD_ARGUMENTS" && echo "BAD_ARGUMENTS"
+check
+
+echo "another aggregate function"
+(${CLIENT} --query "
+    ALTER TABLE ${TABLE} MODIFY COLUMN q AggregateFunction(quantileDeterministic(0.9), Float64, UInt64)" 2>&1 || true) \
     | grep -q "BAD_ARGUMENTS" && echo "BAD_ARGUMENTS"
 check
 

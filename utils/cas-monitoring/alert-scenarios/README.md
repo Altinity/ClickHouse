@@ -1,6 +1,6 @@
 # CAS alert scenarios
 
-This manual Docker Compose test checks the [Prometheus rules](../alerts/cas-alerts-prometheus.yml) on a local CAS pool. Each rule has one scenario. The runner injects a fault, observes the target firing, repairs the fault and checks that the target clears. It runs outside CI. The stand has no operator exporter, so the [operator rules](../alerts/cas-alerts-operator.yml) have separate [promtool tests](../alerts/tests).
+This manual Docker Compose test checks the [Prometheus rules](../alerts/cas-alerts-prometheus.yml) on a local CAS pool. Each rule has one scenario, except the rules named in `PROMTOOL_ONLY` in [the runner](harness/run_scenarios.py), which only have promtool tests: `CasWritesPausedRepeatedly`, `CasInsertsRejected` and the seven pool-statistics rules. The runner injects a fault, observes the target firing, repairs the fault and checks that the target clears. It runs outside CI. The stand has no operator exporter, so the [operator rules](../alerts/cas-alerts-operator.yml) have separate [promtool tests](../alerts/tests).
 
 ## Run
 
@@ -23,7 +23,7 @@ Each completed scenario appends one line to `results/<id>.jsonl`. The table show
 
 ## What the runner checks
 
-Three servers share Keeper and a CAS disk backed by RustFS through an HTTP proxy. Prometheus scrapes and evaluates every 5 seconds. The shipped file is mounted read-only and all `for` durations apply. The test disk uses a 20-second `cas_request_window_ms` to bound retries. The GC interval and mount lease keep their defaults.
+Three servers share Keeper and a CAS disk backed by RustFS through an HTTP proxy. Prometheus scrapes every 5 seconds and evaluates the rule groups every 15 seconds (their own `interval`). The shipped file is mounted read-only and all `for` durations apply. Timings of earlier runs were measured before the groups set `interval: 15s`, when evaluation ran every 5 seconds. The test disk uses a 20-second `cas_request_window_ms` to bound retries. The GC interval and mount lease keep their defaults.
 
 Each scenario gets new data volumes and a new Prometheus database. This keeps errors in a 10-minute window from affecting the next test. The runner waits for three scrape targets, three live disks and no firing alerts. A small insert gives GC data to process. The runner waits for one leader and two minutes of scrape history for the `offset` expressions. Only `CasGcNoFirstSuccess` starts before the first round, while the disks are healthy and an election is due.
 
@@ -37,9 +37,9 @@ Times below are observed seconds. The limits are the maximum seconds to fire and
 
 | Rule | Fault and recovery | Fire (s) | Clear (s) | Limits (s) | Allowed companions |
 |---|---|---:|---:|---:|---|
-| [`CasWritesPaused`](scenarios/01_writes_paused.py) | Return 503 on mount renewal for one server, then allow writes. | 52–62 | 10 | 150 / 150 | `CasMountLeaseTrouble`, `CasMountsFencedByGC`, `CasPoolMemberMissing`, `CasRequestGaveUp`, `CasServerRootCasErrors` |
+| [`CasWritesPaused`](scenarios/01_writes_paused.py) | Return 503 on mount renewal for one server, then allow writes. | 52–62 | 10 | 150 / 150 | `CasMountLeaseTrouble`, `CasMountsFencedByGC`, `CasPoolMemberMissing`, `CasRequestGaveUp`, `CasServerRootCasErrors`, `CasWritesPausedRepeatedly` |
 | [`CasServerRootListErrors`](scenarios/02_server_root_list_errors.py) | Return 503 on server-root LIST, then allow it. | 50–56 | 60 | 120 / 120 | `CasGcRoundsFailed` |
-| [`CasServerRootCasErrors`](scenarios/03_server_root_cas_errors.py) | Return 503 on a mount write until two attempts fail, then allow writes. | 7–16 | 120–125 | 90 / 180 | `CasMountLeaseTrouble`, `CasRequestGaveUp`, `CasWritesPaused` |
+| [`CasServerRootCasErrors`](scenarios/03_server_root_cas_errors.py) | Return 503 on a mount write until two attempts fail, then allow writes. | 7–16 | 120–125 | 90 / 180 | `CasMountLeaseTrouble`, `CasRequestGaveUp`, `CasWritesPaused`, `CasWritesPausedRepeatedly` |
 | [`CasOtherGetErrors`](scenarios/04_other_get_errors.py) | Return 503 on ref catalog GET during `SYSTEM CAS FSCK`, then allow reads and scan again. | 5–9 | 57–61 | 100 / 120 | `CasFsckRunFailed`, `CasGcRoundsFailed`, `CasRequestGaveUp` |
 | [`CasConnectFailures`](scenarios/05_connect_failures.py) | Stop the proxy and start it again. | 19–20 | 60 | 90 / 130 | `CasGcRoundsFailed`, `CasMountLeaseTrouble`, `CasOtherGetErrors`, `CasRequestGaveUp`, `CasServerRootCasErrors`, `CasServerRootListErrors`, `CasWritesPaused` |
 | [`CasRequestGaveUp`](scenarios/06_request_gave_up.py) | Block ref-log writes and read-back with 503 during an insert, then allow requests and insert again. | 73–76 | 234–235 | 180 / 390 | `CasGcRoundsFailed`, `CasGcSuccessStale`, `CasRefAppendStuck` |

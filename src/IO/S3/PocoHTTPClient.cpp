@@ -780,7 +780,8 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     poco_response.getReason());
             }
             else if (Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code
-                     || !(Expect404ResponseScope::is404Expected() || declared_answers.missing_key))
+                     || !(Expect404ResponseScope::is404Expected() || declared_answers.missing_key
+                          || declared_answers.missing_key_by_status))
             {
                 /// Error statuses are more important so we show them even if `enable_s3_requests_logging == false`.
                 LOG_ERROR(log, "Response status: {}, {}", status_code, poco_response.getReason());
@@ -870,7 +871,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// Counted after the last statement that can throw: an exception above is counted by the handlers below.
             if (is_error_answer)
             {
-                /// Whether the answer is one the request declared is known only after its error document is parsed.
+                /// `Client::BuildAWSError` decides whether to count the answer.
                 if (isErrorCountedAfterParsing(request))
                 {
                     const auto [event, disk_event] = getMetricEvents(request, S3MetricType::Errors);

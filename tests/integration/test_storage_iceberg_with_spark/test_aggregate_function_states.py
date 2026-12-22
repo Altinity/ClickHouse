@@ -131,7 +131,8 @@ def test_aggregate_states_with_spark(started_cluster_iceberg_with_spark, storage
 
 @pytest.mark.parametrize("storage_type", ["s3"])
 def test_aggregate_states_after_spark_schema_evolution(started_cluster_iceberg_with_spark, storage_type):
-    """Spark evolves annotated fields as the Iceberg spec allows: the table stays readable, and the evolved fields read as their Iceberg types."""
+    """Spark evolves annotated fields as the Iceberg spec allows: the table stays readable, a state made optional keeps its type,
+    and a promoted field reads as its Iceberg type."""
     instance = started_cluster_iceberg_with_spark.instances["node1"]
     spark = started_cluster_iceberg_with_spark.spark_session
     TABLE_NAME = "test_agg_states_spark_evolution_" + storage_type + "_" + get_uuid_str()
@@ -178,6 +179,21 @@ def test_aggregate_states_after_spark_schema_evolution(started_cluster_iceberg_w
 
     assert (
         instance.query(f"SELECT toTypeName(u), toTypeName(m) FROM {TABLE_NAME} LIMIT 1", settings=STATES)
-        == "Nullable(String)\tInt64\n"
+        == "AggregateFunction(uniq, UInt64)\tInt64\n"
     )
     assert instance.query(f"SELECT k, hex(u), m FROM {TABLE_NAME} ORDER BY k", settings=STATES) == expected
+
+    # A NULL that Spark writes into the state made optional reads as an empty state.
+    spark.sql(f"INSERT INTO {TABLE_NAME} VALUES (2, NULL, 0)")
+    default_upload_directory(
+        started_cluster_iceberg_with_spark,
+        storage_type,
+        f"{WAREHOUSE}/{TABLE_NAME}/",
+        f"{WAREHOUSE}/{TABLE_NAME}/",
+    )
+    assert instance.query(
+        f"SELECT k, uniqMerge(u) FROM {TABLE_NAME} GROUP BY k ORDER BY k", settings=STATES
+    ) == instance.query(
+        "SELECT * FROM (SELECT toInt32(number % 2) AS k, uniq(toUInt64(number % 23)) FROM numbers(200) GROUP BY k"
+        " UNION ALL SELECT 2, 0) ORDER BY k"
+    )

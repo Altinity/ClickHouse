@@ -258,6 +258,105 @@ a recovered blip writes an `Ok` `MountLeaseRenew` row and increments neither `CA
 `CASMountRemountsFailed`; a terminal operational loss increments `CASMountLeasesLost` once, then each whole-chain
 attempt writes one `MountRemount` row, and each failed attempt increments `CASMountRemountsFailed`.
 
+### Slow inserts, store latency, retries and reuse {#slow-inserts-latency}
+
+Start from the slowest `INSERT` queries and the CAS counters each one raised. `S3WriteMicroseconds` sums the time of all
+writer threads, so it can exceed `query_duration_ms`.
+
+```sql
+SELECT event_time, query_id, query_duration_ms,
+       ProfileEvents['CASBlobsWritten'] AS blobs_written,
+       ProfileEvents['CASBlobsReused'] AS blobs_reused,
+       ProfileEvents['CASRequestReissue'] AS request_reissues,
+       round(ProfileEvents['S3WriteMicroseconds'] / 1000) AS s3_write_ms
+FROM system.query_log
+WHERE type = 'QueryFinish' AND query_kind = 'Insert' AND event_time > now() - INTERVAL 1 HOUR
+ORDER BY query_duration_ms DESC
+LIMIT 10;
+```
+
+Where one of these queries spent its time, by `system.cas_log` event. A `BlobProbe` row exists only for a blob `HEAD`
+that needed retries or gave up. A `ManifestRead` row exists only for a read
+that failed. See [event types](/operations/system-tables/cas_log#event-types).
+
+```sql
+SELECT event_type, status, count() AS events,
+       round(sum(duration_microseconds) / 1000) AS total_ms,
+       round(max(duration_microseconds) / 1000) AS max_ms,
+       max(attempts) AS max_attempts
+FROM system.cas_log
+WHERE query_id = '<query_id>'
+GROUP BY event_type, status
+ORDER BY total_ms DESC;
+```
+
+Object-store latency as this server sees it: the mean time of an S3 call since the server started. The counters are
+server-wide, not only CAS, and a mean hides a slow tail.
+
+```sql
+SELECT round(sumIf(value, event = 'S3ReadMicroseconds') / nullIf(sumIf(value, event = 'S3ReadRequestsCount'), 0) / 1000, 1) AS mean_read_ms,
+       round(sumIf(value, event = 'S3WriteMicroseconds') / nullIf(sumIf(value, event = 'S3WriteRequestsCount'), 0) / 1000, 1) AS mean_write_ms,
+       round(sumIf(value, event = 'S3HeadObjectMicroseconds') / nullIf(sumIf(value, event = 'S3HeadObject'), 0) / 1000, 1) AS mean_head_ms
+FROM system.events
+WHERE event IN ('S3ReadMicroseconds', 'S3ReadRequestsCount', 'S3WriteMicroseconds', 'S3WriteRequestsCount',
+                'S3HeadObjectMicroseconds', 'S3HeadObject');
+```
+
+The tail of the calls the disk logged, per operation, from `system.blob_storage_log`. The query needs that log
+enabled in the server config; without it the table can be missing and the query fails with `UNKNOWN_TABLE`. A batch delete writes one row per key with the call time divided by the number of keys, so its quantiles
+are not the time of one call:
+
+```sql
+SELECT event_type, count() AS calls,
+       round(quantile(0.5)(elapsed_microseconds) / 1000, 1) AS p50_ms,
+       round(quantile(0.99)(elapsed_microseconds) / 1000, 1) AS p99_ms
+FROM system.blob_storage_log
+WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 1 HOUR
+GROUP BY event_type
+ORDER BY p99_ms DESC;
+```
+
+Retries since server start. `CASRequestReissue` counts a retry by the request engine, also one that then succeeded.
+`CASRequestGaveUp` and `CASBlobPublishGaveUp` count writes that ended without success.
+
+```sql
+SELECT event, value
+FROM system.events
+WHERE event IN ('CASRequestReissue', 'CASRequestGaveUp', 'CASBlobPublishAttemptFailed', 'CASBlobPublishGaveUp')
+ORDER BY event
+SETTINGS system_events_show_zero_values = 1;
+```
+
+Which call fails. `cas_requests_total` counts attempts, so `error` includes attempts that a retry then completed. See
+[reading `cas_requests_total`](/antalya/cas/operations/monitoring#reading-cas-requests-total).
+
+```sql
+SELECT labels['object'] AS object, labels['request'] AS request, labels['outcome'] AS outcome, value
+FROM system.dimensional_metrics
+WHERE metric = 'cas_requests_total' AND labels['outcome'] IN ('error', 'conflict')
+ORDER BY value DESC;
+```
+
+Reuse. `CASBlobsReused` counts each use of a blob body that was already in the store, so a part write uploaded nothing for
+it. A publication whose answer was lost, and whose body the next attempt finds, also counts here. A share near zero on data you write repeatedly is a finding.
+
+```sql
+SELECT sumIf(value, event = 'CASBlobsReused') AS blobs_reused,
+       sumIf(value, event = 'CASBlobsWritten') AS blobs_written,
+       sumIf(value, event = 'CASBlobsReusedBytes') / nullIf(sumIf(value, event IN ('CASBlobsReusedBytes', 'CASBlobsWrittenBytes')), 0) AS reused_byte_share
+FROM system.events
+WHERE event IN ('CASBlobsReused', 'CASBlobsWritten', 'CASBlobsReusedBytes', 'CASBlobsWrittenBytes');
+```
+
+The same split for one query:
+
+```sql
+SELECT event_type, count() AS blobs, sum(payload_bytes) AS payload_bytes
+FROM system.cas_log
+WHERE query_id = '<query_id>' AND event_type IN ('BlobWrite', 'BlobReuse')
+GROUP BY event_type;
+```
+
 ## SQL commands for live diagnosis {#sql-commands}
 
 ### `SYSTEM CAS FSCK` {#sql-fsck}
