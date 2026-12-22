@@ -18,6 +18,9 @@
 ### Documentation entry for user-facing changes
 ...
 
+### AI usage (models used for development, testing, and review; review verdict):
+...
+
 ### CI/CD Options
 #### Exclude tests:
 - [ ] <!---ci_exclude_fast--> Fast test
