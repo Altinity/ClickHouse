@@ -108,81 +108,36 @@ be deleted: `GC` would find a live precommit without a body and hold its fold ba
 
 ### The orphan-manifest sweep {#orphan-sweep}
 
-The [sweep interval](/antalya/cas/configuration#orphan-manifest-sweep-schedule) controls when an
-ordinary fold may plan a page. Each manifest on that page must have a build prefix below the
-watermark in its writer's mount lease to be considered for deletion. A missing lease retains the
-manifest regardless of its age. For a namespace in the catalog, the sweep also checks ownership
-and fold coverage. It rereads the catalog before fetching candidate bodies, as described below.
-The fold derives the blob-source retirements from each validated body. The `DeleteOrphanManifests`
-phase of the round ([orphan sweep](/antalya/cas/architecture/garbage-collection#delete-orphan-manifests))
-deletes that body after the round commits the retirements.
+The sweep deletes manifest bodies that no ref log record names. An ordinary fold plans one `LIST` page at a
+time, on the [sweep schedule](/antalya/cas/configuration#orphan-manifest-sweep-schedule). Every doubt keeps the
+manifest: a body kept too long costs storage, a body deleted too early is data loss.
 
-The page reads an initial catalog cut `K0`. The mount floor applies to every candidate, including
-manifests whose namespace is absent from `K0`: a writer can stage a manifest before its first
-`precommitAdd` creates the catalog row. An active build, or a build above a lagging published floor,
-must therefore be retained even when no row exists.
+A manifest is deleted only when all of these hold:
 
-Ownership recovery and fold coverage use the row from `K0`. After collecting tentative candidates,
-the page reads one more catalog cut, `K1`, after all floor observations and before any candidate body
-is hinted or read. A candidate passes only if its namespace row is absent in both cuts or the full
-`CatalogEntry` is equal in both. A row that appears, disappears, changes incarnation, or changes
-lifecycle state retains that candidate. A change to another namespace does not block it. Recovery
-never switches to a newer row during this page.
+1. **Its build is over.** The mount lease of its writer has a later `writer_epoch`, or the same epoch and a
+   `min_active_build_sequence` above the build sequence. No lease means keep, whatever the age. The rule also
+   covers a namespace without a catalog row: a writer can stage a manifest before its first `precommitAdd`
+   creates the row.
+2. **No ref owns it.** For a namespace in the catalog the sweep replays the ref log as writer recovery does. It
+   keeps committed manifests and live precommits. If the replay fails or stops early, or the row is
+   `Creating`, every manifest of that namespace stays: an empty owner set never replaces a failed one.
+3. **Its edges are folded.** For the same namespaces, the sealed fold cursor is in a later epoch than the build,
+   and no record above the cursor removes this manifest. That record still needs the body for its minus-one edges.
+4. **The catalog row did not change.** The page reads the catalog at its start and again after the lease reads,
+   before any candidate body. The namespace must be absent in both reads, or have an equal row in both. Without
+   the second read, a writer that created the namespace, committed a ref and raised its floor in between would
+   lose a live manifest. A change of another namespace does not matter. If the second read fails, the planning
+   fails before any body is read.
+5. **The body decodes and names its own key.** A body that does not decode stays. The sweep logs its key, counts
+   it in [`manifests_undecodable`](/operations/system-tables/cas_gc_log#phase-metrics) and goes on; `cas-fsck`
+   shows it as unreachable. A body with another ref or namespace fails the round with `CORRUPTED_DATA`.
 
-The second cut costs one extra catalog `GET` per page with tentative candidates; pages with none,
-including list-only pages, do not read it. The floor is read once per namespace per page. Candidates
-retained by `K1` increment `skipped` without refilling the nomination budget or rolling back the
-decision cursor. A read or decode error, or an ambiguous life index in `K1`, fails planning before
-body reads and before the new cursor can be adopted.
-
-```mermaid
-flowchart TD
-    A["LIST one page of cas/manifests/<br/>read initial catalog K0"] --> B{"build-prefix eligible?<br/>mount floor, including rowless namespaces"}
-    B -->|"epoch less than lease epoch"| ELIG["eligible, old-epoch debris"]
-    B -->|"same epoch, min_active_build_sequence clears build_seq"| ELIG
-    B -->|"no lease, or epoch ahead, or build may be live"| SKIP["skip"]
-    ELIG --> ROW{"namespace row in K0?"}
-    ROW -->|yes| C["protection view from K0:<br/>committed manifests, live precommits,<br/>and unfolded removal targets"]
-    ROW -->|no| T["tentative candidate"]
-    C -->|"key protected"| SKIP2["skip"]
-    C -->|"not protected"| P{"deletion premise:<br/>fold coverage permits deletion?"}
-    P -->|no| SKIP2
-    P -->|yes| T
-    T --> K["read and validate one post-floor<br/>catalog K1 for all tentative candidates"]
-    K --> Q{"namespace row equal in K0 and K1<br/>or absent in both?"}
-    Q -->|no| SKIP2
-    Q -->|yes| GET["freeze candidate with exact GET"]
-    GET --> D{"open and decode<br/>frozen body"}
-    D -->|"cannot open or decode"| U["retain, skipped++ and undecodable++<br/>log exact key, advance decision cursor<br/>continue to later candidates"]
-    D -->|decoded| I{"body ref and namespace<br/>match key?"}
-    I -->|no| BAD["CORRUPTED_DATA<br/>fail-closed round error"]
-    I -->|yes| R["derive exact blob-source<br/>retirement records"]
-    R --> F["round CAS adopts retirements<br/>and advanced cursor"]
-    F --> X["DeleteOrphanManifests phase: HEAD, compare with the frozen token,<br/>delete conditional on the HEAD token"]
-    X -->|removed| E["emit ManifestDelete audit event"]
-    X -->|absent| NF["spared"]
-    X -->|"token ABA"| ABA["retain replacement<br/>CORRUPTED_DATA round error"]
-```
-
-The protection view is built from the **same complete replay** that writer recovery uses, and a
-namespace whose view fails to build is added to an errored set with **all** of its deletions
-skipped — an empty owner set is never substituted for a failed one. A body that cannot be opened
-or decoded is likewise retained: it increments both `skipped` and `undecodable`, advances the page
-decision cursor, logs the exact key, and does not prevent later candidates from being examined. It
-is not repaired or deleted, and remains visible to `cas-fsck` as an unreachable object. A decoded
-body whose ref or namespace does not match its key instead fails the round with `CORRUPTED_DATA`.
-
-For every legal nomination, the sweep derives exact source-retirement records for the body's blob
-entries. The fold places those retirements in the new generation, and the round `CAS` adopts both
-that generation and the advanced sweep cursor before any manifest body is deleted. This is the
-same adopt-before-delete safety ordering as owner removal; here the retirements come directly from
-the frozen body rather than from a ref log minus-one. The `DeleteOrphanManifests` phase then removes
-each body with a version-checked `remove`. Each outcome emits a `ManifestDelete` row: `Ok` for a removal, `Skipped` with
-`ObjectAbsent` when the `HEAD` finds no body, `Ok` with `ObjectAbsent` when the body is gone at removal, and
-`Failed` when the token changed; the last also fails the round with `CORRUPTED_DATA`.
-
-The `manifests_undecodable` key of the `DeleteOrphanManifests` row in
-[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#phase-metrics) counts the retained undecodable bodies.
+**Adopt, then delete.** The sweep derives one retirement record per blob entry of the body. The fold puts them in
+the new generation, and the round `CAS` adopts that generation together with the advanced sweep cursor. Only then
+does [`DeleteOrphanManifests`](/antalya/cas/architecture/garbage-collection#delete-orphan-manifests) delete the
+body, conditional on its token. A changed token keeps the body and fails the round with `CORRUPTED_DATA`, because
+a manifest is never rewritten. The outcomes are the `ManifestDelete` rows of
+[`system.cas_log`](/operations/system-tables/cas_log#reasons).
 
 ## Source edges: how a manifest makes blobs live {#source-edges}
 

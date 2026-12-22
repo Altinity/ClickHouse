@@ -23,7 +23,8 @@ What `CAS` removes compared with zero-copy replication:
 
 ## The architecture pages {#subsystem-pages}
 
-Start with storage layout, then blob protocol, then part lifecycle.
+Start with storage layout, then blob protocol, then part lifecycle. The source layout is in `README.md` of
+`src/Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/`.
 
 | Page | What it explains |
 |---|---|

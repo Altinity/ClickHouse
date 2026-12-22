@@ -79,10 +79,7 @@ Local staging covers `.bin`, `.mrk`, `.mrk2`, `.mrk3`, `.cmrk`, `.cmrk2` and `.c
 and `data.packed.tmp`. They go to `.tmp` files in `cas_scratch_path`. The writer hashes each file as
 it writes it. A successful commit or the destruction of the transaction removes the files. Startup
 creates the directory and keeps existing files, so an abrupt stop can leave `.tmp` files behind. S3
-staging writes `<pool-prefix>/staging/<server_root_id>/<writer_epoch>/<leaf>`. A writable disk
-configured for S3 staging fails at startup with `NOT_IMPLEMENTED` and
-`cas_staging_backend=s3 requires native-only same-store copy` when the storage does not advertise
-native-only copy.
+staging writes `<pool-prefix>/staging/<server_root_id>/<writer_epoch>/<leaf>`.
 
 Writers for files eligible for inline placement share a 16 MiB memory budget across all parts
 in one disk transaction. The budget counts the capacity of payload buffers, including those
@@ -98,31 +95,24 @@ name. The rename changes only the name in the transaction's overlay. Ordinary
 `INSERT` and non-replicated merges commit the part under its temporary name
 first, then [rename the committed ref](/antalya/cas/architecture/replication#detach-attach-drop).
 
-When rebuilding a text index, a separate transaction can publish temporary
-segments under the same part name. Both `moveDirectory` and `publishStaging`
-may discard this base only if the manifest is nonempty, every path starts with
-`text_index_tmp/`, and the staged part has both a finalized write and a
-top-level file. A captured base must still match. This preserves other nested
-files, including projections, even if the transaction adds a top-level file
-after the rename.
+A rebuild of a text index can publish temporary segments under the same part name from a separate transaction. Only
+a part with a finalized write and a top-level file may replace such a base, and only when the base holds nothing
+but `text_index_tmp/` files (`decideBaseAction`). Any other base is kept or fails the operation as a conflict, so
+projections survive.
 
-When keeping a base, `moveDirectory` moves its ref immediately. Readers see
-the original files under the new name until `commit` publishes the edits.
-If the destination already has writes or removals staged against its own
-base, the rename fails with `CAS_OWNERSHIP_CONFLICT` before moving the ref.
-Otherwise a removal intended for the old destination could delete a file
-at the same path in the source.
+When a base stays, `moveDirectory` moves its ref at once, and readers see the original files under the new name
+until `commit` publishes the edits. If the destination already has edits staged against its own base, the rename
+fails with `CAS_OWNERSHIP_CONFLICT` before the ref moves. Otherwise a removal meant for the old destination could
+delete a file of the source.
 
-File collisions are checked before transferring any staged entries. Once
-the transfer starts, an exception leaves the entire disk transaction unable
-to commit. Retry with a new transaction after checking the current refs.
-Discarding the transaction does not undo a ref change that already took effect.
+File collisions are checked before any staged entry moves. An exception after that point leaves the whole disk
+transaction unable to commit. Check the current refs, then retry with a new transaction: discarding the old one
+does not undo a ref change that already took effect.
 
 **Step 1 — `stageManifest`.** At commit, CAS chooses which files to store inline using the
 [manifest limits](/antalya/cas/architecture/manifests-and-refs#part-manifests) of 1 MiB per file
-and 16 MiB per manifest. These limits apply independently of the writer memory budget. For example,
-if `checksums.txt` spilled because other writers held the available memory, CAS can read it back
-from local scratch, verify its hash, and store it inline. Building and encoding the manifest can
+and 16 MiB per manifest. These limits apply independently of the writer memory budget. A small file that spilled
+to local scratch can still be read back, verified by its hash and stored inline. Building and encoding the manifest can
 use additional memory.
 
 `stageManifest` checks the limits before writing the manifest and assigns it the
@@ -224,41 +214,29 @@ reachability root, and `UNFREEZE` releases its refs.
 
 ## Commit outcomes {#commit-outcomes}
 
-A failed commit names its outcome in the message. The code, usually `NETWORK_ERROR` (210), does not
-tell the outcomes apart; the phrase does. What each phrase means for the rows and whether to retry or
-reconcile is on [failed insert](/antalya/cas/operations/health#failed-insert); a message with none of
-the known phrases may have committed. The table below says which step of the commit produces each
-phrase, in commit order.
-
-| Step | Code | Phrases |
-|---|---|---|
-| Admission of the disk operation | `ContentAddressedMetadataStorage::checkOpAdmitted` | `mount lease not held` |
-| Blob upload | `PartWriteTxn::ensureBlobPresent` | `remained ambiguous after` |
-| Manifest upload | `PartWriteTxn::stageManifest` | `is UNCERTAIN`, `was not sent`, `was refused: this server no longer holds the mount`, `nothing was named` |
-| Admission of the ref log append | `CasRefLedger::throwNotAdmitted`, `appendRefOpsOnRuntime`, `flushRefBatch` | `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS store is shutting down`, `CAS mount lost / lease expired`, `superseded by a self-remount` |
-| Opening the writer epoch for the append | `CasRefLedger::ensureEpochOpenForAppend` | `CAS mount lost / lease expired`, `superseded by a self-remount`, `nothing was appended`, `CLOSED by a successor's tombstone` |
-| A lane blocked by an earlier unresolved transaction | `CasRefLedger::resolveWedgeOnce` | `this write was not attempted`, after the earlier transaction's own phrase |
-| The ref log write, precommit then commit | `CasRefLedger::commitRefChunk` | `nothing is durable`, `outcome is unknown`, `is durable but was not acknowledged`, `nothing was appended`, `CLOSED by a successor's tombstone`; at the precommit step also `the part is never published` |
-| A batched flush | `CasRefLedger::flushRefBatch` | `this item was not attempted` |
-
-A blocked write was never attempted; its message carries the earlier transaction's phrase, and that
-phrase decides. An `INSERT` that writes several parts commits one part at a time. Earlier parts stay
+A failed commit names its outcome in the message. The code, usually `NETWORK_ERROR` (210), does not tell the
+outcomes apart. What each phrase means for the rows, and whether to retry, is on
+[failed insert](/antalya/cas/operations/health#failed-insert). A message with none of the known phrases may have
 committed.
 
-After `is durable but was not acknowledged` or `outcome is unknown` the part is rolled back in memory.
-An ordinary `INSERT` promotes the part under a temporary name, then renames it. Startup skips temporary
-names, so a ref that exists only under the temporary name is not loaded. If the final rename landed
-and the ref survives until a restart, the engine decides what the part becomes:
+- **A `promote` with an unknown outcome throws.** It may have committed. A second publication, such as the byte
+  fetch after a relink, could publish the part twice (`PartWriteTxn::commitState`).
+- **A blocked write was never attempted.** Its message carries the phrase of the earlier unresolved transaction, and
+  that phrase decides.
+- **Several parts commit one at a time.** Earlier parts stay committed.
 
-- `MergeTree` loads it as active, unless a merge covered its block range before the restart. Then the part loads as outdated and is removed: its rows are gone.
-- `ReplicatedMergeTree` renames the part before the Keeper transaction, so the part has no Keeper
-  entry. Startup finds an unexpected part and detaches it as `ignored_<part>`. The block id never
-  reached Keeper, so a retry is not deduplicated against it.
+After `is durable but was not acknowledged` or `outcome is unknown` the part is rolled back in memory. An ordinary
+`INSERT` promotes the part under a temporary name, then renames it. Startup does not load a ref that exists only
+under the temporary name. If the rename landed and the ref survives until a restart, the engine decides:
 
-`MergeTree` with `non_replicated_deduplication_window` above `0` records the block id in the
-deduplication log after the temporary part is committed and before it is renamed. The id stays in the
-log when the rename or a later step fails. While it stays, a retry of the same block is skipped as a
-duplicate. A query that the client abandons shows code 236 (`ABORTED`) in `system.query_log`, not 210.
+- `MergeTree` loads it as active. If a merge covered its block range before the restart, the part loads as outdated
+  and is removed: its rows are gone.
+- `ReplicatedMergeTree` renames the part before the Keeper transaction, so the part has no Keeper entry. Startup
+  detaches it as `ignored_<part>`. The block id never reached Keeper, so a retry is not deduplicated against it.
+
+`MergeTree` with `non_replicated_deduplication_window` above `0` records the block id after the temporary part is
+committed and before the rename. The id stays when the rename or a later step fails, so a retry of the same block is
+skipped as a duplicate. A query that the client abandons shows code 236 (`ABORTED`) in `system.query_log`, not 210.
 
 ## Cancellation {#cancellation}
 
@@ -281,14 +259,8 @@ published to the code that builds each body's throttler.
 
 A stop does not mean that no further request is sent. The S3 client reports the stop in place of any
 failed answer, including a `404`, so a stopped query can fail with the stop's error when the store
-answered with an error. A metadata write that loses a race after the stop fails with `ABORTED` (236)
-and a message that says "conflict". A stop after a metadata write of unknown outcome gives the
-retry-later `NETWORK_ERROR` (210) that says the write is unresolved.
-
-A cut blob upload can still reach the store. Cleanup is best effort and `GC` reclaims the rest. The
-server aborts the incomplete multipart upload; if the abort fails, the bucket's lifecycle rule
-removes it. A killed `INSERT` leaves committed parts in place and the outcome of the part in flight
-unknown.
+answered with an error. Which codes a client sees, and what a stop can leave behind:
+[stopping `CAS` work](/antalya/cas/operations/troubleshooting#stopping-cas-work).
 
 ## Backup pinning {#backup-pinning}
 

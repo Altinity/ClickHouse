@@ -42,7 +42,7 @@ Designs that CAS rejects, and the decisions it keeps, each with its reason. Thes
 | The CAS metadata objects listed in [storage layout](/antalya/cas/architecture/storage-layout) use one self-describing text envelope | Objects are readable with ordinary tools, and one decoder checks the compatibility generation |
 | A mount lease handover is boundary-exclusive | It closes the window in which two epochs overlap, without a timeout |
 | A successful `INSERT` requires all durability guards to finish | Without the guards an acknowledged `INSERT` can be lost |
-| Recovery follows the authoritative ref chain. A listing alone cannot establish durability | A `LIST` can omit keys that are durable. The model check `sab_scanistruth` on the [correctness page](/antalya/cas/architecture/correctness) reproduces it |
+| Recovery follows the authoritative ref chain. A listing alone cannot establish durability | A `LIST` can omit keys that are durable. A model check on the [correctness page](/antalya/cas/architecture/correctness#model-invariant-counterexample) reproduces it |
 | Blob creation is unconditional after a mandatory `HEAD` and an intent read | Conditional creation couples publication to provider responses, see the table above |
 
 ## The pattern underneath {#the-pattern}

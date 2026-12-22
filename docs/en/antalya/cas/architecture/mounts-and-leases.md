@@ -120,14 +120,9 @@ Each of the two writes emits a `MountClaim` row that names the rejoined `server_
 retired and new uuids and lives. A process of the old life that still runs stops in `IdentityLost` at its
 next remount.
 
-| Refusal, message contains | Code | Cause |
-|---|---|---|
-| `has no server uuid, so it does not rejoin it` | `CORRUPTED_DATA` | the process has no server uuid |
-| `is retired but its epoch object is missing`, `... its mount object is missing` | `CORRUPTED_DATA` | the id was retired without these objects, or the object was deleted by hand |
-| `the decommission is not finished` | `CORRUPTED_DATA` | the tombstone is not verified. `system.cas_pool_members` shows the id `Retired` with `is_retirement_verified = 0` once its slot is terminal |
-| `is retired and its mount slot is held` | `ABORTED` | a removal run holds the slot, or the lease of a killed run or an interrupted restart has not lapsed and been fenced by GC |
-| `is retired but data of its previous life remains` | `ABORTED` | the message names the first part left: catalog rows (the first five namespaces and their state), `cas/manifests/<server_root_id>/`, or an object under `roots/<server_root_id>/` |
-| `kept changing during 4 rejoin attempts` | `ABORTED` | the owner or the slot changed under every rejoin attempt of this start |
+A refusal names its cause. `CORRUPTED_DATA` needs an operator. `ABORTED` can pass on a later start: a removal run
+or a lease that GC has not fenced still holds the slot, data of the previous life remains, or the owner or the slot
+changed under all 4 rejoin attempts of this start.
 
 Catalog rows and manifests of the old life are removed by GC over several rounds. An object under `roots/`
 is not reclaimed by GC. What the operator does for each refusal is in
@@ -240,7 +235,7 @@ the renewer and trips the mount fence. A running server then remounts with a
 fresh epoch, unless it is stopping or forgets the disk. The verdicts are
 `terminalVerdict` in `Pool/CasServerRoot.cpp`. A `Failed` row with an empty `reason` is a conflict whose slot body
 does not decode, or a terminal path that assigned no class; its `error` says which. What each row means, and the log lines beside them:
-[lease renewals and remounts](/antalya/cas/operations/debugging#trace-renewal-remount).
+[renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow).
 
 A lease loss counts `CASMountLeasesLost` once: only the transition out of `Live` counts it
 (`CasMountRuntime::noteLeaseLost`). Each whole-chain remount attempt then writes one `MountRemount` row,
@@ -250,20 +245,17 @@ retried from the start: no per-step progress is kept.
 
 ### How others decide a holder is dead {#observation}
 
-GC's view of a dead server is symmetric and immune to clock skew. A slot becomes fence-eligible only after
-the leader observes the *same* renewal token unchanged, on its own `CLOCK_BOOTTIME`, for
-`L + floor(L/20) + period` (`mountObservationThresholdMs`):
+No clock of another server is trusted. A slot becomes fence-eligible only after the leader sees the *same*
+renewal token unchanged, on its own `CLOCK_BOOTTIME`, for the whole threshold (`mountObservationThresholdMs`).
+A restarting server waits out its predecessor in the same way.
 
-- `L` is the longer of the observer's own `cas_mount_lease_ttl_ms` and the lease the body declares
-  (`expires_at_ms − started_at_ms`). A body without stamps, or with a non-positive interval (a farewell),
-  declares nothing.
-- `floor(L/20)` allows a 5 % clock-rate difference.
-- `period` is the observer's own step: `cas_mount_renew_period_ms` for GC, and
-  `max(1, floor(cas_mount_renew_period_ms / 2))` for a restarting server that waits out its predecessor.
+- The threshold starts from the longer of two leases: the observer's own, and the one the body declares
+  (`expires_at_ms − started_at_ms`). A body without stamps, and a farewell, declare nothing.
+- It adds a twentieth of that lease, for a 5 % difference in clock rate, and one step of the observer.
+- The two stamps of a body are compared only with each other. `expires_at_ms` alone is a diagnostic for
+  `system.cas_pool_members`.
 
-The two stamps of a body are compared only with each other, never with the observer's clock.
-`expires_at_ms` alone is a writer-stamped diagnostic used by `system.cas_pool_members`. Local fencing uses
-the confirmed request's pre-I/O `BOOTTIME` anchor plus the lease; wall-clock `now` is for audit only.
+Formulas and waits: [lease cutoffs](/antalya/cas/configuration#lease-cutoffs).
 
 GC checks the slots only in `CheckMountLeases`, at the start of a round. A fence therefore lands at a round
 start after the threshold, with no fixed upper bound. The observation map lives in the leader's memory: a new
@@ -271,19 +263,12 @@ leader starts it empty, which delays a fence by one round and never fences early
 
 `cas_mount_lease_ttl_ms` is local to each server. Mixed values on one pool are safe, and so is changing the
 value one server at a time in any order. A longer lease on one server delays recovery after that server's
-crash. The GC leader logs one `WARNING` per slot whose declared lease differs from its own. A value above
-600000 ms (10 minutes) is clamped to 600000 with a warning at startup, so no holder declares a longer lease.
+crash. The GC leader logs one `WARNING` per slot whose declared lease differs from its own. The maximum lease is
+600000 ms, so no holder declares a longer one.
 
-The derived quantities are in [lease timing](/antalya/cas/configuration#mount-lease-costs): envelope,
-write reserve, the three open rules, and every cutoff and wait with the defaults. At mount, the
-`CAS request budget in effect` log line carries the figures this server uses (`Backend/CasRequestBudget.cpp`):
-
-| Field | Value |
-|---|---|
-| `envelope_ms` | `cas_attempt_timeout_ms + 2 × connect cap`; the cap is `cas_attempt_timeout_ms` when the disk's `connect_timeout_ms` is `0`, else `min(connect_timeout_ms, cas_attempt_timeout_ms)` |
-| `write_reserve_ms` | `2 × envelope + cas_lease_safety_margin_ms` |
-| `renewal_slack_ms` | `TTL − period − write_reserve_ms`, the scheduling-lateness budget before the first renewal attempt of a period; only when background renewal is on |
-| `request_window_ms` | `cas_request_window_ms` |
+The envelope, the write reserve and the rules a disk must meet to open are in
+[lease quantities](/antalya/cas/configuration#lease-quantities). At mount, the log line
+`CAS request budget in effect` prints the figures this server uses (`Backend/CasRequestBudget.cpp`).
 
 ### Reclaim without observation {#unsafe-remount}
 
@@ -344,44 +329,34 @@ build.
 
 ## Mount claim outcomes {#claim-outcomes}
 
-`claimMount` returns a `MountClaimResult::Kind` together with a `MountPriorState`. The prior state names the
-certificate of death, if any, that justified a reclaim. There is no single named enum for the durable slot.
+`claimMount` decides who may take the slot. Every case is in its comment in `Pool/CasServerRoot.h`. An older
+`writer_epoch` of the same `server_uuid` is reclaimed only on a certificate of death, or when the operator
+authorized it (`MountPriorState`):
 
-| `Kind` | Meaning |
+| `MountPriorState` | Certificate |
 |---|---|
-| `Claimed` | fresh claim (absent slot), or a certified reclaim of an older `writer_epoch` |
-| `LiveDoubleStart` | same `server_uuid` with an older `writer_epoch` and no certificate of death yet: a live twin, wait it out. Or the same `(uuid, epoch)` in a slot that is not fenced, clean-stopped included: refused at once |
-| `ForeignOwner` | different `server_uuid`: refused. Exception: a terminal body below the claimer's epoch when a fresh owner read shows the claimer's uuid and life (a server start or self-remount after a rejoin) |
-| `FencedSelf` | same `(uuid, epoch)`, but `gc_fenced`: terminal for *this* epoch; the caller mints a fresh one |
-
-A claim never installs a `writer_epoch` at or below the one in the slot. When the slot holds a newer
-`writer_epoch` of the same `server_uuid`, the claim fails with `ABORTED` and writes nothing: another start or
-a member removal of this id allocated after this one.
-
-| `MountPriorState` | Certificate that justified the reclaim |
-|---|---|
-| `None` | no reclaim needed (fresh claim) |
 | `Clean` | the predecessor's own farewell (`min_active_build_sequence == UINT64_MAX`) |
 | `Fenced` | the GC leader's fence (`gc_fenced`), itself gated by the observation threshold |
-| `UncleanObserved` | this claimer's own token-stability observation held for the full threshold |
-| `UncleanUnsafe` | the operator's `cas_unsafe_remount_no_delay` authorization carried the slot's exact token. Not a certificate of death |
+| `UncleanObserved` | this claimer saw the token stable for the full threshold |
+| `UncleanUnsafe` | none: the operator set `cas_unsafe_remount_no_delay`, and the slot still had the exact token |
 
-`Fenced`, `UncleanObserved` and `UncleanUnsafe` are the reclaims without proof of a clean end. After one, the
-server logs that it follows a predecessor whose death was not proven clean. It opens without a grace period:
-recovery's tombstone fences a late conditional `PUT` of the predecessor whenever it arrives.
+- **No certificate yet:** `LiveDoubleStart`. The claimer waits and observes.
+- **Same `(server_uuid, writer_epoch)`:** never refreshed. A fenced slot (`FencedSelf`) makes the claimer allocate a
+  new epoch. Any other slot is refused at once.
+- **Another `server_uuid`:** `ForeignOwner`, refused. The one exception is a terminal body below the claimer's epoch
+  when a fresh owner read shows the claimer's uuid and life, which is the state after a [rejoin](#rejoin).
+- **A newer `writer_epoch` in the slot:** the claim fails with `ABORTED` and writes nothing. Another start or a
+  member removal of this id allocated after this one. A claim never installs an epoch at or below the one in the slot.
+
+After every reclaim except `Clean` the server logs that the death of the predecessor was not proven clean. It opens
+without a grace period: recovery's tombstone fences a late conditional `PUT` of the predecessor whenever it arrives.
 
 ## The last unclean epoch {#last-unclean-epoch}
 
 The mount lease body carries an optional `last_unclean_epoch`: the highest writer epoch below this holder's
-`writer_epoch` that may have ended without a farewell. The claim sets it from the predecessor's body, and
-every renewal, the farewell and a GC fence copy it (`lastUncleanEpochAfter`).
-
-| Predecessor body | New `last_unclean_epoch` |
-|---|---|
-| Farewell that carries the field | the predecessor's value |
-| Farewell without the field | the predecessor's `writer_epoch` |
-| `Fenced`, `UncleanObserved` or `UncleanUnsafe` | the predecessor's `writer_epoch` |
-| No slot | the claimer's epoch minus 1 |
+`writer_epoch` that may have ended without a farewell. A claim over a farewell passes the predecessor's value on. A
+claim over any other end records the predecessor's own epoch (`lastUncleanEpochAfter`). With no
+slot, every earlier epoch counts as unclean. Every renewal, the farewell and a GC fence copy the value.
 
 Ref-log recovery uses it to decide whether to write the
 [epoch tombstone](/antalya/cas/architecture/manifests-and-refs#epoch-tombstone) itself. If the last epoch that
@@ -437,14 +412,9 @@ stateDiagram-v2
 threads exit, and nothing revives the pool on its own: an identity that disappears under a live mount is an
 operator-level event. A restart opens the disk afresh.
 
-The remount reaches `IdentityLost` in these cases (`Pool::tryRemountOnce`):
-
-| Cause | Log text contains |
-|---|---|
-| `_pool_meta` and the owner are both authoritatively absent | `pool sentinels (_pool_meta + owner) authoritatively absent` |
-| the owner is another server's | `is owned by a different server since this process started` |
-| the owner was tombstoned | `was decommissioned while this process was fenced` |
-| the owner is at another life: a rejoin or a removal rollback | `the owner moved from life N to life M` |
+The remount reaches `IdentityLost` when `_pool_meta` and the owner are both authoritatively absent, or when the
+owner is foreign, retired or at another life (`Pool::tryRemountOnce`). The log line
+`entered IdentityLost` names the cause.
 
 A `_pool_meta` probe that is inconclusive, or a body that does not decode, keeps the pool `TransientNotLive`
 and counts `CASRemountHeldTransient`. A `_pool_meta` with another `pool_id` is `VanishedReplaced`.
@@ -479,8 +449,7 @@ handles only its snapshotted generation; a newer request is processed before ren
 
 The renewal worker does not fail on the server memory limit. Its allocations still count toward
 `max_server_memory_usage`, but a server above that limit keeps renewing its lease. A `std::bad_alloc` still
-ends the renewal. Conditional writes upload on the thread that issues them. Their write buffer opens at the
-object's size, capped at 1 MiB, and grows for a larger object.
+ends the renewal.
 
 **Clean unmount** (`Pool` teardown):
 
@@ -539,9 +508,9 @@ What a killed run leaves in `system.cas_pool_members`:
 | before its tombstone | `Fenced` after GC fences the admin's slot, owner not retired; nothing was deleted |
 | after its tombstone | `Live`, then `Expired`, then `Retired` with `is_retirement_verified = 0` once GC fences the admin's slot |
 
-The run leaves rows in [`system.cas_log`](/operations/system-tables/cas_log) of the server that ran it, all
-under the removed member's `server_root_id`: one `PoolMemberRemoveStart`, one `NamespaceRemove` per namespace
-this run removed (none for a namespace it resumed in `Removing`), and one `PoolMemberRemove` with the outcome.
+The run writes its rows to [`system.cas_log`](/operations/system-tables/cas_log#event-types) of the server that ran
+it, under the removed member's `server_root_id`. A namespace that it resumed in `Removing` gets no `NamespaceRemove`
+row.
 
 The operator procedure, the checks before a run and the rerun rule are on
 [add and remove servers](/antalya/cas/operations/servers#remove).

@@ -150,27 +150,18 @@ Order in `Pool::open`, after the zero-write residual check:
 
 ### Gates {#probe-gates}
 
-- `checkPoolPreconditions`: on the generation dialect, checks that bucket versioning is off. A confirmed `Enabled` throws. A probe that cannot answer (the credential may not read the versioning configuration, the backend cannot report it, or the probe timed out) logs a warning and lets the mount proceed. An unreadable configuration is not evidence of a versioned bucket, and refusing on it would turn a missing grant into an outage. Verifying versioning then falls to the operator, as for soft delete. The probe uses the control-plane single-attempt profile and the `cas_attempt_timeout_ms` budget, and runs once per disk start. A remount after a lost lease does not repeat it.
+- `checkPoolPreconditions`: on the generation dialect, checks that bucket versioning is off. A confirmed `Enabled` throws. A probe that cannot answer (the credential may not read the versioning configuration, the backend cannot report it, or the probe timed out) logs a warning and lets the mount proceed. Refusing then would turn a missing grant into an outage, so the operator must check versioning. The probe uses the control-plane single-attempt profile and the `cas_attempt_timeout_ms` budget, and runs once per disk start. A remount after a lost lease does not repeat it.
 - `checkSkipAccessCheckSupport`: decides whether the battery may be skipped at all. The generation dialect refuses with `NOT_IMPLEMENTED`, so the exact-token delete check is unskippable on an ordinary writable mount there.
 - `checkConditionalWriteSingleAttemptSupport`: runs on every writable start, with or without `skip_access_check`. The mount refuses unless the object storage can send a conditional write as one HTTP attempt. A hidden SDK retry can outlive the writer's lease and hide whether the write committed. Retries on the conditional path must be explicit engine transitions.
 
 ### Probe steps {#probe-steps}
 
-`runCapabilityProbe` works on one scratch key and checks, in order:
+`runCapabilityProbe` works on one scratch key. The steps are in `Backend/CasProbe.cpp`, the reasons in
+[why each request is needed](#probe-why). Three checks are easy to miss:
 
-| Step | Failure it catches |
-|---|---|
-| Create | Store ignores or refuses `If-None-Match: *` |
-| Read after write | A stale read after a write |
-| Second create | Create-if-absent does not conflict |
-| Replace with the current token | Conditional replace does not work |
-| Replace with a stale token | Store ignores `If-Match` |
-| Remove with a stale token | Store ignores the delete precondition (`Mismatch` expected) |
-| List after write | Listing misses a fresh key |
-| `HEAD` token form | Token does not render in the pool's dialect |
-| Remove with the current token | Delete is refused, leaves the object readable, or creates a delete marker (`NOT_IMPLEMENTED`, message `CasProbe: remove succeeded but created a versioning delete marker`) |
-| List after delete | Listing shows a deleted key |
-| Conditional batch delete (optional) | See below |
+- A stale token must be refused by a replace and by a delete. This catches a store that ignores `If-Match`.
+- The token of a `HEAD` must have a canonical form: a blob incarnation is compared only in that form.
+- A delete must not create a delete marker (`CasProbe: remove succeeded but created a versioning delete marker`).
 
 ### Conditional batch delete {#probe-batch-delete}
 
@@ -184,7 +175,7 @@ The probe creates three keys, replaces one so its token is stale, and sends one 
 | `LOGICAL_ERROR`, `CAS_DELETE_MARKER`, an access or credentials error on the request, on one key or on a read, or an exception that is neither `DB::Exception` nor `Poco::Exception` | The mount fails |
 | Anything else (a rejected request such as `NotImplemented`, `InvalidRequest`, `InvalidArgument` or `MalformedXML`, an unexpected valid outcome, a timeout, a missing key in the response, a refused write of a scratch key, a wrong state on read-back) | Logs `Conditional batch delete disabled for '<prefix>': <reason>`. GC deletes one key per request |
 
-Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. A mount that starts leading GC logs `CA GC: this mount leads GC; a conditional blob-delete request carries at most N keys`; `N` is 1 without a passed probe. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#conditional-batch-delete). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
+Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#conditional-batch-delete). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
 
 ### Why each request is needed {#probe-why}
 

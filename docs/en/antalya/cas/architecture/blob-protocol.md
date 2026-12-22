@@ -331,22 +331,20 @@ before it raises the format floor, so the [writer-versus-GC rule](#writer-gc-rac
 start of a server of this build. Operator steps are on the [upgrade page](/antalya/cas/operations/upgrade#convert).
 The output lines are in the [tool reference](/antalya/cas/reference/tools#output-migrate-pool).
 
-| Step | What the code does |
-|---|---|
-| M1 | Reads `_pool_meta`. Unless `skip_access_check` is set, runs the capability probe. Requires a token form that names an incarnation. Proves the rights under `blob-intents/`. A pool already at generation 4 skips to M9 |
-| M2 | Reads every mount slot, the `GC` lease in `gc/state` and the heartbeat in `gc/hb`. Waits until no member is live and nothing moved |
-| M3 | Reads the condemned rows of `gc/state`. Stops on a `gc/state` or fold seal that `GC` of this build refuses, and on a `gc_shards` that differs from `_pool_meta` |
-| M4 | Lists `blobs/` and reads every legacy marker. Unless `--trust-clean-markers` is set, a body that no marker or row condemns also gets an intent. The option is honoured only when the pool already runs the ref chain format (reader format 3 or higher) |
-| M5 | Creates an intent for the current token of each body that a marker or a row condemns, and for the own token of each pending row. Every create must be confirmed. The first failure stops the run before M6 |
-| M6 | Raises the reader format of a pool that has the older one to 3, then rewrites `gc/state` at generation 4. A `GC` whose build reads only below generation 4 is refused from then on. If `gc/state` changed since M3, the run restarts at M2 |
-| M7 | Reads every mount slot, the lease and the heartbeat again, and checks that `gc/state` still has the expected token. A change is an error |
-| M8 | Raises `_pool_meta` to generation 4 and records the token dialect. Then repeats the same recheck. A member that moved is an error |
-| M9 | Removes every legacy marker, each after a `HEAD`, conditional on the token that `HEAD` returned. A marker that changed in between stays. `cas-fsck --fix legacy-markers` uses the same removal |
+Three orderings make the conversion safe. The step names are those of the tool's output:
+
+1. **Intents before the floor.** Every body that a legacy marker or a `GC` row condemns gets a confirmed intent (M5)
+   before the reader floor goes up (M6 and M8). The first failure stops the run before M6.
+2. **Members are checked around the floor.** The tool waits until no member is live and nothing moves (M2). It reads
+   the mount slots, the `GC` lease and the heartbeat again after it rewrites `gc/state` at generation 4,
+   which an older `GC` refuses to read (M7), and once more after it raises `_pool_meta` to generation 4 (M8). A
+   member that moved is an error. If `gc/state` changed before its rewrite, the run starts again at M2.
+3. **Markers go last.** M9 removes each legacy marker after a `HEAD`, conditional on the token that `HEAD` returned. A
+   marker that changed in between stays. `cas-fsck --fix legacy-markers` does the same.
+
+By default a body that nothing condemns gets an intent too. `--trust-clean-markers` skips those bodies, and is
+honoured only from reader format 3. It is not safe on a pool where a 26.6 `GC` ran.
 
 ## Settings {#settings}
 
 For disk settings and defaults (`cas_blob_hash`, `cas_staging_backend`, `cas_scratch_path`, `gcs_max_conditional_put_bytes`), see [configuration](/antalya/cas/configuration). For staging and inline placement, see the [part lifecycle](/antalya/cas/architecture/part-lifecycle#protocol).
-
-`GC`-round budgets that gate condemnation and reclaim of these same blobs (intent creates, body
-deletes, intent sweep) live on the GC architecture page, not here — they govern the `GC` side of the
-race in [Writer-versus-GC race](#writer-gc-race), not the write path.

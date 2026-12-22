@@ -120,48 +120,28 @@ slot classification the `GC` leader uses ([below](#stalled-creating)).
 
 #### Stalled `Creating` rows {#stalled-creating}
 
-A failed cold admission (any first mutating access that wrote the `Creating` row) often has no opener coming
-back for its row. A row left `Creating` owns no data, because nothing can be published under it. But it stays
-in the catalog: once every table of a pool is dropped, such rows alone keep `GC` from deleting anything, since
-an emptied pool is proven empty only by a catalog with no rows. Two actors cancel such rows.
+A first write that fails after it wrote the `Creating` row often has no opener coming back for it. The row owns no
+data, because nothing can be published under it. But once every table of a pool is dropped, such rows alone keep
+`GC` from deleting anything: an emptied pool is proven empty only by a catalog with no rows.
 
-**The `GC` leader** cancels a `Creating` row whose creator's mount slot certifies that the creator's writer
-epoch cannot finish it. It does so in `ReconcileNamespaceCatalog`, the catalog cleanup each round runs before
-its fold, from a pool's second round on (`Gc::drainCompletedRemoving`). Each cancel is one exact conditional
-write on the catalog. The row's `_ckpt` is left to the namespace janitor. An opener that takes the row over at
-a later epoch, or a `DROP` that cancels it, wins the write first, and the cleanup leaves the row to it. The
-leader reads each creator's slot once per round (`probeCreatorSlot`, `CatalogLifecycleReconciler`):
+**The rule: only its own creator cancels a row, or an actor with a certificate that the creator's writer epoch is
+over.** Every cancel is one exact conditional write on the catalog, so an opener or a `DROP` that writes first wins.
 
-| Creator's slot | Classified | The leader |
-|---|---|---|
-| a later writer epoch than the row's | terminal | cancels the row |
-| the row's own epoch, with a `GC` fence or a farewell | terminal | cancels the row |
-| the row's own epoch, no fence or farewell | live | keeps the row |
-| an older epoch, fenced or not: it says nothing about this creator | live | keeps the row |
-| absent | absent | keeps the row: absence proves nothing about liveness |
-| does not decode | undecodable | keeps the row; one `WARNING` per creator per round |
-| the read fails | — | keeps that creator's rows for the round; one `WARNING`; goes on with other rows |
+- **The `GC` leader** cancels in `ReconcileNamespaceCatalog`, before the fold, from a pool's second round on. It reads
+  each creator's mount slot once per round (`probeCreatorSlot`). Two states are a certificate: a later writer epoch
+  than the row's, or the row's own epoch with a `GC` fence or a farewell. Any other slot keeps the row: live, at an
+  older epoch, absent, undecodable or unreadable. An absent slot proves nothing about its creator. A
+  wall-clock expiry is never a certificate. The namespace janitor removes the row's `_ckpt` later.
+- **The creating mount** cancels rows of its own live fence (`CasRefLedger::cancelIdleOwnCreatingRows`). No
+  certificate covers a live epoch, so the leader cannot. Every tick of its `GC` scheduler, leader or follower, reads
+  the catalog once and cancels up to 16 rows whose name has no admission in flight there. The idle check is repeated
+  inside the catalog's write lane. A retry that resumes the row first finishes the creation; a retry that loses
+  creates the namespace under a fresh `life_id`.
+- **A member removal** takes a later writer epoch and drops the `Creating` rows of the member itself.
 
-A wall-clock expiry is never a certificate. Each cancel the leader sees succeed logs one `INFO` line. A
-foreground refusal under a `Creating` row (a table drop or a table open that finds one) names the creator's
-server id, its writer epoch and the state of its slot. A
-`live` row turns terminal when its creator mounts again, which takes a new writer epoch, or when the leader
-fences the creator's slot. A member removal also makes them terminal: its claim takes a later writer epoch,
-and its drain drops the `Creating` rows under the member's namespaces itself.
-
-**The creating mount.** A cold admission that fails after it wrote the row, on a server that keeps running,
-leaves the row under that server's live writer epoch. No certificate covers that epoch, so the `GC` leader
-keeps the row. The creating mount removes it itself (`CasRefLedger::cancelIdleOwnCreatingRows`). Every tick
-of its `GC` scheduler, leader or follower, scans the catalog and cancels up to 16 rows that carry its exact
-live creator fence and whose name has no admission in flight on that server. The idle check is repeated
-inside the catalog's write lane, and the cancel is the same exact conditional write as the flip to `Live`, so
-at most one of them lands. A retry that resumes the row before the cancel finishes the creation; a retry that
-loses creates the namespace under a fresh `life_id`.
-
-The scan costs one catalog `GET` per tick on a healthy store. Each cancel can add one catalog `GET` and one
-conditional write, and a refused write one more `GET`. A read-only mount, a mount with `GC` disabled and a
-stopped scheduler run no such pass. The row then stays until the server restarts or `GC` fences its mount
-slot. The operator view is [`Creating` rows in the catalog](/antalya/cas/operations/debugging#creating-catalog-rows).
+A read-only mount, a mount with `GC` disabled and a stopped scheduler do not cancel their own rows. Such a row stays
+until the server restarts or `GC` fences its mount slot. The operator view is
+[`Creating` rows in the catalog](/antalya/cas/operations/debugging#creating-catalog-rows).
 
 ### Removal {#removal}
 
