@@ -89,6 +89,7 @@ namespace FailPoints
     extern const char remote_query_executor_send_query_pause[];
     extern const char cluster_function_read_task_response_send_pause[];
     extern const char remote_query_executor_pause_after_replica_report[];
+    extern const char remote_query_executor_pause_after_retry_claim[];
 }
 
 ThrottlerPtr getThrottler(const ContextPtr & context)
@@ -476,7 +477,14 @@ void RemoteQueryExecutor::sendQuery(ClientInfo::QueryKind query_kind, AsyncCallb
     sendQueryUnlocked(query_kind, async_callback);
 }
 
-void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, AsyncCallback async_callback)
+void RemoteQueryExecutor::sendRetryQuery()
+{
+    LockAndBlocker guard(was_cancelled_mutex);
+    sendQueryUnlocked(ClientInfo::QueryKind::SECONDARY_QUERY, {}, false);
+}
+
+void RemoteQueryExecutor::sendQueryUnlocked(
+    ClientInfo::QueryKind query_kind, AsyncCallback async_callback, bool cancel_when_shard_unavailable)
 {
     /// Emulate a concurrent cancel() landing right before the query is sent.
     fiu_do_on(FailPoints::remote_query_executor_cancel_before_send, { was_cancelled = true; });
@@ -507,7 +515,10 @@ void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, As
     if (isReplicaUnavailable() || needToSkipUnavailableShard())
     {
         /// To avoid sending the query again in the read(), we need to update the following flags:
-        was_cancelled = true;
+        /// A retry reconnect must not set `was_cancelled`: that flag means the query itself
+        /// was cancelled, and the retry loop would stop while another replica can still read.
+        if (cancel_when_shard_unavailable)
+            was_cancelled = true;
         finished = true;
         sent_query = true;
 
@@ -1075,6 +1086,11 @@ bool RemoteQueryExecutor::restartRetrySubquery()
                 ErrorCodes::LOGICAL_ERROR,
                 "Unread cluster files remain, but no replica was claimed for the retry");
 
+        /// Test-only pause after the retry replica is claimed and before the reconnect.
+        fiu_do_on(FailPoints::remote_query_executor_pause_after_retry_claim, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_retry_claim);
+        });
+
         if (*retry_replica >= extension->replica_endpoints->endpoints.size()
             || !extension->replica_endpoints->endpoints[*retry_replica].pool)
         {
@@ -1122,7 +1138,13 @@ bool RemoteQueryExecutor::restartRetrySubquery()
             return res;
         };
 
-        sendQuery();
+        sendRetryQuery();
+
+        {
+            LockAndBlocker lock(was_cancelled_mutex);
+            if (was_cancelled)
+                return false;
+        }
 
         if (connections && connections->size() > 0 && sent_query && !finished)
         {

@@ -171,7 +171,10 @@ public:
     ///                     But clickhouse-benchmark uses the same code,
     ///                     and it should pass INITIAL_QUERY.
     void sendQuery(ClientInfo::QueryKind query_kind = ClientInfo::QueryKind::SECONDARY_QUERY, AsyncCallback async_callback = {});
-    void sendQueryUnlocked(ClientInfo::QueryKind query_kind = ClientInfo::QueryKind::SECONDARY_QUERY, AsyncCallback async_callback = {}) TSA_REQUIRES(was_cancelled_mutex);
+    void sendQueryUnlocked(
+        ClientInfo::QueryKind query_kind = ClientInfo::QueryKind::SECONDARY_QUERY,
+        AsyncCallback async_callback = {},
+        bool cancel_when_shard_unavailable = true) TSA_REQUIRES(was_cancelled_mutex);
 
     /// Stage used when a remote replica is too old to receive the query plan and the executor sends SQL instead.
     void setQueryPlanFallbackStage(QueryProcessingStage::Enum stage_) { query_plan_fallback_stage = stage_; }
@@ -444,6 +447,8 @@ private:
     /// Open a new secondary query on a replica that already finished, so it can read the unread files.
     /// Returns false when the query was cancelled.
     bool restartRetrySubquery();
+    /// Send the retry subquery. An unavailable retry replica is not treated as query cancellation.
+    void sendRetryQuery();
 };
 
 ThrottlerPtr getThrottler(const ContextPtr & context);

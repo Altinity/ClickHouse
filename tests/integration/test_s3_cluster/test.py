@@ -2629,6 +2629,86 @@ def test_graceful_shutdown_concurrent_replica_reports_retry_once(started_cluster
         query_thread.join(timeout=30)
 
 
+def test_graceful_shutdown_retry_unavailable_candidate_uses_live_replica(started_cluster):
+    """A retry replica that died before reconnect must not hide a live finished replica.
+
+    `cluster_simple` has three replicas. `s0_0_1` pauses after it has taken a file.
+    The other replicas finish. Killing `s0_0_1` makes the initiator claim a retry replica
+    and pause before reconnecting. If that claimed replica is not the initiator, it is
+    killed before the reconnect. The initiator must then read the unread files on the
+    remaining live replica and return every row.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    replica_nodes = [initiator, worker, other]
+    expected = int(_graceful_expected_count(initiator))
+    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    claim_failpoint = "remote_query_executor_pause_after_retry_claim"
+    result = {}
+    killed = []
+    worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
+    initiator.query(f"SYSTEM ENABLE FAILPOINT {claim_failpoint}")
+    query = f"""
+        SELECT value, name, sleep(1)
+        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
+        SETTINGS max_threads = 3, max_block_size = 1, lock_object_storage_task_distribution_ms = 0
+    """
+    query_thread = _start_http_stream(initiator, query, result)
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
+        _wait_until(
+            lambda: int(
+                other.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0
+            and int(
+                initiator.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0,
+            60,
+            "finished replicas never ended their secondary queries",
+        )
+        worker.stop_clickhouse(kill=True)
+        killed.append(worker)
+        initiator.query(f"SYSTEM WAIT FAILPOINT {claim_failpoint} PAUSE", timeout=60)
+        initiator.query("SYSTEM FLUSH LOGS")
+        claimed = initiator.query(
+            "SELECT extract(message, 'replica ([0-9]+)') FROM system.text_log "
+            "WHERE logger_name = 'StorageClusterTaskDistributor' "
+            "AND message LIKE 'Retrying unread files on replica%' "
+            "ORDER BY event_time_microseconds DESC LIMIT 1"
+        ).strip()
+        assert claimed != "", "retry claim was not logged"
+        claimed_replica = int(claimed)
+        assert claimed_replica < len(replica_nodes), claimed
+        claimed_node = replica_nodes[claimed_replica]
+        # The initiator has to stay up to finish the query. Any other claimed replica
+        # can die before the reconnect, and the live finished replica must take over.
+        if claimed_node is not initiator:
+            claimed_node.stop_clickhouse(kill=True)
+            killed.append(claimed_node)
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        assert len(_streamed_result_rows(result)) == expected, result
+    finally:
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        else:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        for node in killed:
+            if node is not worker and node.get_process_pid("clickhouse") is None:
+                _restore_swarm_node(node)
+        query_thread.join(timeout=30)
+
+
 def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
     """A new query after the middle cluster node is killed must still return every row.
 
