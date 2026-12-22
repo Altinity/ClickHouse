@@ -36,6 +36,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 | `INSERT` fails in bursts with code 210, then works again | Short write pauses | [Code 210](#code-210) |
 | `INSERT` fails with a CAS error: was the data written? (`outcome is unknown`, `is durable but was not acknowledged`, `nothing is durable`, `this write was not attempted`) | A commit failed. The phrase says if the rows can still appear | [Commit errors](#cas-commit-errors) |
 | `INSERT` fails with `TOO_MANY_PARTS` (252), or is slow while `DelayedInserts` rises | A limit on parts | [Too many parts](#inserts-too-many-parts) |
+| `ALTER ... UPDATE`, `DELETE` or `DETACH` on a plain `MergeTree` table fails with code 210 | A part of the statement can already be in the pool | [Failed `ALTER`](#failed-alter) |
 | An `INSERT` hangs with no answer, and `state` is `WritesPaused` | The store is unreachable. The query finishes when it returns; only some blocks are there | [Failed insert](/antalya/cas/operations/health#failed-insert): treat as an unknown outcome |
 | Writes are slow or stall, no exception reaches the client | The store answers `SlowDown` or 5xx; requests are retried | [Slow writes](#slow-writes) |
 | `is Removing in the catalog`, or `a removal write may still land` | A dropped table not yet erased | [Stuck removal](#stuck-removal) |
@@ -151,7 +152,7 @@ The messages seen most often, in the order of the full table:
 | `outcome is unknown`, `is durable but was not acknowledged` | Maybe, after the next restart | Reconcile | Reconcile |
 | `refused until the mount lease renewal is confirmed`, `the operation is no longer admitted`, `CAS mount lost / lease expired` | No | Retry when `state` is `Live` | Reconcile |
 
-Merges and mutations retry by themselves. Their failures need no action unless they repeat.
+Background merges and running mutations retry by themselves. Their failures need no action unless they repeat. An `ALTER` that returns an error to the client is different: see [failed `ALTER`](#failed-alter).
 
 **A wedged table.** A table whose ref log write has an unknown outcome is wedged: `namespaces_wedged` in `system.cas_disks` counts it, and `CasRefAppendStuck` fires.
 
@@ -159,6 +160,28 @@ Merges and mutations retry by themselves. Their failures need no action unless t
 2. Wait for `Live`. Each later write to the table first sends the unsettled write again, so that write usually lands. Until it settles, later writes fail with `this write was not attempted`.
 3. If the value does not fall back, restart the server: the restart settles the write. If the retry finds an object of another writer at that key, the message says `impossible foreign interference` and the server remounts by itself.
 4. A `namespaces_wedged` value above `0` that does not fall back after a restart: [file a bug](/antalya/cas/operations/debugging#filing-a-bug).
+
+## A failed `ALTER` on a plain `MergeTree` table {#failed-alter}
+
+**Do not repeat an `ALTER` that failed with code 210 before you check the table.** `MergeTree` undoes the failed statement in memory, but a part of it can already be in the pool.
+
+| Statement | What can happen | Do |
+|---|---|---|
+| `ALTER TABLE ... UPDATE`, `ALTER TABLE ... DELETE` | The mutation is not in `system.mutations`, and can still run after the next restart. If you repeated an `UPDATE` such as `x = x + 1`, it is applied twice | Restart the server, then read `system.mutations`. Repeat the statement only if the mutation is not there |
+| `DETACH PART`, `DETACH PARTITION` | The part is still active, and a copy of it is in `detached/`. A later `ATTACH PARTITION` adds the same rows again | Run the query below. If a part is in both places, [drop the detached copy](/sql-reference/statements/alter/partition#drop-detached-partitionpart) before any `ATTACH` |
+| `ATTACH`, `REPLACE PARTITION`, `MOVE PARTITION` | The statement can be applied in part | Compare the parts of the table with what you expect, then decide |
+
+```sql
+-- change: the database and the table. A row means: active and detached at once
+SELECT name, partition_id
+FROM system.detached_parts
+WHERE database = 'default' AND table = 'events'
+  AND name IN (SELECT name FROM system.parts WHERE database = 'default' AND table = 'events' AND active);
+```
+
+If a merge covered the part since then, the active part has another name, and the query does not show it. So also look in `system.detached_parts` for any part that you did not detach on purpose.
+
+`ReplicatedMergeTree` keeps mutations in `Keeper`, so the mutation case does not apply to it.
 
 ## Mount renewal and remount: match the rows {#mount-renewal-remount-flow}
 

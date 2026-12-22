@@ -24,6 +24,7 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 
 | Requirement | How to check | What breaks if it is not met |
 |---|---|---|
+| The store does not lose or damage objects: see [how reliable the store must be](#store-reliability) | Read the durability guarantee of the provider. The probe cannot test it | Data loss that no replica can repair |
 | Conditional writes: `PUT` with `If-None-Match: *` or `If-Match`, `DELETE` with `If-Match` | Start the disk writable. The probe tests each | The disk does not mount. The error starts with `CasProbe:`, for example `backend does not enforce conditional create` |
 | Strong consistency: a new key is readable and listed at once, and a `GET` of an absent key answers `404` | The same probe | The disk does not mount. Without the right to list the bucket, S3 answers `403` for an absent key and every reuse of an existing blob fails |
 | Versioning never enabled | `aws s3api get-bucket-versioning --bucket <bucket>` prints nothing. `Suspended` is not enough | A delete leaves a delete marker, so `GC` archives objects instead of freeing space. The probe refuses the mount: `CasProbe: remove succeeded but created a versioning delete marker`. If versioning is enabled later, `GC` rounds fail with `CAS_DELETE_MARKER` |
@@ -38,6 +39,14 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 | An [abort rule](#multipart-rule) for incomplete multipart uploads on the pool prefix | `aws s3api get-bucket-lifecycle-configuration --bucket <bucket>` shows it | Unfinished uploads stay in the bucket and are billed |
 
 `skip_access_check = true` skips the probe on most stores. Do not use it to hide a failure. A writable Google Cloud Storage disk refuses it.
+
+## How reliable the store must be {#store-reliability}
+
+**`CAS` needs a very reliable store: one that does not lose objects and does not damage them.** The pool keeps one copy of the data and of its metadata for all replicas. This is how `CAS` saves space, and it means that a second replica does not protect you: it reads the same objects. `CAS` cannot restore an object that the store lost.
+
+- If your store does not give this guarantee, do not use `CAS`. The risk is too high.
+- On a store that you run yourself, the guarantee is your job: redundancy across disks and hosts, checksums, regular scrubbing, and fast replacement of failed nodes.
+- Keep a [backup](/antalya/cas/operations/backup) outside the pool, on another store.
 
 ## Supported stores {#platform-support}
 

@@ -17,7 +17,8 @@ doc_type: 'guide'
 
 | Use | Status |
 |---|---|
-| Cold tier of a storage policy, on a cluster whose hot tier is on local disks | Generally available |
+| Cold tier of a storage policy for `ReplicatedMergeTree` tables, on a cluster whose hot tier is on local disks | Generally available |
+| The same layout for plain `MergeTree` tables | Possible, not generally available. A failed statement can take effect later: see [failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter) and [failed `INSERT`](/antalya/cas/operations/health#failed-insert) |
 | `CAS` as the only storage of a table | Possible, not recommended, not generally available |
 | Servers added and removed dynamically on one shared pool | Possible, not recommended, not generally available |
 
@@ -29,6 +30,7 @@ On a cluster with many shards, use one pool per shard: put `{shard}` in the pool
 
 Do not use `CAS` in these cases:
 
+- **Your store can lose or damage objects.** The pool keeps one copy of the data for all replicas. See [how reliable the store must be](/antalya/cas/bucket-requirements#store-reliability).
 - **Your store ignores conditional writes.** A writable disk tests this at start and refuses a store that fails. The disk key `skip_access_check` skips part of this test. See [bucket requirements](/antalya/cas/bucket-requirements#capability-table).
 - **The pool cannot have its own bucket path.** Lifecycle rules (except `AbortIncompleteMultipartUpload`), sync jobs, versioning, soft delete and Object Lock on that path break the pool. See [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not).
 - **ClickHouse must encrypt the data.** An `encrypted` disk cannot wrap a `CAS` disk. Encrypt in the object store.

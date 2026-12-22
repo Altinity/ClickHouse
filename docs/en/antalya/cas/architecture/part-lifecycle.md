@@ -250,7 +250,7 @@ An ordinary `INSERT` promotes the part under a temporary name, then renames it. 
 names, so a ref that exists only under the temporary name is not loaded. If the final rename landed
 and the ref survives until a restart, the engine decides what the part becomes:
 
-- `MergeTree` loads it as active.
+- `MergeTree` loads it as active, unless a merge covered its block range before the restart. Then the part loads as outdated and is removed: its rows are gone.
 - `ReplicatedMergeTree` renames the part before the Keeper transaction, so the part has no Keeper
   entry. Startup finds an unexpected part and detaches it as `ignored_<part>`. The block id never
   reached Keeper, so a retry is not deduplicated against it.

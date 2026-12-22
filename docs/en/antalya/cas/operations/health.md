@@ -316,6 +316,8 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 - Writes slow down. If lease renewals fail, `last_lease_renewal_error` names the request.
 - `system.cas_log` does not show throttling. It records retried lease renewals and retried or failed blob `HEAD` requests (`BlobProbe`), not every store retry.
 
+**Do not restart servers while the store does not answer.** A server whose `CAS` disk cannot open its pool does not start, and its tables on local disks are not available either. A running server keeps serving them.
+
 **Is it over?** Take the rate of the two events, for example `rate(ClickHouseProfileEvents_S3ReadRequestsThrottling[1m])`. It is `0` when nothing was throttled. A total says nothing about now.
 
 **What to do:**
