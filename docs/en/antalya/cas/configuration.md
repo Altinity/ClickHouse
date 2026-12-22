@@ -261,7 +261,7 @@ Second, a server that died, and another process that wants its mount lease:
 
 - Keep `40000` unless you have a reason.
 - `30000` recovers faster after a crash. Writes pause sooner when the store is slow.
-- A longer lease, for example `60000`, tolerates a slow store or a full network link. Writes pause in every cycle when a renewal takes more than half of (lease − write reserve): 12 s with `40000`, 22 s with `60000`.
+- A longer lease, for example `60000`, tolerates a slow store or a full network link. Writes pause in every cycle when renewals steadily take more than half of (lease − write reserve): 12 s with `40000`, 22 s with `60000`.
 - **Cost of a longer lease: a longer start after a hard stop.** The server waits until it is sure that its old process does not come back: 47 s with `40000`, 68 s with `60000`, 131 s with `120000`. After a clean stop there is no such wait. `GC` also fences a dead server later.
 - A longer renewal period saves requests and leaves less slack. Check rule 2 above.
 - The lease appears in [health](/antalya/cas/operations/health) as writes paused: the operator view and the actions are there.

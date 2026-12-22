@@ -42,7 +42,7 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 
 ## How reliable the store must be {#store-reliability}
 
-**`CAS` needs a very reliable store: one that does not lose objects and does not damage them.** The pool keeps one copy of the data and of its metadata for all replicas. This is how `CAS` saves space, and it means that a second replica does not protect you: it reads the same objects. `CAS` cannot restore an object that the store lost.
+**`CAS` needs a very reliable store: one that does not lose objects and does not damage them.** The pool stores each file once, and all replicas use that one copy. This is how `CAS` saves space, and it means that a second replica does not protect you: it reads the same objects. `CAS` cannot restore an object that the store lost.
 
 - If your store does not give this guarantee, do not use `CAS`. The risk is too high.
 - On a store that you run yourself, the guarantee is your job: redundancy across disks and hosts, checksums, regular scrubbing, and fast replacement of failed nodes.

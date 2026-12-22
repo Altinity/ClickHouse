@@ -107,7 +107,7 @@ FROM system.cas_gc;
 - `garbage_share` is approximate and a lower bound. It uses a blob header of 256 bytes (`blob_header_len`) and leaves out blobs that no part references but `GC` has not condemned yet.
 - `NULL` means the figure is unknown: [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). A `NULL` age means no candidate waits, or no statistics. An unknown value has no metric. It is never `0`.
 - `blobs_condemned` also counts blobs whose body `GC` already deleted. "N blobs, 0 bytes" is normal.
-- While `GC` is stopped on every server, or its rounds fail, the statistics freeze and can show `0` while garbage grows.
+- While `GC` is stopped on every server, or its rounds fail before they commit, the statistics freeze and can show `0` while garbage grows.
 
 To measure the bucket itself, run `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`. Garbage is `blobs_listed_stored_bytes` minus `blobs_reachable_stored_bytes`, valid only if the scan was complete. `FSCK` lists the whole pool and reads every manifest: run it rarely, not during an incident ([how long it runs](/antalya/cas/reference/statements#fsck-duration), [counters](/antalya/cas/reference/statements#fsck-unreferenced)).
 
@@ -205,7 +205,7 @@ SELECT disk_name, state, state_detail, write_admission_remaining_milliseconds, l
 
 **What to do:**
 
-1. Read `state_detail` and `last_lease_renewal_error`. Take several samples: the error is empty between attempts. If every server of the pool is paused at once, the cause is the store or the network, not a server.
+1. Read `state_detail` and `last_lease_renewal_error`. Take several samples: each new renewal starts with an empty error, which stays empty until a request fails. If every server of the pool is paused at once, the cause is the store or the network, not a server.
 2. Fix the path to the store: network, DNS, credentials, endpoint, throttling. The endpoint is the `<endpoint>` key of the disk in the config the server loaded. A full network link has the same effect as a slow store. If short pauses repeat in every cycle, see [pauses in every cycle](/antalya/cas/operations/troubleshooting#code-210).
 3. For the first two causes, wait. The disk returns to `Live` by itself.
 4. Decide about each failed `INSERT` from its message: [failed insert](#failed-insert).
@@ -329,11 +329,11 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 
 ### Only `GC` deletes fail {#gc-deletes-fail}
 
-**What you see:** inserts and reads work, but `GC` rounds fail or delete nothing, and `phase_metrics['delete_blob_keys_per_chunk']` stays at `1` in the `DeleteScheduledBlobs` rows of `system.cas_gc_log`. Less insert load does not help.
+**What you see:** inserts and reads work, but `GC` rounds fail or delete nothing. When the store throttles deletes, `phase_metrics['delete_blob_keys_per_chunk']` in the `DeleteScheduledBlobs` rows of `system.cas_gc_log` falls below its earlier values, down to `1`. A denied request does not change it, and on some S3 stores `1` is the normal value. Less insert load does not help.
 
-1. Read `error` of the `Failed` rows in `system.cas_gc_log`. For a denied request, check the [delete right](/antalya/cas/bucket-requirements#rights) of the credential.
+1. Read `error` of the `Failed` rows in `system.cas_gc_log`. For a denied request, check the [delete right](/antalya/cas/bucket-requirements#rights) of the credential. Do not restart a server before you have fixed it: a writable disk also needs that right to mount.
 2. For `SlowDown` or `Please reduce your request rate`, check the limits of the store for deletes. To send fewer at once, lower `cas_gc_blob_delete_max_keys_in_flight` and `cas_gc_io_concurrency`: [delete requests](/antalya/cas/configuration#gc-blob-delete-request-size). A change needs a restart.
-3. Until a round succeeds, the pool statistics are old. To see the real size of the bucket, run `SYSTEM CAS FSCK`: it only reads, so refused deletes do not stop it.
+3. Until a round commits, the pool statistics are old. To measure the blobs that are in the bucket now, run `SYSTEM CAS FSCK cas` (`blobs_listed_stored_bytes`). It only reads, so refused deletes do not stop it.
 
 ## Bad state E. Garbage piles up {#garbage-piling-up}
 

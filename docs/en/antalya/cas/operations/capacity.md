@@ -70,7 +70,7 @@ Replace `cas` with your disk name. While `GC` is stopped everywhere, `system.cas
 
 ## When space returns after a delete {#space-returns}
 
-**Drop a replicated table on every replica, or use `ON CLUSTER`.** The space stays while one replica still has the table. To check, run `SELECT count() FROM system.tables WHERE name = '<table>'` on the others.
+**Drop a replicated table on every replica, or use `ON CLUSTER`.** The space stays while one replica still has the table. To check, run `SELECT count() FROM system.tables WHERE database = '<database>' AND name = '<table>'` on the others.
 
 Space returns in later `GC` rounds, not at the delete. A blob goes through these steps:
 
@@ -149,7 +149,7 @@ No round failed in either run. With 16 loops one round absorbed the whole load, 
 **Prefer fewer, larger tables.** Two costs grow with the number of tables and not with their size:
 
 - **`GC` reads.** Each round that folds sends about 2 `GET`s per live table of every server, also for tables that did not change. A longer `cas_gc_interval_sec` lowers the request rate, and space returns later.
-- **`CREATE` and `DROP`.** The whole pool has one catalog object, and each statement rewrites it. So the pool runs these writes one after another: about four per create and drop cycle. The write latency of the store sets the limit, and more servers do not raise it. Two local runs reached 9 and 29 cycles per second.
+- **`CREATE` and `DROP`.** The whole pool has one catalog object, and each statement rewrites it. So the pool runs these writes one after another: about four per create and drop cycle of a table that writes to the `CAS` disk. The write latency of the store sets the limit, and more servers do not raise it. In the runs [above](#measured), one server with local object storage reached 28 to 30 cycles per second. A store with slower writes reaches less.
 
 A `CREATE` that waits for its turn is normal under such load. Do not create and drop tables in a loop on a `CAS` disk: keep temporary tables on a local disk.
 

@@ -2684,7 +2684,7 @@
   {
    "type": "stat",
    "title": "Drops",
-   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes. With several disks, the largest count of one disk. Shows `unknown` when a selected disk shows no statistics or no count.",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in [kit README](https://github.com/Altinity/ClickHouse/blob/antalya-26.8/utils/cas-monitoring/README.md), section Panel notes. With several disks, the largest count of one disk. Shows `unknown` when a selected disk shows no statistics or no count.",
    "targets": [
     {
      "datasource": {

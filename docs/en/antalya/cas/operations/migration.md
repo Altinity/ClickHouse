@@ -9,7 +9,7 @@ doc_type: 'guide'
 
 # Move data to and from CAS {#migration}
 
-You move `MergeTree` data between a plain disk and a `CAS` disk with a storage policy that has a volume on each. With the first volume on local disks, this is the [generally available](/antalya/cas#what-it-is-for) layout. Adding the disk changes nothing by itself: a part moves only when you move it, or when a move TTL or a free-space rule does. To convert a pool that an older release wrote, see [upgrade](/antalya/cas/operations/upgrade).
+You move `MergeTree` data between a plain disk and a `CAS` disk with a storage policy that has a volume on each. With the first volume on local disks, this is the [generally available](/antalya/cas#what-it-is-for) layout for `ReplicatedMergeTree` tables. Adding the disk changes nothing by itself: a part moves only when you move it, or when a move TTL or a free-space rule does. To convert a pool that an older release wrote, see [upgrade](/antalya/cas/operations/upgrade).
 
 | I want to | Go to |
 |---|---|

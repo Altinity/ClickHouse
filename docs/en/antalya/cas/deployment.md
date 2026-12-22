@@ -23,7 +23,7 @@ This page is for the reader who ran [two servers, one bucket](/antalya/cas/two-s
 
 ## The layout {#layout}
 
-**Use `CAS` as the cold tier of a storage policy.** The hot tier is a local disk. A TTL rule or `MOVE PARTITION` sends older parts to the `CAS` volume. This is the layout that is [generally available](/antalya/cas#what-it-is-for), and the production examples use it.
+**Use `CAS` as the cold tier of a storage policy.** The hot tier is a local disk. A TTL rule or `MOVE PARTITION` sends older parts to the `CAS` volume. For `ReplicatedMergeTree` tables this layout is [generally available](/antalya/cas#what-it-is-for), and the production examples use it.
 
 Why: fresh data changes fast, and `GC` work grows with the number of parts and how fast they change. The cold tail changes slowly, and sharing between replicas pays most there.
 

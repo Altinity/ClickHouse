@@ -214,7 +214,7 @@ Then load them as the section "Load the rules" of `utils/cas-monitoring/README.m
 max_over_time(ALERTS{alertname=~"Cas.*", alertstate="firing"}[3h])
 ```
 
-With `alertstate="pending"` the same query shows conditions that were true for less than `for`: an early sign.
+With `alertstate="pending"` the same query also shows conditions that did not last long enough to fire: an early sign.
 
 Scope and timing:
 
@@ -340,7 +340,7 @@ A figure that is not known has no metric and is `NULL` in `system.cas_gc`. It is
 
 ### How fresh the statistics are {#pool-statistics-freshness}
 
-- Rounds refresh the statistics. While `GC` is stopped on every server, or its rounds fail, they freeze, and `CASPoolBlobsCondemned` can read `0` with garbage in the bucket. `SYSTEM CAS FSCK` measures the bucket: [reading the unreferenced counters](/antalya/cas/reference/statements#fsck-unreferenced).
+- Rounds refresh the statistics. While `GC` is stopped on every server, or its rounds fail before they commit, they freeze, and `CASPoolBlobsCondemned` can read `0` with garbage in the bucket. `SYSTEM CAS FSCK` measures the bucket: [reading the unreferenced counters](/antalya/cas/reference/statements#fsck-unreferenced).
 - Servers can differ for a while. Equal `CASPoolStatisticsGeneration` means the same fold: compare it before you compare numbers.
 - A round that defers its fold writes nothing: the values stay.
 - A blob whose last reference ends in a round gets its deletion intent in that round and loses its body in the next round at the earliest.
@@ -422,7 +422,7 @@ The rebuild runs as the next `GC` round with `trigger = 'Rebuild'`: [`SYSTEM CAS
 
 #### The last `FSCK` {#pool-statistics-fsck}
 
-`SYSTEM CAS FSCK` only reads. You can run it while `GC` rounds fail or the store refuses deletes, and it is then the way to see the real size of the bucket.
+`SYSTEM CAS FSCK` only reads. You can run it while `GC` rounds fail or the store refuses deletes, and it then shows how many blob bytes are in the bucket now.
 
 The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. They are absent until it runs one, lost at a restart, and never shown by other servers. A scan that fails with an exception keeps the previous numbers and raises `CASFsckRunsFailed`. A scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. Each metric is `CASFsck` plus a field of the result in PascalCase, with `gc` written `GC`: `CASFsckAgeSeconds`, `CASFsckStatus` (`Ok` = 1, `Failed` = 5), `CASFsckIsPartial`, the hard findings `CASFsckBlobsMissing`, `CASFsckManifestsMissingOrMismatched`, `CASFsckNamespacesChainBroken` and `CASFsckGCRunsCorrupted`, and `CASFsckBlobsUnaccounted`, `CASFsckBlobsUnreferenced`, `CASFsckBlobsListedStoredBytes`. The fields are in [`SYSTEM CAS FSCK` output](/antalya/cas/reference/statements#output-fsck).
 

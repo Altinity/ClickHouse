@@ -18,7 +18,7 @@ doc_type: 'guide'
 | Use | Status |
 |---|---|
 | Cold tier of a storage policy for `ReplicatedMergeTree` tables, on a cluster whose hot tier is on local disks | Generally available |
-| The same layout for plain `MergeTree` tables | Possible, not generally available. A failed statement can take effect later: see [failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter) and [failed `INSERT`](/antalya/cas/operations/health#failed-insert) |
+| The same layout for plain `MergeTree` tables | Possible, not generally available. A failed `DETACH`, `ATTACH` or `INSERT` on the `CAS` volume can take effect later: see [failed `ALTER`](/antalya/cas/operations/troubleshooting#failed-alter) and [failed `INSERT`](/antalya/cas/operations/health#failed-insert) |
 | `CAS` as the only storage of a table | Possible, not recommended, not generally available |
 | Servers added and removed dynamically on one shared pool | Possible, not recommended, not generally available |
 

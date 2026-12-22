@@ -110,7 +110,7 @@ All figures from `namespaces_live` on are `NULL` while this server shows no stat
 
 A follower can show the figures of an earlier generation for a round or two: compare `statistics_generation`.
 
-While GC is stopped on every server, or its rounds fail, the statistics do not advance, and `blobs_condemned` does not show the garbage that piles up. Measure it with `SYSTEM CAS FSCK`.
+While GC is stopped on every server, or its rounds fail before they commit, the statistics do not advance, and `blobs_condemned` does not show the garbage that piles up. Measure it with `SYSTEM CAS FSCK`.
 
 ## Live values {#live-values}
 
