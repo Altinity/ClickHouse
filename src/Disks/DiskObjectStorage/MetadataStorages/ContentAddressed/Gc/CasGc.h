@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobChunkSize.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
@@ -543,7 +544,6 @@ struct TxnApplyLedger
 /// (a random u128) is a CALLER obligation — duplicate ids make two leaders indistinguishable.
 class Gc
 {
-    friend class ShardBlobDeleteCoordinator;
     friend class tests::GcRoundPlanSignatureAccess;
 
 public:
@@ -753,52 +753,13 @@ public:
     }
     /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
     void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
-    /// TEST SEAM: called under the wave's lock, on the worker's thread, when the worker takes a chunk (`ended` false) and
-    /// when the chunk ends (`ended` true). Must not throw.
-    void setBlobChunkHookForTest(std::function<void(const BlobChunkSize::Chunk &, bool ended)> hook)
-    {
-        std::lock_guard lock(blob_chunk_mutex);
-        blob_chunk_hook = std::move(hook);
-    }
-
-    enum class BlobDeleteWorkerPoint : uint8_t
-    {
-        BeforeUnansweredReserve,
-        BeforeRetryInsert,
-        WaitForWork,
-        ExitWorker,
-    };
-
-    struct BlobDeleteQueueSnapshot
-    {
-        size_t in_flight;
-        size_t queued_keys;
-    };
-
-    /// Set between rounds. The worker holds the queue mutex except at `BeforeUnansweredReserve`.
-    /// `WaitForWork` and `ExitWorker` report a snapshot under the lock and must not throw.
-    /// The two fault sites pass no snapshot. No hook may wait for another worker.
-    using BlobDeleteWorkerHook = std::function<void(BlobDeleteWorkerPoint, std::optional<BlobDeleteQueueSnapshot> queue_snapshot)>;
-    void setBlobDeleteWorkerHookForTest(BlobDeleteWorkerHook hook) { blob_delete_worker_hook = std::move(hook); }
+    /// Replace all hooks between rounds, after joining every worker. Pass `{}` to clear them.
+    void setBlobDeleteTestHooks(BlobDeleteTestHooks hooks) { blob_delete_test_hooks = std::move(hooks); }
 
     size_t blobDeleteTrialLargerSlotsForTest() const
     {
         std::lock_guard lock(blob_chunk_mutex);
         return blob_chunk_size.trialLargerSlotsForTest();
-    }
-
-    enum class BlobDeleteWaveFaultPoint : uint8_t
-    {
-        CollectJobResults,
-        FinishWave,
-        AfterResultStateTransfer,
-    };
-
-    /// The round thread may inject a failure after join, before or after transferring the result state.
-    /// All three sites run outside the queue lock.
-    void setBlobDeleteWaveFaultHookForTest(std::function<void(BlobDeleteWaveFaultPoint)> hook)
-    {
-        blob_delete_wave_fault_hook = std::move(hook);
     }
 
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
@@ -1175,22 +1136,6 @@ private:
                     GcRoundWorkBudget & work_budget, bool run_orphan_manifest_sweep,
                     const GcEventRound & event_round);
 
-    struct IndexedException
-    {
-        size_t index;
-        std::exception_ptr exception;
-    };
-
-    struct IoJobsResult
-    {
-        /// Jobs enqueued on the pool.
-        size_t scheduled = 0;
-        bool ran_inline = false;
-        /// What a job threw, the pool's first, the calling thread's last.
-        std::vector<std::exception_ptr> job_errors;
-        std::optional<IndexedException> job_schedule_error;
-    };
-
     /// The settlement decisions of one shard in a round, counted where each is made: a decision whose
     /// audit row the outcome-log limits dropped still counts.
     struct OutcomeTally
@@ -1224,12 +1169,13 @@ private:
     /// Runs `job` `count_workers` times at once: `count_workers - 1` times on `pool`, enqueued first, then on the calling thread.
     /// Each run gets its own operation under `op`'s generation and `liveness`. Returns after every enqueued job finished.
     /// A refused enqueue ends the enqueueing; when nothing was enqueued, the calling thread does not run `job` either.
-    IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t count_workers, const CasOperation & op, const Liveness & liveness,
-                                   const std::function<void(CasOperation &)> & job);
+    BlobDeleteJobsResult runRedeleteIoJobs(
+        ThreadPool & pool, size_t count_workers, const CasOperation & op, const Liveness & liveness,
+        const std::function<void(CasOperation &)> & job);
 
     void addWaveStatsToRound(
         RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_assigned, size_t failed_requests,
-        const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const;
+        const BlobDeleteJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const;
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
@@ -1528,9 +1474,7 @@ private:
     std::function<uint64_t()> mono_ms_fn;
     /// Times blob delete requests, which a store can answer in well under a millisecond.
     std::function<uint64_t()> mono_us_fn;
-    std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook;
-    std::function<void(BlobDeleteWaveFaultPoint)> blob_delete_wave_fault_hook;
-    BlobDeleteWorkerHook blob_delete_worker_hook;
+    BlobDeleteTestHooks blob_delete_test_hooks;
 
     /// The successor of a fold cursor, remembered from this process's own fold that ended at an absent
     /// key. In-process only: nothing is persisted and `cas_fold_seal` does not change.

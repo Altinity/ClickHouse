@@ -4,7 +4,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
@@ -276,27 +275,23 @@ bool ShardBlobDeleteCoordinator::hasHigherErrorPriority(const std::exception_ptr
 }
 
 ShardBlobDeleteCoordinator::ShardBlobDeleteCoordinator(
-    Gc & gc, const Gc::RedeleteRoundContext & ctx, const std::vector<BodyDelete> & entries_, size_t concurrency, const Layout & layout_)
+    const BlobDeleteDependencies & dependencies, const std::vector<BodyDelete> & entries_, size_t concurrency, BlobDeleteStats & stats_)
     : entries(entries_)
-    , layout(layout_)
-    , round_number(ctx.event_round.round_number)
-    , shard(ctx.shard)
-    , limit(gc.conditionalDeleteKeyLimit())
-    , attempt_timeout_ms(gc.store->poolConfig().cas_request_budget.attempt_timeout_ms)
+    , layout(dependencies.layout)
+    , round_number(dependencies.round_number)
+    , shard(dependencies.shard)
+    , limit(dependencies.limit)
+    , attempt_timeout_ms(dependencies.attempt_timeout_ms)
     , workers(std::min(std::max<size_t>(concurrency, 1), entries.size()))
-    , blob_chunk_size(gc.blob_chunk_size)
-    , blob_chunk_mutex(gc.blob_chunk_mutex)
+    , blob_chunk_size(dependencies.blob_chunk_size)
+    , blob_chunk_mutex(dependencies.blob_chunk_mutex)
     , delete_queue{.pending_batches = {}, .queued_keys = entries.size()}
-    , answer_counters{ctx.report.bodies_deleted, ctx.report.deleted, ctx.report.absent, ctx.report.replaced}
+    , wave_stats(stats_)
     , blob_entry_states(entries.size(), BlobEntryState::Pending)
     , outcomes_by_blob_entry(entries.size())
-    , logger(gc.logger)
-    , mono_us_fn(gc.mono_us_fn)
-    , test_hooks{
-          .blob_chunk_hook = gc.blob_chunk_hook,
-          .wave_stopped_hook = gc.store->poolConfig().gc_blob_wave_stopped_hook_for_test,
-          .wave_fault_hook = gc.blob_delete_wave_fault_hook,
-          .worker_hook = gc.blob_delete_worker_hook}
+    , logger(dependencies.logger)
+    , mono_us_fn(dependencies.mono_us_fn)
+    , test_hooks(dependencies.test_hooks)
 {
     chassert(!entries.empty());
     chassert(limit > 0 && limit <= kBulkDeleteMaxKeys);
@@ -328,15 +323,15 @@ std::optional<ShardBlobDeleteCoordinator::InFlightDeleteChunk> ShardBlobDeleteCo
     {
         const bool should_wait = delete_queue.shouldWaitForWork();
         if (should_wait && test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::WaitForWork,
-                Gc::BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
+            test_hooks.worker_hook(BlobDeleteWorkerPoint::WaitForWork,
+                BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
         return !should_wait;
     });
     if (delete_queue.stopped || delete_queue.pending_batches.empty())
     {
         if (test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::ExitWorker,
-                Gc::BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
+            test_hooks.worker_hook(BlobDeleteWorkerPoint::ExitWorker,
+                BlobDeleteQueueSnapshot{.in_flight = delete_queue.in_flight, .queued_keys = delete_queue.queued_keys});
         return std::nullopt;
     }
 
@@ -438,19 +433,19 @@ void ShardBlobDeleteCoordinator::recordBlobEntryDeleteOutcome(size_t blob_entry_
 {
     blob_entry_states[blob_entry_position_in_wave] = BlobEntryState::Answered;
     outcomes_by_blob_entry[blob_entry_position_in_wave] = delete_outcome;
-    ++answer_counters.bodies_deleted;
+    ++wave_stats.bodies_deleted;
     switch (delete_outcome)
     {
         case Removal::Removed:
             break;
         case Removal::Gone:
-            ++answer_counters.absent;
+            ++wave_stats.absent;
             break;
         case Removal::Mismatch:
-            ++answer_counters.replaced;
+            ++wave_stats.replaced;
             return;
     }
-    ++answer_counters.deleted;
+    ++wave_stats.deleted;
     ProfileEvents::increment(ProfileEvents::CASBlobsDeleted);
     ProfileEvents::increment(ProfileEvents::CASBlobsDeletedBytes, entries[blob_entry_position_in_wave].entry.size);
 }
@@ -505,7 +500,7 @@ bool ShardBlobDeleteCoordinator::requeueOrRecordFailure(
             max_keys = chunk.onFailed(blob_chunk_size);
         const size_t keys_to_requeue = unanswered_blob_entry_positions.size();
         if (test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
+            test_hooks.worker_hook(BlobDeleteWorkerPoint::BeforeRetryInsert, std::nullopt);
         delete_queue.pending_batches.push_front(
             Batch{.blob_entry_positions = std::move(unanswered_blob_entry_positions), .max_keys = max_keys, .resend = true});
         delete_queue.queued_keys += keys_to_requeue;
@@ -536,7 +531,7 @@ void ShardBlobDeleteCoordinator::completeChunk(InFlightDeleteChunk & chunk, cons
     if (request_error)
     {
         if (test_hooks.worker_hook)
-            test_hooks.worker_hook(Gc::BlobDeleteWorkerPoint::BeforeUnansweredReserve, std::nullopt);
+            test_hooks.worker_hook(BlobDeleteWorkerPoint::BeforeUnansweredReserve, std::nullopt);
         partial_results = request_result.collectUnansweredBlobEntryPositions(chunk.blob_entry_positions);
     }
     const size_t unanswered_keys = partial_results.unanswered_blob_entry_positions.size();
@@ -615,7 +610,7 @@ void ShardBlobDeleteCoordinator::logFailedChunks(const std::vector<FailedChunk> 
         layout.blobKey(entries[first.first_blob_entry_position].entry.ref), getExceptionMessage(first.error, false), others);
 }
 
-void ShardBlobDeleteCoordinator::collectWorkerErrors(const Gc::IoJobsResult & jobs, std::vector<std::exception_ptr> & errors) const
+void ShardBlobDeleteCoordinator::collectWorkerErrors(const BlobDeleteJobsResult & jobs, std::vector<std::exception_ptr> & errors) const
 {
     for (const auto & error : jobs.job_errors)
     {
@@ -626,7 +621,7 @@ void ShardBlobDeleteCoordinator::collectWorkerErrors(const Gc::IoJobsResult & jo
 }
 
 void ShardBlobDeleteCoordinator::recordSchedulingFailure(
-    const Gc::IoJobsResult & jobs,
+    const BlobDeleteJobsResult & jobs,
     uint64_t pending_blob_entries,
     uint64_t & schedule_failures,
     std::vector<std::exception_ptr> & errors) const
@@ -635,10 +630,10 @@ void ShardBlobDeleteCoordinator::recordSchedulingFailure(
     const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
     if (jobs.ran_inline)
         LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
-            "delete the shard: {}", round_number, shard, jobs.job_schedule_error->index, jobs.scheduled + 1, workers, reason);
+            "delete the shard: {}", round_number, shard, jobs.job_schedule_error->worker_index, jobs.scheduled + 1, workers, reason);
     else
         LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
-            "{} re-delete entries were not submitted: {}", round_number, shard, jobs.job_schedule_error->index,
+            "{} re-delete entries were not submitted: {}", round_number, shard, jobs.job_schedule_error->worker_index,
             layout.blobKey(entries.front().entry.ref), pending_blob_entries, reason);
     errors.push_back(jobs.job_schedule_error->exception);
 }
@@ -665,10 +660,10 @@ std::exception_ptr ShardBlobDeleteCoordinator::selectWaveError(
 }
 
 ShardBlobDeleteCoordinator::WaveResult ShardBlobDeleteCoordinator::takeWaveResult(
-    const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&
+    const BlobDeleteJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&
 {
     if (test_hooks.wave_fault_hook)
-        test_hooks.wave_fault_hook(Gc::BlobDeleteWaveFaultPoint::FinishWave);
+        test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::FinishWave);
 
     WaveResult result;
     std::vector<BlobEntryState> joined_entry_states;
@@ -684,7 +679,7 @@ ShardBlobDeleteCoordinator::WaveResult ShardBlobDeleteCoordinator::takeWaveResul
         joined_diagnostics = std::move(diagnostics);
     }
     if (test_hooks.wave_fault_hook)
-        test_hooks.wave_fault_hook(Gc::BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
+        test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
 
     joined_diagnostics.logWarnings(logger, round_number, shard);
     std::vector<std::exception_ptr> errors;

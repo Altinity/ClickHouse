@@ -30,7 +30,10 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcOutcomesFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteCoordinator.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_killable_query.h"
@@ -473,6 +476,192 @@ void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, u
 void expectBodiesPresentOnlyFor(Backend & backend, const Pool & store, const std::set<uint64_t> & present);
 uint64_t failedCounter();
 
+/// Own every borrowed object for the whole test. Only the dependency bundle expires at construction.
+struct DirectBlobDeleteFixture
+{
+    explicit DirectBlobDeleteFixture(size_t blob_count)
+    {
+        backend.pinConditionalBatchDeleteSupport(true);
+        backend.setAttemptTimeoutMs(1000);
+        OperationForTest op(backend);
+        constexpr uint64_t header_size = 256;
+        entries.reserve(blob_count);
+        for (size_t i = 1; i <= blob_count; ++i)
+        {
+            writeBlobBody(backend, layout, numberedBlobHash(i), header_size);
+            const BlobRef ref = blobRefOf(i);
+            auto observed = classifyBlobBody((*op).head(layout.blobKey(ref), Retry::once()), header_size).meta;
+            const auto & meta = observed.value();
+            entries.push_back(BodyDelete{
+                .entry = {.ref = ref, .token = PersistedEtag::capture(meta.etag), .size = meta.size, .delete_pending = true},
+                .observed = std::move(observed)});
+        }
+    }
+
+    BlobDeleteDependencies dependencies(size_t limit)
+    {
+        return {
+            .layout = layout,
+            .limit = limit,
+            .attempt_timeout_ms = backend.attemptTimeoutMs(),
+            .round_number = 1,
+            .shard = 0,
+            .logger = logger,
+            .mono_us_fn = mono_us_fn,
+            .blob_chunk_size = controller,
+            .blob_chunk_mutex = mutex,
+            .test_hooks = hooks};
+    }
+
+    RedeleteDiagnosticsBackend backend;
+    Layout layout{"p"};
+    LoggerPtr logger = getLogger("CasGc");
+    std::function<uint64_t()> mono_us_fn = [] { return uint64_t{0}; };
+    BlobChunkSize controller{8};
+    std::mutex mutex;
+    BlobDeleteTestHooks hooks;
+    std::vector<BodyDelete> entries;
+    size_t bodies_deleted = 0;
+    uint64_t deleted = 0;
+    uint64_t absent = 0;
+    uint64_t replaced = 0;
+    BlobDeleteStats stats{bodies_deleted, deleted, absent, replaced};
+};
+
+}
+
+TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
+{
+    for (const size_t limit : {size_t{1}, kBulkDeleteMaxKeys})
+    {
+        SCOPED_TRACE(limit);
+        DirectBlobDeleteFixture fixture(1);
+        OperationForTest op(fixture.backend);
+        const auto & entry = fixture.entries.front().entry;
+        const String key = fixture.layout.blobKey(entry.ref);
+        size_t requests = 0;
+        fixture.backend.delete_chunk_hook = [&](const auto & removals, TransportAccess &)
+        {
+            ++requests;
+            ASSERT_EQ(removals.size(), 1u);
+            EXPECT_EQ(removals.front().key, key);
+            EXPECT_EQ(removals.front().expected_token, entry.token.value);
+        };
+
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(limit), fixture.entries, 1, fixture.stats);
+        ASSERT_EQ(coordinator.workerCount(), 1u);
+        coordinator.runWorkerLoop(*op);
+        EXPECT_EQ(requests, 1u);
+        EXPECT_FALSE((*op).head(key, Retry::once()));
+        EXPECT_EQ(fixture.bodies_deleted, 1u);
+        EXPECT_EQ(fixture.deleted, 1u);
+        EXPECT_EQ(fixture.absent, 0u);
+        EXPECT_EQ(fixture.replaced, 0u);
+
+        uint64_t schedule_failures = 0;
+        size_t failed_entries = 0;
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true}, schedule_failures, failed_entries);
+        EXPECT_FALSE(result.error);
+        ASSERT_EQ(result.outcomes_by_blob_entry.size(), 1u);
+        EXPECT_EQ(result.outcomes_by_blob_entry.front(), Removal::Removed);
+        EXPECT_EQ(schedule_failures, 0u);
+        EXPECT_EQ(failed_entries, 0u);
+    }
+}
+
+#ifdef DEBUG_OR_SANITIZER_BUILD
+TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsEmptyEntries)
+{
+    DirectBlobDeleteFixture fixture(0);
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(1), fixture.entries, 1, fixture.stats), R"(!entries\.empty\(\))");
+}
+
+TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsZeroLimit)
+{
+    DirectBlobDeleteFixture fixture(1);
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(0), fixture.entries, 1, fixture.stats),
+        "limit > 0 && limit <= kBulkDeleteMaxKeys");
+}
+
+TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsOversizedLimit)
+{
+    DirectBlobDeleteFixture fixture(1);
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(kBulkDeleteMaxKeys + 1), fixture.entries, 1, fixture.stats),
+        "limit > 0 && limit <= kBulkDeleteMaxKeys");
+}
+#endif
+
+TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
+{
+    /// With eight workers and eight keys per regular request, 512 entries admit a 32-key trial.
+    DirectBlobDeleteFixture fixture(512);
+    OperationForTest op(fixture.backend);
+    size_t assignments = 0;
+    BlobChunkSize::Chunk first_chunk;
+    fixture.hooks.blob_chunk_hook = [&](const BlobChunkSize::Chunk & chunk, bool ended)
+    {
+        if (ended)
+            return;
+        if (assignments == 0)
+            first_chunk = chunk;
+        ++assignments;
+    };
+    size_t fault_hits = 0;
+    fixture.backend.delete_chunk_hook = [&](const auto & removals, TransportAccess &)
+    {
+        ++fault_hits;
+        EXPECT_EQ(removals.size(), 32u);
+        throw DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected trial delete marker");
+    };
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "injected trial delete marker", [&]
+    {
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(32), fixture.entries, kBlobTrialMinWorkers, fixture.stats);
+        ASSERT_EQ(coordinator.workerCount(), kBlobTrialMinWorkers);
+        /// One inline loop exercises the first assignment without racing any pool workers.
+        coordinator.runWorkerLoop(*op);
+        EXPECT_EQ(assignments, 1u);
+        EXPECT_EQ(first_chunk.kind, BlobChunkSize::Kind::TrialLarger);
+        EXPECT_EQ(first_chunk.keys, 32u);
+        EXPECT_EQ(fault_hits, 1u);
+        {
+            std::lock_guard lock(fixture.mutex);
+            EXPECT_TRUE(fixture.controller.trialRunning());
+            EXPECT_EQ(fixture.controller.trialLargerSlotsForTest(), 0u);
+        }
+        uint64_t schedule_failures = 0;
+        size_t failed_entries = 0;
+        auto result = std::move(coordinator).takeWaveResult({.ran_inline = true}, schedule_failures, failed_entries);
+        EXPECT_EQ(failed_entries, fixture.entries.size());
+        EXPECT_EQ(fixture.deleted, 0u);
+        result.rethrowIfFailed();
+    });
+    {
+        std::lock_guard lock(fixture.mutex);
+        EXPECT_FALSE(fixture.controller.trialRunning());
+        EXPECT_EQ(fixture.controller.next(32), 8u);
+    }
+
+    /// The backend threw before removing any keys. Reuse eight of those unchanged observations.
+    fixture.backend.delete_chunk_hook = {};
+    fixture.entries.resize(8);
+    assignments = 0;
+    {
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(4), fixture.entries, 1, fixture.stats);
+        coordinator.runWorkerLoop(*op);
+        EXPECT_EQ(assignments, 2u);
+        EXPECT_EQ(first_chunk.kind, BlobChunkSize::Kind::Regular);
+        EXPECT_EQ(first_chunk.keys, 4u);
+        uint64_t schedule_failures = 0;
+        size_t failed_entries = 0;
+        auto result = std::move(coordinator).takeWaveResult({.ran_inline = true}, schedule_failures, failed_entries);
+        EXPECT_FALSE(result.error);
+        EXPECT_EQ(failed_entries, 0u);
+        EXPECT_EQ(fixture.deleted, 8u);
+        EXPECT_EQ(fixture.absent, 0u);
+        EXPECT_EQ(fixture.replaced, 0u);
+    }
+    EXPECT_EQ(fault_hits, 1u);
 }
 
 TEST(CASGCRedeleteConcurrency, ParallelRedeleteReclaimsEveryBlob)
@@ -3467,8 +3656,9 @@ struct ChunkSizeFixture
         VirtualRetryClock::installOn(store);
         gc = std::make_unique<Gc>(store, kGc, std::function<uint64_t()>{}, [clock = mono_us] { return clock->load() / 1000; });
         gc->setBlobDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
-        gc->setBlobChunkHookForTest([gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate)](
-                                        const BlobChunkSize::Chunk & chunk, bool ended) { gate->onChunk(chunk, ended); });
+        auto request_order_gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate);
+        gc->setBlobDeleteTestHooks({
+            .blob_chunk_hook = [gate = std::move(request_order_gate)](const BlobChunkSize::Chunk & chunk, bool ended) { gate->onChunk(chunk, ended); }});
     }
 
     BlobSet publish(const String & name, uint64_t first, uint64_t count)
@@ -4630,7 +4820,7 @@ TEST(CASGCRedeleteConcurrency, ForeignDeleteMarkerKeepsAllAnswersAndFailsTheRoun
 namespace
 {
 
-void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_point)
+void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
 {
     struct ErrorCase
     {
@@ -4679,13 +4869,14 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
         const auto round_thread = std::this_thread::get_id();
         std::atomic<size_t> pooled_chunks_ended{0};
         std::atomic<size_t> inline_chunks_ended{0};
-        gc.setBlobChunkHookForTest([&](const BlobChunkSize::Chunk &, bool ended)
+        size_t fault_hits = 0;
+        BlobDeleteTestHooks hooks;
+        hooks.blob_chunk_hook = [&](const BlobChunkSize::Chunk &, bool ended)
         {
             if (ended)
                 ++(std::this_thread::get_id() == round_thread ? inline_chunks_ended : pooled_chunks_ended);
-        });
-        size_t fault_hits = 0;
-        gc.setBlobDeleteWaveFaultHookForTest([&](Gc::BlobDeleteWaveFaultPoint point)
+        };
+        hooks.wave_fault_hook = [&](BlobDeleteWaveFaultPoint point)
         {
             if (point != fault_point)
                 return;
@@ -4694,7 +4885,8 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
             EXPECT_EQ(inline_chunks_ended.load(), 1u);
             EXPECT_EQ(pooled_chunks_ended.load(), 1u);
             throw DB::Exception(bookkeeping_error, "injected wave bookkeeping");
-        });
+        };
+        gc.setBlobDeleteTestHooks(std::move(hooks));
 
         auto rows = std::make_shared<PendingDeletesRows>();
         gc.setPhaseSink(recordPendingDeletes(rows));
@@ -4705,6 +4897,7 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
             gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
         });
 
+        gc.setBlobDeleteTestHooks({});
         EXPECT_EQ(fault_hits, 1u);
         EXPECT_EQ(backend->requests(), 2u);
         for (size_t i = 0; i < pending.size(); ++i)
@@ -4714,7 +4907,7 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
         EXPECT_EQ(apply_calls, 0u);
         ASSERT_EQ(rows->rows.size(), 1u);
         /// Both requests reached the backend. Only `CollectJobResults` fails before `addWaveStatsToRound` counts the two chunks.
-        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == Gc::BlobDeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
+        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == BlobDeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
         /// All three faults precede the count of entries without a delete outcome.
         EXPECT_EQ(progress.body_delete_failed, 0u);
         const auto after = read_state();
@@ -4728,18 +4921,18 @@ void checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint fault_poin
 
 TEST(CASGCRedeleteConcurrency, RunnerResultFailurePreservesErrorPrecedence)
 {
-    checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::CollectJobResults);
+    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::CollectJobResults);
 }
 
 TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
 {
-    checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::FinishWave);
+    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::FinishWave);
 }
 
 /// The detached failure list is destroyed during unwinding. The coordinator must still have the ranked request error.
 TEST(CASGCRedeleteConcurrency, ResultTransferFailurePreservesErrorPrecedence)
 {
-    checkWaveBookkeepingErrorPrecedence(Gc::BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
+    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
 }
 
 TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)
@@ -4884,14 +5077,14 @@ TEST(CASGCRedeleteConcurrency, OneKeyRequestIsNotResentAfterADeleteMarkerStopsTh
         /// One key per request, so every request retries under the standard policy.
         config.gc_bulk_delete_chunk_keys = 1;
         config.skip_access_check = true;
-        config.gc_blob_wave_stopped_hook_for_test = [&]
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        gc.setBlobDeleteTestHooks({.wave_stopped_hook = [&]
         {
             std::lock_guard lock(mutex);
             wave_stopped = true;
             changed.notify_all();
-        };
-        auto store = Pool::open(backend, std::move(config));
-        Gc gc(store, kGc);
+        }});
         untimeBlobDeletes(gc);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
         ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -4951,14 +5144,14 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     config.gc_shards = 1;
     config.gc_bulk_delete_chunk_keys = 1;
     config.skip_access_check = true;
-    config.gc_blob_wave_stopped_hook_for_test = [&]
+    auto store = Pool::open(backend, std::move(config));
+    Gc gc(store, kGc);
+    gc.setBlobDeleteTestHooks({.wave_stopped_hook = [&]
     {
         std::lock_guard lock(mutex);
         wave_stopped = true;
         changed.notify_all();
-    };
-    auto store = Pool::open(backend, std::move(config));
-    Gc gc(store, kGc);
+    }});
     untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     driveUntilAllGraduated(*backend, gc, store, kFaultedBlob);
@@ -5025,7 +5218,7 @@ std::exception_ptr slowDown()
     return std::make_exception_ptr(DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "Please reduce your request rate."));
 }
 
-using WorkerPoint = Gc::BlobDeleteWorkerPoint;
+using WorkerPoint = BlobDeleteWorkerPoint;
 
 class ChunkCompletionFaultTest : public ::testing::TestWithParam<WorkerPoint> {};
 
@@ -5068,14 +5261,17 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
     size_t held_ends = 0;
     size_t fault_hits = 0;
     bool held_reply_ready = false;
-    std::optional<Gc::BlobDeleteQueueSnapshot> queue_before_fault;
-    std::optional<Gc::BlobDeleteQueueSnapshot> queue_after_fault;
-    std::optional<Gc::BlobDeleteQueueSnapshot> queue_at_held_exit;
+    std::optional<BlobDeleteQueueSnapshot> queue_before_fault;
+    std::optional<BlobDeleteQueueSnapshot> queue_after_fault;
+    std::optional<BlobDeleteQueueSnapshot> queue_at_held_exit;
     std::vector<String> faulted_keys;
     const auto fault_point = GetParam();
 
-    gc.setBlobChunkHookForTest([&](const BlobChunkSize::Chunk & chunk, bool ended)
+    std::atomic<size_t> hook_calls{0};
+    BlobDeleteTestHooks hooks;
+    hooks.blob_chunk_hook = [&](const BlobChunkSize::Chunk & chunk, bool ended)
     {
+        ++hook_calls;
         if (chunk.kind != BlobChunkSize::Kind::TrialLarger)
             return;
         std::lock_guard lock(mutex);
@@ -5091,9 +5287,10 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
             ++faulted_ends;
         else if (worker == held_worker)
             ++held_ends;
-    });
-    gc.setBlobDeleteWorkerHookForTest([&](WorkerPoint point, std::optional<Gc::BlobDeleteQueueSnapshot> queue_snapshot)
+    };
+    hooks.worker_hook = [&](WorkerPoint point, std::optional<BlobDeleteQueueSnapshot> queue_snapshot)
     {
+        ++hook_calls;
         std::lock_guard lock(mutex);
         const auto worker = std::this_thread::get_id();
         if (point == fault_point && worker == faulted_worker)
@@ -5124,7 +5321,8 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
                 queue_after_fault = queue_snapshot;
         }
         changed.notify_all();
-    });
+    };
+    gc.setBlobDeleteTestHooks(std::move(hooks));
     backend.reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
     {
         std::unique_lock lock(mutex);
@@ -5163,8 +5361,7 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
         gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
     });
     backend.reply = {};
-    gc.setBlobDeleteWorkerHookForTest({});
-    gc.setBlobChunkHookForTest({});
+    gc.setBlobDeleteTestHooks({});
 
     EXPECT_EQ(trials_taken, 2u);
     EXPECT_EQ(fault_hits, 1u);
@@ -5209,8 +5406,10 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
     EXPECT_EQ(after.snap_generation, before.snap_generation);
     EXPECT_EQ(after.snap_attempt, before.snap_attempt);
 
+    const size_t calls_before_recovery = hook_calls.load();
     store.renewWatermarkOnce();
     EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, expected_recovery_sends.size());
+    EXPECT_EQ(hook_calls.load(), calls_before_recovery);
     sends.clear();
     for (const auto & request : backend.takeRequests())
         for (const String & key : request)

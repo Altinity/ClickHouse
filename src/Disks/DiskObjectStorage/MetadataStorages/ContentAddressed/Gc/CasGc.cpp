@@ -751,11 +751,11 @@ void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & bod
         ctx.outcomes[ctx.shard].entries.push_back(std::move(outcome));
 }
 
-Gc::IoJobsResult Gc::runRedeleteIoJobs(
+BlobDeleteJobsResult Gc::runRedeleteIoJobs(
     ThreadPool & pool, const size_t count_workers, const CasOperation & op, const Liveness & liveness,
     const std::function<void(CasOperation &)> & job)
 {
-    IoJobsResult result;
+    BlobDeleteJobsResult result;
     ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::CAS_GC_REDELETE);
     std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
     handles.reserve(count_workers);
@@ -784,7 +784,7 @@ Gc::IoJobsResult Gc::runRedeleteIoJobs(
     }
     catch (...)
     {
-        result.job_schedule_error = IndexedException{result.scheduled, std::current_exception()};
+        result.job_schedule_error = BlobDeleteJobsResult::SchedulingFailure{result.scheduled, std::current_exception()};
     }
 
     std::exception_ptr inline_error;
@@ -803,8 +803,8 @@ Gc::IoJobsResult Gc::runRedeleteIoJobs(
     }
 
     ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles);
-    if (blob_delete_wave_fault_hook)
-        blob_delete_wave_fault_hook(BlobDeleteWaveFaultPoint::CollectJobResults);
+    if (blob_delete_test_hooks.wave_fault_hook)
+        blob_delete_test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::CollectJobResults);
     for (const auto & handle : handles)
     {
         try
@@ -823,7 +823,7 @@ Gc::IoJobsResult Gc::runRedeleteIoJobs(
 
 void Gc::addWaveStatsToRound(
     RedeleteRoundContext & ctx, uint64_t elapsed_us, uint64_t chunks_assigned, size_t failed_requests,
-    const IoJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const
+    const BlobDeleteJobsResult & jobs, const ConditionalDeleteAttemptStats & attempt_stats) const
 {
     ctx.delete_blob_wave_microseconds += elapsed_us;
 
@@ -847,14 +847,34 @@ void Gc::redeleteBlobs(
     if (entries.empty())
         return;
 
-    ShardBlobDeleteCoordinator coordinator(*this, ctx, entries, concurrency, layout);
+    BlobDeleteStats stats{
+        .bodies_deleted = ctx.report.bodies_deleted,
+        .deleted = ctx.report.deleted,
+        .absent = ctx.report.absent,
+        .replaced = ctx.report.replaced};
+    /// Shards run sequentially. The previous coordinator must release its trial state before the next one configures it.
+    ShardBlobDeleteCoordinator coordinator(
+        BlobDeleteDependencies{
+            .layout = layout,
+            .limit = conditionalDeleteKeyLimit(),
+            .attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms,
+            .round_number = ctx.event_round.round_number,
+            .shard = ctx.shard,
+            .logger = logger,
+            .mono_us_fn = mono_us_fn,
+            .blob_chunk_size = blob_chunk_size,
+            .blob_chunk_mutex = blob_chunk_mutex,
+            .test_hooks = blob_delete_test_hooks},
+        entries,
+        concurrency,
+        stats);
     /// Refuse new attempts, including a retry already taken by a worker, as soon as the wave stops.
     const Liveness is_attempt_allowed_by_wave = [&coordinator] { return !coordinator.isStopped(); };
     ShardBlobDeleteCoordinator::WaveResult result;
     try
     {
         const uint64_t wave_started_us = mono_us_fn();
-        const IoJobsResult jobs = runRedeleteIoJobs(
+        const BlobDeleteJobsResult jobs = runRedeleteIoJobs(
             pool, coordinator.workerCount(), op, is_attempt_allowed_by_wave,
             [&coordinator](CasOperation & job_op) { coordinator.runWorkerLoop(job_op); });
         const uint64_t wave_ended_us = mono_us_fn();

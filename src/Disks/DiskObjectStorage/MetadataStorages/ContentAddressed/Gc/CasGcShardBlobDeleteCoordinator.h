@@ -1,7 +1,10 @@
 #pragma once
 
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
+#include <Common/Logger.h>
 #include <base/defines.h>
+#include <base/types.h>
 
 #include <condition_variable>
 #include <cstddef>
@@ -15,6 +18,34 @@
 
 namespace DB::Cas
 {
+
+struct BodyDelete;
+class Layout;
+
+/// The coordinator copies the scalar settings and borrows the referenced objects through destruction.
+/// Only one live coordinator may use a given controller and its mutex, even between requests.
+struct BlobDeleteDependencies
+{
+    const Layout & layout;
+    size_t limit;
+    uint64_t attempt_timeout_ms;
+    uint64_t round_number;
+    uint64_t shard;
+    const LoggerPtr & logger;
+    const std::function<uint64_t()> & mono_us_fn;
+    BlobChunkSize & blob_chunk_size;
+    std::mutex & blob_chunk_mutex;
+    const BlobDeleteTestHooks & test_hooks;
+};
+
+/// Acknowledged outcomes must reach the round report even if collecting worker results throws.
+struct BlobDeleteStats
+{
+    size_t & bodies_deleted;
+    uint64_t & deleted;
+    uint64_t & absent;
+    uint64_t & replaced;
+};
 
 /// Coordinates conditional blob deletes for one shard. The runner joins its workers before the round applies their answers.
 class ShardBlobDeleteCoordinator
@@ -32,8 +63,9 @@ public:
         }
     };
 
+    /// Borrow `entries_` in fold order and `stats_` through destruction. Join all workers before consuming results.
     ShardBlobDeleteCoordinator(
-        Gc & gc, const Gc::RedeleteRoundContext & ctx, const std::vector<BodyDelete> & entries_, size_t concurrency, const Layout & layout_);
+        const BlobDeleteDependencies & dependencies, const std::vector<BodyDelete> & entries_, size_t concurrency, BlobDeleteStats & stats_);
     ~ShardBlobDeleteCoordinator();
 
     size_t workerCount() const { return workers; }
@@ -48,20 +80,12 @@ public:
 
     /// Consume the outcomes once after join and statistics collection. Do not retry if this throws.
     /// The caller can still read `rankedRequestError` while handling the exception.
-    WaveResult takeWaveResult(const Gc::IoJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&;
+    WaveResult takeWaveResult(const BlobDeleteJobsResult & jobs, uint64_t & schedule_failures, size_t & failed_blob_entries) &&;
 
     /// Both errors must be present. An equal priority keeps the previously selected error.
     static bool hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous);
 
 private:
-    struct DeleteAnswerCounters
-    {
-        size_t & bodies_deleted;
-        uint64_t & deleted;
-        uint64_t & absent;
-        uint64_t & replaced;
-    };
-
     /// Positions in the wave's `entries`, in fold order. A retry sends at most `max_keys` at a time.
     struct Batch
     {
@@ -126,14 +150,6 @@ private:
         String first_ceiling_lowering;
     };
 
-    struct TestHooks
-    {
-        const std::function<void(const BlobChunkSize::Chunk &, bool)> & blob_chunk_hook;
-        const std::function<void()> & wave_stopped_hook;
-        const std::function<void(Gc::BlobDeleteWaveFaultPoint)> & wave_fault_hook;
-        const Gc::BlobDeleteWorkerHook & worker_hook;
-    };
-
     struct FailedChunk;
     struct InFlightDeleteChunk;
 
@@ -163,9 +179,9 @@ private:
         TSA_REQUIRES(blob_chunk_mutex);
 
     void logFailedChunks(const std::vector<FailedChunk> & failed_chunks, uint64_t failed_chunk_entries) const;
-    void collectWorkerErrors(const Gc::IoJobsResult & jobs, std::vector<std::exception_ptr> & errors) const;
+    void collectWorkerErrors(const BlobDeleteJobsResult & jobs, std::vector<std::exception_ptr> & errors) const;
     void recordSchedulingFailure(
-        const Gc::IoJobsResult & jobs,
+        const BlobDeleteJobsResult & jobs,
         uint64_t pending_blob_entries,
         uint64_t & schedule_failures,
         std::vector<std::exception_ptr> & errors) const;
@@ -185,7 +201,7 @@ private:
     std::condition_variable queue_changed;
     DeleteQueueState delete_queue TSA_GUARDED_BY(blob_chunk_mutex);
 
-    const DeleteAnswerCounters answer_counters;
+    BlobDeleteStats & wave_stats TSA_GUARDED_BY(blob_chunk_mutex);
     /// After join the round thread takes these values under the lock and processes them after unlocking.
     std::vector<BlobEntryState> blob_entry_states TSA_GUARDED_BY(blob_chunk_mutex);
     std::vector<std::optional<Removal>> outcomes_by_blob_entry TSA_GUARDED_BY(blob_chunk_mutex);
@@ -195,7 +211,7 @@ private:
 
     const LoggerPtr & logger;
     const std::function<uint64_t()> & mono_us_fn;
-    const TestHooks test_hooks;
+    const BlobDeleteTestHooks & test_hooks;
 };
 
 }
