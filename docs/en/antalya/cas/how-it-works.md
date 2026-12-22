@@ -207,7 +207,7 @@ For developers: [part lifecycle](/antalya/cas/architecture/part-lifecycle), [rep
 
 - `GC` is stopped on every server that can lead. Fix: `SYSTEM CAS GC START <disk>`, or set `cas_gc_enabled` back to `true` and restart.
 - A `FREEZE` snapshot still uses the blobs. Fix: `SYSTEM UNFREEZE`.
-- A dead server was never removed from the pool. Fix: `SYSTEM CAS DROP POOL MEMBER`.
+- A dead server was never removed from the pool. Fix: [remove a dead server](/antalya/cas/operations/servers#remove-dead).
 - The bucket has soft delete: `GC` deletes the object, but the store keeps it until its retention ends. Fix: turn soft delete off for the prefix.
 
 Checks: [one server leads `GC`](/antalya/cas/operations/health#check-gc-leader), [garbage does not pile up](/antalya/cas/operations/health#check-garbage), [`GC` does not run](/antalya/cas/operations/health#gc-not-running).

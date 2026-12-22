@@ -32,7 +32,7 @@ Healthy: every writing server is `Live` with `is_read_only` = `0` and `can_write
 
 | I see | Go to |
 |---|---|
-| `state` is `IdentityLost` | Waiting does not help. Do not restart yet: [identity errors](/antalya/cas/reference/errors#identity-and-members) |
+| `state` is `IdentityLost` or `PoolReplaced` | Waiting does not help. Do not restart yet: [identity errors](/antalya/cas/reference/errors#identity-and-members) |
 | `state` is `WritesPaused` or another value that is not `Live`; or `INSERT` fails with code 210 | [Bad state A](#writes-paused) |
 | An `INSERT` failed with a CAS error: was the data written? | [Failed insert](#failed-insert) |
 | No `GC` leader, `Stopped`, garbage grows | [Bad state B](#gc-not-running), [E](#garbage-piling-up) |
@@ -353,7 +353,7 @@ SELECT name, code, value, last_error_time, last_error_message FROM system.errors
 **Do not retry an `INSERT` only because it failed.** A CAS commit error can leave the part written, not written, or unknown. The message says which. Read the rules below, then the section of your table engine: [`ReplicatedMergeTree`](#failed-insert-replicated) or [`MergeTree`](#failed-insert-mergetree).
 
 - **Deduplication.** Off by default on `MergeTree` (`non_replicated_deduplication_window = 0`). On by default on `ReplicatedMergeTree`, but not for an `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`. A `MergeTree` table deduplicates inserts when `non_replicated_deduplication_window` is above `0`.
-- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part. Otherwise reconcile.
+- **Several parts: a retry can duplicate rows.** An `INSERT` into several partitions or blocks commits its parts one at a time, and the parts before the error stay. Without deduplication, "retry" below is safe only for an `INSERT` of one part; for several parts, reconcile. With deduplication, repeat the whole `INSERT` unchanged.
 - **Materialized views.** A verdict is about the part of the table that failed. The source table and other views of the same `INSERT` can already hold their rows: check each table.
 - **No error at all.** While `state` is `WritesPaused`, an `INSERT` can wait for many minutes without an answer. When the store returns, the server finishes the query, and only the blocks already past the commit step are there. Cancel on the client side and treat the outcome as unknown: on `ReplicatedMergeTree` like code 319, on `MergeTree` [reconcile](#failed-insert-reconcile).
 
@@ -386,7 +386,7 @@ A table whose later writes fail with `this write was not attempted`: [wedged tab
 
 **On a table that deduplicates inserts, a plain retry can lose rows.** The table records the block before the last commit step and keeps the record if that step fails. A retry of the same block is then reported as success and writes nothing. The log has `Block with ID ... already exists as part ...; ignoring it`. Use the last column.
 
-Find the first phrase of this list that the message contains. One message can hold another inside brackets, so the order matters: the first match decides.
+**The table is about one part. For an `INSERT` of several parts, read [the rule](#failed-insert) first.** Find the first phrase of this list that the message contains. One message can hold another inside brackets, so the order matters: the first match decides.
 
 | Message contains | Rows of this part appear? | Can a retry duplicate them? | Do: `MergeTree` without deduplication | Do: `MergeTree` with deduplication |
 |---|---|---|---|---|

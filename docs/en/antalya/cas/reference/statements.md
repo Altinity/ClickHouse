@@ -38,7 +38,7 @@ Errors that any statement can return:
 | `Unknown disk <disk>` | `UNKNOWN_DISK` | No disk of that name |
 | `Content-addressed disk is opened read-only: <what> is rejected` | `READONLY` | The disk has `<readonly>true</readonly>`. Applies to `GC RUN`, `GC REBUILD`, `GC START`, `DROP POOL MEMBER` |
 | `Garbage collection is not enabled on this content-addressed disk` | `BAD_ARGUMENTS` | `cas_gc_enabled` is off. Applies to `GC RUN`, `GC REBUILD`, `GC START` |
-| `content-addressed disk '<disk>' -- mount lease not held; ... TRANSIENT unavailability, not damage` | `NETWORK_ERROR` | The disk is not `Live` now (a lease blip). Wait for `Live`, then run the statement again. A disk in `IdentityLost` or forgotten by `SYSTEM CAS FORGET` refuses with its own message: restart the server |
+| `content-addressed disk '<disk>' -- mount lease not held; ... TRANSIENT unavailability, not damage` | `NETWORK_ERROR` | The disk is not `Live` now (a lease blip). Wait for `Live`, then run the statement again. A disk in `IdentityLost` refuses with its own message: see [identity errors](/antalya/cas/reference/errors#identity-and-members) before you restart. After `SYSTEM CAS FORGET`, restart the server |
 
 ### Privileges {#privileges}
 
@@ -260,7 +260,7 @@ Queues a rebuild of the `GC` state from the ref logs, the ref snapshots and the 
 - `gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD`;
 - a refusal from [`GC` refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
 
-**If `gc/state` is absent or does not decode, list the fold seals first:** `aws s3 ls s3://<bucket>/<pool prefix>/gc/gen/ --recursive | grep fold_seal`. **If the list is empty, do not rebuild:** [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). A rebuild that finds no seal logs `PROCEEDING AS NEVER-SEALED` and loses the holds that protect live blobs, so `GC` can delete these blobs.
+**If `gc/state` is absent or does not decode, list the fold seals first:** `aws s3 ls s3://BUCKET/POOL_PREFIX/gc/gen/ --recursive | grep fold_seal` (for a store other than AWS S3, add `--endpoint-url URL`; an error is not an empty list). **If the list is empty, do not rebuild:** [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug). A rebuild that finds no seal logs `PROCEEDING AS NEVER-SEALED` and loses the holds that protect live blobs, so `GC` can delete these blobs.
 
 ```sql
 SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas

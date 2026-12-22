@@ -50,7 +50,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 |---|---|---|
 | `SELECT` fails with code 210 and `refused until the mount lease renewal is confirmed` | The lease has too little time left | [Code 210](#code-210) |
 | `SELECT` from the `CAS` volume is slow | Cold parts are read from the bucket | [Caches](/antalya/cas/deployment#caches), [store latency](/antalya/cas/operations/debugging#slow-inserts-latency) |
-| An S3 `NoSuchKey` on a key under `blobs/` | A blob body is missing | [Missing blob](#missing-blob) |
+| An S3 `NoSuchKey` on a key under `blobs/`, or `live ref names manifest at ... but its object is missing` | A blob or a manifest is missing | [Missing blob](#missing-blob) |
 | `CORRUPTED_DATA` on a read | Data loss, or a damaged ref log | [Check-tool findings](#fsck-findings) |
 | `CHECK TABLE` reports `file ... .tmp_proj not in manifest` (code 107) | A projection part that was rebuilt | [Detached part with a prefix](#attach-prefixed-detached-part) |
 | Part metadata looks stale after an out-of-band change to the pool | A cache serves a retained view | [Other symptoms](#other-symptoms) |
@@ -107,7 +107,7 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 | `refused until the mount lease renewal is confirmed` | The lease has too little time left. A read of table refs is refused with no store request. `CASAdmissionRefusedReads` rises | A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides. Anything else: retry after the renewal |
 | `lost or re-armed its lease` | The lease was lost and the server is remounting | Wait for `Live`. A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides |
 | `gave up at the lease deadline after zero attempt(s)`, for example from `CREATE TABLE` | Writes are paused. This step sent nothing | A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides. A failed `ALTER`: see [failed `ALTER`](#failed-alter). A `CREATE TABLE`: repeat it when the disk is `Live` |
-| `was not sent: the mount lease has too little time left` | Writes are paused. The manifest upload was refused before any request. `CASRequestGaveUp`, `CASRetryLater` and `CASMountWritePauses` rise; `CASAdmissionRefusedWrites` does not | Retry when the disk is `Live`: the part was not written |
+| `was not sent: the mount lease has too little time left` | Writes are paused. The manifest upload was refused before any request. `CASRequestGaveUp`, `CASRetryLater` and `CASMountWritePauses` rise; `CASAdmissionRefusedWrites` does not | A failed `INSERT`: [failed insert](/antalya/cas/operations/health#failed-insert) decides. Anything else: retry when the disk is `Live` |
 
 1. Read `state`, `state_detail` and `last_lease_renewal_error` in `system.cas_disks`. [Bad state A](/antalya/cas/operations/health#writes-paused) lists the causes.
 2. Fix the path to the store. The disk returns to `Live` by itself after a confirmed renewal.
@@ -511,7 +511,7 @@ The wrong prefix keeps its copy of the data. `CAS` does not clean it up, and del
 
 ### A blob is missing from the store {#missing-blob}
 
-A query fails with an S3 `NoSuchKey` (`The specified key does not exist`) on a key under `blobs/`. A missing manifest fails with `live ref names manifest at ... but its object is missing`: do the same, without step 2.
+A query fails with an S3 `NoSuchKey` (`The specified key does not exist`) on a key under `blobs/`. A missing manifest fails with `live ref names manifest at <key> but its object is missing`. Do the same, but use `event_type = 'ManifestRead'` in step 2 (`ref_name` is empty) and read `manifests_missing_or_mismatched` in step 3.
 
 1. **[Stop `GC` on every server of the pool](/antalya/cas/operations/debugging#hold-gc) first.** Do it before any scan: `GC STOP` waits for a running `FSCK`.
 2. List the failed reads:
