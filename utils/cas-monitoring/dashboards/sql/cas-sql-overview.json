@@ -681,7 +681,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. Each pool has a row in the table below. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
+   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. A pool with `GC` disabled on every server is not counted here or in `≠1 leader`, and has no row in the tables. The table `Scheduler state per server` on the GC dashboard shows its servers as `Disabled`. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
    "targets": [
     {
      "datasource": {
@@ -1131,7 +1131,7 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan of each pool, added up: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. A failed or partial scan with no findings is shown by `Fsck result` and `Fsck scan`, not here. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "Hard findings of the newest fsck scan of each pool, added up: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A failed or partial scan with no findings is shown by `Fsck result` and `Fsck scan`, not here. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
@@ -1306,7 +1306,7 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Worst result over the newest fsck scan of each pool: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "Worst result over the newest fsck scan of each pool: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "datasource": {
@@ -1395,7 +1395,7 @@
   {
    "type": "stat",
    "title": "Fsck scan",
-   "description": "`Partial` when the newest stored fsck scan of any pool left namespaces unchecked. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "`Partial` when the newest stored fsck scan of any pool left namespaces unchecked. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "datasource": {
@@ -2754,7 +2754,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or the last round of its leader failed.",
+   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, its pool has no leader, or the last round of its leader failed.",
    "targets": [
     {
      "datasource": {
@@ -3331,8 +3331,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
-     "rawQuery": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
+     "query": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
+     "rawQuery": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",

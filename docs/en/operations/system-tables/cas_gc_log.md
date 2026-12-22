@@ -64,7 +64,7 @@ The round in flight is in [`system.cas_gc`](/operations/system-tables/cas_gc).
 | `blobs_already_absent` | `UInt64` | The part of `blobs_deleted` answered as already absent. |
 | `blobs_replaced` | `UInt64` | Blob deletes refused because the body has a newer version. |
 | `blobs_spared` | `UInt64` | Condemned blobs referenced again and left alone. |
-| `blob_delete_failures` | `UInt64` | Pending rows with a failed `HEAD` or blob-delete job, plus one per refused job enqueue. A failure fails the round. Its rows stay `pending` and the next round retries them. |
+| `blob_delete_failures` | `UInt64` | Pending rows with a failed `HEAD`, or without a recorded answer to their delete. A refused worker enqueue is counted in `delete_chunk_job_schedule_failures`, not here. A failure fails the round. Its rows stay `pending` and the next round retries them. |
 | `blob_deletes_answered` | `UInt64` | Blob deletes that got any answer: removed, already gone or replaced. |
 | `manifests_deleted` | `UInt64` | Manifests of removed parts whose delete request returned. A batch delete does not tell removed from already absent. |
 | `mounts_fenced` | `UInt64` | Mounts with an expired lease that the attempt fenced. |
@@ -183,7 +183,7 @@ Keys ending in `_microseconds` are durations. Keys starting with `is_` are `0` o
 | `WritePoolStatistics` | `is_blob_sums_known` | `1` when the four blob figures of the fold seal are known. |
 | `WritePoolStatistics` | `is_manifest_sums_known` | `1` when the four manifest figures of the fold seal are known. |
 | `DeleteScheduledBlobs` | `blob_delete_jobs_scheduled` | Blob-delete workers enqueued on the I/O pool. One more worker runs on the round thread, so a shard that needs one worker enqueues none. |
-| `DeleteScheduledBlobs` | `blob_delete_errors` | Rows whose body delete failed in this phase: rows a request that failed for good left unanswered, and rows not sent because the shard's deletes ended early. A request that got no reply counts all its rows, even those the store deleted. |
+| `DeleteScheduledBlobs` | `blob_delete_errors` | Rows whose body delete failed in this phase: rows a request that failed for good left unanswered, and rows without a recorded answer because the shard's deletes ended early. Some of those may have been sent. A request that got no reply counts all its rows, even those the store deleted. |
 | `DeleteScheduledBlobs` | `delete_chunks` | Conditional blob-delete requests GC sent, including failed ones and those whose unanswered keys went back to the queue. |
 | `DeleteScheduledBlobs` | `delete_chunk_jobs_failed` | Requests that failed for good. A request whose unanswered keys went back to the queue does not count. |
 | `DeleteScheduledBlobs` | `delete_chunk_job_schedule_failures` | Refusals to enqueue a worker. |

@@ -101,7 +101,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"blobs_already_absent", uint64, "The part of `blobs_deleted` the store answered as already absent."},
         {"blobs_replaced", uint64, "Blob deletes refused because the body has a newer version."},
         {"blobs_spared", uint64, "Condemned blobs referenced again and left alone."},
-        {"blob_delete_failures", uint64, "Pending rows with a failed `HEAD` or blob delete job, plus one per refused job enqueue. A failure fails the round."},
+        {"blob_delete_failures", uint64, "Pending rows with a failed `HEAD`, or without a recorded answer to their delete. A failure fails the round."},
         {"blob_deletes_answered", uint64, "Blob deletes that got any answer."},
         {"manifests_deleted", uint64, "Manifests of removed parts whose delete request returned; a batch delete does not tell removed from already absent."},
         {"mounts_fenced", uint64, "Mounts with an expired lease that the attempt fenced."},

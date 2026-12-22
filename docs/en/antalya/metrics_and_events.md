@@ -122,7 +122,7 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 | --- | --- | --- |
 | `CASGCFoldsSuppressed` | `Number` | GC folds that ran with blob and deletion-intent deletion switched off: an anomaly, an incomplete reference frontier, a held table, an unconfirmed parent, or a stop request during the intake. See `is_deletion_suppressed` in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#columns). |
 | `CASGCNamespaceCleanupLeaks` | `Number` | Objects of dropped tables that the GC janitor could not confirm as deleted, because `HEAD` or a delete failed. Each is logged. It only leaves objects behind: it does not stop GC. |
-| `CASGCRetiredBodyDeleteFailed` | `Number` | `pending` rows with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
+| `CASGCRetiredBodyDeleteFailed` | `Number` | `pending` rows with a failed `HEAD`, or without a recorded answer to their body delete. A failure leaves the round uncommitted. |
 | `CASGCStuckRemovals` | `Number` | Times GC planning saw a `Removing` table that had been removing for at least 10 rounds (built in, not a setting) without cleanup evidence. Diagnostic only. |
 | `CASGCReadAheadHits` | `Number` | GC reads started ahead of the fold and used by it. Counted once per read family per round. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
 | `CASGCReadAheadMisses` | `Number` | GC reads the fold made inline because nothing had started them ahead. All reads at `cas_gc_io_concurrency` 1. |
