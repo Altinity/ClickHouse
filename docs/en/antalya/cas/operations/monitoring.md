@@ -1,7 +1,7 @@
 ---
 description: 'The content-addressed system tables, the operator questions they answer, a monitoring recipe, a key-metrics table with healthy ranges, and queries for reading GC health from cas_gc_log.'
 sidebar_label: 'Monitoring'
-sidebar_position: 3
+sidebar_position: 2
 slug: /antalya/cas/operations/monitoring
 title: 'CAS Operations — Monitoring'
 doc_type: 'guide'
@@ -511,11 +511,6 @@ only on an equal cut: the same ref-log lives, each ending at the same last folde
   of its chain and that end is past the table's position in the seal.
 - A figure that is unknown in the adopted seal is not compared. Without a fold seal in `gc/state` nothing is compared.
 
-#### Upgrade {#pool-statistics-upgrade}
-
-After an upgrade the figures are `NULL` until every server that can lead GC runs this version and one
-`SYSTEM CAS GC REBUILD FORCE` has run; drain the candidates first, as [above](#pool-statistics-rebuild). This includes `CASPoolBlobsReferenced` and `CASPoolBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
-
 ### Duration of the last round {#pool-statistics-duration}
 
 | Metric | Counts | Written by | Absent when |
@@ -582,7 +577,7 @@ Each question has a panel on the overview and GC dashboards of `utils/cas-monito
 | How big are manifests? | `Manifests: count and mean size` | `manifests_owned_stored_bytes / manifests_owned`; `CASPoolManifestsOwnedStoredBytes`, `CASPoolManifestsOwned` | Exact for the fold. It counts the manifests of committed and unfinished parts. See [how ownership changes move the figures](#pool-statistics-bytes) |
 | How fast is garbage reclaimed? | `Reclaimed bytes per second` | profile event `CASBlobsDeletedBytes` | Payload bytes, header not counted. `Garbage arrival (estimate)` adds the growth of the condemned bytes to it: it is an estimate |
 
-All eight sums can be unknown, for example after an upgrade: the tile `Unknown sums` says which group, and [unknown sums](#pool-statistics-unknown-sums) says what to do.
+All eight sums can be unknown: the tile `Unknown sums` says which group, and [unknown sums](#pool-statistics-unknown-sums) says what to do.
 
 One query for all of them. Replace `256` if the pool was created with another `blob_header_len`.
 
@@ -746,6 +741,7 @@ The expressions are in `utils/cas-monitoring/alerts/cas-alerts-prometheus.yml`.
   stopped server reports `CASGCIsStopped` 1 and a follower reports 0, so `CasGcStopped` tells a stop from a pool whose
   leader is somewhere else. `SYSTEM CAS GC RUN` on a stopped server can still take the lease: `CASGCIsLeader` is then 1
   while `CASGCIsStopped` is 1, except during the manual round, when `CASGCIsStopped` reads 0. The flag stays 1 until the next round attempt on this server finds another leader, or until `STOP`; `START` alone does not refresh it. So a stopped server can hide a leaderless pool from `CasNoGcLeader`; `CasGcStopped` still fires.
+- **Failed blob deletes.** For failed body-delete requests, alert on `phase_metrics['delete_chunk_jobs_failed'] > 0` on `DeleteScheduledBlobs` `PhaseFinish` rows of `system.cas_gc_log`. Enqueue refusals are in `phase_metrics['delete_chunk_job_schedule_failures']`. For one round-level alert that covers failed blob `HEAD` requests, failed delete requests and enqueue refusals, use `blob_delete_failures > 0` on `RoundFinish` rows.
 
 ### Alerts on pool statistics {#pool-statistics-alerts}
 
@@ -763,7 +759,7 @@ The rule files also have seven rules on the pool statistics. All have severity `
 
 - `CasPoolStatisticsMissing` covers statistics absent on every server. A failed statistics step makes the GC leader log `CAS GC pool statistics: ... failed` and show no statistics, while the round still succeeds and the GC rules stay silent. A follower that keeps an older generation keeps the rule silent, so it does not prove that the leader publishes: compare `statistics_generation` across servers.
 - `CasNamespaceBacklogGrowing` needs a count above its value 10 minutes earlier for 15 minutes, longer than the comparison. A bulk drop that GC works off stops growing within 10 minutes, so it stays silent. A count that stays high without growing does not fire it; a stuck row fires `CasNamespaceRemovalStuck`. See [the backlog grows](/antalya/cas/operations/troubleshooting#dropped-tables-growing).
-- The unknown-sums rules wait an hour because the figures stay unknown after an upgrade until one `SYSTEM CAS GC REBUILD FORCE` has run. See [unknown sums](#pool-statistics-unknown-sums).
+- The unknown-sums rules wait an hour because an unknown figure stays unknown until one `SYSTEM CAS GC REBUILD FORCE` has run. See [unknown sums](#pool-statistics-unknown-sums).
 - `CasGarbageShareHigh` takes the blob header as `256`. Change it in the rule if the pool uses another `blob_header_len`.
 - `CasOldestGarbageAgeHigh` counts rounds, so a longer `cas_gc_interval_sec` stretches the time. With the default `cas_gc_round_intent_create_budget` a blob gets its deletion intent in the round that condemns it. An intent create that GC cannot confirm (`CASGCIntentCreatesUnconfirmed`) leaves the blob a candidate, and a suppressed fold (`CASGCFoldsSuppressed`) holds the intent creates of older candidates. The dashboard tiles turn red at 120; the rule needs over 120 for 15 minutes.
 - None of the rules fires on the age of the statistics alone: a quiet pool does not publish new ones. A stopped GC is covered by `CasGcStopped` and `CasGcStoppedEverywhere`.

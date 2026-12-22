@@ -1,7 +1,7 @@
 ---
 description: 'The content-addressed storage (CAS) settings that matter: hash choice, one object per small part, lease and GC timing, caches. Each with its default and what happens when it is wrong.'
 sidebar_label: 'Tuning'
-sidebar_position: 4
+sidebar_position: 6
 slug: /antalya/cas/tuning
 title: 'CAS Tuning'
 doc_type: 'guide'
@@ -110,7 +110,6 @@ How to choose:
 - A longer lease tolerates a slow store. A crashed server blocks its slot longer.
 - The maximum is `600000`. A larger value is cut to it with a warning.
 - The renewal period must fit into the lease. Otherwise the disk does not start writable. The rule is in [configuration](/antalya/cas/configuration#disk-settings).
-- Pool with older builds: keep `cas_mount_lease_ttl_ms = 30000` on every server until all servers are upgraded. See [upgrading to the 40 s lease](/antalya/cas/configuration#upgrading-lease-defaults).
 
 ## Caches {#caches}
 

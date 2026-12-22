@@ -1,7 +1,7 @@
 ---
 description: 'Every disk-level and server-level setting content-addressed storage exposes.'
 sidebar_label: 'Configuration'
-sidebar_position: 5
+sidebar_position: 7
 slug: /antalya/cas/configuration
 title: 'CAS Configuration Reference'
 doc_type: 'reference'
@@ -113,7 +113,7 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | `skip_access_check` | `false` | Skip the boot-time capability probe (start now, fix later). Only the preflight probe is skipped — the check that the object storage supports single-attempt conditional writes still runs on every ordinary writable start. **Not available on a writable generation-token (GCS) disk**, which refuses to mount with it: there, the probe battery is the only proof that a token-exact delete carries its generation precondition. Mount such a disk read-only if you need to defer the check |
 | `cas_mount_lease_ttl_ms` | `40000` | The lease length. A server admits a write only while more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with defaults); every other server waits at least the TTL before fencing or reclaiming its slot (≥ 1, at most 600000 — a larger value is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease). Lower values shorten recovery after this server's crash but reduce tolerance for object-storage and scheduling delays. Set `30000` for faster recovery after a crash, at the costs [below](#mount-lease-costs) |
 | `cas_mount_renew_period_ms` | `10000` | Milliseconds between background mount-lease renewals (≥ 1). It must leave enough time for two attempt envelopes (a renewal write and its settlement read) and the lease safety margin before the TTL expires: `period + 2 × envelope + margin < TTL` |
-| `cas_gc_snapshot_generations_to_keep` | `3` | GC snapshot generations retained. `0` is refused: set a large number instead. `1` is loaded as `2` with a warning: with one generation, a round that loses its commit can delete the generation the pool still adopts |
+| `cas_gc_snapshot_generations_to_keep` | `3` | GC snapshot generations retained. `0` is refused by the server and by the offline tools: set a large number instead. `1` is loaded as `2` with a warning: with one generation, a round that loses its commit can delete the generation the pool still adopts |
 | `cas_gc_shards` | `1` | Blob-hash-prefix reducer shards (≥ 1). Recorded in the pool at creation. The pool keeps its recorded count, so a changed value is not a tuning knob for an existing pool. The value stored in the pool wins: a different value has no effect. A mount whose disk sets a different value logs one `WARNING` that names both values; a disk that leaves the setting out logs nothing. To use another count, create a new pool |
 | `gcs_max_conditional_put_bytes` | 1 GiB | Largest conditional non-blob `PUT` on a generation-token store, including create-if-absent metadata/control artifacts and conditional replacements. Blob publication is unconditional, uses ordinary multipart, and is not subject to this cap |
 | `cas_part_folder_cache_bytes` | 64 MiB | Part-folder view cache byte budget (`0` disables retention) |
@@ -122,7 +122,7 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | `cas_manifest_decode_cache_bytes` | 128 MiB | Manifest decode cache byte budget (`0` disables) |
 | `cas_gc_io_concurrency` | `48` | Bounded pool size for GC object-storage requests that run in parallel: the fold's read-ahead (checkpoints, ref logs, manifests, and the `HEAD`s of untouched `pending` rows at zero and of spared rows; a touched row at zero is read inline), the fold's deletion-intent creates (for a blob that reached zero and has no row, the create runs in one job with its `HEAD`), the orphan-manifest sweep planning reads, the `SYSTEM CAS GC REBUILD` read-ahead, the `DeleteScheduledBlobs` conditional blob `DELETE` fan-out, and the namespace janitor's batch deletes of dead ref logs and snapshots. Not covered: all other GC requests, which run on the round thread. `1` runs the covered requests sequentially. Above `1` the fold keeps up to four times this value of jobs sent whose answers it has not taken yet; at most this value run at once, and the round thread adds its open stream of the previous run and one inline request. Each `content_addressed` disk keeps its own pool of up to this many threads; `SYSTEM CAS GC REBUILD` runs as a GC round and uses the same pool. On a store with a network round trip the pool is what limits a GC round, so a larger value drains a backlog faster. On a store that is bound by its own write rate a larger value does not raise throughput. The default `48` permits three times as many concurrent pool requests as `16`, including conditional blob `DELETE`s. Set `16` to limit the pool to sixteen concurrent requests when GC and writers share a store that answers `SlowDown`. The `--concurrency` option of `cas-migrate-pool`, as in `clickhouse-disks --query 'cas-migrate-pool --concurrency 16'`, defaults to this setting. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead. A changed value takes effect after a server restart; a configuration reload does not apply it |
 | `cas_attempt_timeout_ms` | `5000` | Budget for one HTTP attempt of a writable Native mount's control-plane requests (read, head, list, remove, conditional write, the mount-time bucket-versioning probe), at least 1. Together with the connect cap it forms the attempt envelope (`cas_attempt_timeout_ms + 2 × cap`; the cap is `cas_attempt_timeout_ms` itself when the disk's `connect_timeout_ms` is `0`, else `min(connect_timeout_ms, cas_attempt_timeout_ms)`) that the lease arithmetic reserves: one TCP connect and one TLS handshake under the cap each, send/receive bounded per socket operation by `cas_attempt_timeout_ms`. With background renewal the cadence check requires `cas_mount_renew_period_ms + 2 × envelope + cas_lease_safety_margin_ms < cas_mount_lease_ttl_ms`, which puts an effective ceiling on the frozen connect cap: under the defaults (TTL 40000, period 10000, margin 2000) the envelope must stay under 14000, so with the default attempt timeout a disk `connect_timeout_ms` of `0` or of 4500 ms or more refuses to open writable — lower the connect timeout or raise the TTL if you hit this. Blob body publication does not use this budget: its object-creating request is sent once under the disk's `request_timeout_ms`, with the connect timeout under the same cap |
-| `cas_request_window_ms` | `120000` | How long one failing request keeps starting attempts, measured from the start of that request. Every request has its own window, so a series of requests is not bounded by it; the deadlines that successive requests share are the mount lease and the `--timeout` of an offline tool. The same value bounds, on its own, the wait in the catalog queue and the time after which a copy-source confirm starts no new poll pass (a pass already started, and its wait for the table's lock, finish). The read that settles an unclear write has its own window. A conditional update is decided at most 100 times, and a catalog update is submitted at most 100 times: see [updates that keep losing races](#contention-bound). A blob publication is tried at most 8 times, and its upload is under no window. Recovery of a table walks at most 8 times. At the limit the request gives up with a retryable `NETWORK_ERROR`, except when the eighth recovery walk fails: the table load then fails with that walk's own error. When a query loads a part's metadata and neither cache holds it, a `MEMORY_LIMIT_EXCEEDED` from the manifest read is not retried: the query fails at once with its own code. Another query waiting for the same part is not failed by that error: it reads the manifest again under its own memory limit. Every other manifest read, including the fresh read a write makes of a part it changes, still retries that error for the whole window. A writable disk refuses to open unless the window is larger than twice the attempt envelope (a write reserves its attempt and the read that settles it); a read-only disk, unless it is larger than the envelope. On a writable disk, the requests that tables make run under this server's mount lease, and each of their attempts also needs room left in it, so while renewals fail such a request stops when the lease runs out, even inside a longer window. Background lease renewal does not need that room. `90000` gives a 90 s window. `SYSTEM CAS GC STOP` prevents the next attempt of the catalog drain that a scheduled `GC` round runs before its fold, server shutdown that of the namespace removal of an `Atomic` table, and a killed or timed-out query prevents the next retry of a failed attempt, so a stopped request can end before its window does; an attempt in flight runs to its end: see [stopping CAS work](/antalya/cas/operations/troubleshooting#stopping-cas-work) |
+| `cas_request_window_ms` | `120000` | How long one failing request keeps starting attempts, measured from the start of that request. Every request has its own window, so a series of requests is not bounded by it; the deadlines that successive requests share are the mount lease and the `--timeout` of an offline tool. The same value bounds, on its own, the wait in the catalog queue and the time after which a copy-source confirm starts no new poll pass (a pass already started, and its wait for the table's lock, finish). The read that settles an unclear write has its own window. A conditional update is decided at most 100 times, and a catalog update is submitted at most 100 times: see [updates that keep losing races](#contention-bound). A blob publication is tried at most 8 times, and its upload is under no window. Recovery of a table walks at most 8 times. At the limit the request gives up with a retryable `NETWORK_ERROR`, except when the eighth recovery walk fails: the table load then fails with that walk's own error. When a query loads a part's metadata and neither cache holds it, a `MEMORY_LIMIT_EXCEEDED` from the manifest read is not retried: the query fails at once with its own code. Another query waiting for the same part is not failed by that error: it reads the manifest again under its own memory limit. Every other manifest read, including the fresh read a write makes of a part it changes, still retries that error for the whole window. A writable disk refuses to open unless the window is larger than twice the attempt envelope (a write reserves its attempt and the read that settles it); a read-only disk, unless it is larger than the envelope. With the default window, an envelope of 60 s or more refuses to open: raise the window above twice the envelope, or lower `cas_attempt_timeout_ms` or the disk's `connect_timeout_ms`. On a writable disk, the requests that tables make run under this server's mount lease, and each of their attempts also needs room left in it, so while renewals fail such a request stops when the lease runs out, even inside a longer window. Background lease renewal does not need that room. `90000` gives a 90 s window. `SYSTEM CAS GC STOP` prevents the next attempt of the catalog drain that a scheduled `GC` round runs before its fold, server shutdown that of the namespace removal of an `Atomic` table, and a killed or timed-out query prevents the next retry of a failed attempt, so a stopped request can end before its window does; an attempt in flight runs to its end: see [stopping CAS work](/antalya/cas/operations/troubleshooting#stopping-cas-work) |
 | `cas_lease_safety_margin_ms` | `2000` | Startup-only margin validated against the mount lease TTL: the attempt envelope + `cas_lease_safety_margin_ms` must be strictly less than the mount lease TTL, and `cas_mount_renew_period_ms` + 2 × envelope + `cas_lease_safety_margin_ms` too, or the disk refuses to open writable |
 | `cas_unsafe_remount_no_delay` | `0` | Reclaim a mount slot that carries this server's own uuid at once after a hard restart, without observing the slot's token for the lease TTL. Unsafe whenever two processes can hold the same `server_uuid` (a copied uuid file, a stalled predecessor). After such a reclaim the predecessor can still start conditional writes until its own cutoff (`confirmed deadline − cas_lease_safety_margin_ms − 2 × envelope`) or until its next renewal meets the token guard, and a request it already sent may still materialize later. Within each namespace life's ref-log stream, an append conditionally creates the slot identified by `(writer_epoch, sequence)`. Recovery uses a tombstone to close an older epoch that may have ended uncleanly. An overlapping predecessor can still overwrite a file in the same namespace life with bytes it already holds, or move a catalog entry it observed from `Live` to `Removing` while that exact entry still matches. This can lose a metadata update or leave the namespace stuck in `Removing`. Enable this setting only when external controls guarantee that at most one live process can use the same `cas_server_root_id` and `server_uuid` for the pool. |
 | `cas_staging_backend` | `local` | Staging backend (`local` \| `s3`) for files that always use blob placement, such as column data and marks. The `s3` backend requires native same-store copy on writable mount. CAS attempts to delete staging objects on commit or abort. A writable S3 staging mount cleans up leftovers for the same `server_root_id` at startup. Neither step can see incomplete multipart uploads, so add an `AbortIncompleteMultipartUpload` lifecycle rule on the bucket to reclaim them. |
@@ -133,11 +133,8 @@ longer of the observer's `cas_mount_lease_ttl_ms` and the lease the holder's bod
 (`expires_at_ms − started_at_ms`; a body without stamps or with a non-positive interval declares
 nothing). Startup's step is `max(1, floor(cas_mount_renew_period_ms / 2))` and GC's is
 `cas_mount_renew_period_ms`, both the observer's own. GC checks only at the start of a round, so a
-fence-out lands at a round start, after that wait; there is no fixed upper bound. When every server of the pool runs a build with
-this rule, mixed values are safe in any order; a longer lease on one server delays recovery after that
-server's crash. A server built without the rule waits only its own lease and can fence a holder that
-declares a longer one while that holder can still write: see
-[upgrading to the 40 s lease](#upgrading-lease-defaults) for the pin that a mixed pool must use.
+fence-out lands at a round start, after that wait; there is no fixed upper bound. Mixed values on one pool are
+safe in any order; a longer lease on one server delays recovery after that server's crash.
 
 A shorter TTL reduces the tolerance for object-storage delays; a shorter renewal period increases it
 (renewal starts earlier) at the cost of more background traffic. With the defaults,
@@ -473,21 +470,11 @@ values, not additional disk settings.
 Normal blob reclamation and cleanup of manifests whose owners were removed keep their own GC rules;
 the hourly interval applies to the orphan-manifest traversal.
 
-During a rolling upgrade within pool generation 4, set `cas_orphan_manifest_sweep_interval_sec` explicitly only after
-all servers that read the disk configuration support it. Older versions reject the unknown setting
-when loading the disk. An older GC leader preserves `manifest_sweep_cursor` when rewriting
-`gc/state`, but omits `orphan_manifest_sweep_completed_at_ms`. A newer leader resumes an unfinished
-traversal from that cursor. If the cursor is empty, the missing timestamp makes a new traversal
-eligible on the next ordinary fold, even if the previous traversal completed recently.
-
 ### Protocol version and retired settings {#protocol-version}
 
 A pool at generation 4 uses the [deletion-intent protocol](/antalya/cas/architecture/blob-protocol).
-This build requires generation 4 when opening a pool. Servers that only support earlier protocol
-generations refuse a generation 4 pool. Builds that support generation 4 can share the pool during
-the [sweep schedule rollout](#orphan-manifest-sweep-schedule). An older pool is converted once, offline,
-by `clickhouse-disks --query 'cas-migrate-pool'` with every server of the pool stopped; see
-[migrating a pool to generation 4](/antalya/cas/operations/migration).
+This build requires generation 4 when opening a pool. A pool written by 26.6 is converted once, offline: see
+[upgrade from 26.6](/antalya/cas/operations/upgrade).
 
 Two settings are retired. They stay declared so existing configurations still load, and the server logs a warning
 per disk at start when either is set, whatever the value:
@@ -522,81 +509,6 @@ requiring a fresh pool.
 | `sha256` | Users who do not trust each other insert data | Resists a deliberate attacker; 32-byte digest, so manifests are larger. Measure the insert speed on your CPU |
 | `xxh3-128` | Trusted inserters only | 16-byte digest; not collision-resistant against an attacker |
 | `cityhash128` (default) | Trusted inserters only | 16-byte digest; not collision-resistant against an attacker |
-
-## Upgrading to the 40 s lease and request window defaults {#upgrading-lease-defaults}
-
-Compared with older builds, these defaults move:
-
-- `cas_mount_lease_ttl_ms` moves from `30000` to `40000`. The wait after a hard restart grows with it,
-  from about 43 s to 47 s plus the start time (see [the lease costs](#mount-lease-costs)).
-- The request window moves from a fixed 90 s to `cas_request_window_ms`, default `120000`. Recovery of a
-  ref table has no time budget: it walks at most 8 times.
-- The four `cas_gc_round_redelete_budget`,
-  `cas_gc_round_ref_cleanup_budget`, `cas_gc_round_handoff_prefix_wholesale_budget` and
-  `cas_gc_round_outcome_entry_budget` caps move from `5000` to `0` (unbounded). The first rounds of an
-  upgraded leader can run long on a backlog and delay the fence-out of dead mounts; see the budget list
-  above.
-
-A server that runs with default settings therefore changes its lease when it is upgraded.
-
-**Pin the lease while the pool has older builds.** A build without the declared-lease rule (before
-`v26.6.8.20003`; in the 26.8 line, before the merge of
-https://github.com/Altinity/ClickHouse/pull/2805) waits only its own lease before it fences or reclaims a mount.
-Before you upgrade any server of a pool that still has such a build, you must set
-`cas_mount_lease_ttl_ms` to `30000` on every upgraded server. Remove the pin only after every server of
-the pool runs a build with the rule.
-
-**What happens without the pin.**
-
-- A 40 s holder's writes pass its own lease check up to 24 s after the start of its last successful
-  renewal (the lease minus the 16 s write reserve).
-- An older server's GC fences that holder after 30 s + 5 % + its own renewal period of stalled
-  renewals: 41.5 s with a 10 s period, after the holder's lease ends. With a renewal period below 8.5 s
-  the fence lands inside the holder's lease.
-- An older build started on the holder's own `server_root_id` after a hard kill reclaims the slot after
-  30 s + 5 % + half its renewal period: 36.5 s with a 10 s period, inside the holder's lease.
-- The holder learns of a fence or a reclaim only at its next renewal, which the store refuses. New writes
-  stop 24 s after its last renewal; a request admitted before then can still land, and the store may apply a sent request after its envelope: the reserve does not bound late delivery.
-- Its ref-log appends, catalog writes and checkpoint writes in that window are conditional, but the
-  store refuses one only if another writer changed the same key first; the fence changes none of these
-  keys. Blob publication has no store precondition, and namespace files are written without looking at
-  the stored content.
-- The pool treats the holder as gone while it can still write, so the writes of that window are not
-  protected by the lease. Nothing destructive in GC keys off the fence itself, but other servers treat
-  the fenced slot as terminal: a server that opens one of the holder's unfinished namespace creations may
-  take it over, a `DROP` may cancel it, and `SYSTEM CAS DROP POOL MEMBER` accepts the slot.
-- No test covers this case.
-
-**Pools where every server has the rule.** The fence-out and the startup reclaim wait the longer of the
-observer's own lease and the lease the holder declares, so mixed values are safe there.
-
-**The request window key.** `cas_request_window_ms` is unknown to older builds, which refuse to load
-the disk with `UNKNOWN_SETTING`. Set it only after every server that reads the configuration runs a
-build that knows the key, and remove it before a downgrade.
-
-**Long attempt envelopes.** A writable disk opens only when `cas_request_window_ms` is larger than
-twice the attempt envelope, so with the default window an envelope of 60 s or more refuses to open.
-At the default 40 s lease the cadence check already keeps the envelope below 14 s; this bites with a
-raised `cas_mount_lease_ttl_ms`. Raise `cas_request_window_ms` above twice the envelope after the
-upgrade, or lower `cas_attempt_timeout_ms` or the disk's `connect_timeout_ms`.
-
-## Upgrading a pool from 26.6.x {#upgrading-from-26-6}
-
-A 26.8 server renames a committed part with one ref-log `Move` record (`cas_log` event `RefMove`); a 26.6.x server cannot read such a record. The pool records the minimum reader generation it requires (`min_reader_generation`). A pool created by this build starts at generation 4. A mount never changes the value: only `clickhouse-disks --query 'cas-migrate-pool'` raises it, with every server and every tool of the pool stopped. A build that uses blob deletion intents refuses a pool below generation 4 at every open; convert it as described in [Migrating a pool to generation 4](/antalya/cas/operations/migration#migrate-generation-4). For 26.6.x servers the point of no return is step M6, which raises the reader floor to 3: after it a 26.6.x build cannot open the pool, even if a later step fails. See [Points of no return](/antalya/cas/operations/migration#migrate-generation-4-no-return).
-
-Upgrade order: stop every 26.6.x server that mounts the pool, run the tool, upgrade the servers to 26.8, then start them. There is no per-server switch and no mixed-version operation. A 26.6.x server that stays up after the tool raised the floor cannot re-mount the pool on its own: after a lost mount lease or fence it stays unmounted until it is upgraded.
-
-Replication while the versions are mixed: fetch-by-relink is off in both directions, and a fetch from a 26.8 server into a 26.6.x replica can fail. A 26.6.x server advertises replication protocol version 11 and offers a relink only to a receiver that advertises 11; a 26.8 server advertises 10 plus the `relink_confirm` capability and offers a relink only to a receiver that sends the capability. Neither side offers the other a relink, so every fetch between them moves the part bytes. The byte fetch into 26.6.x can fail: 26.8 sends `invalidated_system_columns.txt`, which a 26.6.x receiver counts into the checksums; the replication queue retries until both sides run 26.8. This window exists only when the upgrade order above is not followed.
-
-What a 26.6.x server does if it meets a migrated pool: it refuses to mount after a restart (`UNKNOWN_FORMAT_VERSION` at startup: `CAS pool meta: pool requires reader generation 4 but this build supports at most 1`), and its GC is refused once the tool has rewritten `gc/state`. An already mounted 26.6.x server keeps serving what it recovered and reclaims nothing. Fetch-by-relink is protected by namespace ownership and the mount fence, not by the log version. No data is deleted or lost. Downgrading a migrated pool is not supported.
-
-## Upgrading the snapshot generation setting {#upgrading-snapshot-generations}
-
-The disk rejects `cas_gc_snapshot_generations_to_keep = 0` and refuses to load. To keep many generations, choose a large positive number before you upgrade. The diagnostic tools open the pool through the same configuration, so they refuse a configuration with `0` too.
-
-`1` is accepted with a warning and acts as `2`.
-
-Set `2` or more on every server that can be GC leader before the first upgraded server joins. An older server still configured with `1` can prune the generation the pool has just adopted, and an upgraded server then reports the missing seal as damage.
 
 ## Reading the effective settings of a running disk {#effective-settings}
 
@@ -633,7 +545,7 @@ A request that the S3 client sends by itself during an upload may be throttled w
 are a token request with `http_client = gcp_oauth` and the bucket region lookup of a client that has not sent a
 request yet.
 
-After an upgrade, a server that already has one of these limits set starts to pace `CAS` uploads. A low server-wide
+A server that has one of these limits set paces `CAS` uploads. A low server-wide
 limit makes merges and mutations hold their queue slots longer while they upload. A stop ends such an upload; see
 [stopping `CAS` work](/antalya/cas/operations/troubleshooting#stopping-cas-work).
 

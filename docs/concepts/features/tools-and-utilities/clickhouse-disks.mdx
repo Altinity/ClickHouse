@@ -88,7 +88,7 @@ In Altinity Antalya builds, these commands work on a `CAS` (content-addressed) d
 * `cas-drop-member`
   Decommission a stopped pool member, remove its table namespaces, and drain its debris. It exits `0` also when the retirement is unverified: require `status=Ok`, read every `warnings=` line, and expect `GC` to delete the namespaces counted in `namespaces_pending_gc`. To finish a `status=RetirementUnverified` run, follow the [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule). See [removing a pool member](/antalya/cas/operations/migration#decommission).
 * `cas-migrate-pool`
-  Convert a pool to generation 4. Run it alone through `--query`, after stopping the pool's servers and tools as described in the migration guide. See [migrating to generation 4](/antalya/cas/operations/migration#migrate-generation-4).
+  Convert a pool to generation 4. Run it alone through `--query`, after stopping the pool's servers and tools as described in the upgrade guide. See [upgrade from 26.6](/antalya/cas/operations/upgrade).
 
 ## Exit status {#exit-status}
 

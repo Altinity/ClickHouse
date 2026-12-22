@@ -1,7 +1,7 @@
 ---
 description: 'SQL-first CAS debugging: live investigation queries against cas_log/cas_gc_log/cas_gc/cas_disks/cas_pool_members/blob_storage_log, SYSTEM CAS FSCK/GC RUN/GC STOP-START/FORGET, and the offline clickhouse-disks tools for when the server cannot answer.'
 sidebar_label: 'Debugging'
-sidebar_position: 5
+sidebar_position: 8
 slug: /antalya/cas/operations/debugging
 title: 'CAS Operations — Debugging'
 doc_type: 'guide'
@@ -95,7 +95,7 @@ are being found but their deletion intents are never confirmed: check `CASGCInte
 the bucket's rights on `blob-intents/` (see [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete)).
 A store that refuses an intent create or an intent delete outright fails the round instead: the `RoundFinish` row carries
 the store's error in `error`, and the fix is the credential's rights on `blob-intents/` (see
-[rights on `blob-intents/`](/antalya/cas/operations/migration#migrate-generation-4-rights)).
+[rights on `blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents)).
 A body that `GC` cannot decode is neither condemned nor deleted: `CASGCUndecodableBlobBody` counts it, and the key is in
 the log and in a `BlobHeaderValidate` row of `system.cas_log` (see
 [a body `GC` cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body)).
@@ -252,7 +252,7 @@ Interpret the rows as follows:
 - `status = 'Conflict'`: an exact resolve read found another body. `reason` names it:
   `SlotFenced` (a GC-fenced body), `SlotStateUncertain` (the same writer epoch advanced past this renewal's sequence), `HolderEpochNewer`
   (a successor epoch), `HolderForeign` (a foreign holder), or `ObjectAbsent` (the mount slot is absent:
-  the pool directory was removed or renamed out of band, or a 26.6.4 decommission deleted the slot;
+  the pool directory was removed or renamed out of band, or a decommission of an older version deleted the slot;
   a decommission of this version keeps it).
 - `status = 'Failed'` carries the decisive `reason`:
   - `LeaseDeadlineExceeded`: a bounded renewal only. The confirmed lease's own safety margin, not
@@ -691,9 +691,7 @@ The round fails, and its `RoundFinish` row carries the error:
 | `CAS request did not complete (CAS GC rebuild: a GC round committed after the rebuild read the adopted fold seal` | A regular round committed between the rebuild's read of the fold seal and its lease | Run the command again |
 
 The rebuild writes `gc/state`, the fold seal and the runs in the format of a regular round. Any server that opens the
-pool can lead GC after it. A 26.6 build does not open a pool of this build at all: `_pool_meta` names
-`min_reader_generation` 4, and a 26.6 build reads up to generation 1. It refuses with `CAS pool meta: pool requires
-reader generation 4 but this build supports at most 1`.
+pool can lead GC after it.
 
 ### `SYSTEM CAS FORGET` {#sql-forget}
 
@@ -716,8 +714,7 @@ When the server cannot answer — it is down, or the access needs to be read-onl
 bucket directly, or a raw object decode — `clickhouse-disks` runs
 these against the pool's backend without a live server. All of them require the disk to be opened with
 `<readonly>true</readonly>` in the `clickhouse-disks` config; they must never claim a live server's
-mount. `cas-fsck` and the other tools of this build refuse a pool below generation 4: inspect such a pool with the
-build that writes it, or [migrate it](/antalya/cas/operations/migration#migrate-generation-4) first. Two instances of
+mount. `cas-fsck` and the other tools of this build refuse a pool below generation 4: [convert it](/antalya/cas/operations/upgrade) first. Two instances of
 the local object-storage backend on one path are not supported, so an offline tool must not run against the
 data directory of a server that is running on the local backend.
 
@@ -942,24 +939,31 @@ Offline only. Progress lines go to stdout before the summary line. The summary l
 | `is_migrated` | `UInt8` | `1` when the floor is `4`, raised by this run or an earlier one. |
 | `is_completed` | `UInt8` | `1` when the pool is migrated and the marker removal ran to its end. |
 
-## Upgrading a pool with GC enabled {#upgrade-gc}
+#### Options {#output-migrate-pool-options}
 
-A build that uses blob deletion intents refuses to mount a pool of an older generation. The pool is converted once,
-offline, with `clickhouse-disks --query 'cas-migrate-pool'`, after every server and every tool of the pool has stopped. There
-is no in-place upgrade, and `cas_gc_enabled = false` on the older servers does not replace stopping them.
+Run the command through `--query`, alone: every content-addressed disk of the process then skips its own pool open, which would refuse the pool, so no other command can run in the same query. Every refusal exits non-zero.
 
-Before the conversion, a server of an older build that is still running can send delete requests that reach the object
-store after the tool finished. The tool waits for a grace interval for this; the residual cases it does not cover are
-listed under
-[What the migration does not cover](/antalya/cas/operations/migration#migrate-generation-4-residuals). The steps are on
-the [migration page](/antalya/cas/operations/migration#migrate-generation-4).
+| Option | Effect |
+|---|---|
+| `--grace-seconds N` | How long no mount slot and no GC lease may move before the tool converts anything. Default 120, or the disk's `cas_request_window_ms` in the tool's configuration when that is longer; at most 604800. Set it to at least twice the `gc/hb` cadence of the older servers, `gc_interval_sec / 4`, and to at least their `cas_request_window_ms` |
+| `--trust-clean-markers` | An intent only for a body a marker or a GC row condemns, not for every body. By default every body gets an intent, so the first reuse of each old body after the migration publishes it once more. With the option, a body with a `Clean` marker gets no intent, and a writer of this build reuses it without an upload: a delete of that body that an older build sent and the store applies later leaves a committed ref with no body. Pass the option only for a pool known never to have run a 26.6.x GC and never to have had `gc/state` rebuilt: a `Clean` marker on another pool proves nothing. After a `cas-gc-rebuild`, run the tool without it. Ignored on a pool below generation 3 |
+| `--keep-markers` | Stop once the pool is migrated (after M8) and leave the legacy markers. A rerun, or `cas-fsck --fix legacy-markers`, removes them later |
+| `--concurrency N` | Requests in flight while markers are read (M4), intents are created (M4, M5) and markers are removed (M9). Default: the disk's `cas_gc_io_concurrency` (48 unless configured); `--concurrency` overrides it |
+| `--dry-run` | Writes and deletes nothing, on a pool at any generation. On a pool already at generation 4 it reads `_pool_meta` and lists the markers. Below generation 4 it also checks the store's token form and that `GET` and `LIST` are allowed under `blob-intents/`, also with `skip_access_check`, and reads the mount slots, the reference catalog, `gc/state` with the runs of its fold seal, and the markers. It does not check the rights to create and delete, which need a write: the run checks those at M1, before it writes anything |
 
-An older GC leader that is still mounted when a server of this build stamps a namespace cannot read that
-namespace's `_ckpt`. It records the namespace as undecodable (the `checkpoint_undecodable` hold), folds
-nothing for it and suppresses every destructive step for the pool until it is stopped or upgraded.
+The tool runs the rights probe of [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) and checks the token form with a `HEAD` of `_pool_meta` also when the disk sets `skip_access_check`: the servers need both once the pool is at generation 4. A `--dry-run` sends only the first `GET` and the `LIST`s of the probe.
 
-The decommission tool opens the pool with the server's CAS disk configuration and never admits a new
-`cas_blob_hash` into the pool: run it with the algorithm the pool already records.
+#### Refusals not listed in the upgrade guide {#output-migrate-pool-refusals}
+
+The common refusals and their actions are in [if the tool refuses](/antalya/cas/operations/upgrade#refusals).
+
+| Message | Cause | Action |
+|---|---|---|
+| `mount slot of server root '<id>' cannot be decoded` | The slot holds bytes this build cannot read | Stop the server that owns it, run the tool again |
+| `CAS pool records token dialect '<a>', this disk uses '<b>': identities are not comparable` | The pool was converted through a disk whose store client uses another token dialect | Use a disk configured like the one the conversion used |
+| `cas-migrate-pool must be the only command of --query` | The query has another command beside the tool | Run the tool in a query of its own |
+| `CasProbe: the store refused the create of '<key>': <message>` | The store refuses writes: a read-only local object storage, or no permission to write | Run the tool on a disk the store lets write |
+| `reading the legacy marker ... at M4` | A marker needs a newer reader, or its read failed | Only fences (`M2`) and the intents of earlier pages were written; find out which build wrote the marker before you go on |
 
 ## What to collect before filing a bug {#filing-a-bug}
 
