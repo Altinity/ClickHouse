@@ -233,7 +233,7 @@ class ReadFromCluster : public SourceStepWithFilter
 {
 public:
     std::string getName() const override { return "ReadFromCluster"; }
-    void initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &) override;
+    void initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & settings) override;
     void applyFilters(ActionDAGNodes added_filter_nodes) override;
     void describeActions(FormatSettings & format_settings) const override;
 
@@ -288,7 +288,7 @@ class ReadFromClusterQuery : public ISourceStep
 {
 public:
     std::string getName() const override { return "ReadFromClusterQuery"; }
-    void initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &) override;
+    void initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & settings) override;
     void describeActions(FormatSettings & format_settings) const override;
 
     /// The context sent to workers.

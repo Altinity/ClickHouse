@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <Core/Block.h>
+#include <Core/Settings.h>
 #include <Interpreters/Aggregator.h>
+#include <Interpreters/Context.h>
 #include <Interpreters/sortBlock.h>
 #include <Processors/ISimpleTransform.h>
 #include <Processors/ResizeProcessor.h>
@@ -16,10 +19,19 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
-GroupingAggregatedTransform::GroupingAggregatedTransform(const Block & header_, size_t num_inputs_, AggregatingTransformParamsPtr params_)
+namespace Setting
+{
+    extern const SettingsUInt64 max_memory_usage;
+    extern const SettingsUInt64 max_bytes_before_external_group_by;
+    extern const SettingsDouble max_bytes_ratio_before_external_group_by;
+}
+
+GroupingAggregatedTransform::GroupingAggregatedTransform(
+    const Block & header_, size_t num_inputs_, AggregatingTransformParamsPtr params_, bool allow_repeated_buckets_)
     : IProcessor(InputPorts(num_inputs_, header_), {Block()})
     , num_inputs(num_inputs_)
     , params(std::move(params_))
+    , allow_repeated_buckets(allow_repeated_buckets_)
     , last_bucket_number(num_inputs, -1)
     , input_out_of_order_buckets(num_inputs)
 {
@@ -59,7 +71,8 @@ void GroupingAggregatedTransform::pushData(Chunks chunks, Int32 bucket, bool is_
 
     /// Pushing the same bucket twice means it is merged twice and the same keys are returned twice.
     /// This is the failure mode of a producer which sends buckets out of order without reporting them as delayed.
-    if (bucket >= 0 && !pushed_buckets.insert(bucket).second)
+    /// A swarm unread-file retry sends the bucket sequence again. The following merge combines that second pass.
+    if (bucket >= 0 && !pushed_buckets.insert(bucket).second && !allow_repeated_buckets)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "GroupingAggregatedTransform pushed bucket {} twice", bucket);
 
     Chunk chunk;
@@ -638,31 +651,278 @@ IProcessor::Status SortingAggregatedTransform::prepare()
 }
 
 
-void addMergingAggregatedMemoryEfficientTransform(
-    Pipe & pipe, AggregatingTransformParamsPtr params, size_t num_merging_processors, bool should_produce_results_in_order_of_bucket_number)
+MergingRepeatedAggregationBucketsTransform::MergingRepeatedAggregationBucketsTransform(
+    SharedHeader input_header_,
+    SharedHeader output_header_,
+    AggregatingTransformParamsPtr params_,
+    bool final_,
+    ContextPtr context_)
+    : IProcessor({*input_header_}, {*output_header_})
+    , input_header(std::move(input_header_))
+    , output_header(std::move(output_header_))
+    , params(std::move(params_))
+    , final(final_)
+    , context(std::move(context_))
 {
-    pipe.addTransform(std::make_shared<GroupingAggregatedTransform>(pipe.getHeader(), pipe.numOutputPorts(), params));
+}
+
+Chunk MergingRepeatedAggregationBucketsTransform::mergeBucketChunks(
+    Chunk left, Chunk right, Int32 bucket, bool is_overflows, bool finalize)
+{
+    Aggregator::AggregatedChunks chunks_list;
+    /// `detachColumns` clears the row count, so read it first.
+    auto left_rows = left.getNumRows();
+    auto right_rows = right.getNumRows();
+    chunks_list.emplace_back(Chunk(left.detachColumns(), left_rows), bucket, is_overflows);
+    chunks_list.emplace_back(Chunk(right.detachColumns(), right_rows), bucket, is_overflows);
+    auto merged = params->aggregator.mergeBlocks(chunks_list, finalize, is_cancelled, nullptr);
+    Chunk result = std::move(merged.chunk);
+    auto info = std::make_shared<AggregatedChunkInfo>();
+    info->bucket_num = bucket;
+    info->is_overflows = is_overflows;
+    result.getChunkInfos().add(std::move(info));
+    return result;
+}
+
+Chunk MergingRepeatedAggregationBucketsTransform::finalizeBucket(Chunk chunk, Int32 bucket, bool is_overflows)
+{
+    if (!final)
+        return chunk;
+
+    Aggregator::AggregatedChunks chunks_list;
+    /// `detachColumns` clears the row count, so read it first.
+    auto rows = chunk.getNumRows();
+    chunks_list.emplace_back(Chunk(chunk.detachColumns(), rows), bucket, is_overflows);
+    auto merged = params->aggregator.mergeBlocks(chunks_list, true, is_cancelled, nullptr);
+    Chunk result = std::move(merged.chunk);
+    auto info = std::make_shared<AggregatedChunkInfo>();
+    info->bucket_num = bucket;
+    info->is_overflows = is_overflows;
+    result.getChunkInfos().add(std::move(info));
+    return result;
+}
+
+void MergingRepeatedAggregationBucketsTransform::spillIfNeeded()
+{
+    if (!context)
+        return;
+
+    const auto & settings = context->getSettingsRef();
+    size_t limit = Aggregator::Params::getMaxBytesBeforeExternalGroupBy(
+        settings[Setting::max_bytes_before_external_group_by],
+        settings[Setting::max_bytes_ratio_before_external_group_by]);
+    if (settings[Setting::max_memory_usage] && (limit == 0 || settings[Setting::max_memory_usage] / 2 < limit))
+        limit = settings[Setting::max_memory_usage] / 2;
+    if (limit == 0 || retained_bytes <= limit)
+        return;
+
+    auto temp_data = context->getTempDataOnDisk();
+    if (!temp_data)
+        return;
+
+    while (retained_bytes > limit && !buckets.empty())
+    {
+        auto it = std::prev(buckets.end());
+        auto & held = it->second;
+        if (!held.chunk.hasColumns())
+        {
+            buckets.erase(it);
+            continue;
+        }
+
+        Block block = input_header->cloneWithColumns(held.chunk.getColumns());
+        auto stream = std::make_unique<TemporaryBlockStreamHolder>(input_header, temp_data);
+        (*stream)->write(block);
+        stream->finishWriting();
+
+        retained_bytes -= held.chunk.allocatedBytes();
+        spilled_buckets[it->first] = std::move(stream);
+        buckets.erase(it);
+    }
+}
+
+void MergingRepeatedAggregationBucketsTransform::absorb(Chunk chunk)
+{
+    auto agg_info = chunk.getChunkInfos().get<AggregatedChunkInfo>();
+    if (!agg_info)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Chunk should have AggregatedChunkInfo in MergingRepeatedAggregationBucketsTransform.");
+
+    const Int32 bucket = agg_info->bucket_num;
+    const bool is_overflows = agg_info->is_overflows;
+
+    if (is_overflows)
+    {
+        if (overflow_chunk)
+            overflow_chunk = mergeBucketChunks(std::move(*overflow_chunk), std::move(chunk), bucket, true, false);
+        else
+            overflow_chunk = std::move(chunk);
+        return;
+    }
+
+    Chunk incoming = std::move(chunk);
+    if (auto spilled = spilled_buckets.find(bucket); spilled != spilled_buckets.end())
+    {
+        auto reader = spilled->second->getReadStream();
+        Block block = reader->read();
+        Chunk restored(block.getColumns(), block.rows());
+        incoming = mergeBucketChunks(std::move(restored), std::move(incoming), bucket, false, false);
+        spilled_buckets.erase(spilled);
+    }
+
+    auto & held = buckets[bucket];
+    if (held.chunk.hasColumns())
+    {
+        retained_bytes -= held.chunk.allocatedBytes();
+        held.chunk = mergeBucketChunks(std::move(held.chunk), std::move(incoming), bucket, false, false);
+    }
+    else
+    {
+        held.chunk = std::move(incoming);
+    }
+    held.is_overflows = false;
+    retained_bytes += held.chunk.allocatedBytes();
+    spillIfNeeded();
+}
+
+void MergingRepeatedAggregationBucketsTransform::prepareEmitOrder()
+{
+    emit_order.clear();
+    for (const auto & [bucket, _] : buckets)
+        emit_order.push_back(bucket);
+    for (const auto & [bucket, _] : spilled_buckets)
+        emit_order.push_back(bucket);
+    std::sort(emit_order.begin(), emit_order.end());
+    emit_order.erase(std::unique(emit_order.begin(), emit_order.end()), emit_order.end());
+    next_emit = 0;
+}
+
+IProcessor::Status MergingRepeatedAggregationBucketsTransform::prepare()
+{
+    auto & input = inputs.front();
+    auto & output = outputs.front();
+
+    if (output.isFinished())
+    {
+        input.close();
+        return Status::Finished;
+    }
+
+    if (!output.canPush())
+    {
+        input.setNotNeeded();
+        return Status::PortFull;
+    }
+
+    if (output_finished)
+    {
+        output.finish();
+        return Status::Finished;
+    }
+
+    if (!input_finished)
+    {
+        input.setNeeded();
+        if (!input.hasData())
+        {
+            if (!input.isFinished())
+                return Status::NeedData;
+            input_finished = true;
+        }
+        else
+        {
+            while (input.hasData())
+                absorb(input.pull());
+            if (input.isFinished())
+                input_finished = true;
+            else
+                return Status::NeedData;
+        }
+    }
+
+    if (!input_finished)
+        return Status::NeedData;
+
+    if (emit_order.empty() && next_emit == 0 && (!buckets.empty() || !spilled_buckets.empty()))
+        prepareEmitOrder();
+
+    if (next_emit < emit_order.size())
+    {
+        const Int32 bucket = emit_order[next_emit++];
+        Chunk chunk;
+        if (auto spilled = spilled_buckets.find(bucket); spilled != spilled_buckets.end())
+        {
+            auto reader = spilled->second->getReadStream();
+            Block block = reader->read();
+            chunk = Chunk(block.getColumns(), block.rows());
+            spilled_buckets.erase(spilled);
+        }
+        else
+        {
+            chunk = std::move(buckets[bucket].chunk);
+            buckets.erase(bucket);
+        }
+
+        output.push(finalizeBucket(std::move(chunk), bucket, false));
+        return Status::PortFull;
+    }
+
+    if (overflow_chunk)
+    {
+        auto info = overflow_chunk->getChunkInfos().get<AggregatedChunkInfo>();
+        const Int32 bucket = info ? info->bucket_num : -1;
+        output.push(finalizeBucket(std::move(*overflow_chunk), bucket, true));
+        overflow_chunk.reset();
+        return Status::PortFull;
+    }
+
+    output_finished = true;
+    output.finish();
+    return Status::Finished;
+}
+
+void addMergingAggregatedMemoryEfficientTransform(
+    Pipe & pipe,
+    AggregatingTransformParamsPtr params,
+    size_t num_merging_processors,
+    bool should_produce_results_in_order_of_bucket_number,
+    bool merge_repeated_buckets,
+    ContextPtr context,
+    bool final)
+{
+    pipe.addTransform(std::make_shared<GroupingAggregatedTransform>(
+        pipe.getHeader(), pipe.numOutputPorts(), params, merge_repeated_buckets));
 
     if (num_merging_processors <= 1)
     {
         /// --> GroupingAggregated --> MergingAggregatedBucket -->
         pipe.addTransform(std::make_shared<MergingAggregatedBucketTransform>(params));
-        return;
+    }
+    else
+    {
+        /// -->                                        --> MergingAggregatedBucket -->
+        /// --> GroupingAggregated --> ResizeProcessor --> MergingAggregatedBucket --> SortingAggregated -->
+        /// -->                                        --> MergingAggregatedBucket -->
+
+        pipe.resize(num_merging_processors);
+
+        pipe.addSimpleTransform([params](const SharedHeader &)
+        {
+            return std::make_shared<MergingAggregatedBucketTransform>(params);
+        });
+
+        if (should_produce_results_in_order_of_bucket_number && !merge_repeated_buckets)
+            pipe.addTransform(std::make_shared<SortingAggregatedTransform>(num_merging_processors, params));
     }
 
-    /// -->                                        --> MergingAggregatedBucket -->
-    /// --> GroupingAggregated --> ResizeProcessor --> MergingAggregatedBucket --> SortingAggregated -->
-    /// -->                                        --> MergingAggregatedBucket -->
-
-    pipe.resize(num_merging_processors);
-
-    pipe.addSimpleTransform([params](const SharedHeader &)
+    if (merge_repeated_buckets)
     {
-        return std::make_shared<MergingAggregatedBucketTransform>(params);
-    });
-
-    if (should_produce_results_in_order_of_bucket_number)
-        pipe.addTransform(std::make_shared<SortingAggregatedTransform>(num_merging_processors, params));
+        /// Parallel bucket merges can finish out of order, and a retry can emit a bucket again.
+        /// Hold the merged states until every input, including the retry, has finished.
+        pipe.resize(1);
+        auto output_header = std::make_shared<const Block>(params->params.getHeader(params->header, final));
+        pipe.addTransform(std::make_shared<MergingRepeatedAggregationBucketsTransform>(
+            pipe.getSharedHeader(), std::move(output_header), params, final, std::move(context)));
+    }
 }
 
 }

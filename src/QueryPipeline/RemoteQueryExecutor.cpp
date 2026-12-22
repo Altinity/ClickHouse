@@ -838,10 +838,16 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
             if (!restartRetrySubquery())
                 return ReadResult(Block());
             /// The previous read context belonged to the finished connection.
-            read_context = std::make_unique<ReadContext>(
-                *this,
-                /*suspend_when_query_sent*/ false,
-                read_packet_type_separately);
+            /// `cancel` may call `read_context->cancel` under the same mutex.
+            {
+                LockAndBlocker lock(was_cancelled_mutex);
+                if (was_cancelled)
+                    return ReadResult(Block());
+                read_context = std::make_unique<ReadContext>(
+                    *this,
+                    /*suspend_when_query_sent*/ false,
+                    read_packet_type_separately);
+            }
             continue;
         }
 
@@ -1144,42 +1150,61 @@ bool RemoteQueryExecutor::restartRetrySubquery()
         }
 
         const auto & endpoint = extension->replica_endpoints->endpoints[*retry_replica];
-        extension->replica_info->number_of_current_replica = *retry_replica;
 
-        read_context.reset();
-        connections.reset();
-#if defined(OS_LINUX) || defined(OS_DARWIN)
-        packet_in_progress = false;
-#endif
-        sent_query = false;
-        finished = false;
-        established = false;
-        replica_finish_reported = false;
-        got_data_from_replica = false;
-        replica_has_processed_data.clear();
-        retry_pending = false;
-        unread_file_retry_active = false;
-
-        create_connections = [this, pool = endpoint.pool, is_local = endpoint.is_local](AsyncCallback)
-        {
-            auto connection_entries = ClusterReplicaEndpoints::getOneConnection(pool, *context, is_local);
-            auto res = std::make_unique<MultiplexedConnections>(std::move(connection_entries), context, nullptr);
-            if (extension && extension->replica_info)
-                res->setReplicaInfo(*extension->replica_info);
-            return res;
-        };
-
-        sendRetryQuery();
-
+        /// `cancel` uses `read_context`, `connections`, `sent_query`, and `finished` under
+        /// `was_cancelled_mutex`. `reportReplicaDone` has already cleared `finished`, so a
+        /// concurrent cancel can reach those objects. Replace them under the same mutex, and
+        /// destroy the previous ones only after the mutex is released: their destructors can
+        /// wait for the async reader, and that reader may need this mutex.
+        std::unique_ptr<ReadContext> old_read_context;
+        std::unique_ptr<IConnections> old_connections;
         {
             LockAndBlocker lock(was_cancelled_mutex);
             if (was_cancelled)
                 return false;
+
+            extension->replica_info->number_of_current_replica = *retry_replica;
+            old_read_context = std::move(read_context);
+            old_connections = std::move(connections);
+#if defined(OS_LINUX) || defined(OS_DARWIN)
+            packet_in_progress = false;
+#endif
+            sent_query = false;
+            finished = false;
+            established = false;
+            replica_finish_reported = false;
+            got_data_from_replica = false;
+            replica_has_processed_data.clear();
+            retry_pending = false;
+            unread_file_retry_active = false;
+
+            create_connections = [this, pool = endpoint.pool, is_local = endpoint.is_local](AsyncCallback)
+            {
+                auto connection_entries = ClusterReplicaEndpoints::getOneConnection(pool, *context, is_local);
+                auto res = std::make_unique<MultiplexedConnections>(std::move(connection_entries), context, nullptr);
+                if (extension && extension->replica_info)
+                    res->setReplicaInfo(*extension->replica_info);
+                return res;
+            };
         }
 
-        if (connections && connections->size() > 0 && sent_query && !finished)
+        old_read_context.reset();
+        old_connections.reset();
+
+        sendRetryQuery();
+
+        bool retry_sent = false;
         {
-            unread_file_retry_active = true;
+            LockAndBlocker lock(was_cancelled_mutex);
+            if (was_cancelled)
+                return false;
+            retry_sent = connections && connections->size() > 0 && sent_query && !finished;
+            if (retry_sent)
+                unread_file_retry_active = true;
+        }
+
+        if (retry_sent)
+        {
             LOG_INFO(log, "Started a new secondary query on replica {} to read unread cluster files", *retry_replica);
             return true;
         }

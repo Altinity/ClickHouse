@@ -130,10 +130,15 @@ void QueryPipelineBuilder::setSinks(const Pipe::ProcessorGetterSharedHeaderWithS
 }
 
 void QueryPipelineBuilder::addMergingAggregatedMemoryEfficientTransform(
-    AggregatingTransformParamsPtr params, size_t num_merging_processors, bool should_produce_results_in_order_of_bucket_number)
+    AggregatingTransformParamsPtr params,
+    size_t num_merging_processors,
+    bool should_produce_results_in_order_of_bucket_number,
+    bool merge_repeated_buckets,
+    ContextPtr context,
+    bool final)
 {
     DB::addMergingAggregatedMemoryEfficientTransform(
-        pipe, std::move(params), num_merging_processors, should_produce_results_in_order_of_bucket_number);
+        pipe, std::move(params), num_merging_processors, should_produce_results_in_order_of_bucket_number, merge_repeated_buckets, std::move(context), final);
 }
 
 void QueryPipelineBuilder::resize(size_t num_streams, bool strict, UInt64 min_outstreams_per_resize_after_split)

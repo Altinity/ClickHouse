@@ -1114,7 +1114,7 @@ Pipe buildClusterFunctionRemotePipe(
 
 }
 
-void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
+void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & settings)
 {
     auto new_context = updateSettings(context->getSettingsRef());
 
@@ -1125,6 +1125,17 @@ void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const 
     removeSettingsFromQuery(query_to_send, dispatch_only_setting_names);
 
     createExtension();
+
+    /// The aggregation merge is built after this read step. A retry can append a second
+    /// bucket pass to the same remote source, so that merge must keep bucket states.
+    /// Mark the pipeline context: that is the context `MergingAggregatedStep` reads.
+    if (processed_stage == QueryProcessingStage::WithMergeableState)
+    {
+        if (settings.context)
+            settings.context->setSwarmAggregationRetryMerge(true);
+        else
+            context->setSwarmAggregationRetryMerge(true);
+    }
 
     auto pipe = buildClusterFunctionRemotePipe(
         query_to_send, getOutputHeader(), new_context, cluster, processed_stage, *extension, external_tables, log);
@@ -1157,7 +1168,7 @@ ContextPtr ReadFromClusterQuery::createRemoteContext() const
     return remote_context;
 }
 
-void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
+void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & settings)
 {
     auto new_context = createRemoteContext();
 
@@ -1165,6 +1176,14 @@ void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, c
     const ActionsDAG::Node * predicate = driver_filter ? driver_filter->getOutputs().front() : nullptr;
     auto extension = driver_storage->getTaskIteratorExtension(
         predicate, driver_filter.get(), new_context, cluster, driver_snapshot->metadata);
+
+    if (processed_stage == QueryProcessingStage::WithMergeableState)
+    {
+        if (settings.context)
+            settings.context->setSwarmAggregationRetryMerge(true);
+        else
+            context->setSwarmAggregationRetryMerge(true);
+    }
 
     auto pipe = buildClusterFunctionRemotePipe(
         query_to_send, getOutputHeader(), new_context, cluster, processed_stage, extension, external_tables, log);
