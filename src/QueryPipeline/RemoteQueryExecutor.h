@@ -365,6 +365,8 @@ private:
     bool replica_finish_reported = false;
     /// Set when this executor must open a new secondary query for unread files.
     bool retry_pending = false;
+    /// True after a retry subquery has been sent and before that subquery finishes or is lost.
+    bool unread_file_retry_active = false;
 
     /** Test-only. True only while this executor's reading thread is parked at the
       * `remote_query_executor_receive_packet_pause` failpoint, so that the drain pause in

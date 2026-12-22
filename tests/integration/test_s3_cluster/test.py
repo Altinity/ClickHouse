@@ -2709,6 +2709,76 @@ def test_graceful_shutdown_retry_unavailable_candidate_uses_live_replica(started
         query_thread.join(timeout=30)
 
 
+def test_graceful_shutdown_retry_loss_before_data_does_not_replay_finished_files(started_cluster):
+    """A retry that loses its connection before returning data must not reread finished files.
+
+    `s0_0_1` pauses after it has taken a file. The other replicas finish and keep the files
+    they already returned. Killing `s0_0_1` starts a retry on one of those finished replicas.
+    Dropping that retry connection before the retry returns a row reschedules the replica.
+    Only files taken by the retry may be read again. The query must return every row once.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    expected = int(_graceful_expected_count(initiator))
+    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    claim_failpoint = "remote_query_executor_pause_after_retry_claim"
+    drop_failpoint = "remote_query_executor_lose_connection_before_data"
+    result = {}
+    worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
+    initiator.query(f"SYSTEM ENABLE FAILPOINT {claim_failpoint}")
+    query = f"""
+        SELECT value, name, sleep(1)
+        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
+        SETTINGS max_threads = 3, max_block_size = 1, lock_object_storage_task_distribution_ms = 0
+    """
+    query_thread = _start_http_stream(initiator, query, result)
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
+        _wait_until(
+            lambda: int(
+                other.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0
+            and int(
+                initiator.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0,
+            60,
+            "finished replicas never ended their secondary queries",
+        )
+        worker.stop_clickhouse(kill=True)
+        initiator.query(f"SYSTEM WAIT FAILPOINT {claim_failpoint} PAUSE", timeout=60)
+        initiator.query(f"SYSTEM ENABLE FAILPOINT {drop_failpoint}")
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        rows = _streamed_result_rows(result)
+        initiator.query("SYSTEM FLUSH LOGS")
+        dropped = int(
+            initiator.query(
+                "SELECT count() FROM system.text_log "
+                "WHERE message LIKE '%Dropping retry connection before data%'"
+            )
+        )
+        assert dropped > 0, "retry connection was not dropped before data"
+        assert len(rows) == expected, result
+        assert len(set(rows)) == expected, result
+    finally:
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {drop_failpoint}")
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        else:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        query_thread.join(timeout=30)
+
+
 def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
     """A new query after the middle cluster node is killed must still return every row.
 

@@ -89,6 +89,7 @@ namespace FailPoints
     extern const char cluster_function_read_task_response_send_pause[];
     extern const char remote_query_executor_pause_after_replica_report[];
     extern const char remote_query_executor_pause_after_retry_claim[];
+    extern const char remote_query_executor_lose_connection_before_data[];
 }
 
 ThrottlerPtr getThrottler(const ContextPtr & context)
@@ -902,6 +903,30 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 
 RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet)
 {
+    /// Test-only: drop a retry subquery before it returns a data block, so the initiator
+    /// reschedules that replica while the query process stays alive.
+    fiu_do_on(FailPoints::remote_query_executor_lose_connection_before_data, {
+        if (unread_file_retry_active
+            && !got_data_from_replica
+            && extension
+            && extension->task_iterator
+            && extension->task_iterator->supportRerunTask()
+            && extension->replica_info)
+        {
+            if (connections)
+                connections->disconnect();
+            LOG_INFO(
+                log,
+                "Dropping retry connection before data on replica {}",
+                extension->replica_info->number_of_current_replica);
+            packet.type = Protocol::Server::ConnectionLost;
+            packet.block = {};
+            packet.exception = std::make_unique<Exception>(Exception::createRuntime(
+                ErrorCodes::NETWORK_ERROR,
+                "Fail point remote_query_executor_lose_connection_before_data is triggered"));
+        }
+    });
+
     switch (packet.type)
     {
         case Protocol::Server::MergeTreeReadTaskRequest:
@@ -1065,6 +1090,7 @@ void RemoteQueryExecutor::reportReplicaDone(bool lost)
         return;
 
     replica_finish_reported = true;
+    unread_file_retry_active = false;
     /// Ownership is decided under the distributor lock. A later shared-flag check would let a
     /// second reader observe the same retry and fail the query when that retry is already claimed.
     const bool should_retry = lost
@@ -1132,6 +1158,7 @@ bool RemoteQueryExecutor::restartRetrySubquery()
         got_data_from_replica = false;
         replica_has_processed_data.clear();
         retry_pending = false;
+        unread_file_retry_active = false;
 
         create_connections = [this, pool = endpoint.pool, is_local = endpoint.is_local](AsyncCallback)
         {
@@ -1152,6 +1179,7 @@ bool RemoteQueryExecutor::restartRetrySubquery()
 
         if (connections && connections->size() > 0 && sent_query && !finished)
         {
+            unread_file_retry_active = true;
             LOG_INFO(log, "Started a new secondary query on replica {} to read unread cluster files", *retry_replica);
             return true;
         }

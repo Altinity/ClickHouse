@@ -404,6 +404,9 @@ std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryRepli
         finished_replicas.erase(replica);
         running_replicas.insert(replica);
         tasks_taken_since_claim[replica] = 0;
+        /// The previous subquery already returned these files. A later loss of the retry
+        /// subquery must reschedule only the files that subquery takes.
+        replica_to_files_to_be_processed[replica].clear();
         retry_requested = false;
         retry_taken = false;
         LOG_INFO(log, "Retrying unread files on replica {}", replica);
@@ -432,7 +435,14 @@ void StorageObjectStorageStableTaskDistributor::replicaDoneLocked(size_t number_
     if (lost)
         retry_exhausted_replicas.insert(number_of_current_replica);
     else
+    {
         finished_replicas.insert(number_of_current_replica);
+        /// Keep the replica in the map so it can be reused, but drop files it already returned.
+        /// `rescheduleTasksFromReplica` returns every file still stored for that replica.
+        if (auto files = replica_to_files_to_be_processed.find(number_of_current_replica);
+            files != replica_to_files_to_be_processed.end())
+            files->second.clear();
+    }
 
     if (!lost && running_replicas.empty())
     {

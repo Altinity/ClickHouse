@@ -60,6 +60,7 @@ static struct InitFiu
     PAUSEABLE(cluster_function_read_task_response_send_pause) \
     PAUSEABLE(remote_query_executor_pause_after_replica_report) \
     PAUSEABLE(remote_query_executor_pause_after_retry_claim) \
+    ONCE(remote_query_executor_lose_connection_before_data) \
     REGULAR(cluster_discovery_faults) \
     REGULAR(cluster_discovery_unregister_fail) \
     ONCE(cluster_discovery_retry_signal_fail) \
