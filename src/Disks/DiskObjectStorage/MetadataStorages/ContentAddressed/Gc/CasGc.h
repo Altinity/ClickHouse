@@ -2,7 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobChunkSize.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcAdaptiveDeleteChunkSize.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
@@ -750,7 +750,7 @@ public:
     void setConditionalDeleteKeysPerChunkForTest(size_t keys)
     {
         std::lock_guard lock(blob_chunk_mutex);
-        blob_chunk_size = BlobChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
+        blob_chunk_size = AdaptiveDeleteChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     }
     /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
     void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
@@ -1594,7 +1594,7 @@ private:
 
     /// Guards `blob_chunk_size` and the queue of the running `redeleteBlobs` call; never held across a request.
     mutable std::mutex blob_chunk_mutex;
-    BlobChunkSize blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
+    AdaptiveDeleteChunkSize blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
 
     /// Probe B1's two numbers for the round: the ref-log POSITIONS the sealed coverage declares covered
     /// (counted arithmetically over each namespace's cut -- not by listed ids, which under arithmetic

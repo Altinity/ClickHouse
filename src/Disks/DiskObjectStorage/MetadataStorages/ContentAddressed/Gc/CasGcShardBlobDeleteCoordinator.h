@@ -33,7 +33,7 @@ struct BlobDeleteDependencies
     uint64_t shard;
     const LoggerPtr & logger;
     const std::function<uint64_t()> & mono_us_fn;
-    BlobChunkSize & blob_chunk_size;
+    AdaptiveDeleteChunkSize & blob_chunk_size;
     std::mutex & blob_chunk_mutex;
     const BlobDeleteTestHooks & test_hooks;
 };
@@ -147,7 +147,7 @@ private:
     {
         void recordRequeue(const std::exception_ptr & request_error);
         void recordCeilingLowering(
-            const BlobChunkSize::ChunkParams & chunk_params,
+            const AdaptiveDeleteChunkSize::ChunkParams & chunk_params,
             const ChunkRequestResult & request_result,
             bool partly_answered,
             size_t unanswered_keys,
@@ -208,7 +208,7 @@ private:
     const uint64_t attempt_timeout_ms;
     const size_t workers;
 
-    BlobChunkSize & blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
+    AdaptiveDeleteChunkSize & blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
     std::mutex & blob_chunk_mutex;
     std::condition_variable queue_changed;
     DeleteQueueState delete_queue TSA_GUARDED_BY(blob_chunk_mutex);

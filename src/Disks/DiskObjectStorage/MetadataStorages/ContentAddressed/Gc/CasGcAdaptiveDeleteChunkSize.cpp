@@ -1,42 +1,42 @@
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobChunkSize.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcAdaptiveDeleteChunkSize.h>
 
 #include <base/defines.h>
 
 namespace DB::Cas
 {
 
-void BlobChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
+void AdaptiveDeleteChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
 {
     elapsed_us += std::min(elapsed, kMaxSampleUs);
     keys += chunk_keys;
 }
 
-void BlobChunkSize::configureForWave(const size_t limit, const size_t workers, const size_t blob_entry_count)
+void AdaptiveDeleteChunkSize::configureForWave(const size_t limit, const size_t workers, const size_t entry_count)
 {
     wave_limit = std::max<size_t>(limit, 1);
     wave_workers = std::max<size_t>(workers, 1);
     wave_bound = std::min(wave_limit, std::max<size_t>(1, max_keys_in_flight / wave_workers));
-    can_compare_chunk_sizes = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && blob_entry_count >= trialAdmissionKeys();
+    can_compare_chunk_sizes = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && entry_count >= trialAdmissionKeys();
 }
 
-size_t BlobChunkSize::current() const
+size_t AdaptiveDeleteChunkSize::current() const
 {
     const size_t held = ceiling_keys ? std::min(keys, ceiling_keys) : keys;
     return std::clamp<size_t>(held, 1, wave_bound);
 }
 
-size_t BlobChunkSize::largerTrialKeys() const
+size_t AdaptiveDeleteChunkSize::largerTrialKeys() const
 {
     return std::min(kBlobTrialStep * current(), wave_bound);
 }
 
-size_t BlobChunkSize::trialAdmissionKeys() const
+size_t AdaptiveDeleteChunkSize::trialAdmissionKeys() const
 {
     /// Four passes of every worker at the current size, then each tried size's samples.
     return kBlobTrialSamples * (wave_workers * current() + largerTrialKeys() + 1);
 }
 
-void BlobChunkSize::startRoundIfDue(const size_t keys_left)
+void AdaptiveDeleteChunkSize::startRoundIfDue(const size_t keys_left)
 {
     if (trialRunning() || pause_left || !can_compare_chunk_sizes || keys_left < trialAdmissionKeys())
         return;
@@ -58,7 +58,7 @@ void BlobChunkSize::startRoundIfDue(const size_t keys_left)
     regular_answered = 0;
 }
 
-void BlobChunkSize::endRound()
+void AdaptiveDeleteChunkSize::endRound()
 {
     larger = {};
     single = {};
@@ -66,7 +66,7 @@ void BlobChunkSize::endRound()
     regular_answered = 0;
 }
 
-BlobChunkSize::ChunkParams BlobChunkSize::take(
+AdaptiveDeleteChunkSize::ChunkParams AdaptiveDeleteChunkSize::take(
     const size_t max_keys_allowed_for_chunk, const size_t max_keys_per_assignment, const size_t queued_keys)
 {
     startRoundIfDue(queued_keys);
@@ -103,7 +103,7 @@ BlobChunkSize::ChunkParams BlobChunkSize::take(
         .keys = keys_now, .kind = Kind::Regular, .full = keys_now == size, .changes_at_take = changes, .round_at_take = rounds};
 }
 
-void BlobChunkSize::release(const ChunkParams & chunk)
+void AdaptiveDeleteChunkSize::release(const ChunkParams & chunk)
 {
     if (chunk.kind == Kind::Regular)
         return;
@@ -113,7 +113,8 @@ void BlobChunkSize::release(const ChunkParams & chunk)
         --slots;
 }
 
-void BlobChunkSize::onAnswered(const ChunkParams & chunk, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
+void AdaptiveDeleteChunkSize::onAnswered(
+    const ChunkParams & chunk, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
 {
     release(chunk);
     if (!fresh(chunk))
@@ -130,7 +131,7 @@ void BlobChunkSize::onAnswered(const ChunkParams & chunk, const std::chrono::mic
         countTrialAnswer(chunk, elapsed_us);
 }
 
-size_t BlobChunkSize::onFailed(const ChunkParams & chunk)
+size_t AdaptiveDeleteChunkSize::onFailed(const ChunkParams & chunk)
 {
     release(chunk);
     if (fresh(chunk))
@@ -138,14 +139,14 @@ size_t BlobChunkSize::onFailed(const ChunkParams & chunk)
     return std::max<size_t>(1, chunk.keys / 2);
 }
 
-void BlobChunkSize::onPartlyAnswered(const ChunkParams & chunk)
+void AdaptiveDeleteChunkSize::onPartlyAnswered(const ChunkParams & chunk)
 {
     release(chunk);
     if (fresh(chunk))
         onBadAnswer(chunk);
 }
 
-void BlobChunkSize::onAbandoned(const ChunkParams & chunk)
+void AdaptiveDeleteChunkSize::onAbandoned(const ChunkParams & chunk)
 {
     release(chunk);
     /// Another worker may take the request the round still needs.
@@ -156,7 +157,7 @@ void BlobChunkSize::onAbandoned(const ChunkParams & chunk)
         hold_left = hold_length;
 }
 
-void BlobChunkSize::countRegularAnswer(const ChunkParams & chunk, const uint64_t elapsed_us)
+void AdaptiveDeleteChunkSize::countRegularAnswer(const ChunkParams & chunk, const uint64_t elapsed_us)
 {
     const bool sample = chunk.full && inRunningRound(chunk);
     if (sample)
@@ -181,7 +182,7 @@ void BlobChunkSize::countRegularAnswer(const ChunkParams & chunk, const uint64_t
         decideRound();
 }
 
-void BlobChunkSize::countTrialAnswer(const ChunkParams & chunk, const uint64_t elapsed_us)
+void AdaptiveDeleteChunkSize::countTrialAnswer(const ChunkParams & chunk, const uint64_t elapsed_us)
 {
     Arm & arm = armOf(chunk);
     arm.sums.add(elapsed_us, chunk.keys);
@@ -190,13 +191,13 @@ void BlobChunkSize::countTrialAnswer(const ChunkParams & chunk, const uint64_t e
         decideRound();
 }
 
-bool BlobChunkSize::roundComplete() const
+bool AdaptiveDeleteChunkSize::roundComplete() const
 {
     const auto done = [](const Arm & a) { return !a.keys || a.answered >= kBlobTrialSamples; };
     return trialRunning() && done(larger) && done(single) && regular_answered >= kBlobTrialRegularSamples;
 }
 
-void BlobChunkSize::decideRound()
+void AdaptiveDeleteChunkSize::decideRound()
 {
     using Wide = unsigned __int128;
     const auto wins = [&](const Arm & arm)
@@ -228,7 +229,7 @@ void BlobChunkSize::decideRound()
     pause_left = 0;
 }
 
-void BlobChunkSize::change(const size_t new_keys, const size_t new_ceiling, const size_t verdict_from)
+void AdaptiveDeleteChunkSize::change(const size_t new_keys, const size_t new_ceiling, const size_t verdict_from)
 {
     /// A change of the ceiling alone keeps the last verdict and its guard.
     if (verdict_from || new_keys != keys)
@@ -243,7 +244,7 @@ void BlobChunkSize::change(const size_t new_keys, const size_t new_ceiling, cons
     endRound();
 }
 
-void BlobChunkSize::onBadAnswer(const ChunkParams & chunk)
+void AdaptiveDeleteChunkSize::onBadAnswer(const ChunkParams & chunk)
 {
     if (wave_limit <= 1)
         return;
@@ -265,7 +266,7 @@ void BlobChunkSize::onBadAnswer(const ChunkParams & chunk)
     change(std::min(keys, new_ceiling), new_ceiling);
 }
 
-void BlobChunkSize::endHold()
+void AdaptiveDeleteChunkSize::endHold()
 {
     /// A hold after an abandoned recovery request has no ceiling and keeps the one the hold before it removed.
     if (ceiling_keys)
@@ -277,7 +278,7 @@ void BlobChunkSize::endHold()
     recovery_due = keys < initial_keys;
 }
 
-size_t BlobChunkSize::recoveryKeys(const size_t fits) const
+size_t AdaptiveDeleteChunkSize::recoveryKeys(const size_t fits) const
 {
     if (!recovery_due || can_compare_chunk_sizes || in_flight[static_cast<size_t>(Kind::Recovery)])
         return 0;
@@ -285,7 +286,7 @@ size_t BlobChunkSize::recoveryKeys(const size_t fits) const
     return configured > current() && configured <= fits ? configured : 0;
 }
 
-void BlobChunkSize::onRecoveryAnswered(const ChunkParams & chunk)
+void AdaptiveDeleteChunkSize::onRecoveryAnswered(const ChunkParams & chunk)
 {
     change(chunk.keys, ceiling_keys);
 }

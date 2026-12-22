@@ -442,7 +442,7 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
     mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
-    blob_chunk_size = BlobChunkSize(
+    blob_chunk_size = AdaptiveDeleteChunkSize(
         store->poolConfig().gc_blob_delete_initial_chunk_keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `DeleteScheduledBlobs`
     /// fan-out and the namespace janitor's batch deletes), built here (ctor body), not in a member-initializer, so

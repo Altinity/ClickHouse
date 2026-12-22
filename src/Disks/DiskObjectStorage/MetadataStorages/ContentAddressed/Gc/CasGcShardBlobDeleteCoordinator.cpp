@@ -100,11 +100,11 @@ enum class ReportRank : uint8_t
     Other,
 };
 
-const char * requestKindName(const BlobChunkSize::ChunkParams & chunk)
+const char * requestKindName(const AdaptiveDeleteChunkSize::ChunkParams & chunk)
 {
     if (chunk.trial())
         return "trial request";
-    return chunk.kind == BlobChunkSize::Kind::Recovery ? "recovery request" : "request";
+    return chunk.kind == AdaptiveDeleteChunkSize::Kind::Recovery ? "recovery request" : "request";
 }
 
 ReportRank reportRank(const std::exception_ptr & error)
@@ -174,35 +174,38 @@ struct ShardBlobDeleteCoordinator::ChunkRequestResult
 struct ShardBlobDeleteCoordinator::InFlightDeleteChunk
 {
     InFlightDeleteChunk(
-        BlobChunkSize & controller, const PendingDeleteWork & work_item, size_t max_keys_per_assignment, size_t total_queued_keys);
+        AdaptiveDeleteChunkSize & controller,
+        const PendingDeleteWork & work_item,
+        size_t max_keys_per_assignment,
+        size_t total_queued_keys);
     InFlightDeleteChunk(InFlightDeleteChunk &&) noexcept = default;
 
-    void onAnswered(BlobChunkSize & controller, uint64_t elapsed_us, uint64_t request_attempt_timeout_ms)
+    void onAnswered(AdaptiveDeleteChunkSize & controller, uint64_t elapsed_us, uint64_t request_attempt_timeout_ms)
     {
         controller.onAnswered(chunk_params, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), request_attempt_timeout_ms);
         controller_slot_released = true;
     }
 
-    void onPartlyAnswered(BlobChunkSize & controller)
+    void onPartlyAnswered(AdaptiveDeleteChunkSize & controller)
     {
         controller.onPartlyAnswered(chunk_params);
         controller_slot_released = true;
     }
 
-    size_t onFailed(BlobChunkSize & controller)
+    size_t onFailed(AdaptiveDeleteChunkSize & controller)
     {
         const size_t max_keys_per_chunk = controller.onFailed(chunk_params);
         controller_slot_released = true;
         return max_keys_per_chunk;
     }
 
-    void onAbandoned(BlobChunkSize & controller)
+    void onAbandoned(AdaptiveDeleteChunkSize & controller)
     {
         controller.onAbandoned(chunk_params);
         controller_slot_released = true;
     }
 
-    BlobChunkSize::ChunkParams chunk_params;
+    AdaptiveDeleteChunkSize::ChunkParams chunk_params;
     std::vector<size_t> blob_entry_positions;
     bool controller_slot_released = false;
     bool settled = false;
@@ -216,7 +219,7 @@ void ShardBlobDeleteCoordinator::WaveDiagnostics::recordRequeue(const std::excep
 }
 
 void ShardBlobDeleteCoordinator::WaveDiagnostics::recordCeilingLowering(
-    const BlobChunkSize::ChunkParams & chunk_params,
+    const AdaptiveDeleteChunkSize::ChunkParams & chunk_params,
     const ChunkRequestResult & request_result,
     bool partly_answered,
     size_t unanswered_keys,
@@ -348,7 +351,10 @@ ShardBlobDeleteCoordinator::InFlightDeleteChunk ShardBlobDeleteCoordinator::take
 }
 
 ShardBlobDeleteCoordinator::InFlightDeleteChunk::InFlightDeleteChunk(
-    BlobChunkSize & controller, const PendingDeleteWork & work_item, const size_t max_keys_per_assignment, const size_t total_queued_keys)
+    AdaptiveDeleteChunkSize & controller,
+    const PendingDeleteWork & work_item,
+    const size_t max_keys_per_assignment,
+    const size_t total_queued_keys)
 {
     const size_t max_keys_allowed_for_chunk = std::min(
         work_item.max_keys_per_chunk, work_item.blob_entry_positions.size() - work_item.next_unassigned_index);

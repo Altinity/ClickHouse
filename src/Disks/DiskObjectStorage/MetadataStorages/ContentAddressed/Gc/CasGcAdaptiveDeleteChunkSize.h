@@ -33,7 +33,7 @@ inline constexpr uint64_t kBlobTrialWinDenominator = 5;
 /// trial answers: tried sizes that answer fast would otherwise end the round before any regular request answered.
 inline constexpr size_t kBlobTrialRegularSamples = 8;
 
-/// Keys per conditional blob-delete request. All workers send the current size, which starts at the configured value.
+/// Keys per delete request. All workers send the current size, which starts at the configured value.
 /// On a large wave with enough workers a trial round sends a few requests of two other sizes beside the regular ones,
 /// `kBlobTrialStep` times the size and one key, and moves the size to a tried size whose time per key is clearly lower.
 /// A bad answer (slower than half the attempt timeout, a retryable per-key error, or a retryable failure of the whole
@@ -41,7 +41,7 @@ inline constexpr size_t kBlobTrialRegularSamples = 8;
 /// request and holds it for a number of answered regular requests. Every change of the size or the ceiling ends the
 /// running round, and only a request taken after the last change says anything: a late answer of an older one is
 /// ignored. Not thread-safe.
-class BlobChunkSize
+class AdaptiveDeleteChunkSize
 {
 public:
     enum class Kind : uint8_t
@@ -67,8 +67,8 @@ public:
         bool trial() const { return kind == Kind::TrialLarger || kind == Kind::TrialSingle; }
     };
 
-    BlobChunkSize() = default;
-    explicit BlobChunkSize(size_t initial_keys_, size_t max_keys_in_flight_ = kBlobKeysInFlightDefault)
+    AdaptiveDeleteChunkSize() = default;
+    explicit AdaptiveDeleteChunkSize(size_t initial_keys_, size_t max_keys_in_flight_ = kBlobKeysInFlightDefault)
         : initial_keys(initial_keys_), keys(initial_keys_), max_keys_in_flight(max_keys_in_flight_)
     {
     }
@@ -87,9 +87,9 @@ public:
     size_t trialLargerSlotsForTest() const { return in_flight[static_cast<size_t>(Kind::TrialLarger)]; }
 
     /// Bound the request size by `limit` and `max_keys_in_flight / workers`. Trial rounds require at least
-    /// `kBlobTrialMinWorkers` workers, a limit above one and enough blob entries for a size comparison.
+    /// `kBlobTrialMinWorkers` workers, a limit above one and enough entries for a size comparison.
     /// A wave that cannot run trials may send a recovery request after a hold.
-    void configureForWave(size_t limit, size_t workers, size_t blob_entry_count);
+    void configureForWave(size_t limit, size_t workers, size_t entry_count);
     /// Discard incomplete trial samples. The learned size, ceiling and remaining hold carry over to the next wave.
     void discardIncompleteChunkSizeComparison() { endRound(); }
 
