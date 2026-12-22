@@ -54,6 +54,12 @@ MAX_MEM_PER_WORKER = 10 # Note (strtgbb): 11 -> 10 to fit an extra worker in 30g
 # larger, so it needs a bigger memory budget to avoid exhausting the container
 # cgroup and tripping the kernel OOM killer (see OOM_IN_DMESG_TEST_NAME).
 MAX_MEM_PER_WORKER_DIST_EACH = 20
+# NOTE (carlosfelipeor): every batch computes the whole split on its own and keeps its
+# share, so the split must not depend on the machine. The local worker count did: a
+# 12-CPU runner planned with 2 workers while the 16-CPU ones planned with 3, and the
+# batches disagreed - some modules ran twice and others in no batch at all. Plan with
+# this constant; the local count is still what pytest runs with (-n).
+BATCH_PLANNING_WORKERS = 3
 
 # A timeout says nothing about its own origin: a container orchestration command and
 # the process under test both raise `subprocess.TimeoutExpired`, rendering the same two
@@ -769,7 +775,7 @@ def get_parallel_sequential_tests_to_run(
     assert len(test_files) > 100
 
     parallel_test_modules, sequential_test_modules = get_optimal_test_batch(
-        test_files, total_batches, batch_num, workers, job_options, info
+        test_files, total_batches, batch_num, BATCH_PLANNING_WORKERS, job_options, info
     )
 
     if "excluded_from_llvm" in (job_options or ""):
