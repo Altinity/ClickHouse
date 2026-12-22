@@ -2,6 +2,7 @@
 
 #include <Client/Connection.h>
 #include <Common/Logger.h>
+#include <base/defines.h>
 #include <Interpreters/Cluster.h>
 #include <Storages/ObjectStorage/StorageObjectStorageSource.h>
 #include <Storages/ObjectStorageQueue/ObjectStorageQueueSource.h>
@@ -45,7 +46,11 @@ public:
     /// Insert objects back to unprocessed files
     void rescheduleTasksFromReplica(size_t number_of_current_replica);
 
+    void setExpectedReplicas(size_t replica_count);
+    void replicaFinished(size_t number_of_current_replica);
+
 private:
+    void throwIfUnreadFilesRemainLocked() TSA_REQUIRES(mutex);
     size_t getReplicaForFile(const String & file_path);
     ObjectInfoPtr getPreQueuedFile(size_t number_of_current_replica);
     ObjectInfoPtr getMatchingFileFromIterator(size_t number_of_current_replica);
@@ -67,6 +72,8 @@ private:
 
     std::mutex mutex;
     bool iterator_exhausted = false;
+    size_t expected_replicas = 0;
+    std::unordered_set<size_t> finished_replicas;
     /// Set when any worker in this query cannot carry `retry_after_us`. Further tasks skip the lock.
     std::atomic<bool> task_retry_disabled{false};
 

@@ -1107,6 +1107,11 @@ Pipe buildClusterFunctionRemotePipe(
     if (pipes.empty())
         throw Exception(ErrorCodes::ALL_CONNECTION_TRIES_FAILED, "Cannot connect to any replica for query execution");
 
+    /// The task iterator sees only the replicas that connected. A replica that later finishes
+    /// without reading its files must not leave the query successful with those files unread.
+    if (extension.task_iterator)
+        extension.task_iterator->setExpectedReplicas(replica_index);
+
     return Pipe::unitePipes(std::move(pipes));
 }
 

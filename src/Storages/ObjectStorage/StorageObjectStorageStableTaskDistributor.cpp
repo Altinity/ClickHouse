@@ -344,6 +344,40 @@ void StorageObjectStorageStableTaskDistributor::saveLastNodeActivity(size_t numb
     last_node_activity[number_of_current_replica] = now;
 }
 
+void StorageObjectStorageStableTaskDistributor::setExpectedReplicas(size_t replica_count)
+{
+    std::lock_guard lock(mutex);
+    expected_replicas = replica_count;
+}
+
+void StorageObjectStorageStableTaskDistributor::replicaFinished(size_t number_of_current_replica)
+{
+    std::lock_guard lock(mutex);
+    finished_replicas.insert(number_of_current_replica);
+    throwIfUnreadFilesRemainLocked();
+}
+
+void StorageObjectStorageStableTaskDistributor::throwIfUnreadFilesRemainLocked()
+{
+    if (expected_replicas == 0 || finished_replicas.size() < expected_replicas)
+        return;
+
+    /// No replica asked for a task, so the iterator may still be unopened even when the listing is empty.
+    if (!iterator_exhausted)
+    {
+        if (iterator->next(0))
+            throw Exception(
+                ErrorCodes::CANNOT_READ_ALL_DATA,
+                "Cannot read all data: every connected replica finished while some files were still unread");
+        iterator_exhausted = true;
+    }
+
+    if (!unprocessed_files.empty())
+        throw Exception(
+            ErrorCodes::CANNOT_READ_ALL_DATA,
+            "Cannot read all data: every connected replica finished while some files were still unread");
+}
+
 void StorageObjectStorageStableTaskDistributor::rescheduleTasksFromReplica(size_t number_of_current_replica)
 {
     LOG_INFO(log, "Replica {} is marked as lost, tasks are returned to queue", number_of_current_replica);

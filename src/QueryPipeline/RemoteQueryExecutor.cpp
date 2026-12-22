@@ -905,6 +905,7 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
             if (!connections->hasActiveConnections())
             {
                 finished = true;
+                reportReplicaFinished();
                 /// TODO: Replace with Type::Finished
                 return ReadResult(Block{});
             }
@@ -972,6 +973,7 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
                 {
                     finished = true;
                     extension->task_iterator->rescheduleTasksFromReplica(extension->replica_info->number_of_current_replica);
+                    reportReplicaFinished();
                     return ReadResult(Block{});
                 }
             }
@@ -988,6 +990,20 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
     }
 
     return ReadResult(ReadResult::Type::Nothing);
+}
+
+void RemoteQueryExecutor::reportReplicaFinished()
+{
+    /// `readAsync` calls `processPacket` while holding `was_cancelled_mutex`, so this
+    /// must not call `isCancelled`. A cancelled query drains without reporting, and an
+    /// unfinished set of replicas does not run the unread-file check.
+    if (replica_finish_reported)
+        return;
+    if (!extension || !extension->task_iterator || !extension->replica_info)
+        return;
+
+    replica_finish_reported = true;
+    extension->task_iterator->replicaFinished(extension->replica_info->number_of_current_replica);
 }
 
 void RemoteQueryExecutor::processReadTaskRequest()

@@ -719,6 +719,14 @@ public:
     {
         task_distributor.rescheduleTasksFromReplica(number_of_current_replica);
     }
+    void setExpectedReplicas(size_t replica_count) override
+    {
+        task_distributor.setExpectedReplicas(replica_count);
+    }
+    void replicaFinished(size_t number_of_current_replica) override
+    {
+        task_distributor.replicaFinished(number_of_current_replica);
+    }
 
     ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, UInt64 antalya_protocol_version) const override
     {

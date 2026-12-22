@@ -51,6 +51,11 @@ public:
     {
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method rescheduleTasksFromReplica is not implemented");
     }
+    /// Replicas that actually received a remote query. Called once, before those queries start.
+    virtual void setExpectedReplicas(size_t /* replica_count */) {}
+    /// A replica finished normally or was lost before it returned any data.
+    /// When every expected replica has finished, unread files must fail the query.
+    virtual void replicaFinished(size_t /* number_of_current_replica */) {}
     virtual ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, UInt64 /*antalya_protocol_version*/) const = 0;
 };
 
@@ -320,6 +325,7 @@ private:
       * read all packets before EndOfStream
       */
     bool finished = false;
+    bool replica_finish_reported = false;
 
     /** Test-only. True only while this executor's reading thread is parked at the
       * `remote_query_executor_receive_packet_pause` failpoint, so that the drain pause in
@@ -407,6 +413,9 @@ private:
 
     /// Process packet for read and return data block if possible.
     ReadResult processPacket(Packet packet);
+
+    /// Tell the shared task iterator that this replica will not read any more files.
+    void reportReplicaFinished();
 };
 
 ThrottlerPtr getThrottler(const ContextPtr & context);
