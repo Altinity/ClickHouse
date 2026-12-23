@@ -49,8 +49,8 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 # System log tables are created on the first flush; without a CAS disk `cas_log`, `cas_gc_log` and `blob_storage_log`
-# have no other trigger. The pages query exactly these five log tables.
-${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log, cas_gc_log, blob_storage_log, asynchronous_metric_log, query_log"
+# have no other trigger. The pages query exactly these six log tables.
+${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log, cas_gc_log, blob_storage_log, asynchronous_metric_log, query_log, text_log"
 
 # Tables the examples of the pages query (`FROM events`, and `bk` with its restored copy on the backup page): user
 # tables in the test's own database.
