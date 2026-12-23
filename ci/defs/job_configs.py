@@ -357,6 +357,9 @@ common_unit_test_job_config = Job.Config(
     runs_on=[],  # from parametrize()
     # Silk's scheduler aborts, and the run writes no gtest.json, when io_uring lacks
     # IORING_FEAT_CQE_SKIP. Silk* is the silk suites. The other names start that scheduler too.
+    # TODO: run the silk and fiber tests again once the unit test runners have kernel 5.17+,
+    # which provides IORING_FEAT_CQE_SKIP (the runners have 5.15). Then drop everything except
+    # FunctionsStress.* from this filter.
     command=(
         "python3 ./ci/jobs/unit_tests_job.py --gtest_filter=-FunctionsStress.*:Silk*"
         ":ConnectionPoolTest.TransportsDoNotShareConnectionsButShareGroupMetrics"
@@ -365,6 +368,24 @@ common_unit_test_job_config = Job.Config(
         ":GCPOAuthInFibers.ConcurrentFibersWaitForOneTokenRefresh"
         ":QueryCancellationBlocker.BlockersOfConcurrentFibersDoNotMix"
         ":HTTPConnectionInfo.ScopesOfConcurrentFibersDoNotMix"
+        ":IOTestAwsS3Client.WebIdentityInvalidationDuringRefreshIsKept"
+        ":IOTestAwsS3Client.WebIdentityRefreshWithoutTokenFileFailsOnlyInFiber"
+        ":IOTestAwsS3Client.WebIdentityRefreshInFiber"
+        ":IOTestAwsS3Client.AssumeRoleSignsRequestFromFiber"
+        ":IOTestAwsS3Client.AssumeRoleFailureFailsRequestOnlyInFiber"
+        ":IOTestAwsS3Client.AssumeRoleRefreshInConcurrentFibers"
+        ":IOTestAwsS3Client.AssumeRoleInvalidationDuringRefreshIsKept"
+        ":IOTestAwsS3Client.ExpiredTokenRefreshesCredentialsAndRetriesInFiber"
+        ":IOTestAwsS3Client.InstanceProfileCredentialsInConcurrentFibers"
+        ":IOTestAwsS3Client.InstanceProfileFailedLoadAndFallbackInFiber"
+        ":IOTestAwsS3Client.InstanceProfileInvalidationDuringRefreshIsKept"
+        ":IOTestAwsS3Client.ProfileFileCredentialsOnThreadAndInFiber"
+        ":IOTestAwsS3Client.ProfileFileInvalidationDuringRefreshIsKept"
+        ":IOTestAwsS3Client.SSOCredentialsInConcurrentFibers"
+        ":IOTestAwsS3Client.SSOInvalidationDuringRefreshIsKept"
+        ":RemoteProxyConfigurationResolver.ConcurrentFibersWaitForOneFetch"
+        ":ThreadGroupSwitcher.DoesNotRenameSchedulerThreadInFiber"
+        ":Expect404ResponseScope.ScopesOfConcurrentFibersDoNotMix"
     ),
     run_in_docker="altinityinfra/test-base+--privileged",
     digest_config=Job.CacheDigestConfig(
