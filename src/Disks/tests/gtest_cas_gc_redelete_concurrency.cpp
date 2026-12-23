@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -23,13 +25,19 @@
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
+#include <Poco/AutoPtr.h>
+#include <Poco/ConsoleChannel.h>
+#include <Poco/Logger.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcOutcomesFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteCoordinator.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_killable_query.h"
@@ -468,10 +476,220 @@ std::vector<Gc::PreviewEntry> previewPendingDeletes(Gc & gc)
 namespace
 {
 
-void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob);
+void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob, uint64_t blob_count = kBlobs);
 void expectBodiesPresentOnlyFor(Backend & backend, const Pool & store, const std::set<uint64_t> & present);
 uint64_t failedCounter();
 
+/// Own every borrowed object for the whole test. Only the dependency bundle expires at construction.
+struct DirectBlobDeleteFixture
+{
+    explicit DirectBlobDeleteFixture(size_t blob_count)
+    {
+        backend.pinConditionalBatchDeleteSupport(true);
+        backend.setAttemptTimeoutMs(1000);
+        OperationForTest op(backend);
+        constexpr uint64_t header_size = 256;
+        entries.reserve(blob_count);
+        for (size_t i = 1; i <= blob_count; ++i)
+        {
+            writeBlobBody(backend, layout, numberedBlobHash(i), header_size);
+            const BlobRef ref = blobRefOf(i);
+            auto observed = classifyBlobBody((*op).head(layout.blobKey(ref), Retry::once()), header_size).meta;
+            const auto & meta = observed.value();
+            entries.push_back(BodyDelete{
+                .entry = {.ref = ref, .token = PersistedEtag::capture(meta.etag), .size = meta.size, .delete_pending = true},
+                .observed = std::move(observed)});
+        }
+    }
+
+    BlobDeleteDependencies dependencies(size_t limit)
+    {
+        return {
+            .layout = layout,
+            .limit = limit,
+            .attempt_timeout_ms = backend.attemptTimeoutMs(),
+            .round_number = 1,
+            .shard = 0,
+            .logger = logger,
+            .mono_us_fn = mono_us_fn,
+            .blob_chunk_size = controller,
+            .blob_chunk_mutex = mutex,
+            .test_hooks = hooks};
+    }
+
+    RedeleteDiagnosticsBackend backend;
+    Layout layout{"p"};
+    LoggerPtr logger = getLogger("CasGc");
+    std::function<uint64_t()> mono_us_fn = [] { return uint64_t{0}; };
+    AdaptiveDeleteChunkSize controller{8};
+    std::mutex mutex;
+    BlobDeleteTestHooks hooks;
+    std::vector<BodyDelete> entries;
+    size_t bodies_deleted = 0;
+    uint64_t deleted = 0;
+    uint64_t absent = 0;
+    uint64_t replaced = 0;
+    uint64_t scheduling_failures = 0;
+    size_t failed_blob_entries = 0;
+
+    BlobDeleteStats makeStats()
+    {
+        return {
+            .bodies_deleted = bodies_deleted,
+            .deleted = deleted,
+            .absent = absent,
+            .replaced = replaced,
+            .scheduling_failures = scheduling_failures,
+            .failed_blob_entries = failed_blob_entries};
+    }
+};
+
+}
+
+TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
+{
+    for (const size_t limit : {size_t{1}, kBulkDeleteMaxKeys})
+    {
+        SCOPED_TRACE(limit);
+        DirectBlobDeleteFixture fixture(1);
+        OperationForTest op(fixture.backend);
+        const auto & entry = fixture.entries.front().entry;
+        const String key = fixture.layout.blobKey(entry.ref);
+        size_t requests = 0;
+        fixture.backend.delete_chunk_hook = [&](const auto & removals, TransportAccess &)
+        {
+            ++requests;
+            ASSERT_EQ(removals.size(), 1u);
+            EXPECT_EQ(removals.front().key, key);
+            EXPECT_EQ(removals.front().expected_token, entry.token.value);
+        };
+
+        auto stats = fixture.makeStats();
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(limit), fixture.entries, 1, stats);
+        ASSERT_EQ(coordinator.workerCount(), 1u);
+        coordinator.runWorkerLoop(*op);
+        EXPECT_EQ(requests, 1u);
+        EXPECT_FALSE((*op).head(key, Retry::once()));
+        EXPECT_EQ(fixture.bodies_deleted, 1u);
+        EXPECT_EQ(fixture.deleted, 1u);
+        EXPECT_EQ(fixture.absent, 0u);
+        EXPECT_EQ(fixture.replaced, 0u);
+
+        coordinator.snapshotJoinedStats();
+        EXPECT_EQ(stats.chunks_assigned, 1u);
+        EXPECT_EQ(stats.failed_requests, 0u);
+        EXPECT_EQ(stats.attempt_stats.keys_resent, 0u);
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        EXPECT_FALSE(result.error);
+        ASSERT_EQ(result.outcomes_by_blob_entry.size(), 1u);
+        EXPECT_EQ(result.outcomes_by_blob_entry.front(), Removal::Removed);
+        EXPECT_EQ(fixture.scheduling_failures, 0u);
+        EXPECT_EQ(fixture.failed_blob_entries, 0u);
+    }
+}
+
+#ifdef DEBUG_OR_SANITIZER_BUILD
+TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsEmptyEntries)
+{
+    DirectBlobDeleteFixture fixture(0);
+    auto stats = fixture.makeStats();
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(1), fixture.entries, 1, stats), R"(!entries\.empty\(\))");
+}
+
+TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsZeroLimit)
+{
+    DirectBlobDeleteFixture fixture(1);
+    auto stats = fixture.makeStats();
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(0), fixture.entries, 1, stats),
+        "limit > 0 && limit <= kBulkDeleteMaxKeys");
+}
+
+TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsOversizedLimit)
+{
+    DirectBlobDeleteFixture fixture(1);
+    auto stats = fixture.makeStats();
+    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(kBulkDeleteMaxKeys + 1), fixture.entries, 1, stats),
+        "limit > 0 && limit <= kBulkDeleteMaxKeys");
+}
+#endif
+
+TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
+{
+    /// With eight workers and eight keys per regular request, 512 entries admit a 32-key trial.
+    DirectBlobDeleteFixture fixture(512);
+    OperationForTest op(fixture.backend);
+    size_t assignments = 0;
+    AdaptiveDeleteChunkSize::ChunkParams first_chunk;
+    fixture.hooks.blob_chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+    {
+        if (ended)
+            return;
+        if (assignments == 0)
+            first_chunk = chunk;
+        ++assignments;
+    };
+    size_t fault_hits = 0;
+    fixture.backend.delete_chunk_hook = [&](const auto & removals, TransportAccess &)
+    {
+        ++fault_hits;
+        EXPECT_EQ(removals.size(), 32u);
+        throw DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected trial delete marker");
+    };
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "injected trial delete marker", [&]
+    {
+        auto stats = fixture.makeStats();
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(32), fixture.entries, kBlobTrialMinWorkers, stats);
+        ASSERT_EQ(coordinator.workerCount(), kBlobTrialMinWorkers);
+        /// One inline loop exercises the first assignment without racing any pool workers.
+        coordinator.runWorkerLoop(*op);
+        EXPECT_EQ(assignments, 1u);
+        EXPECT_EQ(first_chunk.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
+        EXPECT_EQ(first_chunk.keys, 32u);
+        EXPECT_EQ(fault_hits, 1u);
+        {
+            std::lock_guard lock(fixture.mutex);
+            EXPECT_TRUE(fixture.controller.trialRunning());
+            EXPECT_EQ(fixture.controller.trialLargerSlotsForTest(), 0u);
+        }
+        coordinator.snapshotJoinedStats();
+        EXPECT_EQ(stats.chunks_assigned, 1u);
+        EXPECT_EQ(stats.failed_requests, 1u);
+        EXPECT_EQ(fixture.failed_blob_entries, 0u);
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        EXPECT_EQ(fixture.failed_blob_entries, fixture.entries.size());
+        EXPECT_EQ(fixture.deleted, 0u);
+        result.rethrowIfFailed();
+    });
+    {
+        std::lock_guard lock(fixture.mutex);
+        EXPECT_FALSE(fixture.controller.trialRunning());
+        EXPECT_EQ(fixture.controller.next(32), 8u);
+    }
+
+    /// The backend threw before removing any keys. Reuse eight of those unchanged observations.
+    fixture.backend.delete_chunk_hook = {};
+    const size_t failed_entries_before_next_wave = fixture.failed_blob_entries;
+    fixture.entries.resize(8);
+    assignments = 0;
+    {
+        auto stats = fixture.makeStats();
+        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(4), fixture.entries, 1, stats);
+        coordinator.runWorkerLoop(*op);
+        EXPECT_EQ(assignments, 2u);
+        EXPECT_EQ(first_chunk.kind, AdaptiveDeleteChunkSize::Kind::Regular);
+        EXPECT_EQ(first_chunk.keys, 4u);
+        coordinator.snapshotJoinedStats();
+        EXPECT_EQ(stats.chunks_assigned, 2u);
+        EXPECT_EQ(stats.failed_requests, 0u);
+        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        EXPECT_FALSE(result.error);
+        EXPECT_EQ(fixture.failed_blob_entries, failed_entries_before_next_wave);
+        EXPECT_EQ(fixture.deleted, 8u);
+        EXPECT_EQ(fixture.absent, 0u);
+        EXPECT_EQ(fixture.replaced, 0u);
+    }
+    EXPECT_EQ(fault_hits, 1u);
 }
 
 TEST(CASGCRedeleteConcurrency, ParallelRedeleteReclaimsEveryBlob)
@@ -821,7 +1039,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyFailureIsFinalForItsRowAndTheOtherRowsAreSe
         EXPECT_EQ(rows->rows.front().at("delete_chunk_jobs_failed"), 1u);
         EXPECT_EQ(rows->rows.front().at(GcKey::blob_delete_errors), 1u);
         EXPECT_EQ(rows->rows.front().at("delete_blob_keys_ceiling"), 0u) << "a one-key failure sets no ceiling";
-        EXPECT_EQ(capture.count("re-delete entries were not sent after a failure"), 0u);
+        EXPECT_EQ(capture.count("re-delete entries remained pending after a failure"), 0u);
         for (const auto & entry : preview)
             EXPECT_EQ(objectPresent(*backend, entry.key), entry.key == first_preview_key) << entry.key;
 
@@ -858,17 +1076,17 @@ TEST(CASGCRedeleteConcurrency, SameOutcomesAtConcurrencyOneAndFour)
 namespace
 {
 
-void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob)
+void driveUntilAllGraduated(Backend & backend, Gc & gc, const PoolPtr & store, uint64_t marked_blob, uint64_t blob_count)
 {
     bool graduated = false;
     for (int i = 0; i < 8 && !graduated; ++i)
     {
         const RoundReport rep = runRegularRoundReclaiming(gc);
         store->renewWatermarkOnce();
-        ASSERT_EQ(rep.bodies_deleted, 0u) << "no delete may run before the replacement is in place";
-        graduated = rep.intent_confirmed == kBlobs;
+        ASSERT_EQ(rep.bodies_deleted, 0u) << "no delete may run before all blobs are pending";
+        graduated = rep.intent_confirmed == blob_count;
     }
-    ASSERT_TRUE(graduated) << "the six blobs never became pending together";
+    ASSERT_TRUE(graduated) << "the " << blob_count << " blobs never became pending together";
 
     const auto intent = intentKeyOfCurrentBody(backend, store->layout(), blobRefOf(marked_blob));
     ASSERT_TRUE(intent && objectPresent(backend, *intent)) << "the intent must exist before the delete round";
@@ -1309,6 +1527,10 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
         const auto next = runRegularRoundReclaiming(gc);
         EXPECT_EQ(next.deleted, none_started ? kBlobs : 0u);
         EXPECT_EQ(next.absent, 0u);
+        EXPECT_EQ(next.body_delete_failed, 0u);
+        ASSERT_EQ(rows->rows.size(), 2u);
+        EXPECT_EQ(rows->rows.back().at(GcKey::delete_chunk_job_schedule_failures), 0u);
+        EXPECT_EQ(rows->rows.back().at(GcKey::blob_delete_errors), 0u);
         EXPECT_TRUE(allBlobsAbsent(*backend, *store));
     }
 }
@@ -1754,10 +1976,16 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     ASSERT_FALSE(runs_before.empty());
 
     size_t physical_attempts = 0;
+    size_t replacement_key_retries = 0;
     std::optional<String> replacement_token;
     backend->delete_chunk_hook = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
     {
         ++physical_attempts;
+        if (removals.size() == 1 && removals.front().key == pending[1].key)
+        {
+            ++replacement_key_retries;
+            EXPECT_EQ(removals.front().expected_token, pending[1].token.value);
+        }
         if (removals.front().key != pending[0].key)
             return;
         if (physical_attempts == 1)
@@ -1797,6 +2025,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     backend->delete_chunk_hook = {};
 
     ASSERT_TRUE(replacement_token);
+    EXPECT_EQ(replacement_key_retries, 1u);
     /// The two-key chunk; its keys alone, the first running out of its window; then the other four keys alone, because
     /// the failure set a ceiling of one key. A failed one-key request does not stop the others.
     EXPECT_EQ(physical_attempts, 7u);
@@ -1969,12 +2198,12 @@ struct StoreAnswer
 };
 
 /// `keys_in_flight` counts the keys of every request in flight, this one included.
-using StoreModel = std::function<StoreAnswer(const BlobChunkSize::Chunk & chunk, size_t keys_in_flight)>;
+using StoreModel = std::function<StoreAnswer(const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t keys_in_flight)>;
 
 /// A store whose time per key, in microseconds, depends only on the keys of the request.
 StoreModel perKeyUs(std::function<uint64_t(size_t keys)> cost_per_key)
 {
-    return [cost = std::move(cost_per_key)](const BlobChunkSize::Chunk & chunk, size_t)
+    return [cost = std::move(cost_per_key)](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t)
     {
         return StoreAnswer{.elapsed_us = cost(chunk.keys) * chunk.keys};
     };
@@ -1998,17 +2227,17 @@ uint64_t s3UsPerKey(size_t keys)
 class Simulation
 {
 public:
-    Simulation(BlobChunkSize & size_, size_t workers_, StoreModel store_, size_t limit_ = kLimit)
+    Simulation(AdaptiveDeleteChunkSize & size_, size_t workers_, StoreModel store_, size_t limit_ = kLimit)
         : size(size_)
         , workers(workers_)
         , store(std::move(store_))
         , limit(limit_)
     {
-        size.startWave(limit, workers, kManyKeys);
+        size.configureForWave(limit, workers, kManyKeys);
     }
 
     /// Ends the next request and returns it.
-    BlobChunkSize::Chunk step()
+    AdaptiveDeleteChunkSize::ChunkParams step()
     {
         fill();
         const InFlight ended = in_flight.top();
@@ -2056,8 +2285,8 @@ public:
     }
 
     /// Every request taken so far, in order, and the one that ended last.
-    std::vector<BlobChunkSize::Chunk> taken;
-    BlobChunkSize::Chunk last_ended;
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> taken;
+    AdaptiveDeleteChunkSize::ChunkParams last_ended;
     /// The size after the start and after every change.
     std::vector<size_t> sizes;
     /// Regular requests answered before each change of the size.
@@ -2066,14 +2295,14 @@ public:
     std::vector<size_t> round_starts;
     std::vector<size_t> round_ends;
     size_t regular_answers = 0;
-    std::map<BlobChunkSize::Kind, size_t> peak_trials_in_flight;
+    std::map<AdaptiveDeleteChunkSize::Kind, size_t> peak_trials_in_flight;
 
 private:
     struct InFlight
     {
         uint64_t end_us;
         uint64_t order;
-        BlobChunkSize::Chunk chunk;
+        AdaptiveDeleteChunkSize::ChunkParams chunk;
         StoreAnswer answer;
 
         bool operator>(const InFlight & other) const { return std::pair{end_us, order} > std::pair{other.end_us, other.order}; }
@@ -2086,7 +2315,7 @@ private:
         while (in_flight.size() < workers)
         {
             const bool running = size.trialRunning();
-            const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
+            const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
             if (!running && size.trialRunning())
                 round_starts.push_back(regular_answers);
             keys_in_flight += chunk.keys;
@@ -2101,24 +2330,24 @@ private:
         }
     }
 
-    BlobChunkSize & size;
+    AdaptiveDeleteChunkSize & size;
     size_t workers;
     StoreModel store;
     size_t limit;
     uint64_t now_us = 0;
     uint64_t order = 0;
     size_t keys_in_flight = 0;
-    std::map<BlobChunkSize::Kind, size_t> trials_in_flight;
+    std::map<AdaptiveDeleteChunkSize::Kind, size_t> trials_in_flight;
     std::priority_queue<InFlight, std::vector<InFlight>, std::greater<>> in_flight;
 };
 
-size_t countTaken(const Simulation & sim, BlobChunkSize::Kind kind, size_t keys)
+size_t countTaken(const Simulation & sim, AdaptiveDeleteChunkSize::Kind kind, size_t keys)
 {
     return static_cast<size_t>(std::ranges::count_if(
-        sim.taken, [&](const BlobChunkSize::Chunk & chunk) { return chunk.kind == kind && chunk.keys == keys; }));
+        sim.taken, [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk) { return chunk.kind == kind && chunk.keys == keys; }));
 }
 
-void answer(BlobChunkSize & size, const BlobChunkSize::Chunk & chunk, uint64_t us_per_key)
+void answer(AdaptiveDeleteChunkSize & size, const AdaptiveDeleteChunkSize::ChunkParams & chunk, uint64_t us_per_key)
 {
     size.onAnswered(chunk, std::chrono::microseconds(static_cast<int64_t>(us_per_key * chunk.keys)), kTimeoutMs);
 }
@@ -2134,11 +2363,11 @@ struct RoundTimes
 /// Half of a trial round by hand: takes two requests of each of the `arms` tried sizes, runs `after_trials_taken`,
 /// answers `regular` regular requests taken with `regular_available` keys and a share of `regular_share`, then answers
 /// the trial requests.
-void runHalfRound(BlobChunkSize & size, const RoundTimes & times, size_t arms = 2, size_t regular = 8,
+void runHalfRound(AdaptiveDeleteChunkSize & size, const RoundTimes & times, size_t arms = 2, size_t regular = 8,
                   size_t regular_available = kLimit, size_t regular_share = kAnyShare,
                   const std::function<void()> & after_trials_taken = {})
 {
-    std::vector<BlobChunkSize::Chunk> trials;
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> trials;
     for (size_t i = 0; i < arms * kBlobTrialWorkersPerSize; ++i)
     {
         trials.push_back(size.take(kLimit, kAnyShare, kManyKeys));
@@ -2148,16 +2377,16 @@ void runHalfRound(BlobChunkSize & size, const RoundTimes & times, size_t arms = 
         after_trials_taken();
     for (size_t i = 0; i < regular; ++i)
     {
-        const BlobChunkSize::Chunk chunk = size.take(regular_available, regular_share, kManyKeys);
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(regular_available, regular_share, kManyKeys);
         ASSERT_FALSE(chunk.trial());
         answer(size, chunk, times.regular_us);
     }
-    for (const BlobChunkSize::Chunk & chunk : trials)
-        answer(size, chunk, chunk.kind == BlobChunkSize::Kind::TrialLarger ? times.larger_us : times.single_us);
+    for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : trials)
+        answer(size, chunk, chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialLarger ? times.larger_us : times.single_us);
 }
 
 /// A whole trial round by hand: two halves, so each tried size gets its `kBlobTrialSamples` answers.
-void runRound(BlobChunkSize & size, const RoundTimes & times, size_t arms = 2, size_t regular = 8,
+void runRound(AdaptiveDeleteChunkSize & size, const RoundTimes & times, size_t arms = 2, size_t regular = 8,
               size_t regular_available = kLimit, size_t regular_share = kAnyShare)
 {
     for (size_t half = 0; half < 2; ++half)
@@ -2165,22 +2394,22 @@ void runRound(BlobChunkSize & size, const RoundTimes & times, size_t arms = 2, s
     EXPECT_FALSE(size.trialRunning()) << "the round needs " << kBlobTrialSamples << " answers per tried size";
 }
 
-BlobChunkSize largeWave(size_t initial_keys, size_t workers = 48, size_t limit = kLimit)
+AdaptiveDeleteChunkSize largeWave(size_t initial_keys, size_t workers = 48, size_t limit = kLimit)
 {
-    BlobChunkSize size{initial_keys};
-    size.startWave(limit, workers, kManyKeys);
+    AdaptiveDeleteChunkSize size{initial_keys};
+    size.configureForWave(limit, workers, kManyKeys);
     return size;
 }
 
 /// Takes and answers one request at a time, at the time per key of its kind, until `done` holds.
-void driveUntil(BlobChunkSize & size, const RoundTimes & times, const std::function<bool()> & done, size_t max_requests = 10'000)
+void driveUntil(AdaptiveDeleteChunkSize & size, const RoundTimes & times, const std::function<bool()> & done, size_t max_requests = 10'000)
 {
     for (size_t i = 0; i < max_requests; ++i)
     {
-        const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
-        if (chunk.kind == BlobChunkSize::Kind::TrialLarger)
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
+        if (chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialLarger)
             answer(size, chunk, times.larger_us);
-        else if (chunk.kind == BlobChunkSize::Kind::TrialSingle)
+        else if (chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialSingle)
             answer(size, chunk, times.single_us);
         else
             answer(size, chunk, times.regular_us);
@@ -2191,12 +2420,12 @@ void driveUntil(BlobChunkSize & size, const RoundTimes & times, const std::funct
 }
 
 /// Answers `count` regular requests in a wave that runs no trial round.
-void answerRegular(BlobChunkSize & size, size_t count)
+void answerRegular(AdaptiveDeleteChunkSize & size, size_t count)
 {
     for (size_t i = 0; i < count; ++i)
     {
-        const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
-        ASSERT_EQ(chunk.kind, BlobChunkSize::Kind::Regular) << i;
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
+        ASSERT_EQ(chunk.kind, AdaptiveDeleteChunkSize::Kind::Regular) << i;
         answer(size, chunk, 10'000);
     }
 }
@@ -2205,24 +2434,24 @@ void answerRegular(BlobChunkSize & size, size_t count)
 
 /// AWS S3 costs less per key in larger requests: the size moves 8, 32, 64 in two rounds and stays at the bound of 48
 /// workers. Later rounds try single deletes only, and they lose.
-TEST(CASGCBlobChunkSize, S3CurveMovesTheSizeFromEightTo32To64)
+TEST(CASGCAdaptiveDeleteChunkSize, S3CurveMovesTheSizeFromEightTo32To64)
 {
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, perKeyUs(s3UsPerKey));
     sim.run(20'000);
     EXPECT_EQ(sim.sizes, (std::vector<size_t>{8, 32, 64}));
     EXPECT_EQ(size.ceiling(), 0u);
     EXPECT_EQ(size.lowerings(), 0u);
     EXPECT_GE(sim.round_ends.size(), 10u) << "rounds that change nothing go on";
-    for (const BlobChunkSize::Chunk & chunk : sim.taken)
+    for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : sim.taken)
         EXPECT_LE(chunk.keys, 64u);
 }
 
 /// A store whose batches cost twice a single delete per key: the first round moves the size from 8 to 1. Then every
 /// round tries 4 keys in 4 requests, loses, and the next one comes 256 regular answers later; no hold grows.
-TEST(CASGCBlobChunkSize, StoreWhereBatchesCostMoreSwitchesToSingleDeletesInOneRound)
+TEST(CASGCAdaptiveDeleteChunkSize, StoreWhereBatchesCostMoreSwitchesToSingleDeletesInOneRound)
 {
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, perKeyUs([](size_t keys) { return keys == 1 ? uint64_t{10'000} : 20'000; }));
     sim.run(20'000);
     EXPECT_EQ(sim.sizes, (std::vector<size_t>{8, 1}));
@@ -2230,10 +2459,10 @@ TEST(CASGCBlobChunkSize, StoreWhereBatchesCostMoreSwitchesToSingleDeletesInOneRo
     for (size_t i = 1; i + 1 < sim.round_starts.size(); ++i)
         EXPECT_EQ(sim.round_starts[i + 1] - sim.round_ends[i], kBlobTrialPause) << i;
     const size_t rounds_at_one = sim.round_ends.size() - 1;
-    const size_t trials_of_four = countTaken(sim, BlobChunkSize::Kind::TrialLarger, 4);
+    const size_t trials_of_four = countTaken(sim, AdaptiveDeleteChunkSize::Kind::TrialLarger, 4);
     EXPECT_GE(trials_of_four, kBlobTrialSamples * rounds_at_one);
     EXPECT_LE(trials_of_four, kBlobTrialSamples * (rounds_at_one + 1));
-    EXPECT_EQ(countTaken(sim, BlobChunkSize::Kind::TrialSingle, 1), kBlobTrialSamples) << "only the first round tries 1";
+    EXPECT_EQ(countTaken(sim, AdaptiveDeleteChunkSize::Kind::TrialSingle, 1), kBlobTrialSamples) << "only the first round tries 1";
     EXPECT_EQ(size.ceiling(), 0u);
     EXPECT_EQ(size.lowerings(), 0u);
     EXPECT_EQ(size.nextHold(), kBlobChunkCeilingHoldMin);
@@ -2241,10 +2470,10 @@ TEST(CASGCBlobChunkSize, StoreWhereBatchesCostMoreSwitchesToSingleDeletesInOneRo
 
 /// At a limit of 8 only single deletes are tried, and their four answers come long before the first regular request of
 /// 8 keys answers. The round waits for regular answers and moves the size to 1.
-TEST(CASGCBlobChunkSize, SingleDeletesTriedAtTheLimitWinTheFirstRound)
+TEST(CASGCAdaptiveDeleteChunkSize, SingleDeletesTriedAtTheLimitWinTheFirstRound)
 {
     constexpr size_t limit = 8;
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, perKeyUs([](size_t keys) { return keys == 1 ? uint64_t{1'000} : 2'000; }), limit);
     sim.runUntil([&] { return !sim.round_ends.empty(); });
     EXPECT_EQ(sim.round_starts.size(), 1u);
@@ -2253,13 +2482,13 @@ TEST(CASGCBlobChunkSize, SingleDeletesTriedAtTheLimitWinTheFirstRound)
 
 /// Every tried size has its answers before any regular request of the round: the round takes no more trial requests,
 /// and the answer that completes its regular sample decides it.
-TEST(CASGCBlobChunkSize, RoundWhoseRegularAnswersComeLastIsDecidedByTheLastOne)
+TEST(CASGCAdaptiveDeleteChunkSize, RoundWhoseRegularAnswersComeLastIsDecidedByTheLastOne)
 {
-    BlobChunkSize size = largeWave(8);
-    std::vector<BlobChunkSize::Chunk> regular;
+    AdaptiveDeleteChunkSize size = largeWave(8);
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> regular;
     for (size_t half = 0; half < 2; ++half)
     {
-        std::vector<BlobChunkSize::Chunk> trials;
+        std::vector<AdaptiveDeleteChunkSize::ChunkParams> trials;
         for (size_t i = 0; i < 4; ++i)
         {
             trials.push_back(size.take(kLimit, kAnyShare, kManyKeys));
@@ -2270,8 +2499,8 @@ TEST(CASGCBlobChunkSize, RoundWhoseRegularAnswersComeLastIsDecidedByTheLastOne)
             regular.push_back(size.take(kLimit, kAnyShare, kManyKeys));
             ASSERT_FALSE(regular.back().trial()) << half << " " << i;
         }
-        for (const BlobChunkSize::Chunk & chunk : trials)
-            answer(size, chunk, chunk.kind == BlobChunkSize::Kind::TrialLarger ? 5'000 : 20'000);
+        for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : trials)
+            answer(size, chunk, chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialLarger ? 5'000 : 20'000);
     }
     EXPECT_TRUE(size.trialRunning()) << "no regular request has answered";
     regular.push_back(size.take(kLimit, kAnyShare, kManyKeys));
@@ -2288,9 +2517,9 @@ TEST(CASGCBlobChunkSize, RoundWhoseRegularAnswersComeLastIsDecidedByTheLastOne)
 
 /// 0.38 s per key at any size and an attempt timeout of 5 s. Requests of 8 keys take 3.04 s, a bad answer: the size and
 /// the ceiling drop to 2. One key against two moves nothing. After the hold a trial of 8 is bad again and holds 1024.
-TEST(CASGCBlobChunkSize, SlowStoreDropsToTwoAndATrialAboveHoldsLonger)
+TEST(CASGCAdaptiveDeleteChunkSize, SlowStoreDropsToTwoAndATrialAboveHoldsLonger)
 {
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, perKeyUs([](size_t) { return uint64_t{380'000}; }));
     sim.runUntil([&] { return size.lowerings() == 1; });
     EXPECT_EQ(size.next(kLimit), 2u);
@@ -2300,10 +2529,10 @@ TEST(CASGCBlobChunkSize, SlowStoreDropsToTwoAndATrialAboveHoldsLonger)
     sim.runUntil([&] { return size.ceiling() == 0 || size.lowerings() > 1; });
     EXPECT_EQ(size.lowerings(), 1u);
     EXPECT_EQ(size.next(kLimit), 2u) << "with trials the end of the hold moves nothing";
-    EXPECT_GE(countTaken(sim, BlobChunkSize::Kind::TrialSingle, 1), 2 * kBlobTrialSamples) << "1 against 8, then against 2";
+    EXPECT_GE(countTaken(sim, AdaptiveDeleteChunkSize::Kind::TrialSingle, 1), 2 * kBlobTrialSamples) << "1 against 8, then against 2";
 
     sim.runUntil([&] { return size.lowerings() == 2; });
-    EXPECT_EQ(sim.last_ended.kind, BlobChunkSize::Kind::TrialLarger);
+    EXPECT_EQ(sim.last_ended.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
     EXPECT_EQ(sim.last_ended.keys, 8u);
     EXPECT_EQ(size.next(kLimit), 2u);
     EXPECT_EQ(size.ceiling(), 2u);
@@ -2312,9 +2541,9 @@ TEST(CASGCBlobChunkSize, SlowStoreDropsToTwoAndATrialAboveHoldsLonger)
 }
 
 /// A store whose best size is 8: 32 and single deletes both lose, round after round.
-TEST(CASGCBlobChunkSize, BestSizeStaysWhenBothTriedSizesLose)
+TEST(CASGCAdaptiveDeleteChunkSize, BestSizeStaysWhenBothTriedSizesLose)
 {
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, perKeyUs([](size_t keys) { return keys == 1 ? uint64_t{50'000} : keys == 8 ? 30'000 : 40'000; }));
     sim.run(10'000);
     EXPECT_EQ(sim.sizes, (std::vector<size_t>{8}));
@@ -2323,7 +2552,7 @@ TEST(CASGCBlobChunkSize, BestSizeStaysWhenBothTriedSizesLose)
 
 /// A tried size wins at 80% of the regular time per key and loses at 81%. When both win, the cheaper one moves the
 /// size, the larger one on a tie.
-TEST(CASGCBlobChunkSize, TriedSizeWinsAtEightyPercentOfTheRegularTimePerKey)
+TEST(CASGCAdaptiveDeleteChunkSize, TriedSizeWinsAtEightyPercentOfTheRegularTimePerKey)
 {
     struct Case
     {
@@ -2343,7 +2572,7 @@ TEST(CASGCBlobChunkSize, TriedSizeWinsAtEightyPercentOfTheRegularTimePerKey)
     for (const Case & c : cases)
     {
         SCOPED_TRACE(c.name);
-        BlobChunkSize size = largeWave(8);
+        AdaptiveDeleteChunkSize size = largeWave(8);
         ASSERT_NO_FATAL_FAILURE(runRound(size, c.times));
         EXPECT_EQ(size.next(kLimit), c.expected);
         EXPECT_EQ(size.lowerings(), 0u);
@@ -2353,11 +2582,11 @@ TEST(CASGCBlobChunkSize, TriedSizeWinsAtEightyPercentOfTheRegularTimePerKey)
 /// A trial of 32 passes beside regular requests of 8, but 32 keys from every worker overload the store. The bad answer
 /// brings back 8, the size the move started from, with a hold of 256. The same after the next move holds 1024, then
 /// 4096: the clean trial in between does not shorten the hold.
-TEST(CASGCBlobChunkSize, AdoptedSizeThatFailsUnderFullLoadFallsBackAndHoldsLongerEachTime)
+TEST(CASGCAdaptiveDeleteChunkSize, AdoptedSizeThatFailsUnderFullLoadFallsBackAndHoldsLongerEachTime)
 {
     constexpr size_t limit = 32;
-    BlobChunkSize size{8};
-    const StoreModel store = [](const BlobChunkSize::Chunk & chunk, size_t keys_in_flight)
+    AdaptiveDeleteChunkSize size{8};
+    const StoreModel store = [](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t keys_in_flight)
     {
         if (chunk.keys == 32 && keys_in_flight > 1000)
             return StoreAnswer{.elapsed_us = 3'000'000};
@@ -2381,18 +2610,18 @@ TEST(CASGCBlobChunkSize, AdoptedSizeThatFailsUnderFullLoadFallsBackAndHoldsLonge
 
 /// A trial request of 32 keys fails: the round ends at once, the ceiling is 8, and its keys go back at most 16 at a
 /// time. The other trial requests of the round end later and move nothing, however cheap they were.
-TEST(CASGCBlobChunkSize, FailedTrialRequestEndsTheRound)
+TEST(CASGCAdaptiveDeleteChunkSize, FailedTrialRequestEndsTheRound)
 {
-    BlobChunkSize size = largeWave(8);
-    const BlobChunkSize::Chunk larger_one = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk single_one = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk larger_two = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk single_two = size.take(kLimit, kAnyShare, kManyKeys);
-    ASSERT_EQ(larger_one.kind, BlobChunkSize::Kind::TrialLarger);
+    AdaptiveDeleteChunkSize size = largeWave(8);
+    const AdaptiveDeleteChunkSize::ChunkParams larger_one = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams single_one = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams larger_two = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams single_two = size.take(kLimit, kAnyShare, kManyKeys);
+    ASSERT_EQ(larger_one.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
     ASSERT_EQ(larger_one.keys, 32u);
-    ASSERT_EQ(single_one.kind, BlobChunkSize::Kind::TrialSingle);
-    ASSERT_EQ(larger_two.kind, BlobChunkSize::Kind::TrialLarger);
-    ASSERT_EQ(single_two.kind, BlobChunkSize::Kind::TrialSingle);
+    ASSERT_EQ(single_one.kind, AdaptiveDeleteChunkSize::Kind::TrialSingle);
+    ASSERT_EQ(larger_two.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
+    ASSERT_EQ(single_two.kind, AdaptiveDeleteChunkSize::Kind::TrialSingle);
     for (int i = 0; i < 4; ++i)
         answer(size, size.take(kLimit, kAnyShare, kManyKeys), 10'000);
 
@@ -2412,7 +2641,7 @@ TEST(CASGCBlobChunkSize, FailedTrialRequestEndsTheRound)
     /// The next round tries single deletes only: 32 is above the ceiling while the hold lasts.
     for (size_t i = 0; i + 1 < kBlobChunkCeilingHoldMin; ++i)
     {
-        const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
         ASSERT_LE(chunk.keys, 8u) << i;
         answer(size, chunk, 10'000);
     }
@@ -2421,12 +2650,12 @@ TEST(CASGCBlobChunkSize, FailedTrialRequestEndsTheRound)
 
 /// Two regular requests of 8 are in flight; the first one's bad answer lowers the size to 2. The second one's bad answer
 /// was taken before that change: no second lowering, and the hold neither restarts nor grows.
-TEST(CASGCBlobChunkSize, BadAnswerOfARequestTakenBeforeAChangeChangesNothing)
+TEST(CASGCAdaptiveDeleteChunkSize, BadAnswerOfARequestTakenBeforeAChangeChangesNothing)
 {
-    BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
-    const BlobChunkSize::Chunk first = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk late = size.take(kLimit, kAnyShare, kManyKeys);
+    AdaptiveDeleteChunkSize size{8};
+    size.configureForWave(kLimit, 4, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams first = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams late = size.take(kLimit, kAnyShare, kManyKeys);
     size.onAnswered(first, millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.next(kLimit), 2u);
     answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
@@ -2444,14 +2673,14 @@ TEST(CASGCBlobChunkSize, BadAnswerOfARequestTakenBeforeAChangeChangesNothing)
 
 /// A regular request taken before the round and answered during it is no sample: its slow answer would have made 32
 /// look cheaper than 8.
-TEST(CASGCBlobChunkSize, AnswerTakenBeforeTheRoundIsNoSample)
+TEST(CASGCAdaptiveDeleteChunkSize, AnswerTakenBeforeTheRoundIsNoSample)
 {
-    BlobChunkSize size = largeWave(8);
+    AdaptiveDeleteChunkSize size = largeWave(8);
     const RoundTimes times{.regular_us = 10'000, .larger_us = 9'000, .single_us = 20'000};
     ASSERT_NO_FATAL_FAILURE(runRound(size, times));
     ASSERT_EQ(size.next(kLimit), 8u);
 
-    const BlobChunkSize::Chunk before_round = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams before_round = size.take(kLimit, kAnyShare, kManyKeys);
     ASSERT_FALSE(before_round.trial());
     for (size_t i = 0; i + 1 < kBlobTrialPause; ++i)
         answer(size, size.take(kLimit, kAnyShare, kManyKeys), times.regular_us);
@@ -2469,7 +2698,7 @@ TEST(CASGCBlobChunkSize, AnswerTakenBeforeTheRoundIsNoSample)
 }
 
 /// A sum of zero time says only that the clock did not move: no verdict.
-TEST(CASGCBlobChunkSize, ZeroElapsedSumsGiveNoVerdict)
+TEST(CASGCAdaptiveDeleteChunkSize, ZeroElapsedSumsGiveNoVerdict)
 {
     const RoundTimes cases[] = {
         {.regular_us = 0, .larger_us = 0, .single_us = 0},
@@ -2479,14 +2708,14 @@ TEST(CASGCBlobChunkSize, ZeroElapsedSumsGiveNoVerdict)
     for (const RoundTimes & times : cases)
     {
         SCOPED_TRACE(::testing::Message() << times.regular_us << " " << times.larger_us << " " << times.single_us);
-        BlobChunkSize size = largeWave(8);
+        AdaptiveDeleteChunkSize size = largeWave(8);
         ASSERT_NO_FATAL_FAILURE(runRound(size, times));
         EXPECT_EQ(size.next(kLimit), 8u);
     }
 }
 
 /// The size stays within the limit and `keys in flight / workers`, whatever is configured or would pay.
-TEST(CASGCBlobChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
+TEST(CASGCAdaptiveDeleteChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
 {
     /// One request takes 100 ms whatever its keys, so the largest size always pays.
     const StoreModel flat = perKeyUs([](size_t keys) { return 100'000 / keys; });
@@ -2505,56 +2734,56 @@ TEST(CASGCBlobChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
     for (const Case & c : cases)
     {
         SCOPED_TRACE(c.name);
-        BlobChunkSize size{8};
+        AdaptiveDeleteChunkSize size{8};
         Simulation sim(size, c.workers, flat, c.limit);
         sim.run(10'000);
         EXPECT_EQ(sim.sizes, c.sizes);
-        for (const BlobChunkSize::Chunk & chunk : sim.taken)
+        for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : sim.taken)
             EXPECT_LE(chunk.keys, c.sizes.back());
     }
 
     for (const auto & [workers, limit] : {std::pair<size_t, size_t>{4000, kLimit}, {48, 1}})
     {
         SCOPED_TRACE(::testing::Message() << workers << " workers, limit " << limit);
-        BlobChunkSize size{8};
+        AdaptiveDeleteChunkSize size{8};
         Simulation sim(size, workers, flat, limit);
         sim.run(10'000);
         EXPECT_EQ(sim.sizes, (std::vector<size_t>{1}));
         EXPECT_TRUE(sim.round_starts.empty());
     }
 
-    BlobChunkSize configured_above{1000};
-    configured_above.startWave(kLimit, 48, kManyKeys);
+    AdaptiveDeleteChunkSize configured_above{1000};
+    configured_above.configureForWave(kLimit, 48, kManyKeys);
     EXPECT_EQ(configured_above.next(kLimit), 64u);
-    configured_above.startWave(16, 1, kManyKeys);
+    configured_above.configureForWave(16, 1, kManyKeys);
     EXPECT_EQ(configured_above.next(16), 16u);
-    configured_above.startWave(kLimit, 1, kManyKeys);
+    configured_above.configureForWave(kLimit, 1, kManyKeys);
     EXPECT_EQ(configured_above.next(kLimit), 1000u) << "clamped at use, not changed";
 }
 
-/// The keys in flight a `BlobChunkSize` is built with divide among the wave's workers, at least 1 key per request.
-TEST(CASGCBlobChunkSize, KeysInFlightSettingBoundsTheRequestSize)
+/// The keys in flight a `AdaptiveDeleteChunkSize` is built with divide among the wave's workers, at least 1 key per request.
+TEST(CASGCAdaptiveDeleteChunkSize, KeysInFlightSettingBoundsTheRequestSize)
 {
-    BlobChunkSize sixteen_workers{1000, 64};
-    sixteen_workers.startWave(kLimit, 16, kManyKeys);
+    AdaptiveDeleteChunkSize sixteen_workers{1000, 64};
+    sixteen_workers.configureForWave(kLimit, 16, kManyKeys);
     EXPECT_EQ(sixteen_workers.next(kLimit), 4u);
 
-    BlobChunkSize more_workers_than_keys{1000, 64};
-    more_workers_than_keys.startWave(kLimit, 128, kManyKeys);
+    AdaptiveDeleteChunkSize more_workers_than_keys{1000, 64};
+    more_workers_than_keys.configureForWave(kLimit, 128, kManyKeys);
     EXPECT_EQ(more_workers_than_keys.next(kLimit), 1u);
 
     /// 100000 / 8 workers leaves the per-request limit as the cap.
-    BlobChunkSize large{1000, 100000};
-    large.startWave(500, 8, kManyKeys);
+    AdaptiveDeleteChunkSize large{1000, 100000};
+    large.configureForWave(500, 8, kManyKeys);
     EXPECT_EQ(large.next(500), 500u);
-    large.startWave(kLimit, 8, kManyKeys);
+    large.configureForWave(kLimit, 8, kManyKeys);
     EXPECT_EQ(large.next(kLimit), 1000u);
 }
 
 /// Trial rounds need at least 8 workers and a wave of four passes at the current size plus one round of trials.
-TEST(CASGCBlobChunkSize, FewWorkersOrASmallWaveRunNoRound)
+TEST(CASGCAdaptiveDeleteChunkSize, FewWorkersOrASmallWaveRunNoRound)
 {
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, kBlobTrialMinWorkers - 1, perKeyUs([](size_t keys) { return 100'000 / keys; }));
     sim.run(10'000);
     EXPECT_EQ(sim.sizes, (std::vector<size_t>{8}));
@@ -2562,8 +2791,8 @@ TEST(CASGCBlobChunkSize, FewWorkersOrASmallWaveRunNoRound)
 
     /// 48 workers at 8 keys, a larger size of 32: 4 * 48 * 8 + 4 * (32 + 1) keys.
     constexpr size_t threshold = 1668;
-    BlobChunkSize below{8};
-    below.startWave(kLimit, 48, threshold);
+    AdaptiveDeleteChunkSize below{8};
+    below.configureForWave(kLimit, 48, threshold);
     EXPECT_FALSE(below.take(kLimit, kAnyShare, threshold - 1).trial());
     EXPECT_FALSE(below.trialRunning());
     EXPECT_TRUE(below.take(kLimit, kAnyShare, threshold).trial());
@@ -2571,42 +2800,42 @@ TEST(CASGCBlobChunkSize, FewWorkersOrASmallWaveRunNoRound)
 
     /// Admission is decided at the start of a wave: a bad answer that lowers the size to 2 lowers the threshold to
     /// 4 * (48 * 2 + 8 + 1) keys, but only a later wave runs a round.
-    constexpr size_t rows = 1000;
-    BlobChunkSize rejected{8};
-    rejected.startWave(kLimit, 48, rows);
-    rejected.onFailed(rejected.take(kLimit, kAnyShare, rows));
+    constexpr size_t entry_count = 1000;
+    AdaptiveDeleteChunkSize rejected{8};
+    rejected.configureForWave(kLimit, 48, entry_count);
+    rejected.onFailed(rejected.take(kLimit, kAnyShare, entry_count));
     ASSERT_EQ(rejected.next(kLimit), 2u);
     for (size_t i = 0; i < 100; ++i)
     {
-        const BlobChunkSize::Chunk chunk = rejected.take(kLimit, kAnyShare, rows);
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = rejected.take(kLimit, kAnyShare, entry_count);
         EXPECT_FALSE(chunk.trial()) << i;
         answer(rejected, chunk, 1000);
     }
-    rejected.endWave();
-    rejected.startWave(kLimit, 48, rows);
-    EXPECT_TRUE(rejected.take(kLimit, kAnyShare, rows).trial());
+    rejected.discardIncompleteChunkSizeComparison();
+    rejected.configureForWave(kLimit, 48, entry_count);
+    EXPECT_TRUE(rejected.take(kLimit, kAnyShare, entry_count).trial());
 }
 
 /// Each tried size has at most two requests in flight; the other workers stay at the current size.
-TEST(CASGCBlobChunkSize, AtMostTwoTrialRequestsInFlightPerTriedSize)
+TEST(CASGCAdaptiveDeleteChunkSize, AtMostTwoTrialRequestsInFlightPerTriedSize)
 {
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, perKeyUs([](size_t keys) { return keys == 32 ? uint64_t{60'000} : 49'000; }));
     sim.run(5'000);
-    EXPECT_EQ(sim.peak_trials_in_flight[BlobChunkSize::Kind::TrialLarger], kBlobTrialWorkersPerSize);
-    EXPECT_EQ(sim.peak_trials_in_flight[BlobChunkSize::Kind::TrialSingle], kBlobTrialWorkersPerSize);
+    EXPECT_EQ(sim.peak_trials_in_flight[AdaptiveDeleteChunkSize::Kind::TrialLarger], kBlobTrialWorkersPerSize);
+    EXPECT_EQ(sim.peak_trials_in_flight[AdaptiveDeleteChunkSize::Kind::TrialSingle], kBlobTrialWorkersPerSize);
     EXPECT_EQ(sim.sizes, (std::vector<size_t>{8}));
 }
 
 /// Regular requests cut by the keys available or by the even split are no samples: the round waits for full regular
 /// answers, however cheap the tried sizes were.
-TEST(CASGCBlobChunkSize, ShortAndEvenSplitRegularRequestsAreNoSamples)
+TEST(CASGCAdaptiveDeleteChunkSize, ShortAndEvenSplitRegularRequestsAreNoSamples)
 {
     const RoundTimes times{.regular_us = 10'000, .larger_us = 5'000, .single_us = 20'000};
     for (const auto & [available, share] : {std::pair<size_t, size_t>{5, kAnyShare}, {kLimit, 5}})
     {
         SCOPED_TRACE(::testing::Message() << available << " " << share);
-        BlobChunkSize size = largeWave(8);
+        AdaptiveDeleteChunkSize size = largeWave(8);
         for (size_t half = 0; half < 2; ++half)
             ASSERT_NO_FATAL_FAILURE(runHalfRound(size, times, 2, 8, available, share));
         EXPECT_TRUE(size.trialRunning());
@@ -2616,25 +2845,25 @@ TEST(CASGCBlobChunkSize, ShortAndEvenSplitRegularRequestsAreNoSamples)
         EXPECT_FALSE(size.trialRunning());
         EXPECT_EQ(size.next(kLimit), 32u);
     }
-    BlobChunkSize full = largeWave(8);
+    AdaptiveDeleteChunkSize full = largeWave(8);
     ASSERT_NO_FATAL_FAILURE(runRound(full, times));
     EXPECT_EQ(full.next(kLimit), 32u);
 }
 
 /// Every trial of 32 at size 8 fails: ceiling 8, holds of 256, 1024 and 4096, and no request above 8 while a hold
 /// lasts. Once 32 works it is adopted, and 256 clean regular requests above the old ceiling bring the hold back to 256.
-TEST(CASGCBlobChunkSize, FailedTrialsHoldLongerEachTimeUntilALargerSizeWorks)
+TEST(CASGCAdaptiveDeleteChunkSize, FailedTrialsHoldLongerEachTimeUntilALargerSizeWorks)
 {
     /// The limit leaves nothing larger to try at 32.
     constexpr size_t limit = 32;
     bool larger_fails = true;
-    const StoreModel store = [&](const BlobChunkSize::Chunk & chunk, size_t)
+    const StoreModel store = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t)
     {
         if (chunk.keys == 32)
             return larger_fails ? StoreAnswer{.elapsed_us = 1'000'000, .failed = true} : StoreAnswer{.elapsed_us = 32 * 30'000};
         return StoreAnswer{.elapsed_us = (chunk.keys == 1 ? 80'000 : 49'000) * chunk.keys};
     };
-    BlobChunkSize size{8};
+    AdaptiveDeleteChunkSize size{8};
     Simulation sim(size, 48, store, limit);
     std::vector<size_t> holds;
     while (holds.size() < 3)
@@ -2661,47 +2890,47 @@ TEST(CASGCBlobChunkSize, FailedTrialsHoldLongerEachTimeUntilALargerSizeWorks)
 }
 
 /// A bad answer of a regular request of `n` keys with no move before it lowers the size and the ceiling to `n / 4`.
-TEST(CASGCBlobChunkSize, BadAnswerLowersTheSizeToAQuarterOfTheRequest)
+TEST(CASGCAdaptiveDeleteChunkSize, BadAnswerLowersTheSizeToAQuarterOfTheRequest)
 {
     {
-        BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{64};
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
         EXPECT_EQ(size.next(kLimit), 16u);
         EXPECT_EQ(size.ceiling(), 16u);
     }
     {
-        BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{64};
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2), kTimeoutMs);
         EXPECT_EQ(size.next(kLimit), 64u) << "exactly half the attempt timeout is not bad";
         EXPECT_EQ(size.ceiling(), 0u);
     }
     {
-        BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{64};
+        size.configureForWave(kLimit, 4, kManyKeys);
         EXPECT_EQ(size.onFailed(size.take(kLimit, kAnyShare, kManyKeys)), 32u) << "its keys go back at most half at a time";
         EXPECT_EQ(size.next(kLimit), 16u);
         EXPECT_EQ(size.ceiling(), 16u);
     }
     {
-        BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{64};
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onPartlyAnswered(size.take(kLimit, kAnyShare, kManyKeys));
         EXPECT_EQ(size.next(kLimit), 16u);
         EXPECT_EQ(size.ceiling(), 16u);
     }
     {
         /// A request cut to 10 keys lowers to a quarter of its own keys.
-        BlobChunkSize size{64};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{64};
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onFailed(size.take(10, kAnyShare, kManyKeys));
         EXPECT_EQ(size.next(kLimit), 2u);
         EXPECT_EQ(size.ceiling(), 2u);
     }
     {
-        BlobChunkSize size{1};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{1};
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
         EXPECT_EQ(size.next(kLimit), 1u);
         EXPECT_EQ(size.ceiling(), 1u);
@@ -2711,10 +2940,10 @@ TEST(CASGCBlobChunkSize, BadAnswerLowersTheSizeToAQuarterOfTheRequest)
 
 /// Without trial rounds the end of a hold sends one request of the configured size while the other workers keep the
 /// lowered size. A store that refuses it costs one bad request per hold, and the next hold is longer.
-TEST(CASGCBlobChunkSize, WaveWithoutTrialsGoesBackToTheConfiguredSizeAfterTheHold)
+TEST(CASGCAdaptiveDeleteChunkSize, WaveWithoutTrialsGoesBackToTheConfiguredSizeAfterTheHold)
 {
-    BlobChunkSize size{8};
-    Simulation sim(size, 4, [](const BlobChunkSize::Chunk & chunk, size_t)
+    AdaptiveDeleteChunkSize size{8};
+    Simulation sim(size, 4, [](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t)
     {
         return chunk.keys == 8 ? StoreAnswer{.elapsed_us = 3'000'000} : StoreAnswer{.elapsed_us = 10'000 * chunk.keys};
     });
@@ -2739,21 +2968,21 @@ TEST(CASGCBlobChunkSize, WaveWithoutTrialsGoesBackToTheConfiguredSizeAfterTheHol
 
 /// The configured size comes back only when its one request after the hold is answered well; the other workers keep the
 /// lowered size until then.
-TEST(CASGCBlobChunkSize, ConfiguredSizeComesBackOnlyAfterItsRequestAnswersWell)
+TEST(CASGCAdaptiveDeleteChunkSize, ConfiguredSizeComesBackOnlyAfterItsRequestAnswersWell)
 {
-    BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    AdaptiveDeleteChunkSize size{8};
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.ceiling(), 2u);
     for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
         answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
     ASSERT_EQ(size.ceiling(), 0u);
 
-    const BlobChunkSize::Chunk recovery = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams recovery = size.take(kLimit, kAnyShare, kManyKeys);
     EXPECT_EQ(recovery.keys, 8u);
     for (size_t i = 0; i < 3; ++i)
     {
-        const BlobChunkSize::Chunk other = size.take(kLimit, kAnyShare, kManyKeys);
+        const AdaptiveDeleteChunkSize::ChunkParams other = size.take(kLimit, kAnyShare, kManyKeys);
         EXPECT_EQ(other.keys, 2u) << i;
         answer(size, other, 1000);
     }
@@ -2766,14 +2995,14 @@ TEST(CASGCBlobChunkSize, ConfiguredSizeComesBackOnlyAfterItsRequestAnswersWell)
 /// Four workers. The first request of 8 keys fails on a transient fault: size and ceiling 2. When the hold ends, the
 /// recovery request of 8 keys is refused for good while requests of 2 keys work. The refusal is no bad answer, and the
 /// next recovery request waits for the end of a full hold of the current length: one recovery request per hold.
-TEST(CASGCBlobChunkSize, RecoveryRequestRefusedForGoodWaitsForTheNextHold)
+TEST(CASGCAdaptiveDeleteChunkSize, RecoveryRequestRefusedForGoodWaitsForTheNextHold)
 {
-    BlobChunkSize size{8};
-    Simulation sim(size, 4, [](const BlobChunkSize::Chunk & chunk, size_t)
+    AdaptiveDeleteChunkSize size{8};
+    Simulation sim(size, 4, [](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t)
     {
         if (chunk.keys != 8)
             return StoreAnswer{.elapsed_us = 10'000 * chunk.keys};
-        if (chunk.kind == BlobChunkSize::Kind::Recovery)
+        if (chunk.kind == AdaptiveDeleteChunkSize::Kind::Recovery)
             return StoreAnswer{.elapsed_us = 10'000, .abandoned = true};
         return StoreAnswer{.elapsed_us = 10'000, .failed = true};
     });
@@ -2786,13 +3015,13 @@ TEST(CASGCBlobChunkSize, RecoveryRequestRefusedForGoodWaitsForTheNextHold)
     const auto recoveries = [&](size_t from)
     {
         return static_cast<size_t>(std::count_if(sim.taken.begin() + static_cast<std::ptrdiff_t>(from), sim.taken.end(),
-            [](const BlobChunkSize::Chunk & chunk) { return chunk.kind == BlobChunkSize::Kind::Recovery; }));
+            [](const AdaptiveDeleteChunkSize::ChunkParams & chunk) { return chunk.kind == AdaptiveDeleteChunkSize::Kind::Recovery; }));
     };
     for (size_t hold = 0; hold < 3; ++hold)
     {
         SCOPED_TRACE(hold);
         const size_t hold_ended = sim.taken.size();
-        sim.runUntil([&] { return sim.last_ended.kind == BlobChunkSize::Kind::Recovery; });
+        sim.runUntil([&] { return sim.last_ended.kind == AdaptiveDeleteChunkSize::Kind::Recovery; });
         EXPECT_EQ(size.ceilingHold(), hold_length) << "a full hold of the current length, not a longer one";
         EXPECT_EQ(size.nextHold(), hold_length);
         sim.runUntil([&] { return size.ceilingHold() == 0; }, 2 * hold_length);
@@ -2805,21 +3034,21 @@ TEST(CASGCBlobChunkSize, RecoveryRequestRefusedForGoodWaitsForTheNextHold)
 
 /// A recovery request taken before a change of the size answers after it: its answer publishes nothing and its end
 /// starts no wait. The end of the hold that the change started makes the next recovery request due.
-TEST(CASGCBlobChunkSize, StaleRecoveryRequestChangesNothing)
+TEST(CASGCAdaptiveDeleteChunkSize, StaleRecoveryRequestChangesNothing)
 {
     for (const bool abandoned : {false, true})
     {
         SCOPED_TRACE(abandoned);
-        BlobChunkSize size{8};
-        size.startWave(kLimit, 4, kManyKeys);
+        AdaptiveDeleteChunkSize size{8};
+        size.configureForWave(kLimit, 4, kManyKeys);
         size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
         ASSERT_EQ(size.next(kLimit), 2u);
         for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
             answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
         ASSERT_EQ(size.ceiling(), 0u);
 
-        const BlobChunkSize::Chunk recovery = size.take(kLimit, kAnyShare, kManyKeys);
-        ASSERT_EQ(recovery.kind, BlobChunkSize::Kind::Recovery);
+        const AdaptiveDeleteChunkSize::ChunkParams recovery = size.take(kLimit, kAnyShare, kManyKeys);
+        ASSERT_EQ(recovery.kind, AdaptiveDeleteChunkSize::Kind::Recovery);
         size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
         ASSERT_EQ(size.next(kLimit), 1u);
         const size_t hold = size.ceilingHold();
@@ -2834,53 +3063,53 @@ TEST(CASGCBlobChunkSize, StaleRecoveryRequestChangesNothing)
 
         for (size_t i = 0; i < hold; ++i)
         {
-            const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
-            ASSERT_EQ(chunk.kind, BlobChunkSize::Kind::Regular) << i;
+            const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
+            ASSERT_EQ(chunk.kind, AdaptiveDeleteChunkSize::Kind::Regular) << i;
             answer(size, chunk, 1000);
         }
-        const BlobChunkSize::Chunk next_recovery = size.take(kLimit, kAnyShare, kManyKeys);
-        EXPECT_EQ(next_recovery.kind, BlobChunkSize::Kind::Recovery);
+        const AdaptiveDeleteChunkSize::ChunkParams next_recovery = size.take(kLimit, kAnyShare, kManyKeys);
+        EXPECT_EQ(next_recovery.kind, AdaptiveDeleteChunkSize::Kind::Recovery);
         EXPECT_EQ(next_recovery.keys, 8u);
     }
 }
 
 /// A recovery request bounded by the wave below the configured size publishes the size it sent: a later wave with a
 /// higher bound does not send the configured size untested.
-TEST(CASGCBlobChunkSize, RecoveryPublishesTheSizeItSent)
+TEST(CASGCAdaptiveDeleteChunkSize, RecoveryPublishesTheSizeItSent)
 {
-    BlobChunkSize size{64};
-    size.startWave(/*limit=*/16, 4, kManyKeys);
+    AdaptiveDeleteChunkSize size{64};
+    size.configureForWave(/*limit=*/16, 4, kManyKeys);
     size.onFailed(size.take(16, kAnyShare, kManyKeys));
     ASSERT_EQ(size.next(16), 4u);
     for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
         answer(size, size.take(16, kAnyShare, kManyKeys), 1000);
-    const BlobChunkSize::Chunk recovery = size.take(16, kAnyShare, kManyKeys);
-    ASSERT_EQ(recovery.kind, BlobChunkSize::Kind::Recovery);
+    const AdaptiveDeleteChunkSize::ChunkParams recovery = size.take(16, kAnyShare, kManyKeys);
+    ASSERT_EQ(recovery.kind, AdaptiveDeleteChunkSize::Kind::Recovery);
     ASSERT_EQ(recovery.keys, 16u);
     answer(size, recovery, 1000);
-    size.endWave();
+    size.discardIncompleteChunkSizeComparison();
 
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     EXPECT_EQ(size.next(kLimit), 16u);
 }
 
 /// The size, the ceiling and the hold outlive a wave; a running round does not, and its late answers count in no later
 /// round.
-TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
+TEST(CASGCAdaptiveDeleteChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
 {
-    BlobChunkSize size{64};
-    size.startWave(kLimit, 4, kManyKeys);
+    AdaptiveDeleteChunkSize size{64};
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
     answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
-    size.endWave();
-    size.startWave(kLimit, 4, kManyKeys);
+    size.discardIncompleteChunkSizeComparison();
+    size.configureForWave(kLimit, 4, kManyKeys);
     EXPECT_EQ(size.next(kLimit), 16u);
     EXPECT_EQ(size.ceiling(), 16u);
     EXPECT_EQ(size.ceilingHold(), kBlobChunkCeilingHoldMin - 1);
 
     /// The cancelled round has samples: dear regular answers and one cheap answer per tried size.
-    BlobChunkSize trials = largeWave(8);
-    std::vector<BlobChunkSize::Chunk> old_round;
+    AdaptiveDeleteChunkSize trials = largeWave(8);
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> old_round;
     for (size_t i = 0; i < 4; ++i)
         old_round.push_back(trials.take(kLimit, kAnyShare, kManyKeys));
     for (size_t i = 0; i < 8; ++i)
@@ -2888,16 +3117,16 @@ TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
     answer(trials, old_round[0], 1);
     answer(trials, old_round[1], 1);
     ASSERT_TRUE(trials.trialRunning());
-    const BlobChunkSize::Chunk old_larger = old_round[2];
-    const BlobChunkSize::Chunk old_single = old_round[3];
-    ASSERT_EQ(old_larger.kind, BlobChunkSize::Kind::TrialLarger);
-    ASSERT_EQ(old_single.kind, BlobChunkSize::Kind::TrialSingle);
-    trials.endWave();
+    const AdaptiveDeleteChunkSize::ChunkParams old_larger = old_round[2];
+    const AdaptiveDeleteChunkSize::ChunkParams old_single = old_round[3];
+    ASSERT_EQ(old_larger.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
+    ASSERT_EQ(old_single.kind, AdaptiveDeleteChunkSize::Kind::TrialSingle);
+    trials.discardIncompleteChunkSizeComparison();
     EXPECT_FALSE(trials.trialRunning());
-    trials.startWave(kLimit, 48, kManyKeys);
+    trials.configureForWave(kLimit, 48, kManyKeys);
     /// Three answers per tried size in the new round; with the answers of the old round as samples, the round would
     /// have its four and a verdict.
-    std::vector<BlobChunkSize::Chunk> new_round;
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> new_round;
     for (size_t i = 0; i < 2; ++i)
     {
         new_round.push_back(trials.take(kLimit, kAnyShare, kManyKeys));
@@ -2926,7 +3155,7 @@ TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
     /// 55 ms and 32 keys at 20 ms would win.
     for (size_t i = 0; i < 2; ++i)
     {
-        const BlobChunkSize::Chunk chunk = trials.take(kLimit, kAnyShare, kManyKeys);
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = trials.take(kLimit, kAnyShare, kManyKeys);
         ASSERT_TRUE(chunk.trial()) << i;
         answer(trials, chunk, 20'000);
     }
@@ -2935,13 +3164,13 @@ TEST(CASGCBlobChunkSize, StateOutlivesTheWaveAndTheRoundDoesNot)
 }
 
 /// `cas_gc_bulk_delete_chunk_keys = 1`: one key per request, no round, and no answer sets a ceiling.
-TEST(CASGCBlobChunkSize, SingleKeyLimitLearnsNothing)
+TEST(CASGCAdaptiveDeleteChunkSize, SingleKeyLimitLearnsNothing)
 {
-    BlobChunkSize size{8};
-    size.startWave(1, 48, kManyKeys);
+    AdaptiveDeleteChunkSize size{8};
+    size.configureForWave(1, 48, kManyKeys);
     for (size_t i = 0; i < 1000; ++i)
     {
-        const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
+        const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
         ASSERT_FALSE(chunk.trial());
         ASSERT_EQ(chunk.keys, 1u);
         if (i % 3 == 0)
@@ -2955,17 +3184,17 @@ TEST(CASGCBlobChunkSize, SingleKeyLimitLearnsNothing)
 }
 
 /// A hold from a wave with a higher limit still counts down at a limit of one key: one answer in time ends it.
-TEST(CASGCBlobChunkSize, SingleKeyLimitStillEndsAHoldFromAnEarlierWave)
+TEST(CASGCAdaptiveDeleteChunkSize, SingleKeyLimitStillEndsAHoldFromAnEarlierWave)
 {
-    BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    AdaptiveDeleteChunkSize size{8};
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
     ASSERT_EQ(size.ceiling(), 2u);
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, kBlobChunkCeilingHoldMin - 1));
     ASSERT_EQ(size.ceilingHold(), 1u);
-    size.endWave();
+    size.discardIncompleteChunkSizeComparison();
 
-    size.startWave(1, 48, kManyKeys);
+    size.configureForWave(1, 48, kManyKeys);
     answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
     EXPECT_EQ(size.ceiling(), 0u);
     EXPECT_EQ(size.ceilingHold(), 0u);
@@ -2976,15 +3205,15 @@ TEST(CASGCBlobChunkSize, SingleKeyLimitStillEndsAHoldFromAnEarlierWave)
 
 /// A failed trial request ends its round while the other trial request of that size is still in flight. That request
 /// keeps its slot: when the hold ends and a new round tries the same size, one more request of it goes out, not two.
-TEST(CASGCBlobChunkSize, TrialRequestOfACancelledRoundKeepsItsSlot)
+TEST(CASGCAdaptiveDeleteChunkSize, TrialRequestOfACancelledRoundKeepsItsSlot)
 {
-    BlobChunkSize size = largeWave(8);
-    const BlobChunkSize::Chunk larger_one = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk single_one = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk larger_two = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk single_two = size.take(kLimit, kAnyShare, kManyKeys);
-    ASSERT_EQ(larger_one.kind, BlobChunkSize::Kind::TrialLarger);
-    ASSERT_EQ(larger_two.kind, BlobChunkSize::Kind::TrialLarger);
+    AdaptiveDeleteChunkSize size = largeWave(8);
+    const AdaptiveDeleteChunkSize::ChunkParams larger_one = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams single_one = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams larger_two = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams single_two = size.take(kLimit, kAnyShare, kManyKeys);
+    ASSERT_EQ(larger_one.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
+    ASSERT_EQ(larger_two.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
     size.onFailed(larger_one);
     ASSERT_FALSE(size.trialRunning());
     answer(size, single_one, 1000);
@@ -2993,35 +3222,36 @@ TEST(CASGCBlobChunkSize, TrialRequestOfACancelledRoundKeepsItsSlot)
         answer(size, size.take(kLimit, kAnyShare, kManyKeys), 10'000);
     ASSERT_EQ(size.ceiling(), 0u);
 
-    std::vector<BlobChunkSize::Chunk> new_larger;
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> new_larger;
     for (size_t i = 0; i < 8; ++i)
-        if (const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys); chunk.kind == BlobChunkSize::Kind::TrialLarger)
+        if (const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
+            chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialLarger)
             new_larger.push_back(chunk);
     ASSERT_TRUE(size.trialRunning());
     EXPECT_EQ(new_larger.size(), 1u) << "the request of the old round still holds a slot";
     answer(size, larger_two, 1000);
-    EXPECT_EQ(size.take(kLimit, kAnyShare, kManyKeys).kind, BlobChunkSize::Kind::TrialLarger) << "its answer frees the slot";
+    EXPECT_EQ(size.take(kLimit, kAnyShare, kManyKeys).kind, AdaptiveDeleteChunkSize::Kind::TrialLarger) << "its answer frees the slot";
 }
 
 /// A hold that ends while a round runs ends the round: the answers of its trial requests, taken under the ceiling, are
 /// no samples of the sizes the end of the hold allows.
-TEST(CASGCBlobChunkSize, EndOfAHoldEndsTheRunningRound)
+TEST(CASGCAdaptiveDeleteChunkSize, EndOfAHoldEndsTheRunningRound)
 {
-    BlobChunkSize size = largeWave(8);
-    std::vector<BlobChunkSize::Chunk> first_round;
+    AdaptiveDeleteChunkSize size = largeWave(8);
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> first_round;
     for (size_t i = 0; i < 4; ++i)
         first_round.push_back(size.take(kLimit, kAnyShare, kManyKeys));
     size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.next(kLimit), 2u);
     ASSERT_EQ(size.ceiling(), 2u);
-    for (const BlobChunkSize::Chunk & chunk : first_round)
+    for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : first_round)
         answer(size, chunk, 1000);
 
     /// At 2 with a ceiling of 2 the round tries single deletes only.
-    const BlobChunkSize::Chunk single_one = size.take(kLimit, kAnyShare, kManyKeys);
-    const BlobChunkSize::Chunk single_two = size.take(kLimit, kAnyShare, kManyKeys);
-    ASSERT_EQ(single_one.kind, BlobChunkSize::Kind::TrialSingle);
-    ASSERT_EQ(single_two.kind, BlobChunkSize::Kind::TrialSingle);
+    const AdaptiveDeleteChunkSize::ChunkParams single_one = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams single_two = size.take(kLimit, kAnyShare, kManyKeys);
+    ASSERT_EQ(single_one.kind, AdaptiveDeleteChunkSize::Kind::TrialSingle);
+    ASSERT_EQ(single_two.kind, AdaptiveDeleteChunkSize::Kind::TrialSingle);
     for (size_t i = 0; i + 1 < kBlobChunkCeilingHoldMin; ++i)
         answer(size, size.take(kLimit, kAnyShare, kManyKeys), 10'000);
     ASSERT_TRUE(size.trialRunning());
@@ -3035,21 +3265,21 @@ TEST(CASGCBlobChunkSize, EndOfAHoldEndsTheRunningRound)
 
 /// A ceiling set in a wave whose bound is one key holds in a later wave with fewer workers, where the size alone would
 /// allow eight.
-TEST(CASGCBlobChunkSize, CeilingHoldsInALaterWaveWithMoreKeysPerWorker)
+TEST(CASGCAdaptiveDeleteChunkSize, CeilingHoldsInALaterWaveWithMoreKeysPerWorker)
 {
-    BlobChunkSize size{8};
-    size.startWave(kLimit, 4000, kManyKeys);
-    const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
+    AdaptiveDeleteChunkSize size{8};
+    size.configureForWave(kLimit, 4000, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
     ASSERT_EQ(chunk.keys, 1u);
     size.onAnswered(chunk, millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.ceiling(), 1u);
-    size.endWave();
+    size.discardIncompleteChunkSizeComparison();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     EXPECT_EQ(size.next(kLimit), 1u);
     for (size_t i = 0; i < 100; ++i)
     {
-        const BlobChunkSize::Chunk next = size.take(kLimit, kAnyShare, kManyKeys);
+        const AdaptiveDeleteChunkSize::ChunkParams next = size.take(kLimit, kAnyShare, kManyKeys);
         EXPECT_EQ(next.keys, 1u) << i;
         answer(size, next, 1000);
     }
@@ -3057,15 +3287,15 @@ TEST(CASGCBlobChunkSize, CeilingHoldsInALaterWaveWithMoreKeysPerWorker)
 }
 
 /// The hold length goes back to 256 on the 256th clean regular answer above the old ceiling, not one earlier.
-TEST(CASGCBlobChunkSize, HoldLengthResetsOnThe256thCleanAnswerAboveTheOldCeiling)
+TEST(CASGCAdaptiveDeleteChunkSize, HoldLengthResetsOnThe256thCleanAnswerAboveTheOldCeiling)
 {
-    BlobChunkSize size{8};
-    size.startWave(kLimit, 4, kManyKeys);
+    AdaptiveDeleteChunkSize size{8};
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), millis(kTimeoutMs / 2 + 1), kTimeoutMs);
     ASSERT_EQ(size.nextHold(), 4 * kBlobChunkCeilingHoldMin);
     for (size_t i = 0; i < kBlobChunkCeilingHoldMin; ++i)
         answer(size, size.take(kLimit, kAnyShare, kManyKeys), 1000);
-    const BlobChunkSize::Chunk recovery = size.take(kLimit, kAnyShare, kManyKeys);
+    const AdaptiveDeleteChunkSize::ChunkParams recovery = size.take(kLimit, kAnyShare, kManyKeys);
     ASSERT_EQ(recovery.keys, 8u);
     answer(size, recovery, 1000);
     ASSERT_EQ(size.next(kLimit), 8u);
@@ -3079,15 +3309,15 @@ TEST(CASGCBlobChunkSize, HoldLengthResetsOnThe256thCleanAnswerAboveTheOldCeiling
 
 /// Every full regular answer of the round is a sample, not only the first eight: eight more regular answers at three
 /// times the cost raise the regular time per key from 10 to 20 ms, and a larger size at 12 ms wins.
-TEST(CASGCBlobChunkSize, RegularAnswersAfterTheFirstEightCountInTheVerdict)
+TEST(CASGCAdaptiveDeleteChunkSize, RegularAnswersAfterTheFirstEightCountInTheVerdict)
 {
     for (const bool dear_answers : {false, true})
     {
         SCOPED_TRACE(dear_answers);
-        BlobChunkSize size = largeWave(8);
+        AdaptiveDeleteChunkSize size = largeWave(8);
         for (size_t half = 0; half < 2; ++half)
         {
-            std::vector<BlobChunkSize::Chunk> trials;
+            std::vector<AdaptiveDeleteChunkSize::ChunkParams> trials;
             for (size_t i = 0; i < 4; ++i)
                 trials.push_back(size.take(kLimit, kAnyShare, kManyKeys));
             for (size_t i = 0; i < 8; ++i)
@@ -3095,8 +3325,8 @@ TEST(CASGCBlobChunkSize, RegularAnswersAfterTheFirstEightCountInTheVerdict)
             if (dear_answers)
                 for (size_t i = 0; i < 8; ++i)
                     answer(size, size.take(kLimit, kAnyShare, kManyKeys), 30'000);
-            for (const BlobChunkSize::Chunk & chunk : trials)
-                answer(size, chunk, chunk.kind == BlobChunkSize::Kind::TrialLarger ? 12'000 : 50'000);
+            for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : trials)
+                answer(size, chunk, chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialLarger ? 12'000 : 50'000);
         }
         EXPECT_FALSE(size.trialRunning());
         EXPECT_EQ(size.next(kLimit), dear_answers ? 32u : 8u);
@@ -3107,20 +3337,20 @@ TEST(CASGCBlobChunkSize, RegularAnswersAfterTheFirstEightCountInTheVerdict)
 /// answers of 32 keys 2^43 each, and single deletes 2^62 each. Capped, 32 keys cost a quarter of the regular time per
 /// key and win; uncapped, they would cost twice as much and lose. The single deletes lose either way, and their sums do
 /// not wrap.
-TEST(CASGCBlobChunkSize, RoundSumsStayExactWithEachSampleCappedAt2Pow40Microseconds)
+TEST(CASGCAdaptiveDeleteChunkSize, RoundSumsStayExactWithEachSampleCappedAt2Pow40Microseconds)
 {
     constexpr uint64_t no_timeout = std::numeric_limits<uint64_t>::max();
     const auto us = [](int shift) { return std::chrono::microseconds(int64_t{1} << shift); };
-    BlobChunkSize size = largeWave(8);
+    AdaptiveDeleteChunkSize size = largeWave(8);
     for (size_t half = 0; half < 2; ++half)
     {
-        std::vector<BlobChunkSize::Chunk> trials;
+        std::vector<AdaptiveDeleteChunkSize::ChunkParams> trials;
         for (size_t i = 0; i < 4; ++i)
             trials.push_back(size.take(kLimit, kAnyShare, kManyKeys));
         for (size_t i = 0; i < 8; ++i)
             size.onAnswered(size.take(kLimit, kAnyShare, kManyKeys), us(40), no_timeout);
-        for (const BlobChunkSize::Chunk & chunk : trials)
-            size.onAnswered(chunk, chunk.kind == BlobChunkSize::Kind::TrialLarger ? us(43) : us(62), no_timeout);
+        for (const AdaptiveDeleteChunkSize::ChunkParams & chunk : trials)
+            size.onAnswered(chunk, chunk.kind == AdaptiveDeleteChunkSize::Kind::TrialLarger ? us(43) : us(62), no_timeout);
     }
     EXPECT_FALSE(size.trialRunning());
     EXPECT_EQ(size.next(kLimit), 32u);
@@ -3130,10 +3360,10 @@ TEST(CASGCBlobChunkSize, RoundSumsStayExactWithEachSampleCappedAt2Pow40Microseco
 /// single deletes cost 10 ms. A trial of 4 keys beside single deletes wins, then single deletes beside requests of 4 win.
 /// A verdict that undoes the last move waits for the pause, so the size changes at most once per 256 regular answers
 /// instead of every round.
-TEST(CASGCBlobChunkSize, SizeCheapOnlyForTwoTrialWorkersDoesNotFlipEveryRound)
+TEST(CASGCAdaptiveDeleteChunkSize, SizeCheapOnlyForTwoTrialWorkersDoesNotFlipEveryRound)
 {
-    BlobChunkSize size{1};
-    Simulation sim(size, 48, [](const BlobChunkSize::Chunk & chunk, size_t keys_in_flight)
+    AdaptiveDeleteChunkSize size{1};
+    Simulation sim(size, 48, [](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t keys_in_flight)
     {
         if (chunk.keys == 1)
             return StoreAnswer{.elapsed_us = 10'000};
@@ -3149,10 +3379,10 @@ TEST(CASGCBlobChunkSize, SizeCheapOnlyForTwoTrialWorkersDoesNotFlipEveryRound)
 /// 20 ms. Single deletes cost 10 ms. At 1 a trial of 4 wins, at 4 a trial of 16, and at 16 single deletes, so no verdict
 /// goes back to the size the last one moved from. A verdict that moves the size the other way than the last one waits
 /// for 256 regular answers after it.
-TEST(CASGCBlobChunkSize, SizeCyclingThroughThreeSizesTurnsOnlyAfterThePause)
+TEST(CASGCAdaptiveDeleteChunkSize, SizeCyclingThroughThreeSizesTurnsOnlyAfterThePause)
 {
-    BlobChunkSize size{1};
-    Simulation sim(size, 48, [](const BlobChunkSize::Chunk & chunk, size_t keys_in_flight)
+    AdaptiveDeleteChunkSize size{1};
+    Simulation sim(size, 48, [](const AdaptiveDeleteChunkSize::ChunkParams & chunk, size_t keys_in_flight)
     {
         if (chunk.keys == 1)
             return StoreAnswer{.elapsed_us = 10'000};
@@ -3179,42 +3409,42 @@ TEST(CASGCBlobChunkSize, SizeCyclingThroughThreeSizesTurnsOnlyAfterThePause)
 /// The end of a hold changes only the ceiling: a verdict still may not move the size back until 256 regular answers
 /// after the last move. Under a ceiling of 16 the size moves 16, 1, 4; the hold ends 92 regular answers after the move to
 /// 4, and single deletes that win right after it do not move the size back.
-TEST(CASGCBlobChunkSize, EndOfAHoldKeepsTheReversalGuard)
+TEST(CASGCAdaptiveDeleteChunkSize, EndOfAHoldKeepsTheReversalGuard)
 {
     const RoundTimes singles_win{.regular_us = 10'000, .larger_us = 20'000, .single_us = 5'000};
     const RoundTimes larger_wins{.regular_us = 10'000, .larger_us = 5'000, .single_us = 20'000};
-    BlobChunkSize size{64};
+    AdaptiveDeleteChunkSize size{64};
     /// A failed request of 64 keys, then a failed recovery request: size and ceiling 16, held for 1024 answers.
-    size.startWave(kLimit, 4, kManyKeys);
+    size.configureForWave(kLimit, 4, kManyKeys);
     size.onFailed(size.take(kLimit, kAnyShare, kManyKeys));
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, kBlobChunkCeilingHoldMin));
-    const BlobChunkSize::Chunk recovery = size.take(kLimit, kAnyShare, kManyKeys);
-    ASSERT_EQ(recovery.kind, BlobChunkSize::Kind::Recovery);
+    const AdaptiveDeleteChunkSize::ChunkParams recovery = size.take(kLimit, kAnyShare, kManyKeys);
+    ASSERT_EQ(recovery.kind, AdaptiveDeleteChunkSize::Kind::Recovery);
     size.onFailed(recovery);
     ASSERT_EQ(size.next(kLimit), 16u);
     ASSERT_EQ(size.ceiling(), 16u);
     ASSERT_EQ(size.ceilingHold(), 4 * kBlobChunkCeilingHoldMin);
-    size.endWave();
+    size.discardIncompleteChunkSizeComparison();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, singles_win, [&] { return size.next(kLimit) == 1; }));
-    size.endWave();
-    size.startWave(kLimit, 4, kManyKeys);
+    size.discardIncompleteChunkSizeComparison();
+    size.configureForWave(kLimit, 4, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, size.ceilingHold() - 100));
-    size.endWave();
+    size.discardIncompleteChunkSizeComparison();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, larger_wins, [&] { return size.next(kLimit) == 4; }));
     ASSERT_EQ(size.ceiling(), 16u);
     const size_t hold = size.ceilingHold();
     ASSERT_GT(hold, 1u);
-    size.endWave();
-    size.startWave(kLimit, 4, kManyKeys);
+    size.discardIncompleteChunkSizeComparison();
+    size.configureForWave(kLimit, 4, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(answerRegular(size, hold - 1));
     ASSERT_EQ(size.ceilingHold(), 1u);
-    size.endWave();
+    size.discardIncompleteChunkSizeComparison();
 
-    size.startWave(kLimit, 48, kManyKeys);
+    size.configureForWave(kLimit, 48, kManyKeys);
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, singles_win, [&] { return size.ceiling() == 0; }));
     ASSERT_FALSE(size.trialRunning());
     ASSERT_NO_FATAL_FAILURE(driveUntil(size, singles_win, [&] { return size.trialRunning(); }));
@@ -3224,21 +3454,21 @@ TEST(CASGCBlobChunkSize, EndOfAHoldKeepsTheReversalGuard)
 
 /// A pause after a round that moved nothing outlives the wave: 128 regular answers in one wave and 128 in the next start
 /// the next round.
-TEST(CASGCBlobChunkSize, PausePartlyCountedInOneWaveGoesOnInTheNext)
+TEST(CASGCAdaptiveDeleteChunkSize, PausePartlyCountedInOneWaveGoesOnInTheNext)
 {
-    BlobChunkSize size = largeWave(8);
+    AdaptiveDeleteChunkSize size = largeWave(8);
     ASSERT_NO_FATAL_FAILURE(runRound(size, {.regular_us = 10'000, .larger_us = 20'000, .single_us = 20'000}));
     ASSERT_EQ(size.next(kLimit), 8u);
     for (size_t wave = 0; wave < 2; ++wave)
     {
         if (wave)
         {
-            size.endWave();
-            size.startWave(kLimit, 48, kManyKeys);
+            size.discardIncompleteChunkSizeComparison();
+            size.configureForWave(kLimit, 48, kManyKeys);
         }
         for (size_t i = 0; i < kBlobTrialPause / 2; ++i)
         {
-            const BlobChunkSize::Chunk chunk = size.take(kLimit, kAnyShare, kManyKeys);
+            const AdaptiveDeleteChunkSize::ChunkParams chunk = size.take(kLimit, kAnyShare, kManyKeys);
             ASSERT_FALSE(chunk.trial()) << wave << " " << i;
             answer(size, chunk, 10'000);
         }
@@ -3247,17 +3477,17 @@ TEST(CASGCBlobChunkSize, PausePartlyCountedInOneWaveGoesOnInTheNext)
 }
 
 /// A trial request that ends without an answer about the size frees its slot and its place in the round.
-TEST(CASGCBlobChunkSize, AbandonedTrialRequestFreesItsSlot)
+TEST(CASGCAdaptiveDeleteChunkSize, AbandonedTrialRequestFreesItsSlot)
 {
-    BlobChunkSize size = largeWave(8);
-    std::vector<BlobChunkSize::Chunk> trials;
+    AdaptiveDeleteChunkSize size = largeWave(8);
+    std::vector<AdaptiveDeleteChunkSize::ChunkParams> trials;
     for (size_t i = 0; i < 4; ++i)
         trials.push_back(size.take(kLimit, kAnyShare, kManyKeys));
     ASSERT_FALSE(size.take(kLimit, kAnyShare, kManyKeys).trial()) << "both tried sizes have two requests in flight";
-    ASSERT_EQ(trials[0].kind, BlobChunkSize::Kind::TrialLarger);
+    ASSERT_EQ(trials[0].kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
     size.onAbandoned(trials[0]);
-    const BlobChunkSize::Chunk again = size.take(kLimit, kAnyShare, kManyKeys);
-    EXPECT_EQ(again.kind, BlobChunkSize::Kind::TrialLarger);
+    const AdaptiveDeleteChunkSize::ChunkParams again = size.take(kLimit, kAnyShare, kManyKeys);
+    EXPECT_EQ(again.kind, AdaptiveDeleteChunkSize::Kind::TrialLarger);
     EXPECT_TRUE(size.trialRunning());
     EXPECT_EQ(size.ceiling(), 0u);
 }
@@ -3306,7 +3536,7 @@ bool blobSetAbsent(Backend & backend, const Pool & store, const BlobSet & set)
 thread_local uint64_t requests_us_on_this_thread = 0;
 
 /// The kind of the chunk this worker thread took last, so the store knows which request it answers.
-thread_local BlobChunkSize::Kind chunk_kind_on_this_thread = BlobChunkSize::Kind::Regular;
+thread_local AdaptiveDeleteChunkSize::Kind chunk_kind_on_this_thread = AdaptiveDeleteChunkSize::Kind::Regular;
 /// This worker thread took a recovery chunk whose request has not reached the store yet.
 thread_local bool recovery_unsent_on_this_thread = false;
 
@@ -3320,7 +3550,7 @@ class RequestOrderGate
 public:
     std::atomic<bool> hold_others{false};
 
-    void onChunk(const BlobChunkSize::Chunk & chunk, bool ended)
+    void onChunk(const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
     {
         std::lock_guard lock(mutex);
         if (ended)
@@ -3331,7 +3561,7 @@ public:
         else
         {
             chunk_kind_on_this_thread = chunk.kind;
-            recovery_unsent_on_this_thread = chunk.kind == BlobChunkSize::Kind::Recovery;
+            recovery_unsent_on_this_thread = chunk.kind == AdaptiveDeleteChunkSize::Kind::Recovery;
             unsent_recoveries += recovery_unsent_on_this_thread;
             open_trials += chunk.trial();
         }
@@ -3343,7 +3573,7 @@ public:
         std::unique_lock lock(mutex);
         markSent();
         changed.notify_all();
-        if (!hold_others || chunk_kind_on_this_thread != BlobChunkSize::Kind::Regular)
+        if (!hold_others || chunk_kind_on_this_thread != AdaptiveDeleteChunkSize::Kind::Regular)
             return;
         if (!changed.wait_for(lock, std::chrono::seconds(60), [&] { return open_trials == 0 && unsent_recoveries == 0; }))
             ADD_FAILURE() << "a trial request stayed open, or a recovery request unsent, for 60 seconds";
@@ -3459,8 +3689,12 @@ struct ChunkSizeFixture
         VirtualRetryClock::installOn(store);
         gc = std::make_unique<Gc>(store, kGc, std::function<uint64_t()>{}, [clock = mono_us] { return clock->load() / 1000; });
         gc->setBlobDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
-        gc->setBlobChunkHookForTest([gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate)](
-                                        const BlobChunkSize::Chunk & chunk, bool ended) { gate->onChunk(chunk, ended); });
+        auto request_order_gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate);
+        gc->setBlobDeleteTestHooks({
+            .blob_chunk_hook = [gate = std::move(request_order_gate)](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+            {
+                gate->onChunk(chunk, ended);
+            }});
     }
 
     BlobSet publish(const String & name, uint64_t first, uint64_t count)
@@ -4062,25 +4296,60 @@ TEST(CASGCRedeleteConcurrency, BlobWaveTimeIsTheWallTimeOfItsRequests)
     }
 }
 
-/// With two shards the phase row reports the wave time of both.
+/// Both shards contribute their own chunks and time. Each accepted answer already counts towards the round.
 TEST(CASGCRedeleteConcurrency, BlobWaveTimeSumsTheShards)
 {
+    BlobDeleteEvents events;
     ChunkSizeFixture fixture(/*concurrency=*/1, kBulkDeleteMaxKeys, /*attempt_timeout_ms=*/0, /*gc_shards=*/2);
     uint64_t next_blob = 1;
     const BlobSet set = publishNext(fixture, "v2", next_blob, 40);
     std::set<uint64_t> shards;
+    std::map<String, DeleteClass> expected_deletes;
     for (uint64_t b = set.first; b < set.first + set.count; ++b)
-        shards.insert(blobShard(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(numberedBlobHash(b))}, 2));
+    {
+        shards.insert(blobShard(blobRefOf(b), 2));
+        expected_deletes.emplace(blobHashOf(b), kDeleted);
+    }
     ASSERT_EQ(shards.size(), 2u) << "both shards have keys to delete";
+    ASSERT_EQ(expected_deletes.size(), set.count);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    dropRefTransition(*fixture.backend, fixture.store->layout(), set.ns, "tbl", set.ref);
+    ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*fixture.backend, *fixture.gc, fixture.store, set.first, set.count));
+    ASSERT_TRUE(fixture.backend->takeRequests().empty());
+
     constexpr uint64_t request_ms = 7;
     fixture.backend->request_us = [&](size_t) { return request_ms * 1000; };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    fixture.store->setEventSink(events.sink());
 
-    const auto sizes = fixture.reclaim(set);
-    ASSERT_GE(sizes.size(), 2u);
-    EXPECT_EQ(rows->total("delete_blob_wave_microseconds"), sizes.size() * request_ms * 1000);
+    const auto report = runRegularRoundReclaiming(*fixture.gc);
+    const auto requests = fixture.backend->takeRequests();
+    ASSERT_GE(requests.size(), 2u);
+    ASSERT_EQ(rows->rows.size(), 1u);
+    /// No retries or partial answers in this run, so each assigned chunk reached the backend exactly once.
+    EXPECT_EQ(rows->rows.front().at(GcKey::delete_chunks), requests.size());
+    EXPECT_EQ(rows->rows.front().at(GcKey::delete_blob_wave_microseconds), requests.size() * request_ms * 1000);
+    EXPECT_EQ(report.bodies_deleted, set.count);
+    EXPECT_EQ(report.deleted, set.count);
+    EXPECT_EQ(report.absent, 0u);
+    EXPECT_EQ(report.replaced, 0u);
+    EXPECT_EQ(report.body_delete_failed, 0u);
+    const auto [applied, event_count] = events.take();
+    EXPECT_EQ(event_count, set.count);
+    EXPECT_EQ(applied, expected_deletes);
+    EXPECT_TRUE(blobSetAbsent(*fixture.backend, *fixture.store, set));
+
+    fixture.store->renewWatermarkOnce();
+    const auto empty_round = runRegularRoundReclaiming(*fixture.gc);
+    ASSERT_EQ(rows->rows.size(), 2u);
+    EXPECT_EQ(rows->rows.back().at(GcKey::delete_chunks), 0u);
+    EXPECT_EQ(rows->rows.back().at(GcKey::delete_blob_wave_microseconds), 0u);
+    EXPECT_EQ(empty_round.bodies_deleted, 0u);
+    EXPECT_EQ(empty_round.deleted, 0u);
+    EXPECT_EQ(empty_round.body_delete_failed, 0u);
+    EXPECT_TRUE(fixture.backend->takeRequests().empty());
+    EXPECT_EQ(events.take().second, 0u);
 }
 
 /// A store whose batch costs twice a single delete per key: 48 workers end a large wave at one key per request, every
@@ -4197,7 +4466,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyTrialRequestThatRunsOutOfRetriesSetsACeilin
     std::optional<String> doomed;
     fixture.backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
     {
-        if (chunk_kind_on_this_thread == BlobChunkSize::Kind::TrialSingle)
+        if (chunk_kind_on_this_thread == AdaptiveDeleteChunkSize::Kind::TrialSingle)
         {
             std::unique_lock lock(mutex);
             if (!doomed)
@@ -4553,6 +4822,276 @@ TEST(CASGCRedeleteConcurrency, DeleteMarkerKeepsTheOtherAnswersOfItsReply)
     }
 }
 
+/// Both keys in the last request were removed. A marker on an unrequested key still fails the round,
+/// so the diagnostic uses the first row of that request even though it has no unanswered row.
+TEST(CASGCRedeleteConcurrency, ForeignDeleteMarkerKeepsAllAnswersAndFailsTheRound)
+{
+    constexpr size_t chunk_size = 2;
+    auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    std::vector<String> applied;
+    auto store = openPoolWithIoConcurrency(backend, 1, 1, 0, {}, std::nullopt, chunk_size);
+    Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
+    gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
+    ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+    ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+    const auto pending = previewPendingDeletes(gc);
+    ASSERT_EQ(pending.size(), kBlobs);
+    const size_t first_row = pending.size() - chunk_size;
+
+    OperationForTest op(*backend);
+    const auto read_state = [&] { return decodeGcState((*op).read(store->layout().gcStateKey(), Retry::once()).value().bytes); };
+    const auto before = read_state();
+    store->setEventSink([&applied](const CasEvent & event)
+    {
+        if (event.event_type == CasLogEventType::BlobDelete && event.status == CasEventStatus::Ok && event.reason == CasReasonCode::None)
+            applied.push_back(event.blob_hash);
+    });
+    backend->takeRequests();
+    backend->reply = [&backend, first_key = pending[first_row].key](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        auto answers = backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        if (removals.front().key == first_key)
+            throw Backend::BatchDeleteMarker(
+                DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "delete marker on 'foreign'"), std::move(answers));
+        return answers;
+    };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    gc.setPhaseSink(recordPendingDeletes(rows));
+    ScopedLogCapture capture("CasGc", "warning");
+    RoundReport progress;
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'foreign'", [&]
+    {
+        gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+    });
+
+    const auto requests = backend->takeRequests();
+    ASSERT_EQ(requests.size(), pending.size() / chunk_size);
+    for (size_t i = 0; i < requests.size(); ++i)
+        EXPECT_EQ(requests[i], (std::vector<String>{pending[i * chunk_size].key, pending[i * chunk_size + 1].key}));
+    EXPECT_TRUE(allBlobsAbsent(*backend, *store));
+    EXPECT_EQ(progress.bodies_deleted, kBlobs);
+    EXPECT_EQ(progress.deleted, kBlobs);
+    EXPECT_EQ(progress.body_delete_failed, 0u);
+    ASSERT_EQ(rows->rows.size(), 1u);
+    EXPECT_EQ(rows->rows.front().at("delete_chunk_jobs_failed"), 1u);
+    EXPECT_EQ(capture.count(fmt::format("shard 0, row {}, 0 keys, first key '{}'", first_row, pending[first_row].key)), 1u);
+    std::vector<String> expected_applied;
+    for (const auto & entry : pending)
+        expected_applied.push_back(blobIdOf(entry.ref));
+    EXPECT_EQ(applied, expected_applied);
+
+    const auto after = read_state();
+    EXPECT_EQ(after.round, before.round);
+    EXPECT_EQ(after.snap_generation, before.snap_generation);
+    EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+}
+
+namespace
+{
+
+void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
+{
+    struct ErrorCase
+    {
+        int request_error;
+        int bookkeeping_error;
+        bool request_error_wins;
+    };
+    const ErrorCase cases[] = {
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::LIMIT_EXCEEDED, true},
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::CAS_DELETE_MARKER, true},
+        {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::LIMIT_EXCEEDED, false},
+#ifndef DEBUG_OR_SANITIZER_BUILD
+        /// Constructing LOGICAL_ERROR aborts in debug and sanitizer builds.
+        {DB::ErrorCodes::LOGICAL_ERROR, DB::ErrorCodes::CAS_DELETE_MARKER, false},
+        {DB::ErrorCodes::LOGICAL_ERROR, DB::ErrorCodes::LIMIT_EXCEEDED, true},
+#endif
+    };
+    for (const auto & [request_error, bookkeeping_error, request_error_wins] : cases)
+    {
+        SCOPED_TRACE(fmt::format("request error {}, bookkeeping error {}", request_error, bookkeeping_error));
+        constexpr size_t chunk_size = 3;
+        auto backend = std::make_shared<HeldFaultsBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        size_t apply_calls = 0;
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.gc_io_concurrency = 2;
+        config.gc_shards = 1;
+        config.gc_bulk_delete_chunk_keys = chunk_size;
+        config.skip_access_check = true;
+        config.gc_redelete_apply_hook_for_test = [&](const BlobRef &) { ++apply_calls; };
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
+        gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        const auto pending = previewPendingDeletes(gc);
+        ASSERT_EQ(pending.size(), 2 * chunk_size);
+        ASSERT_EQ(backend->requests(), 0u);
+        OperationForTest op(*backend);
+        const auto read_state = [&] { return decodeGcState((*op).read(store->layout().gcStateKey(), Retry::once()).value().bytes); };
+        const auto before = read_state();
+
+        /// Both workers take a chunk. The first request fails after the backend removed all three keys in the second.
+        backend->hold(1, 1, [&](const auto & removals) { return removals.front().key == pending.front().key; },
+            [&](const auto &) -> std::vector<Backend::RawBatchRemoveResult> { throw DB::Exception(request_error, "original delete request"); });
+        const auto round_thread = std::this_thread::get_id();
+        std::atomic<size_t> pooled_chunks_ended{0};
+        std::atomic<size_t> inline_chunks_ended{0};
+        size_t fault_hits = 0;
+        BlobDeleteTestHooks hooks;
+        hooks.blob_chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams &, bool ended)
+        {
+            if (ended)
+                ++(std::this_thread::get_id() == round_thread ? inline_chunks_ended : pooled_chunks_ended);
+        };
+        hooks.wave_fault_hook = [&](BlobDeleteWaveFaultPoint point)
+        {
+            if (point != fault_point)
+                return;
+            ++fault_hits;
+            EXPECT_EQ(std::this_thread::get_id(), round_thread);
+            EXPECT_EQ(inline_chunks_ended.load(), 1u);
+            EXPECT_EQ(pooled_chunks_ended.load(), 1u);
+            throw DB::Exception(bookkeeping_error, "injected wave bookkeeping");
+        };
+        gc.setBlobDeleteTestHooks(std::move(hooks));
+
+        auto rows = std::make_shared<PendingDeletesRows>();
+        gc.setPhaseSink(recordPendingDeletes(rows));
+        RoundReport progress;
+        DB::Cas::tests::expectThrowsCodeWithMessage(request_error_wins ? request_error : bookkeeping_error,
+            request_error_wins ? "original delete request" : "injected wave bookkeeping", [&]
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+        });
+
+        gc.setBlobDeleteTestHooks({});
+        EXPECT_EQ(fault_hits, 1u);
+        EXPECT_EQ(backend->requests(), 2u);
+        for (size_t i = 0; i < pending.size(); ++i)
+            EXPECT_EQ(objectPresent(*backend, pending[i].key), i < chunk_size) << pending[i].key;
+        EXPECT_EQ(progress.bodies_deleted, chunk_size);
+        EXPECT_EQ(progress.deleted, chunk_size);
+        EXPECT_EQ(apply_calls, 0u);
+        ASSERT_EQ(rows->rows.size(), 1u);
+        /// Both requests reached the backend. Only `CollectJobResults` fails before `addWaveStatsToRound` counts the two chunks.
+        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == BlobDeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
+        /// All three faults precede the count of entries without a delete outcome.
+        EXPECT_EQ(progress.body_delete_failed, 0u);
+        const auto after = read_state();
+        EXPECT_EQ(after.round, before.round);
+        EXPECT_EQ(after.snap_generation, before.snap_generation);
+        EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+    }
+}
+
+}
+
+TEST(CASGCRedeleteConcurrency, RunnerResultFailurePreservesErrorPrecedence)
+{
+    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::CollectJobResults);
+}
+
+TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
+{
+    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::FinishWave);
+}
+
+/// The detached failure list is destroyed during unwinding. The coordinator must still have the ranked request error.
+TEST(CASGCRedeleteConcurrency, ResultTransferFailurePreservesErrorPrecedence)
+{
+    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
+}
+
+TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)
+{
+    struct ErrorCase
+    {
+        std::optional<int> request_error;
+        int apply_error;
+        bool request_error_wins;
+    };
+    const ErrorCase cases[] = {
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::LIMIT_EXCEEDED, true},
+        {DB::ErrorCodes::CAS_DELETE_MARKER, DB::ErrorCodes::CAS_DELETE_MARKER, true},
+        {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::CAS_DELETE_MARKER, false},
+        {DB::ErrorCodes::LIMIT_EXCEEDED, DB::ErrorCodes::LIMIT_EXCEEDED, true},
+        {std::nullopt, DB::ErrorCodes::LIMIT_EXCEEDED, false},
+    };
+    for (const auto & [request_error, apply_error, request_error_wins] : cases)
+    {
+        SCOPED_TRACE(fmt::format("request error {}, apply error {}", request_error.value_or(0), apply_error));
+        constexpr size_t chunk_size = 3;
+        bool apply_armed = false;
+        std::vector<BlobRef> apply_attempts;
+        auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.gc_io_concurrency = 1;
+        config.gc_shards = 1;
+        config.gc_bulk_delete_chunk_keys = chunk_size;
+        config.skip_access_check = true;
+        config.gc_redelete_apply_hook_for_test = [&](const BlobRef & ref)
+        {
+            if (!apply_armed)
+                return;
+            apply_attempts.push_back(ref);
+            if (apply_attempts.size() == 1)
+                throw DB::Exception(apply_error, "injected ordered apply");
+        };
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
+        gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        const auto pending = previewPendingDeletes(gc);
+        ASSERT_EQ(pending.size(), 2 * chunk_size);
+        ASSERT_TRUE(backend->takeRequests().empty());
+        OperationForTest op(*backend);
+        const auto read_state = [&] { return decodeGcState((*op).read(store->layout().gcStateKey(), Retry::once()).value().bytes); };
+        const auto before = read_state();
+
+        /// The first request must delete its keys so ordered apply runs even if the second request stops the wave.
+        size_t request_number = 0;
+        backend->on_request = [&](size_t)
+        {
+            if (++request_number == 2 && request_error)
+                throw DB::Exception(*request_error, "original delete request");
+        };
+        apply_armed = true;
+        RoundReport progress;
+        expectThrowsCodeWithMessage(request_error_wins ? request_error.value() : apply_error,
+            request_error_wins ? "original delete request" : "injected ordered apply", [&]
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+        });
+        apply_armed = false;
+        backend->on_request = {};
+
+        EXPECT_EQ(apply_attempts, std::vector<BlobRef>{pending.front().ref});
+        const size_t expected_deletes = request_error ? chunk_size : pending.size();
+        std::vector<std::vector<String>> expected_requests(2);
+        for (size_t i = 0; i < pending.size(); ++i)
+        {
+            expected_requests[i / chunk_size].push_back(pending[i].key);
+            EXPECT_EQ(objectPresent(*backend, pending[i].key), i >= expected_deletes) << pending[i].key;
+        }
+        EXPECT_EQ(backend->takeRequests(), expected_requests);
+        EXPECT_EQ(progress.bodies_deleted, expected_deletes);
+        EXPECT_EQ(progress.deleted, expected_deletes);
+        EXPECT_EQ(progress.body_delete_failed, pending.size() - expected_deletes);
+        const auto after = read_state();
+        EXPECT_EQ(after.round, before.round);
+        EXPECT_EQ(after.snap_generation, before.snap_generation);
+        EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+    }
+}
+
 /// Recording the answer that came with a delete marker fails: the round still fails with the marker.
 TEST(CASGCRedeleteConcurrency, FailureToRecordAnAnswerDoesNotHideADeleteMarker)
 {
@@ -4611,14 +5150,14 @@ TEST(CASGCRedeleteConcurrency, OneKeyRequestIsNotResentAfterADeleteMarkerStopsTh
         /// One key per request, so every request retries under the standard policy.
         config.gc_bulk_delete_chunk_keys = 1;
         config.skip_access_check = true;
-        config.gc_blob_wave_stopped_hook_for_test = [&]
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        gc.setBlobDeleteTestHooks({.wave_stopped_hook = [&]
         {
             std::lock_guard lock(mutex);
             wave_stopped = true;
             changed.notify_all();
-        };
-        auto store = Pool::open(backend, std::move(config));
-        Gc gc(store, kGc);
+        }});
         untimeBlobDeletes(gc);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
         ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -4670,6 +5209,7 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     std::mutex mutex;
     std::condition_variable changed;
     std::vector<String> arrived_keys;
+    bool arrival_timed_out = false;
     bool wave_stopped = false;
     auto backend = std::make_shared<ChunkSizeRecordingBackend>();
     backend->pinConditionalBatchDeleteSupport(true);
@@ -4678,14 +5218,14 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     config.gc_shards = 1;
     config.gc_bulk_delete_chunk_keys = 1;
     config.skip_access_check = true;
-    config.gc_blob_wave_stopped_hook_for_test = [&]
+    auto store = Pool::open(backend, std::move(config));
+    Gc gc(store, kGc);
+    gc.setBlobDeleteTestHooks({.wave_stopped_hook = [&]
     {
         std::lock_guard lock(mutex);
         wave_stopped = true;
         changed.notify_all();
-    };
-    auto store = Pool::open(backend, std::move(config));
-    Gc gc(store, kGc);
+    }});
     untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     driveUntilAllGraduated(*backend, gc, store, kFaultedBlob);
@@ -4697,8 +5237,12 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
         const String key = removals.front().key;
         arrived_keys.push_back(key);
         changed.notify_all();
-        if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived_keys.size() >= 2; }))
-            ADD_FAILURE() << "the second request was never sent";
+        if (arrival_timed_out || !changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived_keys.size() >= 2; }))
+        {
+            /// A late second request must not inject the expected LOGICAL_ERROR after the first one timed out.
+            arrival_timed_out = true;
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "timed out waiting for the second one-key request");
+        }
         const String & other = arrived_keys[0] == key ? arrived_keys[1] : arrived_keys[0];
         if ((key > other) == logical_error_on_greater_key)
             throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "injected internal failure of a one-key request");
@@ -4736,12 +5280,23 @@ TEST(CASGCRedeleteConcurrency, RefusedRetryAfterTheStopDoesNotHideTheLogicalErro
         EXPECT_EQ(requests, 2u) << "no request is sent after the stop";
     }
 }
-#else
+#endif
+
 TEST(CASGCRedeleteConcurrencyDeathTest, LogicalErrorOfAOneKeyRequestAborts)
 {
-    CAS_EXPECT_DEATH({ (void)runWaveStoppedByLogicalError(true); }, "");
+    /// GC starts workers in the child. Re-exec so it cannot inherit a thread pool without its threads.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH(
+        {
+            Poco::AutoPtr<Poco::ConsoleChannel> channel(new Poco::ConsoleChannel(std::cerr));
+            auto & logger = Poco::Logger::root();
+            logger.setChannel(channel);
+            logger.setLevel(Poco::Message::PRIO_FATAL);
+            DB::abort_on_logical_error.store(true, std::memory_order_relaxed);
+            (void)runWaveStoppedByLogicalError(true);
+        },
+        "injected internal failure of a one-key request");
 }
-#endif
 
 #if USE_AWS_S3
 namespace
@@ -4751,6 +5306,219 @@ std::exception_ptr slowDown()
 {
     return std::make_exception_ptr(DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "Please reduce your request rate."));
 }
+
+using WorkerPoint = BlobDeleteWorkerPoint;
+
+class ChunkCompletionFaultTest : public ::testing::TestWithParam<WorkerPoint> {};
+
+TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
+{
+    constexpr size_t workers = kBlobTrialMinWorkers;
+    /// At one key per regular request, 64 rows admit two concurrent four-key trials.
+    constexpr size_t blob_count = 64;
+    ChunkSizeFixture fixture(workers);
+    auto & gc = *fixture.gc;
+    auto & backend = *fixture.backend;
+    auto & store = *fixture.store;
+    ASSERT_NO_FATAL_FAILURE(publishThenDrop(backend, fixture.store, gc, blob_count));
+    size_t pending = 0;
+    for (size_t i = 0; i < 8 && pending != blob_count; ++i)
+    {
+        ASSERT_EQ(runRegularRoundReclaiming(gc).bodies_deleted, 0u);
+        store.renewWatermarkOnce();
+        pending = previewPendingDeletes(gc).size();
+    }
+    ASSERT_EQ(pending, blob_count);
+    gc.setConditionalDeleteKeysPerChunkForTest(1);
+    ASSERT_TRUE(backend.takeRequests().empty());
+    OperationForTest op(backend);
+    const auto read_state = [&] { return decodeGcState((*op).read(store.layout().gcStateKey(), Retry::once()).value().bytes); };
+    const auto before = read_state();
+    auto metrics = std::make_shared<PendingDeletesRows>();
+    gc.setPhaseSink(recordPendingDeletes(metrics));
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread::id faulted_worker;
+    std::thread::id held_worker;
+    std::array<std::thread::id, workers> waiting_workers{};
+    std::thread::id last_waiter;
+    size_t waiters_entered = 0;
+    size_t waiters_exited = 0;
+    size_t trials_taken = 0;
+    size_t faulted_ends = 0;
+    size_t held_ends = 0;
+    size_t fault_hits = 0;
+    bool held_reply_ready = false;
+    std::optional<BlobDeleteQueueSnapshot> queue_before_fault;
+    std::optional<BlobDeleteQueueSnapshot> queue_after_fault;
+    std::optional<BlobDeleteQueueSnapshot> queue_at_held_exit;
+    std::vector<String> faulted_keys;
+    const auto fault_point = GetParam();
+
+    std::atomic<size_t> hook_calls{0};
+    BlobDeleteTestHooks hooks;
+    hooks.blob_chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+    {
+        ++hook_calls;
+        if (chunk.kind != AdaptiveDeleteChunkSize::Kind::TrialLarger)
+            return;
+        std::lock_guard lock(mutex);
+        const auto worker = std::this_thread::get_id();
+        if (!ended)
+        {
+            if (trials_taken++ == 0)
+                faulted_worker = worker;
+            else
+                held_worker = worker;
+        }
+        else if (worker == faulted_worker)
+            ++faulted_ends;
+        else if (worker == held_worker)
+            ++held_ends;
+    };
+    hooks.worker_hook = [&](WorkerPoint point, std::optional<BlobDeleteQueueSnapshot> queue_snapshot)
+    {
+        ++hook_calls;
+        std::lock_guard lock(mutex);
+        const auto worker = std::this_thread::get_id();
+        if (point == fault_point && worker == faulted_worker)
+        {
+            ++fault_hits;
+            throw DB::Exception(DB::ErrorCodes::LIMIT_EXCEEDED, "injected trial completion failure");
+        }
+        const auto waiter = std::ranges::find(waiting_workers, worker);
+        if (point == WorkerPoint::WaitForWork)
+        {
+            if (waiter == waiting_workers.end() && waiters_entered < waiting_workers.size())
+            {
+                waiting_workers[waiters_entered++] = worker;
+                if (waiters_entered == workers - 2)
+                {
+                    last_waiter = worker;
+                    queue_before_fault = queue_snapshot;
+                }
+            }
+        }
+        else if (point == WorkerPoint::ExitWorker && worker == held_worker)
+            queue_at_held_exit = queue_snapshot;
+        else if (point == WorkerPoint::ExitWorker && waiter != waiting_workers.end())
+        {
+            *waiter = {};
+            ++waiters_exited;
+            if (worker == last_waiter)
+                queue_after_fault = queue_snapshot;
+        }
+        changed.notify_all();
+    };
+    gc.setBlobDeleteTestHooks(std::move(hooks));
+    backend.reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        std::unique_lock lock(mutex);
+        const auto worker = std::this_thread::get_id();
+        if (worker == faulted_worker)
+        {
+            /// The last worker to enter the queue wait starts waiting after every ordinary completion notification.
+            /// An earlier waiter could still be reacquiring the queue mutex after such a notification.
+            EXPECT_TRUE(changed.wait_for(lock, std::chrono::seconds(30),
+                [&] { return held_reply_ready && last_waiter != std::thread::id{}; }));
+            for (const auto & removal : removals)
+                faulted_keys.push_back(removal.key);
+            lock.unlock();
+            EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 2u);
+            std::vector<Backend::RawBatchRemoveResult> reply(removals.size(), std::unexpected(slowDown()));
+            reply.front() = backend.remove(removals.front().key, removals.front().expected_token, access);
+            EXPECT_EQ(reply.front().value(), Backend::RawRemoval::Removed);
+            return reply;
+        }
+        if (worker == held_worker)
+        {
+            held_reply_ready = true;
+            changed.notify_all();
+            EXPECT_TRUE(changed.wait_for(lock, std::chrono::seconds(30), [&] { return queue_after_fault.has_value(); }));
+            lock.unlock();
+            EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 1u);
+        }
+        else
+            lock.unlock();
+        return backend.InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    };
+
+    ScopedLogCapture capture("CasGc", "warning");
+    RoundReport progress;
+    expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "injected trial completion failure", [&]
+    {
+        gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+    });
+    backend.reply = {};
+    gc.setBlobDeleteTestHooks({});
+
+    EXPECT_EQ(trials_taken, 2u);
+    EXPECT_EQ(fault_hits, 1u);
+    EXPECT_EQ(waiters_entered, workers - 2);
+    EXPECT_EQ(waiters_exited, waiters_entered);
+    EXPECT_EQ(faulted_ends, 1u);
+    EXPECT_EQ(held_ends, 1u);
+    ASSERT_TRUE(queue_before_fault.has_value());
+    ASSERT_TRUE(queue_after_fault.has_value());
+    ASSERT_TRUE(queue_at_held_exit.has_value());
+    EXPECT_EQ(queue_before_fault->in_flight, 2u);
+    EXPECT_EQ(queue_after_fault->in_flight, 1u);
+    EXPECT_EQ(queue_at_held_exit->in_flight, 0u);
+    /// The last waiter must see no queued keys even if the worker failed just before requeuing the unanswered keys.
+    EXPECT_EQ(queue_before_fault->queued_keys, 0u);
+    EXPECT_EQ(queue_after_fault->queued_keys, 0u);
+    EXPECT_EQ(gc.blobDeleteTrialLargerSlotsForTest(), 0u);
+    ASSERT_GE(faulted_keys.size(), 2u);
+    const size_t recorded_in_faulted_chunk = fault_point == WorkerPoint::BeforeRetryInsert ? 1 : 0;
+    const size_t expected_pending = faulted_keys.size() - recorded_in_faulted_chunk;
+    EXPECT_EQ(capture.count(fmt::format("CAS gc: {} re-delete entries remained pending after a failure", expected_pending)), 1u)
+        << capture.captured();
+    const size_t expected_recorded_deletes = blob_count - expected_pending;
+    EXPECT_EQ(progress.deleted, expected_recorded_deletes);
+    EXPECT_EQ(progress.bodies_deleted, expected_recorded_deletes);
+    ASSERT_EQ(metrics->rows.size(), 1u);
+    /// The backend removed one key and returned `SlowDown` for the rest. Both faults occur before the worker
+    /// requeues those keys or adds the throttle responses to the wave statistics.
+    EXPECT_EQ(metrics->total("delete_blob_throttle_answers"), 0u);
+    EXPECT_EQ(metrics->total("delete_blob_keys_resent"), 0u);
+    std::map<String, size_t> sends;
+    for (const auto & request : backend.takeRequests())
+        for (const String & key : request)
+            ++sends[key];
+    for (const String & key : faulted_keys)
+        EXPECT_EQ(sends[key], 1u) << key;
+    EXPECT_FALSE(objectPresent(backend, faulted_keys.front()));
+    std::map<String, size_t> expected_recovery_sends;
+    for (size_t i = 1; i < faulted_keys.size(); ++i)
+    {
+        EXPECT_TRUE(objectPresent(backend, faulted_keys[i]));
+        expected_recovery_sends.emplace(faulted_keys[i], 1u);
+    }
+    const auto after = read_state();
+    EXPECT_EQ(after.round, before.round);
+    EXPECT_EQ(after.snap_generation, before.snap_generation);
+    EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+
+    const size_t calls_before_recovery = hook_calls.load();
+    store.renewWatermarkOnce();
+    EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, expected_recovery_sends.size());
+    EXPECT_EQ(hook_calls.load(), calls_before_recovery);
+    sends.clear();
+    for (const auto & request : backend.takeRequests())
+        for (const String & key : request)
+            ++sends[key];
+    EXPECT_EQ(sends, expected_recovery_sends);
+    EXPECT_TRUE(allBlobsAbsent(backend, store, blob_count));
+    EXPECT_EQ(read_state().round, before.round + 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(CASGCRedeleteConcurrency, ChunkCompletionFaultTest,
+    ::testing::Values(WorkerPoint::BeforeUnansweredReserve, WorkerPoint::BeforeRetryInsert),
+    [](const ::testing::TestParamInfo<WorkerPoint> & fault_case)
+    {
+        return fault_case.param == WorkerPoint::BeforeUnansweredReserve ? "BeforeUnansweredReserve" : "BeforeRetryInsert";
+    });
 
 }
 
