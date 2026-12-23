@@ -76,6 +76,9 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
     extern const int NETWORK_ERROR;
+    extern const int SOCKET_TIMEOUT;
+    extern const int CANNOT_WRITE_TO_SOCKET;
+    extern const int ALL_CONNECTION_TRIES_FAILED;
     extern const int ACCESS_DENIED;
 }
 
@@ -88,8 +91,10 @@ namespace FailPoints
     extern const char remote_query_executor_send_query_pause[];
     extern const char cluster_function_read_task_response_send_pause[];
     extern const char remote_query_executor_pause_after_replica_report[];
+    extern const char remote_query_executor_pause_before_replica_finish[];
     extern const char remote_query_executor_pause_after_retry_claim[];
     extern const char remote_query_executor_lose_connection_before_data[];
+    extern const char remote_query_executor_fail_retry_send[];
 }
 
 ThrottlerPtr getThrottler(const ContextPtr & context)
@@ -497,6 +502,12 @@ void RemoteQueryExecutor::sendQuery(ClientInfo::QueryKind query_kind, AsyncCallb
 void RemoteQueryExecutor::sendRetryQuery()
 {
     LockAndBlocker guard(was_cancelled_mutex);
+    /// Test-only transport failure while the claimed retry replica is being sent the query.
+    fiu_do_on(FailPoints::remote_query_executor_fail_retry_send, {
+        throw Exception(
+            ErrorCodes::NETWORK_ERROR,
+            "Fail point remote_query_executor_fail_retry_send is triggered");
+    });
     sendQueryUnlocked(ClientInfo::QueryKind::SECONDARY_QUERY, {}, false);
 }
 
@@ -1115,6 +1126,15 @@ void RemoteQueryExecutor::reportReplicaDone(bool lost)
     if (!extension || !extension->task_iterator || !extension->replica_info)
         return;
 
+    /// Test-only pause before a successful finish is reported, so a loss on another
+    /// replica can be processed first.
+    if (!lost)
+    {
+        fiu_do_on(FailPoints::remote_query_executor_pause_before_replica_finish, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_before_replica_finish);
+        });
+    }
+
     replica_finish_reported = true;
     unread_file_retry_active = false;
     /// Ownership is decided under the distributor lock. A later shared-flag check would let a
@@ -1212,7 +1232,57 @@ bool RemoteQueryExecutor::restartRetrySubquery()
         old_read_context.reset();
         old_connections.reset();
 
-        sendRetryQuery();
+        bool retry_send_failed = false;
+        try
+        {
+            sendRetryQuery();
+        }
+        catch (const Exception & e)
+        {
+            /// A dead retry replica must not fail the query while another finished replica
+            /// can still read the unread files. Errors that are not a transport failure stay fatal.
+            if (e.code() != ErrorCodes::NETWORK_ERROR
+                && e.code() != ErrorCodes::ATTEMPT_TO_READ_AFTER_EOF
+                && e.code() != ErrorCodes::SOCKET_TIMEOUT
+                && e.code() != ErrorCodes::CANNOT_WRITE_TO_SOCKET
+                && e.code() != ErrorCodes::ALL_CONNECTION_TRIES_FAILED)
+                throw;
+
+            LOG_INFO(log, "Failed to send the retry query to replica {}: {}", *retry_replica, e.message());
+            retry_send_failed = true;
+        }
+
+        if (retry_send_failed)
+        {
+            {
+                LockAndBlocker lock(was_cancelled_mutex);
+                if (connections)
+                {
+                    try
+                    {
+                        connections->disconnect();
+                    }
+                    catch (...)
+                    {
+                        tryLogCurrentException(log);
+                    }
+                }
+                established = false;
+                sent_query = false;
+                finished = true;
+                if (was_cancelled)
+                    return false;
+            }
+
+            /// The remote may have started and taken a file before the send failed.
+            /// Return those files before this replica is abandoned.
+            extension->task_iterator->rescheduleTasksFromReplica(*retry_replica);
+            extension->task_iterator->abandonRetryReplica(*retry_replica);
+            /// `abandonRetryReplica` throws if unread files remain and no replica can take them.
+            if (!extension->task_iterator->retryRequested())
+                return false;
+            continue;
+        }
 
         bool retry_sent = false;
         {

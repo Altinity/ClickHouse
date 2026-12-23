@@ -85,6 +85,8 @@ private:
     std::unordered_set<size_t> running_replicas;
     std::unordered_set<size_t> finished_replicas;
     std::unordered_set<size_t> retry_exhausted_replicas;
+    /// Replicas claimed for an unread-file retry. A zero task count exhausts only these replicas.
+    std::unordered_set<size_t> retry_attempt_replicas;
     std::unordered_map<size_t, size_t> tasks_taken_since_claim;
     bool retry_requested = false;
     /// Only one reader may start the retry for a given `retry_requested` decision.

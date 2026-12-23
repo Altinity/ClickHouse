@@ -2280,6 +2280,81 @@ def _disable_failpoint(node, failpoint):
     node.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
 
 
+def _wait_until(predicate, timeout_sec, message):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(0.2)
+    raise AssertionError(message)
+
+
+HOLD_AFTER_READ_TASK = "object_storage_cluster_pause_after_read_task"
+
+
+def _secondary_queries_finished(nodes):
+    return all(
+        int(
+            node.query(
+                "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+            )
+        )
+        == 0
+        for node in nodes
+    )
+
+
+def _wait_secondary_queries_finished(nodes, message):
+    _wait_until(lambda: _secondary_queries_finished(nodes), 60, message)
+
+
+def _restore_if_stopped(node):
+    if node.get_process_pid("clickhouse") is None:
+        _restore_swarm_node(node)
+
+
+def _release_paused_worker(worker, failpoint):
+    if worker.get_process_pid("clickhouse") is None:
+        _restore_swarm_node(worker)
+    else:
+        _disable_failpoint(worker, failpoint)
+
+
+def _text_log_count(node, pattern):
+    node.query("SYSTEM FLUSH LOGS")
+    return int(
+        node.query(
+            "SELECT count() FROM system.text_log "
+            f"WHERE message LIKE '{pattern}'"
+        )
+    )
+
+
+def _slow_simple_select():
+    return f"""
+        SELECT value, name, sleep(1)
+        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
+        SETTINGS max_threads = 3, max_block_size = 1, lock_object_storage_task_distribution_ms = 0
+    """
+
+
+def _kill_worker_after_it_holds_a_file(
+    worker, query_thread, finished_nodes, wait_message, before_kill=None
+):
+    """Wait until `worker` holds a file and `finished_nodes` have finished, then kill it."""
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {HOLD_AFTER_READ_TASK} PAUSE", timeout=60)
+        _wait_secondary_queries_finished(finished_nodes, wait_message)
+        if before_kill is not None:
+            before_kill()
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+    finally:
+        _release_paused_worker(worker, HOLD_AFTER_READ_TASK)
+        query_thread.join(timeout=30)
+
+
 def _pause_then_kill_worker(initiator, worker, failpoint, sql, settings=None):
     """Park the initiator at `failpoint`, kill `worker`, then let the query finish."""
     result = {}
@@ -2300,8 +2375,7 @@ def _pause_then_kill_worker(initiator, worker, failpoint, sql, settings=None):
         return result
     finally:
         _disable_failpoint(initiator, failpoint)
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
+        _restore_if_stopped(worker)
         query_thread.join(timeout=30)
 
 
@@ -2374,15 +2448,6 @@ def test_graceful_shutdown_kill_while_sending_read_task_response(started_cluster
     )
     assert "error" not in result, result.get("error")
     assert result["value"] == expected
-
-
-def _wait_until(predicate, timeout_sec, message):
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        if predicate():
-            return
-        time.sleep(0.2)
-    raise AssertionError(message)
 
 
 def _worker_query_running(worker):
@@ -2477,8 +2542,7 @@ def test_graceful_shutdown_kill_after_data_fails_query(started_cluster):
         assert not query_thread.is_alive()
         assert "error" in result, result
     finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
+        _restore_if_stopped(worker)
         other.query("SYSTEM START SWARM MODE")
         query_thread.join(timeout=30)
 
@@ -2510,8 +2574,7 @@ def test_graceful_shutdown_kill_before_first_result_row(started_cluster):
             return
         assert len(_streamed_result_rows(result)) == expected, result
     finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
+        _restore_if_stopped(worker)
         other.query("SYSTEM START SWARM MODE")
         query_thread.join(timeout=30)
 
@@ -2527,36 +2590,24 @@ def test_graceful_shutdown_kill_resends_unread_files_to_finished_node(started_cl
     worker = started_cluster.instances["s0_0_1"]
     other = started_cluster.instances["s0_1_0"]
     expected = int(_graceful_expected_count(initiator))
-    failpoint = "object_storage_cluster_pause_after_read_task"
     result = {}
-    worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    worker.query(f"SYSTEM ENABLE FAILPOINT {HOLD_AFTER_READ_TASK}")
     # The paused worker still looks active, so the other worker must not wait for its files.
     query = _slow_remote_select() + " , lock_object_storage_task_distribution_ms = 0"
     query_thread = _start_http_stream(initiator, query, result)
-    try:
-        worker.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
-            "the other worker never finished its secondary query",
-        )
+
+    def assert_result_still_incomplete():
         assert len(_streamed_result_rows(result)) < expected, result
-        worker.stop_clickhouse(kill=True)
-        query_thread.join(timeout=90)
-        assert not query_thread.is_alive()
-        assert "error" not in result, result
-        assert len(_streamed_result_rows(result)) == expected, result
-    finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
-        query_thread.join(timeout=30)
+
+    _kill_worker_after_it_holds_a_file(
+        worker,
+        query_thread,
+        [other],
+        "the other worker never finished its secondary query",
+        before_kill=assert_result_still_incomplete,
+    )
+    assert "error" not in result, result
+    assert len(_streamed_result_rows(result)) == expected, result
 
 
 def _paused_replica_report_readers(initiator):
@@ -2581,7 +2632,7 @@ def test_graceful_shutdown_concurrent_replica_reports_retry_once(started_cluster
     worker = started_cluster.instances["s0_0_1"]
     other = started_cluster.instances["s0_1_0"]
     expected = int(_graceful_expected_count(initiator))
-    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    worker_failpoint = HOLD_AFTER_READ_TASK
     report_failpoint = "remote_query_executor_pause_after_replica_report"
     result = {}
     worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
@@ -2595,15 +2646,8 @@ def test_graceful_shutdown_concurrent_replica_reports_retry_once(started_cluster
     query_thread = _start_http_stream(initiator, query, result)
     try:
         worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
-            "the other worker never finished its secondary query",
+        _wait_secondary_queries_finished(
+            [other], "the other worker never finished its secondary query"
         )
         initiator.query(f"SYSTEM WAIT FAILPOINT {report_failpoint} PAUSE", timeout=60)
         assert len(_streamed_result_rows(result)) < expected, result
@@ -2622,10 +2666,7 @@ def test_graceful_shutdown_concurrent_replica_reports_retry_once(started_cluster
         assert len(_streamed_result_rows(result)) == expected, result
     finally:
         initiator.query(f"SYSTEM DISABLE FAILPOINT {report_failpoint}")
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        _release_paused_worker(worker, worker_failpoint)
         query_thread.join(timeout=30)
 
 
@@ -2643,34 +2684,18 @@ def test_graceful_shutdown_retry_unavailable_candidate_uses_live_replica(started
     other = started_cluster.instances["s0_1_0"]
     replica_nodes = [initiator, worker, other]
     expected = int(_graceful_expected_count(initiator))
-    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    worker_failpoint = HOLD_AFTER_READ_TASK
     claim_failpoint = "remote_query_executor_pause_after_retry_claim"
     result = {}
     killed = []
     worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
     initiator.query(f"SYSTEM ENABLE FAILPOINT {claim_failpoint}")
-    query = f"""
-        SELECT value, name, sleep(1)
-        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
-        SETTINGS max_threads = 3, max_block_size = 1, lock_object_storage_task_distribution_ms = 0
-    """
+    query = _slow_simple_select()
     query_thread = _start_http_stream(initiator, query, result)
     try:
         worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0
-            and int(
-                initiator.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
+        _wait_secondary_queries_finished(
+            [other, initiator],
             "finished replicas never ended their secondary queries",
         )
         worker.stop_clickhouse(kill=True)
@@ -2699,13 +2724,10 @@ def test_graceful_shutdown_retry_unavailable_candidate_uses_live_replica(started
         assert len(_streamed_result_rows(result)) == expected, result
     finally:
         initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        _release_paused_worker(worker, worker_failpoint)
         for node in killed:
-            if node is not worker and node.get_process_pid("clickhouse") is None:
-                _restore_swarm_node(node)
+            if node is not worker:
+                _restore_if_stopped(node)
         query_thread.join(timeout=30)
 
 
@@ -2721,34 +2743,18 @@ def test_graceful_shutdown_retry_loss_before_data_does_not_replay_finished_files
     worker = started_cluster.instances["s0_0_1"]
     other = started_cluster.instances["s0_1_0"]
     expected = int(_graceful_expected_count(initiator))
-    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    worker_failpoint = HOLD_AFTER_READ_TASK
     claim_failpoint = "remote_query_executor_pause_after_retry_claim"
     drop_failpoint = "remote_query_executor_lose_connection_before_data"
     result = {}
     worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
     initiator.query(f"SYSTEM ENABLE FAILPOINT {claim_failpoint}")
-    query = f"""
-        SELECT value, name, sleep(1)
-        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
-        SETTINGS max_threads = 3, max_block_size = 1, lock_object_storage_task_distribution_ms = 0
-    """
+    query = _slow_simple_select()
     query_thread = _start_http_stream(initiator, query, result)
     try:
         worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0
-            and int(
-                initiator.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
+        _wait_secondary_queries_finished(
+            [other, initiator],
             "finished replicas never ended their secondary queries",
         )
         worker.stop_clickhouse(kill=True)
@@ -2759,12 +2765,8 @@ def test_graceful_shutdown_retry_loss_before_data_does_not_replay_finished_files
         assert not query_thread.is_alive()
         assert "error" not in result, result
         rows = _streamed_result_rows(result)
-        initiator.query("SYSTEM FLUSH LOGS")
-        dropped = int(
-            initiator.query(
-                "SELECT count() FROM system.text_log "
-                "WHERE message LIKE '%Dropping retry connection before data%'"
-            )
+        dropped = _text_log_count(
+            initiator, "%Dropping retry connection before data%"
         )
         assert dropped > 0, "retry connection was not dropped before data"
         assert len(rows) == expected, result
@@ -2772,10 +2774,7 @@ def test_graceful_shutdown_retry_loss_before_data_does_not_replay_finished_files
     finally:
         initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
         initiator.query(f"SYSTEM DISABLE FAILPOINT {drop_failpoint}")
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        _release_paused_worker(worker, worker_failpoint)
         query_thread.join(timeout=30)
 
 
@@ -2794,8 +2793,7 @@ def test_graceful_shutdown_query_after_middle_node_is_gone(started_cluster):
         result = initiator.query(_graceful_count_sql("cluster_simple"), timeout=60)
         assert result == expected
     finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
+        _restore_if_stopped(worker)
 
 
 def test_graceful_shutdown_two_level_group_by_matches_local_read(started_cluster):
@@ -2877,7 +2875,7 @@ def test_graceful_shutdown_retry_two_level_group_by_keeps_bucket_stream(started_
     initiator = started_cluster.instances["s0_0_0"]
     worker = started_cluster.instances["s0_0_1"]
     other = started_cluster.instances["s0_1_0"]
-    failpoint = "object_storage_cluster_pause_after_read_task"
+    failpoint = HOLD_AFTER_READ_TASK
     group_by = f"""
         SELECT name, value % 4 AS bucket, count()
         FROM {{source}}
@@ -2903,29 +2901,14 @@ def test_graceful_shutdown_retry_two_level_group_by_keeps_bucket_stream(started_
     result = {}
     worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
     query_thread = _start_query_thread(initiator, query, result)
-    try:
-        worker.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
-            "the other worker never finished its secondary query",
-        )
-        worker.stop_clickhouse(kill=True)
-        query_thread.join(timeout=90)
-        assert not query_thread.is_alive()
-        assert "error" not in result, result
-        assert result.get("value") == expected, result
-    finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
-        query_thread.join(timeout=30)
+    _kill_worker_after_it_holds_a_file(
+        worker,
+        query_thread,
+        [other],
+        "the other worker never finished its secondary query",
+    )
+    assert "error" not in result, result
+    assert result.get("value") == expected, result
 
 
 def test_graceful_shutdown_cancel_during_retry_start(started_cluster):
@@ -2939,17 +2922,13 @@ def test_graceful_shutdown_cancel_during_retry_start(started_cluster):
     initiator = started_cluster.instances["s0_0_0"]
     worker = started_cluster.instances["s0_0_1"]
     other = started_cluster.instances["s0_1_0"]
-    worker_failpoint = "object_storage_cluster_pause_after_read_task"
+    worker_failpoint = HOLD_AFTER_READ_TASK
     claim_failpoint = "remote_query_executor_pause_after_retry_claim"
     query_id = uuid.uuid4().hex
     result = {}
     worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
     initiator.query(f"SYSTEM ENABLE FAILPOINT {claim_failpoint}")
-    query = f"""
-        SELECT value, name, sleep(1)
-        FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
-        SETTINGS max_threads = 3, max_block_size = 1, lock_object_storage_task_distribution_ms = 0
-    """
+    query = _slow_simple_select()
 
     def run_query():
         url = f"http://{initiator.ip_address}:8123/?query_id={query_id}"
@@ -2966,20 +2945,8 @@ def test_graceful_shutdown_cancel_during_retry_start(started_cluster):
     query_thread.start()
     try:
         worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0
-            and int(
-                initiator.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
+        _wait_secondary_queries_finished(
+            [other, initiator],
             "finished replicas never ended their secondary queries",
         )
         worker.stop_clickhouse(kill=True)
@@ -2999,10 +2966,7 @@ def test_graceful_shutdown_cancel_during_retry_start(started_cluster):
         )
     finally:
         initiator.query(f"SYSTEM DISABLE FAILPOINT {claim_failpoint}")
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {worker_failpoint}")
+        _release_paused_worker(worker, worker_failpoint)
         query_thread.join(timeout=30)
 
 
@@ -3031,8 +2995,7 @@ def test_graceful_shutdown_stop_without_drain_then_kill(started_cluster):
         assert not query_thread.is_alive()
         assert "error" in result, result
     finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
+        _restore_if_stopped(worker)
         other.query("SYSTEM START SWARM MODE")
         query_thread.join(timeout=30)
 
@@ -3078,7 +3041,7 @@ def test_graceful_shutdown_accumulating_group_by_skips_bucket_holder(started_clu
     initiator = started_cluster.instances["s0_0_0"]
     worker = started_cluster.instances["s0_0_1"]
     other = started_cluster.instances["s0_1_0"]
-    failpoint = "object_storage_cluster_pause_after_read_task"
+    failpoint = HOLD_AFTER_READ_TASK
     group_by = """
         SELECT name, count()
         FROM {source}
@@ -3111,27 +3074,130 @@ def test_graceful_shutdown_accumulating_group_by_skips_bucket_holder(started_clu
     result = {}
     worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
     query_thread = _start_query_thread(initiator, query, result)
+    _kill_worker_after_it_holds_a_file(
+        worker,
+        query_thread,
+        [other],
+        "the other worker never finished its secondary query",
+    )
+    assert "error" not in result, result
+    assert result.get("value") == expected, result
+
+
+def test_graceful_shutdown_retry_send_failure_uses_next_replica(started_cluster):
+    """A retry whose query send fails must be abandoned so another finished replica can read.
+
+    `cluster_simple` has three replicas. `s0_0_1` pauses after it has taken a file.
+    The other replicas finish. Killing `s0_0_1` claims a retry replica. The first retry
+    send then fails with a transport error. The initiator must abandon that replica and
+    read the unread files on the remaining finished replica.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    expected = initiator.query(f"SELECT count() FROM s3({GRACEFUL_S3_ARGS})")
+    worker_failpoint = HOLD_AFTER_READ_TASK
+    send_failpoint = "remote_query_executor_fail_retry_send"
+    query = f"""
+        SELECT count() FROM s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})
+        SETTINGS max_threads = 3, lock_object_storage_task_distribution_ms = 0
+    """
+    result = {}
+    worker.query(f"SYSTEM ENABLE FAILPOINT {worker_failpoint}")
+    initiator.query(f"SYSTEM ENABLE FAILPOINT {send_failpoint}")
+    query_thread = _start_query_thread(initiator, query, result)
     try:
-        worker.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
-        _wait_until(
-            lambda: int(
-                other.query(
-                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
-                )
-            )
-            == 0,
-            60,
-            "the other worker never finished its secondary query",
+        worker.query(f"SYSTEM WAIT FAILPOINT {worker_failpoint} PAUSE", timeout=60)
+        _wait_secondary_queries_finished(
+            [other, initiator],
+            "finished replicas never ended their secondary queries",
         )
         worker.stop_clickhouse(kill=True)
         query_thread.join(timeout=90)
         assert not query_thread.is_alive()
         assert "error" not in result, result
         assert result.get("value") == expected, result
+        failed_sends = _text_log_count(
+            initiator, "%Failed to send the retry query to replica%"
+        )
+        assert failed_sends > 0, "retry send failure was not handled"
+        started_retries = _text_log_count(
+            initiator, "%Started a new secondary query on replica%"
+        )
+        assert started_retries > 0, "no replica started the retry after the failed send"
     finally:
-        if worker.get_process_pid("clickhouse") is None:
-            _restore_swarm_node(worker)
-        else:
-            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {send_failpoint}")
+        _release_paused_worker(worker, worker_failpoint)
         query_thread.join(timeout=30)
 
+
+def test_graceful_shutdown_zero_file_replica_finishes_after_loss(started_cluster):
+    """A replica that received no file must still retry unread files after a later loss.
+
+    `cluster_remote` has two workers and the query reads one file. One worker pauses
+    after it takes that file. The other worker receives no task and reaches
+    `EndOfStream`. The initiator pauses before reporting that finish. Killing the
+    worker that holds the file reschedules it. Only then is the idle replica reported
+    finished. That replica took no file on the original pass, so it must still be
+    claimed for the retry and the query must return the file.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    workers = [worker, other]
+    hold_failpoint = HOLD_AFTER_READ_TASK
+    finish_failpoint = "remote_query_executor_pause_before_replica_finish"
+    file_args = (
+        "'http://minio1:9001/root/data/graceful/part0.csv', "
+        f"'minio', '{minio_secret_key}', 'CSV', 'value UInt32, name String'"
+    )
+    expected = initiator.query(f"SELECT count() FROM s3({file_args})")
+    query = f"""
+        SELECT count() FROM s3Cluster('cluster_remote', {file_args})
+        SETTINGS max_threads = 2, lock_object_storage_task_distribution_ms = 0
+    """
+    result = {}
+    for node in workers:
+        node.query(f"SYSTEM ENABLE FAILPOINT {hold_failpoint}")
+    initiator.query(f"SYSTEM ENABLE FAILPOINT {finish_failpoint}")
+    query_thread = _start_query_thread(initiator, query, result)
+    try:
+        initiator.query(f"SYSTEM WAIT FAILPOINT {finish_failpoint} PAUSE", timeout=60)
+        holders = [
+            node
+            for node in workers
+            if node.get_process_pid("clickhouse") is not None
+            and not _secondary_queries_finished([node])
+        ]
+        assert len(holders) == 1, holders
+        killed = holders[0]
+        survivor = other if killed is worker else worker
+        rescheduled_before = _text_log_count(
+            initiator, "%tasks are returned to queue%"
+        )
+        killed.stop_clickhouse(kill=True)
+
+        def lost_replica_rescheduled():
+            return (
+                _text_log_count(initiator, "%tasks are returned to queue%")
+                > rescheduled_before
+            )
+
+        _wait_until(
+            lost_replica_rescheduled,
+            60,
+            "initiator never rescheduled the lost replica",
+        )
+        # The retry runs on the surviving worker. Leaving the hold failpoint enabled
+        # would pause that worker again after it takes the rescheduled file.
+        survivor.query(f"SYSTEM DISABLE FAILPOINT {hold_failpoint}")
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {finish_failpoint}")
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        assert result.get("value") == expected, result
+    finally:
+        initiator.query(f"SYSTEM DISABLE FAILPOINT {finish_failpoint}")
+        for node in workers:
+            _release_paused_worker(node, hold_failpoint)
+        query_thread.join(timeout=30)

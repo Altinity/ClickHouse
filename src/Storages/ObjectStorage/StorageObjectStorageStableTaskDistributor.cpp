@@ -354,6 +354,7 @@ void StorageObjectStorageStableTaskDistributor::setExpectedReplicas(size_t repli
     running_replicas.clear();
     finished_replicas.clear();
     retry_exhausted_replicas.clear();
+    retry_attempt_replicas.clear();
     tasks_taken_since_claim.clear();
     retry_requested = false;
     retry_taken = false;
@@ -403,6 +404,7 @@ std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryRepli
 
         finished_replicas.erase(replica);
         running_replicas.insert(replica);
+        retry_attempt_replicas.insert(replica);
         tasks_taken_since_claim[replica] = 0;
         /// The previous subquery already returned these files. A later loss of the retry
         /// subquery must reschedule only the files that subquery takes.
@@ -424,6 +426,7 @@ void StorageObjectStorageStableTaskDistributor::abandonRetryReplica(size_t numbe
     std::lock_guard lock(mutex);
     running_replicas.erase(number_of_current_replica);
     finished_replicas.insert(number_of_current_replica);
+    retry_attempt_replicas.erase(number_of_current_replica);
     retry_exhausted_replicas.insert(number_of_current_replica);
     decideRetryLocked();
 }
@@ -432,6 +435,7 @@ void StorageObjectStorageStableTaskDistributor::replicaDoneLocked(size_t number_
 {
     running_replicas.erase(number_of_current_replica);
     finished_replicas.erase(number_of_current_replica);
+    const bool retry_attempt = retry_attempt_replicas.erase(number_of_current_replica) > 0;
     if (lost)
         retry_exhausted_replicas.insert(number_of_current_replica);
     else
@@ -444,10 +448,12 @@ void StorageObjectStorageStableTaskDistributor::replicaDoneLocked(size_t number_
             files->second.clear();
     }
 
-    if (!lost && running_replicas.empty())
+    if (!lost && retry_attempt && running_replicas.empty())
     {
         queueRemainingIteratorFilesLocked();
-        /// A replica that took no file cannot make progress on the unread files.
+        /// A retry that took no file cannot make progress on the unread files.
+        /// An original subquery that received no file is still a retry candidate:
+        /// the unread files may have appeared only after another replica was lost.
         if (tasks_taken_since_claim[number_of_current_replica] == 0 && !unprocessed_files.empty())
             retry_exhausted_replicas.insert(number_of_current_replica);
     }
