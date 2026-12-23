@@ -24,6 +24,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
 #include <Common/logger_useful.h>
@@ -6533,6 +6534,7 @@ void Gc::throwIfStateMoved(CasOperation & op, const std::optional<Etag> & state_
         /// Without an answer nothing shows a newer leader, so the caller's own error stands.
         try
         {
+            LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
             tryLogCurrentException(logger, "CAS GC: could not read gc/state to tell a newer leader from corruption", LogsLevel::warning);
         }
         catch (...)   // NOLINT(bugprone-empty-catch)

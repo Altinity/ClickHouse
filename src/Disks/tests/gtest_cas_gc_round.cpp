@@ -304,10 +304,9 @@ TEST(CASGCLease, ManualObservationNeverArmsTheLoopsStealDecision)
     /// Manual observation "at t": allow_steal=false. Would normally be obs #1, but must NOT record it.
     EXPECT_FALSE(gc2.runRegularRound({}, /*allow_steal=*/false).acquired_lease);
 
-    /// Loop-path call "immediately after" (allow_steal=true, the default): with the fix, gc2's
-    /// last_seen_* is UNTOUCHED by the manual call above, so this is still effectively obs #1 (first
-    /// sight) => must NOT steal. Pre-fix (manual observations armed the state), this would see the same
-    /// frozen tuple as "twice observed" and steal gc1's still-live lease.
+    /// Loop-path call "immediately after" (allow_steal=true, the default): the manual call above does not
+    /// change last_seen_* of gc2, so this is obs #1 (first sight) => must NOT steal. If a manual call recorded
+    /// its observation, this one would see the same tuple twice and steal the live lease of gc1.
     EXPECT_FALSE(gc2.runRegularRound().acquired_lease);
     EXPECT_EQ(readState(*b, *s).lease.owner, kGcA);               /// gc1 keeps the lease
 

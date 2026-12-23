@@ -827,8 +827,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
             throw Exception(ErrorCodes::ABORTED,
                 "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
-        /// Moved into the slot, not copied: the ref is durable, and a throw before the slot is written would hide
-        /// it from the rollback.
+        /// `created` is false here: the ref existed before this commit, so the rollback never drops it.
         out_slot = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
         /// Test-only: models a concurrent writer racing in right after this transaction's own
         /// confirm (e.g. repointing `ref` again). A no-op in production.
@@ -964,7 +963,8 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         /// dropped. `dropRefIfMatches` additionally guards against a concurrent repoint of the SAME ref
         /// since this call's own publish: it removes the ref only if it still names the exact
         /// `manifest_ref` this commit bound, leaving a newer binding untouched.
-        /// Owed to the failed commit: neither a memory limit nor a stopped owner may leave a ref of that commit live.
+        /// Owed to the failed commit: neither a memory limit of this thread nor a stopped owner may leave a ref of that
+        /// commit live.
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         const auto owed = Cas::OwnerScope::owed();
         for (auto & oc : part_outcomes)
