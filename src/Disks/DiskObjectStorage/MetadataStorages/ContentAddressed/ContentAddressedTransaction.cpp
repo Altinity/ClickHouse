@@ -690,7 +690,7 @@ std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const
     const auto header_len = pool->poolMeta().blob_header_len;
     String header(header_len, '\0');
     staged->readStrict(header.data(), header.size());
-    const auto decoded = Cas::decodeEnvelopeHeader(header, header_len + size, Cas::ObjectKind::Blob);
+    const auto decoded = Cas::decodeEnvelopeHeader(header, Cas::ObjectKind::Blob);
 
     if (decoded.header_len != header_len)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected envelope length {} in staging object {}", decoded.header_len, staged_payload->staging_path);

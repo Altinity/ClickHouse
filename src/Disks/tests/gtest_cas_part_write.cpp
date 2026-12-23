@@ -410,7 +410,7 @@ TEST(CASPartWriteTxn, PutBlobWritesEnvelopeWithFixedHeader)
     OperationForTest op(*b);
     auto raw = (*op).read(s->layout().blobKey(ref.ref), Retry::once());
     ASSERT_TRUE(raw.has_value());
-    auto h = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    auto h = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(h.header_len, s->poolMeta().blob_header_len);   /// 256
     /// `logical_size`/`logical_hash` were dropped 2026-07-11, and `domain_id` in codecs-v3 phase 7
     /// (the pool id no longer travels in the envelope) — identity is the content key and the payload
@@ -708,7 +708,7 @@ TEST(CASPartWriteTxn, PutBlobStreamsSourceOnceNoFullMaterialization)
     OperationForTest op(*b);
     auto raw = (*op).read(s->layout().blobKey(ref.ref), Retry::once());
     ASSERT_TRUE(raw.has_value());
-    auto h = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    auto h = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(raw->bytes.substr(h.header_len), payload);
 }
 
@@ -810,7 +810,7 @@ TEST(CASPartWriteTxn, PutBlobRepublishesVanishedBodyFromHeldSource)
 
     auto raw = (*op).read(blob_key, Retry::once());
     ASSERT_TRUE(raw.has_value());
-    auto h = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    auto h = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(h.header_len, s->poolMeta().blob_header_len);
     EXPECT_EQ(raw->bytes.substr(h.header_len), "payload-X");
 
@@ -958,7 +958,7 @@ TEST(CASPartWriteTxn, PutBlobCondemnedDedupNeverGetsTheDyingObject)
     EXPECT_FALSE(t0.matches(after->etag)) << "a fresh publication must have a fresh incarnation";
     const auto raw = probe_op.read(blob_key, Retry::standard());
     ASSERT_TRUE(raw.has_value());
-    const auto hdr = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    const auto hdr = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(raw->bytes.substr(hdr.header_len), "payload-Y");
 }
 
@@ -1010,7 +1010,7 @@ TEST(CASPartWriteTxn, PutBlobCondemnedDedupPresentNeverGetsTheDyingObject)
     EXPECT_NE(tokenText(hr->etag), tokenText(*t0)) << "condemned incarnation must be displaced by a fresh token";
     const auto raw = (*raw_op).read(blob_key, Retry::once());
     ASSERT_TRUE(raw.has_value());
-    const auto hdr = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    const auto hdr = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(raw->bytes.substr(hdr.header_len), "payload-Z");
 }
 
@@ -1697,7 +1697,7 @@ TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
                                << " despite being pinned by the live build B's precommit (B167 livelock would do this)";
         const auto raw = (*op).read(blob_key, Retry::once());
         ASSERT_TRUE(raw.has_value());
-        const auto hdr = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+        const auto hdr = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
         EXPECT_EQ(raw->bytes.substr(hdr.header_len), content)
             << "H's content was lost/corrupted at round " << round_no;
     };
@@ -2860,9 +2860,8 @@ TEST(CASPartWrite, EveryPhysicalPublicationMintsAFreshIncarnationTag)
     EXPECT_NE(b->published_envelopes[0], b->published_envelopes[1])
         << "the second physical publication re-sent the first one's envelope";
 
-    const uint64_t object_size = s->poolMeta().blob_header_len + payload.size();
-    const auto first = decodeEnvelopeHeader(b->published_envelopes[0], object_size, ObjectKind::Blob);
-    const auto second = decodeEnvelopeHeader(b->published_envelopes[1], object_size, ObjectKind::Blob);
+    const auto first = decodeEnvelopeHeader(b->published_envelopes[0], ObjectKind::Blob);
+    const auto second = decodeEnvelopeHeader(b->published_envelopes[1], ObjectKind::Blob);
     EXPECT_TRUE(first.incarnation_tag != second.incarnation_tag)
         << "a repeated incarnation_tag is a repeated incarnation: GC's condemn would name the live body";
 }

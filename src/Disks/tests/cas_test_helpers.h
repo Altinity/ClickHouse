@@ -1260,7 +1260,7 @@ inline DB::Cas::Etag displaceObjectToken(
         throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "displaceObjectToken: object {} absent", key);
 
     DB::Cas::EnvelopeHeader header =
-        DB::Cas::decodeEnvelopeHeader(got->bytes, got->bytes.size(), kind);
+        DB::Cas::decodeEnvelopeHeader(got->bytes, kind);
     /// A fresh, distinct incarnation_tag forces a distinct body so the displaced incarnation differs.
     header.incarnation_tag = header.incarnation_tag + DB::UInt128(1);
     /// Re-encode at the SAME header length the object was decoded with (the v3 pad target).

@@ -276,7 +276,7 @@ DB::Cas::BlobSource reReadableStagedSource(
         String encoded_header(header_len, '\0');
         staged->readStrict(encoded_header.data(), encoded_header.size());
         const DB::Cas::EnvelopeHeader decoded
-            = DB::Cas::decodeEnvelopeHeader(encoded_header, encoded_header.size(), DB::Cas::ObjectKind::Blob);
+            = DB::Cas::decodeEnvelopeHeader(encoded_header, DB::Cas::ObjectKind::Blob);
         if (decoded.header_len != header_len)
             throw DB::Exception(
                 DB::ErrorCodes::CORRUPTED_DATA,

@@ -52,7 +52,7 @@ BlobSource reReadableStagedSource(
     BlobSource source;
     source.size = payload_size;
     source.server_side_copy_from = staging_key;
-    source.open = [backend, staging_key, header_len, payload_size]() -> std::unique_ptr<DB::ReadBuffer>
+    source.open = [backend, staging_key, header_len]() -> std::unique_ptr<DB::ReadBuffer>
     {
         DB::Cas::tests::OperationForTest op(backend);
         std::unique_ptr<DB::ReadBuffer> staged = (*op).stream(staging_key, Retry::once());
@@ -60,7 +60,7 @@ BlobSource reReadableStagedSource(
             throw DB::Exception(DB::ErrorCodes::FILE_DOESNT_EXIST, "staging object {} is absent", staging_key);
         String encoded_header(header_len, '\0');
         staged->readStrict(encoded_header.data(), encoded_header.size());
-        (void)decodeEnvelopeHeader(encoded_header, header_len + payload_size, ObjectKind::Blob);
+        (void)decodeEnvelopeHeader(encoded_header, ObjectKind::Blob);
         return staged;
     };
     return source;

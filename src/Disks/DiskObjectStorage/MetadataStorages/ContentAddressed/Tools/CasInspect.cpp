@@ -632,7 +632,7 @@ String caInspectToJson(const Layout & layout, const String & key, std::string_vi
         return renderBlobMeta(decodeBlobMeta(bytes));
 
     if (key.starts_with(layout.blobsPrefix()))
-        return renderEnvelopeHeader(decodeEnvelopeHeader(bytes, bytes.size(), ObjectKind::Blob));
+        return renderEnvelopeHeader(decodeEnvelopeHeader(bytes, ObjectKind::Blob));
 
     throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS,
         "cas-inspect: unrecognized key layout '{}' (recognized: cas/ns/stream, cas/ns/state, cas/manifests, "
