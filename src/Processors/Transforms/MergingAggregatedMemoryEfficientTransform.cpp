@@ -235,6 +235,16 @@ IProcessor::Status GroupingAggregatedTransform::prepare(const UpdatedInputPorts 
         }
     }
 
+    auto apply_repeated_bucket_rewind = [this]()
+    {
+        if (!repeated_bucket_rewind)
+            return;
+        current_bucket = *repeated_bucket_rewind;
+        next_bucket_to_push = *repeated_bucket_rewind;
+        repeated_bucket_rewind.reset();
+    };
+    apply_repeated_bucket_rewind();
+
     auto need_input = [this](size_t input_num) { return last_bucket_number[input_num] <= current_bucket; };
 
     if (!wait_input_ports_numbers.empty())
@@ -254,6 +264,11 @@ IProcessor::Status GroupingAggregatedTransform::prepare(const UpdatedInputPorts 
 
             auto chunk = input->pull();
             addChunk(std::move(chunk), updated_input_port_number);
+            if (repeated_bucket_rewind)
+            {
+                apply_repeated_bucket_rewind();
+                return Status::Ready;
+            }
 
             if (!input->isFinished() && need_input(updated_input_port_number))
                 continue;
@@ -314,6 +329,11 @@ IProcessor::Status GroupingAggregatedTransform::prepare(const UpdatedInputPorts 
 
             auto chunk = in->pull();
             addChunk(std::move(chunk), input_num);
+            if (repeated_bucket_rewind)
+            {
+                apply_repeated_bucket_rewind();
+                return Status::Ready;
+            }
 
             if (!in->isFinished() && need_input(input_num))
             {
@@ -397,6 +417,11 @@ void GroupingAggregatedTransform::addChunk(Chunk chunk, size_t input)
             single_level_chunks.emplace_back(std::move(chunk));
         else
         {
+            /// A swarm retry restarts bucket numbers on the same input. The first pass
+            /// already advanced the push cursors, so rewind them to stream this pass.
+            if (allow_repeated_buckets && last_bucket_number[input] >= 0 && bucket < last_bucket_number[input])
+                repeated_bucket_rewind = bucket;
+
             chunks_map[bucket].emplace_back(std::move(chunk));
             has_two_level = true;
             last_bucket_number[input] = bucket;

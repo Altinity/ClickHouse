@@ -95,6 +95,8 @@ private:
     Chunks single_level_chunks;
     Int32 current_bucket = 0; /// Currently processing bucket.
     Int32 next_bucket_to_push = 0; /// Always <= current_bucket.
+    /// Set when a repeated bucket pass restarts numbering on the same input.
+    std::optional<Int32> repeated_bucket_rewind;
     bool has_two_level = false;
 
     bool all_inputs_finished = false;

@@ -93,6 +93,7 @@ namespace FailPoints
     extern const char remote_query_executor_pause_after_replica_report[];
     extern const char remote_query_executor_pause_before_replica_finish[];
     extern const char remote_query_executor_pause_after_retry_claim[];
+    extern const char remote_query_executor_pause_after_retry_send_failure[];
     extern const char remote_query_executor_lose_connection_before_data[];
     extern const char remote_query_executor_fail_retry_send[];
 }
@@ -1272,7 +1273,20 @@ bool RemoteQueryExecutor::restartRetrySubquery()
                 }
                 established = false;
                 sent_query = false;
-                finished = true;
+                /// Keep the executor unfinished while another retry can still start.
+                /// `cancelUnlocked` ignores cancellation once `finished` is set, and
+                /// `ISource::cancel` runs `onCancel` only once.
+                if (was_cancelled)
+                    return false;
+            }
+
+            /// Test-only pause after a retry send failed and before the next candidate.
+            fiu_do_on(FailPoints::remote_query_executor_pause_after_retry_send_failure, {
+                FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_retry_send_failure);
+            });
+
+            {
+                LockAndBlocker lock(was_cancelled_mutex);
                 if (was_cancelled)
                     return false;
             }
