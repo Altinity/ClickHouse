@@ -110,9 +110,7 @@ void MergingAggregatedStep::transformPipeline(QueryPipelineBuilder & pipeline, c
     if (memory_efficient_merge_threads == 0)
         memory_efficient_merge_threads = max_threads;
 
-    const bool swarm_retry_merge = swarm_aggregation_retry_merge;
-
-    if (memoryBoundMergingWillBeUsed() && !swarm_retry_merge)
+    if (memoryBoundMergingWillBeUsed() && !swarm_aggregation_retry_merge)
     {
         if (input_headers.front()->has("__grouping_set") || !grouping_sets_params.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -151,7 +149,7 @@ void MergingAggregatedStep::transformPipeline(QueryPipelineBuilder & pipeline, c
     /// The accumulating merge already keeps every chunk until the inputs finish, so a retry can
     /// append another bucket pass without the streaming holder.
     const bool use_memory_efficient_merge = memory_efficient_aggregation && !grouping_sets;
-    const bool hold_repeated_buckets = swarm_retry_merge && use_memory_efficient_merge;
+    const bool hold_repeated_buckets = swarm_aggregation_retry_merge && use_memory_efficient_merge;
 
     if (!use_memory_efficient_merge)
     {
