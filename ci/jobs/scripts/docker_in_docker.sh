@@ -20,6 +20,13 @@ echo '{
     "log-opts": {
         "max-size": "100m",
         "max-file": "3"
+    },
+    "default-ulimits": {
+        "core": {
+            "Name": "core",
+            "Hard": -1,
+            "Soft": -1
+        }
     }
 }' | dd of=/etc/docker/daemon.json
 
@@ -167,9 +174,10 @@ totals $daemon_headroom, above the job limit of $CI_DIND_JOB_MEM"
             swap_file=memory.memsw.limit_in_bytes
             swap_bytes=$bytes
         else
-            # v2 counts swap separately from `memory.max`, so 0 keeps the leaf's total at its cap.
+            # v2 counts swap separately from `memory.max`. The job limit is above physical memory
+            # (see `LIMITED_MEM` in ci/defs/job_configs.py), so the leaves need the runner's zram swap.
             swap_file=memory.swap.max
-            swap_bytes=0
+            swap_bytes=$bytes
         fi
         echo "$swap_bytes" > "$leaf_root/$leaf/$swap_file" 2>/dev/null || \
             [ "$swap_total" = 0 ] || \

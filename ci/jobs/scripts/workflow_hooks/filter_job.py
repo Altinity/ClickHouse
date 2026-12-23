@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import PurePosixPath
 
@@ -21,6 +22,8 @@ from ci.jobs.scripts.workflow_hooks.review_threads import (
 )
 from ci.jobs.scripts.workflow_hooks.store_data import PRODUCT_CODE_PATHS
 from ci.praktika.info import Info
+from ci.praktika.runtime import RunConfig
+from ci.praktika.settings import Settings
 from ci.praktika.utils import Shell
 
 
@@ -45,15 +48,8 @@ DO_NOT_TEST_JOBS = [
 ]
 
 PRELIMINARY_JOBS = [
-    JobNames.STYLE_CHECK,
+    # JobNames.STYLE_CHECK,
     JobNames.FAST_TEST,
-]
-
-# A draft pull request runs only the fast test (and the docker images it runs in).
-DRAFT_PR_JOBS = [
-    JobNames.FAST_TEST,
-    JobNames.DOCKER_BUILDS_ARM,
-    JobNames.DOCKER_BUILDS_AMD,
 ]
 
 # The `arm_release` jobs that run in pull requests instead of the LLVM coverage jobs
@@ -144,13 +140,33 @@ assert (
     f"{JobNames.BUILD} ({BuildTypes.AMD_RELEASE})" in FUNCTIONAL_TEST_FLAKY_CHECK_JOBS
 ), "LLVM_COVERAGE_ONLY_JOBS no longer keeps the amd_release build"
 assert all(
-    j.requires == [ArtifactNames.CH_AMD_RELEASE]
+    # The fork consumes the GH copy of the release build (see `*_GH` artifacts).
+    j.requires == [ArtifactNames.CH_AMD_RELEASE_GH]
     for j in JobConfigs.functional_test_excluded_from_llvm_job
     + JobConfigs.integration_test_excluded_from_llvm_job
 ), "the excluded_from_llvm jobs need a build that LLVM_COVERAGE_ONLY_JOBS does not keep"
 
+# The aarch64/arm exclude tags are meant to skip arm *tests*, but the arm release
+# build and its docker jobs are release artifacts, not tests, so they must keep
+# running even when arm tests are excluded.
+DOCKER_REQUIRED_ARM_JOBS = {
+    "Build (arm_release)",
+    Settings.DOCKER_BUILD_ARM_LINUX_JOB_NAME,
+    Settings.DOCKER_BUILD_MANIFEST_JOB_NAME,
+}
+
+
+def is_ci_excluded_by_tag(job_name, tag):
+    if tag in ("aarch64", "arm") and job_name in DOCKER_REQUIRED_ARM_JOBS:
+        return False
+
+    return tag in job_name.lower()
+
+
 # Must match ci.workflows.pull_request.KEEPER_STRESS_PR_NAME
 KEEPER_STRESS_PR_NAME = "Keeper Stress Tests (PR)"
+# Provides CH_ARM_RELEASE_GH required by the Keeper stress job
+KEEPER_STRESS_BUILD_NAME = "Build (arm_release)"
 
 # What the Keeper stress test exercises: Keeper, its TCP handler, the wire protocol,
 # the Raft library, the `keeper-bench` client and the test itself.
@@ -612,14 +628,6 @@ REVERT_PR_NOTE = (
     f"`{Labels.CI_FORCE_ALL}` label to run the full CI."
 )
 
-DRAFT_PR_SKIP_REASON = (
-    f"Skipped: draft PR, only the fast test runs unless labeled '{Labels.CI_FORCE_ALL}'"
-)
-DRAFT_PR_NOTE = (
-    "Draft PR: only the fast test runs. Mark the PR ready for review to run the full CI, "
-    f"or add the `{Labels.CI_FORCE_ALL}` label and re-run the workflow."
-)
-
 
 def revert_depth(title):
     """Number of nested `Revert "..."` wrappers in the pull request title; see
@@ -644,7 +652,6 @@ def is_net_revert_pr(title):
 
 
 _revert_note_added = False
-_draft_note_added = False
 
 
 def _add_revert_note():
@@ -655,14 +662,6 @@ def _add_revert_note():
     _revert_note_added = True
     _info_cache.add_workflow_note(REVERT_PR_NOTE)
 
-
-def _add_draft_note():
-    """Explain the skipped jobs once on the workflow report page."""
-    global _draft_note_added
-    if _draft_note_added or _info_cache is None:
-        return
-    _draft_note_added = True
-    _info_cache.add_workflow_note(DRAFT_PR_NOTE)
 
 _PIPELINE_NOTES = {
     Labels.CI_BUILD: "Label `ci-build` runs build jobs and preliminary checks only.",
@@ -825,17 +824,6 @@ def _coverage_family_decision(job_name):
             else:
                 _add_pipeline_note(Labels.CI_COVERAGE)
 
-    # With `ci-coverage` or `ci-llvm-coverage` (or changed coverage code) the coverage jobs run these
-    # configurations themselves. `ci-no-coverage` wins over both for the coverage jobs, so with both
-    # labels the replacement jobs still run.
-    if (
-        job_name in COVERAGE_REPLACEMENT_JOBS
-        and _info_cache.pr_number > 0
-        and _llvm_coverage_requested()
-        and Labels.CI_NO_COVERAGE not in _info_cache.pr_labels
-    ):
-        return True, "Skipped: the LLVM coverage jobs run this configuration"
-
     # The replacement jobs keep the rule the coverage jobs had before they became opt-in: this also
     # fires whenever a PR has no build-digest-affecting changes (i.e. it only touches tests/docs/CI
     # scripts) AND does not touch the test pipeline's own code (`_has_coverage_pipeline_changes`).
@@ -920,6 +908,12 @@ def _small_pr_skip_decision(job_name, changed_files):
 
     return None
 
+def _is_coverage_family_job(job_name):
+    return (
+        "llvm_coverage" in job_name
+        or "excluded_from_llvm" in job_name
+        or job_name == JobNames.LLVM_COVERAGE
+    )
 
 def should_skip_job(job_name):
     global _info_cache
@@ -939,19 +933,11 @@ def should_skip_job(job_name):
     ):
         return True, "Skipped for release PR"
 
-    # A draft is work in progress: the fast test gives the author quick feedback, and the
-    # full CI starts when the PR is marked ready for review (the PR workflow also runs on
-    # `ready_for_review`). The `ci-force-all` label, checked above, runs everything.
-    # Only the main PR workflow, whose `can_be_merged.py` post-hook blocks the merge of a
-    # draft-only run: `BackportPR` has no fast test and no merge gate but has automerge,
-    # so a draft backport must still run its full CI.
-    if (
-        _info_cache.pr_is_draft
-        and _info_cache.workflow_name == SMALL_PR_WORKFLOW
-        and job_name not in DRAFT_PR_JOBS
-    ):
-        _add_draft_note()
-        return True, DRAFT_PR_SKIP_REASON
+    # Coverage rows are keyed by git branch for PR test selection. A tag push
+    # would store GITHUB_REF_NAME (the tag) in that column. Check before the
+    # empty-changed-files return: MasterCI tag runs have no PR file list.
+    if _is_coverage_family_job(job_name) and os.getenv("GITHUB_REF_TYPE") == "tag":
+        return True, "Skipped: coverage is not collected on tag pushes"
 
     if (
         _info_cache.pr_number > 0
@@ -1196,6 +1182,21 @@ def should_skip_job(job_name):
         and _amd_performance_skipped(_info_cache)
     ):
         return True, "Skipped, not labeled with 'pr-performance'"
+
+    # The CI tags live in workflow_config.custom_data (see parse_ci_tags.py),
+    # which runs as a pre-hook, so the value is present by the time this runs.
+    ci_exclude_tags = (
+        RunConfig.from_fs(_info_cache.workflow_name).custom_data.get("ci_exclude_tags")
+        or []
+    )
+    for tag in ci_exclude_tags:
+        if is_ci_excluded_by_tag(job_name, tag):
+            # The Keeper stress job is not affected by exclude tags, so keep its binary build
+            if job_name == KEEPER_STRESS_BUILD_NAME and _has_keeper_stress_changes(
+                changed_files
+            ):
+                continue
+            return True, f"Skipped, job name includes excluded tag '{tag}'"
 
     # If only CI scripts changed (no product code), run a minimal set of tests
     # to validate the CI pipeline: stateless batch 1 and amd_asan_ubsan integration batch 1.

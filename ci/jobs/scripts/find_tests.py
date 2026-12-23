@@ -4,7 +4,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import time
 
@@ -45,6 +45,13 @@ GITHUB_API_URL = "https://api.github.com"
 # job to read, so the job itself never resolves the secret. `ci/tmp` is
 # gitignored and bind-mounted into the job container.
 PREHOOK_SELECTION_MANIFEST = Path("ci/tmp/test_selection_prehook.json")
+
+
+def resolve_workflow_branch(info) -> str:
+    if getattr(info, "pr_number", 0) > 0:
+        return getattr(info, "base_branch", "") or getattr(info, "git_branch", "")
+    return getattr(info, "git_branch", "")
+
 
 # Query to fetch failed tests from CIDB for a given PR.
 # Pre-filters out commit/check_name combinations with >= 20 failures — these indicate
@@ -91,8 +98,9 @@ class Targeting:
     INTEGRATION_JOB_TYPE = "Integration"
     STATELESS_JOB_TYPE = "Stateless"
 
-    def __init__(self, info: Info):
+    def __init__(self, info: Info, branch: str = ""):
         self.info = info
+        self.branch = branch or resolve_workflow_branch(info)
         self._cidb = None
         self.config = SELECTION_CONFIG
         self.selection_diagnostics = {}
@@ -103,6 +111,9 @@ class Targeting:
             self.config = INTEGRATION_SELECTION_CONFIG
         else:
             self.job_type = None
+        if self.branch and self.job_type is not None:
+            # NOTE (strtgbb): scope the fork's shared coverage table to this branch.
+            self.config = replace(self.config, branch=self.branch)
 
     @property
     def pr_number(self):
@@ -856,6 +867,18 @@ class Targeting:
             }
         )
         if not coverage_lines:
+            self._coverage_regions = []
+            return []
+        # NOTE (blau-ai): the fork's CIDB has no LLVM coverage exports (the coverage jobs are
+        # disabled here), so `validate_snapshots` rejects them ("Missing healthy coverage shards").
+        # Select only the changed and previously failed tests then, instead of an ERROR that
+        # drops every job gated on the targeted ones. Canary and selector failures still raise.
+        try:
+            self.coverage_snapshots()
+        except ValueError as ex:
+            print(f"WARNING: coverage-based test selection unavailable: {ex}")
+            self.selection_diagnostics["coverage_unavailable"] = str(ex)
+            self.selection_diagnostics["canary"] = {"status": "SKIPPED"}
             self._coverage_regions = []
             return []
         self.check_coverage_canary()

@@ -5,7 +5,7 @@ from ci.defs.job_configs import JobConfigs
 
 release_build_job = Job.Config.get_job(
     JobConfigs.release_build_jobs, f"Build ({BuildTypes.ARM_RELEASE})"
-).set_provides(ArtifactNames.CH_ARM_RELEASE, reset=True)
+).set_provides(ArtifactNames.CH_ARM_RELEASE_GH, reset=True)
 
 # No-fault run: Sun / Tue / Thu / Sat
 workflow = Workflow.Config(
@@ -19,6 +19,7 @@ workflow = Workflow.Config(
     ],
     artifacts=[
         *ArtifactConfigs.clickhouse_binaries,
+        *ArtifactConfigs.clickhouse_binaries_gh,
     ],
     dockers=DOCKERS,
     secrets=SECRETS,

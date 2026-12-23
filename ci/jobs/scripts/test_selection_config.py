@@ -9,6 +9,10 @@ class SelectionConfig:
     max_precise_region_owners: int = 150
     max_selected_tests_temporary: int = 250
     selection_target: int = 100
+    # NOTE (strtgbb): empty keeps upstream behavior; the Altinity CIDB stores
+    # coverage for every maintained branch in one table, so the fork scopes
+    # snapshot discovery to the branch the run belongs to.
+    branch: str = ""
     coverage_run_count: int = 3
     coverage_search_days: int = 14
     coverage_max_age_hours: int = 72

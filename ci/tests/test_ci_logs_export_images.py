@@ -9,8 +9,8 @@ integration-test Docker images to the environment variable holding the tag built
 for the current commit. Two ways for that map to go stale, both silent - the
 suites just stop exporting logs, and nothing turns red:
 
-  - a new image derived from `clickhouse/integration-test` is added (the way
-    `clickhouse/integration-test-with-unity-catalog` was) and not listed here;
+  - a new image derived from `altinityinfra/integration-test` is added (the way
+    `altinityinfra/integration-test-with-unity-catalog` was) and not listed here;
   - the environment variable of a listed image is renamed in `IMAGES_ENV`, so the
     tag never matches.
 
@@ -41,7 +41,7 @@ from ci.jobs.scripts import log_cluster, log_export
 from ci.jobs.scripts.integration_tests_configs import IMAGES_ENV
 from ci.jobs.scripts.log_cluster import LogCluster
 
-BASE_IMAGE = "clickhouse/integration-test"
+BASE_IMAGE = "altinityinfra/integration-test"
 
 
 def _load_helper():
@@ -61,7 +61,7 @@ HELPER = _load_helper()
 def _images_running_the_binary_under_test():
     """The integration-test images whose containers run the ClickHouse binary of
     the commit under test: the base image and every image whose Dockerfile is
-    `FROM clickhouse/integration-test`."""
+    `FROM altinityinfra/integration-test`."""
     images = {BASE_IMAGE}
     for docker in DOCKERS:
         dockerfile = REPO_ROOT / docker.path / "Dockerfile"
@@ -92,7 +92,7 @@ def test_eligibility_follows_the_tag_of_the_image(monkeypatch):
     assert HELPER.runs_binary_under_test(BASE_IMAGE, "abcdef")
     assert not HELPER.runs_binary_under_test(BASE_IMAGE, "123456")
     assert HELPER.runs_binary_under_test(
-        "clickhouse/integration-test-with-unity-catalog", "123456"
+        "altinityinfra/integration-test-with-unity-catalog", "123456"
     )
     # An old release image, and a mock HTTP service that is not a ClickHouse server
     assert not HELPER.runs_binary_under_test("clickhouse/clickhouse-server", "abcdef")

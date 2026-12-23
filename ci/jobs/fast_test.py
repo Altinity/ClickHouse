@@ -274,16 +274,26 @@ def main():
         # Read-only builds in the main repo use the bucket anonymously; writers and other repos keep credentials.
         if info.repo_name == "ClickHouse/ClickHouse":
             os.environ["SCCACHE_S3_NO_CREDENTIALS"] = "true"
-    if info.is_local_run:
+    if info.is_local_run or info.is_community_pr:
         print("NOTE: It's a local run")
         if os.environ.get("SCCACHE_ENDPOINT"):
             print(f"NOTE: Using custom sccache endpoint: {os.environ['SCCACHE_ENDPOINT']}")
-        if os.environ.get("AWS_ACCESS_KEY_ID"):
+        if os.environ.get("AWS_ACCESS_KEY_ID") and not info.is_community_pr:
             print("NOTE: Using custom AWS credentials for sccache")
             # Explicit credentials and anonymous access are mutually exclusive.
             os.environ.pop("SCCACHE_S3_NO_CREDENTIALS", None)
         else:
+            print("NOTE: Community contribution or local run - set sccache to run without AWS credentials")
             os.environ["SCCACHE_S3_NO_CREDENTIALS"] = "true"
+            # NOTE (strtgbb): sccache will throw an error if AWS credentials are present with SCCACHE_S3_NO_CREDENTIALS=1
+            os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+            os.environ.pop("AWS_ACCESS_KEY_ID", None)
+            if not os.environ.get("SCCACHE_BUCKET"):
+                # NOTE (strtgbb): fork PRs and local runs have no S3_ARTIFACT_BUCKET
+                print("NOTE: sccache bucket unset, reading altinity-build-artifacts read-only")
+                os.environ["SCCACHE_BUCKET"] = "altinity-build-artifacts"
+                os.environ["SCCACHE_S3_READ_ONLY"] = "true"
+
 
     Utils.add_to_PATH(
         f"{os.path.dirname(clickhouse_bin_path)}:{current_directory}/tests"
@@ -440,7 +450,7 @@ def main():
 
         test_exit_code = CH.run_test(fast_test_command)
 
-        test_results = FTResultsProcessor(wd=Settings.OUTPUT_DIR).run(
+        test_results = FTResultsProcessor(wd=Settings.OUTPUT_DIR, test_options=["fast"]).run(
             runner_exit_code=test_exit_code,
         )
         if test_exit_code in ABORTED_RUN_EXIT_CODES:

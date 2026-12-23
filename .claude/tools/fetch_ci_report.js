@@ -6,8 +6,7 @@
  *   node fetch_ci_report.js <url> [options]
  *
  * URL formats supported:
- *   - GitHub PR URLs: https://github.com/ClickHouse/ClickHouse/pull/12345 (fetches ALL CI reports), also
- *     https://github.com/ClickHouse/clickhouse-private/pull/12345 (needs --credentials)
+ *   - GitHub PR URLs: https://github.com/Altinity/ClickHouse/pull/12345 (fetches ALL CI reports)
  *   - HTML URLs: https://s3.amazonaws.com/.../praktika.html?PR=...&sha=...&name_0=...
  *   - Direct JSON URLs: https://s3.amazonaws.com/.../result_*.json
  *
@@ -22,10 +21,10 @@
  *   --credentials <user,password>  HTTP Basic Auth credentials (comma-separated). Only for ClickHouse_private repository
  *
  * Examples:
- *   node fetch_ci_report.js "https://github.com/ClickHouse/ClickHouse/pull/97171"
- *   node fetch_ci_report.js "https://github.com/ClickHouse/ClickHouse/pull/97171" --failed --cidb
- *   node fetch_ci_report.js "https://github.com/ClickHouse/ClickHouse/pull/97171" --report 2
- *   node fetch_ci_report.js "https://s3.amazonaws.com/clickhouse-test-reports/praktika.html?PR=94537&..."
+ *   node fetch_ci_report.js "https://github.com/Altinity/ClickHouse/pull/97171"
+ *   node fetch_ci_report.js "https://github.com/Altinity/ClickHouse/pull/97171" --failed --cidb
+ *   node fetch_ci_report.js "https://github.com/Altinity/ClickHouse/pull/97171" --report 2
+ *   node fetch_ci_report.js "https://s3.amazonaws.com/altinity-build-artifacts/praktika.html?PR=94537&..."
  *   node fetch_ci_report.js "https://s3.amazonaws.com/.../result_integration_tests.json"
  *   node fetch_ci_report.js "<url>" --test peak_memory --links
  *   node fetch_ci_report.js "<url>" --failed --download-logs
@@ -45,6 +44,101 @@ function normalizeTaskName(name) {
     .replace(/[^a-z0-9]/g, '_')
     .replace(/_+/g, '_')
     .replace(/_+$/, '');
+}
+
+const REPORT_HTML = {
+  altinity: 'https://s3.amazonaws.com/altinity-build-artifacts/praktika.html',
+  clickhouse: 'https://s3.amazonaws.com/clickhouse-test-reports/praktika.html',
+};
+
+/**
+ * Parse a GitHub Actions job or run URL. Returns null for every other URL shape
+ * (PR, S3 json.html, direct JSON).
+ */
+function parseGitHubActionsUrl(inputUrl) {
+  let parsed;
+  try {
+    parsed = new URL(inputUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.hostname !== 'github.com') {
+    return null;
+  }
+  const match = parsed.pathname.match(
+    /^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)(?:\/(?:job\/(\d+)|attempts\/\d+))?(?:\/)?$/
+  );
+  if (!match) {
+    return null;
+  }
+  return {
+    owner: match[1],
+    repo: match[2],
+    runId: match[3],
+    jobId: match[4] || null,
+  };
+}
+
+function reportHtmlForOwner(owner) {
+  return owner.toLowerCase() === 'altinity' ? REPORT_HTML.altinity : REPORT_HTML.clickhouse;
+}
+
+/**
+ * Build the praktika json.html URL for a GitHub Actions run.
+ * PR-triggered runs use `PR=`; branch/dispatch runs use `REF=`.
+ */
+function reportUrlFromGitHubRun(owner, run, jobName) {
+  const sha = run && run.head_sha;
+  if (!sha) {
+    throw new Error('GitHub run has no head_sha');
+  }
+  const workflow = run.name;
+  if (!workflow) {
+    throw new Error('GitHub run has no workflow name');
+  }
+  const pr = run.pull_requests && run.pull_requests[0] && run.pull_requests[0].number;
+  const refParam = pr
+    ? `PR=${pr}`
+    : `REF=${encodeURIComponent(run.head_branch)}`;
+  if (!pr && !run.head_branch) {
+    throw new Error('GitHub run has neither pull request nor head_branch');
+  }
+  let url = `${reportHtmlForOwner(owner)}?${refParam}&sha=${sha}&name_0=${encodeURIComponent(workflow)}`;
+  if (jobName) {
+    url += `&name_1=${encodeURIComponent(jobName)}`;
+  }
+  return url;
+}
+
+function ghApiJson(path) {
+  const ghEnv = { ...process.env };
+  delete ghEnv.GH_CONFIG_DIR;
+  return JSON.parse(
+    execFileSync('gh', ['api', path], {
+      encoding: 'utf8',
+      env: ghEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+  );
+}
+
+/**
+ * Rewrite a GitHub Actions job/run URL to the S3 json.html report. Other URLs
+ * pass through unchanged. A GHA URL has no `?` query, so the later "direct JSON"
+ * path would otherwise fetch the HTML job page and die on `Unexpected token <`.
+ */
+function resolveGitHubActionsUrl(inputUrl) {
+  const parsed = parseGitHubActionsUrl(inputUrl);
+  if (!parsed) {
+    return inputUrl;
+  }
+  const { owner, repo, runId, jobId } = parsed;
+  const run = ghApiJson(`repos/${owner}/${repo}/actions/runs/${runId}`);
+  let jobName = '';
+  if (jobId) {
+    jobName = ghApiJson(`repos/${owner}/${repo}/actions/jobs/${jobId}`).name || '';
+  }
+  return reportUrlFromGitHubRun(owner, run, jobName);
 }
 
 /**
@@ -675,26 +769,25 @@ function getMergeQueueRejection(repo, prNumber, ghEnv) {
  * Extract CI report URLs from a GitHub PR
  */
 async function getCIReportsFromPR(prUrl) {
-  // Parse the repository and the PR number from the URL
-  const match = prUrl.match(/github\.com\/ClickHouse\/(ClickHouse|clickhouse-private)\/pull\/(\d+)/i);
+  // Parse PR number from URL
+  const match = prUrl.match(/github\.com\/Altinity\/ClickHouse\/pull\/(\d+)/);
   if (!match) {
     throw new Error('Invalid GitHub PR URL format');
   }
-  const isPrivate = match[1].toLowerCase() === 'clickhouse-private';
-  const repo = isPrivate ? 'ClickHouse/clickhouse-private' : 'ClickHouse/ClickHouse';
-  const botLogin = isPrivate ? 'clickhouse-cloud-ci[bot]' : 'clickhouse-gh[bot]';
-  const prNumber = match[2];
+  const prNumber = match[1];
 
   console.log(`Fetching CI reports for PR #${prNumber}...\n`);
 
-  // Fetch PR comments to find CI bot comment.
+  // Report URLs are the signal — do not filter by bot login.
+  // Altinity posts via github-actions[bot] with the virtual-hosted S3 URL;
+  // older comments used clickhouse-gh[bot] and path-style S3.
   // Drop GH_CONFIG_DIR before spawning gh: some agent/runner checkouts set it to a poisoned
   // config dir (no/expired auth) that makes `gh api` fail, while the default config is fine.
   // Other repo tooling (patch-release-check) does the same via `env -u GH_CONFIG_DIR gh`.
   const ghEnv = { ...process.env };
   delete ghEnv.GH_CONFIG_DIR;
   try {
-    const commentsJson = execSync(`gh api repos/${repo}/issues/${prNumber}/comments --paginate --jq '.[] | select(.user.login == "${botLogin}") | {body, created_at}'`, {
+    const commentsJson = execSync(`gh api repos/Altinity/ClickHouse/issues/${prNumber}/comments --paginate --jq '.[] | {body, created_at}'`, {
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
       env: ghEnv
@@ -712,11 +805,11 @@ async function getCIReportsFromPR(prUrl) {
       throw new Error('No CI bot comment found');
     }
 
-    // Search through all bot comments for CI report URLs (not just the latest). Exclude backtick and
+    // Search through all comments for CI report URLs (not just the latest). Exclude backtick and
     // quote chars so a URL quoted in markdown (e.g. inside the AI-review text) is not captured with
     // trailing junk, strip trailing punctuation, and dedupe -- otherwise the same report is fetched
-    // twice and the summary is doubled.
-    const reportUrlPattern = /https:\/\/(?:s3\.amazonaws\.com\/clickhouse(?:-private)?-test-reports|d1k2gkhrlfqv31\.cloudfront\.net\/clickhouse-test-reports-private)\/(?:praktika|json)\.html\?[^\s)`'"]+/g;
+    // twice and the summary is doubled. Match both path-style and virtual-hosted S3 URLs.
+    const reportUrlPattern = /https:\/\/(?:s3\.amazonaws\.com\/altinity-build-artifacts|altinity-build-artifacts\.s3\.amazonaws\.com)\/(?:praktika|json)\.html\?[^\s)`'"]+/g;
     for (const comment of comments) {
       if (!comment.body) continue;
       let urls = comment.body.match(reportUrlPattern);
@@ -728,7 +821,7 @@ async function getCIReportsFromPR(prUrl) {
       }
     }
 
-    throw new Error('No CI report URLs found in bot comments');
+    throw new Error('No CI report URLs found in PR comments');
   } catch (error) {
     if (error.message.includes('No CI bot comment found') || error.message.includes('No CI report URLs found')) {
       throw error;
@@ -921,6 +1014,14 @@ async function fetchReport(inputUrl, options = {}) {
   try {
     if (!options.isSingleReport) {
       console.log(`Parsing URL: ${inputUrl}\n`);
+    }
+
+    const resolved = resolveGitHubActionsUrl(inputUrl);
+    if (resolved !== inputUrl) {
+      if (!options.isSingleReport) {
+        console.log(`Resolved GitHub Actions URL to: ${resolved}\n`);
+      }
+      inputUrl = resolved;
     }
 
     let jsonData, targetData;
@@ -1310,7 +1411,7 @@ async function main() {
 Usage: node fetch_ci_report.js <url> [options]
 
 URL formats:
-  - GitHub PR: https://github.com/ClickHouse/ClickHouse/pull/12345 or .../clickhouse-private/pull/12345 (fetches ALL CI reports, plus the
+  - GitHub PR: https://github.com/Altinity/ClickHouse/pull/12345 (fetches ALL CI reports, plus the
                merge-queue run if the merge queue removed the PR after its last commit)
   - CI HTML:   https://s3.amazonaws.com/.../praktika.html?PR=...&sha=...&name_0=...
   - Direct JSON: https://s3.amazonaws.com/.../result_*.json
@@ -1327,10 +1428,10 @@ Options:
   --credentials <user,password>  HTTP Basic Auth credentials
 
 Examples:
-  node fetch_ci_report.js "https://github.com/ClickHouse/ClickHouse/pull/97171"
-  node fetch_ci_report.js "https://github.com/ClickHouse/ClickHouse/pull/97171" --failed --cidb
-  node fetch_ci_report.js "https://github.com/ClickHouse/ClickHouse/pull/97171" --report 2
-  node fetch_ci_report.js "https://s3.amazonaws.com/clickhouse-test-reports/praktika.html?PR=94537&sha=abc123&name_0=PR&name_1=Integration%20tests"
+  node fetch_ci_report.js "https://github.com/Altinity/ClickHouse/pull/97171"
+  node fetch_ci_report.js "https://github.com/Altinity/ClickHouse/pull/97171" --failed --cidb
+  node fetch_ci_report.js "https://github.com/Altinity/ClickHouse/pull/97171" --report 2
+  node fetch_ci_report.js "https://s3.amazonaws.com/altinity-build-artifacts/praktika.html?PR=94537&sha=abc123&name_0=PR&name_1=Integration%20tests"
   node fetch_ci_report.js "<url>" --test peak_memory --links
   node fetch_ci_report.js "<url>" --binary
   node fetch_ci_report.js "<url>" --failed --download-logs

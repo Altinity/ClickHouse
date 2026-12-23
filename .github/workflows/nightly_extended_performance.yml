@@ -7,17 +7,37 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 env:
   PYTHONUNBUFFERED: 1
+  GH_TOKEN: ${{ github.token }}
   CHECKOUT_REF: ""
+  DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+  CLICKHOUSE_TEST_STAT_URL: ${{ secrets.CLICKHOUSE_TEST_STAT_URL }}
+  CLICKHOUSE_TEST_STAT_LOGIN: ${{ secrets.CLICKHOUSE_TEST_STAT_LOGIN }}
+  CLICKHOUSE_TEST_STAT_PASSWORD: ${{ secrets.CLICKHOUSE_TEST_STAT_PASSWORD }}
+  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+  GPG_BINARY_SIGNING_KEY: ${{ secrets.GPG_BINARY_SIGNING_KEY }}
+  GPG_BINARY_SIGNING_PASSPHRASE: ${{ secrets.GPG_BINARY_SIGNING_PASSPHRASE }}
+  AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+  CHECKS_DATABASE_HOST: ${{ secrets.CHECKS_DATABASE_HOST }}
+  AZURE_STORAGE_KEY: ${{ secrets.AZURE_STORAGE_KEY }}
+  AZURE_ACCOUNT_NAME: ${{ secrets.AZURE_ACCOUNT_NAME }}
+  AZURE_CONTAINER_NAME: ${{ secrets.AZURE_CONTAINER_NAME }}
+  AZURE_STORAGE_ACCOUNT_URL: "https://${{ secrets.AZURE_ACCOUNT_NAME }}.blob.core.windows.net/"
+  ROBOT_TOKEN: ${{ secrets.ROBOT_TOKEN }}
+  HETZNER_S3_ACCESS_KEY: ${{ secrets.HETZNER_S3_ACCESS_KEY }}
+  HETZNER_S3_SECRET_KEY: ${{ secrets.HETZNER_S3_SECRET_KEY }}
+  S3_ARTIFACT_BUCKET: ${{ vars.S3_ARTIFACT_BUCKET }}
+  HETZNER_CACHE_BUCKET: ${{ vars.HETZNER_CACHE_BUCKET }}
 
 
 jobs:
 
   config_workflow:
-    runs-on: [self-hosted, arm-tiny]
+    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
     needs: []
     name: "Config Workflow"
     outputs:
@@ -28,6 +48,28 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Config Workflow"
+
+      - name: Note report location to summary
+        if: ${{ !failure() && env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || 0 }}
+          COMMIT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ "$PR_NUMBER" -eq 0 ]; then
+            PREFIX="REFs/$GITHUB_REF_NAME/$COMMIT_SHA"
+          else
+            PREFIX="PRs/$PR_NUMBER/$COMMIT_SHA"
+          fi
+          REPORT_LINK=https://s3.amazonaws.com/${{ vars.S3_ARTIFACT_BUCKET }}/$PREFIX/$GITHUB_RUN_ID/ci_run_report.html
+          echo "Workflow Run Report: [View Report]($REPORT_LINK)" >> $GITHUB_STEP_SUMMARY
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -53,6 +95,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCAxLzQp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, 1/4)"
     timeout-minutes: 965
     outputs:
@@ -63,6 +106,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, 1/4)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -88,6 +139,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCAyLzQp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, 2/4)"
     timeout-minutes: 965
     outputs:
@@ -98,6 +150,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, 2/4)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -123,6 +183,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCAzLzQp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, 3/4)"
     timeout-minutes: 965
     outputs:
@@ -133,6 +194,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, 3/4)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -158,6 +227,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCA0LzQp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, 4/4)"
     timeout-minutes: 965
     outputs:
@@ -168,6 +238,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, 4/4)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -193,6 +271,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCBpY2ViZXJnX2xvY2FsLCAxLzIp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, iceberg_local, 1/2)"
     timeout-minutes: 965
     outputs:
@@ -203,6 +282,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, iceberg_local, 1/2)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -228,6 +315,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCBpY2ViZXJnX2xvY2FsLCAyLzIp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, iceberg_local, 2/2)"
     timeout-minutes: 965
     outputs:
@@ -238,6 +326,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, iceberg_local, 2/2)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -263,6 +359,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCBpY2ViZXJnX3MzLCAxLzIp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, iceberg_s3, 1/2)"
     timeout-minutes: 965
     outputs:
@@ -273,6 +370,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, iceberg_s3, 1/2)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -298,6 +403,7 @@ jobs:
     runs-on: [self-hosted, arm-medium-storage]
     needs:
     - config_workflow
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'UGVyZm9ybWFuY2UgQ29tcGFyaXNvbiAoYXJtX3JlbGVhc2UsIG1hc3Rlcl9oZWFkLCBuaWdodGx5LCBpY2ViZXJnX3MzLCAyLzIp') }}
     name: "Performance Comparison (arm_release, master_head, nightly, iceberg_s3, 2/2)"
     timeout-minutes: 965
     outputs:
@@ -308,6 +414,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Performance Comparison (arm_release, master_head, nightly, iceberg_s3, 2/2)"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
@@ -330,7 +444,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Performance Comparison (arm_release, master_head, nightly, iceberg_s3, 2/2)' --workflow "NightlyExtendedPerformance" --ci --timestamp
 
   finish_workflow:
-    runs-on: [self-hosted, arm-tiny]
+    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
     needs:
     - config_workflow
     - performance_comparison_arm_release_master_head_nightly_1_4
@@ -351,6 +465,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Finish Workflow"
+
       - name: Prepare env script
         run: |
           rm -rf ./ci/tmp
