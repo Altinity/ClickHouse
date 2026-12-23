@@ -44,6 +44,8 @@ PROMTOOL_ONLY = {
     "CasNamespaceRemovalStuck",
     "CasGarbageShareHigh",
     "CasOldestGarbageAgeHigh",
+    # The stand injects request failures and outages, not the corrupted bytes and tokens that raise these events.
+    "CasIntegrityEvent",
 }
 
 
