@@ -48,6 +48,7 @@
 
 namespace ProfileEvents
 {
+    extern const Event S3GetObject;
     extern const Event S3HeadObject;
     extern const Event S3ListObjects;
 }
@@ -1813,6 +1814,60 @@ TEST(CASGCLog, ScheduledRoundCountsPoolWorkInProfileEvents)
     const Rec * reduce = lastRowOf(rows, Rec::EventType::PhaseFinish, gcPhaseName(GcPhase::ReduceBlobReferences));
     ASSERT_NE(reduce, nullptr);
     EXPECT_EQ(blobHeadEvents(reduce->profile_events), round_heads);
+}
+
+namespace
+{
+
+/// Adds `S3GetObject` for each `GET` on the thread that sends it.
+class GetEventBackend : public DB::Cas::tests::CountingBackend
+{
+public:
+    std::optional<DB::Cas::Backend::Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        ProfileEvents::increment(ProfileEvents::S3GetObject);
+        return CountingBackend::read(key, access);
+    }
+};
+
+/// The `ReadRefChanges` row of the first round over a pool with `kSeededBlobs` dropped parts.
+void runFirstIntake(size_t io_concurrency, Rec & out)
+{
+    auto backend = std::make_shared<GetEventBackend>();
+    auto store = openPoolWithIoConcurrency(backend, io_concurrency);
+    (void)seedGarbageBlobs(store, kSeededBlobs);
+
+    std::vector<Rec> rows;
+    DB::Cas::CasGcScheduler sched(
+        store, kRequestedRoundsOnly, "test::gc", "ca", [&](const Rec & r) { rows.push_back(r); });
+    DB::Cas::tests::onKillableQueryThread([&](DB::Cas::tests::CasKillableQuery &)
+    {
+        EXPECT_TRUE(sched.runOneRoundNow(Rec::Trigger::Manual).acquired_lease);
+    });
+
+    const Rec * intake = lastRowOf(rows, Rec::EventType::PhaseFinish, gcPhaseName(GcPhase::ReadRefChanges));
+    ASSERT_NE(intake, nullptr);
+    out = *intake;
+}
+
+}
+
+/// The intake sends the same `GET`s whether the round thread or the I/O workers send them, and its row counts them all.
+TEST(CASGCLog, IntakeRowCountsTheSameGetsAtIoConcurrencyOneAndEight)
+{
+    Rec one;
+    Rec eight;
+    ASSERT_NO_FATAL_FAILURE(runFirstIntake(1, one));
+    ASSERT_NO_FATAL_FAILURE(runFirstIntake(8, eight));
+
+    EXPECT_EQ(one.phase_metrics.at(GcKey::manifest_reads_ahead), 0u);
+    EXPECT_GT(eight.phase_metrics.at(GcKey::manifest_reads_ahead), 0u) << "no worker read a manifest";
+    EXPECT_GT(eight.phase_metrics.at(GcKey::ref_log_reads_ahead), 0u) << "no worker read a ref log";
+
+    ASSERT_TRUE(one.profile_events.contains("S3GetObject"));
+    ASSERT_TRUE(eight.profile_events.contains("S3GetObject"));
+    EXPECT_GE(one.profile_events.at("S3GetObject"), kSeededBlobs) << "the intake reads the manifest of every part";
+    EXPECT_EQ(eight.profile_events.at("S3GetObject"), one.profile_events.at("S3GetObject"));
 }
 
 /// Two disks' scheduled rounds that overlap each count only their own pool's requests. Disk A's round is held
