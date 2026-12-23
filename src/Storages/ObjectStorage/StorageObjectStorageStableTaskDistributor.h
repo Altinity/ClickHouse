@@ -47,17 +47,16 @@ public:
     void rescheduleTasksFromReplica(size_t number_of_current_replica);
 
     void setExpectedReplicas(size_t replica_count);
-    bool replicaFinished(size_t number_of_current_replica);
-    bool replicaLost(size_t number_of_current_replica);
-    bool retryRequested() const;
+    bool replicaDone(size_t number_of_current_replica, bool lost);
     std::optional<size_t> claimRetryReplica();
-    void abandonRetryReplica(size_t number_of_current_replica);
+    bool abandonRetryReplica(size_t number_of_current_replica);
 
 private:
     void replicaDoneLocked(size_t number_of_current_replica, bool lost) TSA_REQUIRES(mutex);
     bool takeRetryOwnershipLocked() TSA_REQUIRES(mutex);
     void decideRetryLocked() TSA_REQUIRES(mutex);
     void queueRemainingIteratorFilesLocked() TSA_REQUIRES(mutex);
+    void queueUnreadFileLocked(const ObjectInfoPtr & file, size_t fallback_replica) TSA_REQUIRES(mutex);
     bool hasRetryCandidateLocked() const TSA_REQUIRES(mutex);
     void throwIfUnreadFilesRemainLocked() TSA_REQUIRES(mutex);
     size_t getReplicaForFile(const String & file_path);

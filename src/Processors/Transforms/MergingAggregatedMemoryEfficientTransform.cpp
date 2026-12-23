@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <unordered_set>
+#include <Columns/ColumnAggregateFunction.h>
+#include <Common/Arena.h>
 #include <Core/Block.h>
 #include <Core/Settings.h>
 #include <Interpreters/Aggregator.h>
@@ -24,6 +27,37 @@ namespace Setting
     extern const SettingsUInt64 max_memory_usage;
     extern const SettingsUInt64 max_bytes_before_external_group_by;
     extern const SettingsDouble max_bytes_ratio_before_external_group_by;
+}
+
+namespace
+{
+
+/// `Chunk::allocatedBytes` follows `ColumnAggregateFunction::allocatedBytes`, which counts the
+/// pointer array and `my_arena` and omits `foreign_arenas`. An unfinalized `mergeBlocks` keeps
+/// the state payload in those shared arenas, so the spill budget has to add them. Count each
+/// arena once: several aggregate columns of one merged block share the same pools.
+size_t heldChunkBytes(const Chunk & chunk)
+{
+    size_t bytes = chunk.allocatedBytes();
+    std::unordered_set<const Arena *> seen;
+
+    /// A swarm merge block keeps aggregate states in top-level columns.
+    for (const auto & column : chunk.getColumns())
+    {
+        const auto * aggregate_column = column ? typeid_cast<const ColumnAggregateFunction *>(column.get()) : nullptr;
+        if (!aggregate_column)
+            continue;
+
+        for (const auto & arena : aggregate_column->getForeignArenas())
+        {
+            if (arena && seen.insert(arena.get()).second)
+                bytes += arena->allocatedBytes();
+        }
+    }
+
+    return bytes;
+}
+
 }
 
 GroupingAggregatedTransform::GroupingAggregatedTransform(
@@ -758,7 +792,7 @@ void MergingRepeatedAggregationBucketsTransform::spillIfNeeded()
         (*stream)->write(block);
         stream->finishWriting();
 
-        retained_bytes -= held.allocatedBytes();
+        retained_bytes -= heldChunkBytes(held);
         spilled_buckets[it->first] = std::move(stream);
         buckets.erase(it);
     }
@@ -792,14 +826,14 @@ void MergingRepeatedAggregationBucketsTransform::absorb(Chunk chunk)
     auto & held = buckets[bucket];
     if (held.hasColumns())
     {
-        retained_bytes -= held.allocatedBytes();
+        retained_bytes -= heldChunkBytes(held);
         held = mergeBucketChunks(std::move(held), std::move(incoming), bucket, false, false);
     }
     else
     {
         held = std::move(incoming);
     }
-    retained_bytes += held.allocatedBytes();
+    retained_bytes += heldChunkBytes(held);
     spillIfNeeded();
 }
 

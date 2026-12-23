@@ -1139,9 +1139,8 @@ void RemoteQueryExecutor::reportReplicaDone(bool lost)
     unread_file_retry_active = false;
     /// Ownership is decided under the distributor lock. A later shared-flag check would let a
     /// second reader observe the same retry and fail the query when that retry is already claimed.
-    const bool should_retry = lost
-        ? extension->task_iterator->replicaLost(extension->replica_info->number_of_current_replica)
-        : extension->task_iterator->replicaFinished(extension->replica_info->number_of_current_replica);
+    const bool should_retry = extension->task_iterator->replicaDone(
+        extension->replica_info->number_of_current_replica, lost);
 
     /// Test-only pause after the finish report, so two readers can both reach this point.
     fiu_do_on(FailPoints::remote_query_executor_pause_after_replica_report, {
@@ -1179,12 +1178,16 @@ bool RemoteQueryExecutor::restartRetrySubquery()
             FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_retry_claim);
         });
 
+        auto abandon_claimed_replica = [&]()
+        {
+            /// Throws if unread files remain and no replica can take them.
+            return extension->task_iterator->abandonRetryReplica(*retry_replica);
+        };
+
         if (*retry_replica >= extension->replica_endpoints->endpoints.size()
             || !extension->replica_endpoints->endpoints[*retry_replica].pool)
         {
-            extension->task_iterator->abandonRetryReplica(*retry_replica);
-            /// `abandonRetryReplica` throws if unread files remain and no replica can take them.
-            if (!extension->task_iterator->retryRequested())
+            if (!abandon_claimed_replica())
                 return false;
             continue;
         }
@@ -1277,9 +1280,7 @@ bool RemoteQueryExecutor::restartRetrySubquery()
             /// The remote may have started and taken a file before the send failed.
             /// Return those files before this replica is abandoned.
             extension->task_iterator->rescheduleTasksFromReplica(*retry_replica);
-            extension->task_iterator->abandonRetryReplica(*retry_replica);
-            /// `abandonRetryReplica` throws if unread files remain and no replica can take them.
-            if (!extension->task_iterator->retryRequested())
+            if (!abandon_claimed_replica())
                 return false;
             continue;
         }
@@ -1300,9 +1301,7 @@ bool RemoteQueryExecutor::restartRetrySubquery()
             return true;
         }
 
-        extension->task_iterator->abandonRetryReplica(*retry_replica);
-        /// `abandonRetryReplica` throws if unread files remain and no replica can take them.
-        if (!extension->task_iterator->retryRequested())
+        if (!abandon_claimed_replica())
             return false;
     }
 }

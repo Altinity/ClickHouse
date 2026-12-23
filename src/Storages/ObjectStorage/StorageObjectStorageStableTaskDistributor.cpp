@@ -116,10 +116,7 @@ DistributedReadTask StorageObjectStorageStableTaskDistributor::getNextTask(size_
         auto processed_file_list_ptr = replica_to_files_to_be_processed.find(number_of_current_replica);
         if (processed_file_list_ptr == replica_to_files_to_be_processed.end())
         { // It is possible that replica was lost after check in the begining of the method
-            auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
-            auto file_replica_idx = getReplicaForFile(file_identifier);
-            unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
-            connection_to_files[file_replica_idx].push_back(file);
+            queueUnreadFileLocked(file, number_of_current_replica);
         }
         else
         {
@@ -246,6 +243,13 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getMatchingFileFromIter
 
         {
             std::lock_guard lock(mutex);
+            /// Last-replica loss can empty the map while this walk still holds a file.
+            /// Keep that file unread-visible instead of hashing with no replica left.
+            if (replica_to_files_to_be_processed.empty())
+            {
+                queueUnreadFileLocked(object_info, number_of_current_replica);
+                return {};
+            }
             file_replica_idx = getReplicaForFile(file_identifier);
         }
 
@@ -362,17 +366,10 @@ void StorageObjectStorageStableTaskDistributor::setExpectedReplicas(size_t repli
         running_replicas.insert(replica);
 }
 
-bool StorageObjectStorageStableTaskDistributor::replicaFinished(size_t number_of_current_replica)
+bool StorageObjectStorageStableTaskDistributor::replicaDone(size_t number_of_current_replica, bool lost)
 {
     std::lock_guard lock(mutex);
-    replicaDoneLocked(number_of_current_replica, false);
-    return takeRetryOwnershipLocked();
-}
-
-bool StorageObjectStorageStableTaskDistributor::replicaLost(size_t number_of_current_replica)
-{
-    std::lock_guard lock(mutex);
-    replicaDoneLocked(number_of_current_replica, true);
+    replicaDoneLocked(number_of_current_replica, lost);
     return takeRetryOwnershipLocked();
 }
 
@@ -383,12 +380,6 @@ bool StorageObjectStorageStableTaskDistributor::takeRetryOwnershipLocked()
 
     retry_taken = true;
     return true;
-}
-
-bool StorageObjectStorageStableTaskDistributor::retryRequested() const
-{
-    std::lock_guard lock(mutex);
-    return retry_requested;
 }
 
 std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryReplica()
@@ -421,7 +412,7 @@ std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryRepli
     return std::nullopt;
 }
 
-void StorageObjectStorageStableTaskDistributor::abandonRetryReplica(size_t number_of_current_replica)
+bool StorageObjectStorageStableTaskDistributor::abandonRetryReplica(size_t number_of_current_replica)
 {
     std::lock_guard lock(mutex);
     running_replicas.erase(number_of_current_replica);
@@ -429,6 +420,7 @@ void StorageObjectStorageStableTaskDistributor::abandonRetryReplica(size_t numbe
     retry_attempt_replicas.erase(number_of_current_replica);
     retry_exhausted_replicas.insert(number_of_current_replica);
     decideRetryLocked();
+    return retry_requested;
 }
 
 void StorageObjectStorageStableTaskDistributor::replicaDoneLocked(size_t number_of_current_replica, bool lost)
@@ -493,11 +485,24 @@ void StorageObjectStorageStableTaskDistributor::queueRemainingIteratorFilesLocke
             break;
         }
 
-        auto file_identifier = getSchedulingIdentifier(object_info, send_over_whole_archive);
-        auto file_replica_idx = getReplicaForFile(file_identifier);
-        unprocessed_files.emplace(file_identifier, std::make_pair(object_info, file_replica_idx));
-        connection_to_files[file_replica_idx].push_back(object_info);
+        /// After the last replica is lost the map is empty, so leftover iterator
+        /// files stay only in `unprocessed_files` for the unread-file check.
+        queueUnreadFileLocked(object_info, 0);
     }
+}
+
+void StorageObjectStorageStableTaskDistributor::queueUnreadFileLocked(const ObjectInfoPtr & file, size_t fallback_replica)
+{
+    auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
+    /// Hashing needs a remaining replica. With none left, keep the file only in
+    /// `unprocessed_files` so `throwIfUnreadFilesRemainLocked` can fail the query.
+    size_t file_replica_idx = fallback_replica;
+    if (!replica_to_files_to_be_processed.empty())
+    {
+        file_replica_idx = getReplicaForFile(file_identifier);
+        connection_to_files[file_replica_idx].push_back(file);
+    }
+    unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
 }
 
 bool StorageObjectStorageStableTaskDistributor::hasRetryCandidateLocked() const
@@ -532,21 +537,13 @@ void StorageObjectStorageStableTaskDistributor::rescheduleTasksFromReplica(size_
             number_of_current_replica
         );
 
-    if (replica_to_files_to_be_processed.size() < 2)
-        throw Exception(
-            ErrorCodes::CANNOT_READ_ALL_DATA,
-            "All replicas were marked as lost"
-        );
-
+    /// Return the files even when this is the last remaining replica. A retry send
+    /// can fail after the other replica was already removed, and those files must
+    /// stay unread-visible so the query fails with the unread-file error.
     auto files = std::move(processed_file_list_ptr->second);
     replica_to_files_to_be_processed.erase(number_of_current_replica);
     for (const auto & file : files)
-    {
-        auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
-        auto file_replica_idx = getReplicaForFile(file_identifier);
-        unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
-        connection_to_files[file_replica_idx].push_back(file);
-    }
+        queueUnreadFileLocked(file, number_of_current_replica);
 }
 
 }

@@ -55,17 +55,14 @@ public:
     }
     /// Replicas that actually received a remote query. Called once, before those queries start.
     virtual void setExpectedReplicas(size_t /* replica_count */) {}
-    /// A replica finished its secondary query. Returns true only for the reader that owns the retry.
-    virtual bool replicaFinished(size_t /* number_of_current_replica */) { return false; }
-    /// A replica was lost before it returned any data. Its files were already rescheduled.
-    /// Returns true only for the reader that owns the retry.
-    virtual bool replicaLost(size_t /* number_of_current_replica */) { return false; }
-    /// True when no replica is still reading and unread files can be sent to a finished replica.
-    virtual bool retryRequested() const { return false; }
+    /// A replica finished or was lost. A loss happens before the replica returned data, and its
+    /// files were already rescheduled. Returns true only for the reader that owns the retry.
+    virtual bool replicaDone(size_t /* number_of_current_replica */, bool /* lost */) { return false; }
     /// Replica number whose node should run the next secondary query. Empty when no candidate remains.
     virtual std::optional<size_t> claimRetryReplica() { return std::nullopt; }
-    /// The claimed replica connected or read nothing. It is not tried again until some replica takes a file.
-    virtual void abandonRetryReplica(size_t /* number_of_current_replica */) {}
+    /// The claimed replica could not take the unread files. Returns true when another replica
+    /// should be claimed. Throws if unread files remain and no replica can take them.
+    virtual bool abandonRetryReplica(size_t /* number_of_current_replica */) { return false; }
     virtual ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, UInt64 /*antalya_protocol_version*/) const = 0;
 };
 
