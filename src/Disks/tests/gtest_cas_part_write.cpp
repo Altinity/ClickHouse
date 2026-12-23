@@ -448,6 +448,38 @@ TEST(CASPartWriteTxn, StageManifestUsesPerBuildOrdinals)
     EXPECT_EQ(next.ref.manifest_ordinal, 1u);
 }
 
+/// The last ordinal of a build stages and promotes. The next one is refused before a body write, and a new
+/// build starts at 1.
+TEST(CASPartWriteTxn, StageManifestOrdinalCap)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/manifest-ordinal-cap"};
+    const auto manifest_keys = [&]
+    {
+        OperationForTest op(*backend);
+        return (*op).list(store->layout().manifestNamespacePrefix(ns), "", 10, Retry::once()).keys.size();
+    };
+
+    auto build = startBuildFor(store, ns, "part");
+    build->setNextManifestOrdinalForTest(kMaxManifestOrdinal);
+    const ManifestId last = build->stageManifest({});
+    EXPECT_EQ(last.ref.manifest_ordinal, kMaxManifestOrdinal);
+    ASSERT_EQ(manifest_keys(), 1u);
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "manifest ordinal cap", [&] { build->stageManifest({}); });
+    EXPECT_EQ(manifest_keys(), 1u);
+
+    build->precommitAdd(ns, "part", last);
+    build->promote(ns, "part", build->buildId(), last);
+    const auto resolved = store->resolveRef(ns, "part");
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(resolved->manifest_id, last);
+
+    auto next_build = startBuildFor(store, ns, "next_part");
+    EXPECT_EQ(next_build->stageManifest({}).ref.manifest_ordinal, 1u);
+}
+
 /// B171: the `cas_owner` owner-triple stamping (`PartWriteTxn::ownerMeta`) was DELETED — protection is now
 /// the build-root precommit edge (reachability), not revocable object metadata GC reads per-candidate.
 /// The old `CASPartWriteTxn.BlobCarriesOwnerTripleInMetadata` asserted that stamping; its coverage is replaced
@@ -610,6 +642,40 @@ TEST(CASPartWriteTxn, PutBlobWrongSizeFailsClosed)
     /// The cancelled stream created nothing.
     OperationForTest op(*b);
     EXPECT_FALSE((*op).head(s->layout().blobKey(id), Retry::once()).has_value());
+}
+
+/// A writer refuses an existing body shorter than its envelope and does not publish over it. It cannot tell
+/// who wrote that body, and an overwrite would destroy the evidence.
+TEST(CASPartWriteTxn, PutBlobRefusesAnExistingBodyShorterThanItsEnvelope)
+{
+    const String payload = "payload over a truncated body";
+    const BlobRef id = idOf(payload);
+    for (const bool empty : {true, false})
+    {
+        SCOPED_TRACE(empty ? "empty body" : "body one byte below the envelope length");
+        auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+        auto store = openPool(backend);
+        const String blob_key = store->layout().blobKey(id);
+        const String truncated(empty ? 0 : store->poolMeta().blob_header_len - 1, 'x');
+        writeRawBlobBody(*backend, store->layout(), u128Of(payload), truncated);
+        OperationForTest op(*backend);
+        const auto before = (*op).read(blob_key, Retry::once());
+        ASSERT_TRUE(before);
+        ASSERT_EQ(before->bytes, truncated);
+
+        auto build = precommittedBuildForPayload(store, RootNamespace{"srv1/truncated-body"}, "part", payload);
+        expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, "is below envelope length", [&]
+        {
+            build->putBlob(id, BlobSource::fromString(payload));
+        });
+
+        EXPECT_EQ(backend->publishCount(blob_key), 0u);
+        EXPECT_EQ(build->dependencyProof(id), std::nullopt);
+        const auto after = (*op).read(blob_key, Retry::once());
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->bytes, truncated);
+        EXPECT_EQ(tokenText(after->etag), tokenText(before->etag));
+    }
 }
 
 /// The happy-path upload STREAMS the source directly into the put sink — it does NOT pre-materialize the
