@@ -4331,7 +4331,7 @@ TEST(CASGCFrontierGate, AnAbortedDrainReportsTheRowsItErased)
     backend->afterReadOf(layout.refCatalogKey(), [&]
     {
         if (backend->putOverwriteCount(layout.refCatalogKey()) > writes)
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Injected catalog resolution failure");
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected catalog resolution read failure");
     });
 
     std::optional<std::map<String, UInt64>> drain_metrics;
@@ -4341,9 +4341,12 @@ TEST(CASGCFrontierGate, AnAbortedDrainReportsTheRowsItErased)
         if (rec.phase == gcPhaseName(GcPhase::ReconcileNamespaceCatalog))
             drain_metrics = rec.metrics;
     });
-    EXPECT_THROW(gc.runRegularRound(), DB::Exception);
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "injected catalog resolution read failure", [&] { gc.runRegularRound(); });
     gc.setPhaseSink({});
+    backend->afterReadOf(layout.refCatalogKey(), {});
 
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), writes + 1);
+    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
     ASSERT_TRUE(drain_metrics.has_value()) << "the drain phase emits its record even when it throws";
     ASSERT_TRUE(drain_metrics->contains(GcKey::removing_rows_erased)) << "the aborted drain reports its erase count";
     EXPECT_EQ(drain_metrics->at(GcKey::removing_rows_erased), 2u);
