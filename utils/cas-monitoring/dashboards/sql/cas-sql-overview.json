@@ -495,12 +495,12 @@
   {
    "type": "stat",
    "title": "≠1 leader",
-   "description": "Disks that do not have exactly one GC leader. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min. Shows `no value` when no server runs GC for the selected disks: no row, or every row `Disabled`.",
+   "description": "Pools that do not have exactly one GC leader, counted per disk and `pool_id`. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min. Shows `no value` when no server runs GC for the selected disks: no row, or every row `Disabled`.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT if(sum(enabled) = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       min(last_ok_age_s) AS last_gc_age_s,\n       if(sum(enabled) = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0, NULL, toInt64(max(s.6))))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(s.8 IS NULL) > 0, NULL, max(s.8)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0 OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name\n)",
-     "rawQuery": "SELECT if(sum(enabled) = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       min(last_ok_age_s) AS last_gc_age_s,\n       if(sum(enabled) = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0, NULL, toInt64(max(s.6))))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(s.8 IS NULL) > 0, NULL, max(s.8)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0 OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name\n)",
+     "query": "SELECT if(sum(enabled) = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       max(last_ok_age_s) AS last_gc_age_s,\n       if(sum(enabled) = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = count() AND uniqExact(disk_name) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0, NULL, toInt64(max(s.6))))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(s.8 IS NULL) > 0, NULL, max(s.8)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0 OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name, pool_id,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name, pool_id\n  HAVING pool_id != ''\n)",
+     "rawQuery": "SELECT if(sum(enabled) = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       max(last_ok_age_s) AS last_gc_age_s,\n       if(sum(enabled) = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = count() AND uniqExact(disk_name) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0, NULL, toInt64(max(s.6))))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(s.8 IS NULL) > 0, NULL, max(s.8)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0 OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name, pool_id,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name, pool_id\n  HAVING pool_id != ''\n)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -681,7 +681,7 @@
   {
    "type": "stat",
    "title": "Last GC",
-   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. The worst disk is in the table below. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
+   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. A pool with `GC` disabled on every server is not counted here or in `≠1 leader`, and has no row in `GC leader and last success per disk`, `Garbage now` and `Pool inventory`. The table `Scheduler state per server` on the GC dashboard shows its servers as `Disabled`. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
    "targets": [
     {
      "datasource": {
@@ -1131,12 +1131,12 @@
   {
    "type": "stat",
    "title": "Fsck finds",
-   "description": "Hard findings of the newest fsck scan per disk: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. A failed or partial scan with no findings is shown by `Fsck result` and `Fsck scan`, not here. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "Hard findings of the newest fsck scan of each pool, added up: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A failed or partial scan with no findings is shown by `Fsck result` and `Fsck scan`, not here. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk))\n  GROUP BY d\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
-     "rawQuery": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk))\n  GROUP BY d\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
+     "query": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, pool_id, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS m\n  LEFT JOIN (SELECT hostName() AS h, disk_name AS d, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS p USING (h, d)\n  GROUP BY d, pool_id\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
+     "rawQuery": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, pool_id, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS m\n  LEFT JOIN (SELECT hostName() AS h, disk_name AS d, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS p USING (h, d)\n  GROUP BY d, pool_id\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1306,7 +1306,7 @@
   {
    "type": "stat",
    "title": "Fsck result",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "Worst result over the newest fsck scan of each pool: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "datasource": {
@@ -1395,7 +1395,7 @@
   {
    "type": "stat",
    "title": "Fsck scan",
-   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "description": "`Partial` when the newest stored fsck scan of any pool left namespaces unchecked. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
    "targets": [
     {
      "datasource": {
@@ -2193,7 +2193,7 @@
   {
    "type": "stat",
    "title": "Garbage age",
-   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each pool. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2381,7 +2381,7 @@
   {
    "type": "stat",
    "title": "Live data",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2451,7 +2451,7 @@
   {
    "type": "stat",
    "title": "Garbage %",
-   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2533,7 +2533,7 @@
   {
    "type": "stat",
    "title": "Refs/byte",
-   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2604,7 +2604,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in the README of the kit, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk or pool shows no statistics.",
    "targets": [
     {
      "datasource": {
@@ -2684,7 +2684,7 @@
   {
    "type": "stat",
    "title": "Drops",
-   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in `utils/cas-monitoring/README.md`, section Panel notes. With several disks, the largest count of one disk. Shows `unknown` when a selected disk shows no statistics or no count.",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in the README of the kit, section Panel notes. With several pools, the largest count of one pool. Shows `unknown` when a selected disk or pool shows no statistics or no count.",
    "targets": [
     {
      "datasource": {
@@ -2754,7 +2754,7 @@
   {
    "type": "stat",
    "title": "Drop age",
-   "description": "Oldest dropped table age in seconds, estimated per disk as rounds x (length of the leader's last finished round of that disk, when it was good, + `gc_interval_sec`); the tile shows the oldest disk. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk shows no statistics, its drop round is unknown, or the last round of its leader failed.",
+   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk or pool shows no statistics, its drop round is unknown, or a pool with waiting drops has no leader or its leader's last round failed.",
    "targets": [
     {
      "datasource": {
@@ -2834,7 +2834,7 @@
   {
    "type": "stat",
    "title": "Unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "datasource": {
@@ -2937,7 +2937,7 @@
   {
    "type": "stat",
    "title": "Growth/day",
-   "description": "(estimate) Compares `Live data` near the start of the range with `Live data` near its end: (end - start) / time between them x 1 day. A minute counts when a server at the newest generation has both measurements in it; a minute where none has is no endpoint. Start: the last known minute in the first 15 minutes of the range; end: the last in the last 15 minutes. No sample outside the range counts. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "(estimate) Compares `Live data` near the start of the range with `Live data` near its end: (end - start) / time between them x 1 day. A minute counts when a server at the newest generation has both measurements in it; a minute where none has is no endpoint. Start: the last known minute in the first 15 minutes of the range; end: the last in the last 15 minutes. No sample outside the range counts. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -3327,12 +3327,12 @@
   {
    "type": "table",
    "title": "GC leader and last success per disk",
-   "description": "last_success_age_s is the minimum over servers: the age of the freshest success anywhere on the disk. NULL until a server of the disk has led a good round since start. Orange at 120 s, red at 600 s, as on the tile `Last GC`.",
+   "description": "One row per disk and pool with `GC` enabled on at least one server. last_success_age_s is the minimum over the servers of the pool: the age of its freshest success. NULL until a server of the pool has led a good round since start. Orange at 120 s, red at 600 s, as on the tile `Last GC`.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
-     "rawQuery": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
+     "query": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
+     "rawQuery": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -3830,12 +3830,12 @@
   {
    "type": "table",
    "title": "Garbage now: bytes, blobs, age",
-   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds; rounds x cas_gc_interval_sec estimates the wait for scheduled rounds and leaves out the round length. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds; rounds x cas_gc_interval_sec estimates the wait for scheduled rounds and leaves out the round length. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name,\n       s.1 AS garbage_bytes,\n       s.2 AS garbage_blobs,\n       s.3 AS oldest_candidate_age_rounds,\n       dateDiff('second', s.4, now()) AS statistics_age_s,\n       dateDiff('second', oldest_time, now()) AS oldest_server_age_s,\n       oldest_server\nFROM\n(\n  SELECT disk_name,\n         argMax(tuple(blobs_condemned_stored_bytes, blobs_condemned, blobs_condemned_oldest_age_rounds, statistics_time), statistics_generation) AS s,\n         min(statistics_time) AS oldest_time,\n         argMin(hostName(), statistics_time) AS oldest_server\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\n  GROUP BY disk_name\n)\nORDER BY disk_name",
-     "rawQuery": "SELECT disk_name,\n       s.1 AS garbage_bytes,\n       s.2 AS garbage_blobs,\n       s.3 AS oldest_candidate_age_rounds,\n       dateDiff('second', s.4, now()) AS statistics_age_s,\n       dateDiff('second', oldest_time, now()) AS oldest_server_age_s,\n       oldest_server\nFROM\n(\n  SELECT disk_name,\n         argMax(tuple(blobs_condemned_stored_bytes, blobs_condemned, blobs_condemned_oldest_age_rounds, statistics_time), statistics_generation) AS s,\n         min(statistics_time) AS oldest_time,\n         argMin(hostName(), statistics_time) AS oldest_server\n  FROM clusterAllReplicas('$cluster', system.cas_gc)\n  WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\n  GROUP BY disk_name\n)\nORDER BY disk_name",
+     "query": "SELECT disk_name, pool_id,\n       s.1 AS garbage_bytes,\n       s.2 AS garbage_blobs,\n       s.3 AS oldest_candidate_age_rounds,\n       dateDiff('second', s.4, now()) AS statistics_age_s,\n       dateDiff('second', oldest_time, now()) AS oldest_server_age_s,\n       oldest_server\nFROM\n(\n  SELECT disk_name, pool_id,\n         argMax(tuple(blobs_condemned_stored_bytes, blobs_condemned, blobs_condemned_oldest_age_rounds, statistics_time), statistics_generation) AS s,\n         min(statistics_time) AS oldest_time,\n         argMin(server, statistics_time) AS oldest_server\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\n  GROUP BY disk_name, pool_id\n)\nORDER BY disk_name, pool_id",
+     "rawQuery": "SELECT disk_name, pool_id,\n       s.1 AS garbage_bytes,\n       s.2 AS garbage_blobs,\n       s.3 AS oldest_candidate_age_rounds,\n       dateDiff('second', s.4, now()) AS statistics_age_s,\n       dateDiff('second', oldest_time, now()) AS oldest_server_age_s,\n       oldest_server\nFROM\n(\n  SELECT disk_name, pool_id,\n         argMax(tuple(blobs_condemned_stored_bytes, blobs_condemned, blobs_condemned_oldest_age_rounds, statistics_time), statistics_generation) AS s,\n         min(statistics_time) AS oldest_time,\n         argMin(server, statistics_time) AS oldest_server\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\n  GROUP BY disk_name, pool_id\n)\nORDER BY disk_name, pool_id",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -4064,7 +4064,7 @@
   {
    "type": "table",
    "title": "Pool members by state",
-   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -4242,7 +4242,7 @@
   {
    "type": "timeseries",
    "title": "Throttling and object-store errors per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see the README of the kit.",
    "targets": [
     {
      "refId": "A",
@@ -4958,7 +4958,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -5230,7 +5230,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",
@@ -5314,7 +5314,7 @@
   {
    "type": "timeseries",
    "title": "Most parts in one partition",
-   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in the README of the kit, section Panel notes.",
    "targets": [
     {
      "refId": "A",

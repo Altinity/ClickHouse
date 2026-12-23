@@ -13,6 +13,7 @@
 #include <magic_enum.hpp>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -664,7 +665,10 @@ TEST(CASMigrateOutput, FieldsAreGoldenAndLineCarriesIsMigratedAndIsCompleted)
 namespace
 {
 
-constexpr std::string_view kDocsPage = "docs/en/antalya/cas/operations/debugging.md";
+constexpr std::array<std::string_view, 2> kDocsPages = {
+    "docs/en/antalya/cas/reference/statements.md",
+    "docs/en/antalya/cas/reference/tools.md",
+};
 constexpr std::string_view kSqlOnlyTag = "SQL result only.";
 constexpr std::string_view kToolOnlyTag = "Tool line only.";
 
@@ -674,16 +678,16 @@ struct DocRow
     String meaning;
 };
 
-/// The rows of the table under the header with `anchor`, by name. The test runs from the build directory or the
+/// The rows of the table under the header with `anchor` on one page, by name. The test runs from the build directory or the
 /// repository root, so it looks for the page in the current directory and its parents.
-std::map<String, DocRow> docTable(const String & anchor)
+std::map<String, DocRow> docTableOnPage(std::string_view page_path, const String & anchor)
 {
     namespace fs = std::filesystem;
     fs::path dir = fs::current_path();
-    while (!fs::exists(dir / kDocsPage) && dir.has_parent_path() && dir != dir.parent_path())
+    while (!fs::exists(dir / page_path) && dir.has_parent_path() && dir != dir.parent_path())
         dir = dir.parent_path();
-    std::ifstream page(dir / kDocsPage);
-    EXPECT_TRUE(page.is_open()) << kDocsPage << " is not reachable from " << fs::current_path();
+    std::ifstream page(dir / page_path);
+    EXPECT_TRUE(page.is_open()) << page_path << " is not reachable from " << fs::current_path();
 
     std::map<String, DocRow> rows;
     String line;
@@ -722,6 +726,19 @@ std::map<String, DocRow> docTable(const String & anchor)
         rows[name] = {type, cells[3]};
     }
     return rows;
+}
+
+/// The table under the header with `anchor` on the first page that has one.
+std::map<String, DocRow> docTable(const String & anchor)
+{
+    for (const std::string_view page : kDocsPages)
+    {
+        std::map<String, DocRow> rows = docTableOnPage(page, anchor);
+        if (!rows.empty())
+            return rows;
+    }
+    ADD_FAILURE() << anchor << ": no table under this anchor on " << kDocsPages[0] << " or " << kDocsPages[1];
+    return {};
 }
 
 struct ExpectedDocRow

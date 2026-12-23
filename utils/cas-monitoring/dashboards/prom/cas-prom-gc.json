@@ -672,7 +672,7 @@
   {
    "type": "timeseries",
    "title": "Failed and cancelled GC rounds (5 min)",
-   "description": "Rounds that ended Failed or Cancelled in the last 5 minutes, per server. Cancelled follows `SYSTEM CAS GC STOP`, a killed manual round and shutdown. Failed with no such cause means GC makes no progress: read `last_error` in `system.cas_gc`. Flat zero when healthy.",
+   "description": "Rounds that ended Failed or Cancelled in the last 5 minutes, per server. Cancelled follows `SYSTEM CAS GC STOP`, a killed manual round and shutdown. Repeated Failed rounds need action: read `last_error` in `system.cas_gc`. Flat zero when healthy.",
    "targets": [
     {
      "refId": "A",
