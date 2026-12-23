@@ -49,6 +49,20 @@ int64_t wallClockNowSeconds()
     return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
 }
+
+/// For a handler whose exception must not escape. The arguments of `tryLogCurrentException` allocate in the
+/// caller, outside its own memory-limit lock, so a direct call can throw out of the handler.
+void logCurrentExceptionNoThrow(const char * message) noexcept
+{
+    try
+    {
+        LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+        tryLogCurrentException(getLogger("CasPool"), message);
+    }
+    catch (...)   // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
 }
 
 CasMountRuntime::CasMountRuntime(
@@ -889,7 +903,7 @@ void CasMountRuntime::renewalLoop()
             /// which terminal state means "this runtime's own driver broke" is a user-visible choice that
             /// does not belong in a rescue path.
             tripMountLost();
-            tryLogCurrentException(getLogger("CasPool"), "CAS mount-lease renewal loop");
+            logCurrentExceptionNoThrow("CAS mount-lease renewal loop");
             chassert(false);
             return;
         }
@@ -945,7 +959,7 @@ void CasMountRuntime::remountLoop()
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPool"), "CAS self-remount attempt failed");
+            logCurrentExceptionNoThrow("CAS self-remount attempt failed");
         }
 
         if (!recovered)
@@ -1301,7 +1315,7 @@ void CasMountRuntime::finishTeardown(bool drained)
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPool"), "CAS mount-lease: release during Pool teardown failed");
+            logCurrentExceptionNoThrow("CAS mount-lease: release during Pool teardown failed");
         }
     }
     else if (!drained)

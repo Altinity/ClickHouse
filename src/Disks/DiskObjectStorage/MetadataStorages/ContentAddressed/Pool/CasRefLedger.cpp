@@ -2707,9 +2707,9 @@ void CasRefLedger::requireRecoveryForTakenTombstoneSlot(
     rt.lane_state = RefLaneState::NeedsRecovery;
     if (!entering)
         return;
-    ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
     try
     {
+        ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
         LOG_WARNING(getLogger("CasPool"),
             "CAS ref table '{}' NEEDS RECOVERY: another record holds slot {}-{} of this lane's tombstone, so the "
             "tombstone did not land. New writes, snapshots, and confirmations are fenced until recovery adopts "
@@ -2718,7 +2718,7 @@ void CasRefLedger::requireRecoveryForTakenTombstoneSlot(
     }
     catch (...)   // NOLINT(bugprone-empty-catch)
     {
-        /// The state transition above is the safety mechanism; logging must not replace it.
+        /// The state transition above is the safety mechanism; counting and logging must not replace it.
     }
 }
 
@@ -2728,9 +2728,9 @@ void CasRefLedger::requireRecovery(RefTableRuntime & rt, const RootNamespace & n
     rt.lane_state = RefLaneState::NeedsRecovery;
     if (!entering)
         return;
-    ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
     try
     {
+        ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
         LOG_ERROR(getLogger("CasPool"),
             "CAS ref table '{}' NEEDS RECOVERY at {}: a transaction is known durable but could not be "
             "installed in this cached table. New writes, snapshots, and confirmations are fenced until "
@@ -2739,7 +2739,7 @@ void CasRefLedger::requireRecovery(RefTableRuntime & rt, const RootNamespace & n
     }
     catch (...)   // NOLINT(bugprone-empty-catch)
     {
-        /// The state transition above is the safety mechanism; logging must not replace the original
+        /// The state transition above is the safety mechanism; counting and logging must not replace the original
         /// post-durable exception.
     }
 }
