@@ -88,7 +88,7 @@ enum class Freshness
 {
     CachedForLoad,   /// repeated load-window reads
     ForceFresh,      /// mutable per-part reads and write-path source reads; resolve fresh
-    StrictValidate,  /// fsck/debug: bypass retained views entirely; fresh resolve + validated read
+    StrictValidate,  /// fsck/debug: fresh resolve that bypasses the retained view cache entirely, populating nothing; otherwise identical to `ForceFresh`
 };
 
 

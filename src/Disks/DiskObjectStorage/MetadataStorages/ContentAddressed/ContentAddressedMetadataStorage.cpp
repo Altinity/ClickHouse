@@ -306,9 +306,9 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , mount_lease_ttl(std::chrono::milliseconds(settings_[ContentAddressedSetting::mount_lease_ttl_ms].value))
     , mount_renew_period(std::chrono::milliseconds(settings_[ContentAddressedSetting::mount_renew_period_ms].value))
     , cas_unsafe_remount_no_delay(settings_[ContentAddressedSetting::unsafe_remount_no_delay].value)
-    , cas_part_folder_cache_bytes(settings_[ContentAddressedSetting::part_folder_cache_bytes].value)
-    , cas_part_folder_cache_max_entries(settings_[ContentAddressedSetting::part_folder_cache_max_entries].value)
-    , cas_part_folder_cache_max_entry_bytes(settings_[ContentAddressedSetting::part_folder_cache_max_entry_bytes].value)
+    , part_folder_cache_bytes(settings_[ContentAddressedSetting::part_folder_cache_bytes].value)
+    , part_folder_cache_max_entries(settings_[ContentAddressedSetting::part_folder_cache_max_entries].value)
+    , part_folder_cache_max_entry_bytes(settings_[ContentAddressedSetting::part_folder_cache_max_entry_bytes].value)
     , allow_packed_parts(settings_[ContentAddressedSetting::allow_packed_parts].value)
     , manifest_decode_cache_bytes(settings_[ContentAddressedSetting::manifest_decode_cache_bytes].value)
     , gc_io_concurrency(settings_[ContentAddressedSetting::gc_io_concurrency].value)
@@ -942,9 +942,9 @@ void ContentAddressedMetadataStorage::startup()
     auto uuid = Cas::u128ToHex(pool->poolMeta().pool_id);
     auto facade = std::make_shared<Cas::CachedPartFolderAccess>(pool,
         Cas::CachedPartFolderAccess::CacheParams{
-            .cache_bytes = cas_part_folder_cache_bytes,
-            .max_entries = cas_part_folder_cache_max_entries,
-            .max_entry_bytes = cas_part_folder_cache_max_entry_bytes});
+            .cache_bytes = part_folder_cache_bytes,
+            .max_entries = part_folder_cache_max_entries,
+            .max_entry_bytes = part_folder_cache_max_entry_bytes});
 
     /// Reclaim this mount's leaked `staging/<server_root_id>/` debris after an explicit, writable S3
     /// staging mount has passed the native-copy check above. The prefix is keyed by this mount's own

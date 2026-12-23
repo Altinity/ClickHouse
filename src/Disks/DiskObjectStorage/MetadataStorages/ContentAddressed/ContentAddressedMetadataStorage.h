@@ -755,10 +755,10 @@ private:
     /// See `PoolConfig::unsafe_remount_no_delay` -- the operator's explicit acceptance of an
     /// unobserved same-uuid reclaim.
     const bool cas_unsafe_remount_no_delay;
-    /// Part-folder view cache settings. `cas_part_folder_cache_bytes == 0` disables retention.
-    const uint64_t cas_part_folder_cache_bytes;
-    const uint64_t cas_part_folder_cache_max_entries;
-    const uint64_t cas_part_folder_cache_max_entry_bytes;
+    /// Part-folder view cache settings. `part_folder_cache_bytes == 0` disables retention.
+    const uint64_t part_folder_cache_bytes;
+    const uint64_t part_folder_cache_max_entries;
+    const uint64_t part_folder_cache_max_entry_bytes;
     const bool allow_packed_parts;
     /// Byte bound for the manifest decode cache in `Cas::Pool`. Zero disables decode caching.
     const uint64_t manifest_decode_cache_bytes;

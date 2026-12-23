@@ -262,7 +262,8 @@ TEST(CASPartFolderAccess, HitPathJournalEmptyAndCheapWhenExplainDisabled)
     for (int i = 0; i < 5; ++i)
         ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);
 
-    /// Same request oracle as RetainedHitCostsNoRequest — one cold build, then retained hits.
+    /// One body GET across the cold build and the hits (one cold load and four hits); the full no-request
+    /// oracle is `RetainedHitCostsNoRequest`.
     EXPECT_EQ(backend->getCount(manifest_key), 1u);
     /// The journal is never written when disabled.
     EXPECT_EQ(access.explainJournalSizeForTest(), 0u);

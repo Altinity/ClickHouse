@@ -252,13 +252,13 @@ ContentAddressedTransaction::stagingFor(const ContentAddressedMetadataStorage::R
     if (it != parts.end())
         return it->second;
     /// Reading through `getView` leaves the retained view behind, so the unlink burst's memoized
-    /// ForceFresh proof (`force_fresh_validated_refs`) can start from this read instead of repeating it.
+    /// `ForceFresh` resolve (`force_fresh_resolved_refs`) can start from this read instead of repeating it.
     /// The record is inserted only after the read succeeds, so a throwing `getView` leaves no empty record.
     std::optional<Cas::ManifestRef> base;
     if (const auto view = metadata_storage.partAccess()->getView({r.ns, r.ref}, Cas::Freshness::ForceFresh))
     {
         base = view->manifestId().ref;
-        force_fresh_validated_refs.insert(r.refKey().cacheKey());
+        force_fresh_resolved_refs.insert(r.refKey().cacheKey());
     }
     PartStaging & st = parts[key];
     st.base_manifest_ref = base;
@@ -914,7 +914,7 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         /// normal empty commit runs.
         committed = true;
         releaseStagedFiles();
-        force_fresh_validated_refs.clear();
+        force_fresh_resolved_refs.clear();
         return;
     }
 
@@ -983,9 +983,9 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         st.borrowed_blob_sources_by_path.clear();
     /// Uploads are complete. Readers opened during the transaction can still own their staging files.
     releaseStagedFiles();
-    /// This transaction's unlinkFile ForceFresh-proof memoization is scoped to this transaction only;
+    /// This transaction's `unlinkFile` record of refs resolved `ForceFresh` is scoped to this transaction only;
     /// clear it alongside the other per-transaction state resets above.
-    force_fresh_validated_refs.clear();
+    force_fresh_resolved_refs.clear();
 }
 
 TransactionCommitOutcomeVariant ContentAddressedTransaction::tryCommit(const TransactionCommitOptionsVariant & options)
@@ -1698,7 +1698,9 @@ void ContentAddressedTransaction::createHardLink(const std::string & path_from, 
     }
 
     /// Carry forward from the COMMITTED source part: resolve it fresh, find the named entry, record a
-    /// TOKENLESS W-EVIDENCE dep for its blob (no HEAD before precommit; promote re-proves it). The decode is
+    /// TOKENLESS W-EVIDENCE dep for its blob (no HEAD before precommit). The promote gate requires a
+    /// dependency proof for every blob leaf and a live precommit owner; it probes no blob, a missing
+    /// adopted body is fsck's to report. The decode is
     /// served from the manifest cache when warm, so a burst of hardlinks from one source part costs no
     /// manifest request after the first.
     auto resolved = metadata_storage.partAccess()->resolveCopySource(src->refKey());
@@ -2148,11 +2150,11 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
             /// unlinks every file of the part through THIS transaction right before removeDirectory.
             /// The first unlink resolves ForceFresh; the rest of the burst reads the retained view.
             const String memo_key = r->refKey().cacheKey();
-            const bool already_proven = force_fresh_validated_refs.contains(memo_key);
+            const bool already_resolved = force_fresh_resolved_refs.contains(memo_key);
             const auto view = metadata_storage.partAccess()->getView(
-                r->refKey(), already_proven ? Cas::Freshness::CachedForLoad : Cas::Freshness::ForceFresh);
-            if (view && !already_proven)
-                force_fresh_validated_refs.insert(memo_key);
+                r->refKey(), already_resolved ? Cas::Freshness::CachedForLoad : Cas::Freshness::ForceFresh);
+            if (view && !already_resolved)
+                force_fresh_resolved_refs.insert(memo_key);
             if (!view || !view->hasFile(r->file))
             {
                 if (if_exists)

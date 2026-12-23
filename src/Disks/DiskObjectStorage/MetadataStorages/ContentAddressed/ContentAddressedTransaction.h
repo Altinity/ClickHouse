@@ -226,7 +226,7 @@ private:
     /// transaction right before `removeDirectory`: the first unlink resolves fresh and bypasses the
     /// retained view; the rest of the burst reads the retained view (`Cas::Freshness::CachedForLoad`).
     /// Cleared in `commit()`'s epilogue.
-    std::unordered_set<String> force_fresh_validated_refs;
+    std::unordered_set<String> force_fresh_resolved_refs;
 
     void throwIfFailed(std::string_view operation) const;
     void throwIfFinished(std::string_view operation) const;

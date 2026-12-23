@@ -499,7 +499,8 @@ PreparedPartWrite CachedPartFolderAccess::prepareEntries(const PartRefKey & dst,
     try
     {
         /// Record write evidence for each non-inline entry. No pool HEAD/GET is performed before
-        /// precommit; the promote path re-proves each dependency fail-closed. Inline entries need no evidence.
+        /// precommit. The promote gate requires a dependency proof for every blob leaf and a live precommit
+        /// owner; it probes no blob, a missing adopted body is fsck's to report. Inline entries need no evidence.
         for (const auto & entry : entries)
             build->adoptEvidence(entry);
         /// Stage a fresh manifest over the same entries. Blobs are content-addressed, but each part owns
