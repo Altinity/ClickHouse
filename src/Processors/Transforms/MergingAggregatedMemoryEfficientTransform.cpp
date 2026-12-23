@@ -840,6 +840,17 @@ IProcessor::Status MergingRepeatedAggregationBucketsTransform::prepare()
         return Status::Finished;
     }
 
+    if (output_chunk)
+    {
+        output.push(std::move(*output_chunk));
+        output_chunk.reset();
+        return Status::PortFull;
+    }
+
+    /// Merging, spill I/O, and finalization run in `work`.
+    if (!pending_chunks.empty())
+        return Status::Ready;
+
     if (!input_finished)
     {
         input.setNeeded();
@@ -852,16 +863,30 @@ IProcessor::Status MergingRepeatedAggregationBucketsTransform::prepare()
         else
         {
             while (input.hasData())
-                absorb(input.pull());
+                pending_chunks.emplace_back(input.pull());
             if (input.isFinished())
                 input_finished = true;
-            else
-                return Status::NeedData;
+            return Status::Ready;
         }
     }
 
-    if (!input_finished)
-        return Status::NeedData;
+    if (!buckets.empty() || !spilled_buckets.empty() || overflow_chunk)
+        return Status::Ready;
+
+    output_finished = true;
+    output.finish();
+    return Status::Finished;
+}
+
+void MergingRepeatedAggregationBucketsTransform::work()
+{
+    if (!pending_chunks.empty())
+    {
+        for (auto & chunk : pending_chunks)
+            absorb(std::move(chunk));
+        pending_chunks.clear();
+        return;
+    }
 
     if (emit_order.empty() && next_emit == 0 && (!buckets.empty() || !spilled_buckets.empty()))
         prepareEmitOrder();
@@ -871,31 +896,27 @@ IProcessor::Status MergingRepeatedAggregationBucketsTransform::prepare()
         const Int32 bucket = emit_order[next_emit++];
         Chunk chunk;
         if (spilled_buckets.contains(bucket))
-        {
             chunk = restoreSpilledBucket(bucket);
-        }
         else
         {
             chunk = std::move(buckets[bucket].chunk);
             buckets.erase(bucket);
         }
 
-        output.push(finalizeBucket(std::move(chunk), bucket, false));
-        return Status::PortFull;
+        output_chunk = finalizeBucket(std::move(chunk), bucket, false);
+        return;
     }
 
     if (overflow_chunk)
     {
         auto info = overflow_chunk->getChunkInfos().get<AggregatedChunkInfo>();
         const Int32 bucket = info ? info->bucket_num : -1;
-        output.push(finalizeBucket(std::move(*overflow_chunk), bucket, true));
+        output_chunk = finalizeBucket(std::move(*overflow_chunk), bucket, true);
         overflow_chunk.reset();
-        return Status::PortFull;
+        return;
     }
 
-    output_finished = true;
-    output.finish();
-    return Status::Finished;
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "MergingRepeatedAggregationBucketsTransform has nothing to do in work.");
 }
 
 void addMergingAggregatedMemoryEfficientTransform(

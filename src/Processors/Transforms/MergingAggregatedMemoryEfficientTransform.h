@@ -197,6 +197,7 @@ public:
         ContextPtr context_);
     String getName() const override { return "MergingRepeatedAggregationBucketsTransform"; }
     Status prepare() override;
+    void work() override;
 
 private:
     struct HeldBucket
@@ -218,6 +219,10 @@ private:
     bool output_finished = false;
     std::vector<Int32> emit_order;
     size_t next_emit = 0;
+    /// Chunks pulled in `prepare` and merged in `work`.
+    Chunks pending_chunks;
+    /// Bucket prepared by `work` and pushed by the next `prepare`.
+    std::optional<Chunk> output_chunk;
 
     void absorb(Chunk chunk);
     Chunk mergeBucketChunks(Chunk left, Chunk right, Int32 bucket, bool is_overflows, bool finalize);
