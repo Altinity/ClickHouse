@@ -2,7 +2,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasFence.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasEtag.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasHotKeys.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestBudget.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
@@ -33,6 +32,7 @@ namespace DB::ErrorCodes
 namespace DB::Cas
 {
 
+class CasHotKeys;
 class CasOperation;
 
 /// TRUE when the store's own answer proves this attempt never applied: a malformed request, an entity
@@ -234,6 +234,7 @@ public:
     CasRequests(BackendPtr backend_, Fence fence_,
                 std::function<uint64_t()> now_ms_, std::function<void(uint64_t)> sleep_ms_,
                 CasHotKeys * hot_keys_, uint64_t default_window_ms_);
+    ~CasRequests();
 
     /// Both may be called concurrently on one `CasRequests`: neither writes a member, and the only
     /// state either reads is the backend and the fence -- whose closures must therefore be thread-safe
