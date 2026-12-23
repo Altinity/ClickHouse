@@ -242,6 +242,8 @@ public:
             return std::unexpected(RawConflict{});
         }
         std::expected<String, RawConflict> result = CountingBackend::write(key, bytes, expected_value, access);
+        if (conditional && !result)
+            record("cas_conflict " + key);
         record((conditional ? "cas_end " : "put_end ") + key);
         if (lose_response && result.has_value())
         {
@@ -3232,15 +3234,17 @@ TEST(CASCatalogLifecycleReconciler, DeletesEligibleRowsFromReturnedResolutionCut
             .ns = RootNamespace{fmt::format("00/drain-{:03}@cas@", i)},
             .state = NsState::Removing, .incarnation = UInt128{i + 1}, .removal_started_round = i};
         catalog.entries.push_back(entry);
-        if (i < 80)
+        const bool held = i % 10 == 4;
+        const bool has_evidence = i % 10 != 8;
+        if (has_evidence && !held)
             retired.push_back(NamespaceLifeId::fromCatalogEntry(entry.ns, entry.incarnation));
         else
             survivors.push_back(entry);
-        if (i < 90)
+        if (has_evidence)
         {
             auto & state = parent.ref_lives[entry.incarnation];
             state.cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
-            if (i >= 80)
+            if (held)
                 state.coverage.hold = RefHold{.offending_position = RefTxnId{1, 2}};
         }
     }
@@ -3350,7 +3354,13 @@ TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplaceme
         CasRefCatalog::CompletedRemovingProgress progress;
         const auto result = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(op, layout, cut, parent, {}, {}, progress);
         EXPECT_TRUE(result.sent_any);
-        EXPECT_EQ(result.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut, fence);
+        using Outcome = CasRefCatalog::CompletedRemovingDeleteOutcome;
+        if (fence)
+            EXPECT_EQ(result.outcome, Outcome::FencedOut);
+        else if (reply == Reply::LostAndReplaced)
+            EXPECT_EQ(result.outcome, Outcome::EntryChanged);
+        else
+            EXPECT_EQ(result.outcome, Outcome::Deleted);
         EXPECT_EQ(admitted, !fence);
         if (reply == Reply::FencedAfterMatch)
             EXPECT_TRUE(cut.catalog.entries.empty());
@@ -3530,6 +3540,62 @@ TEST(CASCatalogLifecycleReconciler, RetriesFromTheMandatoryConflictResolutionCut
         << "selection, fresh bases for both attempts, and the committed batch resolution";
 }
 
+TEST(CASCatalogLifecycleReconciler, RetryErasesOnlyStillEligibleRows)
+{
+    auto backend = std::make_shared<DrainRaceBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    auto peer_requests = openRequestsForTest(backend);
+    auto peer = peer_requests.admit();
+    const Layout & layout = store->layout();
+    const String key = layout.refCatalogKey();
+    seedCompletedRemovingBatch(op, store, kGc, 3);
+    const auto seal = op.read(layout.foldSealKey(1, 1), Retry::once());
+    ASSERT_TRUE(seal);
+    const auto parent = decodeFoldSeal(seal->bytes);
+    const auto initial = CasRefCatalog::read(peer, layout);
+    const auto & rows = initial.catalog.entries;
+    ASSERT_EQ(rows.size(), 3u);
+    const CatalogEntry successor{.ns = rows[1].ns, .state = NsState::Live, .incarnation = UInt128{1000}};
+    const CatalogEntry unrelated{.ns = RootNamespace{"x"}, .state = NsState::Live, .incarnation = UInt128{1001}};
+    std::vector<NamespaceLifeId> old_lives;
+    for (const CatalogEntry & row : rows)
+        old_lives.push_back(NamespaceLifeId::fromCatalogEntry(row.ns, row.incarnation));
+
+    /// After GC selects all three old lives, the peer removes the first, replaces the second
+    /// and keeps the third. Its write makes the first GC attempt lose its precondition.
+    backend->clearJournal();
+    bool peer_committed = false;
+    backend->onBeforeWrite(key, [&]
+    {
+        backend->onBeforeWrite(key, {});
+        const RefCatalog changed{{successor, rows[2], unrelated}};
+        peer_committed = std::holds_alternative<Committed>(
+            peer.replace(key, encodeRefCatalog(changed), *initial.etag, Retry::once()));
+    });
+
+    CatalogLifecycleReconciler reconciler(op, layout, parent, noCreatorProvedTerminal);
+    std::vector<NamespaceLifeId> announcements;
+    const auto result = reconciler.reconcile(noAuthorityRefresh, [&](const NamespaceLifeId & life) { announcements.push_back(life); });
+
+    ASSERT_TRUE(peer_committed);
+    const auto journal = backend->journalSnapshot();
+    const auto conflict = std::find(journal.begin(), journal.end(), "cas_conflict " + key);
+    ASSERT_NE(conflict, journal.end());
+    EXPECT_EQ(std::count(journal.begin(), conflict, "cas_begin " + key), 2) << "first GC attempt and the peer write";
+    EXPECT_EQ(std::count(conflict, journal.end(), "cas_begin " + key), 1) << "one GC retry";
+    EXPECT_EQ(std::count(conflict, journal.end(), "cas_conflict " + key), 1);
+    EXPECT_EQ(result.catalog_resolution, CatalogResolution::DrainComplete);
+    ASSERT_TRUE(result.final_catalog_cut);
+    const RefCatalog remaining{{successor, unrelated}};
+    EXPECT_EQ(result.final_catalog_cut->catalog, remaining);
+    EXPECT_EQ(CasRefCatalog::read(peer, layout).catalog, remaining);
+    EXPECT_EQ(announcements, old_lives);
+    EXPECT_EQ(reconciler.retiredLives(), old_lives);
+    EXPECT_EQ(reconciler.completedErases(), 2u) << "the absent first name and the acknowledged erase of the third";
+}
+
 /// A failing announcement aborts the drain before any erase is sent: no record means no erase.
 TEST(CASCatalogLifecycleReconciler, AFailingAnnouncementSendsNoErase)
 {
@@ -3545,23 +3611,39 @@ TEST(CASCatalogLifecycleReconciler, AFailingAnnouncementSendsNoErase)
     const auto rows = CasRefCatalog::read(op, layout).catalog.entries;
     ASSERT_EQ(rows.size(), 2u);
     backend->resetCounts();
+    const auto first = NamespaceLifeId::fromCatalogEntry(rows[0].ns, rows[0].incarnation);
+    const auto second = NamespaceLifeId::fromCatalogEntry(rows[1].ns, rows[1].incarnation);
+    std::vector<NamespaceLifeId> attempts;
     std::vector<NamespaceLifeId> announced;
+    bool fail_second = true;
+    const auto announce = [&](const NamespaceLifeId & life)
+    {
+        attempts.push_back(life);
+        if (life == second && fail_second)
+        {
+            fail_second = false;
+            throw std::runtime_error("record failed");
+        }
+        announced.push_back(life);
+    };
 
     CatalogLifecycleReconciler reconciler(op, layout, parent, noCreatorProvedTerminal);
-    EXPECT_THROW(
-        (void)reconciler.reconcile(noAuthorityRefresh, [&](const NamespaceLifeId & life)
-        {
-            announced.push_back(life);
-            if (announced.size() == 2)
-                throw std::runtime_error("record failed");
-        }),
-        std::runtime_error);
-    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0) << "the erase must not be sent";
-    EXPECT_EQ(announced, (std::vector<NamespaceLifeId>{NamespaceLifeId::fromCatalogEntry(rows[0].ns, rows[0].incarnation),
-        NamespaceLifeId::fromCatalogEntry(rows[1].ns, rows[1].incarnation)}));
+    EXPECT_THROW((void)reconciler.reconcile(noAuthorityRefresh, announce), std::runtime_error);
+    EXPECT_EQ(attempts, (std::vector<NamespaceLifeId>{first, second}));
+    EXPECT_EQ(announced, (std::vector<NamespaceLifeId>{first}));
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0u);
     EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, rows);
     EXPECT_EQ(reconciler.completedErases(), 0u);
     EXPECT_TRUE(reconciler.retiredLives().empty());
+
+    const auto result = reconciler.reconcile(noAuthorityRefresh, announce);
+    EXPECT_EQ(result.catalog_resolution, CatalogResolution::DrainComplete);
+    EXPECT_EQ(attempts, (std::vector<NamespaceLifeId>{first, second, second}));
+    EXPECT_EQ(announced, (std::vector<NamespaceLifeId>{first, second}));
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 1u);
+    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
+    EXPECT_EQ(reconciler.completedErases(), 2u);
+    EXPECT_EQ(reconciler.retiredLives(), (std::vector<NamespaceLifeId>{first, second}));
 }
 
 /// The leader is deposed after its first cancel. Its cached authority still reads true when it selects

@@ -1262,7 +1262,9 @@ TEST(CASRefCatalogRemoval, DeleteCompletedRemovingRequiresExactAdoptedProofAndAd
         .state = NsState::Removing,
         .incarnation = UInt128{7},
         .removal_started_round = 13};
-    seedObject(op, layout.refCatalogKey(), encodeRefCatalog(RefCatalog{.entries = {removing}}));
+    const CatalogEntry other_removing{
+        .ns = RootNamespace{"b"}, .state = NsState::Removing, .incarnation = UInt128{9}, .removal_started_round = 13};
+    seedObject(op, layout.refCatalogKey(), encodeRefCatalog(RefCatalog{{removing, other_removing}}));
 
     CasFoldSeal held_parent;
     held_parent.ref_lives.emplace(UInt128{7}, RefLifeFoldState{
@@ -1284,10 +1286,12 @@ TEST(CASRefCatalogRemoval, DeleteCompletedRemovingRequiresExactAdoptedProofAndAd
     EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, mismatched_parent, noAuthorityRefresh),
         CasRefCatalog::CompletedRemovingDeleteOutcome::ProofRefused);
 
-    CasFoldSeal ready_parent;
-    ready_parent.ref_lives.emplace(UInt128{7}, RefLifeFoldState{
+    const RefLifeFoldState ready{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
-        .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
+        .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}};
+    CasFoldSeal ready_parent;
+    ready_parent.ref_lives.emplace(removing.incarnation, ready);
+    ready_parent.ref_lives.emplace(other_removing.incarnation, ready);
 
     CatalogEntry live = removing;
     live.state = NsState::Live;
@@ -1310,9 +1314,13 @@ TEST(CASRefCatalogRemoval, DeleteCompletedRemovingRequiresExactAdoptedProofAndAd
         CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
     const uint64_t writes_before_erase = backend->writes(layout.refCatalogKey());
 
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
-    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
+    std::vector<NamespaceLifeId> acknowledged;
+    const auto erased = CasRefCatalog::deleteCompletedRemovingAtSnapshot(
+        op, layout, cut, removing, ready_parent, noAuthorityRefresh, {},
+        [&](const NamespaceLifeId & life) { acknowledged.push_back(life); });
+    EXPECT_EQ(erased.outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    EXPECT_EQ(acknowledged, (std::vector<NamespaceLifeId>{NamespaceLifeId::fromCatalogEntry(removing.ns, removing.incarnation)}));
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, (std::vector<CatalogEntry>{other_removing}));
     EXPECT_EQ(backend->writes(layout.refCatalogKey()), writes_before_erase + 1);
     EXPECT_EQ(backend->listTotal(), 0u);
     EXPECT_EQ(backend->deleteTotal(), 0u);
@@ -1955,6 +1963,50 @@ TEST(CASRefCatalogRemoval, ACommitTheResolutionReadContradictsFailsRetryLaterIns
     EXPECT_NE(message.find("reported committed"), String::npos) << message;
     EXPECT_NE(message.find(u128ToHex(removing.incarnation)), String::npos)
         << "the message must name the life still observed: " << message;
+}
+
+TEST(CASRefCatalogRemoval, ResolutionDetectsTheLastOldLifeOfACommittedBatch)
+{
+    auto backend = std::make_shared<WriteCountingBackend>();
+    auto requests = DB::Cas::tests::openRequestsForTest(backend);
+    auto op = requests.admit();
+    auto restorer = requests.admit();
+    const Layout layout("batch-contradicted");
+    const String key = layout.refCatalogKey();
+    const CatalogEntry a{.ns = RootNamespace{"a"}, .state = NsState::Removing, .incarnation = UInt128{1}, .removal_started_round = 0};
+    const CatalogEntry b{.ns = RootNamespace{"b"}, .state = NsState::Removing, .incarnation = UInt128{2}, .removal_started_round = 0};
+    CasFoldSeal parent;
+    for (const auto & row : {a, b})
+        parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
+    seedObject(op, key, encodeRefCatalog(RefCatalog{{a, b}}));
+    auto cut = CasRefCatalog::read(op, layout);
+    const auto writes_before = backend->writes(key);
+
+    bool restored = false;
+    backend->onWriteCommitted(key, [&]
+    {
+        backend->onWriteCommitted(key, {});
+        const auto after_erase = CasRefCatalog::read(restorer, layout);
+        ASSERT_TRUE(after_erase.catalog.entries.empty());
+        restored = std::holds_alternative<Committed>(
+            restorer.replace(key, encodeRefCatalog(RefCatalog{{b}}), *after_erase.etag, Retry::once()));
+    });
+
+    CasRefCatalog::CompletedRemovingProgress progress;
+    const String contradiction = fmt::format("reported committed, but a complete resolution read still observed incarnation {}",
+        u128ToHex(b.incarnation));
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, contradiction, [&]
+    {
+        (void)CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(op, layout, cut, parent, {}, {}, progress);
+    });
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(backend->writes(key), writes_before + 2) << "one GC write and one restore";
+    const RefCatalog remaining{{b}};
+    EXPECT_EQ(cut.catalog, remaining);
+    EXPECT_EQ(CasRefCatalog::read(restorer, layout).catalog, remaining);
+    EXPECT_EQ(progress.completed_erases, 2u);
+    EXPECT_EQ(progress.retired_lives, (std::vector<NamespaceLifeId>{
+        NamespaceLifeId::fromCatalogEntry(a.ns, a.incarnation), NamespaceLifeId::fromCatalogEntry(b.ns, b.incarnation)}));
 }
 
 /// Every erase is refused. Each request binds its own window, so the attempt cap ends the call: 100

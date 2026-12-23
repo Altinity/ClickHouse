@@ -642,9 +642,25 @@ CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
                 return std::nullopt;
 
             progress.retired_lives.reserve(progress.retired_lives.size() + pending.size());
-            for (const auto & life : pending)
-                if (before_erase && progress.announced.emplace(life.ns.string(), life.incarnation).second)
-                    before_erase(life);
+            if (before_erase)
+            {
+                for (const auto & life : pending)
+                {
+                    // Allocate the marker before the callback so recording a successful announcement cannot fail afterwards.
+                    const auto [it, inserted] = progress.announced.emplace(life.ns.string(), life.incarnation);
+                    if (!inserted)
+                        continue;
+                    try
+                    {
+                        before_erase(life);
+                    }
+                    catch (...)
+                    {
+                        progress.announced.erase(it);
+                        throw;
+                    }
+                }
+            }
             return encodeRefCatalog(survivors);
         };
 
