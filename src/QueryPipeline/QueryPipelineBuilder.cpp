@@ -240,7 +240,6 @@ QueryPipelineBuilder QueryPipelineBuilder::unitePipelines(
     bool will_limit_max_threads = true;
     size_t max_threads = 0;
     bool concurrency_control = false;
-    bool swarm_aggregation_retry_merge = false;
     Pipes pipes;
     QueryPlanResourceHolder resources;
 
@@ -255,7 +254,6 @@ QueryPipelineBuilder QueryPipelineBuilder::unitePipelines(
 
         max_threads += pipeline.max_threads;
         will_limit_max_threads = will_limit_max_threads && pipeline.max_threads != 0;
-        swarm_aggregation_retry_merge = swarm_aggregation_retry_merge || pipeline.getSwarmAggregationRetryMerge();
 
         /// If one of pipelines uses more threads then current limit, will keep it.
         /// It may happen if max_distributed_connections > max_threads
@@ -275,7 +273,6 @@ QueryPipelineBuilder QueryPipelineBuilder::unitePipelines(
         pipeline.limitMaxThreads(max_threads_limit);
     }
     pipeline.setConcurrencyControl(concurrency_control);
-    pipeline.setSwarmAggregationRetryMerge(swarm_aggregation_retry_merge);
 
     pipeline.setCollectedProcessors(nullptr);
     return pipeline;
@@ -303,7 +300,6 @@ QueryPipelineBuilderPtr QueryPipelineBuilder::mergePipelines(
     left->pipe.header = left->pipe.output_ports.front()->getSharedHeader();
     left->pipe.max_parallel_streams = std::max(left->pipe.max_parallel_streams, right->pipe.max_parallel_streams);
     left->resources = std::move(right->resources);
-    left->setSwarmAggregationRetryMerge(left->getSwarmAggregationRetryMerge() || right->getSwarmAggregationRetryMerge());
     return left;
 }
 

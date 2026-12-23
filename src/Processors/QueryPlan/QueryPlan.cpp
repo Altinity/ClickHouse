@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <stack>
 #include <unordered_map>
@@ -28,7 +29,9 @@
 #include <Processors/QueryPlan/Optimizations/QueryPlanOptimizationSettings.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/QueryPlanFormat.h>
+#include <Processors/QueryPlan/MergingAggregatedStep.h>
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
+#include <Storages/IStorageCluster.h>
 #include <Processors/QueryPlan/ReadFromPreparedSource.h>
 #include <Processors/QueryPlan/QueryPlanVisitor.h>
 #include <Processors/QueryPlan/AnalyzePlanStats.h>
@@ -243,6 +246,29 @@ QueryPipelineBuilderPtr QueryPlan::buildQueryPipeline(
 
     if (optimization_settings.make_distributed_plan)
         convertToDistributed(optimization_settings);
+
+    /// Mark each merge after optimization, so a cloned step still sees a swarm retry read below it.
+    std::function<bool(Node *)> mark_swarm_retry_merge = [&](Node * node) -> bool
+    {
+        bool subtree_has_swarm_retry_read = false;
+        for (Node * child : node->children)
+            subtree_has_swarm_retry_read = mark_swarm_retry_merge(child) || subtree_has_swarm_retry_read;
+
+        if (const auto * cluster_read = typeid_cast<const ReadFromCluster *>(node->step.get()))
+            subtree_has_swarm_retry_read = subtree_has_swarm_retry_read || cluster_read->needsSwarmAggregationRetryMerge();
+        else if (const auto * cluster_query = typeid_cast<const ReadFromClusterQuery *>(node->step.get()))
+            subtree_has_swarm_retry_read = subtree_has_swarm_retry_read || cluster_query->needsSwarmAggregationRetryMerge();
+
+        if (auto * merging_aggregated = typeid_cast<MergingAggregatedStep *>(node->step.get()))
+        {
+            merging_aggregated->setSwarmAggregationRetryMerge(subtree_has_swarm_retry_read);
+            /// The merge consumes the retry bucket stream. A parent merge sees its output, not that stream.
+            return false;
+        }
+
+        return subtree_has_swarm_retry_read;
+    };
+    mark_swarm_retry_merge(root);
 
     struct Frame
     {

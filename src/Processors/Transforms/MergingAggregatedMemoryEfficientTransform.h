@@ -200,18 +200,11 @@ public:
     void work() override;
 
 private:
-    struct HeldBucket
-    {
-        Chunk chunk;
-        bool is_overflows = false;
-    };
-
     SharedHeader input_header;
-    SharedHeader output_header;
     AggregatingTransformParamsPtr params;
     bool final;
     ContextPtr context;
-    std::map<Int32, HeldBucket> buckets;
+    std::map<Int32, Chunk> buckets;
     std::map<Int32, std::unique_ptr<TemporaryBlockStreamHolder>> spilled_buckets;
     std::optional<Chunk> overflow_chunk;
     size_t retained_bytes = 0;

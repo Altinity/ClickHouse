@@ -3067,3 +3067,71 @@ def test_graceful_shutdown_ignored_worker_exception_does_not_succeed_incomplete(
         or "audit worker failure" in error
     ), error
     assert initiator.query("SELECT 1") == "1\n"
+
+
+def test_graceful_shutdown_accumulating_group_by_skips_bucket_holder(started_cluster):
+    """Without the memory-efficient merge, swarm aggregation uses the accumulating merge.
+
+    That merge keeps every chunk until the inputs finish, so a retry can append another
+    bucket pass without `MergingRepeatedAggregationBucketsTransform`.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    worker = started_cluster.instances["s0_0_1"]
+    other = started_cluster.instances["s0_1_0"]
+    failpoint = "object_storage_cluster_pause_after_read_task"
+    group_by = """
+        SELECT name, count()
+        FROM {source}
+        GROUP BY name
+        ORDER BY name
+    """
+    settings = """
+        SETTINGS distributed_aggregation_memory_efficient = 0,
+            group_by_two_level_threshold = 1,
+            group_by_two_level_threshold_bytes = 1
+    """
+    pipeline = initiator.query(
+        "EXPLAIN PIPELINE "
+        + group_by.format(source=f"s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})")
+        + settings
+    )
+    assert "MergingAggregatedTransform" in pipeline
+    assert "MergingRepeatedAggregationBucketsTransform" not in pipeline
+    expected = initiator.query(group_by.format(source=f"s3({GRACEFUL_S3_ARGS})") + settings)
+    healthy = initiator.query(
+        group_by.format(source=f"s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})") + settings
+    )
+    assert healthy == expected
+
+    query = (
+        group_by.format(source=f"s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})")
+        + settings
+        + ", max_threads = 3, lock_object_storage_task_distribution_ms = 0"
+    )
+    result = {}
+    worker.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    query_thread = _start_query_thread(initiator, query, result)
+    try:
+        worker.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
+        _wait_until(
+            lambda: int(
+                other.query(
+                    "SELECT count() FROM system.processes WHERE is_initial_query = 0"
+                )
+            )
+            == 0,
+            60,
+            "the other worker never finished its secondary query",
+        )
+        worker.stop_clickhouse(kill=True)
+        query_thread.join(timeout=90)
+        assert not query_thread.is_alive()
+        assert "error" not in result, result
+        assert result.get("value") == expected, result
+    finally:
+        if worker.get_process_pid("clickhouse") is None:
+            _restore_swarm_node(worker)
+        else:
+            worker.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+        query_thread.join(timeout=30)
+

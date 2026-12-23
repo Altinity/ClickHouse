@@ -1,4 +1,5 @@
 #include <Storages/IStorageCluster.h>
+#include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
 
 #include <pcg_random.hpp>
 #include <Common/randomSeed.h>
@@ -1133,15 +1134,12 @@ void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const 
         processors.emplace_back(processor);
 
     pipeline.init(std::move(pipe));
+}
 
-    /// The aggregation merge is built after this read step. A retry can append a second
-    /// bucket pass to the same remote source, so that merge must keep bucket states.
-    if (processed_stage == QueryProcessingStage::WithMergeableState
-        && extension && extension->task_iterator
-        && extension->task_iterator->supportRerunTask())
-    {
-        pipeline.setSwarmAggregationRetryMerge(true);
-    }
+bool ReadFromCluster::needsSwarmAggregationRetryMerge() const
+{
+    return processed_stage == QueryProcessingStage::WithMergeableState
+        && typeid_cast<const StorageObjectStorageCluster *>(storage.get());
 }
 
 ContextPtr ReadFromClusterQuery::createRemoteContext() const
@@ -1182,13 +1180,12 @@ void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, c
         processors.emplace_back(processor);
 
     pipeline.init(std::move(pipe));
+}
 
-    if (processed_stage == QueryProcessingStage::WithMergeableState
-        && extension.task_iterator
-        && extension.task_iterator->supportRerunTask())
-    {
-        pipeline.setSwarmAggregationRetryMerge(true);
-    }
+bool ReadFromClusterQuery::needsSwarmAggregationRetryMerge() const
+{
+    return processed_stage == QueryProcessingStage::WithMergeableState
+        && typeid_cast<const StorageObjectStorageCluster *>(driver_storage.get());
 }
 
 void ReadFromClusterQuery::describeActions(FormatSettings & format_settings) const

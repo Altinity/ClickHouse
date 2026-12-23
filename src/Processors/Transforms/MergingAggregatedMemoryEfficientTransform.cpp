@@ -659,7 +659,6 @@ MergingRepeatedAggregationBucketsTransform::MergingRepeatedAggregationBucketsTra
     ContextPtr context_)
     : IProcessor({*input_header_}, {*output_header_})
     , input_header(std::move(input_header_))
-    , output_header(std::move(output_header_))
     , params(std::move(params_))
     , final(final_)
     , context(std::move(context_))
@@ -748,18 +747,18 @@ void MergingRepeatedAggregationBucketsTransform::spillIfNeeded()
     {
         auto it = std::prev(buckets.end());
         auto & held = it->second;
-        if (!held.chunk.hasColumns())
+        if (!held.hasColumns())
         {
             buckets.erase(it);
             continue;
         }
 
-        Block block = input_header->cloneWithColumns(held.chunk.getColumns());
+        Block block = input_header->cloneWithColumns(held.getColumns());
         auto stream = std::make_unique<TemporaryBlockStreamHolder>(input_header, temp_data);
         (*stream)->write(block);
         stream->finishWriting();
 
-        retained_bytes -= held.chunk.allocatedBytes();
+        retained_bytes -= held.allocatedBytes();
         spilled_buckets[it->first] = std::move(stream);
         buckets.erase(it);
     }
@@ -791,17 +790,16 @@ void MergingRepeatedAggregationBucketsTransform::absorb(Chunk chunk)
     }
 
     auto & held = buckets[bucket];
-    if (held.chunk.hasColumns())
+    if (held.hasColumns())
     {
-        retained_bytes -= held.chunk.allocatedBytes();
-        held.chunk = mergeBucketChunks(std::move(held.chunk), std::move(incoming), bucket, false, false);
+        retained_bytes -= held.allocatedBytes();
+        held = mergeBucketChunks(std::move(held), std::move(incoming), bucket, false, false);
     }
     else
     {
-        held.chunk = std::move(incoming);
+        held = std::move(incoming);
     }
-    held.is_overflows = false;
-    retained_bytes += held.chunk.allocatedBytes();
+    retained_bytes += held.allocatedBytes();
     spillIfNeeded();
 }
 
@@ -899,7 +897,7 @@ void MergingRepeatedAggregationBucketsTransform::work()
             chunk = restoreSpilledBucket(bucket);
         else
         {
-            chunk = std::move(buckets[bucket].chunk);
+            chunk = std::move(buckets[bucket]);
             buckets.erase(bucket);
         }
 
