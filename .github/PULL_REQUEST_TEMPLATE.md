@@ -28,8 +28,8 @@
 - [ ] <!---ci_exclude_performance--> Performance tests
 - [ ] <!---ci_exclude_aarch64|arm-->  Aarch64 tests
 - [ ] <!---ci_exclude_asan--> All with ASAN
-- [ ] <!---ci_exclude_tsan--> All with TSAN
-- [ ] <!---ci_exclude_msan--> All with MSAN
+- [x] <!---ci_exclude_tsan--> All with TSAN
+- [x] <!---ci_exclude_msan--> All with MSAN
 - [ ] <!---ci_exclude_ubsan--> All with UBSAN
 - [x] <!---ci_exclude_coverage--> All with Coverage
 - [ ] <!---ci_exclude_regression--> All Regression
