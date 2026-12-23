@@ -454,7 +454,7 @@ answer. A `Gc` instance keeps the size between rounds.
 - `cas_gc_blob_delete_max_keys_in_flight` is a target for one wave, not a hard cap: each worker gets at least one key.
 - The trial figures are fitted to AWS S3 and RustFS. Another store may keep a size that is not its best.
 
-The rules and figures are at `BlobChunkSize` in `Gc/CasGc.h`. The settings are in
+The rules and figures are at `AdaptiveDeleteChunkSize` in `Gc/CasGcAdaptiveDeleteChunkSize.h`. The settings are in
 [blob-delete size](/antalya/cas/configuration#gc-blob-delete-request-size).
 
 ### Outcome logs {#outcome-logs}
