@@ -4,7 +4,7 @@
 #   insert into several parts or make the part `Wide`.
 
 # A `Compact` part on a content-addressed disk is one blob, `data.bin`: its small metadata files are kept in the part
-# manifest. The small-parts advice of `docs/en/antalya/cas/tuning.md` rests on this. The inserted block is about 23 MiB
+# manifest. The small-parts advice of `docs/en/antalya/cas/deployment.md` rests on this. The inserted block is about 23 MiB
 # uncompressed: above the default `min_bytes_for_wide_part` of 10 MiB, below the recommended 150 MiB, so the part is
 # `Compact` only with the recommended setting.
 

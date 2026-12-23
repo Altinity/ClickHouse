@@ -35,8 +35,8 @@ using PartWriteTxnPtr = std::shared_ptr<PartWriteTxn>;
 ///                          `Present`+identity-match recovery rule fires only from here (or `Live`).
 ///   - `IdentityLost`     — the pool sentinels are authoritatively absent (both KeyAbsent), or a
 ///                          remount found the owner at another life: fail-loud and TERMINAL. The remount/GC workers self-exit;
-///                          matching-sentinel reappearance does NOT auto-revive it; recovery is a
-///                          restart or `SYSTEM CAS FORGET`.
+///                          matching-sentinel reappearance does NOT auto-revive it. A restart can come back
+///                          with an empty disk.
 ///   - `Vanished*`        — fully terminal truth: the data root was replaced by a foreign pool, or the
 ///                          disk was decommissioned by `FORGET`. Store-class access fails loud from here.
 enum class PoolLifecycle : uint8_t
@@ -361,7 +361,7 @@ public:
     /// worker must stop: a published terminal `Vanished` intent (`vanished_intent` — set early by
     /// FORGET, or by a natural `enterVanished`, and already subsuming every settled `Vanished*` state since
     /// it is published before the state store) OR `IdentityLost` (a fail-loud TERMINAL state — no
-    /// demoted observer; recovery is restart or FORGET). Consulted by `scheduleRemount` before arming and by
+    /// demoted observer, no recovery in this process). Consulted by `scheduleRemount` before arming and by
     /// the remount loop at every step boundary. (The GC scheduler applies the same three-way test through
     /// `Pool`.)
     bool remountTerminal() const

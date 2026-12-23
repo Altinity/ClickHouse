@@ -560,7 +560,7 @@
   {
    "type": "timeseries",
    "title": "Throttling, errors and CAS retries per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see the README of the kit.",
    "targets": [
     {
      "refId": "A",

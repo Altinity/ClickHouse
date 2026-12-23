@@ -2245,8 +2245,9 @@ TEST(CASGCPhaseNames, KeysOfEveryPhase)
     EXPECT_EQ(declaredKeys(&gcPhaseKeys), kRecordedPhaseKeys);
 }
 
-/// The published keys are the rows of the phase-metrics table of the docs page, in both directions. The test runs
-/// from the build directory or the repository root, so it looks for the page in the current directory and its parents.
+/// The published keys are the keys of the rows of the phase-metrics table of the docs page, in both directions. A row may
+/// name several keys. The test runs from the build directory or the repository root, so it looks for the page in the
+/// current directory and its parents.
 TEST(CASGCPhaseNames, PublishedKeysAreTheDocumentedOnes)
 {
     namespace fs = std::filesystem;
@@ -2269,10 +2270,15 @@ TEST(CASGCPhaseNames, PublishedKeysAreTheDocumentedOnes)
             in_section = line.find("{#phase-metrics}") != String::npos;
             continue;
         }
-        static const std::regex row(R"(^\| `(\w+)` \| `(\w+)` \|)");
+        static const std::regex row(R"(^\| `(\w+)` \| ((?:`\w+`(?:, )?)+) \|)");
+        static const std::regex key(R"(`(\w+)`)");
         std::smatch match;
         if (in_section && std::regex_search(line, match, row))
-            documented[match[1].str()].insert(match[2].str());
+        {
+            const String keys = match[2].str();
+            for (std::sregex_iterator it(keys.begin(), keys.end(), key), end; it != end; ++it)
+                documented[match[1].str()].insert((*it)[1].str());
+        }
     }
     EXPECT_EQ(documented, declaredKeys(&gcPublishedPhaseKeys));
 }

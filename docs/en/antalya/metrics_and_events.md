@@ -14,7 +14,8 @@ This page lists profile events and current metrics specific to this Antalya buil
 Each row is the name and the `description` the server returns from
 [`system.events`](/operations/system-tables/events) or
 [`system.metrics`](/operations/system-tables/metrics). The text is the documentation string in
-`src/Common/ProfileEvents.cpp` or `src/Common/CurrentMetrics.cpp`.
+`src/Common/ProfileEvents.cpp` or `src/Common/CurrentMetrics.cpp`. The content-addressed storage
+rows are the exception: their descriptions are shortened, and the server returns the full text.
 
 Profile events are cumulative counters. A counter that has never incremented is absent from
 `system.events` unless the query sets `system_events_show_zero_values = 1`. A server restart resets
@@ -53,7 +54,8 @@ ORDER BY metric
 ### Content-addressed storage {#cas}
 
 Counters for [content-addressed storage](/antalya/cas). For which of them to watch first, see
-[CAS monitoring](/antalya/cas/operations/monitoring).
+[CAS monitoring](/antalya/cas/operations/monitoring#key-metrics). The descriptions below are
+shortened. `system.events` returns the full text of each.
 
 #### Lifecycle {#cas-lifecycle}
 
@@ -61,9 +63,9 @@ Pool lifecycle and teardown. A non-zero value here is an incident signal.
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASDetachedWorkDrainTimeouts` | `Number` | Counts CAS storage teardowns whose bounded wait for detached background work expired with work still in flight. The teardown proceeds, but for that teardown it could not be established that no tracked task still holds the pool. Expected to stay at zero. |
-| `CASDisksIdentityLost` | `Number` | Counts CAS pools that entered the IdentityLost lifecycle state: the pool sentinels (_pool_meta and the owner anchor) were observed authoritatively absent (both KeyAbsent), or a self-remount found the owner foreign, retired or at another life (also the admin pool of a SYSTEM CAS DROP POOL MEMBER run whose own claim was lost; its log line names the run). IdentityLost is a fail-loud TERMINAL state -- store-class access fails loud from this point and this pool's background threads (remount + GC) self-exit; there is no observer. Recover by SYSTEM CAS FORGET or a restart; a restart is refused while the owner is another server's or the sentinels are gone over existing data, and a matching-sentinel restore does not auto-revive. |
-| `CASDisksVanished` | `Number` | Counts CAS pools that entered a terminal Vanished lifecycle state (replaced / forgotten): the pool's data root was proven foreign (pool_id mismatch) or was decommissioned by SYSTEM CAS FORGET. The disk stays registered but store-class access fails loud with a typed error naming the sub-state; restart re-registers the name. |
+| `CASDetachedWorkDrainTimeouts` | `Number` | Teardowns of a CAS disk whose wait for detached background work ran out with work still in flight. The teardown goes on. Expected to stay at zero. |
+| `CASDisksIdentityLost` | `Number` | Pools that entered the terminal `IdentityLost` state: the pool identity objects were absent, or the owner is another server's. Access fails and the background threads of the pool exit. Before you restart, read [identity errors](/antalya/cas/reference/errors#identity-and-members): the server can come back with an empty disk. See [`state`](/operations/system-tables/cas_disks#states). |
+| `CASDisksVanished` | `Number` | Pools that entered a terminal `PoolReplaced` or `PoolForgotten` state: the pool prefix holds another pool, or `SYSTEM CAS FORGET` disabled the disk on this server. Access fails. A restart registers the name again. |
 
 #### Objects written, reused and deleted {#cas-objects}
 
@@ -71,16 +73,16 @@ What part writes and GC did to blobs and manifests, in objects and payload bytes
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASBlobsDeleted` | `Number` | Number of CAS blob body deletes GC sent that the store answered as removed or already absent. A body already gone before the delete step, or replaced by a writer, is not counted. |
-| `CASBlobsDeletedBytes` | `Bytes` | Payload bytes, without the blob header, of the bodies counted by `CASBlobsDeleted`, from the size GC recorded when it condemned each one. |
-| `CASBlobsReused` | `Number` | Number of times a part write needed a CAS blob and used a body already present instead of uploading it: found by `HEAD`, or trusted through a published manifest. Counted per use, not per distinct blob. |
+| `CASBlobsDeleted` | `Number` | Blob body deletes that GC sent and the store answered as removed or already absent. |
+| `CASBlobsDeletedBytes` | `Bytes` | Payload bytes (header excluded) of the bodies counted by `CASBlobsDeleted`, from the size GC recorded when it condemned them. |
+| `CASBlobsReused` | `Number` | Times a part write needed a blob and used a body already in the pool instead of uploading it. Counted per use, not per distinct blob. |
 | `CASBlobsReusedBytes` | `Bytes` | Payload bytes of the blobs counted by `CASBlobsReused`. |
-| `CASBlobsWritten` | `Number` | Number of CAS blob bodies a part write published and received a success answer for, including uploads over a body with a deletion intent and server-side copies. A publication whose answer was lost and whose body the next attempt finds present counts in `CASBlobsReused` instead. |
-| `CASBlobsWrittenBytes` | `Bytes` | Payload bytes, without the blob header, of the bodies counted by `CASBlobsWritten`. |
-| `CASBlobsWrittenOverIntent` | `Number` | Number of CAS blob writes that found the body's incarnation under a deletion intent and published the body again instead of adopting it. Also counted in `CASBlobsWritten`. |
-| `CASInlineFilesWrittenBytes` | `Bytes` | Payload bytes of the files stored inside the manifests counted by `CASManifestsWritten`. |
-| `CASManifestsDeleted` | `Number` | Number of CAS manifest keys in successful GC delete calls, including keys those calls report already absent. |
-| `CASManifestsWritten` | `Number` | Number of CAS part manifests a part write wrote, counted when the store confirms the write. A manifest of a part write that fails later still counts. |
+| `CASBlobsWritten` | `Number` | Blob bodies a part write published and got a success answer for, including uploads over a body with a deletion intent and server-side copies. |
+| `CASBlobsWrittenBytes` | `Bytes` | Payload bytes (header excluded) of the bodies counted by `CASBlobsWritten`. |
+| `CASBlobsWrittenOverIntent` | `Number` | Blob writes that found the body under a deletion intent and published it again instead of adopting it. Also counted in `CASBlobsWritten`. |
+| `CASInlineFilesWrittenBytes` | `Bytes` | Payload bytes of the small files stored inside the manifests counted by `CASManifestsWritten`. |
+| `CASManifestsDeleted` | `Number` | Manifest keys in successful GC delete calls, including keys the call reports as already absent. |
+| `CASManifestsWritten` | `Number` | Part manifests a part write wrote, counted when the store confirms the write. A manifest of a write that fails later still counts. |
 
 #### Blob requests {#cas-blob-requests}
 
@@ -90,8 +92,8 @@ under [requests of one query](#cas-requests-of-one-query).
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASBlobPublishAttemptFailed` | `Number` | Number of CAS blob publication attempts that failed with an ambiguous or retryable error. The writer observes the blob again and publishes a fresh envelope, up to the attempt limit. |
-| `CASBlobPublishGaveUp` | `Number` | Number of CAS blob publications that ended with an exception after at least one failed attempt, for example at the attempt limit or the deadline. |
+| `CASBlobPublishAttemptFailed` | `Number` | Blob publication attempts that failed with an ambiguous or retryable error. The writer observes the blob again and publishes anew, up to the attempt limit. |
+| `CASBlobPublishGaveUp` | `Number` | Blob publications that ended with an exception after at least one failed attempt (attempt limit or deadline). `CASRequestGaveUp` does not count it, and it does not say how the parent `INSERT`, merge or mutation ended: first check the exception in `system.query_log`. A query stopped after a failed attempt also counts. |
 
 #### Conditional batch delete {#cas-bulk-delete}
 
@@ -109,7 +111,7 @@ be stored inline at commit.
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASInlineWriteMemoryBudgetSpills` | `Number` | Number of CAS inline-candidate files spilled to local staging because their transaction could not reserve more payload memory. |
+| `CASInlineWriteMemoryBudgetSpills` | `Number` | Files that could be stored inline but went to local staging because their transaction could not reserve more payload memory. |
 
 #### Garbage collection {#cas-gc}
 
@@ -118,20 +120,20 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASGCFoldsSuppressed` | `Number` | Number of CAS GC folds with blob-body and deletion-intent deletion disabled because of an anomaly, an incomplete reference frontier, a held namespace, an unconfirmed parent, or a stop request seen during intake. In system.cas_gc_log, the RoundFinish row reports is_deletion_suppressed and namespaces_held, and the ReduceBlobReferences phase reports is_frontier_complete and is_parent_unconfirmed when reduction completes; after an intake abort the namespaces_held tally can differ from the holds the seal carries. If the fold seal was written, inspect ref_lives in cas-inspect output for coverage.hold.reason. The suppression log reports when the round was asked to stop. |
-| `CASGCNamespaceCleanupLeaks` | `Number` | Number of dead-life namespace objects whose reclamation the perpetual janitor could not confirm because HEAD, exact-delete or a batch delete failed. Each occurrence is logged with the key, or the first key of the batch, and remains leak-only: it neither suppresses destructive GC nor blocks catalog lifecycle progress. |
-| `CASGCRetiredBodyDeleteFailed` | `Number` | Counts each CAS GC pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
-| `CASGCStuckRemovals` | `Number` | Number of times GC planning observed a `Removing` namespace that had been removing for at least `gc_stuck_removal_rounds` rounds (default 10) without terminal cleanup evidence. Counted once per namespace per planning pass; diagnostic only, with no effect on folding, suppression, appends, or deletion. |
-| `CASGCReadAheadHits` | `Number` | Number of CAS GC reads whose request was started ahead of the fold reaching it. Counted once per read family per round, over checkpoints, ref logs, manifests, and the `HEAD`s of `pending` and spared rows. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
-| `CASGCReadAheadMisses` | `Number` | Number of CAS GC reads the fold made inline because nothing had started them ahead. All reads at `cas_gc_io_concurrency` 1. Counted once per read family per round. |
-| `CASGCReadAheadWasted` | `Number` | Number of CAS GC reads started ahead and never taken by the fold, for example the ref logs read ahead of a walk that stops at a hold or at the end of its time slice. Counted once per read family per round. |
-| `CASGCRoundsFailed` | `Number` | Number of CAS GC round attempts on this server that ended `Failed`: an exception that no stop caused, or a queued rebuild that refuses. Two refusals are not counted: another leader holds the lease, or `gc/state` is readable and the request has no `FORCE`; the second still writes a `Failed` row to `system.cas_gc_log`. Healthy value: zero or rare. A rebuild request refused before any round is queued, such as a rebuild without `FORCE` on a healthy pool, raises `BAD_ARGUMENTS` and is not counted. A failed ordinary round is retried at a later tick, so an isolated failure is not damage. |
-| `CASFsckRunsFailed` | `Number` | Number of `SYSTEM CAS FSCK` runs on this server that ended with an exception, for example a store error during the scan. The `CASFsck*` metrics still show the previous run, so a failed run is visible only here. A run refused before the scan starts, such as on a disk that is not live, is not counted. Healthy value: zero. |
-| `CASGCRoundsCancelled` | `Number` | Number of CAS GC round attempts on this server that ended `Cancelled`: `SYSTEM CAS GC STOP`, a killed manual query, or the disk teardown stopped them. Expected after a stop and at shutdown. |
-| `CASGCUnappliedFoldedTransactions` | `Number` | Number of ref transactions a GC round folded and merged but whose blob deltas never reached a shard reducer. Always 0 on a healthy round; a nonzero value fails the round closed, because the round would otherwise advance its fold cursor past a transaction it never applied. |
-| `CASGCUndecodableBlobBody` | `Number` | Number of blob bodies a CAS GC round met that are shorter than the pool's blob envelope. `GC` records no row for such a body, carries an existing row unchanged and deletes nothing. See [a body `GC` cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body). |
-| `CASGCUnmatchedRemoveDeltas` | `Number` | Number of CAS GC in-degree removal deltas that matched no existing source edge. The in-degree model is a set, not a counter, so this is a per-key no-op by design and never causes a false deletion — but a persistent nonzero rate means removal deltas are reaching the reducer without their matching activation, which is a correctness signal. |
-| `CASMountsFencedByGC` | `Number` | Number of expired CAS mount slots newly fenced by GC on this server, counted once per slot fenced. A non-zero value indicates stale mounts or heartbeat delays. |
+| `CASGCFoldsSuppressed` | `Number` | GC folds that ran with blob and deletion-intent deletion switched off: an anomaly, an incomplete reference frontier, a held table, an unconfirmed parent, or a stop request during the intake. See `is_deletion_suppressed` in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#columns). |
+| `CASGCNamespaceCleanupLeaks` | `Number` | Objects of dropped tables that the GC janitor could not confirm as deleted, because `HEAD` or a delete failed. Each is logged. It only leaves objects behind: it does not stop GC. |
+| `CASGCRetiredBodyDeleteFailed` | `Number` | `pending` rows whose `HEAD` before the delete failed, or without a recorded answer to their body delete. A failure leaves the round uncommitted. |
+| `CASGCStuckRemovals` | `Number` | Times GC planning saw a `Removing` table that had been removing for at least 10 rounds (built in, not a setting) without cleanup evidence. Diagnostic only. |
+| `CASGCReadAheadHits` | `Number` | GC reads started ahead of the fold and used by it. Counted once per read family per round. Compare with `CASGCReadAheadMisses` and `CASGCReadAheadWasted`. |
+| `CASGCReadAheadMisses` | `Number` | GC reads the fold made inline because nothing had started them ahead. All reads at `cas_gc_io_concurrency` 1. |
+| `CASGCReadAheadWasted` | `Number` | GC reads started ahead and never taken by the fold, for example reads past a hold or past the end of the time slice. |
+| `CASGCRoundsFailed` | `Number` | GC round attempts on this server that ended `Failed`: an exception that no stop caused, or a queued rebuild that refused. A refusal because another leader holds the lease, or because `gc/state` is readable and the request has no `FORCE`, is not counted. A failed scheduled round is retried at a later tick. Healthy value: zero or rare. A steady rate means GC makes no progress: see `last_error` in `system.cas_gc`. |
+| `CASFsckRunsFailed` | `Number` | `SYSTEM CAS FSCK` runs on this server that ended with an exception. The `CASFsck*` metrics still show the previous run. A run refused before the scan starts is not counted. Healthy value: zero. A run stopped by `KILL QUERY` or `max_execution_time` is not counted. |
+| `CASGCRoundsCancelled` | `Number` | GC round attempts on this server that ended `Cancelled` by `SYSTEM CAS GC STOP`, a killed manual query or a disk teardown. Expected after a stop and at shutdown. A stop later in a round lets the round finish and is not counted. A rate without a stop, a killed query or a teardown is a finding. |
+| `CASGCUnappliedFoldedTransactions` | `Number` | Ref transactions a GC round folded and merged but whose blob deltas never reached a shard reducer. A nonzero value fails the round. |
+| `CASGCUndecodableBlobBody` | `Number` | Blob bodies a GC round met that are shorter than the blob header. GC records no row for such a body and deletes nothing. See [a body GC cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body). The key is in the log and in a `BlobHeaderValidate` row of `system.cas_log`. |
+| `CASGCUnmatchedRemoveDeltas` | `Number` | GC removal deltas that matched no existing source edge. Harmless as a single event. A persistent nonzero rate means removals reach the reducer without their activation: a correctness signal. |
+| `CASMountsFencedByGC` | `Number` | Expired mount leases that GC on this server newly fenced. A nonzero value means stale mounts or heartbeat delays. Check `system.cas_pool_members` (`state != 'Live'`) for a member that should have unmounted cleanly. |
 
 #### References {#cas-references}
 
@@ -139,25 +141,25 @@ These counters cover ref-log appends, recovery, snapshots, and reachability edge
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASRefAppendOccupantUnreadable` | `Number` | Number of CAS ref-log appends that met a DIFFERENT object at the id they derived and could not read it to tell a successor's tombstone from a breach of mount write-exclusivity. The decision is deferred to the next attempt, which re-derives the same id. Sustained growth means a real breach may be going unreported: the loud interference path is only reached once the occupant can be read. |
-| `CASRefAppendTombstoneWritten` | `Number` | Number of CAS ref tombstones an append lane wrote before the first record of its epoch. After an unclean predecessor, recovery writes the tombstone instead (`CASRefRecoveryEpochSealed`). |
-| `CASRefAppendUnwedged` | `Number` | Number of CAS ref-log append lanes recovered after an uncertain PUT was later observed durable. A non-zero value indicates transient write uncertainty. |
-| `CASRefAppendWedged` | `Number` | Number of CAS ref-log append lanes that exhausted retries after an uncertain PUT. A non-zero value indicates ref-log progress may be stalled. |
-| `CASRefBatchFlushes` | `Number` | Number of committed CAS ref-log batch flushes. Compare with CASRefBatchedMutations to assess batching efficiency. |
-| `CASRefBatchedMutations` | `Number` | Number of CAS ref mutations committed through the per-namespace batching queue. Growth indicates reference-write activity. |
-| `CASRefCatalogConflictPause` | `Number` | Number of pauses of positive length the reference catalog update loop took after losing a race to another writer, with no transport fault settled by the loss. The first clean loss of a run incurs no pause if retried and is not counted. |
-| `CASRefCheckpointNotAdvanced` | `Number` | Number of CAS ref-table snapshot publications whose `_ckpt` checkpoint could not be advanced (fenced out, refused, contended, or failed). The snapshot body is durable but is not yet cleanup-authoritative; a non-zero value means recovery keeps replaying from an older base. |
-| `CASRefCleanupStoppedAuthorityUnverified` | `Number` | Number of ref cleanup passes stopped because the catalog or `gc/state` could not be read, `gc/state` was absent, or the catalog was ambiguous. A non-zero value means cleanup could not verify its authority; the warning log line names the cause. |
-| `CASRefNeedsRecovery` | `Number` | Number of CAS ref append lanes moved to `NeedsRecovery` because a known-durable transaction could not be installed. Such a lane refuses writes, snapshots, and confirmation until durable replay completes. |
-| `CASRefQueueWaitMicroseconds` | `Microseconds` | Total time CAS ref writers spent from enqueue to the completion of their batch, in microseconds. Compare its rate with `CASRefBatchedMutations` and store latency before blaming contention. |
-| `CASRefRecoveryEpochSealed` | `Number` | Number of CAS ref tombstones written by recovery. Recovery writes one only when the epoch its chain ends in may have ended uncleanly, so growth follows unclean restarts; after a clean farewell the append lane writes the tombstone (`CASRefAppendTombstoneWritten`). |
-| `CASRefRecoveryRetries` | `Number` | Number of CAS ref-table recovery attempts retried after a transient object-store error before the table's load fails. A non-zero value indicates transient object-store disruption during table startup. |
-| `CASRefRecoveryStreamHole` | `Number` | Number of times ref-table recovery found a missing record below a same-epoch seal. Recovery restarts while its budget lasts, because a racing cleanup also looks like this; a fresh increase together with a recovery failure naming the hole means corruption. A historical increment survives a successful recovery. |
-| `CASRefRollbackBestEffortDropFailed` | `Number` | Number of rollback cleanup drops that hit a backend failure. A non-zero value means refs may remain live and GC may be delayed. |
-| `CASRefSnapshotPublishDispatched` | `Number` | Number of background CAS ref-table snapshot publications started. High values indicate frequent threshold or read-triggered publishing. |
-| `CASRefSnapshotPutBytes` | `Bytes` | Total bytes written to CAS ref-table snapshots. A high value indicates frequent or large snapshot publication. |
-| `CASRefSnapshotPublishBackoffs` | `Number` | Number of CAS ref-table snapshot publications put into backoff after a non-committed result. A non-zero value indicates write failure or uncertainty. |
-| `CASRefTableEvictions` | `Number` | Number of CAS ref-cache table evictions caused by the memory budget. Growing values indicate a small cache and more recovery I/O. |
+| `CASRefAppendOccupantUnreadable` | `Number` | Ref-log appends that met a different object at the id they derived and could not read it. The next attempt decides. Sustained growth means a breach of mount exclusivity may go unreported. |
+| `CASRefAppendTombstoneWritten` | `Number` | Ref tombstones an append lane wrote before the first record of its epoch. After an unclean predecessor, recovery writes it instead (`CASRefRecoveryEpochSealed`). |
+| `CASRefAppendUnwedged` | `Number` | Ref-log append lanes that recovered after an uncertain `PUT` was later observed durable. A nonzero value means transient write uncertainty. |
+| `CASRefAppendWedged` | `Number` | Ref-log append lanes that used up their retries after an uncertain `PUT`. A nonzero value means ref-log progress may be stalled. |
+| `CASRefBatchFlushes` | `Number` | Committed ref-log batch flushes. Compare with `CASRefBatchedMutations` to see batching efficiency. |
+| `CASRefBatchedMutations` | `Number` | Ref mutations committed through the per-table batching queue. Growth means ref-write activity. |
+| `CASRefCatalogConflictPause` | `Number` | Pauses of the ref catalog update loop after it lost a race to another writer with no transport fault. The first clean loss of a run has no pause and is not counted. |
+| `CASRefCheckpointNotAdvanced` | `Number` | Ref-table snapshot publications whose `_ckpt` checkpoint could not be advanced (fenced out, refused, contended or failed). The snapshot is durable but not yet used for cleanup. Recovery replays from an older base. |
+| `CASRefCleanupStoppedAuthorityUnverified` | `Number` | Ref cleanup passes stopped because the catalog or `gc/state` could not be read, `gc/state` was absent, or the catalog was ambiguous. The warning in the log names the cause. |
+| `CASRefNeedsRecovery` | `Number` | Ref append lanes moved to `NeedsRecovery` because a durable transaction could not be installed. Such a lane refuses writes, snapshots and confirmation until durable replay completes. Recovery can already be complete: check the log for recovery warnings. `namespaces_wedged` in `system.cas_disks` counts unresolved appends only and can be `0` while recovery is required. |
+| `CASRefQueueWaitMicroseconds` | `Microseconds` | Total time ref writers spent from enqueue to the completion of their batch. Compare its rate with `CASRefBatchedMutations` and store latency before blaming contention. |
+| `CASRefRecoveryEpochSealed` | `Number` | Ref tombstones written by recovery, only when the epoch a chain ends in may have ended uncleanly. Growth follows unclean restarts. |
+| `CASRefRecoveryRetries` | `Number` | Ref-table recovery attempts retried after a transient store error. A nonzero value means transient store trouble during table startup. |
+| `CASRefRecoveryStreamHole` | `Number` | Times ref-table recovery found a missing record below a same-epoch seal. Recovery restarts while its budget lasts, because a racing cleanup looks the same. An increase together with a recovery failure naming the hole means corruption. |
+| `CASRefRollbackBestEffortDropFailed` | `Number` | Rollback cleanup drops that hit a backend failure. A nonzero value means refs may stay live and GC may be delayed. |
+| `CASRefSnapshotPublishDispatched` | `Number` | Background ref-table snapshot publications started. High values mean frequent threshold or read-triggered publishing. |
+| `CASRefSnapshotPutBytes` | `Bytes` | Total bytes written to ref-table snapshots. A high value means frequent or large snapshot publication. |
+| `CASRefSnapshotPublishBackoffs` | `Number` | Snapshot publications put into backoff after a non-committed result. A nonzero value means write failure or uncertainty. |
+| `CASRefTableEvictions` | `Number` | Ref-cache table evictions caused by the memory budget. Growth means a small cache and more recovery I/O. |
 
 #### Deletion intents {#cas-deletion-intents}
 
@@ -166,11 +168,11 @@ decisions that read them.
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASBlobPublishDigestMismatch` | `Number` | Number of streamed CAS blob publications refused because the payload did not hash to the blob's key. Any non-zero value means a corrupted or changed source. |
-| `CASBlobReuseTokenRejected` | `Number` | Number of CAS blob writes that found a body whose token names no incarnation and published the body again instead of adopting it. |
-| `CASGCIntentCreatesUnconfirmed` | `Number` | Number of CAS deletion-intent creates the GC could not confirm; the blob stays a candidate and is retried in a later round. Sustained growth indicates object storage errors or foreign bytes at an intent key. |
-| `CASGCIntentStandingAnomaly` | `Number` | Number of CAS GC `standing` rows whose decision `HEAD` showed their own token again after their body delete was answered. The row is carried and nothing is deleted. |
-| `CASGCIntentTokenRejected` | `Number` | Number of CAS GC blob observations whose token names no incarnation, so no deletion intent can be keyed by it. Such a body is never deleted by the GC. |
+| `CASBlobPublishDigestMismatch` | `Number` | Streamed blob publications refused because the payload did not hash to the blob key. Any nonzero value means a corrupted or changed source. |
+| `CASBlobReuseTokenRejected` | `Number` | Blob writes that found a body whose token names no incarnation and published the body again instead of adopting it. |
+| `CASGCIntentCreatesUnconfirmed` | `Number` | Deletion-intent creates GC could not confirm. The blob stays a candidate and a later round retries. Sustained growth means store errors, or foreign bytes at an intent key. A refused create fails the round and is not counted. |
+| `CASGCIntentStandingAnomaly` | `Number` | `standing` rows whose decision `HEAD` showed their own token again after the body delete was answered. GC carries the row and deletes nothing. |
+| `CASGCIntentTokenRejected` | `Number` | Blob observations whose token names no incarnation, so no deletion intent can be keyed by it. GC never deletes such a body. Check the `ETag` form of the store. |
 
 #### Mounts {#cas-mounts}
 
@@ -179,13 +181,13 @@ window.
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASMountExclusivityViolation` | `Number` | Counts CAS mount releases where a runtime that still BELIEVED IT OWNED the mount (no deposition ever observed) found a FOREIGN occupant in the slot. This is the single-writer guarantee being broken, not a failover: the release refuses, the slot is left untouched, and the write fence is latched so the runtime stops trusting itself. This must always be zero. |
-| `CASMountLeasesLost` | `Number` | Counts exactly once per operational CAS mount-lease Live-to-TransientNotLive loss/recovery generation. The initiating external loss or the first ordinary terminal renewal consumer owns the increment; parked/classification/shutdown paths do not duplicate it. |
-| `CASMountWritePauses` | `Number` | Number of pauses of CAS writes on this server because the mount lease had too little time left for a write, counted once per lease deadline under which writes were seen paused. A pause is seen at a renewal attempt, at an asynchronous metrics update or at a read of `system.cas_disks`, so one that ends before any of them is not counted. A renewal that commits a deadline still inside the closing window continues the pause under a new deadline and counts again. A pause after the lease was lost is counted in `CASMountLeasesLost` instead. The asynchronous metric `CASDiskIsLive` is the alert signal; this counter shows how often it happened. |
-| `CASMountRenewalRetries` | `Number` | Number of physical conditional renewal PUTs sent after the first attempt of one logical CAS mount-lease renewal. |
-| `CASAdmissionRefusedReads` | `Number` | Number of reads of CAS table refs (listing parts, opening the files of a part, checking that a table exists) refused at the admission check of the read because the mount lease had too little time left or was lost, or the table's runtime was detached. The query fails with code 210 and, for a short lease, a retry after the next confirmed renewal helps. One query can count several times if it retries or reads several tables. A rate that stays above zero means the lease is not renewed in time: see `CASMountWritePauses` and the state of the disk in `system.cas_disks`. A read of a table that is not loaded yet, which the request engine refuses on its own request, fails with that refusal's message and is not counted. |
-| `CASAdmissionRefusedWrites` | `Number` | Number of write-path admissions of CAS table refs (publishing, committing or removing parts and tables, and the recovery of a table's refs) refused because the mount lease had too little time left or was lost, or the table's runtime was detached. The query fails with code 210. One insert can count more than once if it passes several admission points before it fails. A rate that stays above zero means writes are paused or the disk lost its lease: check `CASDiskIsLive` and `system.cas_disks`. A refusal met inside a read that recovers a table is counted here, not in `CASAdmissionRefusedReads`. An `INSERT` refused earlier, at the upload of the part manifest (`was not sent: the mount lease has too little time left`), is not counted here: see `CASRequestGaveUp` and `CASRetryLater`. |
-| `CASMountRenewalDeadlineExceeded` | `Number` | Number of bounded CAS mount-lease renewals (the startup and remount re-anchors, and the background renewal of a pool opened for decommission) stopped by the external lease-safety deadline. Growth means the last confirmed lease no longer had enough safe time for another physical attempt. |
+| `CASMountExclusivityViolation` | `Number` | Mount releases where the runtime believed it owned the mount but found a foreign holder in the lease. The single-writer guarantee is broken. The release refuses and the write fence latches. Must always be zero. |
+| `CASMountLeasesLost` | `Number` | Losses of an operational mount lease (`Live` to not live), counted once per loss and recovery. |
+| `CASMountWritePauses` | `Number` | Pauses of writes on this server because the mount lease had too little time left, counted once per lease deadline under which writes were seen paused. A pause that ends before a renewal, a metrics update or a read of `system.cas_disks` is not counted. A pause after the lease was lost is in `CASMountLeasesLost`. Alert on the asynchronous metric `CASDiskIsLive`: this counter shows how often it happened. |
+| `CASMountRenewalRetries` | `Number` | Physical conditional renewal `PUT`s sent after the first attempt of one logical lease renewal. |
+| `CASAdmissionRefusedReads` | `Number` | Reads of table refs (listing parts, opening part files, checking a table exists) refused because the mount lease had too little time left or was lost, or the table runtime was detached. The query fails with code 210. For a short lease, a retry after the next confirmed renewal helps. A rate above zero means the lease is not renewed in time: see `CASMountWritePauses` and `system.cas_disks`. Reads fail in the last `cas_lease_safety_margin_ms` before the deadline even when they need no store request. A read of a table that is not loaded yet is not counted. One query can count several refusals when it retries or reads several tables. |
+| `CASAdmissionRefusedWrites` | `Number` | Write-path admissions (publishing, committing or removing parts and tables, recovering table refs) refused for the same causes. The query fails with code 210. One insert can count more than once. A refusal during ref recovery that a read triggered counts here, not in `CASAdmissionRefusedReads`. An `INSERT` refused earlier, at the manifest upload, is counted in `CASRequestGaveUp` and `CASRetryLater` instead. |
+| `CASMountRenewalDeadlineExceeded` | `Number` | Bounded lease renewals (start-up and remount re-anchors, and the background renewal of a member removal) stopped by the lease-safety deadline. Growth means the last confirmed lease had too little safe time for another attempt. |
 
 #### Remount {#cas-remount}
 
@@ -193,8 +195,8 @@ These counters cover whole-chain remount attempts after a mount leaves `Live`.
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASMountRemountsFailed` | `Number` | Number of CAS whole-chain remount attempts that returned without restoring Live, including caught step exceptions. |
-| `CASRemountHeldTransient` | `Number` | Counts CAS remount attempts that could not decide the pool's identity and were held transient: the `_pool_meta` probe was inconclusive or its body could not be decoded (a partially written object, an unreadable store, or a pool whose format this build no longer reads). The mount stays fenced closed and the remount loop retries; a value that keeps growing means the pool will never remount without operator action -- read the accompanying warning for the probe's own reason. |
+| `CASMountRemountsFailed` | `Number` | Remount attempts that returned without restoring `Live`, including caught step exceptions. |
+| `CASRemountHeldTransient` | `Number` | Remount attempts that could not decide the pool identity and were held transient: the `_pool_meta` probe was inconclusive or its body could not be decoded (a partly written object, an unreadable store, or a pool format this build no longer reads). The mount stays fenced and the loop retries. A value that keeps growing means the pool will not remount without operator action: read the warning for the reason. |
 
 #### Request contract {#cas-request-contract}
 
@@ -202,11 +204,11 @@ These counters cover the shared CAS request engine: attempts, reissues, refusals
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASRequestConnectFailureHint` | `Number` | Number of CAS write attempts whose transport error named a failed connection (no free local port, refused or unreachable peer, connect timeout). Under a reissuing policy the engine reissues them after a flat pause without a settle read, when the deadline and the fence admit it. Growth means the server cannot open connections to the object store. |
-| `CASRequestGaveUp` | `Number` | Number of CAS writes that ended without a proven outcome, at a deadline, on a lost mount fence, at the attempt cap, or unresolved. A non-zero value means callers are being asked to retry later. |
-| `CASRequestRefused` | `Number` | Number of CAS writes the store itself refused, proving they never applied: a malformed request, an entity too large, or an access or credential denial that no credential refresh was performed for, either because the disk has no refresh mechanism or because this write had already spent its one refresh. |
-| `CASRequestReissue` | `Number` | Counts CAS retries when the request engine admits them. This includes immediate reissues and retries that begin with a pause. A counted retry can end before another request is sent. |
-| `CASRetryLater` | `Number` | Number of invocations of the retry-later helper of the CAS layer, which creates the error: calls that ended with `NETWORK_ERROR` and a message ending in `retrying later`, for writes, reads and other requests. One error shared by several waiting callers counts once. The count is taken on entry to the helper, where the error is created, not where a caller sees it. A failure that the engine counted in `CASRequestGaveUp` is counted here again when it becomes this error. |
+| `CASRequestConnectFailureHint` | `Number` | Write attempts whose transport error named a failed connection (no free local port, refused or unreachable peer, connect timeout). Growth means the server cannot open connections to the store. Failed reads and read timeouts are not counted: look at `cas_requests_total` with `outcome = 'error'` and at `system.errors`. |
+| `CASRequestGaveUp` | `Number` | Writes that ended without a proven outcome: at a deadline, on a lost mount fence, at the attempt cap, or unresolved. A nonzero value means callers are asked to retry later. Includes a write refused before any request was sent, and a write proven durable that then lost its admission. |
+| `CASRequestRefused` | `Number` | Writes the store refused and proved never applied: a malformed request, an entity too large, or an access or credential denial that got no credential refresh. |
+| `CASRequestReissue` | `Number` | Retries the request engine admits, immediate or after a pause. A counted retry can end before another request is sent. |
+| `CASRetryLater` | `Number` | CAS retry-later errors created on this server (`NETWORK_ERROR` with a message ending in `retrying later`), once even when several callers share one error. A failure counted in `CASRequestGaveUp` is counted here again when it becomes this error. Chart `rate(ClickHouseProfileEvents_CASRetryLater[5m])`. Do not add it to `CASRequestGaveUp`. The matching warnings are rate limited to one per 30 seconds per kind: count the event, not log lines. |
 
 #### Hot-key lane {#cas-hot-key}
 
@@ -214,10 +216,10 @@ These counters cover serialization of writers that share one key and the cache t
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASHotKeyQueueWaitMicroseconds` | `Microseconds` | Total time CAS writers of a shared key waited for the hot-key lane until they held it or left, in microseconds. The holder may be waiting on the store. |
-| `CASHotKeyCacheStarts` | `Number` | Number of hot-key lane holds that started from the pool's last known object instead of a read. |
-| `CASHotKeyReadStarts` | `Number` | Number of hot-key lane holds that started from a read of the key. |
-| `CASHotKeyCacheVerdictsReread` | `Number` | Number of verdicts (a refusal or a decline) a hot-key lane decide rendered on a cached object and that were re-rendered on a fresh read instead of delivered. |
+| `CASHotKeyQueueWaitMicroseconds` | `Microseconds` | Total time writers of a shared key waited for the hot-key lane until they held it or left. |
+| `CASHotKeyCacheStarts` | `Number` | Hot-key lane holds that started from the pool's last known object instead of a read. |
+| `CASHotKeyReadStarts` | `Number` | Hot-key lane holds that started from a read of the key. |
+| `CASHotKeyCacheVerdictsReread` | `Number` | Verdicts (refusal or decline) rendered on a cached object that were rendered again on a fresh read instead of delivered. |
 
 #### Part-folder views {#cas-part-folder}
 
@@ -225,15 +227,15 @@ These counters cover the caches on the read path: the part-folder view cache and
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASPartFolderManifestGets` | `Number` | Number of part-manifest bodies read from the store to build or validate folder views, counted when the body was found. Equals `CASManifestDecodeCacheMisses` while the decode cache is enabled and no read fails. |
-| `CASManifestDecodeCacheHits` | `Number` | Number of manifest reads served from the manifest decode cache without a request. |
-| `CASManifestDecodeCacheMisses` | `Number` | Number of manifest reads that found no cached decode while the cache was enabled, counted before any request. Readers that miss at the same time each count one. Counted before the request, so a read that then fails still counts; `CASPartFolderManifestGets` counts the reads that found the body. |
-| `CASManifestDecodeCacheEvictions` | `Number` | Number of decoded manifests the cache dropped to stay within its byte or entry limit. |
-| `CASPartFolderCacheHits` | `Number` | Number of validated hits in the CAS part-folder view cache. Compare with `CASPartFolderCacheMisses` over the same period. |
-| `CASPartFolderCacheMisses` | `Number` | Number of CAS part-folder view builds with no retained entry. Growing values indicate low cache reuse or folder churn. |
-| `CASPartFolderCacheOversizedBypasses` | `Number` | Number of CAS part-folder views not retained because they exceeded the entry size limit. A non-zero value indicates large folders reduce cache effectiveness. |
-| `CASPartFolderCacheInvalidations` | `Number` | Number of CAS part-folder view cache erases after writes, ref drops, or namespace drops. Growth indicates metadata changes. |
-| `CASPartFolderCacheValidationMismatches` | `Number` | Number of CAS part-folder view lookups that found a retained view of another manifest and rebuilt it. Counted in addition to `CASPartFolderCacheMisses`. A non-zero value indicates concurrent manifest changes or stale views. |
+| `CASPartFolderManifestGets` | `Number` | Part-manifest bodies read from the store to build or validate folder views, counted when the body was found. Equals `CASManifestDecodeCacheMisses` while the decode cache is on and no read fails. |
+| `CASManifestDecodeCacheHits` | `Number` | Manifest reads served from the manifest decode cache without a request. |
+| `CASManifestDecodeCacheMisses` | `Number` | Manifest reads that found no cached decode while the cache was on, counted before the request. Readers that miss together each count one. |
+| `CASManifestDecodeCacheEvictions` | `Number` | Decoded manifests the cache dropped to stay within its byte or entry limit. |
+| `CASPartFolderCacheHits` | `Number` | Validated hits in the part-folder view cache. Compare with `CASPartFolderCacheMisses`. |
+| `CASPartFolderCacheMisses` | `Number` | Part-folder view builds with no retained entry. Growth means low reuse or folder churn. |
+| `CASPartFolderCacheOversizedBypasses` | `Number` | Views not retained because they exceeded the entry size limit. A nonzero value means large folders reduce cache effect. |
+| `CASPartFolderCacheInvalidations` | `Number` | View cache erases after writes, ref drops or table drops. Growth means metadata changes. |
+| `CASPartFolderCacheValidationMismatches` | `Number` | View lookups that found a retained view of another manifest and rebuilt it. Also counted in `CASPartFolderCacheMisses`. A nonzero value means concurrent manifest changes or stale views. |
 
 #### Missing blob bodies {#cas-blob-read}
 
@@ -241,8 +243,8 @@ These counters cover reads of a part file whose blob body the store answered as 
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASBlobReadAbsent` | `Number` | Number of reads of a CAS blob body, named by a part manifest, that the object store answered as absent. Counted for every failed read, with or without a `system.cas_log` row. |
-| `CASBlobReadAbsentRowsSuppressed` | `Number` | Number of `BlobRead` rows not written because the mounted pool had already written 16 such rows in the current fixed 60-second window. |
+| `CASBlobReadAbsent` | `Number` | Reads of a blob body named by a part manifest that the store answered as absent. Counted for every failed read, with or without a `system.cas_log` row. |
+| `CASBlobReadAbsentRowsSuppressed` | `Number` | `BlobRead` rows not written because the pool had already written 16 in the current fixed 60-second window. |
 
 #### Relink confirmation {#cas-relink}
 
@@ -250,13 +252,13 @@ These counters cover fetch-by-relink confirms that this server answered `Unknown
 
 | Event | Type | Description |
 | --- | --- | --- |
-| `CASRelinkConfirmRefusedLaneBroken` | `Number` | Number of CAS fetch-by-relink confirms answered Unknown because the namespace's ref lane is in NeedsRecovery, Closed or Faulted state, or is Writing with nothing carved. A growing value outside induced faults is a lane defect, not load. |
-| `CASRelinkConfirmRefusedLaneWedged` | `Number` | Number of CAS fetch-by-relink confirms answered Unknown because the namespace's ref lane holds an unresolved append (a wedge). Lasts until the next flush or a remount resolves it. |
-| `CASRelinkConfirmRefusedMountCannotSpeak` | `Number` | Number of CAS fetch-by-relink confirms answered Unknown because this mount cannot speak for the namespace: its ref table is unrecovered or mid-recovery, its catalog life was invalidated, its runtime was superseded by a remount, or its mount fence is no longer held. Neither a lane defect nor write load. A growing value means this writer is losing, or has already lost, its claim to the namespace. |
-| `CASRelinkConfirmRefusedRefMutationInFlight` | `Number` | Number of CAS fetch-by-relink confirms this server answered Unknown because a queued or in-flight ref-lane mutation names the asked-about ref or the whole namespace. Expected under write load; the receiver retries the fetch. |
-| `CASRelinkConfirmRefusedSlotMoved` | `Number` | Number of CAS fetch-by-relink confirms that the ref ledger answered Yes but that answered Unknown because this mount could not show that it still owns its lease slot: the slot was absent, held by another writer, fenced by GC or released, a renewal committed between the read and the check, a remount replaced the renewer during the confirm, or no renewer exists (a read-only mount). A takeover, a remount or a read-only mount explains a sustained rise; an isolated increment on a healthy mount is a renewal that committed during the confirm. |
-| `CASRelinkConfirmRefusedSlotUnreadable` | `Number` | Number of CAS fetch-by-relink confirms that the ref ledger answered Yes but that answered Unknown because the read of this mount's lease slot failed: a request error, an admission refused because the mount fence was lost or the lease budget ran out, or an undecodable slot body. Expected during an object-store outage; otherwise check the mount slot. |
-| `CASRelinkConfirmRefusedStateLockBusy` | `Number` | Number of CAS fetch-by-relink confirms answered Unknown because the ref table's state lock was held. Under write load the usual holder is the table's own append leader, arming or installing a chunk; otherwise a recovery, a listing or a snapshot publish. The confirm never waits for it. |
+| `CASRelinkConfirmRefusedLaneBroken` | `Number` | Relink confirms answered `Unknown` because the table's ref lane is in `NeedsRecovery`, `Closed` or `Faulted`, or is `Writing` with nothing carved. Growth outside induced faults is a lane defect, not load. |
+| `CASRelinkConfirmRefusedLaneWedged` | `Number` | Relink confirms answered `Unknown` because the lane holds an unresolved append. It lasts until the next flush or a remount resolves it. |
+| `CASRelinkConfirmRefusedMountCannotSpeak` | `Number` | Relink confirms answered `Unknown` because this mount cannot speak for the table: its ref table is unrecovered, its catalog life was invalidated, a remount superseded its runtime, or its fence is lost. Growth means this writer is losing, or has lost, its claim to the table. |
+| `CASRelinkConfirmRefusedRefMutationInFlight` | `Number` | Relink confirms answered `Unknown` because a queued or in-flight ref mutation names the asked-about ref or the whole table. Expected under write load. The receiver retries the fetch. |
+| `CASRelinkConfirmRefusedSlotMoved` | `Number` | Relink confirms that the ref ledger answered yes but that answered `Unknown` because this mount could not show it still owns its lease (absent, held by another writer, fenced, released, renewed during the confirm, replaced by a remount, or read-only). A sustained rise means a takeover, a remount or a read-only mount. |
+| `CASRelinkConfirmRefusedSlotUnreadable` | `Number` | Relink confirms that the ref ledger answered yes but that answered `Unknown` because the read of this mount's lease failed (request error, refused admission, or undecodable body). Expected during a store outage. |
+| `CASRelinkConfirmRefusedStateLockBusy` | `Number` | Relink confirms answered `Unknown` because the ref table's state lock was held. The confirm never waits for it. |
 
 ### Data lakes {#data-lakes}
 
@@ -470,20 +472,85 @@ This counter is the number of bytes the reader executor delivered to read reques
 
 ### Content-addressed storage {#cas-metrics}
 
-These gauges are the thread-pool occupancy and cache sizes for
-[content-addressed storage](/antalya/cas).
+Gauges of [content-addressed storage](/antalya/cas) in `system.metrics`: thread-pool occupancy and
+cache sizes. The per-disk gauges are the [asynchronous metrics](#cas-async-metrics).
 
 | Metric | Description |
 | --- | --- |
-| `CASBlobUploadPoolThreads` | Number of threads in the CAS blob upload thread pool. |
-| `CASBlobUploadPoolThreadsActive` | Number of threads in the CAS blob upload thread pool running a task. |
-| `CASBlobUploadPoolThreadsScheduled` | Number of queued or active jobs in the CAS blob upload thread pool. |
-| `CASHotKeyCacheBytes` | Bytes retained by the CAS hot-key lane's cache of last known objects |
-| `CASHotKeyCacheEntries` | Entries retained by the CAS hot-key lane's cache of last known objects |
-| `CASManifestDecodeCacheBytes` | Bytes retained by the CAS manifest decode cache |
-| `CASManifestDecodeCacheEntries` | Entries retained by the CAS manifest decode cache |
-| `CASPartFolderCacheBytes` | Estimated bytes retained by the CAS part-folder view cache |
-| `CASPartFolderCacheEntries` | Entries retained by the CAS part-folder view cache |
+| `CASBlobUploadPoolThreads` | Threads in the CAS blob upload thread pool. |
+| `CASBlobUploadPoolThreadsActive` | Threads in that pool running a task. |
+| `CASBlobUploadPoolThreadsScheduled` | Queued or active jobs in that pool. |
+| `CASHotKeyCacheBytes` | Bytes retained by the hot-key lane's cache of last known objects. |
+| `CASHotKeyCacheEntries` | Entries retained by that cache. |
+| `CASManifestDecodeCacheBytes` | Bytes retained by the manifest decode cache. |
+| `CASManifestDecodeCacheEntries` | Entries retained by the manifest decode cache. |
+| `CASPartFolderCacheBytes` | Estimated bytes retained by the part-folder view cache. |
+| `CASPartFolderCacheEntries` | Entries retained by the part-folder view cache. |
+
+#### Asynchronous metrics {#cas-async-metrics}
+
+One value per CAS disk, in `system.asynchronous_metrics` and on the Prometheus endpoint as
+`ClickHouseAsyncMetrics_<name>_<disk>`. They refresh on every asynchronous-metrics tick and read server
+memory only: they send no request to the store. A metric that is absent has no value to report.
+The pool statistics, `CASNamespacesWedged`, `CASGCLastSuccessfulRoundDurationSeconds` and the `CASFsck*`
+metrics are absent while the disk holds no mounted pool: after `SYSTEM CAS FORGET`, at shutdown, and after an
+identity loss or a replaced pool.
+
+| Metric | Present | Meaning |
+| --- | --- | --- |
+| `CASDiskIsLive` | Always | `1` while the disk is `Live`. `0` in every other state. A read-only disk reads `1`. Healthy: `1`. |
+| `CASDiskWritesPaused` | `Live` and `WritesPaused` | `1` while this server refuses writes: the mount lease has too little time left or was lost, or the mount fence is lost. `0` alone is not health: alert on `CASDiskIsLive`. |
+| `CASWriteAdmissionRemainingSeconds` | Lease clock known, disk writable | Mount lease time left before this server stops admitting writes. Healthy: well above `0`, recovering after each renewal. |
+| `CASGCIsLeader` | GC scheduler started | `1` if this server believes it leads GC. A hint of this server only: confirm with `leader_gc_id` in `system.cas_gc`. |
+| `CASGCIsStopped` | GC scheduler exists | `1` if GC is stopped on this server (`SYSTEM CAS GC STOP`) or its loop exited. Healthy: `0`. |
+| `CASGCStoppedSeconds` | GC stopped | Seconds since GC stopped on this server. |
+| `CASGCRoundRunningSeconds` | GC scheduler exists | Seconds the GC round attempt in flight has run. `0` when none runs. Healthy: below your longest normal round. |
+| `CASGCLastSuccessAgeSeconds` | After the first success | Seconds since this process last led a round that ended `Ok` or `TooFewChanges`. |
+| `CASGCLastSuccessfulRoundDurationSeconds` | After the first success | Duration of that round in seconds. |
+| `CASNamespacesWedged` | Pool mounted | Tables whose ref appends stop until an uncertain write resolves. |
+| `CASPoolStatisticsGeneration` | Statistics shown | GC generation of the pool statistics this server shows. Equal values mean the same fold. |
+| `CASPoolStatisticsAgeSeconds` | Statistics shown | Seconds since the leader wrote those statistics. |
+| `CASFsckStatus` | After the first `SYSTEM CAS FSCK` | Result of the last run on this server: `Ok` = 1, `Failed` = 5. `Ok` means no hard finding and a scan of every table. |
+| `CASFsckIsPartial` | After the first run | `1` if the last run left tables unchecked. |
+| `CASFsckBlobsMissing` | After the first run | Blobs a live ref names and the pool does not hold. |
+| `CASFsckManifestsMissingOrMismatched` | After the first run | Committed refs whose manifest is absent or not the ref's own. |
+| `CASFsckNamespacesChainBroken` | After the first run | Tables whose ref-log chain has a proven hole. |
+| `CASFsckGCRunsCorrupted` | After the first run | GC source-edge runs and fold seals a GC round refuses as corrupt. |
+| `CASFsckBlobsUnaccounted` | After the first run | Blobs outside the GC view. |
+| `CASFsckBlobsUnreferenced` | After the first run | Present blobs that no ref names. Includes blobs GC is about to delete. |
+| `CASFsckBlobsListedStoredBytes` | After the first run | Stored bytes of all blob bodies the run found, used or not. |
+| `CASFsckAgeSeconds` | After the first run | Seconds since the last run finished. |
+
+The `CASPool*` metrics are the pool statistics of the last adopted GC fold, written by the GC leader. Each
+is the [`system.cas_gc`](/operations/system-tables/cas_gc#pool-statistics) column of the same name in
+`PascalCase` with the prefix `CASPool`. A metric is absent while this server shows no statistics, and
+when its figure is unknown.
+
+| Metric | Counts | Also absent when |
+| --- | --- | --- |
+| `CASPoolNamespacesLive`, `CASPoolNamespacesCreating`, `CASPoolNamespacesRemoving` | Tables in the catalog by state | |
+| `CASPoolNamespacesStuckRemoving` | Tables `Removing` for at least 10 `GC` rounds without cleanup evidence. 10 is built in, not a setting | |
+| `CASPoolNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest `Removing` table was dropped. See [dropped tables waiting](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No table is `Removing`, or its drop round is unknown |
+| `CASPoolNamespacesHeld` | Tables whose ref log the fold did not read to its end | |
+| `CASPoolServerRootsLive`, `CASPoolServerRootsFenced` | Server ids GC counts as live, and server ids it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | |
+| `CASPoolRefLogObjects` | Ref-log objects the fold listed and had not yet deleted | |
+| `CASPoolBlobsCondemned` | Blobs in the deletion pipeline: candidates, `pending` and `standing` rows | |
+| `CASPoolBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. `standing` rows add nothing: their body is gone | |
+| `CASPoolBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate (a blob without a confirmed deletion intent) was condemned. A value that keeps growing means the queue is stuck | No candidate |
+| `CASPoolBlobsReferenced` | Blobs with at least one surviving reference. A blob counts once | Unknown figure |
+| `CASPoolBlobReferences` | Surviving references, one per file entry of a manifest. A blob listed twice in one manifest counts twice | Unknown figure |
+| `CASPoolBlobsReferencedPayloadBytes` | Payload bytes of each blob with a surviving reference, once per blob, header excluded | Unknown figure |
+| `CASPoolBlobReferencesPayloadBytes` | Payload bytes summed over surviving references. A blob referenced twice counts twice | Unknown figure |
+| `CASPoolManifestsOwned`, `CASPoolManifestsOwnedStoredBytes` | Part manifests that a committed or an unfinished part owns, and their stored size | Unknown figure |
+| `CASPoolInlineFiles`, `CASPoolInlinePayloadBytes` | Files stored inline in the owned manifests instead of as blobs, and their bytes | Unknown figure |
+
+The eight figures from `CASPoolBlobsReferenced` to `CASPoolInlinePayloadBytes` are running sums that the fold
+seal stores, so they survive a restart and a change of leader. A new pool starts them at `0`.
+`SYSTEM CAS GC REBUILD FORCE` recounts all eight from the parts. For when they are unknown, see
+[unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums).
+
+Formulas for size, garbage and deduplication: [size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup).
+When the `CASFsck*` metrics appear and disappear: [the last `FSCK`](/antalya/cas/operations/monitoring#pool-statistics-fsck).
 
 #### Requests by object, request and outcome {#cas-requests-total}
 
@@ -525,13 +592,21 @@ The object of a key is decided by the path after the pool prefix:
 
 | `object` | Keys |
 | --- | --- |
-| `blob` | `blobs/`, including legacy `.meta` siblings |
+| `blob` | `blobs/` |
 | `manifest` | `cas/manifests/` |
 | `ref` | `cas/ns/`: `stream/` (logs and snapshots), `state/` (checkpoints and files), and a listing of `cas/ns/` itself; `roots/` |
 | `intent` | `blob-intents/` |
 | `server_root` | `gc/server-roots/` (owner, epoch, mount) |
 | `gc_state` | the rest of `gc/`: state, heartbeat, maintenance cursor, generation seals, runs and outcomes |
 | `other` | `cas/ref_catalog`, `_pool_meta`, `_probe/`, `staging/`, any other key |
+
+Do not compare this family with the raw S3 counters such as `S3GetObject`: they count different things.
+
+- Retries inside the storage client are not seen here. `S3ReadRequestsCount` and `S3WriteRequestsCount` count the HTTP calls of the S3 client, SDK retries included. A temporary redirect hop is counted separately. `S3GetObject` and the other per-operation counters count calls of the client library, before its retries.
+- A failure while the body of a streamed `get` is read, after the request opened, is not counted: that attempt stays `ok`.
+- None of these equals the billed requests of the provider. Use the provider's usage report for cost.
+- `S3ReadRequestsErrors` and `S3WriteRequestsErrors` do not count an answer the CAS request expects: a `404` with `NoSuchKey` to a `GET`, or to a write or `DELETE` with its own `If-Match`; any `404` to a `HEAD`, also for a missing bucket; a `412` with `PreconditionFailed` to a write or `DELETE` with its own condition; a `409` with `ConditionalRequestConflict` to a write with its own condition. A `412` to a `DELETE` with another or an empty code, or without a condition, counts as an error.
+- In `system.blob_storage_log`, a `Delete` row written for a CAS blob has `data_size = 18446744073709551615` (the largest `UInt64`), which means "size not known": GC deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes. `blobs_condemned_stored_bytes` in [`system.cas_gc`](/operations/system-tables/cas_gc) shows the bytes waiting for reclaim, not the bytes already reclaimed.
 
 #### Requests of one query {#cas-requests-of-one-query}
 
