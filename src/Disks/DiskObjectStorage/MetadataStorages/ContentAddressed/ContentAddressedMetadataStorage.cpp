@@ -493,9 +493,30 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics(const
             has_pause_state ? std::optional<bool>(snapshot->state == CasDiskState::WritesPaused) : std::nullopt,
             snapshot->write_admission_remaining_milliseconds));
     }
-    if (const auto live = gcLiveState())
+    const auto live = gcLiveState();
+    if (live)
         append(Cas::gcSchedulerMetrics(*live, std::chrono::steady_clock::now()));
+    warnIfGcIsOff(live);
     return metrics;
+}
+
+void ContentAddressedMetadataStorage::warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const
+{
+    const bool stopped = live && live->state == Cas::GcLiveState::State::Stopped;
+    /// `read_only` is set before the pool is published, so it is read only after a pool was seen.
+    if ((gc_enabled && !stopped) || !holdsMountedPoolIdentity() || read_only)
+        return;
+
+    /// `LogSeriesLimiter` keys on the logger name, so the name carries the disk.
+    LogSeriesLimiter log(getLogger(fmt::format("CasGcNotRunning({})", disk_name)), /*allowed_count=*/1, /*interval_s=*/600);
+    if (stopped)
+        LOG_WARNING(log,
+            "Garbage collection of content-addressed disk '{}' is stopped on this server: garbage accumulates in the pool "
+            "unless another server collects it. `SYSTEM CAS GC START '{}'` resumes it.", disk_name, disk_name);
+    else
+        LOG_WARNING(log,
+            "Garbage collection of content-addressed disk '{}' is disabled on this server (`cas_gc_enabled` = 0): garbage "
+            "accumulates in the pool unless another server collects it.", disk_name);
 }
 
 CasDiskSnapshot ContentAddressedMetadataStorage::diskSnapshot() const

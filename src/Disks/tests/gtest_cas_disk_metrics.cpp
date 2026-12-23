@@ -1,14 +1,26 @@
 #include <gtest/gtest.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/CasDiskMetrics.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedSettings.h>
+#include <Disks/tests/cas_test_helpers.h>
+#include <base/scope_guard.h>
+
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
+
+namespace DB::ContentAddressedSetting
+{
+extern const ContentAddressedSettingsBool gc_enabled;
+}
 
 using namespace DB::Cas;
 
@@ -376,4 +388,60 @@ TEST(CASDiskMetrics, GcStoppedSecondsIsTheAgeOfTheStopAndAbsentWhileNotStopped)
 
     stopped.state = GcLiveState::State::Follower;
     EXPECT_FALSE(find(stopped).has_value()) << "not stopped, no sample";
+}
+
+namespace
+{
+
+/// The limiter of the warning is process-wide and keyed by the disk, so every disk gets a name of its own.
+std::shared_ptr<DB::ContentAddressedMetadataStorage> openDiskWithGc(bool gc_enabled)
+{
+    static std::atomic<uint64_t> counter{0};
+    const String disk_name = "gc_warning_" + std::to_string(counter.fetch_add(1));
+    const auto scratch = std::filesystem::temp_directory_path() / ("cas_" + disk_name + "_" + std::to_string(::getpid()));
+    auto settings = tests::makeSettingsForTest("test", scratch);
+    settings[DB::ContentAddressedSetting::gc_enabled] = gc_enabled;
+    settings.validate();
+    return tests::ownedByDirectory(
+        std::make_shared<DB::ContentAddressedMetadataStorage>(
+            tests::makeLocalObjectStorageForTest(), "pool", "srv1", disk_name, nullptr, settings),
+        scratch);
+}
+
+String gcWarningLogger(const DB::ContentAddressedMetadataStorage & storage)
+{
+    return "CasGcNotRunning(" + storage.diskName() + ")";
+}
+
+}
+
+TEST(CASDiskGcWarning, DisabledGcIsWarnedAboutOncePerInterval)
+{
+    const auto storage = openDiskWithGc(/*gc_enabled=*/false);
+    tests::ScopedLogCapture log(gcWarningLogger(*storage), "warning");
+    (void)storage->stateMetrics(std::nullopt);
+    EXPECT_EQ(log.captured(), "") << "no pool is mounted yet";
+
+    storage->startup();
+    SCOPE_EXIT({ storage->shutdown(); });
+    (void)storage->stateMetrics(std::nullopt);
+    (void)storage->stateMetrics(std::nullopt);
+    EXPECT_EQ(log.count("is disabled on this server"), 1u) << log.captured();
+    EXPECT_EQ(log.count("'" + storage->diskName() + "'"), 1u) << log.captured();
+}
+
+TEST(CASDiskGcWarning, OnlyAStoppedSchedulerIsWarnedAbout)
+{
+    const auto storage = openDiskWithGc(/*gc_enabled=*/true);
+    storage->startup();
+    SCOPE_EXIT({ storage->shutdown(); });
+    tests::ScopedLogCapture log(gcWarningLogger(*storage), "warning");
+    storage->gcStart();
+    (void)storage->stateMetrics(std::nullopt);
+    EXPECT_EQ(log.captured(), "") << "GC runs";
+
+    storage->gcStop();
+    (void)storage->stateMetrics(std::nullopt);
+    (void)storage->stateMetrics(std::nullopt);
+    EXPECT_EQ(log.count("is stopped on this server"), 1u) << log.captured();
 }

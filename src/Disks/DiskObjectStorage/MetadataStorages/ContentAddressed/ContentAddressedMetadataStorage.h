@@ -286,6 +286,7 @@ public:
     /// Metrics of the disk's own lifecycle and GC scheduler, not behind the pool-identity gate of `statisticsMetrics`:
     /// `CASDiskIsLive` exists in every state, the others where they have a value. The disk state is the one of `snapshot`;
     /// without one the metrics read from it are left out. Same locking as `statisticsMetrics`; no store I/O.
+    /// The asynchronous metrics thread calls it periodically, so it also logs the warning about GC that is off.
     std::vector<Cas::DiskMetric> stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
 
     /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). Statistics of the
@@ -822,6 +823,11 @@ private:
     /// The numbers of the last `fsck` this server ran on the disk, for the `CASFsck*` metrics. In memory only.
     mutable std::mutex last_fsck_mutex;
     mutable std::optional<Cas::FsckMetricsSample> last_fsck TSA_GUARDED_BY(last_fsck_mutex);
+
+    /// Warns, at most once per 10 minutes and disk, that this server reclaims no space on a mounted writable disk,
+    /// because GC is disabled in the configuration or stopped. `live` is nullopt when the disk has no scheduler.
+    void warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const;
+
     /// Derived from object_storage->isReadOnly() at startup (the disk's <readonly> config). When set:
     /// the probe is skipped, no watermark, no GC scheduler, and the mutating surface fails closed.
     bool read_only = false;
