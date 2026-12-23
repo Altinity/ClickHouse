@@ -117,12 +117,13 @@ A short list for a first pass: is data at risk, do writes stop, does garbage go 
 | Metric | Healthy | Nonzero or high means |
 |---|---|---|
 | `CASBlobReadAbsent` | `0` | A read found that a blob is missing from the store: [missing blob](/antalya/cas/operations/troubleshooting#missing-blob) |
-| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody`, `CASBlobPublishDigestMismatch`, `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed` | `0` | An integrity or safety event. `CASBlobPublishDigestMismatch`: the server refused to upload a file whose bytes changed after it was hashed; check its disk and memory. For the `CASGC...` events, `GC` deletes nothing for the blob involved. Meanings: [Antalya events](/antalya/metrics-and-events#cas) |
+| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody`, `CASBlobPublishDigestMismatch` | `0` | An integrity or safety event. `CASBlobPublishDigestMismatch`: the server refused to upload a file whose bytes changed after it was hashed; check its disk and memory. For the `CASGC...` events, `GC` deletes nothing for the blob involved. Meanings: [Antalya events](/antalya/metrics-and-events#cas) |
+| `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed` | `0`, or rare | Ordinary store failures raise them. Sustained growth needs a look |
 | `CASDiskIsLive` (async) | `1` | `0`: the disk is not `Live`. `state` in `system.cas_disks` says why. The metric exists in every state |
 | `CASWriteAdmissionRemainingSeconds` (async) | well above `0` | Seconds of lease left before writes stop. Absent on a read-only disk or with an unknown lease clock |
 | `CASMountWritePauses` | `0`, or rare | The server paused writes. A pause that ends between two observations is not counted |
 | `CASRequestGaveUp` | `0` | A write ended without a proven outcome, or was refused before any request was sent. It also counts background work, so it can be far above the number of failed statements. It does not count the deletes of `GC`: for them read `CASGCRoundsFailed`. First check: the failed statements, [failed insert](/antalya/cas/operations/health#failed-insert) |
-| `CASBlobPublishGaveUp` | `0` | A data blob upload failed after at least one attempt: the `INSERT`, merge or mutation failed. Not counted in `CASRequestGaveUp`. First check: the exception in `system.query_log` |
+| `CASBlobPublishGaveUp` | `0` | A data blob upload failed after at least one failed attempt: the `INSERT`, merge or mutation failed. Not counted in `CASRequestGaveUp`. First check: the exception in `system.query_log` |
 | `CASRequestConnectFailureHint` | `0` | Failed write attempts whose transport error names a failed connection. The server cannot open connections to the store: [bad state A](/antalya/cas/operations/health#writes-paused), step 2 |
 | `CASRefAppendWedged`, `CASRefNeedsRecovery`, `CASNamespacesWedged` (async) | `0` | A table refuses writes until its ref log is settled: [wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
 | `CASMountsFencedByGC` | `0` | `GC` fenced an expired mount. Check `system.cas_pool_members` for a member that should have unmounted cleanly |
@@ -132,6 +133,8 @@ A short list for a first pass: is data at risk, do writes stop, does garbage go 
 | `CASGCIntentCreatesUnconfirmed` | `0` | A deletion intent create did not confirm. The blob stays a candidate. Sustained growth means store errors |
 | `CASRequestReissue` | follows store trouble and write contention | The request engine retried a request. A retry that succeeds raises only this |
 | `cas_requests_total` (dimensional) | follows traffic | A rising `error` or `conflict` rate: see [reading `cas_requests_total`](#reading-cas-requests-total) |
+
+No alert rule reads `CASRefCheckpointNotAdvanced`, `CASRefRollbackBestEffortDropFailed`, `CASWriteAdmissionRemainingSeconds`, `CASGCIntentCreatesUnconfirmed` or `CASRequestReissue`: check them yourself or add rules.
 
 A restart resets `system.events`. For a total across restarts, sum the per-second values in `system.metric_log`.
 
@@ -241,6 +244,20 @@ Notes:
 - **`CasGcStoppedEverywhere`** takes the minimum over the series it sees: a lost scrape of the only server that still runs `GC` can fire it, and a single-server pool fires both stop rules. In the built-in file the minimum spans every pool of the Prometheus: scope it with a label.
 - **A stopped server can hide a leaderless pool.** `SYSTEM CAS GC RUN` on a stopped server can take the lease, and `CASGCIsLeader` stays `1` while `CASGCIsStopped` is `1`. `CasGcStopped` still fires.
 - **Failed blob deletes:** alert on `phase_metrics['delete_chunk_jobs_failed'] > 0` in `DeleteScheduledBlobs` `PhaseFinish` rows of `system.cas_gc_log`, or on `blob_delete_failures > 0` in `RoundFinish` rows for failed `HEAD` requests and deletes together. For refused workers, alert on `phase_metrics['delete_chunk_job_schedule_failures'] > 0` in the same `PhaseFinish` rows: such a round can fail with `blob_delete_failures` at `0`.
+
+### Data integrity {#integrity-alerts}
+
+| Alert | Severity | Fires when | `for` | First action |
+|---|---|---|---|---|
+| `CasBlobMissing` | page | `CASBlobReadAbsent` grew in 10 min | 0 | [Missing blob](/antalya/cas/operations/troubleshooting#missing-blob) |
+| `CasIntegrityEvent` | warning | `CASBlobPublishDigestMismatch`, `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASGCIntentStandingAnomaly` or `CASGCUndecodableBlobBody` grew in 10 min. The label `event` names it | 0 | The table below |
+
+| `event` | What to do |
+|---|---|
+| `CASBlobPublishDigestMismatch` | Check the disk and memory of this server |
+| `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected` | The store returned an `ETag` that `CAS` cannot use: weak (`W/`), empty, `*`, a list with commas, or longer than 128 bytes. Check the store and any proxy before it |
+| `CASGCIntentStandingAnomaly` | The store showed a deleted object version again. Check the [store requirements](/antalya/cas/bucket-requirements#checklist) and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) |
+| `CASGCUndecodableBlobBody` | Keep the object and file a bug: [check-tool findings](/antalya/cas/operations/troubleshooting#fsck-findings) |
 
 ### `FSCK` {#fsck-alerts}
 
