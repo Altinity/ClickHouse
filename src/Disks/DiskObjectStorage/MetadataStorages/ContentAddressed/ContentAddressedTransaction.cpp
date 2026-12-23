@@ -899,7 +899,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
 
 void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &)
 {
-    throwIfFailed("commit");
+    throwIfFinished("commit");
 
     /// Operation gate (rev.7 §1). A commit with staged parts to publish is a `Write` (throws the typed
     /// Vanished [D5] refusal on a Vanished disk); a commit with nothing to publish is the DROP/rename path -- its ref mutations
@@ -1166,6 +1166,7 @@ void ContentAddressedTransaction::registerFinalizedPartFile(
     const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size, const std::shared_ptr<StagedPartFilePayload> & staged_payload)
 {
     std::lock_guard lock(file_registration_mutex);
+    throwIfFinished("registerFinalizedPartFile");
     auto & part_staging = stagingFor(route);
     const bool had_build = bool(part_staging.build);
     buildFor(route, part_staging);
@@ -1366,6 +1367,7 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
             });
     }
 
+    throwIfFinished("writeFile");
     auto p = Cas::parsePartFilePath(path);
     auto r = p ? metadata_storage.route(*p) : std::nullopt;
     if (!r || r->file.empty())
@@ -1652,8 +1654,9 @@ void ContentAddressedTransaction::throwIfFailed(std::string_view operation) cons
 
 void ContentAddressedTransaction::throwIfFinished(std::string_view operation) const
 {
-    /// Published entries can outlive their payloads. A failed publication or part rename can
-    /// leave entries partially moved. Reject transfers before touching staging or durable refs.
+    /// Published entries can outlive their payloads, and nothing publishes a change staged after `commit`.
+    /// A failed publication or part rename can leave entries partially moved. Reject the operation before
+    /// touching staging or durable refs.
     throwIfFailed(operation);
     if (committed)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -2138,6 +2141,7 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
         return;
     if (auto r = routeOf(path); r && !r->file.empty())
     {
+        throwIfFinished("unlinkFile");
         auto & st = stagingFor(*r);
         const bool staged_here = std::any_of(st.entries.begin(), st.entries.end(),
                            [&](const Cas::ManifestEntry & e) { return e.path == r->file; });

@@ -3419,6 +3419,74 @@ TEST(CASTransactionStagedCopies, CommitAfterPublicationFailure)
         [](auto & tx) { tx.commit(DB::NoCommitOptions{}); });
 }
 
+void checkPartFileUseAfterCommit(const std::string & operation, TransferScenario scenario, auto prepare, auto use)
+{
+    const bool failed = scenario == TransferScenario::Failed;
+    const auto file = kTransferPart + "/data.bin";
+    const auto late = kTransferPart + "/late.bin";
+    expectFinishedTransfer(operation, scenario,
+        [&](auto &, auto & tx)
+        {
+            if (!failed)
+                writeFileTx(tx, file, kTransferPayload);
+            prepare(tx, late);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(file), kTransferPayload.size());
+            EXPECT_FALSE(tx.tryGetInFlightFileSize(late));
+            EXPECT_FALSE(storage.existsFile(late));
+            if (failed)
+                EXPECT_FALSE(storage.existsFile(file));
+            else
+                expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+        },
+        [&](auto & tx) { use(tx, file, late); });
+}
+
+TEST(CASTransactionStagedCopies, WritePartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+        checkPartFileUseAfterCommit("writeFile", scenario,
+            [](auto &, const auto &) {},
+            [](auto & tx, const auto &, const auto & late) { writeFileTx(tx, late, "late"); });
+}
+
+/// The buffer is opened while the transaction is open, so only its finalization can refuse.
+TEST(CASTransactionStagedCopies, FinalizePartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+    {
+        std::unique_ptr<DB::WriteBufferFromFileBase> buffer;
+        checkPartFileUseAfterCommit("registerFinalizedPartFile", scenario,
+            [&](auto & tx, const auto & late)
+            {
+                buffer = dynamic_cast<DB::ContentAddressedTransaction &>(tx).writeFile(late, 65536, DB::WriteMode::Rewrite, {});
+                buffer->write("late", 4);
+            },
+            [&](auto &, const auto &, const auto &)
+            {
+                SCOPE_EXIT({ buffer.reset(); });
+                buffer->finalize();
+            });
+    }
+}
+
+TEST(CASTransactionStagedCopies, UnlinkPartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+        checkPartFileUseAfterCommit("unlinkFile", scenario,
+            [](auto &, const auto &) {},
+            [](auto & tx, const auto & file, const auto &) { tx.unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true); });
+}
+
+TEST(CASTransactionStagedCopies, CommitAfterCommit)
+{
+    checkPartFileUseAfterCommit("commit", TransferScenario::Committed,
+        [](auto &, const auto &) {},
+        [](auto & tx, const auto &, const auto &) { tx.commit(DB::NoCommitOptions{}); });
+}
+
 TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)
 {
     checkPartFileTransfer(TransferScenario::Committed, /*link=*/false, /*released_blob=*/true);
