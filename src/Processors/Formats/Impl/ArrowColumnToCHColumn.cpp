@@ -2506,6 +2506,10 @@ Chunk ArrowColumnToCHColumn::arrowColumnsToCHChunk(
                             clickhouse_columns_to_parquet)
                     };
 
+                    /// A struct is read as `Nullable(Tuple)` when its field or the requested subcolumn is nullable. `Nested::flatten`
+                    /// does not expand `Nullable(Tuple)`, so its subcolumns would not be found and would be read as `NULL`.
+                    cols[0] = Nested::unwrapNullableTuple(cols[0]);
+
                     BlockPtr block_ptr = std::make_shared<Block>(cols);
                     auto column_extractor = std::make_shared<NestedColumnExtractHelper>(*block_ptr, case_insensitive_matching);
                     nested_tables[search_nested_table_name] = {block_ptr, column_extractor};
