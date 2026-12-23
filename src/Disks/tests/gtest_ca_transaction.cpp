@@ -1199,7 +1199,11 @@ TEST(CASTransactionRepoint, RemountAfterRepointPublishDoesNotFailTheCommit)
         remounted = store->tryRemountOnce();
     });
 
-    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+    {
+        DB::Cas::tests::ScopedLogCapture log("ContentAddressedTransaction", "error");
+        ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+        EXPECT_EQ(log.count("abandoning the scratch build of"), 1u) << log.captured();
+    }
     ASSERT_TRUE(remounted);
     ASSERT_GT(store->liveWriterEpoch(), epoch);
 
