@@ -3256,7 +3256,7 @@ TEST(CASWiringPrecommitOrder, AdoptStagedBlobHelperUnifiesSixSites)
 /// ==== Orphaned pending blob must NOT be uploaded after unlinkFile / replaceFile ====
 ///
 /// When a file is written (pending blob X) and then unlinked (or replaced) within the same
-/// transaction, X's tree entry is removed — so X is NOT referenced by the staged tree. Before the
+/// transaction, X's tree entry is removed — so X is NOT referenced by the staged tree. Without the
 /// orphan filter, publishStaging would iterate pending_blobs unconditionally and upload X anyway (a wasted
 /// PUT of an unreferenced blob). With the filter, publishStaging builds the set of blob hashes
 /// referenced by the staged tree entries and uploads ONLY those — orphaned blobs are skipped.

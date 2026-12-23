@@ -189,8 +189,8 @@ TEST(CASPartWriteTxnRootDangle, PrematureReclaimCommitFailsClosed)
     ASSERT_FALSE((*reclaim_op).head(s->layout().blobKey(idOf(P)), Retry::once()).has_value())
         << "premature-reclaim setup invalid: P should have been collected after losing its precommit";
 
-    /// Manifest trust (test name is legacy — fail-closed commit for an ADOPTED leaf is checked by
-    /// fsck): P is a committed-source adopted leaf, so PartWriteTxn B's promote TRUSTS it (no HEAD/loadMeta probe)
+    /// Manifest trust (test name is legacy — a missing ADOPTED leaf does not fail the commit; fsck
+    /// detects it): P is a committed-source adopted leaf, so PartWriteTxn B's promote TRUSTS it (no HEAD/loadMeta probe)
     /// and COMMITS refB. On the real reuse/relink path this dangle is UNREACHABLE: precommitAdd durably
     /// appended refB's Precommit OwnerTransition (CasPartWriteTxn.cpp precommitAdd) BEFORE promote, and promote
     /// re-proves that edge is the LIVE owner (WPromote owner==bld) BEFORE trusting P — so P has in-degree
@@ -207,7 +207,7 @@ TEST(CASPartWriteTxnRootDangle, PrematureReclaimCommitFailsClosed)
         << "§4: refB commits under trust (the D4 trade-off); the dangle is caught by fsck, below";
 
     /// THE BACKSTOP: fsck's reachable-but-absent scan reports refB's absent P as
-    /// dangling — this is where the fail-closed guarantee lives under manifest trust.
+    /// dangling — under manifest trust, this is where the missing blob is detected.
     const FsckReport rep = runFsck(*s, /*detail=*/true);
     EXPECT_GE(rep.dangling(), 1u)
         << "§4 D4 backstop: refB committed over the deleted P; fsck must report it dangling (dangling="

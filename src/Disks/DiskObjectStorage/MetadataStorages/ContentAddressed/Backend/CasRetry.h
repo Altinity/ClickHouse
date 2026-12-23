@@ -32,10 +32,10 @@ inline constexpr uint32_t kCasMaxRecoveryWalks = 8;
 /// next pass starts (the copy-source confirm poll, the GC janitor's pages, the GC ref intake), never a deadline of its
 /// own shared between its requests: a shared one leaves a later request no time after a slow early one and can refuse
 /// the read that settles a write already sent. The only shared deadlines are absolute bounds from outside the loop,
-/// below. Accepted cost: a conflict loop on a slow store has no total time bound, and one decision can spend several
-/// windows: a queue wait, a base read, a write and a settling read. Two have neither: a paged listing
-/// (`CasOperation::forEachListedKey`) runs until its callback stops it, and a request under `untilDefinitive` has no
-/// window.
+/// below. Accepted cost: a conflict loop on a slow store has no total time budget, and one decision can spend several
+/// windows: a queue wait, a base read, a write and a settling read. Two things have no count cap either: a paged
+/// listing (`CasOperation::forEachListedKey`) runs until its callback stops it, and a request under
+/// `untilDefinitive`, which has no window.
 ///
 /// Two things can end a request earlier, and `bind` takes the minimum of all three:
 ///   - `lease_deadline_ms`: an absolute bound (already reduced by the caller's safety margin) on the clock
@@ -119,7 +119,7 @@ struct Retry
         return spacedPause(drawSpacing(attempt_spacing_ms_), attempt_started_ms, now_ms);
     }
 
-    /// This policy starting no attempt that does not fit before `deadline_ms` on the caller's clock; an attempt
+    /// This policy, but an attempt starts only if it fits before `deadline_ms` on the caller's clock; an attempt
     /// already sent can end later. The window and the lease bound still apply, and an earlier cap stays.
     Retry cappedAt(uint64_t deadline_ms) const
     {

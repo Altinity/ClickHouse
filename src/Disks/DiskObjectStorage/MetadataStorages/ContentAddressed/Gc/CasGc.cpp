@@ -3596,8 +3596,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     ///
     /// REACH, stated so this is not over-trusted: the recomputation reads the SAME listing the intake
     /// read, so this probe is BLIND to a record missing from that listing. It is a control-flow assertion, not
-    /// a detector for the skipped-transaction defect -- the listing probe covers the listing, the apply-ledger probe covers
-    /// everything below the intake.
+    /// a detector for the skipped-transaction defect. Nothing here checks the listing; the apply-ledger probe
+    /// covers what happens below the intake.
     uint64_t logs_applied = 0;
 
     /// The adopted parent seal, read once at the ADOPTED (snap_generation, snap_attempt): it carries the

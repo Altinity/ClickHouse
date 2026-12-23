@@ -709,11 +709,9 @@ TEST(CASTransactionAllTree, CommittedTxnVersionStoreRepoints)
     EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// Surgical unlink:
-/// a lone surgical unlink of ONE committed content file (not followed by a whole-part removal in the
-/// same transaction — the ATTACH `removeVersionMetadata` shape) must actually delete the file via a
-/// repoint-remove, closing the pre-Task-8 fail-open (unlinkFile of a committed content file used to be
-/// an unconditional no-op).
+/// Surgical unlink: a lone unlink of ONE committed content file (not followed by a whole-part removal in the
+/// same transaction — the ATTACH `removeVersionMetadata` shape) must delete the file via a repoint-remove.
+/// Treating it as a no-op would be fail-open.
 TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
 {
     auto storage = openTxStorage();

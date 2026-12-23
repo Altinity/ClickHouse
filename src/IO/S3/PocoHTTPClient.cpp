@@ -657,7 +657,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// A conditional write (`If-None-Match` / `If-Match`) that loses its precondition can waste
             /// a LARGE body: streaming multi-MB into a request the server has already decided to reject
             /// makes some stores (e.g. RustFS) close mid-upload or answer a retryable 500, which the SDK
-            /// then RETRIES up to `s3_retry_attempts` (500) times — a ~40-min stall that hangs CA INSERTs
+            /// then RETRIES up to `s3_retry_attempts` (500) times — a ~40-min stall that hangs CA INSERTs.
             /// `Expect: 100-continue` lets the server reject (e.g. 412) BEFORE the body, so we
             /// skip the doomed upload.
             ///

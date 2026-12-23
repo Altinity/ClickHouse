@@ -2265,8 +2265,8 @@ void fanOutBlobUploads(
     /// One result slot per unique ref, pre-sized so element addresses are STABLE: each task writes ONLY
     /// its own slot (no data race on the vector) and the vector never reallocates. Declared BEFORE the
     /// runner and the drain guard so it OUTLIVES them — the drain guard joins every scheduled task before
-    /// `result_slots` is destroyed on EVERY path, including a throw raised during the dispatch loop below (the
-    /// see `ThreadPoolCallbackRunnerLocal`). Tasks capture only owning/value state: a stable slot
+    /// `result_slots` is destroyed on EVERY path, including a throw raised during the dispatch loop below.
+    /// Tasks capture only owning/value state: a stable slot
     /// pointer, the request by value (its source is captured by value too), and the txn pointer whose
     /// pointee outlives the runner.
     std::vector<std::optional<BlobUploadResult>> result_slots(grouped.size());

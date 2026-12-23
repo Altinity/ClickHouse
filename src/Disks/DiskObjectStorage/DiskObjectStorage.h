@@ -55,7 +55,7 @@ public:
     /// metadata files zero-copy could ship (see `getReplicatedFilesDescriptionForRemoteDisk`).
     /// A content-addressed pool deduplicates blobs across parts and has no per-replica unique blob
     /// ids; the zero-copy subsystem is explicitly out of scope, so advertise it as
-    /// unsupported (honest capability).
+    /// unsupported.
     bool supportZeroCopyReplication() const override
     {
         return metadata_storage->getType() != MetadataStorageType::Keeper
