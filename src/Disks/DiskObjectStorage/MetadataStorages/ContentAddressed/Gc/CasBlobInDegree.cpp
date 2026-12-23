@@ -1157,7 +1157,7 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
 
     writer.finish();
     out.finalize();
-    const String run_bytes = out.str();
+    const String & run_bytes = out.str();
     /// Whole-object streaming checksum: the same chained CityHash128 the reader
     /// accumulates on the read path, replacing the retired one-shot cityHash128. Carried by the fold
     /// seal's RunRef.checksum and verified before any consumer acts on the run.
