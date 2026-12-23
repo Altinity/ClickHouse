@@ -55,9 +55,16 @@ cannot retrieve and score a precise source region.
 
 CIDB still has the legacy eight-column `checks_coverage_lines` schema. Until an
 external migration adds durable workflow/shard identity to coverage rows, the
-selector uses the latest three usable `(check_start_time, check_name)` snapshots
-per shard, searching 14 days and requiring a snapshot within 72 hours for every
-shard. At least 100 exported tests are required for a usable shard snapshot.
+selector uses the latest usable `(check_start_time, check_name)` snapshot
+per shard, searching 14 days. Only the latest one: a region is keyed by its
+line numbers in the revision it ran on, so an older export matches the changed
+lines against code that has moved since. A complete healthy set stays usable
+for that whole window: MasterCI publishes coverage when the branch tip changes,
+so a quiet weekend does not make the last export stale. When `SelectionConfig.branch`
+is set, snapshot discovery and later coverage reads filter on that `branch`.
+Coverage reads use `FINAL`: `gh-data.checks_coverage_lines` is a
+`ReplicatedReplacingMergeTree`, and without `FINAL` unmerged duplicates stay visible.
+At least 100 exported tests are required for a usable shard snapshot.
 These temporary keys are **not** workflow-run IDs; shards can start in different
 hours. New exports retain second-resolution timestamps. Selecting complete
 workflow runs directly in CIDB remains dependent on that schema migration.

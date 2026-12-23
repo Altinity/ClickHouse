@@ -18,6 +18,9 @@ from ci.jobs.scripts.coverage_selection import (
     load_snapshots,
     protect_selection,
     rank_candidates,
+    snapshot_predicate,
+    snapshot_query,
+    snapshot_times_query,
     validate_snapshots,
 )
 from ci.jobs.scripts.find_tests import GitHubUnavailableError, Targeting
@@ -264,13 +267,62 @@ class SelectionSmoke(unittest.TestCase):
 
     def test_snapshot_health_and_cutoff(self):
         validate_snapshots(fixture_snapshots(), "2026-09-05 00:00:00")
+        # A complete set older than 72 hours remains usable inside the 14-day search.
+        validate_snapshots(fixture_snapshots(), "2026-09-09 00:00:00")
         for snapshots, cutoff in (
             (fixture_snapshots()[:7], "2026-09-05 00:00:00"),
-            (fixture_snapshots(), "2026-09-09 00:00:00"),
+            (fixture_snapshots(), "2026-09-19 00:00:00"),
             (fixture_snapshots(), "2026-09-03 00:00:00"),
         ):
             with self.assertRaises(ValueError):
                 validate_snapshots(snapshots, cutoff)
+
+    def test_snapshot_reads_are_branch_scoped(self):
+        config = replace(SELECTION_CONFIG, branch="antalya-26.12")
+        times_query = snapshot_times_query("2026-09-05 00:00:00", config)
+        predicate = snapshot_predicate(fixture_snapshots(), config)
+        candidate_query = build_candidate_query(
+            [("src/Interpreters/Fixture.cpp", 10)],
+            {},
+            fixture_snapshots(),
+            config,
+        )
+        for query in (times_query, predicate, candidate_query):
+            with self.subTest(query=query[:40]):
+                self.assertIn("branch = 'antalya-26.12'", query)
+        self.assertNotIn(
+            "branch = 'antalya-26.12'",
+            snapshot_predicate(fixture_snapshots()),
+        )
+
+    def test_coverage_reads_use_final(self):
+        snapshots = fixture_snapshots()
+        queries = (
+            snapshot_times_query("2026-09-05 00:00:00"),
+            snapshot_query([FIXTURE_TIME]),
+            build_candidate_query(
+                [("src/Interpreters/Fixture.cpp", 10)],
+                {},
+                snapshots,
+            ),
+            build_bracket_spans_query(
+                {"src/Interpreters/Fixture.cpp": [(10, 12)]},
+                snapshots,
+            ),
+            build_bracket_owners_query(
+                [
+                    {
+                        "file": "src/Interpreters/Fixture.cpp",
+                        "before": ("src/Interpreters/Fixture.cpp", 8, 9),
+                        "after": ("src/Interpreters/Fixture.cpp", 13, 14),
+                    }
+                ],
+                snapshots,
+            ),
+        )
+        for query in queries:
+            with self.subTest(query=query.split("FROM", 1)[-1][:40]):
+                self.assertIn("FROM checks_coverage_lines FINAL", query)
 
     def test_snapshots_read_only_needed_exports(self):
         shards = [
@@ -295,12 +347,14 @@ class SelectionSmoke(unittest.TestCase):
             return "\n".join(map(json.dumps, rows))
 
         snapshots = load_snapshots(query, "2026-09-11 00:00:00")
-        self.assertEqual(len(snapshots), 3 * 8)
+        # Only the newest healthy export of each shard (`coverage_run_count`).
+        self.assertEqual(len(snapshots), 8)
         by_shard = {}
         for row in snapshots:
             by_shard.setdefault(row["check_name"], []).append(row["check_start_time"])
-        self.assertEqual(by_shard[shards[0]], days[-4:-1][::-1])
-        self.assertEqual(by_shard[shards[1]], days[-3:][::-1])
+        # Shard 1 falls back to the previous day: its newest export is unhealthy.
+        self.assertEqual(by_shard[shards[0]], [days[-2]])
+        self.assertEqual(by_shard[shards[1]], [days[-1]])
         # The oldest days are never read.
         self.assertTrue(all(f"'{days[0]}'" not in sql for sql in queries[1:]))
         self.assertTrue(all("use_query_cache = 1" in sql for sql in queries))

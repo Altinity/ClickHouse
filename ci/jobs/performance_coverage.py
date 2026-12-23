@@ -33,6 +33,7 @@ from ci.jobs.scripts.dataset_download import (
     PERFORMANCE_DATASETS,
     download_and_extract_datasets,
 )
+from ci.jobs.scripts.find_tests import resolve_workflow_branch
 from ci.jobs.scripts.integration_coverage_export import IntegrationCoverageExporter
 from ci.jobs.scripts.perf import s3_service, test_discovery
 from ci.praktika.info import Info
@@ -314,7 +315,12 @@ def publish_coverage(binary, output, dest, job_name, check_start_time, manifest)
     if dest:
         if collected:
             IntegrationCoverageExporter(
-                str(binary), str(export), dest, job_name, check_start_time
+                str(binary),
+                str(export),
+                dest,
+                job_name,
+                resolve_workflow_branch(Info()),
+                check_start_time,
             ).do()
         # Separate usable coverage from the job verdict. Failed/not-run XMLs
         # remain absent from the selector's covered set and are always selected.

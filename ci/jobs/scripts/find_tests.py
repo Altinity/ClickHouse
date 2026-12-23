@@ -810,7 +810,7 @@ class Targeting:
         snapshots = self.coverage_snapshots()
         # Find an actual narrow region, then use the same diff-path conversion,
         # candidate query and scorer as selection. Never substitute keyword hits.
-        source = f"checks_coverage_lines WHERE {snapshot_predicate(snapshots)}"
+        source = f"checks_coverage_lines FINAL WHERE {snapshot_predicate(snapshots, self.config)}"
         query = build_selector_smoke_seed_query(source, self.config)
         started = time.monotonic()
         self.selection_diagnostics["canary"] = {
@@ -869,18 +869,7 @@ class Targeting:
         if not coverage_lines:
             self._coverage_regions = []
             return []
-        # NOTE (blau-ai): the fork's CIDB has no LLVM coverage exports (the coverage jobs are
-        # disabled here), so `validate_snapshots` rejects them ("Missing healthy coverage shards").
-        # Select only the changed and previously failed tests then, instead of an ERROR that
-        # drops every job gated on the targeted ones. Canary and selector failures still raise.
-        try:
-            self.coverage_snapshots()
-        except ValueError as ex:
-            print(f"WARNING: coverage-based test selection unavailable: {ex}")
-            self.selection_diagnostics["coverage_unavailable"] = str(ex)
-            self.selection_diagnostics["canary"] = {"status": "SKIPPED"}
-            self._coverage_regions = []
-            return []
+        self.coverage_snapshots()
         self.check_coverage_canary()
         queries = build_candidate_queries(
             coverage_lines, hunk_ranges or {}, self.coverage_snapshots(), self.config

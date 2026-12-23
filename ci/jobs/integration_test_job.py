@@ -19,7 +19,7 @@ from ci.jobs.scripts.bugfix_validation import (
     find_master_builds,
 )
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
-from ci.jobs.scripts.find_tests import GitHubUnavailableError, Targeting
+from ci.jobs.scripts.find_tests import GitHubUnavailableError, Targeting, resolve_workflow_branch
 from ci.jobs.scripts.integration_coverage_export import IntegrationCoverageExporter
 from ci.jobs.scripts.integration_tests_configs import (
     IMAGES_ENV,
@@ -2895,6 +2895,7 @@ tar -czf ./ci/tmp/logs.tar.gz \
                 coverage_dir=per_test_coverage_dir,
                 dest=cidb_cluster,
                 job_name=info.job_name,
+                branch=resolve_workflow_branch(info),
             ).do(),
         )
         R.results.append(export_result)
