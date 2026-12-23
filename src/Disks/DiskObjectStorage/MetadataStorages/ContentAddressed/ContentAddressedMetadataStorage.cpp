@@ -2611,7 +2611,7 @@ CaRelinkPrepare ContentAddressedMetadataStorage::prepareAdoptFromManifest(
 
     /// The RECEIVER's own (namespace, ref) for the target path — never the sender's `root_namespace_id`,
     /// which is foreign to this server's path-mirroring identity. Routing rather than composing is what
-    /// gives B66b its detached target for free: `TABLE/detached/DIR` folds onto `detached/DIR` in
+    /// gives a detached target for free: `TABLE/detached/DIR` folds onto `detached/DIR` in
     /// the table's OWN namespace, and a live target onto `DIR`, through the same `route` the reads use.
     /// A path that is not a part DIRECTORY here is a caller error, not a fallback: a byte fetch to the
     /// same place would be just as wrong, so it must not be quietly substituted. Shadow (FREEZE) paths

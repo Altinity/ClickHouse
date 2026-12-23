@@ -480,12 +480,6 @@ TEST(CASPartWriteTxn, StageManifestOrdinalCap)
     EXPECT_EQ(next_build->stageManifest({}).ref.manifest_ordinal, 1u);
 }
 
-/// The `cas_owner` owner-triple stamping (`PartWriteTxn::ownerMeta`) was DELETED — protection is now
-/// the build-root precommit edge (reachability), not revocable object metadata GC reads per-candidate.
-/// The old `CASPartWriteTxn.BlobCarriesOwnerTripleInMetadata` asserted that stamping; its coverage is replaced
-/// by the build-root precommit/reclaim tests (`CASPartWriteTxnRoot*`, `CASPartWriteTxnRootDangle*`), which prove a
-/// written-but-unreferenced object is protected by a live precommit and collectable once it is abandoned.
-
 TEST(CASPartWriteTxn, PutBlobDedupSecondWriterAdopts)
 {
     auto b = std::make_shared<InMemoryBackend>();
@@ -712,15 +706,6 @@ TEST(CASPartWriteTxn, PutBlobStreamsSourceOnceNoFullMaterialization)
     EXPECT_EQ(raw->bytes.substr(h.header_len), payload);
 }
 
-/// reuseBlob is removed (it had no production callers). Its behaviors are now covered by:
-///   - trusted adopted leaf at gate: PromoteTrustsAdoptedLeafNoProbeManifestTrust (CasPartWriteTxn) —
-///     manifest-trust: a committed-source adopted leaf publishes with NO per-file probe; a materialized leaf
-///     is edge-protected (Phase A) and never re-observed at the gate.
-///   - absent adopted leaf trusted:  PromoteTrustsAdoptedLeafEvenIfBackendRaced (CasPartWriteTxn) — the D4
-///     trade-off (a genuinely-absent adopted blob is caught by fsck, not the promote gate).
-///   - explicit evidence: DependencyProofDistinguishesMaterializedAndTrustedManifest.
-///   - no-dependency staging bug: MissingDependencyProofFailsClosed.
-
 TEST(CASPartWriteTxnReuseBlob, DependencyProofDistinguishesMaterializedAndTrustedManifest)
 {
     /// A successful publication records physical evidence without retaining the backend token in
@@ -751,10 +736,6 @@ TEST(CASPartWriteTxnReuseBlob, DependencyProofDistinguishesMaterializedAndTruste
     /// An unknown hash has no proof; absence is distinct from both accepted states.
     EXPECT_EQ(build->dependencyProof(idOf("unknown")), std::nullopt);
 }
-
-/// ReuseBlobCondemnedThrowsAbortedRetryable is removed (reuseBlob is gone). Manifest trust: a
-/// committed-source adopted leaf is TRUSTED at the promote gate (no HEAD/loadMeta probe), so a condemned
-/// pool blob no longer surfaces at promote — covered by PromoteTrustsAdoptedLeafNoProbeManifestTrust.
 
 TEST(CASPartWriteTxn, PutBlobRepublishesVanishedBodyFromHeldSource)
 {
@@ -1457,12 +1438,6 @@ TEST(CASPartWriteTxn, PromoteCrossNamespaceManifestFailsClosed)
         "promote: manifest namespace");
 }
 
-/// (CASPartWriteTxn.PublishOwnThreadConflictRetries was removed with the legacy mutable ref-shard lane: it
-/// injected a Conflict on the promote's shard `casPut` and asserted the shard re-read/retry. The ref model
-/// has no shard CAS -- promote appends a write-once ref-log object via `putIfAbsentControlled`, and an
-/// uncertain create is resolved by exact-key observation, covered by the ref-writer uncertain-result tests
-/// (`gtest_cas_ref_writer.cpp`), not a CAS retry.)
-
 TEST(CASPartWriteTxn, PublishIntoSecondNamespaceSameBlob)
 {
     /// Port of PublishIntoSecondNamespaceSameTree. A part manifest is single-owner and namespace-qualified
@@ -1603,17 +1578,10 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
 
 TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
 {
-    /// LIVENESS — the re-upload/condemn livelock, now closed by the build-root precommit edge.
-    ///
-    /// THE BUG (before the fix): a blob H was referenced, dropped, and GC-condemned (everEdged ∧ InDeg=0,
-    /// condemned in the retire view). A NEW build dedup-HITS H by content and must re-upload it from
-    /// source — it re-streams a FRESH incarnation of H. But the productive GC, re-deriving H as a
-    /// zero-in-degree candidate every round, kept RE-CONDEMNING and exact-token-DELETING that fresh
-    /// incarnation in the build's upload→commit window. The build never converged → livelock.
-    ///
-    /// THE FIX: protection is the build-root PRECOMMIT EDGE. PartWriteTxn B precommits its manifest (naming
-    /// H) BEFORE the adversarial loop, so the GC fold lifts H to in-degree ≥ 1 — H is never even a
-    /// zero-in-degree candidate and is SPARED every round until B promotes (the committed ref then pins H).
+    /// GC must not delete a blob that a live build has uploaded again. H was referenced, dropped and condemned; build B
+    /// uploads it again and precommits a manifest that names it. The precommit edge keeps the in-degree of H at 1 or
+    /// more, so no round condemns H until B promotes, and the committed ref holds H after that. Without the edge every
+    /// round could delete the new incarnation before the commit, and B would never finish.
     ///
     /// FORM: full adversarial loop. A real Gc drives complete runRegularRound rounds against the same
     /// pool while build B holds an active watermark covering H's incarnation. We assert H is SPARED

@@ -2129,8 +2129,8 @@ TEST(CASWiringExchange, PrepareAdoptOfAnUndecodableManifestAllowsTheByteFallback
     EXPECT_FALSE(storage->store()->resolveRef(receiver_ns, "tmp-fetch_all_1_1_0").has_value());
 }
 
-/// B66b: a relink whose TARGET is a DETACHED part dir -- what `FETCH PARTITION ... TO detached` now
-/// does instead of streaming bytes. Nothing about the detached case is special-cased on the receiver:
+/// A relink whose TARGET is a DETACHED part dir -- what `FETCH PARTITION ... TO detached` does instead of
+/// streaming bytes. Nothing about the detached case is special-cased on the receiver:
 /// `Fetcher::relinkPartToDisk` hands over the staging path under the `detached/` parent and the router
 /// folds it onto a `detached/`-prefixed ref in the table's OWN namespace, exactly as every other read
 /// and write of a detached part is routed.

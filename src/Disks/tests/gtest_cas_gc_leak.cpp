@@ -16,18 +16,10 @@ extern const int FILE_DOESNT_EXIST;
 extern const int ABORTED;
 }
 
-/// NO-LEAK property suite (C++ verification of the R0 INV-NO-LEAK invariant for the root-local
-/// part-manifest model). Every dropped/abandoned closure must be FULLY reclaimed: after GC reaches a
-/// fixpoint, NO blob or manifest object may remain for the reclaimed part, and the in-degree generation
-/// must hold no stranded positive counter for a now-unreferenced blob.
-///
-/// The model has changed since the tree/snap era: a part is one immutable single-owner `ManifestId`
-/// (only blobs stay content-addressed; manifests are NEVER shared across instances).
-/// The leak scenarios below therefore drive the REAL write flow (`stageManifest -> precommitAdd ->
-/// putBlob -> promote`) and the real drop/abandon paths, then assert the reclaimed closure leaves no
-/// debris. The old "adopt-by-tree relink" leak cases are REMOVED: there is no shared content id,
-/// no subtree placement, `getPartTreeId` returns nullopt and `adoptPart` throws `NOT_IMPLEMENTED`; the
-/// byte-stream-fallback relink is an ordinary publish covered by the no-leak displacement repros below.
+/// GC must reclaim every dropped or abandoned part in full: once it reaches a fixpoint, no blob or manifest object of
+/// the part remains, and the in-degree generation holds no positive counter for an unreferenced blob.
+/// The tests use the real write flow (`stageManifest`, `precommitAdd`, `putBlob`, `promote`) and the real drop and
+/// abandon paths.
 
 using namespace DB::Cas;
 using DB::Cas::tests::idOf;

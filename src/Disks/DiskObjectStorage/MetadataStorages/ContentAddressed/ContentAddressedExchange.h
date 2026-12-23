@@ -53,7 +53,7 @@ struct CasRelinkSourceToken
     String pool_uuid;
     String server_root_id;
     String root_namespace;
-    String ref_name;          /// the ref the sender published the part under (`detached/<name>` for B66b)
+    String ref_name;          /// the ref the sender published the part under (`detached/<name>` for a detached part)
     String part_name;         /// the MergeTree part name
     String manifest_ref_text; /// canonical `writer_epoch:build_sequence:manifest_ordinal`
 };
@@ -213,7 +213,7 @@ public:
     /// `part_path` is the RECEIVER's disk-relative path of the part directory being built, addressed the
     /// same way `getRelinkOffer` addresses the sender's: the namespace and the ref name come from
     /// routing it, so the caller never composes a ref name and a relink into `TABLE/detached/DIR`
-    /// (B66b) lands on the `detached/<dir>` ref for free, through the one router every other read and
+    /// lands on the `detached/<dir>` ref for free, through the one router every other read and
     /// write of that part uses. A path that does not route to a part DIRECTORY of a live table -- a
     /// table dir, a file inside a part, a FREEZE shadow path -- is a caller error and throws.
     ///

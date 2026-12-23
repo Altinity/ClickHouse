@@ -708,8 +708,8 @@ public:
 
 }
 
-/// The first janitor page is published, so no later round lists it again: its deletes and leaks are counted although a
-/// stop ends the round on the second page.
+/// A later pass cannot count the keys that the first janitor page deleted, so the counts of that page are kept although
+/// a stop ends the round on the second page.
 TEST(CASGcStopRequest, AStopOnTheSecondJanitorPageKeepsTheCountsOfTheFirst)
 {
     auto backend = std::make_shared<StopAtTheSecondJanitorPageBackend>();

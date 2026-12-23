@@ -473,8 +473,8 @@ void Gc::runNamespaceJanitor(
     t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
     NamespaceJanitorResult janitor_result;
     bool budget_exhausted = false;
-    /// Runs before `t` emits its row, also when a stopped owner ends the pass by exception: a published page is not
-    /// listed again, so its counts would be lost.
+    /// Runs before `t` emits its row, also when a stopped owner ends the pass by exception: a later pass cannot count
+    /// the keys that this one deleted.
     SCOPE_EXIT_SAFE({
         if (janitor_result.leaked)
             ProfileEvents::increment(ProfileEvents::CASGCNamespaceCleanupLeaks, janitor_result.leaked);

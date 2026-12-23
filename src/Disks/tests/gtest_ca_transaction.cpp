@@ -749,10 +749,8 @@ TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
     EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// The DOMINANT CA removal path — the MergeTree
-/// fast-removal shape that unlinks every part file one by one and THEN calls removeDirectory — must
-/// stay exactly one ref-drop and pay ZERO repoints. The per-file removal marks staged by the unlink
-/// storm are superseded by the ref-drop, not individually repointed.
+/// The batched unlink contract: a transaction that unlinks every file of a part and then calls `removeDirectory`
+/// drops the ref once and makes no repoint. The drop supersedes the removal marks of the files.
 TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 {
     auto storage = openTxStorage();
@@ -771,8 +769,7 @@ TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 
     const auto events = captureEvents(*storage);
 
-    /// 2. The MergeTree fast-removal shape (IMergeTreeDataPart::remove): unlink every file
-    /// one-by-one, THEN removeDirectory the part — all in one transaction.
+    /// 2. Unlink every file, then remove the directory, all in one transaction.
     {
         auto tx = storage->createTransaction();
         tx->unlinkFile("b07/b07b07b0-0707-4707-8707-070707070707/all_1_1_0/checksums.txt", /*if_exists=*/false, /*should_remove_objects=*/true);
