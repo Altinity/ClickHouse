@@ -9,6 +9,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobIntents.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobIntentFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseTimer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasNamespaceJanitor.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
@@ -6341,7 +6342,7 @@ void Gc::reportRebuildSumsDrift(const CasFoldSeal & adopted, const CasFoldSeal &
     }
     catch (...)
     {
-        tryLogCurrentException(logger, "CAS GC rebuild: the drift of the pool sums is not logged");
+        logCurrentExceptionNoThrow(logger, "CAS GC rebuild: the drift of the pool sums is not logged");
     }
 }
 
@@ -6530,7 +6531,13 @@ void Gc::throwIfStateMoved(CasOperation & op, const std::optional<Etag> & state_
     catch (...)
     {
         /// Without an answer nothing shows a newer leader, so the caller's own error stands.
-        tryLogCurrentException(logger, "CAS GC: could not read gc/state to tell a newer leader from corruption", LogsLevel::warning);
+        try
+        {
+            tryLogCurrentException(logger, "CAS GC: could not read gc/state to tell a newer leader from corruption", LogsLevel::warning);
+        }
+        catch (...)   // NOLINT(bugprone-empty-catch)
+        {
+        }
         return;
     }
     if (current && sameVersion(current->etag, *state_etag))
@@ -8017,7 +8024,7 @@ void Gc::refreshAuthority(uint64_t admitted_generation, const Retry & policy)
     catch (...)
     {
         rethrowIfStoppedOwnersFailure();
-        tryLogCurrentException(logger,
+        logCurrentExceptionNoThrow(logger,
             "CAS gc: the leader-authority probe failed; this round's destructive operations treat the "
             "lease as lost");
     }

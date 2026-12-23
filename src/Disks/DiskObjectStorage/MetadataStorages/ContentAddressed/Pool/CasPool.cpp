@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasCodecUtil.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefLogFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
@@ -2159,8 +2160,7 @@ void Pool::reportImpossibleInterference(const String & key, const String & reaso
             }
             catch (...)
             {
-                tryLogCurrentException(getLogger("CasPool"),
-                    "CAS anomaly diagnostics: background GET failed for '" + key + "'");
+                logCurrentExceptionNoThrow("CasPool", "CAS anomaly diagnostics: background GET failed for '{}'", key);
             }
         });
         (void)dispatched;   /// best-effort: a refused diagnostic is not an error for the caller

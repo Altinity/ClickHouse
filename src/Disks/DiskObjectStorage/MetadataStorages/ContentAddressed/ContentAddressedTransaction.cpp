@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasInlineCandidateWriteBuffer.h>
 #include <IO/ReadBuffer.h>
 #include <IO/ReadBufferFromFile.h>
@@ -237,9 +238,8 @@ ContentAddressedTransaction::~ContentAddressedTransaction()
             /// A destructor must not throw. But a failed abandon can leave a LIVE-epoch precommit
             /// binding that neither GC nor the (prior-epoch-scoped) stale-precommit sweep reclaims
             /// until this mount remounts -- that must be diagnosable, not silently swallowed.
-            tryLogCurrentException(getLogger("ContentAddressedTransaction"),
-                                   "abandoning a build during transaction destruction "
-                                   "(a live precommit binding may persist until remount)");
+            Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction",
+                "abandoning a build during transaction destruction (a live precommit binding may persist until remount)");
         }
     }
 }
@@ -304,7 +304,7 @@ void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & sta
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("ContentAddressedTransaction"), "removing a private staging object");
+        Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction", "removing a private staging object");
     }
 }
 }
@@ -518,8 +518,8 @@ void ContentAddressedTransaction::confirmCopySources(const Cas::RootNamespace & 
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("ContentAddressedTransaction"),
-                fmt::format("while abandoning the build of {}/{} after its copy source was not confirmed", ns.string(), ref));
+            Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction",
+                "while abandoning the build of {}/{} after its copy source was not confirmed", ns.string(), ref);
         }
     };
     const auto access = metadata_storage.partAccess();
@@ -844,8 +844,8 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
             }
             catch (...)
             {
-                tryLogCurrentException(getLogger("ContentAddressedTransaction"),
-                    fmt::format("abandoning the scratch build of {}/{} after its repoint was published", ns.string(), ref));
+                Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction",
+                    "abandoning the scratch build of {}/{} after its repoint was published", ns.string(), ref);
             }
             st.build.reset();      /// never re-abandon this build from the destructor
         }

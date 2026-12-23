@@ -4,6 +4,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartFolderAccess.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Common/DateLUT.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/MemoryTracker.h>
@@ -388,7 +389,7 @@ bool abandonBuildBestEffort(Cas::PartWriteTxn & build, const char * context) noe
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("CachedPartFolderAccess"), context);
+        logCurrentExceptionNoThrow("CachedPartFolderAccess", "{}", context);
         return false;
     }
 }

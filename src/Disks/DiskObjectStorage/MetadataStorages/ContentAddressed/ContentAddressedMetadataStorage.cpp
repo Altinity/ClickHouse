@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/CasBlobViewReadBuffer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasProbe.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
@@ -2550,8 +2551,7 @@ public:
             /// The removal append did not land. `PreparedPartWrite` stays non-terminal, so its own
             /// destructor retries it; beyond that the durable backstop is the ref lane's wedge, exactly
             /// as for every other abandon path.
-            tryLogCurrentException(getLogger("ContentAddressedMetadataStorage"),
-                fmt::format("aborting the prepared relink of part {}", ref_name));
+            Cas::logCurrentExceptionNoThrow("ContentAddressedMetadataStorage", "aborting the prepared relink of part {}", ref_name);
         }
     }
 
