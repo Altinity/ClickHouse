@@ -323,7 +323,7 @@ std::function<RefCatalog(const RefCatalog &)> identityPreserving(
         if (candidate.entries.size() != current.entries.size())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
                 "CasRefCatalog::casUpdate cannot add or delete catalog entries -- use createNamespace, "
-                "deleteCompletedRemovingBatchAtSnapshot, or cancelStalledCreating");
+                "deleteCompletedRemovingBatch, or cancelStalledCreating");
         for (size_t i = 0; i < current.entries.size(); ++i)
         {
             if (candidate.entries[i].ns != current.entries[i].ns
@@ -600,6 +600,30 @@ void resolveRemovingLives(
     pending.erase(retained, pending.end());
 }
 
+RefCatalog selectRemovingBatch(
+    const RefCatalog & catalog, const CasFoldSeal & parent, const CatalogEntry * exact, std::vector<NamespaceLifeId> & pending)
+{
+    RefCatalog survivors;
+    survivors.entries.reserve(catalog.entries.size());
+    for (const auto & row : catalog.entries)
+    {
+        throwIfQueryStopped();
+        if ((!exact || *exact == row) && CasRefCatalog::isCompletedRemoving(row, parent))
+            pending.push_back(NamespaceLifeId::fromCatalogEntry(row.ns, row.incarnation));
+        else
+            survivors.entries.push_back(row);
+    }
+    return survivors;
+}
+
+void recordCommittedBatch(std::vector<NamespaceLifeId> & pending, CasRefCatalog::CompletedRemovingProgress & progress)
+{
+    progress.completed_erases += pending.size();
+    for (auto & life : pending)
+        progress.retired_lives.push_back(std::move(life));
+    pending.clear();
+}
+
 CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
     CasOperation & op, const Layout & layout, CasRefCatalog::Snapshot & cut, const CasFoldSeal & parent,
     const std::function<void(const Retry &)> & refresh, const std::function<void(const NamespaceLifeId &)> & before_erase,
@@ -628,16 +652,7 @@ CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
             if (!op.admitted())
                 return std::nullopt;
 
-            RefCatalog survivors;
-            survivors.entries.reserve(cut.catalog.entries.size());
-            for (const auto & row : cut.catalog.entries)
-            {
-                throwIfQueryStopped();
-                if ((!exact || *exact == row) && CasRefCatalog::isCompletedRemoving(row, parent))
-                    pending.push_back(NamespaceLifeId::fromCatalogEntry(row.ns, row.incarnation));
-                else
-                    survivors.entries.push_back(row);
-            }
+            const RefCatalog survivors = selectRemovingBatch(cut.catalog, parent, exact, pending);
             if (pending.empty())
                 return std::nullopt;
 
@@ -671,10 +686,7 @@ CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
         const size_t first_ack = progress.retired_lives.size();
         if (committed)
         {
-            progress.completed_erases += pending.size();
-            for (auto & life : pending)
-                progress.retired_lives.push_back(std::move(life));
-            pending.clear();
+            recordCommittedBatch(pending, progress);
             if (acknowledged)
                 for (size_t i = first_ack; i < progress.retired_lives.size(); ++i)
                     acknowledged(progress.retired_lives[i]);
@@ -762,7 +774,7 @@ CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
 
 }
 
-CasRefCatalog::CompletedRemovingBatchResult CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(
+CasRefCatalog::CompletedRemovingBatchResult CasRefCatalog::deleteCompletedRemovingBatch(
     CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
     const std::function<void(const Retry &)> & refresh_authority,
     const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress)

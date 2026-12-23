@@ -3352,7 +3352,7 @@ TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplaceme
         auto cut = CasRefCatalog::read(op, layout);
         backend->clearJournal();
         CasRefCatalog::CompletedRemovingProgress progress;
-        const auto result = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(op, layout, cut, parent, {}, {}, progress);
+        const auto result = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
         EXPECT_TRUE(result.sent_any);
         using Outcome = CasRefCatalog::CompletedRemovingDeleteOutcome;
         if (fence)
@@ -3818,24 +3818,33 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         const auto token = cut.etag;
         CasFoldSeal parent;
         parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
-        std::latch holding(1);
-        std::latch release(1);
-        std::thread holder([&]
-        {
-            (void)op.hotKeys().submit(key, op, Retry::standard(), [&](const auto &) -> std::optional<String>
-            {
-                holding.count_down();
-                release.wait();
-                return std::nullopt;
-            });
-        });
-        holding.wait();
-        backend->resetCounts();
         std::atomic<bool> stopped = false;
         CasRefCatalog::CompletedRemovingProgress progress;
         std::optional<CasRefCatalog::CompletedRemovingBatchResult> outcome;
         int code = 0;
-        auto wait = std::async(std::launch::async, [&]
+        std::promise<void> holding;
+        std::latch release(1);
+        std::future<void> holder;
+        std::future<void> wait;
+        // Release the lane before either future joins its worker, including on early exits.
+        scope_guard release_holder = [&] { release.count_down(); };
+        holder = std::async(std::launch::async, [&]
+        {
+            (void)op.hotKeys().submit(key, op, Retry::standard(), [&](const auto &) -> std::optional<String>
+            {
+                holding.set_value();
+                release.wait();
+                return std::nullopt;
+            });
+        });
+        if (holding.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+        {
+            release_holder.reset();
+            holder.get();
+            FAIL() << "timed out waiting for the holder to enter the catalog lane";
+        }
+        backend->resetCounts();
+        wait = std::async(std::launch::async, [&]
         {
             size_t checks = 0;
             auto waiter = requests.admit([&]
@@ -3852,7 +3861,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
             });
             try
             {
-                outcome = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(waiter, layout, cut, parent, {}, {}, progress);
+                outcome = CasRefCatalog::deleteCompletedRemovingBatch(waiter, layout, cut, parent, {}, {}, progress);
             }
             catch (const DB::Exception & e)
             {
@@ -3860,8 +3869,8 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
             }
         });
         const auto ready = wait.wait_for(std::chrono::seconds(5));
-        release.count_down();
-        holder.join();
+        release_holder.reset();
+        holder.get();
         wait.get();
         ASSERT_EQ(ready, std::future_status::ready);
         EXPECT_TRUE(stopped);

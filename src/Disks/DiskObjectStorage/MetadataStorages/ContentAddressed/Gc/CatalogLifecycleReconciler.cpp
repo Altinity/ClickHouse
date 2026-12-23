@@ -167,7 +167,7 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
         }
 
         const size_t retired_before = progress.retired_lives.size();
-        const auto batch = CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(
+        const auto batch = CasRefCatalog::deleteCompletedRemovingBatch(
             op, layout, catalog, adopted_parent, refresh_authority, before_erase, progress);
         result.catalog_resolution = resolveExactRow(catalog, *eligible);
         if (batch.outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut)

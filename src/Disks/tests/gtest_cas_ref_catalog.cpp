@@ -1351,7 +1351,7 @@ TEST(CASRefCatalogRemoval, BatchRefusesAnAbsentOrAmbiguousLaneBase)
         const auto writes = backend->writes(key);
         DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
         {
-            (void)CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(op, layout, cut, parent, {}, {}, progress);
+            (void)CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
         });
         EXPECT_EQ(backend->writes(key), writes);
         EXPECT_EQ(progress.completed_erases, 0u);
@@ -1997,7 +1997,7 @@ TEST(CASRefCatalogRemoval, ResolutionDetectsTheLastOldLifeOfACommittedBatch)
         u128ToHex(b.incarnation));
     DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, contradiction, [&]
     {
-        (void)CasRefCatalog::deleteCompletedRemovingBatchAtSnapshot(op, layout, cut, parent, {}, {}, progress);
+        (void)CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
     });
     ASSERT_TRUE(restored);
     EXPECT_EQ(backend->writes(key), writes_before + 2) << "one GC write and one restore";

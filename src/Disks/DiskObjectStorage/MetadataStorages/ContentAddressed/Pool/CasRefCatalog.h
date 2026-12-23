@@ -162,7 +162,7 @@ public:
 
     /// Recompute the batch on the lane's fresh catalog. Replace the caller's cut with the last
     /// authoritative observation and retain progress even if the post-write read fails.
-    static CompletedRemovingBatchResult deleteCompletedRemovingBatchAtSnapshot(
+    static CompletedRemovingBatchResult deleteCompletedRemovingBatch(
         CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
         const std::function<void(const Retry &)> & refresh_authority,
         const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress);
