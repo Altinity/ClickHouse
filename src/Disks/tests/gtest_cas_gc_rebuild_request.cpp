@@ -129,6 +129,28 @@ public:
     }
 };
 
+/// Refuses the commit of one generation: `gc/state` is written again with its own bytes just before the conditional
+/// write that installs `refused_generation`, so its token no longer matches. The lease in it stays the caller's.
+class CommitOfGenerationIsRefusedBackend final : public CountingBackend
+{
+public:
+    std::atomic<uint64_t> refused_generation{0};
+    String gc_state_key;
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value,
+                                             DB::Cas::TransportAccess & access) override
+    {
+        if (refused_generation && expected_value && key == gc_state_key
+            && decodeGcState(bytes).snap_generation == refused_generation)
+        {
+            const auto current = CountingBackend::read(key, access);
+            EXPECT_TRUE(current && CountingBackend::write(key, current->bytes, current->value, access).has_value());
+        }
+        return CountingBackend::write(key, bytes, expected_value, access);
+    }
+};
+
 std::optional<String> bytesAt(Backend & backend, const String & key)
 {
     OperationForTest op(backend);
@@ -1098,6 +1120,62 @@ TEST(CASGCRebuildRound, AttemptsComeFromTheLeaseSequence)
         EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
         EXPECT_EQ(stateOf(*backend, layout).snap_generation, adopted.snap_generation + 1);
     }
+}
+
+/// Two rebuilds in a row whose commit is refused. Each ends with a `Failed` row that carries the refusal, and the second
+/// writes no key of the first: the part published between them makes their runs differ, so a shared key would end it
+/// with an exception about divergent bytes instead of the refusal.
+TEST(CASGCRebuildRound, TwoRefusedCommitsInARowWriteFailedRowsAndShareNoKey)
+{
+    auto backend = std::make_shared<CommitOfGenerationIsRefusedBackend>();
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0};
+    config.rebuild_edge_budget = 1;
+    auto store = Pool::open(backend, config);
+    const Layout & layout = store->layout();
+    backend->gc_state_key = layout.gcStateKey();
+    publishPartOfBlobs(store, kNs, "a", payloadsNamed("a", 24));
+    RowSink sink;
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    sched.start();
+    requestedRound(sched, sink);
+    const GcState adopted = stateOf(*backend, layout);
+    const uint64_t generation = adopted.snap_generation + 1;
+
+    backend->refused_generation = generation;
+    backend->clearJournal();
+    for (const size_t rebuild : {1UL, 2UL})
+    {
+        SCOPED_TRACE(rebuild);
+        sched.queueRebuild(/*force*/ true);
+        ASSERT_TRUE(sink.waitForFinishes(rebuild, Rec::Trigger::Rebuild));
+        const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
+        EXPECT_EQ(fin.status, Rec::Status::Failed);
+        EXPECT_NE(fin.error.find("changed under the rebuild"), String::npos) << fin.error;
+        EXPECT_EQ(fin.error_code, 0) << "the refusal did not throw";
+        EXPECT_FALSE(fin.gc_generation.has_value());
+        ASSERT_EQ(stateOf(*backend, layout).snap_generation, adopted.snap_generation) << "the commit was not refused";
+        publishPartOfBlobs(store, kNs, "after_" + std::to_string(rebuild), payloadsNamed("after " + std::to_string(rebuild), 24));
+    }
+
+    size_t seals = 0;
+    std::set<String> written;
+    for (const JournalEntry & entry : backend->journal())
+        if (entry.verb == JournalVerb::Write)
+            for (const String & key : entry.keys)
+                if (key.starts_with(layout.gcGenPrefix(generation)))
+                {
+                    EXPECT_TRUE(written.insert(key).second) << "written twice: " << key;
+                    seals += key.ends_with("/fold_seal");
+                }
+    EXPECT_EQ(seals, 2u) << "each refused rebuild writes a seal of the generation it could not commit";
+
+    backend->refused_generation = 0;
+    sched.queueRebuild(/*force*/ true);
+    ASSERT_TRUE(sink.waitForFinishes(3, Rec::Trigger::Rebuild));
+    sched.stop("test");
+    const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
+    EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
+    EXPECT_EQ(stateOf(*backend, layout).snap_generation, generation);
 }
 
 /// A rebuild whose lease another identity takes during the replay stops at its next lease renewal. It

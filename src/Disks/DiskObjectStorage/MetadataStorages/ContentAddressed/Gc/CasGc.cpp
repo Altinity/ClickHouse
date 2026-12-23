@@ -7048,6 +7048,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
                     throw;
                 state_decode_error = e.message();
+                rep.state_decode_error = e.message();
+                LOG_WARNING(logger, "CAS GC rebuild: the GC state object '{}' does not decode: {}", layout.gcStateKey(), e.message());
                 without_lease = true;
                 lost_state_token = got->etag;
             }

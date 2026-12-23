@@ -134,6 +134,8 @@ struct RebuildReport
     /// Refused before the round took the GC lease: `gc/state` is readable and the request has no `FORCE`.
     bool is_refused_before_lease = false;
     String refusal;
+    /// The error of a `gc/state` that did not decode; empty when it decoded or was absent.
+    String state_decode_error;
     uint64_t round = 0;
     uint64_t generation = 0;
     uint64_t namespaces = 0;
@@ -886,6 +888,10 @@ public:
     /// every life without an adopted seal are counted at the end of the chain; what was removed before that end and
     /// after the life's last fold is never reclaimed. A committed owner at the end with a missing manifest refuses.
     /// Throws a retry-later error when a round committed after the rebuild read the adopted seal.
+    ///
+    /// A refusal over a readable state without `force`, or over a lease held elsewhere, writes nothing under `gc/gen/`.
+    /// A refusal over a missing manifest can leave the runs flushed before it, and a refused commit leaves the runs, the
+    /// seal and the statistics object. No `gc/state` adopts them, and the retention prune deletes them with their generation.
     ///
     /// It runs as a round of the scheduler that holds the GC lease: the lease is this instance's and is
     /// never stolen, and `on_lease_acquired` runs once it is renewed, as in `runRegularRound`. The round shares the
