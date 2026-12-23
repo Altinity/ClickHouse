@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -3298,6 +3299,132 @@ TEST(CASRefWriterTombstone, DetachedRuntimeInARemountWindowWritesNoTombstone)
     EXPECT_EQ(window->publish_code, DB::ErrorCodes::NETWORK_ERROR);
     EXPECT_EQ(window->logs_after_publish, (std::vector<RefTxnId>{RefTxnId{1, 1}, RefTxnId{1, 2}}))
         << "no tombstone naming the new epoch, and no head";
+}
+
+namespace
+{
+
+/// Set by an append's own thread to park its next read of the boot clock.
+thread_local bool park_next_boot_clock_read = false;
+
+/// Where an append admitted before a remount waits until the remount published its epoch.
+enum class ParkedAppend : uint8_t
+{
+    BeforeEpochRead,
+    /// Between the append's read of the epoch and its read of the detach flag: `mayMutate` reads the lost
+    /// latch, then the clock.
+    InsideFenceCheck,
+};
+
+/// Runs one append over a warm lane, holds it at `where` until a remount published its epoch and did not
+/// detach the table yet, and returns the append's error.
+String errorOfAppendReleasedInsideARemount(ParkedAppend where)
+{
+    auto backend = std::make_shared<HidingListBackend>();
+    const Layout layout("p");
+    const RootNamespace ns{"srv1/admitted_append_meets_remount"};
+    burnEpochsUpTo(backend, layout, 3);
+    seedCleanFarewell(*backend, layout, 2, 0);
+    const NamespaceLifeId life = seedTwoRecordChain(backend, layout, ns);
+
+    struct Window
+    {
+        std::weak_ptr<Pool> store;
+        DB::Cas::tests::ManualBarrier park;
+        std::future<String> append;
+        uint64_t live_epoch = 0;
+        bool old_runtime_cached = false;
+        bool finished = false;
+        std::vector<RefTxnId> logs_after_append;
+    };
+    auto window = std::make_shared<Window>();
+    PoolConfig config = walkTestConfig();
+    config.boot_ms_fn = [window]
+    {
+        if (std::exchange(park_next_boot_clock_read, false))
+            window->park.arriveAndWait();
+        return Pool::bootMs();
+    };
+    config.remount_epoch_published_hook_for_test = [window, backend, layout, ns, life]
+    {
+        const PoolPtr pool = window->store.lock();
+        if (!pool || !window->append.valid())
+            return;
+        window->live_epoch = pool->liveEpochPairForTest().writer_epoch;
+        window->old_runtime_cached = pool->refTableRecoveredForTest(ns);
+        window->park.release();
+        window->finished = window->append.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        window->logs_after_append = logIdsInEpochs(*backend, layout, life, 1, 4);
+    };
+
+    auto store = openWalkPool(backend, config);
+    window->store = store;
+    EXPECT_EQ(store->liveEpochPairForTest(), (LiveEpochPair{3, 0}));
+    publishRefForTest(store, ns, "c", manifestRef(3, 1, 1));
+    const std::vector<RefTxnId> logs_before = logIdsInEpochs(*backend, layout, life, 1, 4);
+
+    std::atomic<bool> parked_once{false};
+    SCOPE_EXIT({ store->setRefPreCarveHookForTest(nullptr); });
+    SCOPE_EXIT({
+        window->park.release();
+        if (window->append.valid())
+            window->append.wait();
+    });
+    store->setRefPreCarveHookForTest([&]
+    {
+        if (parked_once.exchange(true))
+            return;
+        if (where == ParkedAppend::InsideFenceCheck)
+            park_next_boot_clock_read = true;
+        else
+            window->park.arriveAndWait();
+    });
+    window->append = std::async(std::launch::async, [&]() -> String
+    {
+        try
+        {
+            publishRefForTest(store, ns, "d", manifestRef(3, 2, 1));
+            return "committed";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            return e.message();
+        }
+    });
+    window->park.waitUntilArrived();
+
+    fenceOutMountForRemount(*backend, layout.mountKey("test"));
+    EXPECT_THROW(store->renewWatermarkOnce(), DB::Exception);
+    EXPECT_TRUE(store->tryRemountOnce());
+
+    EXPECT_EQ(window->live_epoch, 4u) << "the append is released after the new epoch is published";
+    EXPECT_TRUE(window->old_runtime_cached) << "and before the old runtime is detached";
+    EXPECT_TRUE(window->finished) << "the append did not end inside the remount";
+    EXPECT_EQ(window->logs_after_append, logs_before);
+    const String error = window->append.get();
+
+    publishRefForTest(store, ns, "d", manifestRef(4, 1, 1));
+    EXPECT_TRUE(store->listRefs(ns).contains("d")) << "the retry runs against the fresh runtime";
+    return error;
+}
+
+}
+
+/// The append reads the new epoch over the old runtime; the fence check after that read refuses it.
+TEST(CASRefWriterTombstone, AdmittedAppendThatReadsTheNewEpochInARemountWindowIsRetryLater)
+{
+    const String error = errorOfAppendReleasedInsideARemount(ParkedAppend::BeforeEpochRead);
+    EXPECT_NE(error.find("refusing to append ref-log transactions"), String::npos) << error;
+}
+
+/// The append passes both flag checks although the remount published its epoch meanwhile. It read the epoch
+/// first, so it prepares no tombstone naming the new epoch.
+TEST(CASRefWriterTombstone, AdmittedAppendThatPassesTheFenceCheckInARemountWindowNamesTheOldEpoch)
+{
+    const String error = errorOfAppendReleasedInsideARemount(ParkedAppend::InsideFenceCheck);
+    EXPECT_NE(error.find("was refused BEFORE any request was sent"), String::npos) << error;
+    EXPECT_EQ(error.find("tombstone"), String::npos) << error;
 }
 
 TEST(CASRefWriterTombstone, LateRecoveryTombstoneOfAnEarlierBuildIsAdopted)
