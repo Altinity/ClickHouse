@@ -22,7 +22,7 @@ tests:
           - exp_labels: {severity: warning, hostname: h1}
             exp_annotations:
               summary: "A CAS GC round failed on h1"
-              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures need action. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 5m
         alertname: CasGcRoundRunningTooLong
@@ -727,7 +727,7 @@ tests:
           - exp_labels: {severity: warning, hostname: h1}
             exp_annotations:
               summary: "A CAS GC round failed on h1"
-              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+              description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures need action. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 14m
         alertname: CasGcRoundsFailed
@@ -1353,7 +1353,7 @@ tests:
           - exp_labels: {severity: warning, hostname: h1}
             exp_annotations:
               summary: "CAS writes paused repeatedly on h1"
-              description: "The count of write pauses grew by 3 or more in 10 minutes. A pause is a time when the mount lease has too little time left, and INSERTs into CAS tables fail with code 210 while it lasts. The count grows once per lease deadline that writes were seen paused under: one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts; CasWritesPaused fires on one of 30 s or more. The usual cause is a slow or failing lease renewal. The alert clears once fewer than 3 counts remain in the last 10 minutes. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks."
+              description: "The count of write pauses grew by 3 or more in 10 minutes. A pause is a time when the mount lease has too little time left, and INSERTs that write to the CAS disk fail with code 210 or wait while it lasts. The count grows once per lease deadline that writes were seen paused under: one long pause can count several times, and a pause that ends between two observations is not counted. The rule does not measure how long a pause lasts; CasWritesPaused fires on one of 30 s or more. The usual cause is a slow or failing lease renewal. The alert clears once fewer than 3 counts remain in the last 10 minutes. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks."
               runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
       - eval_time: 25m
         alertname: CasWritesPausedRepeatedly
@@ -1387,7 +1387,7 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "Dropped CAS tables wait faster than GC erases them in /"
-              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last one or two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
               runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
   - interval: 15s
     # CasNamespaceBacklogGrowing: a high count that does not grow stays silent
@@ -1455,7 +1455,7 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "Dropped CAS tables wait faster than GC erases them in /"
-              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last one or two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
               runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
   - interval: 15s
     # CasInsertsRejected: rejected INSERTs fire the rule, which clears 10 minutes after the last one
@@ -1903,7 +1903,7 @@ tests:
           - exp_labels: {severity: ticket, namespace: ns2, chi: a}
             exp_annotations:
               summary: "Dropped CAS tables wait faster than GC erases them in ns2/a"
-              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 10 minutes earlier, without a break for 15 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last one or two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. Tune the 50 for your pool. First check: the time between good folding rounds and removing_rows_erased summed over every ReconcileNamespaceCatalog phase row between them in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
               runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
   - interval: 5m
     # CasGarbageShareHigh, two pools: pool a has two servers at the newest generation with share 0.25; pool b, at a lower generation, has share 0.75. Only pool b fires, after 6 hours
@@ -2030,7 +2030,7 @@ tests:
             exp_annotations:
               summary: "A CAS namespace has waited at least 10 rounds without cleanup evidence in ns2/a"
               description: "The newest pool statistics count a namespace that has stayed Removing for 10 GC rounds or more without its cleanup evidence. Its objects are not reclaimed, and writes to the table are refused. The GC leader logs `CAS GC namespace removal is stuck` every round, starting one planning pass after the count includes it. The remedy depends on the operation that removed it: DROP TABLE, a table rename that moved the data, SYSTEM UNFREEZE or SYSTEM CAS DROP POOL MEMBER. First check: SELECT disk_name, namespaces_stuck_removing, namespaces_removing_oldest_age_rounds FROM system.cas_gc, then that log line on the GC leader."
-              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-waiting"
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#stuck-removal"
   - interval: 15s
     # CasMountsFencedByGC, two pools: GC of pool a fences a member at 5 min. Only pool a fires, and it clears 5 minutes after the last fence
     input_series:
@@ -2120,7 +2120,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "CAS disk cas refuses writes on h1"
-              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs that write to this disk fail or wait. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
               runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
       - eval_time: 4m
         alertname: CasWritesPaused
@@ -2139,7 +2139,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "CAS disk cas refuses writes on h1"
-              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+              description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs that write to this disk fail or wait. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
               runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
   - interval: 15s
     # CasConnectFailures: 8 failed connects a minute on h1 fires; 1 a minute on h2 stays silent

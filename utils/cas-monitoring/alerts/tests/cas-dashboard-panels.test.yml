@@ -1,9 +1,11 @@
 # Cases for the Prometheus panels `Unknown sums` (overview, panel 44) and
 # `Garbage arrival (estimate), bytes per second` (GC, panel 38). Run in this directory:
 #   promtool test rules cas-dashboard-panels.test.yml
-# The expressions are the panel expressions with the Grafana variables replaced; README, section
-# "Check the rules", gives the command. Nothing checks that they still equal the JSON, and nothing
-# here covers how Grafana colours or labels the result.
+# The expressions are the panel expressions with the Grafana variables replaced. Nothing checks that they
+# still equal the JSON, and nothing here covers how Grafana colours or labels the result.
+# After a change to a panel, extract its expression again. For panel 44, from `utils/cas-monitoring`:
+#   jq -r '.. | objects | select(.id == 44 and has("targets")) | .targets[0].expr' dashboards/prom/cas-prom-overview.json \
+#     | sed -E 's/\$(namespace|chi|disk)\b/.+/g; s/\$hostname\b/.+/g; s/\$__rate_interval/5m/g'
 evaluation_interval: 1m
 tests:
   # 44: statistics present, all sums known: 0
