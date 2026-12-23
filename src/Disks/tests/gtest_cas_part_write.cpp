@@ -4347,7 +4347,7 @@ TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)
     EXPECT_EQ(precommits[0].ref_name, "all_1_1_0");
     EXPECT_EQ(precommits[0].manifest_id, manifestRefDebugString(id.ref));
     EXPECT_EQ(precommits[0].build_id, build_hex);
-    EXPECT_TRUE(parseRefTxnId(precommits[0].ref_log_id).has_value()) << precommits[0].ref_log_id;
+    ASSERT_TRUE(parseRefTxnId(precommits[0].ref_log_id).has_value()) << precommits[0].ref_log_id;
 
     const auto publishes = events->typed(CasLogEventType::RefPublish);
     ASSERT_EQ(publishes.size(), 1u);

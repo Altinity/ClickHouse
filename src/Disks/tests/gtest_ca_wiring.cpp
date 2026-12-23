@@ -1836,8 +1836,8 @@ bool adoptPartFromManifestAndPromote(DB::IContentAddressedExchange & exchange, c
     if (exchange.prepareAdoptFromManifest(part_path, manifest_bytes, prepared)
         == DB::CaRelinkPrepare::MechanismFallbackAllowed)
         return false;
-    EXPECT_NE(prepared, nullptr) << "a Prepared outcome must carry the handle that owes the terminal operation";
-    return prepared->promote() == DB::CaRelinkPromote::Committed;
+    return DB::Cas::tests::requireFound(prepared.get(), static_cast<DB::ICaPreparedRelink *>(nullptr),
+               "the handle a Prepared outcome carries")->promote() == DB::CaRelinkPromote::Committed;
 }
 
 }

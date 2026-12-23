@@ -797,7 +797,7 @@ TEST(CASPartManifestFormat, FindEntryBinarySearch)
         e.inline_bytes = "v";
         entries.push_back(e);
     }
-    EXPECT_NE(findEntry(entries, "a.txt"), nullptr);
+    ASSERT_NE(findEntry(entries, "a.txt"), nullptr);
     EXPECT_EQ(findEntry(entries, "a.txt")->path, "a.txt");
     EXPECT_NE(findEntry(entries, "c.txt"), nullptr);          /// last element
     EXPECT_EQ(findEntry(entries, "b"), nullptr);              /// prefix of a path, not a path

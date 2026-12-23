@@ -696,8 +696,7 @@ FreshTransitionPool prepareFreshTransitions(uint64_t width)
     {
         const String key = pool.store->layout().blobKey(idOf(freshPayload(i)));
         const auto meta = (*op).head(key, Retry::standard());
-        EXPECT_TRUE(meta.has_value());
-        EXPECT_EQ((*op).remove(key, meta->etag, Retry::standard()), Removal::Removed);
+        EXPECT_EQ((*op).remove(key, DB::Cas::tests::requireValue(meta, key).etag, Retry::standard()), Removal::Removed);
         if (i == 1)
             EXPECT_TRUE(std::holds_alternative<Committed>((*op).create(key, "short", Retry::standard())));
     }

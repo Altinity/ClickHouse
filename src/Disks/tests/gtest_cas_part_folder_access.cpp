@@ -1591,7 +1591,7 @@ TEST(CASPartFolderAccess, MismatchRebuildAfterRepublish)
     ASSERT_NE(view, nullptr);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheValidationMismatches] - mismatches_before, 1u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheMisses] - misses_before, 1u) << "also a miss";
-    EXPECT_NE(view->findFile("f"), nullptr);
+    ASSERT_NE(view->findFile("f"), nullptr);
     EXPECT_EQ(view->findFile("f")->inline_bytes, "DIFFERENT");    /// never the stale view
     EXPECT_EQ(backend->getCount(manifest_key2), 1u);              /// one new manifest GET
     EXPECT_EQ(access.explain(key).last_decision,
