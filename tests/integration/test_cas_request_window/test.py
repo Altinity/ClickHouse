@@ -1424,14 +1424,15 @@ def test_proxy_paces_one_body(node_cut):
     control_call(cluster.proxy_url, "/config", {"trace": True, "trace_path_substring": "/test/selftest_paced/bystander"})
     request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_paced/", 512 << 10, rate_bytes_per_s=rate)
     request = node_cut.get_query_request(
-        "INSERT INTO FUNCTION {} SELECT randomString({})".format(_s3_function("selftest_paced", "claimed.bin"), claimed_size),
+        "INSERT INTO FUNCTION {} SELECT randomString({}) SETTINGS s3_truncate_on_insert = 1".format(
+            _s3_function("selftest_paced", "claimed.bin"), claimed_size),
         timeout=120)
     record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES, min_left_s=20)
     assert record["method"] == "PUT" and record["key"] == "/test/selftest_paced/claimed.bin", record
     assert record["content_length"] == claimed_size and record["upload_id"] is None, record
 
     # The bystander matches the armed prefix and size: it passes only if the mode disarmed after the claim.
-    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({})".format(
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({}) SETTINGS s3_truncate_on_insert = 1".format(
         _s3_function("selftest_paced", "bystander.bin"), size))
 
     def bystander_done():
@@ -1458,7 +1459,8 @@ def test_proxy_paces_one_body(node_cut):
 def test_proxy_holds_a_get_after_its_headers(node_cut):
     """`hold_get` sends the headers of the first `GET`, waits for the release and then sends half of the body."""
     size = 1 << 20
-    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({})".format(_s3_function("selftest_get", "o.bin"), size))
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({}) SETTINGS s3_truncate_on_insert = 1".format(
+        _s3_function("selftest_get", "o.bin"), size))
     control_call(cluster.proxy_url, "/config", {"hold_get": {"prefix": "/test/selftest_get/"}})
     request = node_cut.get_query_request(
         "SELECT length(x) FROM {} SETTINGS s3_max_get_rps = 0, s3_retry_attempts = 1".format(
@@ -1613,7 +1615,8 @@ def test_paced_body_claims_only_the_bodies_it_is_armed_for(node_cut):
     with pytest.raises(urllib.error.HTTPError):
         control_call(cluster.proxy_url, "/config", {"paced_body": {"prefix": "/test/selftest_claim/", "min_content_length": 0}})
     arm_paced_body(cluster.proxy_url, "/test/selftest_claim/", 1 << 20, rate_bytes_per_s=1 << 20)
-    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString(1000)".format(_s3_function("selftest_claim", "small.bin")))
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString(1000) SETTINGS s3_truncate_on_insert = 1".format(
+        _s3_function("selftest_claim", "small.bin")))
     node_cut.exec_in_container(["bash", "-c", "head -c 2000000 /dev/zero > /tmp/claim_body.bin"])
 
     def put(path, *headers):
@@ -2256,8 +2259,8 @@ def timed_byte_fetch(source, receiver, name, staging, source_settings="", receiv
     assert_cas_namespace(receiver, staging, table_namespace(receiver, name), [part])
     receiver.query("SYSTEM FLUSH LOGS part_log")
     durations = receiver.query(
-        "SELECT duration_ms FROM system.part_log WHERE database = 'default' AND table = '{}' "
-        "AND event_type = 'DownloadPart' AND part_name = '{}' AND error = 0".format(name, part)).split()
+        "SELECT duration_ms FROM system.part_log WHERE table_uuid = '{}' "
+        "AND event_type = 'DownloadPart' AND part_name = '{}' AND error = 0".format(_table_uuid(receiver, name), part)).split()
     assert len(durations) == 1, durations
     return int(durations[0]) / 1000.0
 
