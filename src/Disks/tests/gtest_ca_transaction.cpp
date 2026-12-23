@@ -3299,7 +3299,8 @@ class CASTransactionFinished : public ::testing::TestWithParam<TransferScenario>
 {
 };
 
-INSTANTIATE_TEST_SUITE_P(Transfers, CASTransactionFinished,
+/// The prefix starts the full test name, so it needs `CAS` for the `CAS*` filter.
+INSTANTIATE_TEST_SUITE_P(CASTransfers, CASTransactionFinished,
     ::testing::Values(TransferScenario::Committed, TransferScenario::Failed, TransferScenario::FailedRename, TransferScenario::VanishedAfterCommit),
     [](const auto & param_info)
     {
