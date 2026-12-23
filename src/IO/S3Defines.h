@@ -44,6 +44,7 @@ inline static constexpr uint64_t DEFAULT_MAX_REDIRECTS = 10;
 /// single-attempt client built in `ObjectStorageBackend`), so non-CAS S3 traffic keeps upstream
 /// behaviour instead of negotiating Expect on large conditional PUTs it never negotiated before.
 inline static constexpr uint64_t DEFAULT_EXPECT_CONTINUE_MIN_BYTES = 0;
+static_assert(DEFAULT_EXPECT_CONTINUE_MIN_BYTES == 0);
 inline static constexpr uint64_t DEFAULT_RETRY_ATTEMPTS = 500;
 inline static constexpr uint64_t DEFAULT_RETRY_INITIAL_DELAY_MS = 25;
 inline static constexpr uint64_t DEFAULT_RETRY_MAX_DELAY_MS = 5000;
