@@ -93,10 +93,11 @@ def test_dropped_table_drains(disk):
     deleting = [r for r in rows if r["removed_namespace_objects_deleted"] > 0]
     assert deleting, f"{disk}: no round deleted anything: {rows}"
     if disk == "cas_no_batch":
+        # The last deleting round can also end on its budget: it can delete the last keys on the page that uses it up.
         assert all(r["is_time_budget_exhausted"] == 1 for r in deleting[:-1]), f"{disk}: a round stopped early: {rows}"
     else:
         assert len(deleting) == 1, f"{disk}: expected one deleting round, got {rows}"
-    assert deleting[-1]["is_time_budget_exhausted"] == 0
+        assert deleting[-1]["is_time_budget_exhausted"] == 0, f"{disk}: {rows}"
     total = {column: sum(r[column] for r in deleting) for column in deleting[0]}
     assert total["removed_namespace_objects_deleted"] >= dead_keys, f"{disk}: not all {dead_keys} dead keys were deleted: {rows}"
     assert total["removed_namespace_objects_listed"] >= dead_keys

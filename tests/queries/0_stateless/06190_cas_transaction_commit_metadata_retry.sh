@@ -34,7 +34,7 @@ function repoint_rows()
 $CLICKHOUSE_CLIENT -q "
     CREATE TABLE t_cas_commit_retry (k Int64) ENGINE = MergeTree ORDER BY k
     SETTINGS disk = disk(type = object_storage, object_storage_type = local, metadata_type = cas,
-        cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${DISK_NAME}', name = '${DISK_NAME}',
+        cas_unsafe_remount_no_delay = 1, cas_gc_enabled = 0, cas_server_root_id = '${DISK_NAME}', name = '${DISK_NAME}',
         path = '${POOL_DIR}/'), old_parts_lifetime = 3600;
     SYSTEM STOP MERGES t_cas_commit_retry;
 "
@@ -59,11 +59,20 @@ csn=$($CLICKHOUSE_CLIENT -q "SELECT csn FROM system.transactions_info_log WHERE 
 $CLICKHOUSE_CLIENT -q "
     SELECT 'parts with the commit number', count() FROM system.parts
     WHERE database = currentDatabase() AND table = 't_cas_commit_retry' AND active AND creation_csn = ${csn}"
+# The parts in memory can hold a commit number that never reached the disk, so read the stored `txn_version.txt` too: a
+# small file is inline in the manifest. The manifest of the part also names `columns.txt`; the temporary manifest that
+# protects the new file does not. GC is off to keep the files in place while they are read.
+${CLICKHOUSE_LOCAL} -q "
+    SELECT 'part manifests with the commit number', count() FROM
+    (
+        SELECT _path FROM file('${POOL_DIR}/ca/cas/manifests/**/*.zst', 'LineAsString')
+        GROUP BY _path HAVING countIf(line = 'creation_csn: ${csn}') > 0 AND countIf(line LIKE '%columns.txt%') > 0
+    )"
 $CLICKHOUSE_CLIENT -q "SELECT 'rows after commit', count() FROM t_cas_commit_retry"
 $CLICKHOUSE_CLIENT -q "DETACH TABLE t_cas_commit_retry; ATTACH TABLE t_cas_commit_retry"
 $CLICKHOUSE_CLIENT -q "SELECT 'rows after reattach', count() FROM t_cas_commit_retry"
 
-$CLICKHOUSE_CLIENT -q "DROP TABLE t_cas_commit_retry SYNC"
-# FORGET logs an operator WARNING; keep it off the client's stderr.
-$CLICKHOUSE_CLIENT --send_logs_level=fatal -q "SYSTEM CAS FORGET '${DISK_NAME}'"
-rm -rf "${POOL_DIR:?}"
+# FORGET logs an operator WARNING; keep it off the client's stderr. The server still uses the pool until both succeed.
+$CLICKHOUSE_CLIENT -q "DROP TABLE t_cas_commit_retry SYNC" &&
+    $CLICKHOUSE_CLIENT --allow_repeated_settings --send_logs_level=fatal -q "SYSTEM CAS FORGET '${DISK_NAME}'" &&
+    rm -rf "${POOL_DIR:?}"

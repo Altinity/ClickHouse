@@ -1205,8 +1205,11 @@ TEST(CASInlineCandidateMemory, SpilledFileAfterAFailedRegistrationUploadsFromIts
     ca_tx.failNextFileRegistrationForTest();
     EXPECT_THROW(writeFileTx(*tx, table_dir + ref + "/failed.idx", bytes), DB::Exception);
     EXPECT_FALSE(ca_tx.tryGetInFlightFileSize(table_dir + ref + "/failed.idx").has_value());
+    ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
+    EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath())) << "the failed write left its file";
 
     writeFileTx(*tx, table_dir + ref + "/written.idx", bytes);
+    EXPECT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), 1);
     EXPECT_EQ(commitErrorOf(*tx), "");
     expectBlob(*storage, ref, "written.idx", bytes);
     EXPECT_EQ(DB::Cas::findEntry(manifestOf(*storage, uuid, ref).entries, "failed.idx"), nullptr);

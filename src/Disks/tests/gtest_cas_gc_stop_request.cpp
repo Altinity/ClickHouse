@@ -729,7 +729,8 @@ TEST(CASGcStopRequest, AStopOnTheSecondJanitorPageKeepsTheCountsOfTheFirst)
     backend->undeletable = checkpoint;
     backend->namespace_root = layout.namespaceRootPrefix();
 
-    Gc gc(store, kLeader);
+    /// The clock stands still, so the time budget of the janitor cannot end the pass before its second page.
+    Gc gc(store, kLeader, {}, [] { return uint64_t{1}; });
     std::vector<GcPhaseRecord> janitor_rows;
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {

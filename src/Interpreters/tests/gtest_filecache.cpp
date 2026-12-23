@@ -161,12 +161,13 @@ using States = std::vector<State>;
 using Holder = FileSegmentsHolder;
 using HolderPtr = FileSegmentsHolderPtr;
 
-fs::path caches_dir = fs::temp_directory_path() / fmt::format("clickhouse_gtest_filecache_{}", ::getpid());
-std::string cache_base_path = caches_dir / "cache1" / "";
-std::string cache_base_path2 = caches_dir / "cache2" / "";
-std::string cache_base_path3 = caches_dir / "cache3" / "";
+/// Set in `SetUp`: `temp_directory_path` can throw, and a throw in a static initializer ends the whole test binary.
+fs::path caches_dir;
+std::string cache_base_path;
+std::string cache_base_path2;
+std::string cache_base_path3;
 /// The files the tests read through the cache.
-fs::path sources_dir = caches_dir / "sources";
+fs::path sources_dir;
 
 
 static void assertEqual(const FileSegmentsHolderPtr & file_segments, const Ranges & expected_ranges, const States & expected_states = {})
@@ -422,6 +423,12 @@ public:
             seed = std::stoull(random_seed);
         std::cout << "TEST_RANDOM_SEED=" << seed << std::endl;
         rng = pcg64(seed);
+
+        caches_dir = fs::temp_directory_path() / fmt::format("clickhouse_gtest_filecache_{}", ::getpid());
+        cache_base_path = caches_dir / "cache1" / "";
+        cache_base_path2 = caches_dir / "cache2" / "";
+        cache_base_path3 = caches_dir / "cache3" / "";
+        sources_dir = caches_dir / "sources";
 
         fs::remove_all(caches_dir);
         fs::create_directories(cache_base_path);

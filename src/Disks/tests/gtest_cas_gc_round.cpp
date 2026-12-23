@@ -339,7 +339,7 @@ TEST(CASGCLease, WithoutAcquireTimePulseFirstRoundStealsDeterministically)
     Gc gc1(s, kGcA);
     Gc gc2(s, kGcB);
 
-    ASSERT_TRUE(gc1.runRegularRound().acquired_lease);    /// gc1 becomes leader; NO pulse follows (the bug)
+    ASSERT_TRUE(gc1.runRegularRound().acquired_lease);    /// gc1 becomes leader; NO pulse follows
     EXPECT_FALSE(gc2.runRegularRound().acquired_lease);   /// obs #1: records (owner=A, seq, hb=absent)
     EXPECT_TRUE(gc2.runRegularRound().acquired_lease);    /// obs #2: unchanged => steal-eligible => STEALS
     EXPECT_EQ(readState(*b, *s).lease.owner, kGcB);

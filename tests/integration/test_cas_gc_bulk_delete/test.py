@@ -93,15 +93,17 @@ def manifest_delete_requests(node):
 
 def manifest_delete_audit(node):
     """
-    Per GC round attempt: `manifests_deleted` and the count of its owner-removal `ManifestDelete` rows.
+    Per GC round attempt: `manifests_deleted`, the count of its owner-removal `ManifestDelete` rows, and the count of
+    distinct manifests in them.
     Orphan sweep rows carry `object_key` and are not counted in `manifests_deleted`.
     """
     node.query("SYSTEM FLUSH LOGS")
     rows = node.query(
-        "SELECT f.manifests_deleted, l.row_count "
+        "SELECT f.manifests_deleted, l.row_count, l.manifest_count "
         "FROM (SELECT gc_round_attempt_id, manifests_deleted FROM system.cas_gc_log "
         "WHERE event_type = 'RoundFinish' AND manifests_deleted > 0) AS f "
-        "LEFT JOIN (SELECT gc_round_attempt_id, count() AS row_count FROM system.cas_log "
+        "LEFT JOIN (SELECT gc_round_attempt_id, count() AS row_count, uniqExact(namespace, manifest_id) AS manifest_count "
+        "FROM system.cas_log "
         "WHERE event_type = 'ManifestDelete' AND object_key = '' GROUP BY gc_round_attempt_id) AS l "
         "ON f.gc_round_attempt_id = l.gc_round_attempt_id"
     )
@@ -161,9 +163,9 @@ def test_manifest_deletes_go_in_one_request_per_chunk():
 
     # A round writes `RoundFinish` after it has queued its rows, so wait for the finish rows first.
     for _ in range(RECLAIM_RETRIES):
-        if sum(deleted for deleted, _rows in manifest_delete_audit(node)) >= NUM_PARTS:
+        if sum(deleted for deleted, _rows, _manifests in manifest_delete_audit(node)) >= NUM_PARTS:
             break
         time.sleep(RECLAIM_SLEEP)
     audit = manifest_delete_audit(node)
-    assert sum(deleted for deleted, _rows in audit) >= NUM_PARTS, audit
-    assert all(deleted == rows for deleted, rows in audit), audit
+    assert sum(deleted for deleted, _rows, _manifests in audit) >= NUM_PARTS, audit
+    assert all(deleted == rows == manifests for deleted, rows, manifests in audit), audit

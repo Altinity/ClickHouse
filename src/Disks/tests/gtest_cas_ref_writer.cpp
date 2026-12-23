@@ -7332,7 +7332,9 @@ TEST(CASRefWriterRemount, SupersededLeaderIsRefusedBeforeIdAllocationWithoutACat
     const Layout & layout = store->layout();
     const RootNamespace ns{"srv1/remount_before_id_allocation"};
     publishEmptyPart(store, ns, "owned");
-    const NamespaceLifeId life = *lifeIfCatalogedForTest(backend, layout, ns);
+    const std::optional<NamespaceLifeId> cataloged = lifeIfCatalogedForTest(backend, layout, ns);
+    ASSERT_TRUE(cataloged);
+    const NamespaceLifeId life = *cataloged;
     const String log_prefix = layout.namespaceStreamPrefix(life) + "_log/";
 
     DB::Cas::tests::ManualBarrier park;
