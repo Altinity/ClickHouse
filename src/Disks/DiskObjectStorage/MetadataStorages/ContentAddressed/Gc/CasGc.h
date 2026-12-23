@@ -217,7 +217,7 @@ struct RoundReport
     size_t condemned = 0;         /// entries newly condemned into the retired list this round
     size_t intent_confirmed = 0;  /// rows committed `pending` this round: intent creates confirmed in this round
     size_t bodies_deleted = 0;    /// body deletes answered this round
-    /// Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue.
+    /// Counts each pending row whose `HEAD` before the delete failed, or without a recorded answer to its body delete.
     size_t body_delete_failed = 0;
     size_t fence_outs = 0;        /// expired mounts fenced-out by the round's heartbeat floor
     std::vector<RoundAnomaly> anomalies;   /// fold clamps surfaced this round (never wedge the round)

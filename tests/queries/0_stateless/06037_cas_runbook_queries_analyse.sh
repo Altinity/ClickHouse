@@ -15,13 +15,20 @@ DOCS="$CUR_DIR/../../../docs/en"
 
 PAGES=(
     antalya/cas/quick-start.md
-    antalya/cas/tuning.md
+    antalya/cas/two-servers.md
+    antalya/cas/deployment.md
+    antalya/cas/configuration.md
     antalya/cas/operations/backup.md
+    antalya/cas/operations/capacity.md
     antalya/cas/operations/debugging.md
     antalya/cas/operations/health.md
     antalya/cas/operations/migration.md
     antalya/cas/operations/monitoring.md
+    antalya/cas/operations/servers.md
     antalya/cas/operations/troubleshooting.md
+    antalya/cas/operations/upgrade.md
+    antalya/cas/reference/statements.md
+    antalya/metrics_and_events.md
     operations/system-tables/cas_disks.md
     operations/system-tables/cas_gc.md
     operations/system-tables/cas_gc_log.md
@@ -31,18 +38,26 @@ PAGES=(
 
 # Statements of a page that cannot be analysed, as "<page>|<first line>|<reason>". An entry that matches no
 # statement fails the test.
-SKIP=()
+SKIP=(
+    "antalya/cas/two-servers.md|SELECT count() AS objects, formatReadableSize(sum(_size)) AS size|reads the bucket through s3(), so the analysis would connect to the store"
+    "antalya/cas/operations/health.md|SELECT hostName() AS host, disk_name, state, is_read_only, write_admission_remaining_milliseconds > 0 AS can_write|clusterAllReplicas() needs a cluster of the server config; the same columns are analysed in the one-server block above it"
+    "antalya/cas/operations/health.md|SELECT hostName() AS host, state, is_leader, last_success_time, blobs_condemned_oldest_age_rounds|clusterAllReplicas() needs a cluster of the server config; the same columns are analysed in the one-server block above it"
+)
 
 WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-# System log tables are created on the first flush; without a CAS disk `cas_log` and `cas_gc_log` have no other trigger.
-# The pages query exactly these four log tables.
-${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log, cas_gc_log, asynchronous_metric_log, query_log"
+# System log tables are created on the first flush; without a CAS disk `cas_log`, `cas_gc_log` and `blob_storage_log`
+# have no other trigger. The pages query exactly these five log tables.
+${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log, cas_gc_log, blob_storage_log, asynchronous_metric_log, query_log"
 
-# Table the examples of the pages query (`FROM events`): a user table in the test's own database.
-${CLICKHOUSE_CLIENT} -q "CREATE TABLE events (event_date Date, event_id UInt64, payload String) ENGINE = MergeTree ORDER BY event_id"
+# Tables the examples of the pages query (`FROM events`, and `bk` with its restored copy on the backup page): user
+# tables in the test's own database.
+for table in events bk bk_restored
+do
+    ${CLICKHOUSE_CLIENT} -q "CREATE TABLE $table (event_date Date, event_id UInt64, payload String) ENGINE = MergeTree ORDER BY event_id"
+done
 
 # One file per statement: <page index>_<fence line>_<statement index>.sql. A statement ends at a line that ends
 # with `;` or at the end of the fence.
@@ -67,13 +82,13 @@ do
     ' "$DOCS/$page"
 done
 
-# The fences of monitoring.md are indented under list items; the extraction must still find them.
+# Some fences of health.md are indented under list items; the extraction must still find them.
 indented_found=0
 for i in "${!PAGES[@]}"
 do
-    if [ "${PAGES[$i]}" = "antalya/cas/operations/monitoring.md" ]
+    if [ "${PAGES[$i]}" = "antalya/cas/operations/health.md" ]
     then
-        grep -q 'cas_requests_total' "$WORK"/$(printf '%02d' "$i")_*.sql 2>/dev/null && indented_found=1
+        grep -q 'AS lease_ms' "$WORK"/$(printf '%02d' "$i")_*.sql 2>/dev/null && indented_found=1
     fi
 done
 
@@ -159,5 +174,8 @@ echo "analysed >= 30: $([ $analysed -ge 30 ] && echo 1 || echo 0)"
 echo "not run >= 10: $([ $not_run -ge 10 ] && echo 1 || echo 0)"
 echo "indented fence extracted: $indented_found"
 
-${CLICKHOUSE_CLIENT} -q "DROP TABLE events"
+for table in events bk bk_restored
+do
+    ${CLICKHOUSE_CLIENT} -q "DROP TABLE $table"
+done
 rm -rf "$WORK"

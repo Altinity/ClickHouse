@@ -388,7 +388,8 @@ String Pool::lifecycleReasonDetail(PoolLifecycle lc) const
             return writesPausedDetail(WritesPausedCause::LeaseLost);
         case PoolLifecycle::IdentityLost:
             return "identity lost — the pool sentinels are absent, or the owner moved to another life; access fails "
-                   "loud. Recover by restart or SYSTEM CAS FORGET (a matching-sentinel restore does not auto-revive it).";
+                   "loud. Find out why the identity changed before a restart: the server can come back with an empty disk "
+                   "(a matching-sentinel restore does not auto-revive it).";
         case PoolLifecycle::VanishedReplaced:
             return "data root replaced by a foreign pool (pool_id mismatch) — our generation is gone; "
                    "restart re-registers the name.";
