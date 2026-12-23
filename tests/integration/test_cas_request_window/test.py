@@ -769,29 +769,54 @@ def test_kill_during_first_blob_upload_publishes_no_later_blob(node_stop):
 LIFE_LOG = re.compile(r"cas/ns/stream/([0-9a-f]+)/_log/")
 
 
-def _landed_log_puts(trace):
-    """The lives of the ref-log `PUT`s in `trace` that landed."""
-    return [m.group(1) for r in trace if r["method"] == "PUT" and r["status"] == 200
-            for m in [LIFE_LOG.search(r["path"])] if m]
+def _written_manifests(node, trace):
+    """The text lines of each part manifest that landed in `trace`, by namespace and manifest identity."""
+    manifests = {}
+    for r in trace:
+        if r["method"] == "PUT" and r["status"] == 200 and "/cas/manifests/" in r["path"]:
+            lines = _stored_lines(node, r["path"])
+            header = json.loads(lines[1])
+            manifests[(header["namespace"], header["epoch"], header["build"], header["ord"])] = lines
+    return manifests
 
 
-def _killed_after_first_ref_append(node, query_id, sql, settings):
-    """Runs `sql`, which creates a table and writes one part per second into it, and kills it once a ref-log append
-    has landed, so the query owns committed CAS work when it stops. Merges are stopped meanwhile. Returns the request
-    after the query ended, the life of the first append, which the caller attributes, and the length of the proxy
-    trace when the kill was sent."""
+def _committed_installs(node, trace, life):
+    """`(part, manifest identity, record)` for each committed binding that a landed ref-log record of `life` in
+    `trace` installs. A precommit binding is not one."""
+    return [(op["new_ref"], (op["new_epoch"], op["new_build"], op["new_ord"]), r)
+            for r in _landed_log_records(trace, life) for op in _log_ops(node, r)
+            if op.get("new_kind") == "committed"]
+
+
+def _lives_with_a_committed_part(node, seen):
+    """The namespace lives for which the proxy trace after `seen` has both a part manifest and the ref-log record
+    that commits it."""
+    trace = _stats()["trace"]
+    window = trace[seen:]
+    manifests = _written_manifests(node, window)
+    lives = {m.group(1) for r in window for m in [LIFE_LOG.search(r["path"])] if m}
+    return [life for life in lives
+            if any((_namespace_of(trace, life),) + identity in manifests
+                   for _, identity, _ in _committed_installs(node, window, life))]
+
+
+def _killed_after_first_committed_part(node, query_id, sql, settings):
+    """Runs `sql`, which creates a table and writes one part per second into it, and kills it once a part is
+    committed, so the query owns committed CAS work when it stops. Merges are stopped meanwhile. Returns the request
+    after the query ended, the life of that part's namespace, which the caller attributes, and the length of the
+    proxy trace when the kill was sent."""
     node.query("SYSTEM STOP MERGES")
     try:
         _arm_rules([])
         seen = len(_stats()["trace"])
         request = node.get_query_request(sql, query_id=query_id, settings=settings, timeout=120)
-        appended = _wait_until(lambda: _landed_log_puts(_stats()["trace"][seen:]), timeout=60)
+        lives = _wait_until(lambda: _lives_with_a_committed_part(node, seen), timeout=60)
         killed_at = len(_stats()["trace"])
         node.query("KILL QUERY WHERE query_id = '{}' SYNC".format(query_id))
         _wait_until(lambda: request.process.poll() is not None, timeout=60)
     finally:
         node.query("SYSTEM START MERGES")
-    return request, appended[0], killed_at
+    return request, lives[0], killed_at
 
 
 ONE_PART_PER_SECOND = {"max_block_size": 1, "max_insert_block_size": 1, "min_insert_block_size_rows": 0,
@@ -802,24 +827,18 @@ ROLLED_BACK_CSN = 2**64 - 1
 
 
 def _rolled_back_installs(node, trace, life, part):
-    """The landed ref-log records of `life` in `trace` that install `part` with a manifest, also written in
-    `trace`, whose `txn_version.txt` carries the rolled-back creation CSN."""
+    """The landed ref-log records of `life` in `trace` that commit `part` to a manifest, also written in `trace`,
+    whose `txn_version.txt` carries the rolled-back creation CSN."""
     namespace = _namespace_of(_stats()["trace"], life)
-    rolled_back = set()
-    for r in trace:
-        if r["method"] == "PUT" and r["status"] == 200 and "/cas/manifests/" in r["path"]:
-            lines = _stored_lines(node, r["path"])
-            header = json.loads(lines[1])
-            if header["namespace"] == namespace and "creation_csn: {}".format(ROLLED_BACK_CSN) in lines:
-                rolled_back.add((header["epoch"], header["build"]))
-    return [r for r in _landed_log_records(trace, life) for op in _log_ops(node, r)
-            if op.get("new_ref") == part and (op["new_epoch"], op["new_build"]) in rolled_back]
+    manifests = _written_manifests(node, trace)
+    return [record for ref, identity, record in _committed_installs(node, trace, life)
+            if ref == part and "creation_csn: {}".format(ROLLED_BACK_CSN) in manifests.get((namespace,) + identity, [])]
 
 
 def test_killed_implicit_transaction_insert_rolls_back(node_stop):
     """An `INSERT` in an implicit transaction killed after the transaction registered a part it created: the
     transaction rolls back and persists that part's rolled-back version. A ref-log record that lands after the kill
-    and before the query ends installs the registered part with a manifest whose `txn_version.txt` carries the
+    and before the query ends commits the registered part to a manifest whose `txn_version.txt` carries the
     rolled-back creation CSN. Only the row inserted before remains, the server keeps running, and the next
     transactional insert succeeds."""
     name = "txn_kill"
@@ -881,7 +900,7 @@ def test_killed_temporary_table_query_is_dropped_at_disconnect(node_stop):
     server keeps running."""
     fatal_before = int(node_stop.count_in_log("<Fatal>").strip())
     holder_errors_before = _holder_errors(node_stop)
-    request, life, killed_at = _killed_after_first_ref_append(
+    request, life, killed_at = _killed_after_first_committed_part(
         node_stop, "temporary_kill",
         "CREATE TEMPORARY TABLE temporary_kill (id UInt64, payload String) ENGINE = MergeTree ORDER BY id "
         "SETTINGS storage_policy = '{}' AS SELECT number, 'x' FROM numbers(30) WHERE sleepEachRow(1) = 0".format(STOP_POLICY),
@@ -938,8 +957,9 @@ def test_killed_replace_of_a_temporary_table_drops_the_replaced_table(node_stop)
         thread.start()
         try:
             # The fill starts after the session swapped in the new table, so a part of another life is the fill's.
-            _wait_until(lambda: [life for life in _landed_log_puts(_stats()["trace"][seen:]) if life != replaced_life],
-                        timeout=60)
+            _wait_until(
+                lambda: [life for life in _lives_with_a_committed_part(node_stop, seen) if life != replaced_life],
+                timeout=60)
             killed_at = len(_stats()["trace"])
             node_stop.query("KILL QUERY WHERE query_id = '{}' SYNC".format(query_id))
         finally:
@@ -1205,7 +1225,7 @@ def test_limit_applies_and_the_mount_stays_live(node_guard):
 def test_killed_transaction_rolls_back_during_a_paced_upload(node_stop):
     """An `INSERT` in an implicit transaction writes a tiny first part and a large second one, and is killed while the
     second part's body goes out paced: it ends within `STOP_BOUND_S`, and the transaction rolls back the first part.
-    A ref-log record that lands after the kill installs that part with the rolled-back creation CSN."""
+    A ref-log record that lands after the kill commits that part with the rolled-back creation CSN."""
     name = "txn_paced_kill"
     life = _create_with_life(node_stop, name)
     try:
