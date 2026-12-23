@@ -6171,4 +6171,4 @@ class ClickHouseKiller(object):
 
 @cache
 def is_arm():
-    return any(arch in platform.processor().lower() for arch in ("arm, aarch"))
+    return any(arch in platform.machine().lower() for arch in ("arm", "aarch"))
