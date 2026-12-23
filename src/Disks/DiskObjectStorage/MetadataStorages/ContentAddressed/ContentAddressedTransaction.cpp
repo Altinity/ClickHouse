@@ -26,6 +26,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/HashTable/Hash.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <Common/ThreadPool.h>
@@ -826,12 +827,9 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
             throw Exception(ErrorCodes::ABORTED,
                 "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
-        /// Capture the exact `CommitOutcome` IMMEDIATELY -- into the caller-provided slot, before
-        /// the scratch-build cleanup and the test-only after-promote hook below (which can run
-        /// arbitrary test code) -- so a later throw cannot lose it (publish before any throwable
-        /// post-commit work).
-        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
-        out_slot = oc;   /// always created=false here: this block only runs once `existing_ref_view` already resolved
+        /// Moved into the slot, not copied: the ref is durable, and a throw before the slot is written would hide
+        /// it from the rollback.
+        out_slot = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
         /// Test-only: models a concurrent writer racing in right after this transaction's own
         /// confirm (e.g. repointing `ref` again). A no-op in production.
         metadata_storage.runAfterPromoteHookForTest({ns, ref});
@@ -877,13 +875,10 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         throw Exception(ErrorCodes::ABORTED,
             "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
-    /// The exact, in-lane-derived `created` from `promoteBuild` replaces the racy pre-check this used
-    /// to be (`existsRef` before promote, which a concurrent writer could invalidate in the window
-    /// before the promote's own append confirms). Captured into `out_slot` IMMEDIATELY -- before the
-    /// test-only after-promote hook below (which can run arbitrary test code) or `st.build.reset()`
-    /// -- so a later throw there cannot lose it.
-    const Cas::CommitOutcome oc = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), manifest_id);
-    out_slot = oc;
+    /// `created` comes from the append itself: a check before the promote could race with a concurrent writer.
+    /// Moved into the slot, not copied: the ref is durable, and a throw before the slot is written would hide it
+    /// from the rollback.
+    out_slot = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), manifest_id);
     /// The rollback must already know which manifest this attempt published.
     fiu_do_on(FailPoints::cas_fail_after_part_promote,
     {
@@ -962,18 +957,19 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         /// Publication may already have moved inline bytes out of staged entries into blob upload requests.
         /// Retrying requires a new transaction with fresh entries.
         failure = Failure::Publication;
-        /// Compensating rollback. Best-effort: a ref we cannot unpublish becomes unreferenced debris
-        /// (GC-reclaimed); never mask the original failure with a rollback failure. Only a slot whose
+        /// Compensating rollback. Best-effort: a ref we cannot unpublish stays live, and the failure is only
+        /// logged and counted; never mask the original failure with a rollback failure. Only a slot whose
         /// outcome `created` is true names a ref THIS commit made durable for the first time; a
         /// repoint of an already-committed ref (created=false) is pre-existing data and is never
         /// dropped. `dropRefIfMatches` additionally guards against a concurrent repoint of the SAME ref
         /// since this call's own publish: it removes the ref only if it still names the exact
         /// `manifest_ref` this commit bound, leaving a newer binding untouched.
-        /// Owed to the failed commit: a stopped owner must not leave a ref of that commit live.
+        /// Owed to the failed commit: neither a memory limit nor a stopped owner may leave a ref of that commit live.
+        LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         const auto owed = Cas::OwnerScope::owed();
-        for (const auto & oc : part_outcomes)
+        for (auto & oc : part_outcomes)
             if (oc && oc->created)
-                metadata_storage.partAccess()->dropRefIfMatches({oc->ns, oc->ref}, oc->manifest_ref);
+                metadata_storage.partAccess()->dropRefIfMatches({std::move(oc->ns), std::move(oc->ref)}, oc->manifest_ref);
         throw;
     }
     committed = true;

@@ -360,13 +360,14 @@ Cas::CommitOutcome CachedPartFolderAccess::promoteBuild(Cas::PartWriteTxn & buil
             *commit_recorded = true;
     }
 
-    /// Test-only (see `setPostCommitProbeForTest`): models an allocation failure in the throwable
-    /// post-commit work below. It fires AFTER the region above, because the property under test is that
-    /// the commit is already recorded by the time anything here can throw.
+    /// The invalidation allocates and must not throw: the caller would lose the outcome of a durable commit.
+    /// A stale view that stays is not served: `getView` compares its manifest with the resolved one.
+    SCOPE_EXIT_MEMORY_SAFE(eraseView(key));
+
+    /// Test-only, see `setPostCommitProbeForTest`.
     if (post_commit_probe_for_test)
         post_commit_probe_for_test();
 
-    eraseView(key);
     return outcome;
 }
 
@@ -448,9 +449,8 @@ Cas::CommitOutcome PreparedPartWrite::promote(Cas::PublishPolicy policy)
     {
         /// `terminal` is set by `promoteBuild` itself, inside the allocation-free region immediately
         /// after the durable append -- NOT after this call returns. The difference is the whole point:
-        /// the outcome assembly and the cache invalidation that follow the append can throw, and a
-        /// handle that had not yet recorded the commit would then take the catch below and abandon a
-        /// build whose ref is already published.
+        /// a throw after the append with the commit not yet recorded would take the catch below and abandon
+        /// a build whose ref is already published.
         return owner->promoteBuild(*build, key, build->buildId(), id, std::move(policy), &terminal);
     }
     catch (...)
@@ -771,11 +771,9 @@ Cas::CommitOutcome CachedPartFolderAccess::repointRef(const PartRefKey & key, st
         /// ZERO pool mutations: the outcome describes the manifest ALREADY committed, unchanged.
         return Cas::CommitOutcome{key.ns, key.ref, resolved->manifest_id.ref, /*created=*/false};
     /// `publishEntries` takes `entries` by const reference, so the caller-owned vector remains valid.
-    /// Capture the exact outcome IMMEDIATELY -- before the logging below -- so it is
-    /// published ahead of any further (even if non-throwing in practice) post-commit work.
     auto policy = Cas::PublishPolicy::replaceIfCurrent(expected);
     policy.protecting_precommit = std::move(protecting_precommit);
-    const Cas::CommitOutcome oc = publishEntries(key, entries, op, std::move(policy));
+    Cas::CommitOutcome oc = publishEntries(key, entries, op, std::move(policy));
     /// Repoint is the normal mechanism for effective standalone writes/removes on committed parts,
     /// so this routine event is logged at debug level.
     LOG_DEBUG(getLogger("CachedPartFolderAccess"),
@@ -829,9 +827,8 @@ bool CachedPartFolderAccess::dropRefIfMatches(const PartRefKey & key, const Cas:
     }
     catch (...)
     {
-        /// Best-effort rollback cleanup: debris is GC-reclaimed, but swallowing
-        /// without a diagnostic could leave a live phantom ref after a backend outage. A rollback often
-        /// runs because of a memory limit, and the diagnostic below allocates.
+        /// The ref can stay live, and GC does not remove a live ref, so the failure must be visible. A rollback
+        /// often runs because of a memory limit, and the diagnostic below allocates.
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         ProfileEvents::increment(ProfileEvents::CASRefRollbackBestEffortDropFailed);
         tryLogCurrentException(getLogger("CachedPartFolderAccess"),

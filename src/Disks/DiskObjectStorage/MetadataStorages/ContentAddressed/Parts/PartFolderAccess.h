@@ -288,11 +288,9 @@ public:
     /// afterward.
     ///
     /// `commit_recorded`, when supplied, is set to `true` inside the allocation-free region that
-    /// immediately follows the durable append -- before the `CommitOutcome` is finished and before the
-    /// cache invalidation, both of which allocate and may therefore throw. It exists so a caller
-    /// holding a terminal duty (`PreparedPartWrite`) can record "committed" with nothing throwable in
-    /// between; without it an allocation failure in the post-commit work lands in the caller's
-    /// failed-promote handler with the ref already published.
+    /// immediately follows the durable append, so a caller holding a terminal duty (`PreparedPartWrite`)
+    /// never treats a published ref as a failed promote. A failed cache invalidation is logged, not thrown,
+    /// so it cannot lose the returned outcome either.
     CommitOutcome promoteBuild(Cas::PartWriteTxn & build, const PartRefKey & key, UInt128 build_id,
                       const Cas::ManifestId & manifest_id, PublishPolicy policy = {},
                       bool * commit_recorded = nullptr);
@@ -373,7 +371,7 @@ public:
     /// ONLY if it still names `expected` (typically the `manifest_ref` of a `CommitOutcome` this caller
     /// itself just produced); a ref repointed by someone else since then -- or already absent -- is left
     /// untouched, the stale rollback must never clobber a newer commit. Never throws:
-    /// a failure is logged and counted, and GC reclaims the debris. Returns whether it actually removed the ref.
+    /// a failure is logged and counted, and the ref can stay live. Returns whether it actually removed the ref.
     bool dropRefIfMatches(const PartRefKey & key, const ManifestRef & expected) noexcept;
     /// Foreground exact removal: removes `key` only while it still names `expected` and reports what it
     /// found (`Removed`, `Gone`, `Mismatch`) instead of folding every outcome into a bool. Backend failures
@@ -402,9 +400,8 @@ public:
     ExplainResult explain(const PartRefKey & key) const;
 
     /// Test-only seam (nothing installs it in production): fires in `promoteBuild` immediately after
-    /// the commit has been recorded and before the throwable post-commit work (`CommitOutcome`
-    /// assembly's copies, `eraseView`). A test uses it to model an allocation failure in exactly that
-    /// window and assert that the caller's terminal duty is already discharged.
+    /// the commit has been recorded and before the outcome is returned. A test throws from it to assert that
+    /// the caller's terminal duty is already discharged, or sets a memory limit for the rest of the commit.
     void setPostCommitProbeForTest(std::function<void()> fn) { post_commit_probe_for_test = std::move(fn); }
     /// Test-only: number of entries in the decision journal (0 whenever explain is disabled).
     size_t explainJournalSizeForTest() const;
