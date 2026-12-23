@@ -616,12 +616,59 @@ RefCatalog selectRemovingBatch(
     return survivors;
 }
 
+void announceBeforeErase(
+    std::span<const NamespaceLifeId> pending, std::set<std::pair<String, UInt128>> & announced,
+    const std::function<void(const NamespaceLifeId &)> & before_erase)
+{
+    if (!before_erase)
+        return;
+
+    for (const auto & life : pending)
+    {
+        // Allocate the marker before the callback so recording a successful announcement cannot fail afterwards.
+        const auto [it, inserted] = announced.emplace(life.ns.string(), life.incarnation);
+        if (!inserted)
+            continue;
+        try
+        {
+            before_erase(life);
+        }
+        catch (...)
+        {
+            announced.erase(it);
+            throw;
+        }
+    }
+}
+
 void recordCommittedBatch(std::vector<NamespaceLifeId> & pending, CasRefCatalog::CompletedRemovingProgress & progress)
 {
     progress.completed_erases += pending.size();
     for (auto & life : pending)
         progress.retired_lives.push_back(std::move(life));
     pending.clear();
+}
+
+void applyWriteObservation(
+    const WriteResult & result, const String & key, CasRefCatalog::Snapshot & cut,
+    std::vector<NamespaceLifeId> & pending, CasRefCatalog::CompletedRemovingProgress & progress)
+{
+    const Observation * observed;
+    if (const auto * conflict = std::get_if<Conflict>(&result))
+        observed = &conflict->seen;
+    else if (const auto * gave_up = std::get_if<GaveUp>(&result); gave_up && gave_up->sent_any)
+        observed = &gave_up->last_seen;
+    else
+        return;
+
+    if (const auto * object = std::get_if<Object>(observed))
+    {
+        cut = decodeCatalogSnapshot(*object);
+        cut.life_index.throwIfAmbiguous("CAS completed-removal resolution");
+        resolveRemovingLives(cut.catalog, pending, progress);
+    }
+    else if (std::holds_alternative<ProvenAbsent>(*observed))
+        throwMandatoryCatalogAbsent(key);
 }
 
 CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
@@ -657,25 +704,7 @@ CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
                 return std::nullopt;
 
             progress.retired_lives.reserve(progress.retired_lives.size() + pending.size());
-            if (before_erase)
-            {
-                for (const auto & life : pending)
-                {
-                    // Allocate the marker before the callback so recording a successful announcement cannot fail afterwards.
-                    const auto [it, inserted] = progress.announced.emplace(life.ns.string(), life.incarnation);
-                    if (!inserted)
-                        continue;
-                    try
-                    {
-                        before_erase(life);
-                    }
-                    catch (...)
-                    {
-                        progress.announced.erase(it);
-                        throw;
-                    }
-                }
-            }
+            announceBeforeErase(pending, progress.announced, before_erase);
             return encodeRefCatalog(survivors);
         };
 
@@ -691,23 +720,10 @@ CasRefCatalog::CompletedRemovingBatchResult eraseCompletedRemoving(
                 for (size_t i = first_ack; i < progress.retired_lives.size(); ++i)
                     acknowledged(progress.retired_lives[i]);
         }
+        // A completed observation remains evidence if the next submission fails or the fence moves.
+        applyWriteObservation(result, key, cut, pending, progress);
         const auto * conflict = std::get_if<Conflict>(&result);
         const auto * gave_up = std::get_if<GaveUp>(&result);
-        // A completed observation remains evidence if the next submission fails or the fence moves.
-        const Observation * observed = conflict ? &conflict->seen : nullptr;
-        if (gave_up && gave_up->sent_any)
-            observed = &gave_up->last_seen;
-        if (observed)
-        {
-            if (const auto * object = std::get_if<Object>(observed))
-            {
-                cut = decodeCatalogSnapshot(*object);
-                cut.life_index.throwIfAmbiguous("CAS completed-removal resolution");
-                resolveRemovingLives(cut.catalog, pending, progress);
-            }
-            else if (std::holds_alternative<ProvenAbsent>(*observed))
-                throwMandatoryCatalogAbsent(key);
-        }
         if (gave_up && gave_up->why == GaveUp::Why::FenceLost)
             return {EraseOutcome::FencedOut, sent_any};
         if (gave_up && !gave_up->sent_any)
