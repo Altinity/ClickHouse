@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteCoordinator.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasManifestEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcIntentDeleteExecutor.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasOrphanManifestSweepSchedule.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
@@ -442,7 +443,7 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
     mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
-    intent_chunk_size = AdaptiveDeleteChunkSize(store->poolConfig().gc_bulk_delete_chunk_keys, kBulkDeleteMaxKeys);
+    intent_chunk_size = AdaptiveDeleteChunkSize(store->poolConfig().gc_bulk_delete_chunk_keys, kMaxIntentDeleteWorkers * kBulkDeleteMaxKeys);
     blob_chunk_size = AdaptiveDeleteChunkSize(
         store->poolConfig().gc_blob_delete_initial_chunk_keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `DeleteScheduledBlobs`
@@ -688,77 +689,6 @@ size_t Gc::conditionalDeleteKeysCeiling() const
 namespace
 {
 
-/// A retry can acknowledge a shorter prefix. The cursor advances only by that prefix, even when
-/// the store applied the entire first request and lost its reply.
-struct IntentDeleteSender
-{
-    CasOperation & op;
-    AdaptiveDeleteChunkSize & chunk_size;
-    Gc::IntentDeleteStats & stats;
-    const std::function<uint64_t()> & mono_us_fn;
-    uint64_t attempt_timeout_ms;
-
-    using PrefixObservation = CasOperation::PrefixDeleteObservation;
-
-    void submit(std::vector<WriteOnceKey> & request, PrefixObservation & observation, const std::function<size_t()> & shorter_prefix)
-    {
-        ++stats.requests;
-        SCOPE_EXIT({ stats.attempts += observation.attempts; });
-        stats.keys_confirmed += op.removeWriteOncePrefix(request, Retry::standard(), observation, shorter_prefix, mono_us_fn);
-    }
-
-    void sendNextKeys(const std::vector<WriteOnceKey> & keys, size_t limit)
-    {
-        const size_t remaining = keys.size() - stats.keys_confirmed;
-        const size_t allowed = std::min(limit, remaining);
-        auto chunk_params = chunk_size.take(allowed, allowed, remaining);
-        const auto fail_chunk = [&]
-        {
-            const auto previous_size = chunk_size.next(limit);
-            const size_t retry_limit = chunk_size.onFailed(chunk_params);
-            stats.size_reductions += chunk_size.next(limit) < previous_size;
-            return retry_limit;
-        };
-
-        std::vector<WriteOnceKey> intent_delete_request;
-        PrefixObservation observation;
-        try
-        {
-            const auto first_key = keys.begin() + static_cast<std::ptrdiff_t>(stats.keys_confirmed);
-            intent_delete_request.assign(first_key, first_key + static_cast<std::ptrdiff_t>(chunk_params.keys));
-            submit(intent_delete_request, observation, [&]
-            {
-                const size_t retry_limit = fail_chunk();
-                chunk_params = chunk_size.take(retry_limit, retry_limit, remaining);
-                return chunk_params.keys;
-            });
-        }
-        catch (...)
-        {
-            if (observation.stop == PrefixObservation::Stop::PolicyExhausted && observation.transient_failure)
-                fail_chunk();
-            else
-                chunk_size.onAbandoned(chunk_params);
-
-            if (observation.stop != PrefixObservation::Stop::Unsupported)
-                throw;
-
-            /// The backend may have rejected only the shortened retry. Each key in that
-            /// prefix gets its own admission. A failed singleton terminates the send.
-            for (const auto & key : intent_delete_request)
-            {
-                std::vector<WriteOnceKey> singleton{key};
-                submit(singleton, observation, {});
-            }
-            return;
-        }
-
-        const auto previous_size = chunk_size.next(limit);
-        chunk_size.onAnswered(chunk_params, std::chrono::microseconds(observation.last_attempt_us), attempt_timeout_ms);
-        stats.size_reductions += chunk_size.next(limit) < previous_size;
-    }
-};
-
 struct RetiredMergeDiagnostics
 {
     CountWithExample unconfirmed_creates;
@@ -847,23 +777,26 @@ Gc::IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vecto
     {
         Stopwatch elapsed;
         size_t limit = bulkDeleteChunkKeys();
-        intent_chunk_size.configureForWave(limit, /*workers=*/1, keys.size());
         SCOPE_EXIT({ recordFinalIntentDeleteStats(result.stats, limit, elapsed); });
-
-        IntentDeleteSender sender{op, intent_chunk_size, result.stats, mono_us_fn, store->poolConfig().cas_request_budget.attempt_timeout_ms};
-        while (result.stats.keys_confirmed < keys.size())
+        executeIntentDeletes(
+            result, keys, op, limit,
+            {.pool = *io_pool,
+             .concurrency = store->poolConfig().gc_io_concurrency,
+             .controller = intent_chunk_size,
+             .read_limit = [this] { return bulkDeleteChunkKeys(); },
+             .mono_us_fn = mono_us_fn,
+             .attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms,
+             .refuse_enqueue_at = io_pool_refuse_at_for_test});
+        if (result.error && result.failed_position)
         {
             try
             {
-                sender.sendNextKeys(keys, limit);
+                std::rethrow_exception(result.error);
             }
             catch (Exception & e)
             {
-                tryAddIntentDeleteKeyToException(e, keys[result.stats.keys_confirmed], logger);
-                throw;
+                tryAddIntentDeleteKeyToException(e, keys[*result.failed_position], logger);
             }
-            if (result.stats.keys_confirmed < keys.size())
-                limit = bulkDeleteChunkKeys();
         }
     }
     catch (...)
@@ -889,8 +822,11 @@ Gc::IntentDeleteResult Gc::tryDeleteIntents(
             intent_deletes.insert(intent_deletes.end(), merge.spare_intent_deletes.begin(), merge.spare_intent_deletes.end());
 
         result = sendIntentDeletes(op, intent_deletes);
-        /// Emit only confirmed positions, including the prefix before a failed request.
-        for (size_t i = 0; i < result.stats.keys_confirmed; ++i)
+        /// A later range may finish even if an earlier range fails.
+        for (size_t i = 0; i < result.confirmed_by_position.size(); ++i)
+        {
+            if (!result.confirmed_by_position[i])
+                continue;
             EventEmitter{*store}.emitContained([&](CasEvent & e)
             {
                 const WriteOnceKey & key = intent_deletes[i];
@@ -906,6 +842,7 @@ Gc::IntentDeleteResult Gc::tryDeleteIntents(
                 else
                     e.object_key = key.str();
             });
+        }
         if (result.error)
             return result;
     }
@@ -969,70 +906,28 @@ BlobDeleteJobsResult Gc::runRedeleteIoJobs(
     ThreadPool & pool, const size_t count_workers, const CasOperation & op, const Liveness & liveness,
     const std::function<void(CasOperation &)> & job)
 {
-    BlobDeleteJobsResult result;
-    ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::CAS_GC_REDELETE);
-    std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
-    handles.reserve(count_workers);
-
-    SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
-
-    const uint64_t admitted_generation = op.generation();
-    try
-    {
-        for (; result.scheduled + 1 < count_workers; ++result.scheduled)
-        {
-            if (io_pool_refuse_at_for_test == result.scheduled)
-            {
-                io_pool_refuse_at_for_test.reset();
-                throw Exception(
-                    ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", result.scheduled);
-            }
-            handles.emplace_back(runner.enqueueAndGiveOwnership(
-                [&job, &liveness, pool_store = store, admitted_generation, group = CurrentThread::getGroup()]
-                {
-                    throwUnlessInThreadGroup(group, "CAS GC re-delete worker");
-                    CasOperation job_op = pool_store->openRequests().resume(admitted_generation, liveness);
-                    job(job_op);
-                }));
-        }
-    }
-    catch (...)
-    {
-        result.job_schedule_error = BlobDeleteJobsResult::SchedulingFailure{result.scheduled, std::current_exception()};
-    }
-
-    std::exception_ptr inline_error;
-    if (!result.job_schedule_error || result.scheduled > 0)
-    {
-        result.ran_inline = true;
-        try
+    return runDeleteJobs(pool, count_workers, {
+        .run_worker = [&, admitted_generation = op.generation()](size_t)
         {
             CasOperation job_op = store->openRequests().resume(admitted_generation, liveness);
             job(job_op);
-        }
-        catch (...)
+        },
+        .before_enqueue = [this](size_t index)
         {
-            inline_error = std::current_exception();
-        }
-    }
-
-    ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles);
-    if (blob_delete_test_hooks.wave_fault_hook)
-        blob_delete_test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::CollectJobResults);
-    for (const auto & handle : handles)
-    {
-        try
+            if (io_pool_refuse_at_for_test == index)
+            {
+                io_pool_refuse_at_for_test.reset();
+                throw Exception(ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", index);
+            }
+        },
+        .on_schedule_failure = [](std::exception_ptr) { return true; },
+        .after_join = [this]
         {
-            handle->future.get();
-        }
-        catch (...)
-        {
-            result.job_errors.push_back(std::current_exception());
-        }
-    }
-    if (inline_error)
-        result.job_errors.push_back(inline_error);
-    return result;
+            if (blob_delete_test_hooks.wave_fault_hook)
+                blob_delete_test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::CollectJobResults);
+        },
+        .worker_name = "CAS GC re-delete worker",
+    });
 }
 
 void Gc::addWaveStatsToRound(

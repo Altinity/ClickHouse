@@ -343,6 +343,9 @@ public:
     CasOperation & operator=(const CasOperation &) = delete;
 
     uint64_t generation() const { return admitted_generation; }
+    /// Prepare on the owning thread. Each worker gets fresh attempt state, the original admission
+    /// generation, sleep override and liveness check, plus its own group's stop check.
+    CasOperation forConcurrentWorker(Liveness group_running) const;
     /// The dialect of the backend this operation was admitted on.
     Dialect backendDialect() const;
     /// A caller's own inter-iteration wait, paced through the same clock the engine's own sleeps use --

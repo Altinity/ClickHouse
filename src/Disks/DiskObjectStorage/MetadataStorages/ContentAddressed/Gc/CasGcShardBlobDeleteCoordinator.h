@@ -107,20 +107,14 @@ private:
         bool is_retry = false;
     };
 
-    struct DeleteQueueState
+    struct DeleteQueueState : DeleteQueueCounters
     {
         std::deque<PendingDeleteWork> pending_work;
-        /// Unassigned keys across all work items, including retries.
-        size_t queued_keys = 0;
-        uint64_t chunks_assigned = 0;
-        size_t in_flight = 0;
-        /// After a failure stops the wave, no worker takes another chunk.
-        bool stopped = false;
-
+        DeleteGroupStop stop_state{};
         bool shouldWaitForWork() const
         {
             /// An in-flight request can put unanswered keys back into an empty queue.
-            return !stopped && pending_work.empty() && in_flight != 0;
+            return !stop_state.isStopped() && pending_work.empty() && in_flight != 0;
         }
 
         size_t maxKeysPerAssignment(size_t count_workers) const

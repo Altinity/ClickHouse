@@ -1,6 +1,6 @@
 #pragma once
 
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcAdaptiveDeleteChunkSize.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcDeleteExecutor.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -12,21 +12,7 @@
 namespace DB::Cas
 {
 
-struct BlobDeleteJobsResult
-{
-    struct SchedulingFailure
-    {
-        size_t worker_index;
-        std::exception_ptr exception;
-    };
-
-    /// Only jobs submitted to the pool count towards `scheduled`.
-    size_t scheduled = 0;
-    bool ran_inline = false;
-    /// Pool errors in submission order, followed by the inline worker's error, if any.
-    std::vector<std::exception_ptr> job_errors = {};
-    std::optional<SchedulingFailure> job_schedule_error = std::nullopt;
-};
+using BlobDeleteJobsResult = DeleteJobsResult;
 
 enum class BlobDeleteWorkerPoint : uint8_t
 {

@@ -3957,6 +3957,17 @@ TEST(CASGCRedeleteConcurrency, SlowAnswerLowersTheChunkSizeToAQuarter)
     EXPECT_EQ(capture.count("the first: a request of 32 keys was answered after 501 ms; the ceiling is 8 keys for 256 "
                             "answered requests"), 1u)
         << capture.captured();
+
+    /// The next fold removes the 300 intents for these bodies. Only the blob controller saw the slow request.
+    for (size_t round = 0; round < 8 && rows->total(GcKey::delete_intent_keys_confirmed) == 0; ++round)
+    {
+        runRegularRoundReclaiming(*fixture.gc);
+        fixture.store->renewWatermarkOnce();
+    }
+    EXPECT_EQ(rows->last(GcKey::delete_intent_keys_confirmed), 300u);
+    EXPECT_EQ(rows->last(GcKey::delete_intent_requests), 1u);
+    EXPECT_EQ(rows->last(GcKey::delete_intent_keys_ceiling), 0u);
+    EXPECT_EQ(fixture.gc->conditionalDeleteKeysCeiling(), 8u);
 }
 
 #if USE_AWS_S3

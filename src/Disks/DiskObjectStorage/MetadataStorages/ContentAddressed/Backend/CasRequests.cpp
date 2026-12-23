@@ -399,6 +399,15 @@ CasOperation CasRequests::resume(uint64_t admitted_generation, Liveness liveness
     return CasOperation(*this, admitted_generation, std::move(liveness), std::move(sleep_ms_));
 }
 
+CasOperation CasOperation::forConcurrentWorker(Liveness group_running) const
+{
+    return owner.resume(admitted_generation,
+        [parent_running = liveness, is_group_running = std::move(group_running)]
+        {
+            return is_group_running() && (!parent_running || parent_running());
+        }, own_sleep_ms);
+}
+
 Dialect CasOperation::backendDialect() const
 {
     return owner.backend->dialect();

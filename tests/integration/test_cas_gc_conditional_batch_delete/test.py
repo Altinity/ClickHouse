@@ -1,9 +1,15 @@
 import json
 import logging
+import os
+import re
+import subprocess
+import time
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
 from helpers.cluster import ClickHouseCluster
+from helpers.cas_paced_body import control_call
 
 cluster = ClickHouseCluster(__file__)
 
@@ -22,8 +28,11 @@ def start_cluster():
         with_rustfs=True,
         stay_alive=True,
     )
+    cluster.base_cmd.extend(["--file", os.path.join(os.path.dirname(__file__), "docker_compose_proxy.yml")])
     try:
         cluster.start()
+        binding = subprocess.check_output(cluster.base_cmd + ["port", "s3proxy", "8474"], text=True).strip()
+        cluster.proxy_url = f"http://{binding}"
         yield cluster
     finally:
         cluster.shutdown()
@@ -81,12 +90,7 @@ def cas_request_total(node, cas_object, request):
     )
 
 
-def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
-    node = cluster.instances["node"]
-    disk_name = f"disk_{pool_prefix}"
-    table = f"{pool_prefix}_redelete"
-    node.query(f"SYSTEM CAS GC STOP '{disk_name}'")
-    assert not list_keys(pool_prefix, "blobs")
+def populate_redelete_table(node, table, pool_prefix):
     node.query(
         f"CREATE TABLE {table} (k UInt64, v String) ENGINE = MergeTree ORDER BY k "
         f"SETTINGS storage_policy = '{pool_prefix}'"
@@ -98,6 +102,15 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
             f"concat(toString(number), '-{i}') FROM numbers(1000) "
             "SETTINGS max_insert_block_size = 1000"
         )
+
+
+def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
+    node = cluster.instances["node"]
+    disk_name = f"disk_{pool_prefix}"
+    table = f"{pool_prefix}_redelete"
+    node.query(f"SYSTEM CAS GC STOP '{disk_name}'")
+    assert not list_keys(pool_prefix, "blobs")
+    populate_redelete_table(node, table, pool_prefix)
 
     created_blobs = list_keys(pool_prefix, "blobs")
     assert len(created_blobs) > BLOB_REQUEST_START_KEYS
@@ -234,3 +247,92 @@ def test_pending_blob_deletes_use_conditional_batches():
     # was enabled and reached RustFS. Both disks reclaim the same size workload.
     assert singleton_deleted == batch_deleted
     assert batch_requests < singleton_requests
+
+
+def wait_for_proxy(path, select, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = select(control_call(cluster.proxy_url, path))
+        if value:
+            return value
+        time.sleep(0.05)
+    pytest.fail(f"proxy condition timed out: {control_call(cluster.proxy_url, path)}")
+
+
+def adopted_fold(pool_prefix):
+    response = cluster.rustfs_client.get_object(cluster.rustfs_bucket, f"{pool_prefix}/gc/state")
+    try:
+        state = response.read().decode()
+    finally:
+        response.close()
+        response.release_conn()
+    return tuple(re.search(rf'"{field}":"(\d+)"', state)[1] for field in ("round", "snap_generation", "snap_attempt"))
+
+
+def test_parallel_intent_deletes_drain_after_refusal_and_recover():
+    node = cluster.instances["node"]
+    pool_prefix = "cas_gc_intent_parallel"
+    disk = f"disk_{pool_prefix}"
+    table = f"{pool_prefix}_redelete"
+    node.query(f"SYSTEM CAS GC STOP '{disk}'")
+    populate_redelete_table(node, table, pool_prefix)
+    node.query(f"DROP TABLE {table} SYNC")
+
+    for _ in range(MAX_GC_ROUNDS):
+        node.query(f"SYSTEM CAS GC RUN '{disk}'")
+        pending = list_keys(pool_prefix, "blob-intents")
+        if len(pending) >= 8 and not list_keys(pool_prefix, "blobs"):
+            break
+    else:
+        pytest.fail("expected a cohort of eligible deletion intents")
+
+    before = adopted_fold(pool_prefix)
+    before_attempt_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
+    path = f"/{cluster.rustfs_bucket}/{pool_prefix}/blob-intents/"
+    match = {"method": "DELETE", "path_substring": path}
+    control_call(cluster.proxy_url, "/config", {
+        "reset": True, "trace": True, "trace_path_substring": path,
+        "rules": [dict(match, action="hold", count=4), dict(match, action="403", count=len(pending))],
+    })
+    request = None
+    try:
+        request = node.get_query_request(f"SYSTEM CAS GC RUN '{disk}'", timeout=60)
+        # Four distinct unanswered singleton DELETEs prove overlap before any key can be removed.
+        parked = wait_for_proxy("/parked", lambda stats: stats["parked"] if len(stats["parked"]) == 4 else None)
+        applied = {unquote(urlsplit(r["path"]).path).removeprefix(f"/{cluster.rustfs_bucket}/") for r in parked}
+        assert len(applied) == 4 and applied <= pending
+        assert list_keys(pool_prefix, "blob-intents") == pending
+        assert not any(r["rule"] == "403" for r in control_call(cluster.proxy_url, "/stats")["trace"])
+        control_call(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": "forward"})
+        # The first worker takes its next key and encounters a permanent S3 refusal.
+        wait_for_proxy("/stats", lambda stats: any(
+            r["rule"] == "403" and r["status"] == 403 and r["t_done_mono_ms"] is not None
+            for r in stats["trace"]
+        ))
+        for entry in parked[1:]:
+            control_call(cluster.proxy_url, "/release", {"id": entry["id"], "respond": "forward"})
+        error = request.get_error()
+        assert "AccessDenied" in error or "Access Denied" in error, error
+    finally:
+        control_call(cluster.proxy_url, "/config", {"reset": True})
+        if request is not None and request.process.poll() is None:
+            request.wait_and_read_output()
+
+    assert adopted_fold(pool_prefix) == before
+    assert list_keys(pool_prefix, "blob-intents") == pending - applied
+    node.query("SYSTEM FLUSH LOGS")
+    events = node.query(
+        "SELECT blob_hash, object_version FROM system.cas_log "
+        f"WHERE disk_name = '{disk}' AND event_type = 'BlobIntentDelete' AND status = 'Ok' "
+        f"AND toUnixTimestamp64Micro(event_time_microseconds) >= {before_attempt_us} FORMAT JSONEachRow"
+    )
+    expected = set()
+    for key in applied:
+        algo, _, digest, dialect, hex_tag = key.split("/blob-intents/")[1].split("/")
+        expected.add((f"{algo}:{digest}", f"{dialect}:{bytes.fromhex(hex_tag).decode()}"))
+    rows = [json.loads(row) for row in events.splitlines()]
+    assert len(rows) == 4 and {(r["blob_hash"], r["object_version"]) for r in rows} == expected
+
+    node.query(f"SYSTEM CAS GC RUN '{disk}'")
+    assert not list_keys(pool_prefix, "blob-intents")
+    assert adopted_fold(pool_prefix) != before

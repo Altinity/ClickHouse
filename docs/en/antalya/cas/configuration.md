@@ -207,13 +207,14 @@ For developers: the controller is described in [garbage collection](/antalya/cas
 
 ### Deletion intent request size {#gc-intent-delete-request-size}
 
-GC deletes intents in order, one request at a time on the round thread. The initial request size is the smaller
-of `cas_gc_bulk_delete_chunk_keys` and the storage limit for ordinary batch deletion. The settings for conditional
-blob deletes do not affect intent cleanup.
+GC deletes eligible intent keys using up to four workers, including the round thread. The worker count is bounded
+by `cas_gc_io_concurrency` and the number of requests estimated for the group. Each worker submits its own range.
+The initial request size is bounded by `cas_gc_bulk_delete_chunk_keys` and the storage limit for ordinary batch deletion.
 
-After a retryable storage failure, GC can retry a shorter prefix of the same keys within the original retry
-window. GC advances only past confirmed keys. A slow success can reduce the size of subsequent requests.
-If the backend does not support batch deletion, GC sends single-key requests in order.
+After a retryable storage failure a worker can retry a shorter prefix within the same retry window. It then processes
+the remaining keys from its range. A slow successful response can lower the request size for subsequent work.
+With single-key deletion, workers can send concurrent requests for distinct input positions.
+If cleanup fails, GC records every confirmed position in input order, including replies from already admitted requests.
 
 The same GC instance keeps the learned request size and any temporary ceiling across successful and failed
 rounds. Each round selects eligible intent keys again. After enough successful requests, GC can try a larger

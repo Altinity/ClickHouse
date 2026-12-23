@@ -195,11 +195,11 @@ Keys ending in `_microseconds` are durations. Keys starting with `is_` are `0` o
 | `DeleteScheduledBlobs` | `delete_blob_wave_microseconds` | Wall time of the conditional blob deletes, summed over the shards. `0` when GC planned no blob deletes. |
 | `DeleteScheduledBlobs` | `delete_intent_requests` | Logical requests to delete intents. Includes failed requests, requests refused before reaching the backend and each single-key fallback request. |
 | `DeleteScheduledBlobs` | `delete_intent_attempts` | Calls to the storage backend, including retries and failed attempts. A backend can reject a batch without sending an HTTP request. |
-| `DeleteScheduledBlobs` | `delete_intent_keys_confirmed` | Positions in the ordered list of intent keys that the backend acknowledged, counted once per position. An already absent key also counts. |
+| `DeleteScheduledBlobs` | `delete_intent_keys_confirmed` | Input positions acknowledged by the backend, counted once per position. Parallel requests can confirm positions out of order. An already absent key also counts. |
 | `DeleteScheduledBlobs` | `delete_intent_keys_per_chunk` | Regular request size in keys at the end of intent cleanup. A short final batch can contain fewer keys. |
 | `DeleteScheduledBlobs` | `delete_intent_keys_ceiling` | Temporary upper bound on the request size at the end of intent cleanup. Zero when no such bound applies. |
 | `DeleteScheduledBlobs` | `delete_intent_size_reductions` | Decreases in the regular request size caused by slow responses or retryable failures. A short tail or a lower backend limit does not count. |
-| `DeleteScheduledBlobs` | `delete_intent_microseconds` | Wall time spent sending deletion intent requests, including retry waits and single-key fallback. |
+| `DeleteScheduledBlobs` | `delete_intent_microseconds` | Elapsed time for the entire intent group, including retry waits, single-key fallback and waiting for workers to finish. |
 | `DeleteScheduledBlobs` | `outcome_rows_dropped` | Delete outcomes not written to the outcome log because of its size limits. |
 | `ReclaimUnusedGenerations` | `generations_reclaim_attempted` | Generations the phase started to reclaim, also one the work budget then stopped. |
 | `ReclaimUnusedGenerations` | `objects_delete_attempted` | Objects of those generations the phase tried to delete, already-absent ones included. |

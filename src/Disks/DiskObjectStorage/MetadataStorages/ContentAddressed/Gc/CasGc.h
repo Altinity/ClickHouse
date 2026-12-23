@@ -1,4 +1,6 @@
 #pragma once
+
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcIntentDeleteExecutor.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
@@ -765,33 +767,10 @@ public:
         return blob_chunk_size.trialLargerSlotsForTest();
     }
 
-    struct IntentDeleteStats
-    {
-        uint64_t requests = 0;
-        uint64_t attempts = 0;
-        size_t keys_confirmed = 0;
-        size_t keys_per_chunk = 0;
-        size_t keys_ceiling = 0;
-        uint64_t size_reductions = 0;
-        uint64_t microseconds = 0;
+    using IntentDeleteStats = DB::Cas::IntentDeleteStats;
+    using IntentDeleteResult = WriteOnceDeleteResult;
 
-        bool operator==(const IntentDeleteStats &) const = default;
-    };
-
-    struct IntentDeleteResult
-    {
-        IntentDeleteStats stats;
-        std::exception_ptr error;
-
-        void rethrowIfFailed() const
-        {
-            if (error)
-                std::rethrow_exception(error);
-        }
-    };
-
-    /// The round thread deletes intent keys in order. Report the acknowledged prefix even on failure
-    /// so the caller can record the confirmed deletions before propagating the error.
+    /// Join all workers before returning the acknowledged positions and any failure.
     [[nodiscard]] IntentDeleteResult sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys);
 
     void setRebuildEdgeBudgetForTest(uint64_t n) { rebuild_edge_budget_override = n; }

@@ -16,8 +16,10 @@
 #include <IO/S3Common.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <thread>
 #include <variant>
 
 using namespace DB::Cas;
@@ -30,6 +32,7 @@ using DB::Cas::tests::OperationForTest;
 
 namespace DB::ErrorCodes
 {
+    extern const int CANNOT_SCHEDULE_TASK;
     extern const int LOGICAL_ERROR;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NOT_IMPLEMENTED;
@@ -754,7 +757,7 @@ struct IntentDeleteFixture
 
     explicit IntentDeleteFixture(size_t key_count, bool create = true, size_t limit = 2)
     {
-        store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = limit});
+        store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = limit, .gc_io_concurrency = 1});
         gc = std::make_unique<Gc>(store, kGcId);
         const CanonicalIdentity identity{Dialect::Emulated, "616263"};
         OperationForTest op(*backend);
@@ -787,6 +790,67 @@ struct IntentDeleteFixture
     }
 };
 
+/// Two 32-key requests start with the same parameters. The first changes the ceiling before
+/// the late answer arrives. The four-key tail proves that another assignment has observed the change.
+class LateIntentAnswerBackend : public BatchCapabilityBackend
+{
+public:
+    String first_key;
+    String late_key;
+    String tail_key;
+    uint64_t slow_answer_us = 0;
+    std::atomic<uint64_t> now_us{0};
+    std::atomic<size_t> tails{0};
+
+    void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
+    {
+        if (!keys.empty() && keys.front().str() == late_key)
+            late_request.arriveAndWait();
+        if (!keys.empty() && keys.front().str() == first_key)
+        {
+            late_request.waitUntilArrived();
+            now_us.fetch_add(slow_answer_us);
+        }
+        if (!keys.empty() && keys.front().str() == tail_key)
+        {
+            ++tails;
+            late_request.release();
+        }
+        BatchCapabilityBackend::removeManyWriteOnce(keys, access);
+    }
+
+private:
+    DB::Cas::tests::ManualBarrier late_request;
+};
+
+class BackoffIntentBackend : public BatchCapabilityBackend
+{
+public:
+    std::optional<std::thread::id> round_thread;
+    DB::Cas::tests::ManualBarrier inline_request;
+    std::atomic<size_t> pooled_attempts{0};
+
+    void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
+    {
+        if (round_thread)
+        {
+            if (std::this_thread::get_id() == *round_thread)
+                inline_request.arriveAndWait();
+            else
+            {
+                if (++pooled_attempts > 1)
+                {
+                    inline_request.release();
+                    throw DB::Exception(DB::ErrorCodes::READONLY, "unexpected retry after cancellation");
+                }
+                inline_request.waitUntilArrived();
+                throw Poco::TimeoutException("pool worker did not reach storage");
+            }
+        }
+        BatchCapabilityBackend::removeManyWriteOnce(keys, access);
+    }
+};
+
 /// Fails every `removeManyWriteOnce` whose first key is `failing_key`, with `error`.
 class FailingChunkBackend : public BatchCapabilityBackend
 {
@@ -812,7 +876,7 @@ private:
 void expectChunkFailureNamesItsKey(const std::function<void()> & raise)
 {
     auto backend = std::make_shared<FailingChunkBackend>();
-    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 2});
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 2, .gc_io_concurrency = 1});
     /// The open's intent probe sent a request of its own.
     const size_t requests_at_open = backend->requestSizes().size();
     Gc gc(store, kGcId);
@@ -853,6 +917,147 @@ TEST(CASGcIntentDeletes, ChunksShareOneBatchRequest)
     EXPECT_EQ(requests[1], (std::vector<String>{f.keys[2].str(), f.keys[3].str()}));
     EXPECT_EQ(requests[2], (std::vector<String>{f.keys[4].str()}));
     EXPECT_FALSE(f.anyPresent());
+}
+
+TEST(CASGcIntentDeletes, LateSlowSuccessConfirmsItsRangeWithoutExtendingTheHold)
+{
+    auto backend = std::make_shared<LateIntentAnswerBackend>();
+    auto store = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 32, .gc_io_concurrency = 2});
+    Gc gc(store, kGcId);
+    backend->pinConditionalBatchDeleteSupport(true);
+    gc.setConditionalDeleteKeysPerChunkForTest(32);
+    gc.setBlobDeleteClockForTest([&] { return backend->now_us.load(); });
+    OperationForTest op(*backend);
+    std::vector<WriteOnceKey> keys;
+    for (size_t i = 1; i <= 68; ++i)
+        keys.push_back(store->layout().writeOnceBlobIntentKey(blobRef(i), CanonicalIdentity{Dialect::Emulated, "616263"}));
+    backend->first_key = keys[0].str();
+    backend->late_key = keys[32].str();
+    backend->tail_key = keys[64].str();
+    backend->slow_answer_us = store->poolConfig().cas_request_budget.attempt_timeout_ms * 500 + 1;
+
+    const auto result = gc.sendIntentDeletes(*op, keys);
+    ASSERT_NO_THROW(result.rethrowIfFailed());
+    EXPECT_EQ(backend->tails.load(), 1u);
+    EXPECT_EQ(result.stats.requests, 3u);
+    EXPECT_EQ(result.stats.keys_confirmed, 68u);
+    EXPECT_EQ(result.stats.size_reductions, 1u);
+    EXPECT_EQ(result.stats.keys_ceiling, 8u);
+    EXPECT_EQ(result.stats.keys_per_chunk, 8u);
+    EXPECT_EQ(gc.conditionalDeleteKeysPerChunk(), 32u);
+    EXPECT_EQ(gc.conditionalDeleteKeysCeiling(), 0u);
+
+    backend->first_key.clear();
+    backend->late_key.clear();
+    backend->tail_key.clear();
+    /// The four-key tail consumed one clean answer. A stale slow answer must not restart the hold.
+    keys.clear();
+    for (size_t i = 1; i <= 8 * (kBlobChunkCeilingHoldMin - 1); ++i)
+        keys.push_back(store->layout().writeOnceBlobIntentKey(blobRef(i), CanonicalIdentity{Dialect::Emulated, "616263"}));
+    const auto recovery = gc.sendIntentDeletes(*op, keys);
+    ASSERT_NO_THROW(recovery.rethrowIfFailed());
+    EXPECT_EQ(recovery.stats.requests, kBlobChunkCeilingHoldMin - 1);
+    EXPECT_EQ(recovery.stats.keys_ceiling, 0u);
+}
+
+TEST(CASGcIntentDeletes, PooledRetryHonorsParentSleepAndOwnerWhileAdmittedPeerCompletes)
+{
+    auto backend = std::make_shared<BackoffIntentBackend>();
+    auto store = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 4, .gc_io_concurrency = 2});
+    Gc gc(store, kGcId);
+    FakeClock clock;
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto admitted = requests.admit();
+    std::atomic<bool> stopped{false};
+    auto op = requests.resume(admitted.generation(), {}, [&](uint64_t ms)
+    {
+        clock.now += ms;
+        stopped = true;
+    });
+
+    std::vector<WriteOnceKey> keys;
+    for (size_t i = 1; i <= 8; ++i)
+    {
+        keys.push_back(store->layout().writeOnceBlobIntentKey(blobRef(i), CanonicalIdentity{Dialect::Emulated, "616263"}));
+        ASSERT_TRUE(std::holds_alternative<Committed>(op.create(keys.back().str(), blobIntentRecord(), Retry::once())));
+    }
+
+    backend->round_thread = std::this_thread::get_id();
+    const auto result = [&]
+    {
+        auto owner = OwnerScope::background([&]
+        {
+            if (stopped)
+            {
+                backend->inline_request.release();
+                throw DB::Exception(DB::ErrorCodes::READONLY, "intent owner stopped in backoff");
+            }
+        });
+        return gc.sendIntentDeletes(op, keys);
+    }();
+    DB::Cas::tests::expectThrowsCodeWithMessage(
+        DB::ErrorCodes::READONLY, "intent owner stopped in backoff", [&] { result.rethrowIfFailed(); });
+    EXPECT_TRUE(stopped.load());
+    EXPECT_EQ(backend->pooled_attempts.load(), 1u);
+    EXPECT_EQ(result.stats.requests, 2u);
+    EXPECT_EQ(result.stats.keys_confirmed, 4u);
+    ASSERT_EQ(result.confirmed_by_position.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+        EXPECT_EQ(result.confirmed_by_position[i] != 0, !op.head(keys[i].str(), Retry::once()));
+
+    backend->round_thread.reset();
+    ASSERT_NO_THROW(gc.sendIntentDeletes(op, keys).rethrowIfFailed());
+}
+
+TEST(CASGcIntentDeletes, EnqueueRefusalPreservesAppliedIntentPositionsAndAllowsAnotherSend)
+{
+    for (const size_t refuse_at : {0u, 1u})
+    {
+        SCOPED_TRACE(refuse_at);
+        auto backend = std::make_shared<BatchCapabilityBackend>();
+        auto store = Pool::open(backend, PoolConfig{
+            .pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 2,
+            .gc_io_concurrency = 4, .gc_io_pool_refuse_at_for_test = refuse_at});
+        Gc gc(store, kGcId);
+        OperationForTest op(*backend);
+        std::vector<WriteOnceKey> keys;
+        for (size_t i = 1; i <= 8; ++i)
+        {
+            keys.push_back(store->layout().writeOnceBlobIntentKey(blobRef(i), CanonicalIdentity{Dialect::Emulated, "616263"}));
+            ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(keys.back().str(), blobIntentRecord(), Retry::once())));
+        }
+
+        const auto result = gc.sendIntentDeletes(*op, keys);
+        try
+        {
+            result.rethrowIfFailed();
+            FAIL() << "expected enqueue refusal";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::CANNOT_SCHEDULE_TASK) << e.message();
+        }
+        if (refuse_at == 0)
+            EXPECT_EQ(result.stats.requests, 0u);
+        ASSERT_EQ(result.confirmed_by_position.size(), keys.size());
+        size_t absent = 0;
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            const bool removed = !(*op).head(keys[i].str(), Retry::once());
+            EXPECT_EQ(result.confirmed_by_position[i] != 0, removed);
+            absent += removed;
+        }
+        EXPECT_EQ(result.stats.keys_confirmed, absent);
+        /// Two positions can refer to the same write-once key. Both receive an answer.
+        keys.push_back(keys.front());
+        const auto retry = gc.sendIntentDeletes(*op, keys);
+        ASSERT_NO_THROW(retry.rethrowIfFailed());
+        ASSERT_EQ(retry.confirmed_by_position.size(), keys.size());
+        EXPECT_TRUE(std::ranges::all_of(retry.confirmed_by_position, [](auto confirmed) { return confirmed == 1; }));
+        EXPECT_EQ(retry.stats.keys_confirmed, keys.size());
+    }
 }
 
 TEST(CASGcIntentDeletes, AShorterRetrySetsTheSizeForTheNextSend)
