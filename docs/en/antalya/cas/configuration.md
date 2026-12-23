@@ -131,7 +131,7 @@ Notes on `cas_staging_backend = s3`:
 
 | Setting | Type | Default | Range | Meaning | Change it when |
 |---|---|---|---|---|---|
-| `cas_gc_enabled` | `Bool` | `true` | | Runs the background `GC` scheduler on this disk | Never in production. With `false`, garbage grows without limit and silently |
+| `cas_gc_enabled` | `Bool` | `true` | | Runs the background `GC` scheduler on this disk | Never in production. With `false`, garbage grows without limit unless another server runs `GC`. The server logs one `WARNING` per 10 minutes |
 | `cas_gc_interval_sec` | `UInt64` | `60` | at least 1 | Seconds between `GC` rounds | Space should return sooner (shorter interval), or the request traffic should drop (longer) |
 | `cas_gc_snapshot_generations_to_keep` | `UInt64` | `3` | at least 2; `1` loads as `2` with a warning; `0` is refused | `GC` snapshot generations kept. To keep very many, set a large number | Rarely |
 | `cas_gc_io_concurrency` | `UInt64` | `48` | at least 1; `1 =` sequential | Threads of the `GC` request pool, per disk. `clickhouse-disks cas-migrate-pool --concurrency` defaults to it | The store answers `SlowDown`: set `16`. Or a big backlog drains too slowly |
