@@ -1130,8 +1130,8 @@ void CasMountRuntime::enterIdentityLost(const String & reason)
     LOG_WARNING(getLogger("CasPool"),
         "Content-addressed pool '{}' entered IdentityLost: {}. This is a fail-loud TERMINAL state: "
         "store-class access now fails loud and this pool's remount + GC threads self-exit. "
-        "Recover by restart or SYSTEM CAS FORGET — a matching-sentinel restore does NOT "
-        "auto-revive this disk.",
+        "Find out why the identity changed before a restart: the server can come back with an empty disk. "
+        "A matching-sentinel restore does NOT auto-revive this disk.",
         server_root_id, reason);
 }
 

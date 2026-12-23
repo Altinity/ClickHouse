@@ -67,6 +67,13 @@ The long scenario ran alone on one pool: 22 min 42 s in total. Its fire time cou
 
 A missing blob or manifest gives a completed `Failed` report. This fires both FSCK rules even when the scan covered the whole pool. A store exception can prevent the scan from publishing any report.
 
+## What the scenarios do not cover
+
+- Single cases of the Prometheus rules: an error cell that appears already at 5 or more for `CasServerRootListErrors` and `CasOtherGetErrors`, and the two-errors-in-2-minutes form of `CasServerRootCasErrors`. The scenarios do not tell whether a rule fired on a first burst or on growth.
+- The [operator rules](../alerts/cas-alerts-operator.yml). The scenarios scrape the server's own Prometheus endpoint, not the operator's exporter. A separate manual run with the operator's metrics exporter (version 0.28.0, run outside Kubernetes) confirmed that every metric name the rules and the operator-format dashboards read exists, and fired and cleared `CasServerDown`, `CasGcStoppedEverywhere`, `CasGcStopped`, `CasGcSuccessStale`, `CasNoGcLeader`, `CasFsckRunFailed` and `CasGcRoundsFailed`. No run used a real Kubernetes cluster.
+
+Every rule of both files has a promtool test. In `cas-alerts-operator.yml` the tests with two pools use the same `chi` in two namespaces and different statistics generations, so a rule that groups by `chi` alone or compares generations across pools fails them. `CasNoGcLeader` is unit-tested for a healthy start-up, a 2 minute hand-over, a lasting loss and absent data.
+
 ## Add a scenario
 
 1. Add a numbered Python file in `scenarios/`. Use [the server test](scenarios/15_server_down.py) as a small example. Set `RULE` to the exact alert name, describe the fault in `FAULT`, set `FIRE_BOUND` and `RESOLVE_BOUND` in seconds, and declare the other alerts allowed to fire in `EXTRA`. Use `set()` for none. The runner rejects unknown companions and missing or duplicate scenarios.

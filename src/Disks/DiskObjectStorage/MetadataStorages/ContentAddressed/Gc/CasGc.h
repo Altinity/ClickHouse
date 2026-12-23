@@ -2,6 +2,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcAdaptiveDeleteChunkSize.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
@@ -19,15 +21,12 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/Logger.h>
 #include <base/defines.h>
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
 #include <functional>
 #include <initializer_list>
 #include <iosfwd>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -220,7 +219,7 @@ struct RoundReport
     size_t condemned = 0;         /// entries newly condemned into the retired list this round
     size_t intent_confirmed = 0;  /// rows committed `pending` this round: intent creates confirmed in this round
     size_t bodies_deleted = 0;    /// body deletes answered this round
-    /// Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue.
+    /// Counts each pending row whose `HEAD` before the delete failed, or without a recorded answer to its body delete.
     size_t body_delete_failed = 0;
     size_t fence_outs = 0;        /// expired mounts fenced-out by the round's heartbeat floor
     std::vector<RoundAnomaly> anomalies;   /// fold clamps surfaced this round (never wedge the round)
@@ -378,6 +377,7 @@ struct RefScanSummary
 class RefPlan;
 class RoundInput;
 struct NamespaceJanitorResult;
+struct BlobDeleteStats;
 RefPlan buildRefWalkPlan(RoundInput && round_input);
 
 namespace tests
@@ -529,190 +529,6 @@ struct TxnApplyLedger
                 out.push_back(i);
         return out;
     }
-};
-
-/// Default of `gc_blob_delete_max_keys_in_flight`: what AWS S3 takes on a fresh prefix without refusing whole requests.
-inline constexpr size_t kBlobKeysInFlightDefault = 3072;
-/// Answered regular requests a ceiling holds after a bad answer. Each bad answer makes the next hold four times longer,
-/// within these bounds.
-inline constexpr size_t kBlobChunkCeilingHoldMin = 256;
-inline constexpr size_t kBlobChunkCeilingHoldMax = 4096;
-/// Fewest workers of a wave that runs trial rounds: fewer leave too few regular requests beside the trial ones.
-inline constexpr size_t kBlobTrialMinWorkers = 8;
-/// Trial requests in flight per tried size.
-inline constexpr size_t kBlobTrialWorkersPerSize = 2;
-/// Answered regular requests after a round that moved nothing before the next round, and after a move before a verdict
-/// may move the size back.
-inline constexpr size_t kBlobTrialPause = 256;
-/// Provisional, fitted to the time per key of AWS S3 and RustFS: answers per tried size that end a round, the factor
-/// to the larger tried size, and the share of the regular time per key a tried size must not exceed to win.
-inline constexpr size_t kBlobTrialSamples = 4;
-inline constexpr size_t kBlobTrialStep = 4;
-inline constexpr uint64_t kBlobTrialWinNumerator = 4;
-inline constexpr uint64_t kBlobTrialWinDenominator = 5;
-/// Answers of regular requests of the whole current size, taken during a round, that the round waits for besides the
-/// trial answers: tried sizes that answer fast would otherwise end the round before any regular request answered.
-inline constexpr size_t kBlobTrialRegularSamples = 8;
-
-/// Keys per conditional blob-delete request. All workers send the current size, which starts at the configured value.
-/// On a large wave with enough workers a trial round sends a few requests of two other sizes beside the regular ones,
-/// `kBlobTrialStep` times the size and one key, and moves the size to a tried size whose time per key is clearly lower.
-/// A bad answer (slower than half the attempt timeout, a retryable per-key error, or a retryable failure of the whole
-/// request, a one-key request that ran out of retries included) sets a ceiling at the last size that worked below the
-/// request and holds it for a number of answered regular requests. Every change of the size or the ceiling ends the
-/// running round, and only a request taken after the last change says anything: a late answer of an older one is
-/// ignored. Not thread-safe.
-class BlobChunkSize
-{
-public:
-    enum class Kind : uint8_t
-    {
-        Regular,
-        TrialLarger,
-        TrialSingle,
-        /// The configured size again after a hold, sent by one worker while the others keep the lowered size.
-        Recovery,
-    };
-
-    struct Chunk
-    {
-        size_t keys = 0;
-        Kind kind = Kind::Regular;
-        /// A regular request of the whole current size: only its answer is a sample of the current size.
-        bool full = false;
-        /// The number of changes of the size or the ceiling before the chunk was taken.
-        uint64_t changes_at_take = 0;
-        /// The trial round running when the chunk was taken.
-        uint64_t round_at_take = 0;
-
-        bool trial() const { return kind == Kind::TrialLarger || kind == Kind::TrialSingle; }
-    };
-
-    BlobChunkSize() = default;
-    explicit BlobChunkSize(size_t initial_keys_, size_t max_keys_in_flight_ = kBlobKeysInFlightDefault)
-        : initial_keys(initial_keys_), keys(initial_keys_), max_keys_in_flight(max_keys_in_flight_)
-    {
-    }
-
-    /// Keys of a regular request: the current size within `limit`, the ceiling and the bound of the last wave.
-    size_t next(size_t limit) const { return std::min(current(), std::max<size_t>(limit, 1)); }
-    /// The largest size used or tried while the hold lasts, 0 when there is none.
-    size_t ceiling() const { return ceiling_keys; }
-    /// Answered regular requests still needed before the hold ends and the ceiling, if any, goes away.
-    size_t ceilingHold() const { return hold_left; }
-    /// The length of the hold the next bad answer starts.
-    size_t nextHold() const { return hold_length; }
-    /// Bad answers that set or lowered the ceiling.
-    uint64_t lowerings() const { return ceiling_lowerings; }
-    bool trialRunning() const { return larger.keys || single.keys; }
-
-    /// Bounds the size by `limit` and by `max_keys_in_flight / workers`. A wave runs trial rounds only when it starts
-    /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
-    /// request after a hold.
-    void startWave(size_t limit, size_t workers, size_t rows);
-    /// Cancels a trial round that is still running.
-    void endWave() { endRound(); }
-
-    /// Takes the next request when `available` keys can go into one request, a worker's even share of the wave is
-    /// `share` keys and `keys_left` keys wait in the queue. Starts a trial round when one is due. Every chunk taken must
-    /// end in exactly one of the calls below.
-    Chunk take(size_t available, size_t share, size_t keys_left);
-
-    /// The store answered every key after `elapsed`. Over half of `attempt_timeout_ms` is a bad answer.
-    void onAnswered(const Chunk & chunk, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);
-    /// The whole request failed in the store or the transport: a bad answer. Returns the most keys a request may carry
-    /// when the chunk's keys are sent again.
-    size_t onFailed(const Chunk & chunk);
-    /// The store answered some keys and returned a retryable error for the others: a bad answer.
-    void onPartlyAnswered(const Chunk & chunk);
-    /// The chunk ended without telling anything about the size: a final failure that a retry would repeat, or its
-    /// worker failed. After a recovery request the next one waits for the end of a hold.
-    void onAbandoned(const Chunk & chunk);
-
-private:
-    /// Elapsed time and keys of the answers a trial round measured for one size. A sample counts at most `kMaxSampleUs`
-    /// (about 12 days): with at most `kBlobTrialSamples` answers per tried size and fewer than 2^64 regular answers,
-    /// every product of the verdict stays below 2^128.
-    struct Sums
-    {
-        static constexpr uint64_t kMaxSampleUs = 1ULL << 40;
-
-        unsigned __int128 elapsed_us = 0;
-        unsigned __int128 keys = 0;
-
-        void add(uint64_t elapsed, uint64_t chunk_keys);
-    };
-    /// One tried size of a round; `keys` is 0 when the round skips it or no round runs.
-    struct Arm
-    {
-        size_t keys = 0;
-        Sums sums;
-        size_t taken = 0;
-        size_t answered = 0;
-    };
-
-    size_t initial_keys = 1;
-    size_t keys = 1;
-    /// A heuristic for one GC; other traffic shares the store.
-    size_t max_keys_in_flight = kBlobKeysInFlightDefault;
-    size_t wave_limit = std::numeric_limits<size_t>::max();
-    size_t wave_bound = std::numeric_limits<size_t>::max();
-    size_t wave_workers = 1;
-    /// Whether the running wave runs trial rounds.
-    bool wave_trials = false;
-    uint64_t changes = 0;
-
-    size_t ceiling_keys = 0;
-    size_t hold_left = 0;
-    size_t hold_length = kBlobChunkCeilingHoldMin;
-    uint64_t ceiling_lowerings = 0;
-    /// The ceiling the last hold removed, until `kBlobChunkCeilingHoldMin` clean regular requests above it reset
-    /// `hold_length`.
-    size_t old_ceiling = 0;
-    size_t clean_above_old_ceiling = 0;
-    /// The size the last verdict moved from, 0 when the last change of the size was not a verdict.
-    size_t moved_from = 0;
-    /// Regular answers still needed before a verdict may move the size the other way than the last one.
-    size_t reversal_guard_left = 0;
-    /// The last hold ended below the configured size and no recovery request was taken since.
-    bool recovery_due = false;
-    /// Trial and recovery requests in flight by kind, whatever round took them: only the end of a request frees its slot.
-    std::array<size_t, 4> in_flight{};
-
-    uint64_t rounds = 0;
-    size_t pause_left = 0;
-    Arm larger;
-    Arm single;
-    Sums regular;
-    size_t regular_answered = 0;
-
-    size_t current() const;
-    bool fresh(const Chunk & chunk) const { return chunk.changes_at_take == changes; }
-    bool inRunningRound(const Chunk & chunk) const { return trialRunning() && chunk.round_at_take == rounds; }
-    Arm & armOf(const Chunk & chunk) { return chunk.kind == Kind::TrialLarger ? larger : single; }
-    size_t & inFlight(Kind kind) { return in_flight[static_cast<size_t>(kind)]; }
-    size_t largerTrialKeys() const;
-    /// Keys a wave must still hold to admit a trial round around the current size.
-    size_t trialAdmissionKeys() const;
-    void startRoundIfDue(size_t keys_left);
-    void endRound();
-    /// Frees the slot of a trial or recovery request; every end of a request calls it once.
-    void release(const Chunk & chunk);
-    void countRegularAnswer(const Chunk & chunk, uint64_t elapsed_us);
-    void countTrialAnswer(const Chunk & chunk, uint64_t elapsed_us);
-    bool roundComplete() const;
-    void decideRound();
-    /// The only writer of `keys` and `ceiling_keys`. Ends the running round and makes every request in flight stale.
-    /// `verdict_from` is the size a verdict moves from, 0 for any other change; a change of the ceiling alone keeps the
-    /// last verdict.
-    void change(size_t new_keys, size_t new_ceiling, size_t verdict_from = 0);
-    void onBadAnswer(const Chunk & chunk);
-    void endHold();
-
-    /// A wave without trial rounds has no other way back to the configured size after a hold. One request of that size
-    /// goes out per hold while the others keep the lowered size, so a store that refuses it costs one request per hold.
-    size_t recoveryKeys(size_t fits) const;
-    void onRecoveryAnswered(const Chunk & chunk);
 };
 
 /// Leader-paced regular GC: one pass per round — heartbeat
@@ -940,16 +756,17 @@ public:
     void setConditionalDeleteKeysPerChunkForTest(size_t keys)
     {
         std::lock_guard lock(blob_chunk_mutex);
-        blob_chunk_size = BlobChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
+        blob_chunk_size = AdaptiveDeleteChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     }
     /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
     void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
-    /// TEST SEAM: called under the wave's lock, on the worker's thread, when the worker takes a chunk (`ended` false) and
-    /// when the chunk ends (`ended` true). Must not throw.
-    void setBlobChunkHookForTest(std::function<void(const BlobChunkSize::Chunk &, bool ended)> hook)
+    /// Replace all hooks between rounds, after joining every worker. Pass `{}` to clear them.
+    void setBlobDeleteTestHooks(BlobDeleteTestHooks hooks) { blob_delete_test_hooks = std::move(hooks); }
+
+    size_t blobDeleteTrialLargerSlotsForTest() const
     {
         std::lock_guard lock(blob_chunk_mutex);
-        blob_chunk_hook = std::move(hook);
+        return blob_chunk_size.trialLargerSlotsForTest();
     }
 
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
@@ -1326,22 +1143,6 @@ private:
                     GcRoundWorkBudget & work_budget, bool run_orphan_manifest_sweep,
                     const GcEventRound & event_round);
 
-    struct IndexedException
-    {
-        size_t index;
-        std::exception_ptr exception;
-    };
-
-    struct IoJobsResult
-    {
-        /// Jobs enqueued on the pool.
-        size_t scheduled = 0;
-        bool ran_inline = false;
-        /// What a job threw, the pool's first, the calling thread's last.
-        std::vector<std::exception_ptr> job_errors;
-        std::optional<IndexedException> job_schedule_error;
-    };
-
     /// The settlement decisions of one shard in a round, counted where each is made: a decision whose
     /// audit row the outcome-log limits dropped still counts.
     struct OutcomeTally
@@ -1372,19 +1173,24 @@ private:
         uint64_t & delete_blob_wave_microseconds;
     };
 
-    /// Runs `job` `workers` times at once: `workers - 1` times on `pool`, enqueued first, then on the calling thread.
+    /// Runs `job` `count_workers` times at once: `count_workers - 1` times on `pool`, enqueued first, then on the calling thread.
     /// Each run gets its own operation under `op`'s generation and `liveness`. Returns after every enqueued job finished.
     /// A refused enqueue ends the enqueueing; when nothing was enqueued, the calling thread does not run `job` either.
-    IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t workers, const CasOperation & op, const Liveness & liveness,
-                                   const std::function<void(CasOperation &)> & job);
+    BlobDeleteJobsResult runRedeleteIoJobs(
+        ThreadPool & pool, size_t count_workers, const CasOperation & op, const Liveness & liveness,
+        const std::function<void(CasOperation &)> & job);
+
+    void addWaveStatsToRound(
+        RedeleteRoundContext & ctx, uint64_t elapsed_us, const BlobDeleteJobsResult & jobs, const BlobDeleteStats & stats) const;
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
-    /// Deletes the bodies of `entries` with up to `concurrency` workers sharing one queue, then applies the answered
-    /// rows in `entries` order. Keys a multi-key request left unanswered after a store or transport failure go back to
-    /// the queue. Any other failure is final for its rows; only a delete marker, `LOGICAL_ERROR`, a stop and a lost
-    /// admission stop new requests. The rows not deleted count as failed and the first failure is rethrown, a delete
-    /// marker before any other.
+    /// Up to `concurrency` workers share one queue of conditional blob deletes. After a transient failure of a
+    /// multi-key request, only unanswered entries go back to the queue. A delete marker, `LOGICAL_ERROR`, a stop
+    /// request or lost admission stops new attempts.
+    /// When building the result, count only blob entries without a delete outcome as failed. `Mismatch` is an
+    /// outcome even though the replacement survives. Apply known outcomes in `entries` order before rethrowing
+    /// the selected error. Report `CAS_DELETE_MARKER` first, then `LOGICAL_ERROR`, then other errors.
     void redeleteBlobs(
         RedeleteRoundContext & ctx,
         const std::vector<BodyDelete> & entries,
@@ -1674,7 +1480,7 @@ private:
     std::function<uint64_t()> mono_ms_fn;
     /// Times blob delete requests, which a store can answer in well under a millisecond.
     std::function<uint64_t()> mono_us_fn;
-    std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook;
+    BlobDeleteTestHooks blob_delete_test_hooks;
 
     /// The successor of a fold cursor, remembered from this process's own fold that ended at an absent
     /// key. In-process only: nothing is persisted and `cas_fold_seal` does not change.
@@ -1794,7 +1600,7 @@ private:
 
     /// Guards `blob_chunk_size` and the queue of the running `redeleteBlobs` call; never held across a request.
     mutable std::mutex blob_chunk_mutex;
-    BlobChunkSize blob_chunk_size;
+    AdaptiveDeleteChunkSize blob_chunk_size TSA_GUARDED_BY(blob_chunk_mutex);
 
     /// Cursor-count probe's two numbers for the round: the ref-log POSITIONS the sealed coverage declares covered
     /// (counted arithmetically over each namespace's cut -- not by listed ids, which under arithmetic
