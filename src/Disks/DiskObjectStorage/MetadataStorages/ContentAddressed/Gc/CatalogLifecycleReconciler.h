@@ -54,11 +54,11 @@ public:
         CasOperation & op_, const Layout & layout_, const CasFoldSeal & adopted_parent_,
         std::function<CreatorSlotStatus(const CreatorFence &)> probe_creator_slot_);
 
-    /// `refresh_authority` is forwarded to each erase, which runs it at the top of every attempt, so
-    /// every erase is authorised by a reading taken in its own attempt, and it is run once more before
-    /// the drain-complete verdict, which would otherwise report from the reading its last erase left.
-    /// It is a refresh, not a verdict: the verdict stays `op.admitted()`. Each call receives the policy that
-    /// bounds its reads: the cancel's policy inside the catalog lane, `Retry::standard` elsewhere.
+    /// Each `Removing` batch attempt calls `refresh_authority` in the catalog lane after reading
+    /// the catalog. It checks `op.admitted()` before selecting rows for the shared write.
+    /// Cancelling a stalled `Creating` row also refreshes in the lane, using the cancellation's retry policy.
+    /// Before reporting `DrainComplete`, refresh once more with `Retry::standard` and check admission
+    /// so a leader that lost its lease after the last write stops before the fold.
     ///
     /// `before_erase` is called with each `Removing` life before its first erase attempt, so the caller
     /// can record the retirement while the row still exists; the erase may not follow. A `Creating` life

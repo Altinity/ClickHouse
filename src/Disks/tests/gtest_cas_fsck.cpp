@@ -772,12 +772,8 @@ TEST(CASFsck, CanonicalDeadLifeResidueIsJanitorPendingNotHardFinding)
     const NamespaceLifeId life = store->namespaceLife(ns);
     store->putNamespaceFile(life, "format_version.txt", "1\n");
 
-    /// Simulate a fenced GC's exact-CAS catalog-row deletion: the row is gone, the life-owned physical
-    /// object above survives it (the janitor's own job, not GC's own round). `casUpdate` deliberately
-    /// refuses to add or delete rows (there is no generic catalog remove-by-name API -- deletion is
-    /// only `deleteCompletedRemovingAtSnapshot`/`cancelStalledCreating`, both requiring the full fenced-GC
-    /// protocol this fixture is not driving), so inject the post-deletion catalog snapshot directly,
-    /// mirroring `DuplicateLifeIdIsReportedWhileAnUnrelatedUniqueNamespaceStillProgresses` below.
+    /// Install the catalog as it would look after GC erased the row. The life-owned object above
+    /// survives until the janitor removes it, so FSCK can still find it.
     {
         CasOperation op = store->openRequests().admit();
         CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(op, store->layout());

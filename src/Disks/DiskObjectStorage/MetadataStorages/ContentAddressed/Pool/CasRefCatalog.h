@@ -138,10 +138,7 @@ public:
         /// Present only when a mandatory fresh catalog read proves that the exact observed life is no
         /// longer cataloged, whether this actor's erase committed or another actor removed/replaced it.
         std::optional<NamespaceLifeId> invalidated_life;
-        /// The catalog cut this call ends on. After an attempted erase it is the mandatory resolution
-        /// read's snapshot, which the GC drain feeds directly into its next deterministic selection.
-        /// On `FencedOut` it is the latest complete cut obtained before the loss of admission. Proof
-        /// refusal performs no read at all and leaves this absent.
+        /// Latest complete catalog snapshot available to the exact-row check. Absent on `ProofRefused`.
         std::optional<Snapshot> catalog_snapshot;
 
         bool operator==(CompletedRemovingDeleteOutcome expected) const { return outcome == expected; }
@@ -159,7 +156,7 @@ public:
     struct CompletedRemovingBatchResult
     {
         CompletedRemovingDeleteOutcome outcome;
-        /// Includes prior attempts of this batch, even if admission was lost waiting for a retry.
+        /// Used by tests only. True if any attempt sent a write, even if admission was lost waiting for a retry.
         bool sent_any;
     };
 
@@ -170,7 +167,7 @@ public:
         const std::function<void(const Retry &)> & refresh_authority,
         const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress);
 
-    /// Single-row form with an exact entry precondition and the same resolution and admission rules.
+    /// Used by tests only. Single-row form with an exact entry precondition and the batch's resolution and admission rules.
     static CompletedRemovingDeleteResult deleteCompletedRemovingAtSnapshot(
         CasOperation & op, const Layout & layout, Snapshot catalog_snapshot,
         const CatalogEntry & observed, const CasFoldSeal & authoritative_parent,

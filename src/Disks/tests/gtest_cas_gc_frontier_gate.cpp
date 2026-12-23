@@ -4229,13 +4229,8 @@ TEST(CASCatalogLifecycleReconciler, TwoLeadersRacingOneCancelRemoveTheRowOnce)
         << "one swap per leader: the loser does not write again";
 }
 
-/// THE DRAIN'S AUTHORITY, end to end. `CatalogLifecycleReconciler` and
-/// `deleteCompletedRemovingAtSnapshot` decide `FencedOut` from `CasOperation::admitted()`, and the GC
-/// plane's fence is open -- so the only thing that can make that verdict false in production is the
-/// `Liveness` the round hands its drain operation. Depose the leader in the window the round leaves
-/// between acquiring its lease and the pre-fold drain, and the drain must erase nothing. Without the
-/// predicate the verdict is a constant TRUE, the drain completes, and the completed-removal row is
-/// gone -- which is what this test catches.
+/// Steal the lease between renewal and the pre-fold drain. The batch must see the loss of
+/// authority before it sends a catalog write, leaving the completed-removal row in place.
 TEST(CASGCFrontierGate, ADeposedLeaderErasesNoCatalogRow)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
@@ -4267,13 +4262,8 @@ TEST(CASGCFrontierGate, ADeposedLeaderErasesNoCatalogRow)
         << "and no catalog write was even attempted";
 }
 
-/// THE SAME AUTHORITY, now DURING the drain. A drain erases one row per iteration, and what stops a
-/// leader deposed between two erases is the refresh the ERASE runs at the top of every attempt (the
-/// reconciler only forwards it): the first row goes, the second is never attempted, and the drain
-/// reports `FencedOut` from the cut it already holds. One reading taken before the drain would
-/// authorise both erases: the erase count and the surviving-row count below are what catch that,
-/// since an unrefreshed drain sends a second erase and empties the catalog under a lease this leader
-/// no longer owns.
+/// Both rows are erased by one acknowledged catalog write. If another leader takes the lease
+/// during the subsequent catalog read, the final authority check must stop the round before the fold.
 TEST(CASGCFrontierGate, DepositionAfterTheBatchLeavesBothRowsErased)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
@@ -4305,7 +4295,7 @@ TEST(CASGCFrontierGate, DepositionAfterTheBatchLeavesBothRowsErased)
     Gc gc(store, kGc);
     EXPECT_THROW(gc.runRegularRound(), DB::Exception)
         << "a leader deposed inside its own drain must not finish the round";
-    EXPECT_TRUE(deposed) << "the round must have reached a catalog read after its first erase";
+    EXPECT_TRUE(deposed) << "the round must have read the catalog after the batch write";
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_writes_before + 1)
         << "the two rows shared one catalog write";
     size_t still_cataloged = 0;
@@ -6294,9 +6284,8 @@ std::vector<String> journalAfter(const std::vector<String> & journal, size_t fro
 
 }
 
-/// A scheduled round stopped between two erases of its pre-fold drain: the first erase and its resolution
-/// read complete, nothing follows them, and the round ends `Stopped` without its listing or commit. The
-/// next activation drains the row left.
+/// Stop the scheduler during the catalog read following the batch write. Both rows stay erased,
+/// the round ends `Cancelled` before the fold, and the next activation can complete normally.
 TEST(CASGCFrontierGate, StopAfterTheBatchSkipsTheFold)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
@@ -6318,7 +6307,7 @@ TEST(CASGCFrontierGate, StopAfterTheBatchSkipsTheFold)
     std::atomic<bool> fired = false;
     size_t journal_at_stop = 0;
     uint64_t state_writes_at_stop = 0;
-    /// The first catalog read with an erase behind it is that erase's resolution read.
+    /// Pause on the first catalog read after the batch write.
     backend->afterReadOf(layout.refCatalogKey(), [&]
     {
         if (backend->putOverwriteCount(layout.refCatalogKey()) == catalog_writes_before || fired.exchange(true))
@@ -6330,7 +6319,7 @@ TEST(CASGCFrontierGate, StopAfterTheBatchSkipsTheFold)
     });
     scheduler.start();
     scheduler.requestRoundSoon();
-    ASSERT_TRUE(parked.wait()) << "the round never resolved its first erase";
+    ASSERT_TRUE(parked.wait()) << "the round never reached the catalog read after the batch write";
     std::future<void> stopping = requestSchedulerStop(scheduler);
     release.open();
     const std::optional<GcRoundLogRecord> finish = sink.waitForFinish();

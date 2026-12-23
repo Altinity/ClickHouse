@@ -322,8 +322,8 @@ std::function<RefCatalog(const RefCatalog &)> identityPreserving(
         RefCatalog candidate = mutate(current);
         if (candidate.entries.size() != current.entries.size())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
-                "CasRefCatalog::casUpdate cannot add or delete catalog entries -- use casAdmitEntry, "
-                "deleteCompletedRemovingAtSnapshot, or cancelStalledCreating");
+                "CasRefCatalog::casUpdate cannot add or delete catalog entries -- use createNamespace, "
+                "deleteCompletedRemovingBatchAtSnapshot, or cancelStalledCreating");
         for (size_t i = 0; i < current.entries.size(); ++i)
         {
             if (candidate.entries[i].ns != current.entries[i].ns
