@@ -332,7 +332,7 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_orphan_manifest_sweep_interval_sec` | `3600` | `UInt64` | Wait after a completed orphan-manifest traversal. See [clock-skew handling](#orphan-manifest-sweep-schedule). `0` means no wait |
 | `cas_manifest_sweep_list_budget_keys` | `1000` | `UInt64` | Orphan-manifest sweep `LIST` budget per permitted round; `0` pauses the traversal without losing its cursor |
 | `cas_manifest_sweep_delete_budget_keys` | `100` | `UInt64` | Orphan-manifest sweep candidate budget per page; `0` lists without nominating deletions |
-| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at `cas_gc_blob_delete_initial_chunk_keys`; see [blob-delete request size](#gc-blob-delete-request-size). `1` makes every conditional blob-delete request one key. S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
+| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of [deletion intents](#gc-intent-delete-request-size), owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at `cas_gc_blob_delete_initial_chunk_keys`; see [blob-delete request size](#gc-blob-delete-request-size). `1` makes every conditional blob-delete request one key. S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
 | `cas_gc_blob_delete_initial_chunk_keys` | `8` | `1`–`1000` | Keys per conditional blob-delete request a GC instance starts from. Above `cas_gc_bulk_delete_chunk_keys`, the storage limit or `max(1, cas_gc_blob_delete_max_keys_in_flight / workers)` of a wave, that bound is used. Trial rounds on waves of at least 8 workers move the size; see [blob-delete request size](#gc-blob-delete-request-size). Set `1` for a store where a batch costs more per key than single deletes and GC waves are too small for trial rounds. A value outside the bounds is refused at startup |
 | `cas_gc_blob_delete_max_keys_in_flight` | `3072` | at least `1` | Total keys one GC instance keeps in concurrent conditional blob-delete requests. A wave divides it by its workers, at least 1 key per request; see [blob-delete request size](#gc-blob-delete-request-size). The default comes from AWS S3, which refused whole requests above about 4000 keys in flight in a test on one fresh prefix. Raise it for a store that takes more, lower it when the store answers `SlowDown`. `0` is refused at startup |
 | `cas_gc_round_intent_create_budget` | `0` | `0` = unbounded | Deletion-intent creates per round, summed over every GC shard and counted when a create is sent. The creates of a round run concurrently, at most `cas_gc_io_concurrency` at a time. A blob over the cap stays a `candidate` and its intent is created in a later round. When a round sends the whole cap, the next round resumes after the last key that was sent, so a key whose create cannot be confirmed does not starve the keys behind it: with `B` as the cap and `N` candidates, every candidate gets a create within `ceil(N / B) + 1` rounds that commit. The resume position is kept in memory: a new GC leader starts from the first key |
@@ -434,6 +434,21 @@ the `DeleteScheduledBlobs` phase. `delete_blob_throttle_answers` counts the atte
 blob deletes. GC logs each size change and each end of a hold at debug level. Per shard, it logs one warning with the
 number of requests whose unanswered keys went back to the queue, one warning when bad answers lowered the ceiling,
 naming the first, and one warning for the requests that failed for good, naming the first.
+
+### Deletion intent request size {#gc-intent-delete-request-size}
+
+GC deletes intents in order, one request at a time on the round thread. The initial request size is the smaller
+of `cas_gc_bulk_delete_chunk_keys` and the storage limit for ordinary batch deletion. The settings for conditional
+blob deletes do not affect intent cleanup.
+
+After a retryable storage failure, GC can retry a shorter prefix of the same keys within the original retry
+window. GC advances only past confirmed keys. A slow success can reduce the size of subsequent requests.
+If the backend does not support batch deletion, GC sends single-key requests in order.
+
+The same GC instance keeps the learned request size and any temporary ceiling across successful and failed
+rounds. Each round selects eligible intent keys again. After enough successful requests, GC can try a larger
+batch within the current storage limit. The [`delete_intent_*` metrics](/operations/system-tables/cas_gc_log)
+report the regular size and ceiling at the end of the send.
 
 ### Orphan-manifest sweep schedule {#orphan-manifest-sweep-schedule}
 

@@ -12,7 +12,12 @@
 #include <Poco/Exception.h>
 #include <base/defines.h>
 
+#if USE_AWS_S3
+#include <IO/S3Common.h>
+#endif
+
 #include <array>
+#include <stdexcept>
 #include <variant>
 
 using namespace DB::Cas;
@@ -26,6 +31,9 @@ using DB::Cas::tests::OperationForTest;
 namespace DB::ErrorCodes
 {
     extern const int LOGICAL_ERROR;
+    extern const int MEMORY_LIMIT_EXCEEDED;
+    extern const int NOT_IMPLEMENTED;
+    extern const int READONLY;
 }
 
 namespace
@@ -721,16 +729,32 @@ namespace
 
 const DB::UInt128 kGcId = DB::UInt128(1);
 
+/// Records the input before an injected failure, including attempts that never touch storage.
+class IntentRequestBackend : public BatchCapabilityBackend
+{
+public:
+    std::function<void(size_t)> before_delete;
+    std::vector<std::pair<size_t, size_t>> attempts;
+
+    void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
+    {
+        attempts.emplace_back(access.attemptNo(), keys.size());
+        if (before_delete)
+            before_delete(attempts.size());
+        BatchCapabilityBackend::removeManyWriteOnce(keys, access);
+    }
+};
+
 struct IntentDeleteFixture
 {
-    std::shared_ptr<BatchCapabilityBackend> backend = std::make_shared<BatchCapabilityBackend>();
+    std::shared_ptr<IntentRequestBackend> backend = std::make_shared<IntentRequestBackend>();
     PoolPtr store;
     std::unique_ptr<Gc> gc;
     std::vector<WriteOnceKey> keys;
 
-    explicit IntentDeleteFixture(size_t key_count, bool create = true)
+    explicit IntentDeleteFixture(size_t key_count, bool create = true, size_t limit = 2)
     {
-        store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 2});
+        store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = limit});
         gc = std::make_unique<Gc>(store, kGcId);
         const CanonicalIdentity identity{Dialect::Emulated, "616263"};
         OperationForTest op(*backend);
@@ -741,6 +765,7 @@ struct IntentDeleteFixture
                 EXPECT_TRUE(std::holds_alternative<Committed>((*op).create(keys.back().str(), blobIntentRecord(), Retry::once())));
         }
         backend->clearJournal();
+        backend->attempts.clear();
     }
 
     std::vector<std::vector<String>> removeRequests() const
@@ -799,9 +824,10 @@ void expectChunkFailureNamesItsKey(const std::function<void()> & raise)
     FakeClock clock;
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
     CasOperation op = requests.admit();
+    const auto result = gc.sendIntentDeletes(op, keys);
     try
     {
-        gc.sendIntentDeletes(op, keys);
+        result.rethrowIfFailed();
         FAIL() << "the failed chunk did not throw";
     }
     catch (const DB::Exception & e)
@@ -819,7 +845,7 @@ TEST(CASGcIntentDeletes, ChunksShareOneBatchRequest)
 {
     IntentDeleteFixture f(5);
     OperationForTest op(*f.backend);
-    f.gc->sendIntentDeletes(*op, f.keys);
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys).rethrowIfFailed());
 
     const auto requests = f.removeRequests();
     ASSERT_EQ(requests.size(), 3u);
@@ -829,12 +855,483 @@ TEST(CASGcIntentDeletes, ChunksShareOneBatchRequest)
     EXPECT_FALSE(f.anyPresent());
 }
 
+TEST(CASGcIntentDeletes, AShorterRetrySetsTheSizeForTheNextSend)
+{
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    FakeClock clock;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    f.backend->before_delete = [](size_t call)
+    {
+        if (call == 1)
+            throw Poco::TimeoutException("the first request timed out before applying");
+    };
+
+    const auto first_send = f.gc->sendIntentDeletes(op, f.keys);
+    ASSERT_NO_THROW(first_send.rethrowIfFailed());
+    EXPECT_EQ(first_send.stats.keys_confirmed, 8u);
+    EXPECT_EQ(first_send.stats.size_reductions, 1u);
+    EXPECT_EQ(first_send.stats.keys_per_chunk, 2u);
+    EXPECT_FALSE(f.anyPresent());
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 8}, {2, 2}, {1, 2}, {1, 2}, {1, 2}}));
+
+    f.backend->before_delete = {};
+    f.backend->attempts.clear();
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(op, f.keys).rethrowIfFailed());
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>(4, {1, 2})));
+}
+
+TEST(CASGcIntentDeletes, SubsequentSendStaysBelowTheStoresTimeoutThreshold)
+{
+    IntentDeleteFixture f(32, /*create=*/true, /*limit=*/32);
+    FakeClock clock;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    f.backend->before_delete = [&](size_t)
+    {
+        if (f.backend->attempts.back().second > 2)
+            throw Poco::TimeoutException("requests above two keys always time out");
+    };
+
+    /// The store continues to advertise 32 and to time out above two keys on both sends.
+    for (size_t pass = 0; pass < 2; ++pass)
+    {
+        SCOPED_TRACE(pass);
+        f.backend->attempts.clear();
+        f.backend->clearJournal();
+        const auto result = f.gc->sendIntentDeletes(op, f.keys);
+        ASSERT_NO_THROW(result.rethrowIfFailed());
+        EXPECT_EQ(result.stats.keys_confirmed, 32u);
+        EXPECT_EQ(result.stats.size_reductions, pass == 0 ? 2u : 0u);
+        EXPECT_EQ(result.stats.requests, 16u);
+        std::vector<std::pair<size_t, size_t>> expected;
+        if (pass == 0)
+            expected = {{1, 32}, {2, 8}, {3, 2}};
+        else
+            expected = {{1, 2}};
+        expected.insert(expected.end(), 15, {1, 2});
+        EXPECT_EQ(result.stats.attempts, expected.size());
+        EXPECT_EQ(f.backend->attempts, expected);
+        const auto confirmed = f.removeRequests();
+        ASSERT_EQ(confirmed.size(), 16u);
+        for (size_t i = 0; i < confirmed.size(); ++i)
+            EXPECT_EQ(confirmed[i], (std::vector<String>{f.keys[2 * i].str(), f.keys[2 * i + 1].str()}));
+        EXPECT_FALSE(f.anyPresent());
+    }
+}
+
+TEST(CASGcIntentDeletes, ConsecutiveFailuresLowerTheSizeAcrossSends)
+{
+    IntentDeleteFixture f(1000, /*create=*/false, /*limit=*/1000);
+    FakeClock clock;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    const auto blob_chunk_size = f.gc->conditionalDeleteKeysPerChunk();
+    f.backend->before_delete = [&](size_t call)
+    {
+        if (call > 1)
+            clock.now += kDefaultRequestWindowMs;
+        throw Poco::TimeoutException("no reply");
+    };
+
+    const auto first_failure = f.gc->sendIntentDeletes(op, f.keys);
+    EXPECT_THROW(first_failure.rethrowIfFailed(), DB::Exception);
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 1000}, {2, 250}}));
+    EXPECT_EQ(first_failure.stats.requests, 1u);
+    EXPECT_EQ(first_failure.stats.attempts, 2u);
+    EXPECT_EQ(first_failure.stats.keys_confirmed, 0u);
+    EXPECT_EQ(first_failure.stats.keys_per_chunk, 62u);
+    EXPECT_EQ(first_failure.stats.keys_ceiling, 62u);
+    EXPECT_EQ(first_failure.stats.size_reductions, 2u);
+    const auto empty_send = f.gc->sendIntentDeletes(op, {});
+    ASSERT_NO_THROW(empty_send.rethrowIfFailed());
+    EXPECT_EQ(empty_send.stats, Gc::IntentDeleteStats{});
+    EXPECT_EQ(f.backend->attempts.size(), 2u);
+
+    const auto second_failure = f.gc->sendIntentDeletes(op, f.keys);
+    EXPECT_THROW(second_failure.rethrowIfFailed(), DB::Exception);
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 1000}, {2, 250}, {1, 62}}));
+    EXPECT_EQ(second_failure.stats.keys_per_chunk, 15u);
+    EXPECT_EQ(second_failure.stats.keys_ceiling, 15u);
+    EXPECT_EQ(second_failure.stats.size_reductions, 1u);
+    EXPECT_EQ(second_failure.stats.attempts, 1u);
+
+    f.backend->before_delete = {};
+    f.backend->attempts.clear();
+    const auto successful_send = f.gc->sendIntentDeletes(op, f.keys);
+    ASSERT_NO_THROW(successful_send.rethrowIfFailed());
+    ASSERT_FALSE(f.backend->attempts.empty());
+    EXPECT_EQ(f.backend->attempts.front(), (std::pair<size_t, size_t>{1, 15}));
+    EXPECT_EQ(successful_send.stats.keys_confirmed, 1000u);
+    EXPECT_EQ(successful_send.stats.keys_per_chunk, 15u);
+    EXPECT_EQ(successful_send.stats.size_reductions, 0u);
+    f.backend->attempts.clear();
+    const auto next_send = f.gc->sendIntentDeletes(op, f.keys);
+    ASSERT_NO_THROW(next_send.rethrowIfFailed());
+    ASSERT_FALSE(f.backend->attempts.empty());
+    EXPECT_EQ(f.backend->attempts.front(), (std::pair<size_t, size_t>{1, 15}));
+    EXPECT_EQ(next_send.stats.keys_confirmed, 1000u);
+    EXPECT_EQ(next_send.stats.keys_ceiling, 15u);
+    EXPECT_EQ(f.gc->conditionalDeleteKeysPerChunk(), blob_chunk_size);
+}
+
+TEST(CASGcIntentDeletes, RetainedSizeRespectsALowerBackendLimitAndUsesFreshKeys)
+{
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    FakeClock clock;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    f.backend->before_delete = [&](size_t)
+    {
+        clock.now += kDefaultRequestWindowMs;
+        throw Poco::TimeoutException("no retry");
+    };
+    const auto timeout = f.gc->sendIntentDeletes(op, f.keys);
+    EXPECT_THROW(timeout.rethrowIfFailed(), DB::Exception);
+    EXPECT_EQ(timeout.stats.keys_per_chunk, 2u);
+    EXPECT_EQ(timeout.stats.size_reductions, 1u);
+    f.backend->before_delete = {};
+    f.backend->setStorageLimit(1);
+    const auto singleton_send = f.gc->sendIntentDeletes(op, {f.keys[6], f.keys[7], f.keys[6]});
+    ASSERT_NO_THROW(singleton_send.rethrowIfFailed());
+    EXPECT_EQ(f.removeRequests(), (std::vector<std::vector<String>>{{f.keys[6].str()}, {f.keys[7].str()}, {f.keys[6].str()}}));
+    EXPECT_EQ(singleton_send.stats.keys_confirmed, 3u);
+    EXPECT_EQ(singleton_send.stats.size_reductions, 0u);
+    EXPECT_EQ(singleton_send.stats.keys_per_chunk, 1u);
+}
+
+TEST(CASGcIntentDeletes, SlowFinalSingletonHoldsTheSizeAcrossSendsUntilRecovery)
+{
+    for (const uint64_t extra_us : {0, 1})
+    {
+        IntentDeleteFixture f(1001, /*create=*/false, /*limit=*/1000);
+        OperationForTest op(*f.backend);
+        const uint64_t half_timeout_us = f.store->poolConfig().cas_request_budget.attempt_timeout_ms * 500;
+        uint64_t now_us = 0;
+        f.gc->setBlobDeleteClockForTest([&] { return now_us; });
+        f.backend->before_delete = [&](size_t call)
+        {
+            if (call == 2)
+                now_us += half_timeout_us + extra_us;
+        };
+        const auto initial_send = f.gc->sendIntentDeletes(*op, f.keys);
+        ASSERT_NO_THROW(initial_send.rethrowIfFailed());
+        EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 1000}, {1, 1}}));
+        EXPECT_EQ(initial_send.stats.keys_confirmed, 1001u);
+        EXPECT_EQ(initial_send.stats.keys_per_chunk, extra_us ? 1u : 1000u);
+        EXPECT_EQ(initial_send.stats.keys_ceiling, extra_us ? 1u : 0u);
+        EXPECT_EQ(initial_send.stats.size_reductions, extra_us ? 1u : 0u);
+        f.backend->before_delete = {};
+        f.backend->attempts.clear();
+        ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, {f.keys.begin(), f.keys.begin() + 32}).rethrowIfFailed());
+        if (extra_us == 0)
+        {
+            EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 32}}));
+            continue;
+        }
+        EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>(32, {1, 1})));
+
+        /// The first 32 answers counted toward the hold. Finish it in another send and
+        /// give the controller enough keys for its recovery request in the following send.
+        f.backend->attempts.clear();
+        const auto hold = f.gc->sendIntentDeletes(*op, {f.keys.begin() + 32, f.keys.begin() + kBlobChunkCeilingHoldMin});
+        ASSERT_NO_THROW(hold.rethrowIfFailed());
+        EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>(kBlobChunkCeilingHoldMin - 32, {1, 1})));
+        EXPECT_EQ(hold.stats.keys_ceiling, 0u);
+        f.backend->attempts.clear();
+        const auto recovery = f.gc->sendIntentDeletes(*op, {f.keys.begin(), f.keys.begin() + 1000});
+        ASSERT_NO_THROW(recovery.rethrowIfFailed());
+        EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 1000}}));
+        EXPECT_EQ(recovery.stats.keys_per_chunk, 1000u);
+    }
+}
+
+TEST(CASGcIntentDeletes, LosingAuthorityDuringBackoffDoesNotPenalizeTheSize)
+{
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    FakeClock clock;
+    bool live = true;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), [&](uint64_t) { live = false; }, nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit([&] { return live; });
+    f.backend->before_delete = [](size_t) { throw Poco::TimeoutException("before applying"); };
+
+    const auto interrupted_send = f.gc->sendIntentDeletes(op, f.keys);
+    EXPECT_THROW(interrupted_send.rethrowIfFailed(), DB::Exception);
+    EXPECT_FALSE(live);
+    EXPECT_EQ(interrupted_send.stats.attempts, 1u);
+    EXPECT_EQ(interrupted_send.stats.keys_confirmed, 0u);
+    EXPECT_EQ(interrupted_send.stats.keys_per_chunk, 8u);
+    EXPECT_EQ(interrupted_send.stats.size_reductions, 0u);
+    const auto rejected_send = f.gc->sendIntentDeletes(op, f.keys);
+    EXPECT_THROW(rejected_send.rethrowIfFailed(), DB::Exception);
+    EXPECT_EQ(rejected_send.stats.requests, 1u);
+    EXPECT_EQ(rejected_send.stats.attempts, 0u);
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 8}}));
+    EXPECT_TRUE(f.anyPresent());
+}
+
+TEST(CASGcIntentDeletes, FallbackAccountsForRetriesAndStopsAtTheFirstUnconfirmedKey)
+{
+    for (bool refuse_before_backend : {false, true})
+    {
+        IntentDeleteFixture f(4, /*create=*/true, /*limit=*/4);
+        FakeClock clock;
+        CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+        auto op = requests.admit([&] { return !refuse_before_backend || f.backend->attempts.size() < 4; });
+        f.backend->setStoreRejectsBatches(true);
+        f.backend->before_delete = [](size_t call)
+        {
+            if (call == 2)
+                throw Poco::TimeoutException("first singleton timed out");
+            if (call == 5)
+                throw DB::Exception(DB::ErrorCodes::READONLY, "third singleton refused");
+        };
+
+        const auto result = f.gc->sendIntentDeletes(op, f.keys);
+        EXPECT_THROW(result.rethrowIfFailed(), DB::Exception);
+        EXPECT_EQ(result.stats.requests, 4u);
+        EXPECT_EQ(result.stats.attempts, refuse_before_backend ? 4u : 5u);
+        EXPECT_EQ(result.stats.keys_confirmed, 2u);
+        EXPECT_EQ(result.stats.keys_per_chunk, 1u);
+        EXPECT_EQ(result.stats.size_reductions, 0u);
+        EXPECT_EQ(f.removeRequests(), (std::vector<std::vector<String>>{{f.keys[0].str()}, {f.keys[1].str()}}));
+        OperationForTest check(*f.backend);
+        for (size_t i = 0; i < f.keys.size(); ++i)
+            EXPECT_EQ((*check).head(f.keys[i].str(), Retry::once()).has_value(), i >= 2);
+    }
+}
+
+TEST(CASGcIntentDeletes, AShortenedFallbackRechecksTheStorageLimitForTheSuffix)
+{
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    FakeClock clock;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    f.backend->setStoreRejectsBatches(true);
+    f.backend->before_delete = [](size_t call)
+    {
+        if (call == 1)
+            throw Poco::TimeoutException("first batch timed out");
+    };
+    const auto fallback = f.gc->sendIntentDeletes(op, f.keys);
+    ASSERT_NO_THROW(fallback.rethrowIfFailed());
+    EXPECT_EQ(fallback.stats.requests, 9u);
+    EXPECT_EQ(fallback.stats.attempts, 10u);
+    EXPECT_EQ(fallback.stats.keys_confirmed, 8u);
+    EXPECT_EQ(fallback.stats.keys_per_chunk, 1u);
+    EXPECT_EQ(fallback.stats.size_reductions, 1u);
+    EXPECT_FALSE(f.anyPresent());
+    const auto requests_sent = f.removeRequests();
+    ASSERT_EQ(requests_sent.size(), 8u);
+    for (size_t i = 0; i < requests_sent.size(); ++i)
+        EXPECT_EQ(requests_sent[i], std::vector<String>{f.keys[i].str()});
+    f.backend->before_delete = {};
+    f.backend->setBatchDeleteSupported(true);
+    f.backend->attempts.clear();
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(op, f.keys).rethrowIfFailed());
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>(4, {1, 2})));
+}
+
+TEST(CASGcIntentDeletes, LastBatchCanDisableBulkDeletesBeforeTheSnapshot)
+{
+    IntentDeleteFixture f(4, /*create=*/true, /*limit=*/4);
+    f.backend->setStoreRejectsBatches(true);
+    OperationForTest op(*f.backend);
+    const auto result = f.gc->sendIntentDeletes(*op, f.keys);
+    ASSERT_NO_THROW(result.rethrowIfFailed());
+    EXPECT_EQ(result.stats.requests, 5u);
+    EXPECT_EQ(result.stats.keys_confirmed, 4u);
+    EXPECT_EQ(result.stats.keys_per_chunk, 1u);
+    EXPECT_EQ(result.stats.size_reductions, 0u);
+    EXPECT_FALSE(f.anyPresent());
+}
+
+TEST(CASGcIntentDeletes, RaisingTheBackendLimitAllowsALargerHealthySend)
+{
+    IntentDeleteFixture f(4, /*create=*/true, /*limit=*/4);
+    OperationForTest op(*f.backend);
+    f.backend->setStorageLimit(1);
+    f.gc = std::make_unique<Gc>(f.store, kGcId);
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, {f.keys[0], f.keys[1]}).rethrowIfFailed());
+    ASSERT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 1}, {1, 1}}));
+    f.backend->setStorageLimit(4);
+    f.backend->attempts.clear();
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys).rethrowIfFailed());
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 4}}));
+    EXPECT_FALSE(f.anyPresent());
+}
+
+TEST(CASGcIntentDeletes, UnsupportedSingletonFallsBackExactlyOnce)
+{
+    IntentDeleteFixture f(1);
+    OperationForTest op(*f.backend);
+    f.backend->before_delete = [](size_t) { throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "single delete refused"); };
+    const auto result = f.gc->sendIntentDeletes(*op, f.keys);
+    EXPECT_THROW(result.rethrowIfFailed(), DB::Exception);
+    EXPECT_EQ(result.stats.requests, 2u);
+    EXPECT_EQ(result.stats.attempts, 2u);
+    EXPECT_EQ(result.stats.keys_confirmed, 0u);
+    EXPECT_TRUE(f.anyPresent());
+}
+
+TEST(CASGcIntentDeletes, StopReasonsBelongToOneRequestEvenWhenTheOperationIsReused)
+{
+    using Stop = CasOperation::PrefixDeleteObservation::Stop;
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    FakeClock clock;
+    Fence fence = Fence::open();
+    auto admission = Fence::Admit::Ok;
+    fence.admit = [&](uint64_t, uint64_t) { return admission; };
+    CasRequests requests(f.backend, std::move(fence), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    CasOperation::PrefixDeleteObservation observation;
+    const auto send = [&](const Retry & policy)
+    {
+        auto request = f.keys;
+        return op.removeWriteOncePrefix(request, policy, observation, [] { return 2; }, [&] { return clock.now.load() * 1000; });
+    };
+
+    f.backend->before_delete = [&](size_t)
+    {
+        clock.now += kDefaultRequestWindowMs;
+        throw Poco::TimeoutException("no time for a retry");
+    };
+    EXPECT_THROW(send(Retry::standard()), DB::Exception);
+    EXPECT_EQ(observation.stop, Stop::PolicyExhausted);
+    EXPECT_TRUE(observation.transient_failure);
+    EXPECT_EQ(observation.attempts, 1u);
+    EXPECT_EQ(observation.submitted_keys, 8u);
+    admission = Fence::Admit::NoBudget;
+    EXPECT_THROW(send(Retry::standard()), DB::Exception);
+    EXPECT_EQ(observation.stop, Stop::NoBudgetLease);
+    EXPECT_FALSE(observation.transient_failure);
+    EXPECT_EQ(observation.attempts, 0u);
+    EXPECT_EQ(observation.submitted_keys, 0u);
+    admission = Fence::Admit::LostOrRearmed;
+    EXPECT_THROW(send(Retry::standard()), DB::Exception);
+    EXPECT_EQ(observation.stop, Stop::FenceLost);
+    admission = Fence::Admit::Ok;
+    EXPECT_THROW(send(Retry::within(0)), DB::Exception);
+    EXPECT_EQ(observation.stop, Stop::PolicyExhausted);
+    EXPECT_FALSE(observation.transient_failure);
+    EXPECT_EQ(observation.attempts, 0u);
+    {
+        auto owner = OwnerScope::background([] { throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "owner stopped"); });
+        EXPECT_THROW(send(Retry::standard()), DB::Exception);
+        EXPECT_EQ(observation.stop, Stop::Cancelled);
+        EXPECT_EQ(observation.attempts, 0u);
+    }
+    f.backend->before_delete = [](size_t) { throw std::runtime_error("local failure"); };
+    EXPECT_THROW(send(Retry::standard()), std::runtime_error);
+    EXPECT_EQ(observation.stop, Stop::LocalFailure);
+    EXPECT_EQ(observation.attempts, 1u);
+    EXPECT_EQ(f.backend->attempts.size(), 2u);
+
+    f.backend->before_delete = [](size_t) { throw Poco::TimeoutException("one attempt only"); };
+    EXPECT_THROW(send(Retry::once()), Poco::TimeoutException);
+    EXPECT_EQ(observation.stop, Stop::PolicyExhausted);
+    EXPECT_TRUE(observation.transient_failure);
+    EXPECT_EQ(observation.attempts, 1u);
+}
+
+TEST(CASGcIntentDeletes, MemoryLimitDoesNotPenalizeTheRequestSize)
+{
+    IntentDeleteFixture f(4, /*create=*/true, /*limit=*/4);
+    OperationForTest op(*f.backend);
+    f.backend->before_delete = [](size_t)
+    {
+        throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "local allocation failed");
+    };
+    const auto result = f.gc->sendIntentDeletes(*op, f.keys);
+    try
+    {
+        result.rethrowIfFailed();
+        FAIL() << "the allocation failure must propagate";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED);
+    }
+    EXPECT_EQ(result.stats.attempts, 1u);
+    EXPECT_EQ(result.stats.keys_confirmed, 0u);
+    EXPECT_EQ(result.stats.keys_per_chunk, 4u);
+    EXPECT_EQ(result.stats.size_reductions, 0u);
+}
+
+#if USE_AWS_S3
+TEST(CASGcIntentDeletes, FuseAndCredentialRefreshRetryTheSamePrefixWithoutSamplingWaits)
+{
+    using S3Errors = Aws::S3::S3Errors;
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    f.backend->setRefreshCredentialsResult(true);
+    FakeClock clock;
+    uint64_t now_us = 0;
+    f.gc->setBlobDeleteClockForTest([&] { return now_us; });
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), [&](uint64_t) { now_us += 10'000'000; }, nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    f.backend->before_delete = [&](size_t call)
+    {
+        if (call == 1)
+            throw DB::S3Exception("Timeout", S3Errors::NETWORK_CONNECTION);
+        if (call == 2)
+            throw DB::S3Exception("expired", S3Errors::ACCESS_DENIED, "ExpiredToken");
+    };
+
+    const auto result = f.gc->sendIntentDeletes(op, f.keys);
+    ASSERT_NO_THROW(result.rethrowIfFailed());
+    EXPECT_EQ(f.backend->refreshCredentialsCalls(), 1u);
+    EXPECT_GE(now_us, 10'000'000u);
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 8}, {2, 8}, {3, 8}}));
+    EXPECT_EQ(result.stats.keys_confirmed, 8u);
+    EXPECT_EQ(result.stats.size_reductions, 0u);
+}
+
+TEST(CASGcIntentDeletes, EntityTooLargeIsARefusalAndDoesNotShrinkTheNextRequest)
+{
+    IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
+    OperationForTest op(*f.backend);
+    f.backend->before_delete = [](size_t)
+    {
+        throw DB::S3Exception("refused", Aws::S3::S3Errors::UNKNOWN, "EntityTooLarge");
+    };
+    const auto refused_send = f.gc->sendIntentDeletes(*op, f.keys);
+    EXPECT_THROW(refused_send.rethrowIfFailed(), DB::S3Exception);
+    EXPECT_EQ(refused_send.stats.keys_confirmed, 0u);
+    EXPECT_EQ(refused_send.stats.keys_ceiling, 0u);
+    EXPECT_EQ(refused_send.stats.size_reductions, 0u);
+    f.backend->before_delete = {};
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys).rethrowIfFailed());
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 8}, {1, 8}}));
+}
+
+TEST(CASGcIntentDeletes, SlowDownShrinksToOneAndRetriesThatKeyWithinTheSameWindow)
+{
+    IntentDeleteFixture f(2);
+    FakeClock clock;
+    CasRequests requests(f.backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    f.backend->before_delete = [](size_t call)
+    {
+        if (call <= 2)
+            throw DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "SlowDown");
+    };
+    const auto result = f.gc->sendIntentDeletes(op, f.keys);
+    ASSERT_NO_THROW(result.rethrowIfFailed());
+    EXPECT_EQ(f.backend->attempts, (std::vector<std::pair<size_t, size_t>>{{1, 2}, {2, 1}, {3, 1}, {1, 1}}));
+    EXPECT_EQ(f.removeRequests(), (std::vector<std::vector<String>>{{f.keys[0].str()}, {f.keys[1].str()}}));
+    EXPECT_EQ(result.stats.requests, 2u);
+    EXPECT_EQ(result.stats.attempts, 4u);
+    EXPECT_EQ(result.stats.size_reductions, 1u);
+    EXPECT_EQ(result.stats.keys_confirmed, 2u);
+}
+#endif
+
 TEST(CASGcIntentDeletes, AbsentKeyIsSuccess)
 {
     IntentDeleteFixture f(3, /*create=*/ false);
     ASSERT_FALSE(f.anyPresent()) << "positive control: no key exists";
     OperationForTest op(*f.backend);
-    EXPECT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys));
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys).rethrowIfFailed());
     EXPECT_EQ(f.removeRequests().size(), 2u) << "the deletes were sent";
 }
 
@@ -855,7 +1352,7 @@ TEST(CASGcIntentDeletes, AbsentKeyIsSuccessOneByOne)
     f.backend->setStoreRejectsBatches(true);
     ASSERT_FALSE(f.anyPresent()) << "positive control: no key exists";
     OperationForTest op(*f.backend);
-    EXPECT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys));
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys).rethrowIfFailed());
     EXPECT_EQ(f.removeRequests().size(), 3u) << "one delete per key was sent";
 }
 
@@ -864,7 +1361,7 @@ TEST(CASGcIntentDeletes, OneByOneOnAStoreWithoutBatchDelete)
     IntentDeleteFixture f(5);
     f.backend->setStoreRejectsBatches(true);
     OperationForTest op(*f.backend);
-    f.gc->sendIntentDeletes(*op, f.keys);
+    ASSERT_NO_THROW(f.gc->sendIntentDeletes(*op, f.keys).rethrowIfFailed());
 
     const auto requests = f.removeRequests();
     ASSERT_EQ(requests.size(), 5u);

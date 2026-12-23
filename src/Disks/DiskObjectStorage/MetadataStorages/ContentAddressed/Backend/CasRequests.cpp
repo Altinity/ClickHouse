@@ -8,6 +8,7 @@
 #include <Common/LoggingHelpers.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/logger_useful.h>
 #include <base/sleep.h>
 
@@ -871,6 +872,75 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
         owner.backend->removeManyWriteOnce(keys, access);
         return true;
     });
+}
+
+size_t CasOperation::removeWriteOncePrefix(
+    std::vector<WriteOnceKey> & keys, const Retry & policy, PrefixDeleteObservation & observation,
+    const std::function<size_t()> & shorter_prefix, const std::function<uint64_t()> & mono_us_fn)
+{
+    using Stop = PrefixDeleteObservation::Stop;
+    observation = {};
+    last_read_stop.reset();
+    observation.stop = Stop::LocalFailure;
+    if (keys.empty() || keys.size() > kBulkDeleteMaxKeys)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS removeWriteOncePrefix: expected 1 to {} keys, got {}", kBulkDeleteMaxKeys, keys.size());
+
+    observation.stop = Stop::Cancelled;
+    throwIfBackgroundStopped();
+    observation.stop = Stop::LocalFailure;
+    const String subject = fmt::format("prefix of {} keys starting at '{}'", keys.size(), keys.front().str());
+    ReadRetryFeedback feedback;
+    try
+    {
+        return readLoop("removeWriteOncePrefix", subject, policy, [&](auto & access)
+        {
+            /// At this point the reissue has passed the owner, fence, lease and policy checks.
+            if (feedback.transient_failure && keys.size() > 1)
+            {
+                const size_t count = shorter_prefix();
+                if (!count || count >= keys.size())
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS cannot shorten a prefix of {} keys to {}", keys.size(), count);
+                keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(count), keys.end());
+                feedback.transient_failure = false;
+            }
+
+            const uint64_t started_us = mono_us_fn();
+            observation.last_attempt_us = 0;
+            try
+            {
+                SCOPE_EXIT_SAFE({ observation.last_attempt_us = mono_us_fn() - started_us; });
+                observation.submitted_keys = keys.size();
+                ++observation.attempts;
+                owner.backend->removeManyWriteOnce(keys, access);
+            }
+            catch (const Exception & e)
+            {
+                if (e.code() == ErrorCodes::NOT_IMPLEMENTED && !isQueryStoredCause(std::current_exception()))
+                    observation.stop = Stop::Unsupported;
+                throw;
+            }
+            observation.stop = Stop::None;
+            return keys.size();
+        }, OnMemoryLimit::Propagate, &feedback);
+    }
+    catch (...)
+    {
+        observation.transient_failure = feedback.transient_failure;
+        if (last_read_stop)
+        {
+            switch (*last_read_stop)
+            {
+                case ReadStop::FenceLost:       observation.stop = Stop::FenceLost; break;
+                case ReadStop::NoBudgetLease:   observation.stop = Stop::NoBudgetLease; break;
+                case ReadStop::PolicyExhausted: observation.stop = Stop::PolicyExhausted; break;
+            }
+        }
+        else if (feedback.cancelled)
+            observation.stop = Stop::Cancelled;
+        else if (feedback.refused)
+            observation.stop = Stop::Refused;
+        throw;
+    }
 }
 
 std::vector<Removal> CasOperation::removeManyByConditional(

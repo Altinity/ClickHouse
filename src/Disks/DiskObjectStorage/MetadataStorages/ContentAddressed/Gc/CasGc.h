@@ -38,6 +38,8 @@
 #include <utility>
 #include <vector>
 
+class Stopwatch;
+
 namespace DB::Cas
 {
 
@@ -735,7 +737,7 @@ public:
     PoolStatisticsSlot & poolStatistics() { return pool_statistics; }
     const PoolStatisticsSlot & poolStatistics() const { return pool_statistics; }
 
-    /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
+    /// Upper bound on keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
     /// limit, clamped to [1, `kBulkDeleteMaxKeys`] because an empty request would never advance.
     size_t bulkDeleteChunkKeys() const;
     /// Keys of the next regular conditional blob-delete request: the current size of this `Gc`, capped by
@@ -752,7 +754,7 @@ public:
         std::lock_guard lock(blob_chunk_mutex);
         blob_chunk_size = AdaptiveDeleteChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     }
-    /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
+    /// TEST SEAM: the monotonic clock for blob and intent requests, in microseconds. Called by every blob worker.
     void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
     /// Replace all hooks between rounds, after joining every worker. Pass `{}` to clear them.
     void setBlobDeleteTestHooks(BlobDeleteTestHooks hooks) { blob_delete_test_hooks = std::move(hooks); }
@@ -763,10 +765,34 @@ public:
         return blob_chunk_size.trialLargerSlotsForTest();
     }
 
-    /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
-    /// delete. An absent key is success; a refused or unanswered request throws naming a key of its chunk.
-    /// `delivered`, when set, holds the leading keys of whole chunks already deleted, also when this throws.
-    void sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered = nullptr);
+    struct IntentDeleteStats
+    {
+        uint64_t requests = 0;
+        uint64_t attempts = 0;
+        size_t keys_confirmed = 0;
+        size_t keys_per_chunk = 0;
+        size_t keys_ceiling = 0;
+        uint64_t size_reductions = 0;
+        uint64_t microseconds = 0;
+
+        bool operator==(const IntentDeleteStats &) const = default;
+    };
+
+    struct IntentDeleteResult
+    {
+        IntentDeleteStats stats;
+        std::exception_ptr error;
+
+        void rethrowIfFailed() const
+        {
+            if (error)
+                std::rethrow_exception(error);
+        }
+    };
+
+    /// The round thread deletes intent keys in order. Report the acknowledged prefix even on failure
+    /// so the caller can record the confirmed deletions before propagating the error.
+    [[nodiscard]] IntentDeleteResult sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys);
 
     void setRebuildEdgeBudgetForTest(uint64_t n) { rebuild_edge_budget_override = n; }
 
@@ -1177,6 +1203,10 @@ private:
     void addWaveStatsToRound(
         RedeleteRoundContext & ctx, uint64_t elapsed_us, const BlobDeleteJobsResult & jobs, const BlobDeleteStats & stats) const;
 
+    [[nodiscard]] IntentDeleteResult tryDeleteIntents(
+        CasOperation & op, const FoldResult & folded, const Layout & layout, const GcEventRound & event_round);
+    void recordFinalIntentDeleteStats(IntentDeleteStats & stats, size_t request_limit, const Stopwatch & elapsed) const;
+
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
     /// Up to `concurrency` workers share one queue of conditional blob deletes. After a transient failure of a
@@ -1472,7 +1502,7 @@ private:
     /// monotonic on this process, injected (tests), defaults to `Pool::bootMs()`. Never compared
     /// against another node's clock; see `computeHeartbeatFloor`.
     std::function<uint64_t()> mono_ms_fn;
-    /// Times blob delete requests, which a store can answer in well under a millisecond.
+    /// Times blob and intent delete requests, which a store can answer in well under a millisecond.
     std::function<uint64_t()> mono_us_fn;
     BlobDeleteTestHooks blob_delete_test_hooks;
 
@@ -1591,6 +1621,9 @@ private:
     /// constructor body has validated `store`.
     std::unique_ptr<ThreadPool> io_pool;
     std::optional<size_t> io_pool_refuse_at_for_test;
+
+    /// The round thread retains the learned intent request size across rounds. Each send tracks its own progress.
+    AdaptiveDeleteChunkSize intent_chunk_size;
 
     /// Guards `blob_chunk_size` and the queue of the running `redeleteBlobs` call; never held across a request.
     mutable std::mutex blob_chunk_mutex;

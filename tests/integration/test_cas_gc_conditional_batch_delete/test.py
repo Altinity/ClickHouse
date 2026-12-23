@@ -116,8 +116,9 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         pytest.fail(f"{disk_name}: GC left blobs {remaining} or intents {list_keys(pool_prefix, 'blob-intents')}")
 
     total_deleted = total_body_requests = total_intent_requests = 0
-    total_s3_requests = total_expected_intent_requests = 0
-    max_single_blob_requests = single_intent_tails = 0
+    total_s3_requests = 0
+    max_single_blob_requests = max_single_intent_requests = 0
+    intent_keys_at_round_start = intent_chunk_keys
     saw_intent_request_over_blob_start = False
     for row in gc_pending_delete_rows(node, disk_name, first_round):
         logging.info("Conditional delete requests on %s: %s", disk_name, row)
@@ -139,19 +140,41 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         assert metrics["delete_blob_attempts_no_response"] == 0, row
         assert metrics["delete_blob_keys_resent"] == 0, row
         # The phase sees the blob delete requests, which run inline, and the write-once intent deletes.
-        expected_intent_requests = (row["intents_deleted"] + intent_chunk_keys - 1) // intent_chunk_keys
         body_requests = chunks
         row["intent_requests"] = row["s3_requests"] - body_requests
-        assert row["intent_requests"] == expected_intent_requests, row
+        # Without retries or capability fallback, logical requests and physical attempts both reach S3.
+        # Compare them with the S3 calls left after body deletes, and confirmed keys with the per-key events.
+        assert metrics["delete_intent_requests"] == row["intent_requests"], row
+        assert metrics["delete_intent_attempts"] == row["intent_requests"], row
+        intents = row["intents_deleted"]
+        assert metrics["delete_intent_keys_confirmed"] == intents, row
+        assert (intents + intent_chunk_keys - 1) // intent_chunk_keys <= row["intent_requests"] <= intents, row
+        if intents:
+            next_intent_keys = metrics["delete_intent_keys_per_chunk"]
+            assert 1 <= next_intent_keys <= intent_chunk_keys, row
+            assert metrics["delete_intent_keys_ceiling"] <= intent_chunk_keys, row
+            if intents <= intent_keys_at_round_start:
+                assert row["intent_requests"] == 1, row
+            # A slow tail carries the lower size into the next round. A recovery request needs
+            # a full configured chunk, so a smaller cohort cannot raise an inherited size.
+            if not metrics["delete_intent_size_reductions"] and (
+                intent_keys_at_round_start == intent_chunk_keys or intents < intent_chunk_keys
+            ):
+                assert next_intent_keys == intent_keys_at_round_start, row
+                assert row["intent_requests"] == (intents + next_intent_keys - 1) // next_intent_keys, row
+            intent_keys_at_round_start = next_intent_keys
+        else:
+            assert metrics["delete_intent_keys_per_chunk"] == metrics["delete_intent_keys_ceiling"] == 0, row
+            assert metrics["delete_intent_size_reductions"] == metrics["delete_intent_microseconds"] == 0, row
         total_s3_requests += row["s3_requests"]
-        total_expected_intent_requests += expected_intent_requests
         total_deleted += row["deleted"]
         total_body_requests += body_requests
         total_intent_requests += row["intent_requests"]
         # The most one-key requests `chunks` requests of at most `blob_chunk_keys` keys can hold for `bodies` keys.
         if blob_chunk_keys > 1:
             max_single_blob_requests += (blob_chunk_keys * chunks - bodies) // (blob_chunk_keys - 1)
-        single_intent_tails += row["intents_deleted"] % intent_chunk_keys == 1
+        if intent_chunk_keys > 1:
+            max_single_intent_requests += (intent_chunk_keys * row["intent_requests"] - intents) // (intent_chunk_keys - 1)
         if row["intents_deleted"] > row["intent_requests"] * BLOB_REQUEST_START_KEYS:
             saw_intent_request_over_blob_start = True
     assert total_deleted == len(created_blobs)
@@ -160,7 +183,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     # No term of one comes from another, so errors that cancel between rounds or between kinds fail one of them.
     intent_request_delta = cas_request_total(node, "intent", "delete_batch") - intent_requests_before
     blob_request_delta = cas_request_total(node, "blob", "delete_batch") - blob_requests_before
-    assert intent_request_delta == total_expected_intent_requests, (intent_request_delta, total_expected_intent_requests)
+    assert intent_request_delta == total_intent_requests, (intent_request_delta, total_intent_requests)
     assert blob_request_delta == total_body_requests, (blob_request_delta, total_body_requests)
     assert total_s3_requests == blob_request_delta + intent_request_delta, (
         total_s3_requests,
@@ -195,7 +218,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     if blob_chunk_keys > 1:
         assert sum(t > 0 for t in body_times.values()) > max_single_blob_requests
     if intent_chunk_keys > 1:
-        assert sum(t > 0 for t in intent_times) > single_intent_tails
+        assert sum(t > 0 for t in intent_times) > max_single_intent_requests
     return total_deleted, total_body_requests
 
 

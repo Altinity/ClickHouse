@@ -442,6 +442,7 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
     mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
+    intent_chunk_size = AdaptiveDeleteChunkSize(store->poolConfig().gc_bulk_delete_chunk_keys, kBulkDeleteMaxKeys);
     blob_chunk_size = AdaptiveDeleteChunkSize(
         store->poolConfig().gc_blob_delete_initial_chunk_keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `DeleteScheduledBlobs`
@@ -684,28 +685,241 @@ size_t Gc::conditionalDeleteKeysCeiling() const
     return blob_chunk_size.ceiling();
 }
 
-void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered)
+namespace
 {
-    const size_t request_keys = bulkDeleteChunkKeys();
-    for (size_t begin = 0; begin < keys.size(); begin += request_keys)
+
+/// A retry can acknowledge a shorter prefix. The cursor advances only by that prefix, even when
+/// the store applied the entire first request and lost its reply.
+struct IntentDeleteSender
+{
+    CasOperation & op;
+    AdaptiveDeleteChunkSize & chunk_size;
+    Gc::IntentDeleteStats & stats;
+    const std::function<uint64_t()> & mono_us_fn;
+    uint64_t attempt_timeout_ms;
+
+    using PrefixObservation = CasOperation::PrefixDeleteObservation;
+
+    void submit(std::vector<WriteOnceKey> & request, PrefixObservation & observation, const std::function<size_t()> & shorter_prefix)
     {
-        const std::vector<WriteOnceKey> chunk(keys.begin() + begin, keys.begin() + std::min(keys.size(), begin + request_keys));
+        ++stats.requests;
+        SCOPE_EXIT({ stats.attempts += observation.attempts; });
+        stats.keys_confirmed += op.removeWriteOncePrefix(request, Retry::standard(), observation, shorter_prefix, mono_us_fn);
+    }
+
+    void sendNextKeys(const std::vector<WriteOnceKey> & keys, size_t limit)
+    {
+        const size_t remaining = keys.size() - stats.keys_confirmed;
+        const size_t allowed = std::min(limit, remaining);
+        auto chunk_params = chunk_size.take(allowed, allowed, remaining);
+        const auto fail_chunk = [&]
+        {
+            const auto previous_size = chunk_size.next(limit);
+            const size_t retry_limit = chunk_size.onFailed(chunk_params);
+            stats.size_reductions += chunk_size.next(limit) < previous_size;
+            return retry_limit;
+        };
+
+        std::vector<WriteOnceKey> intent_delete_request;
+        PrefixObservation observation;
         try
         {
-            removeChunkReportingKeys(op, chunk, Retry::standard(), [&](size_t deleted_keys)
+            const auto first_key = keys.begin() + static_cast<std::ptrdiff_t>(stats.keys_confirmed);
+            intent_delete_request.assign(first_key, first_key + static_cast<std::ptrdiff_t>(chunk_params.keys));
+            submit(intent_delete_request, observation, [&]
             {
-                if (delivered)
-                    *delivered += deleted_keys;
+                const size_t retry_limit = fail_chunk();
+                chunk_params = chunk_size.take(retry_limit, retry_limit, remaining);
+                return chunk_params.keys;
             });
         }
-        catch (Exception & e)
+        catch (...)
         {
-            /// A refusal carries the store's text only; the round's error must name what it failed to delete.
-            addMessageUnlessQueryStoredCause(e, fmt::format("while deleting {} blob intents starting at '{}'", chunk.size(),
-                chunk.front().str()));
-            throw;
+            if (observation.stop == PrefixObservation::Stop::PolicyExhausted && observation.transient_failure)
+                fail_chunk();
+            else
+                chunk_size.onAbandoned(chunk_params);
+
+            if (observation.stop != PrefixObservation::Stop::Unsupported)
+                throw;
+
+            /// The backend may have rejected only the shortened retry. Each key in that
+            /// prefix gets its own admission. A failed singleton terminates the send.
+            for (const auto & key : intent_delete_request)
+            {
+                std::vector<WriteOnceKey> singleton{key};
+                submit(singleton, observation, {});
+            }
+            return;
+        }
+
+        const auto previous_size = chunk_size.next(limit);
+        chunk_size.onAnswered(chunk_params, std::chrono::microseconds(observation.last_attempt_us), attempt_timeout_ms);
+        stats.size_reductions += chunk_size.next(limit) < previous_size;
+    }
+};
+
+struct RetiredMergeDiagnostics
+{
+    CountWithExample unconfirmed_creates;
+    CountWithExample rejected_tokens;
+    CountWithExample standing_anomalies;
+    CountWithExample undecodable_bodies;
+    CountWithExample undecodable_spares;
+
+    explicit RetiredMergeDiagnostics(const std::vector<RetiredMergeResult> & retired_merge)
+    {
+        for (const RetiredMergeResult & merge : retired_merge)
+        {
+            unconfirmed_creates.merge(merge.unconfirmed_creates);
+            rejected_tokens.merge(merge.rejected_tokens);
+            standing_anomalies.merge(merge.standing_anomalies);
+            undecodable_bodies.merge(merge.undecodable_bodies);
+            undecodable_spares.merge(merge.undecodable_spares);
         }
     }
+
+    void log(const LoggerPtr & logger) const
+    {
+        if (unconfirmed_creates.count)
+            LOG_WARNING(logger,
+                "CAS gc: {} deletion-intent creates were not confirmed this round; those blobs stay candidates and "
+                "are retried in a later round. First: {}", unconfirmed_creates.count, unconfirmed_creates.example);
+        if (rejected_tokens.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} blob observations or rows this round carry a token that names no incarnation; GC never "
+                "deletes such a body. First: `{}`", rejected_tokens.count, rejected_tokens.example);
+        if (standing_anomalies.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} standing rows observed their own token again after their body delete; carried, nothing "
+                "deleted. First: `{}`", standing_anomalies.count, standing_anomalies.example);
+        if (undecodable_bodies.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} blob bodies this round are shorter than the pool's blob envelope; GC recorded no row for "
+                "them, carried their rows and deleted nothing. First: `{}`", undecodable_bodies.count, undecodable_bodies.example);
+        if (undecodable_spares.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} blob bodies of spared rows this round are shorter than the pool's blob envelope; GC dropped "
+                "their rows, kept their intents and deleted nothing. First: `{}`", undecodable_spares.count,
+                undecodable_spares.example);
+    }
+};
+
+void tryAddIntentDeleteKeyToException(Exception & e, const WriteOnceKey & first_unconfirmed_key, const LoggerPtr & logger)
+{
+    /// Keep the original failure even if formatting its context runs out of memory.
+    try
+    {
+        addMessageUnlessQueryStoredCause(e, fmt::format("while deleting blob intents starting at '{}'", first_unconfirmed_key.str()));
+    }
+    catch (...)
+    {
+        tryLogCurrentException(logger);
+    }
+}
+
+}
+
+void Gc::recordFinalIntentDeleteStats(IntentDeleteStats & stats, size_t request_limit, const Stopwatch & elapsed) const
+{
+    /// Even the final request may have disabled batch deletion. If reading the current
+    /// limit fails, preserve the original error and use the last limit we submitted under.
+    try
+    {
+        request_limit = bulkDeleteChunkKeys();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(logger);
+    }
+    stats.keys_per_chunk = intent_chunk_size.next(request_limit);
+    stats.keys_ceiling = intent_chunk_size.ceiling();
+    stats.microseconds = elapsed.elapsedMicroseconds();
+}
+
+Gc::IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)
+{
+    if (keys.empty())
+        return {};
+
+    IntentDeleteResult result;
+    try
+    {
+        Stopwatch elapsed;
+        size_t limit = bulkDeleteChunkKeys();
+        intent_chunk_size.configureForWave(limit, /*workers=*/1, keys.size());
+        SCOPE_EXIT({ recordFinalIntentDeleteStats(result.stats, limit, elapsed); });
+
+        IntentDeleteSender sender{op, intent_chunk_size, result.stats, mono_us_fn, store->poolConfig().cas_request_budget.attempt_timeout_ms};
+        while (result.stats.keys_confirmed < keys.size())
+        {
+            try
+            {
+                sender.sendNextKeys(keys, limit);
+            }
+            catch (Exception & e)
+            {
+                tryAddIntentDeleteKeyToException(e, keys[result.stats.keys_confirmed], logger);
+                throw;
+            }
+            if (result.stats.keys_confirmed < keys.size())
+                limit = bulkDeleteChunkKeys();
+        }
+    }
+    catch (...)
+    {
+        result.error = std::current_exception();
+    }
+    return result;
+}
+
+Gc::IntentDeleteResult Gc::tryDeleteIntents(
+    CasOperation & op, const FoldResult & folded, const Layout & layout, const GcEventRound & event_round)
+{
+    const RetiredMergeDiagnostics diagnostics(folded.retired_merge);
+    IntentDeleteResult result;
+    if (!folded.suppress_destructive)
+    {
+        std::vector<WriteOnceKey> intent_deletes;
+        for (const RetiredMergeResult & merge : folded.retired_merge)
+            intent_deletes.insert(intent_deletes.end(), merge.intent_deletes.begin(), merge.intent_deletes.end());
+        /// The spares' deletes share the batch and are the tail of it from here on.
+        const size_t first_spare_delete = intent_deletes.size();
+        for (const RetiredMergeResult & merge : folded.retired_merge)
+            intent_deletes.insert(intent_deletes.end(), merge.spare_intent_deletes.begin(), merge.spare_intent_deletes.end());
+
+        result = sendIntentDeletes(op, intent_deletes);
+        /// Emit only confirmed positions, including the prefix before a failed request.
+        for (size_t i = 0; i < result.stats.keys_confirmed; ++i)
+            EventEmitter{*store}.emitContained([&](CasEvent & e)
+            {
+                const WriteOnceKey & key = intent_deletes[i];
+                classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
+                    i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
+                event_round.stamp(e);
+                if (const auto parsed = layout.parseBlobIntentKey(key.str()))
+                {
+                    e.blob_hash = blobIdOf(parsed->ref);
+                    if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
+                        e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
+                }
+                else
+                    e.object_key = key.str();
+            });
+        if (result.error)
+            return result;
+    }
+
+    try
+    {
+        diagnostics.log(logger);
+    }
+    catch (...)
+    {
+        /// The round still needs the confirmed delete statistics if logging fails.
+        result.error = std::current_exception();
+    }
+    return result;
 }
 
 void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, const Removal removal)
@@ -1222,6 +1436,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     ConditionalDeleteAttemptStats delete_attempt_stats;
     size_t delete_blob_keys_per_chunk = 0;
     uint64_t delete_blob_wave_microseconds = 0;
+    IntentDeleteStats intent_stats;
     const auto record_redelete_job_metrics = [&]
     {
         pending_deletes_timer->metric(GcKey::blob_delete_jobs_scheduled, delete_jobs_scheduled);
@@ -1235,6 +1450,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         pending_deletes_timer->metric(GcKey::delete_blob_keys_ceiling, conditionalDeleteKeysCeiling());
         pending_deletes_timer->metric(GcKey::delete_blob_throttle_answers, delete_attempt_stats.throttle_answers);
         pending_deletes_timer->metric(GcKey::delete_blob_wave_microseconds, delete_blob_wave_microseconds);
+        pending_deletes_timer->metric(GcKey::delete_intent_requests, intent_stats.requests);
+        pending_deletes_timer->metric(GcKey::delete_intent_attempts, intent_stats.attempts);
+        pending_deletes_timer->metric(GcKey::delete_intent_keys_confirmed, intent_stats.keys_confirmed);
+        pending_deletes_timer->metric(GcKey::delete_intent_keys_per_chunk, intent_stats.keys_per_chunk);
+        pending_deletes_timer->metric(GcKey::delete_intent_keys_ceiling, intent_stats.keys_ceiling);
+        pending_deletes_timer->metric(GcKey::delete_intent_size_reductions, intent_stats.size_reductions);
+        pending_deletes_timer->metric(GcKey::delete_intent_microseconds, intent_stats.microseconds);
     };
     SCOPE_EXIT_SAFE({
         if (pending_deletes_timer)
@@ -1347,83 +1569,11 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         }
     }
 
-    /// After every body delete answered: an intent removal never shares a job with the delete of its body.
     {
-        std::vector<WriteOnceKey> intent_deletes;
-        CountWithExample unconfirmed_creates;
-        CountWithExample rejected_tokens;
-        CountWithExample standing_anomalies;
-        CountWithExample undecodable_bodies;
-        CountWithExample undecodable_spares;
-        for (const RetiredMergeResult & merge : folded.retired_merge)
-            intent_deletes.insert(intent_deletes.end(), merge.intent_deletes.begin(), merge.intent_deletes.end());
-        /// The spares' deletes share the batch and are the tail of it from here on.
-        const size_t first_spare_delete = intent_deletes.size();
-        for (const RetiredMergeResult & merge : folded.retired_merge)
-            intent_deletes.insert(intent_deletes.end(), merge.spare_intent_deletes.begin(), merge.spare_intent_deletes.end());
-        for (const RetiredMergeResult & merge : folded.retired_merge)
-        {
-            unconfirmed_creates.merge(merge.unconfirmed_creates);
-            rejected_tokens.merge(merge.rejected_tokens);
-            standing_anomalies.merge(merge.standing_anomalies);
-            undecodable_bodies.merge(merge.undecodable_bodies);
-            undecodable_spares.merge(merge.undecodable_spares);
-        }
-        if (!suppress_destructive && !intent_deletes.empty())
-        {
-            /// Rows for the chunks that were deleted are written even when a later chunk throws.
-            size_t delivered = 0;
-            const auto emit_delivered_rows = [&]
-            {
-                for (size_t i = 0; i < delivered; ++i)
-                    EventEmitter{*store}.emitContained([&](CasEvent & e)
-                    {
-                        const WriteOnceKey & key = intent_deletes[i];
-                        classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
-                            i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
-                        event_round.stamp(e);
-                        if (const auto parsed = layout.parseBlobIntentKey(key.str()))
-                        {
-                            e.blob_hash = blobIdOf(parsed->ref);
-                            if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
-                                e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
-                        }
-                        else
-                            e.object_key = key.str();
-                    });
-            };
-            try
-            {
-                sendIntentDeletes(op, intent_deletes, &delivered);
-            }
-            catch (...)
-            {
-                emit_delivered_rows();
-                throw;
-            }
-            emit_delivered_rows();
-        }
-        if (unconfirmed_creates.count)
-            LOG_WARNING(logger,
-                "CAS gc: {} deletion-intent creates were not confirmed this round; those blobs stay candidates and "
-                "are retried in a later round. First: {}", unconfirmed_creates.count, unconfirmed_creates.example);
-        if (rejected_tokens.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} blob observations or rows this round carry a token that names no incarnation; GC never "
-                "deletes such a body. First: `{}`", rejected_tokens.count, rejected_tokens.example);
-        if (standing_anomalies.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} standing rows observed their own token again after their body delete; carried, nothing "
-                "deleted. First: `{}`", standing_anomalies.count, standing_anomalies.example);
-        if (undecodable_bodies.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} blob bodies this round are shorter than the pool's blob envelope; GC recorded no row for "
-                "them, carried their rows and deleted nothing. First: `{}`", undecodable_bodies.count, undecodable_bodies.example);
-        if (undecodable_spares.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} blob bodies of spared rows this round are shorter than the pool's blob envelope; GC dropped "
-                "their rows, kept their intents and deleted nothing. First: `{}`", undecodable_spares.count,
-                undecodable_spares.example);
+        /// After every body delete answered: an intent removal never shares a job with the delete of its body.
+        const auto intent_delete_result = tryDeleteIntents(op, folded, layout, event_round);
+        intent_stats = intent_delete_result.stats;
+        intent_delete_result.rethrowIfFailed();
     }
 
     /// Outcome logs: write-once + byte-adopt (observation-bearing HEAD tokens — never the

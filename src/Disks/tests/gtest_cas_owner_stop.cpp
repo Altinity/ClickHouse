@@ -3692,6 +3692,31 @@ TEST(CASOwnerStop, StoredNotImplementedStartsNoSingleKeyDeletes)
     EXPECT_EQ(single, 0) << "no single-key delete after the stored cause";
 }
 
+TEST(CASOwnerStop, StoredNotImplementedDoesNotSplitAnIntentPrefix)
+{
+    Gc::IntentDeleteResult result;
+    onThread(true, [&]
+    {
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_bulk_delete_chunk_keys = 2});
+        Gc gc(store, UInt128(1));
+        CasKillableQuery query(getContext().context);
+        CasRequests requests(std::make_shared<CasClientLikeBackend>(backend), Fence::open(), {}, [](uint64_t) {}, nullptr,
+                             kDefaultRequestWindowMs);
+        auto op = requests.admit();
+        const auto & layout = store->layout();
+        backend->failNextBulkRemoveWith(std::make_exception_ptr(Poco::TimeoutException("delete timed out")));
+        query.kill(storedCause(ErrorCodes::NOT_IMPLEMENTED));
+        result = gc.sendIntentDeletes(op, {layout.writeOnceBlobIntentProbeKey("a"), layout.writeOnceBlobIntentProbeKey("b")});
+    });
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(codeOf(result.error), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(result.stats.requests, 1u);
+    EXPECT_EQ(result.stats.attempts, 1u);
+    EXPECT_EQ(result.stats.keys_confirmed, 0u);
+    EXPECT_EQ(result.stats.size_reductions, 0u);
+}
+
 /// A local miss is the store's answer under a stopped background owner too, as an S3 `NoSuchKey` is: a background
 /// verdict is a fresh exception, so it never arrives as a miss.
 TEST(CASOwnerStop, LocalMissUnderAStoppedBackgroundOwnerIsAbsence)

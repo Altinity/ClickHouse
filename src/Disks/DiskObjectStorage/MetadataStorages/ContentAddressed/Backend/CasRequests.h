@@ -413,6 +413,27 @@ public:
     /// success. Throws when the policy is exhausted. More keys than the cap is a caller bug: the
     /// consumer chunks, so that every chunk that succeeded is recorded before a later one can fail.
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, const Retry & policy);
+
+    /// The last prefix submitted can be shorter than the original request, even on failure. A throw
+    /// never confirms a position. Only policy exhaustion with a transient failure of the current
+    /// prefix is evidence about its size. An owner or admission refusal takes precedence.
+    struct PrefixDeleteObservation
+    {
+        enum class Stop : uint8_t { None, PolicyExhausted, FenceLost, NoBudgetLease, Cancelled, Refused, Unsupported, LocalFailure };
+
+        Stop stop = Stop::None;
+        size_t submitted_keys = 0;
+        uint64_t attempts = 0;
+        uint64_t last_attempt_us = 0;
+        bool transient_failure = false;
+    };
+
+    /// Retry within one policy window. Only an admitted ordinary retry of a multi-key request
+    /// asks for a shorter prefix. Erase the suffix from the caller's scratch vector and return
+    /// the number of acknowledged positions. Neither callback escapes this synchronous call.
+    size_t removeWriteOncePrefix(
+        std::vector<WriteOnceKey> & keys, const Retry & policy, PrefixDeleteObservation & observation,
+        const std::function<size_t()> & shorter_prefix, const std::function<uint64_t()> & mono_us_fn);
     /// `answered`, when given, gets one entry per key of `removals`: the outcome a reply gave that key, or nullopt. It is
     /// filled on a throw too, so a caller that sent one attempt keeps what the reply settled.
     std::vector<Removal> removeManyByConditional(
@@ -518,12 +539,21 @@ private:
         bool observed_stop = false;
     };
 
+    /// An ordinary transport failure can justify shortening a retry. The fuse and a credential
+    /// refresh keep the same request. The caller clears the flag when it settles that request.
+    struct ReadRetryFeedback
+    {
+        bool transient_failure = false;
+        bool cancelled = false;
+        bool refused = false;
+    };
+
     /// One read-class request under the policy: admission, attempt, classification, jittered reissue,
     /// all within the window it binds at its start. Returns whatever `once` returns, or throws -- the
     /// read surface reports failure by exception.
     template <typename Fn>
     auto readLoop(std::string_view verb, const String & subject, const Retry & policy,
-                  Fn && once, OnMemoryLimit on_memory_limit = OnMemoryLimit::Reissue);
+                  Fn && once, OnMemoryLimit on_memory_limit = OnMemoryLimit::Reissue, ReadRetryFeedback * feedback = nullptr);
 
     std::optional<Object> readUnder(const String & key, const Retry & policy,
                                     OnMemoryLimit on_memory_limit = OnMemoryLimit::Reissue);
@@ -657,7 +687,7 @@ private:
 
 template <typename Fn>
 auto CasOperation::readLoop(std::string_view verb, const String & subject, const Retry & policy,
-                            Fn && once, OnMemoryLimit on_memory_limit)
+                            Fn && once, OnMemoryLimit on_memory_limit, ReadRetryFeedback * feedback)
 {
     const Retry::Bound bound = owner.bindPolicy(policy);
     const GaveUp::Source source = bound.source == Retry::Bound::Source::Lease ? GaveUp::Source::Lease : GaveUp::Source::Policy;
@@ -675,7 +705,13 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
     {
         /// Not before the first attempt: a healthy read is never refused, as on a plain S3 disk.
         if (attempt_no > 1)
+        {
+            if (feedback)
+                feedback->cancelled = true;
             throwIfBackgroundStopped();
+            if (feedback)
+                feedback->cancelled = false;
+        }
         if (const std::optional<ReadStop> refused = refusedReadAttempt(bound))
         {
             switch (*refused)
@@ -701,9 +737,15 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             /// Checked even inside `owed`, before classifying: a stopped owner's failure is not reissued. A background
             /// owner reports its verdict; a stopped query keeps the failure, as on a plain S3 disk.
             if (auto stop = backgroundStopRequested())
+            {
+                if (feedback)
+                    feedback->cancelled = true;
                 std::rethrow_exception(stop);
+            }
             if (queryStopRequested())
             {
+                if (feedback)
+                    feedback->cancelled = true;
                 if (!refresh_attempted && !policy.single_attempt && isRefreshableCredentialError(e)
                     && !isQueryStoredCause(std::current_exception()))
                     detail::throwVetoedCredentialRetry(verb, subject, e);
@@ -715,10 +757,20 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
                 throw;
             bool refreshed = false;
             if (refreshAndClassifyReadFault(e, refresh_attempted, refreshed))
+            {
+                if (feedback)
+                    feedback->refused = true;
                 throw;
+            }
             const bool fuse = isFirstAttemptFuseTimeout(e, attempt_no);
+            if (feedback && !fuse && !refreshed)
+                feedback->transient_failure = true;
             if (policy.single_attempt)
+            {
+                if (feedback)
+                    last_read_stop = ReadStop::PolicyExhausted;
                 throw;
+            }
             last_failure = std::current_exception();
 
             const auto admit_reissue = [&](uint64_t pause_ms)
@@ -751,6 +803,8 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             admit_reissue(pause_ms);
             if (!sleepUnlessQueryStops(pause_ms, [this](uint64_t ms) { sleep(ms); }))
             {
+                if (feedback)
+                    feedback->cancelled = true;
                 if (refreshed)
                     detail::throwVetoedCredentialRetry(verb, subject, e);
                 throw;
