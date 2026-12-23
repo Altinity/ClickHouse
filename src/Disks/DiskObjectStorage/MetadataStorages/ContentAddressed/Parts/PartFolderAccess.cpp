@@ -819,27 +819,6 @@ void CachedPartFolderAccess::dropRefIfPresent(const PartRefKey & key)
     eraseView(key);
 }
 
-void CachedPartFolderAccess::dropRefBestEffort(const PartRefKey & key) noexcept
-{
-    try
-    {
-        store->dropRef(key.ns, key.ref);
-    }
-    catch (...)
-    {
-        /// Best-effort destructor/rollback cleanup: debris is GC-reclaimed, but swallowing the
-        /// exception without a diagnostic could leave a live phantom ref after a backend outage.
-        LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-        ProfileEvents::increment(ProfileEvents::CASRefRollbackBestEffortDropFailed);
-        tryLogCurrentException(getLogger("CachedPartFolderAccess"),
-            fmt::format("CA best-effort rollback dropRef failed (ns={} ref={}); the ref may remain live",
-                        key.ns.string(), key.ref));
-    }
-    /// In destructor/rollback context the ref's durable state is unknown, so invalidate the view even
-    /// after a swallowed cleanup exception.
-    eraseView(key);
-}
-
 bool CachedPartFolderAccess::dropRefIfMatches(const PartRefKey & key, const Cas::ManifestRef & expected) noexcept
 {
     try
@@ -848,7 +827,7 @@ bool CachedPartFolderAccess::dropRefIfMatches(const PartRefKey & key, const Cas:
     }
     catch (...)
     {
-        /// Best-effort rollback cleanup, like dropRefBestEffort: debris is GC-reclaimed, but swallowing
+        /// Best-effort rollback cleanup: debris is GC-reclaimed, but swallowing
         /// without a diagnostic could leave a live phantom ref after a backend outage. A rollback often
         /// runs because of a memory limit, and the diagnostic below allocates.
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);

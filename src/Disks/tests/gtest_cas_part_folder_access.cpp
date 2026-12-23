@@ -7,6 +7,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/CurrentMemoryTracker.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ThreadStatus.h>
 #include <Common/tests/gtest_global_context.h>
@@ -337,7 +338,7 @@ TEST(CASPartFolderAccess, WritePrimitivesRoundTrip)
     access.dropRefIfPresent(key);
     EXPECT_FALSE(access.existsRef(key, Cas::Freshness::ForceFresh));
     access.dropRefIfPresent(key);                              /// second drop: no-op, no throw
-    access.dropRefBestEffort(key);                             /// noexcept even when absent
+    EXPECT_FALSE(access.dropRefIfMatches(key, id.ref)) << "nothing to remove when absent";
 
     /// dropNamespace clears the whole namespace.
     publishPart(store, ns, "part_2", {inlineEntry("checksums.txt", "cs")});
@@ -2487,7 +2488,10 @@ TEST(CASPartFolderAccess, BestEffortRollbackDropCountsAndSurvivesABackendOutage)
     const Cas::RootNamespace ns_a{"srv/ta"};
     const Cas::RootNamespace ns_b{"srv/tb"};
     publishPart(store, ns_a, "part_a", {inlineEntry("checksums.txt", "cs")});
-    publishPart(store, ns_b, "part_b", {inlineEntry("checksums.txt", "cs")});
+    const Cas::ManifestId id_b = publishPart(store, ns_b, "part_b", {inlineEntry("checksums.txt", "cs")});
+    const Cas::PartRefKey key_b{ns_b, "part_b"};
+    ASSERT_NE(access.getView(key_b, Cas::Freshness::CachedForLoad), nullptr);
+    ASSERT_TRUE(access.explain(key_b).retained);
 
     backend->armed = true;
     /// Sanity: with the backend armed, a real dropRef propagates (so the fault reaches the catch).
@@ -2496,13 +2500,77 @@ TEST(CASPartFolderAccess, BestEffortRollbackDropCountsAndSurvivesABackendOutage)
     using ProfileEvents::global_counters;
     const auto before = global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed];
     /// The compensating-rollback path must NOT throw (noexcept) and MUST record the swallowed failure.
-    access.dropRefBestEffort(Cas::PartRefKey{ns_b, "part_b"});
+    EXPECT_FALSE(access.dropRefIfMatches(key_b, id_b.ref));
     const auto after = global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed];
     EXPECT_EQ(after, before + 1);
     EXPECT_GT(clock->pauseCount(), 0u)
         << "the give-up must be the call's own retry window, reached through the injected sleep";
+    EXPECT_FALSE(access.explain(key_b).retained) << "the durable state is unknown after the failure, so the view must go";
 
     backend->armed = false;   /// let store teardown release its lease cleanly
+}
+
+namespace
+{
+
+/// Outlives the allocation of the positive control, so the compiler cannot elide it.
+[[maybe_unused]] String rollback_drop_allocation_sink;
+
+}
+
+/// A rollback often runs because of a memory limit, so its own allocations can fail too. The drop must neither
+/// throw nor terminate, and the diagnostic must still be counted.
+TEST(CASPartFolderAccess, RollbackDropUnderAMemoryLimitCountsTheFailureAndKeepsTheRef)
+{
+#if defined(SANITIZER)
+    GTEST_SKIP() << "a sanitizer build does not charge operator new to the memory tracker";
+#else
+    auto store = openPoolForTest(std::make_shared<CountingBackend>());
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    /// Too long for the inline storage of a string: `dropRefExact` copies the name before it reaches the ledger,
+    /// so the first allocation fails there and the durable ref is untouched.
+    const Cas::PartRefKey key{Cas::RootNamespace{"srv/t1"}, "part_" + String(64, '1')};
+    const Cas::ManifestId id = publishPart(store, key.ns, key.ref, {inlineEntry("checksums.txt", "cs")});
+    ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);
+    ASSERT_TRUE(access.explain(key).retained);
+
+    using ProfileEvents::global_counters;
+    const auto before = global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed];
+    int control_code = 0;
+    bool removed = true;
+    {
+        const UInt64 saved_threshold = CurrentMemoryTracker::getMinAllocationSizeBytesToThrow();
+        /// By default `operator new` never enforces the limit.
+        CurrentMemoryTracker::setMinAllocationSizeBytesToThrow(1);
+        SCOPE_EXIT({ CurrentMemoryTracker::setMinAllocationSizeBytesToThrow(saved_threshold); });
+        std::thread limited([&]
+        {
+            MemoryTracker limit_tracker(&total_memory_tracker, VariableContext::Process, /*log_peak_memory_usage_in_destructor_=*/false);
+            ThreadStatus thread_status;
+            thread_status.memory_tracker.setParent(&limit_tracker);
+            thread_status.untracked_memory_limit = 0;
+            limit_tracker.setHardLimit(1);
+            try
+            {
+                rollback_drop_allocation_sink = key.ref;
+            }
+            catch (const Exception & e)
+            {
+                control_code = e.code();
+            }
+            removed = access.dropRefIfMatches(key, id.ref);
+            limit_tracker.setHardLimit(0);
+        });
+        limited.join();
+    }
+
+    ASSERT_EQ(control_code, ErrorCodes::MEMORY_LIMIT_EXCEEDED) << "premise: the limit is enforced at that size";
+    EXPECT_FALSE(removed);
+    EXPECT_EQ(global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed], before + 1);
+    EXPECT_FALSE(access.explain(key).retained);
+    EXPECT_TRUE(access.existsRef(key, Cas::Freshness::ForceFresh));
+    EXPECT_TRUE(access.dropRefIfMatches(key, id.ref)) << "positive control: without the limit the same drop succeeds";
+#endif
 }
 
 /// Part B review, MAJOR 3a: a promote whose ref-log append did not resolve MUST NOT be reported as

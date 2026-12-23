@@ -278,9 +278,8 @@ public:
     /// ==== committed part-ref writes ====
     /// Each primitive performs the protocol operation and owns the cache side effect:
     /// erase the affected view on success; on exception cache state is untouched — except
-    /// dropRefBestEffort, which erases even on a swallowed failure: in its destructor/rollback
-    /// context the ref's durable state is unknown, so dropping the view is the conservative
-    /// direction). Committed-ref mutations anywhere else in wiring are style-check failures.
+    /// `dropRefExact` and `dropRefIfMatches`, which erase on every exit: after a failed append the
+    /// ref's durable state is unknown. Committed-ref mutations anywhere else in wiring are style-check failures.
 
     /// Completes a staged transaction with the atomic owner move and invalidates the affected view.
     /// `policy` says how a committed ref under the same name is treated (see `PublishPolicy`). The returned
@@ -370,14 +369,11 @@ public:
     /// Idempotent removal: absent ref is success; a drop racing between resolve and the shard
     /// re-read (FILE_DOESNT_EXIST) is success too — the removal unit is replay-safe.
     void dropRefIfPresent(const PartRefKey & key);
-    /// Best-effort destructor/rollback cleanup: never throws, logs failure, and relies on GC to reclaim
-    /// lingering debris. The view is invalidated even when the durable ref state becomes unknown.
-    void dropRefBestEffort(const PartRefKey & key) noexcept;
     /// Conditional rollback drop: `dropRefExact` for a best-effort context. Removes `key`'s committed ref
     /// ONLY if it still names `expected` (typically the `manifest_ref` of a `CommitOutcome` this caller
     /// itself just produced); a ref repointed by someone else since then -- or already absent -- is left
-    /// untouched, the stale rollback must never clobber a newer commit. `noexcept` like `dropRefBestEffort`:
-    /// a failure is logged and counted, not propagated. Returns whether it actually removed the ref.
+    /// untouched, the stale rollback must never clobber a newer commit. Never throws:
+    /// a failure is logged and counted, and GC reclaims the debris. Returns whether it actually removed the ref.
     bool dropRefIfMatches(const PartRefKey & key, const ManifestRef & expected) noexcept;
     /// Foreground exact removal: removes `key` only while it still names `expected` and reports what it
     /// found (`Removed`, `Gone`, `Mismatch`) instead of folding every outcome into a bool. Backend failures
