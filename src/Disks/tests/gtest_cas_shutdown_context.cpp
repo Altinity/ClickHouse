@@ -152,6 +152,8 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
             context->resetSharedContext();
             emitTestEvent(*storage);
             const auto after_second = queue->getLastLogIndex();
+            /// `_Exit` runs no destructors, and the storage owns its directory.
+            storage.reset();
             /// Each emit must reach the log's queue, on both sides of the reset.
             std::_Exit(after_first == before_reset + 1 && after_second == after_first + 1 ? 0 : 1);
         },
