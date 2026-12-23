@@ -216,11 +216,15 @@ scheduled one would count as the first of the two observations, without the inte
 rounds: a fold writes `cleanup_evidence` into its seal, and a **later** round erases the row.
 
 - A row goes only when the *adopted* seal has the evidence for the same `incarnation`, without a hold.
-- The leader reads `gc/state` again before every erase, so a deposed leader stops between two erases. An erase already
-  sent stays safe: the adopted seal and the catalog token authorize it.
-- When the catalog changed under an erase, the drain waits first (up to 5 s), then reads the catalog, then tries again. A
-  write that lands during the pause cannot refuse the next erase. After 100 erases of one row it gives up with
-  `NETWORK_ERROR`.
+- When the leader finds an eligible row, it joins the same local queue for `cas/ref_catalog` as DDL writers. At its turn
+  it reads the catalog again, checks its lease in `gc/state`, and removes all eligible rows from that version in one
+  conditional write. After the write succeeds, it reads the catalog once to check the whole batch and select any further work.
+- If the lease check fails, the leader stops issuing catalog writes. A batch already sent can still commit against the
+  catalog version it read. The leader checks its lease again before reporting the drain complete.
+- On a retryable conflict the leader releases its place in the queue before any backoff, then rejoins and selects the
+  batch again from the fresh catalog. If the batch still needs a retry after 100 attempts, the round fails with
+  `NETWORK_ERROR`. The same error ends the drain if it still finds work after 100 consecutive batch passes without
+  retiring a namespace life.
 - It also cancels a `Creating` row whose [creator cannot finish](/antalya/cas/architecture/namespaces#creation).
 - Before the first fold of a pool there is no seal, and the phase does nothing.
 
@@ -798,7 +802,7 @@ A **folding** round without conflicts:
 | `LIST cas/ns/stream/` | 1 full enumeration |
 | `LIST gc/server-roots/` | 1, plus 1 `GET` per mount and 1 `PUT` per fence |
 | `GET` of the adopted seal | 6: 1 in `ReconcileNamespaceCatalog`, 2 in `PlanFold`, 1 in `LoadParentRuns`, 2 in `LoadFoldState`. The planning of the orphan sweep adds 1 |
-| `cas/ref_catalog` | 1 `GET` in `ReconcileNamespaceCatalog`, plus 1 `GET` and 1 `CAS` per erased row; 1 `GET` in `PlanFold`. The sweep planning, the janitor and `DeleteFoldedRefObjects` read it too |
+| `cas/ref_catalog` | With an adopted seal, `ReconcileNamespaceCatalog` uses 1 initial `GET`. Each batch of completed removals adds 1 fresh `GET` in the queue, 1 `CAS` and 1 verification `GET` (3 `GET`s and 1 `CAS` in total for a single batch). `PlanFold` reads the catalog once. The sweep planning, the janitor and `DeleteFoldedRefObjects` read it too |
 | `GET` of ref logs | 1 per new record and 1 absent probe per namespace, plus 1 `_ckpt` per namespace |
 | `GET` for the check of a checkpoint snapshot | 2 or 3 per namespace that has one, in `DeleteFoldedRefObjects`: the snapshot, its log and, when that log names one, the seal of the previous epoch |
 | `GET` of manifests | 1 per folded owner edge. No cache within a round |
