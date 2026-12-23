@@ -70,8 +70,6 @@ const char * admitName(Fence::Admit verdict)
     return "unknown";
 }
 
-constexpr DB::UInt128 kUuid{7};
-
 }
 
 /// The boundary is STRICT on both terms: a request that would only just finish as the lease runs out
@@ -80,7 +78,7 @@ TEST(CASMountRuntime, AdmitRefusesAtTheExactBudgetBoundary)
 {
     RuntimeFixture f(/*lease_safety_margin_ms=*/20);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'100);   /// 100 ms of lease left
+    f->armMountFence(/*deadline_boot_ms=*/1'100);   /// 100 ms of lease left
     const uint64_t generation = f->fenceGeneration();
 
     EXPECT_STREQ(admitName(f->admit(generation, 80)), "NoBudget") << "needed + margin == remaining must refuse";
@@ -93,7 +91,7 @@ TEST(CASMountRuntime, AdmitDoesNotWrapOnAnAbsurdNeed)
 {
     RuntimeFixture f(/*lease_safety_margin_ms=*/20);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'100);
+    f->armMountFence(/*deadline_boot_ms=*/1'100);
 
     EXPECT_STREQ(admitName(f->admit(f->fenceGeneration(), std::numeric_limits<uint64_t>::max())), "NoBudget");
 }
@@ -102,7 +100,7 @@ TEST(CASMountRuntime, AdmitRefusesAnExpiredLease)
 {
     RuntimeFixture f(/*lease_safety_margin_ms=*/0);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'100);
+    f->armMountFence(/*deadline_boot_ms=*/1'100);
     const uint64_t generation = f->fenceGeneration();
 
     f.boot_ms = 1'099;
@@ -122,9 +120,9 @@ TEST(CASMountRuntime, AdmitRefusesAGenerationTheFenceMovedPast)
 {
     RuntimeFixture f(/*lease_safety_margin_ms=*/0);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/100'000);
+    f->armMountFence(/*deadline_boot_ms=*/100'000);
     const uint64_t stale = f->fenceGeneration();
-    f->armMountFence(kUuid, 2, /*deadline_boot_ms=*/100'000);
+    f->armMountFence(/*deadline_boot_ms=*/100'000);
 
     EXPECT_STREQ(admitName(f->admit(stale, 0)), "LostOrRearmed");
     EXPECT_STREQ(admitName(f->admit(f->fenceGeneration(), 0)), "Ok");
@@ -136,7 +134,7 @@ TEST(CASMountRuntime, AdmitRefusesALostFenceWhateverTheBudget)
 {
     RuntimeFixture f(/*lease_safety_margin_ms=*/0);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/100'000);
+    f->armMountFence(/*deadline_boot_ms=*/100'000);
     f->tripMountLost();
 
     EXPECT_STREQ(admitName(f->admit(f->fenceGeneration(), 0)), "LostOrRearmed");
@@ -159,7 +157,7 @@ TEST(CASMountRuntime, RefAppendFenceOkIsAdmitAtTwoEnvelopes)
     /// timeout (10 ms); refAppendFenceOk asks for TWO of them (a write and its settlement read).
     RuntimeFixture f(/*lease_safety_margin_ms=*/20, /*attempt_timeout_ms=*/10);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'041);   /// 41 ms left: one more than 2*10 + 20
+    f->armMountFence(/*deadline_boot_ms=*/1'041);   /// 41 ms left: one more than 2*10 + 20
     EXPECT_TRUE(f->refAppendFenceOk());
     EXPECT_STREQ(admitName(f->admit(f->fenceGeneration(), 20)), "Ok");
 
@@ -174,7 +172,7 @@ TEST(CASMountRuntime, RefAppendFenceOkIsAdmitAtTwoEnvelopesWithANonzeroCap)
 {
     RuntimeFixture f(/*lease_safety_margin_ms=*/20, /*attempt_timeout_ms=*/100, /*connect_timeout_cap_ms=*/50);
     f.boot_ms = 1'000;
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'421);   /// 421 ms left: one more than 2*200 + 20
+    f->armMountFence(/*deadline_boot_ms=*/1'421);   /// 421 ms left: one more than 2*200 + 20
     EXPECT_TRUE(f->refAppendFenceOk());
     EXPECT_STREQ(admitName(f->admit(f->fenceGeneration(), 400)), "Ok");
 
@@ -190,7 +188,7 @@ TEST(CASMountRuntime, WritePausesCountsOnePauseUnderEachLeaseDeadline)
     const auto pauses = [] { return ProfileEvents::global_counters[ProfileEvents::CASMountWritePauses]; };
     const uint64_t before = pauses();
 
-    f->armMountFence(kUuid, 1, /*deadline_boot_ms=*/1'041);
+    f->armMountFence(/*deadline_boot_ms=*/1'041);
     f->countWritePause();
     EXPECT_EQ(pauses() - before, 0u) << "a lease with room left is not a pause";
 

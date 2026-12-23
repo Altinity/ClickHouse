@@ -264,10 +264,8 @@ void CasMountRuntime::setMountDeadline(uint64_t deadline_boot_ms)
     mount_fence.deadline_boot_ms.store(deadline_boot_ms, std::memory_order_release);
 }
 
-void CasMountRuntime::armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t deadline_boot_ms)
+void CasMountRuntime::armMountFence(uint64_t deadline_boot_ms)
 {
-    mount_fence.server_uuid = server_uuid;
-    mount_fence.writer_epoch = writer_epoch;
     mount_fence.deadline_boot_ms.store(deadline_boot_ms, std::memory_order_release);
     writes_paused_warned.store(false, std::memory_order_relaxed);
     /// A fresh lease incarnation is a fresh generation too: a durable-effect caller admitted under the

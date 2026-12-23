@@ -2539,7 +2539,7 @@ void verifyForeignConflictSinkIsNonInterfering(ForeignConflictSinkBehavior behav
     runtime_ptr = &runtime;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
 
     DB::Cas::tests::OperationForTest successor_op(*backend);
     auto ours = (*successor_op).read(key, Retry::standard());
@@ -3782,7 +3782,7 @@ TEST(CASPoolRemount, DirectRenewCannotRaceWorkerStartOrRenewerReplacement)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
 
     DB::Cas::tests::ManualBarrier barrier;
     backend->barrier = &barrier;
@@ -3823,7 +3823,7 @@ TEST(CASPoolRemount, DueWorkerAdmissionIsReservedBeforeParkRequest)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
     admitted.waitUntilArrived();
     runtime.tripMountLost();
@@ -3858,7 +3858,7 @@ TEST(CASPoolRemount, DueWorkerAdmissionIsReservedBeforeStop)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
     admitted.waitUntilArrived();
     auto stop = std::async(std::launch::async, [&] { runtime.stopBackgroundWorkers(); });
@@ -3886,7 +3886,7 @@ TEST(CASPoolRemount, DirectRenewIsRefusedForBackgroundConfiguredRuntimeAfterStop
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     runtime.startBackgroundWorkers(std::chrono::hours(1));
     runtime.stopBackgroundWorkers();
     EXPECT_RUNTIME_STATE_REJECTION(runtime.renewWatermarkOnce());
@@ -3920,7 +3920,7 @@ TEST(CASPoolRemount, RemountWaitsForRenewalParkedBeforeReplacement)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     backend->barrier = &renewal_barrier;
     backend->fault = RuntimeRenewBackend::Fault::BlockThenDelegate;
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
@@ -3963,7 +3963,7 @@ TEST(CASPoolRemount, TeardownJoinsBothWorkersBeforeRelease)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     runtime.startBackgroundWorkers(std::chrono::hours(1));
     runtime.stopBackgroundWorkers();
     EXPECT_EQ(worker_exits.load(), 2u);
@@ -4003,7 +4003,7 @@ TEST(CASMountRuntime, BadAllocInsideTheRenewalStaysTerminal)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     const uint64_t leases_lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     backend->fault = RuntimeRenewBackend::Fault::ThrowBadAlloc;
@@ -4133,7 +4133,7 @@ TEST(CASMountRuntime, GlobalMemoryLimitDoesNotEndTheLeaseThread)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     const uint64_t leases_lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
 
     /// Armed only now: `startRenewer` renews on this thread, and these must run on the lease thread.
@@ -4218,7 +4218,7 @@ TEST(CASPoolRemount, NaturalTerminalTransitionMakesBothPersistentWorkersSelfExit
         runtime_ptr = &runtime;
         runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
         const uint64_t anchor = runtime.startRenewer();
-        runtime.armMountFence(uuid, 1, anchor + 1000);
+        runtime.armMountFence(anchor + 1000);
         runtime.startBackgroundWorkers(std::chrono::hours(1));
         runtime.tripMountLost();
         runtime.scheduleRemount();
@@ -4327,7 +4327,7 @@ TEST(CASPoolRemount, ParkedRenewalCannotMissNaturalTerminalPublication)
         runtime_ptr = &runtime;
         runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
         const uint64_t anchor = runtime.startRenewer();
-        runtime.armMountFence(uuid, 1, anchor + 1000);
+        runtime.armMountFence(anchor + 1000);
         runtime.startBackgroundWorkers(std::chrono::hours(1));
         renewal_before_driver_lock.wait();
         runtime.tripMountLost();
@@ -4380,7 +4380,7 @@ TEST(CASPoolRemount, VanishedReasonPreparationFailureLeavesTerminalTransitionRet
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     runtime.startBackgroundWorkers(std::chrono::hours(1));
     runtime.tripMountLost();
 
@@ -4432,7 +4432,7 @@ TEST(CASPoolRemount, WorkerConstructionRollbackFailsOpenClosed)
         CasMountRuntime & runtime = *runtime_holder;
         runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
         const uint64_t anchor = runtime.startRenewer();
-        runtime.armMountFence(uuid, 1, anchor + 1000);
+        runtime.armMountFence(anchor + 1000);
         EXPECT_THROW(runtime.startBackgroundWorkers(std::chrono::milliseconds(10)), DB::Exception);
         EXPECT_FALSE(runtime.mayMutate());
         EXPECT_FALSE(runtime.workersRunningForTest());
@@ -4473,7 +4473,7 @@ TEST(CASPoolRemount, ExternalLossDuringRenewalUsesOneRecoveryGeneration)
             const uint64_t fresh_anchor = runtime_ptr->startRenewer();
             runtime_ptr->setProcessEpoch(2, std::memory_order_release);
             runtime_ptr->setLiveWriterEpoch(2, /*last_unclean_epoch=*/0);
-            runtime_ptr->armMountFence(uuid, 2, fresh_anchor + 1000);
+            runtime_ptr->armMountFence(fresh_anchor + 1000);
             runtime_ptr->noteRemounted();
             remount_barrier.arriveAndWait();
             return true;
@@ -4482,7 +4482,7 @@ TEST(CASPoolRemount, ExternalLossDuringRenewalUsesOneRecoveryGeneration)
     runtime_ptr = &runtime;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     backend->barrier = &renewal_barrier;
     backend->fault = RuntimeRenewBackend::Fault::BlockThenDelegate;
     const auto lost_before = ProfileEvents::global_counters[ProfileEvents::CASMountLeasesLost];
@@ -4537,7 +4537,7 @@ TEST(CASPoolRemount, TerminalDepositionDoesNotTouchRenewerAfterReplacement)
     runtime_ptr = &runtime;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     /// A definitive answer ends the worker's renewal; a transient fault would only be retried.
     fenceOutMount(*backend, layout.mountKey("test"));
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
@@ -4575,7 +4575,7 @@ TEST(CASPoolRemount, ConcurrentRemountRequestIsProcessedAfterActiveGeneration)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     runtime.startBackgroundWorkers(std::chrono::hours(1));
     runtime.tripMountLost();
     runtime.scheduleRemount();
@@ -4621,7 +4621,7 @@ TEST(CASPoolRemount, ImmediatePostRemountRenewalFailureIsNotDropped)
                     return false;
                 runtime_ptr->installRenewer(uuid, 2, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
                 const uint64_t fresh_anchor = runtime_ptr->startRenewer();
-                runtime_ptr->armMountFence(uuid, 2, fresh_anchor + 10'000);
+                runtime_ptr->armMountFence(fresh_anchor + 10'000);
                 runtime_ptr->noteRemounted();
                 boot_ms = 2'000;
                 /// A definitive answer ends the worker's renewal; a transient fault would only be retried.
@@ -4636,7 +4636,7 @@ TEST(CASPoolRemount, ImmediatePostRemountRenewalFailureIsNotDropped)
     runtime_ptr = &runtime;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 10'000);
+    runtime.armMountFence(anchor + 10'000);
     runtime.startBackgroundWorkers(std::chrono::milliseconds(1000));
     runtime.tripMountLost();
     runtime.scheduleRemount();
@@ -4677,7 +4677,7 @@ public:
         CasMountRuntime & opened = runtime();
         opened.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [this] { return wall_ms; });
         anchor = opened.startRenewer();
-        opened.armMountFence(uuid, 1, anchor + ttl_ms);
+        opened.armMountFence(anchor + ttl_ms);
         return opened;
     }
 
@@ -4735,7 +4735,7 @@ TEST(CASMountRuntime, AnOldEpochRenewalDoesNotMoveTheNewEpochDeadline)
             EXPECT_EQ(fresh.kind, MountClaimResult::Claimed);
             renewal.runtime().installRenewer(renewal.uuid, 2, /*last_unclean_epoch=*/0, [&] { return renewal.wall_ms; });
             const uint64_t fresh_anchor = renewal.runtime().startRenewer();
-            renewal.runtime().armMountFence(renewal.uuid, 2, fresh_anchor + 5 * renewal.ttl_ms);
+            renewal.runtime().armMountFence(fresh_anchor + 5 * renewal.ttl_ms);
             renewal.runtime().noteRemounted();
             remounted.arriveAndWait();
             return true;
@@ -5315,7 +5315,7 @@ TEST(CASPoolShutdown, PreSendCancellationAllowsFarewellButAmbiguityDoesNot)
         CasMountRuntime & runtime = *runtime_holder;
         runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
         const uint64_t anchor = runtime.startRenewer();
-        runtime.armMountFence(uuid, 1, anchor + 1000);
+        runtime.armMountFence(anchor + 1000);
         if (ambiguous)
         {
             backend->barrier = &barrier;
@@ -5362,7 +5362,7 @@ TEST(CASPool, DirectAndStartupTerminalFailuresRethrowTypedExceptions)
         CasMountRuntime & runtime = *runtime_holder;
         runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
         const uint64_t anchor = runtime.startRenewer();
-        runtime.armMountFence(uuid, 1, anchor + 1000);
+        runtime.armMountFence(anchor + 1000);
         if (refusal == Refusal::PreAttemptDeadline)
             /// Past the point where the lease has more room left than the safety margin (deadline
             /// `anchor + 1000` == 1100, margin 20), so admission refuses before anything is sent.
@@ -5472,7 +5472,7 @@ TEST(CASPool, DeterministicWorkerFailureFencesWithoutWaitingForCadence)
     CasMountRuntime & runtime = *runtime_holder;
     runtime.installRenewer(uuid, 1, /*last_unclean_epoch=*/0, [&] { return wall_ms; });
     const uint64_t anchor = runtime.startRenewer();
-    runtime.armMountFence(uuid, 1, anchor + 1000);
+    runtime.armMountFence(anchor + 1000);
     /// A definitive answer ends the worker's renewal; a transient fault would only be retried.
     fenceOutMount(*backend, layout.mountKey("test"));
     runtime.startBackgroundWorkers(std::chrono::milliseconds(0));
