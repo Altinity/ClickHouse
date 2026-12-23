@@ -684,10 +684,34 @@ Chunk MergingRepeatedAggregationBucketsTransform::mergeBucketChunks(
     return result;
 }
 
+Chunk MergingRepeatedAggregationBucketsTransform::restoreSpilledBucket(Int32 bucket)
+{
+    auto spilled = spilled_buckets.find(bucket);
+    auto reader = spilled->second->getReadStream();
+    Block block = reader->read();
+    Chunk chunk(block.getColumns(), block.rows());
+    /// Temporary files store columns only. Downstream totals handling needs the bucket metadata.
+    auto info = std::make_shared<AggregatedChunkInfo>();
+    info->bucket_num = bucket;
+    info->is_overflows = false;
+    chunk.getChunkInfos().add(std::move(info));
+    spilled_buckets.erase(spilled);
+    return chunk;
+}
+
 Chunk MergingRepeatedAggregationBucketsTransform::finalizeBucket(Chunk chunk, Int32 bucket, bool is_overflows)
 {
     if (!final)
+    {
+        if (!chunk.getChunkInfos().get<AggregatedChunkInfo>())
+        {
+            auto info = std::make_shared<AggregatedChunkInfo>();
+            info->bucket_num = bucket;
+            info->is_overflows = is_overflows;
+            chunk.getChunkInfos().add(std::move(info));
+        }
         return chunk;
+    }
 
     Aggregator::AggregatedChunks chunks_list;
     /// `detachColumns` clears the row count, so read it first.
@@ -760,13 +784,10 @@ void MergingRepeatedAggregationBucketsTransform::absorb(Chunk chunk)
     }
 
     Chunk incoming = std::move(chunk);
-    if (auto spilled = spilled_buckets.find(bucket); spilled != spilled_buckets.end())
+    if (spilled_buckets.contains(bucket))
     {
-        auto reader = spilled->second->getReadStream();
-        Block block = reader->read();
-        Chunk restored(block.getColumns(), block.rows());
+        Chunk restored = restoreSpilledBucket(bucket);
         incoming = mergeBucketChunks(std::move(restored), std::move(incoming), bucket, false, false);
-        spilled_buckets.erase(spilled);
     }
 
     auto & held = buckets[bucket];
@@ -849,12 +870,9 @@ IProcessor::Status MergingRepeatedAggregationBucketsTransform::prepare()
     {
         const Int32 bucket = emit_order[next_emit++];
         Chunk chunk;
-        if (auto spilled = spilled_buckets.find(bucket); spilled != spilled_buckets.end())
+        if (spilled_buckets.contains(bucket))
         {
-            auto reader = spilled->second->getReadStream();
-            Block block = reader->read();
-            chunk = Chunk(block.getColumns(), block.rows());
-            spilled_buckets.erase(spilled);
+            chunk = restoreSpilledBucket(bucket);
         }
         else
         {

@@ -223,6 +223,7 @@ private:
     Chunk mergeBucketChunks(Chunk left, Chunk right, Int32 bucket, bool is_overflows, bool finalize);
     void spillIfNeeded();
     void prepareEmitOrder();
+    Chunk restoreSpilledBucket(Int32 bucket);
     Chunk finalizeBucket(Chunk chunk, Int32 bucket, bool is_overflows);
 };
 

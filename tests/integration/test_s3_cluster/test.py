@@ -2827,6 +2827,44 @@ def test_graceful_shutdown_two_level_group_by_matches_local_read(started_cluster
     assert result == expected
 
 
+def test_graceful_shutdown_spilled_totals_keeps_aggregation_info(started_cluster):
+    """A spilled swarm bucket must keep aggregation metadata for WITH TOTALS.
+
+    `WITH TOTALS` leaves the merge unfinalized. If the holder spills a bucket and
+    rebuilds it from columns only, `TotalsHavingTransform` raises `LOGICAL_ERROR`
+    when the overflow row is enabled. The query must match a local read.
+    """
+    initiator = started_cluster.instances["s0_0_0"]
+    group_by = """
+        SELECT name, count()
+        FROM {source}
+        GROUP BY name WITH TOTALS
+        ORDER BY name
+    """
+    settings = """
+        SETTINGS distributed_aggregation_memory_efficient = 1,
+            group_by_two_level_threshold = 1,
+            group_by_two_level_threshold_bytes = 1,
+            max_rows_to_group_by = 1,
+            group_by_overflow_mode = 'any',
+            totals_mode = 'after_having_auto',
+            max_bytes_before_external_group_by = 1
+    """
+    pipeline = initiator.query(
+        "EXPLAIN PIPELINE "
+        + group_by.format(source=f"s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})")
+        + settings
+    )
+    assert "MergingRepeatedAggregationBucketsTransform" in pipeline
+    expected = initiator.query(
+        group_by.format(source=f"s3({GRACEFUL_S3_ARGS})") + settings
+    )
+    result = initiator.query(
+        group_by.format(source=f"s3Cluster('cluster_simple', {GRACEFUL_S3_ARGS})") + settings
+    )
+    assert result == expected
+
+
 def test_graceful_shutdown_retry_two_level_group_by_keeps_bucket_stream(started_cluster):
     """A retry subquery must not restart two-level buckets on the same remote source.
 
