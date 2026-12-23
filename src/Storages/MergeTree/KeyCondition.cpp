@@ -6,6 +6,7 @@
 #include <DataTypes/DataTypeTime64.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeNothing.h>
 #include <DataTypes/FieldToDataType.h>
 #include <DataTypes/getLeastSupertype.h>
@@ -2935,7 +2936,22 @@ bool KeyCondition::extractAtomFromTree(const RPNBuilderTreeNode & node, const Bu
             return atom_it->second(out, const_value);
         };
 
-        if (num_args == 1)
+        /// `empty(s)` and `notEmpty(s)` of a string are the same as `s = ''` and `s != ''`
+        /// (`ConvertEmptyStringComparisonToFunctionPass` rewrites the latter to the former).
+        /// Analyze them as these comparisons, so that `LowCardinality` and `Nullable` keys,
+        /// and keys computed from the string, like `cityHash64(s)`, are used as well.
+        bool is_empty_string_comparison = false;
+        if (num_args == 1 && (func_name == "empty" || func_name == "notEmpty"))
+        {
+            const auto * arg_dag_node = func.getArgumentAt(0).getDAGNode();
+            if (arg_dag_node && isString(removeNullable(removeLowCardinality(arg_dag_node->result_type))))
+            {
+                is_empty_string_comparison = true;
+                func_name = (func_name == "empty") ? "equals" : "notEquals";
+            }
+        }
+
+        if (num_args == 1 && !is_empty_string_comparison)
         {
             if (!(isKeyPossiblyWrappedByMonotonicFunctions(
                 func.getArgumentAt(0), info, key_column_num, argument_num_of_space_filling_curve, key_expr_type, chain)))
@@ -2945,10 +2961,11 @@ bool KeyCondition::extractAtomFromTree(const RPNBuilderTreeNode & node, const Bu
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "`key_column_num` wasn't initialized. It is a bug.");
 
             /// empty/notEmpty produce a meaningful range only for String key columns.
+            /// Usually, they are analyzed as the comparisons with an empty string above.
             if ((func_name == "empty" || func_name == "notEmpty") && !isString(*key_expr_type))
                 return false;
         }
-        else if (num_args == 2)
+        else if (num_args == 2 || is_empty_string_comparison)
         {
             if (functionIsInOrGlobalInOperator(func_name))
             {
@@ -2990,7 +3007,14 @@ bool KeyCondition::extractAtomFromTree(const RPNBuilderTreeNode & node, const Bu
 
             /// Looking for func(key, const) or func(const, key).
             size_t const_arg_pos;
-            if (func.getArgumentAt(1).tryGetConstant(const_value, const_type))
+            if (is_empty_string_comparison)
+            {
+                /// empty(key) -> equals(key, ''), notEmpty(key) -> notEquals(key, '').
+                const_value = Field(String());
+                const_type = std::make_shared<DataTypeString>();
+                const_arg_pos = 1;
+            }
+            else if (func.getArgumentAt(1).tryGetConstant(const_value, const_type))
                 const_arg_pos = 1;
             else if (func.getArgumentAt(0).tryGetConstant(const_value, const_type))
                 const_arg_pos = 0;
