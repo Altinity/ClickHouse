@@ -472,6 +472,18 @@ void Gc::runNamespaceJanitor(
     t.metric(GcKey::is_deletion_suppressed, suppress_destructive ? 1 : 0);
     NamespaceJanitorResult janitor_result;
     bool budget_exhausted = false;
+    /// Runs before `t` emits its row, also when a stopped owner ends the pass by exception: a published page is not
+    /// listed again, so its counts would be lost.
+    SCOPE_EXIT_SAFE({
+        if (janitor_result.leaked)
+            ProfileEvents::increment(ProfileEvents::CASGCNamespaceCleanupLeaks, janitor_result.leaked);
+        t.metric(GcKey::removed_namespace_pages, janitor_result.pages);
+        t.metric(GcKey::removed_namespace_objects_listed, janitor_result.keys);
+        t.metric(GcKey::removed_namespace_objects_deleted, janitor_result.deleted);
+        t.metric(GcKey::removed_namespace_objects_leaked, janitor_result.leaked);
+        t.metric(GcKey::delete_requests, janitor_result.delete_requests);
+        t.metric(GcKey::is_time_budget_exhausted, budget_exhausted ? 1 : 0);
+    });
     try
     {
         CasRequests & requests = store->openRequests();
@@ -513,14 +525,6 @@ void Gc::runNamespaceJanitor(
         rethrowIfStoppedOwnersFailure();
         LOG_WARNING(logger, "CAS namespace janitor stopped this round: {}", e.what());
     }
-    if (janitor_result.leaked)
-        ProfileEvents::increment(ProfileEvents::CASGCNamespaceCleanupLeaks, janitor_result.leaked);
-    t.metric(GcKey::removed_namespace_pages, janitor_result.pages);
-    t.metric(GcKey::removed_namespace_objects_listed, janitor_result.keys);
-    t.metric(GcKey::removed_namespace_objects_deleted, janitor_result.deleted);
-    t.metric(GcKey::removed_namespace_objects_leaked, janitor_result.leaked);
-    t.metric(GcKey::delete_requests, janitor_result.delete_requests);
-    t.metric(GcKey::is_time_budget_exhausted, budget_exhausted ? 1 : 0);
 }
 
 void Gc::removeWriteOnceOnIoPool(CasOperation & op, const std::vector<WriteOnceKey> & keys, NamespaceJanitorResult & out)
