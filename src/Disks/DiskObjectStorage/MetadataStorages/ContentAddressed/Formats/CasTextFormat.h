@@ -333,4 +333,8 @@ String sealObject(FormatId id, String text);
 /// skipping compression must never also skip the size cap.
 String openObject(FormatId id, std::string_view stored);
 
+/// The exception code for a `ZSTD_decompress` result that `openObject` rejects. A failed allocation says nothing
+/// about the stored bytes, so it is not `CORRUPTED_DATA`.
+int zstdDecompressErrorCode(size_t zstd_result);
+
 }
