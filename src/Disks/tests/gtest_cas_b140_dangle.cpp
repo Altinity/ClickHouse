@@ -49,7 +49,7 @@ size_t runGcToFixpoint(Gc & gc, size_t max_rounds = 64)
 
 }
 
-/// B140-DANGLE — the soak's INV-NO-LOSS finding, ported to the root-local part-manifest model.
+/// Dangle found by the soak (a referenced blob was lost), ported to the root-local part-manifest model.
 ///
 /// THE PROPERTY (unchanged across the redesign): a content-shared / deduplicated blob `B` referenced
 /// by TWO live parts must NEVER be deleted when only ONE of those refs is dropped. In the old tree

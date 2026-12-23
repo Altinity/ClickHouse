@@ -250,7 +250,7 @@ TEST(CASPartFolderAccess, HitPathJournalEmptyAndCheapWhenExplainDisabled)
     const Cas::Layout layout("p");
     const Cas::RootNamespace ns{"srv/t1"};
     /// Retention ON, explain journal OFF (the production default): the hit path must take neither the
-    /// per-disk explain mutex nor write a journal entry (B2).
+    /// per-disk explain mutex nor write a journal entry.
     Cas::CachedPartFolderAccess access(store,
         {.cache_bytes = 64ULL << 20, .max_entries = 10000, .max_entry_bytes = 16ULL << 20,
          .explain_enabled = false});

@@ -2266,7 +2266,7 @@ void fanOutBlobUploads(
     /// its own slot (no data race on the vector) and the vector never reallocates. Declared BEFORE the
     /// runner and the drain guard so it OUTLIVES them — the drain guard joins every scheduled task before
     /// `result_slots` is destroyed on EVERY path, including a throw raised during the dispatch loop below (the
-    /// B90 lesson, `threadPoolCallbackRunner.h:68`). Tasks capture only owning/value state: a stable slot
+    /// see `ThreadPoolCallbackRunnerLocal`). Tasks capture only owning/value state: a stable slot
     /// pointer, the request by value (its source is captured by value too), and the txn pointer whose
     /// pointee outlives the runner.
     std::vector<std::optional<BlobUploadResult>> result_slots(grouped.size());
@@ -2295,8 +2295,8 @@ void fanOutBlobUploads(
         /// before `results` and the upload sources are destroyed — including when the dispatch loop
         /// throws (an `on_dispatch`/`after_enqueue` seam, or a scheduling failure mid-loop). Declared
         /// AFTER `handles`/`runner` so it runs FIRST on scope exit, joining while both are still alive;
-        /// `waitForAllToFinish` only waits (never throws), so it is safe on the unwinding path (the B90
-        /// lesson, `threadPoolCallbackRunner.h:68`).
+        /// `waitForAllToFinish` only waits (never throws), so it is safe on the unwinding path (see
+        /// `ThreadPoolCallbackRunnerLocal`).
         SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
         /// Read on the publishing thread, so every worker is stopped, or not, as its publisher would be.
         const std::function<void()> upload_stop = UploadStopScope::current();

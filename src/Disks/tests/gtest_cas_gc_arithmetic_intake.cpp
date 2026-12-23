@@ -36,8 +36,8 @@
 ///                                                     or a durable record was lost. Hold the namespace
 ///                                                     (classification `Clamped`), cursor unmoved.
 ///
-/// Epochs are crossed ONLY by consuming the `EpochSeal` that closes an epoch (INV-2). The seal folds as
-/// an applied no-op (probe B2: `produced=false`), and the next epoch's start is `{E', 1}` -- reached
+/// Epochs are crossed ONLY by consuming the `EpochSeal` that closes an epoch. The seal folds as
+/// an applied no-op (apply-ledger probe: `produced=false`), and the next epoch's start is `{E', 1}` -- reached
 /// through the `prev_epoch_seal` back-chain, never guessed from the hint, so an epoch the hint omits
 /// entirely is still walked.
 ///
@@ -512,7 +512,7 @@ TEST(CASGCArithmeticIntake, CorruptBodyClampsOneNamespaceWhileAnotherFolds)
     EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(12)), 1);
 }
 
-/// ===================== PROBE B1 OVER AN ARITHMETIC CUT =====================
+/// ===================== CURSOR-COUNT PROBE OVER AN ARITHMETIC CUT =====================
 ///
 /// `logs_accounted` is recomputed from the SEALED cut -- the arithmetic distance the round's cursors
 /// claim to cover -- and compared with the count the walk incremented once per applied record. The two

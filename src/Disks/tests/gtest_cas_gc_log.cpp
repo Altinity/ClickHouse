@@ -41,7 +41,7 @@
 /// `system.cas_gc_log`). The scheduler emits a Start + Finish
 /// `GcRoundLogRecord` per round through the injected `GcRoundLogger`; here we capture the records in
 /// a vector and assert their shape over a real (in-memory) Pool driven through a dropped-then-
-/// collectable object — the same Pool/Backend fixture the B140 reclaim test uses.
+/// collectable object — the same Pool/Backend fixture the dangle reclaim test uses.
 ///
 /// NOTE on ProfileEvents: a round run on the bare gtest thread, which has no `ThreadStatus`, has empty
 /// `profile_events`. The tests that assert them run the round on a thread with a `ThreadStatus`.
@@ -1332,7 +1332,7 @@ TEST(CASGCLog, NotALeaderRoundEmitsOnlyTheLeasePhase)
         EXPECT_EQ(r.gc_round_attempt_id, rows.front().gc_round_attempt_id);
 }
 
-/// B3: the scheduler exposes per-disk GC health for the asynchronous metrics (the process-
+/// The scheduler exposes per-disk GC health for the asynchronous metrics (the process-
 /// global CurrentMetrics gauges were clobbered with >= 2 CAS disks). Drive one leader round and
 /// assert the health snapshot reflects leadership and a fresh success.
 TEST(CASGCHealth, ReflectsLeadership)

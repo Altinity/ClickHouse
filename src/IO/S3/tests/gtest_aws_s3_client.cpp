@@ -361,7 +361,7 @@ static bool conditionalPutNegotiatesExpectContinue(uint64_t threshold, size_t bo
 
 TEST(IOTestAwsS3Client, ExpectContinueOnlyWhenThresholdPositive)
 {
-    /// RExpect: `Expect: 100-continue` (B118) is scoped to CAS-owned conditional writes. A non-CAS S3
+    /// `Expect: 100-continue` is scoped to CAS-owned conditional writes. A non-CAS S3
     /// client carries the default threshold 0 (disabled) and must NOT negotiate Expect on a conditional
     /// PUT — that is the upstream wire behaviour a non-CAS disk (e.g. Iceberg's If-None-Match commits)
     /// must keep. A CAS conditional-write client raises the threshold (see the single-attempt client in

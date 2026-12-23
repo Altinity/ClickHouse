@@ -147,7 +147,7 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///   `server_root_id`, deliberately answerable in EVERY lifecycle state).
 /// Probe:       existsFile, existsDirectory, existsFileOrDirectory, listDirectory, iterateDirectory,
 ///              isDirectoryEmpty, getStorageObjectsIfExist, liveTreeDirHasChildren, listLiveTreeChildren.
-///              EMPTY-PROOF RULE (Task 9, spec §1 [B3]): on a NON-terminal (Live/read-only) pool, an
+///              EMPTY-PROOF RULE: on a NON-terminal (Live/read-only) pool, an
 ///              empty `listDirectory` answer at a `TableDir`/`DetachedContainer` root additionally runs
 ///              `confirmPoolIdentityBeforeAbsentAnswer` (one authoritative, UNCACHED `_pool_meta` probe)
 ///              -- a `KeyAbsent`/`ContainerAbsent` result throws `INVALID_STATE`, and an unconfirmed probe
@@ -2074,7 +2074,7 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
             if (const auto life = readableNamespaceFilesLife(ns))
                 for (const auto & name : store()->listNamespaceFiles(*life))
                     addFirstComponent(result, name);
-            /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): an empty table root is exactly what a
+            /// EMPTY-PROOF RULE: an empty table root is exactly what a
             /// silently-erased backing looks like -- authorize the empty answer only against an
             /// authoritative, uncached `_pool_meta` positive (see the helper).
             /// `once`: an inconclusive probe is a refusal the caller retries; reissuing here would stall a directory
@@ -2089,7 +2089,7 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
             std::vector<std::string> result;
             for (const auto & ref : detachedRefNames(dr.r->ns))
                 result.push_back(ref.substr(Cas::kDetachedRefPrefix.size()));
-            /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): same for an empty detached container root.
+            /// EMPTY-PROOF RULE: same for an empty detached container root.
             if (result.empty())
                 confirmPoolIdentityBeforeAbsentAnswer("enumerating", path, "the empty answer", Cas::Retry::once());
             return result;

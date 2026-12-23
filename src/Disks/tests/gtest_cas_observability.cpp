@@ -186,7 +186,7 @@ TEST(CASObservability, ExternalLeaseDeadlineCountsOnceWithoutReconstructingAttem
 
 }
 
-/// B170/Task 1 (Part A audit events): `PartWriteTxn::stageManifest` writes a part-manifest body but never
+/// Audit events: `PartWriteTxn::stageManifest` writes a part-manifest body but never
 /// emitted an audit row for it — the log could not answer "when was this manifest written." Verifies
 /// the emitted `ManifestPut` event (exactly once per successful stage).
 TEST(CASObservability, StageManifestEmitsManifestPut)

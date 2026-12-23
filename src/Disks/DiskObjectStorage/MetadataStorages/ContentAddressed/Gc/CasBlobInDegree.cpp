@@ -1117,7 +1117,7 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
                 if (!rmr.unmatched_remove_example)
                     rmr.unmatched_remove_example = UnmatchedRemoveExample{blob_ref, source_id};
             }
-            /// PROBE B2: this delta reached a reducer and is being CONSUMED. Marked here rather than
+            /// APPLY-LEDGER PROBE: this delta reached a reducer and is being CONSUMED. Marked here rather than
             /// at run flush because the in-degree model is a SET — an unmatched `-1` and a duplicate
             /// `+1` legitimately vanish inside the merge, so a flush-side mark would fire on healthy
             /// rounds. See `Cas::TxnApplyLedger`.
@@ -1131,7 +1131,7 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
 
         /// Orphan nomination retires this exact manifest-source identity after ordinary ref deltas at
         /// the same key. It is accounting-neutral: absence is an idempotent no-op, not an unmatched
-        /// ref removal, and there is no transaction ordinal to mark in B2's apply ledger.
+        /// ref removal, and there is no transaction ordinal to mark in the apply ledger.
         while (ri < options.source_retirements.size()
                && options.source_retirements[ri].ref == blob_ref && options.source_retirements[ri].source_id == source_id)
         {

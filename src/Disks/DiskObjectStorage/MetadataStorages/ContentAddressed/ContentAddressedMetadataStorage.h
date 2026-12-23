@@ -530,7 +530,7 @@ public:
     /// construction rather than by remembering to check something.
     std::optional<Cas::NamespaceLifeId> readableNamespaceFilesLife(const Cas::RootNamespace & ns) const;
 
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
+    /// EMPTY-PROOF RULE: called by `listDirectory` when a `TableDir`/
     /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
     /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
     /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
@@ -636,7 +636,7 @@ public:
     /// dispatch order directly.
     DirRoute classifyDirectoryForTest(const std::string & path) const { return classifyDirectory(path); }
 
-    /// Test seams for the EMPTY-PROOF RULE (Task 9, spec §1 [B3]). The counter is bumped on every
+    /// Test seams for the EMPTY-PROOF RULE. The counter is bumped on every
     /// authoritative pool-identity probe the empty-proof issues, so a test can assert it fires EXACTLY
     /// once per EMPTY `TableDir`/`DetachedContainer` enumeration and NEVER on the non-empty hot path,
     /// a deeper part-dir, or a terminal (`Vanished`) pool; an unlink that reports a missing verbatim file issues it

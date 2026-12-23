@@ -3583,20 +3583,20 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::vector<BlobDelta> deltas;
     /// Manifest figures of the logs folded this round; unset once a sums step failed.
     std::optional<ManifestSumsDelta> manifest_sums = ManifestSumsDelta{};
-    /// PROBE B2's round-local ledger (see `TxnApplyLedger`). Grows one entry per ref log the intake
+    /// APPLY-LEDGER PROBE's round-local ledger (see `TxnApplyLedger`). Grows one entry per ref log the intake
     /// opens; the reducers mark `applied` through `&ledger.applied` at the point they consume a delta.
     TxnApplyLedger ledger;
     bool folded_any = false;
 
-    /// PROBE B1 -- intake-layer identity. `logs_applied` counts, at the SINGLE cursor-advance site
+    /// CURSOR-COUNT PROBE -- intake-layer identity. `logs_applied` counts, at the SINGLE cursor-advance site
     /// below, every log whose whole body folded. At seal time it is compared against a recomputation
     /// from the sealed coverage and the listing. The two are derived differently (a running counter vs
     /// a recomputation), so a control-flow bug that advances a cursor without folding breaks the
     /// equality.
     ///
     /// REACH, stated so this is not over-trusted: the recomputation reads the SAME listing the intake
-    /// read, so B1 is BLIND to a record missing from that listing. It is a control-flow assertion, not
-    /// a detector for the skipped-transaction defect -- probe A covers the listing, probe B2 covers
+    /// read, so this probe is BLIND to a record missing from that listing. It is a control-flow assertion, not
+    /// a detector for the skipped-transaction defect -- the listing probe covers the listing, the apply-ledger probe covers
     /// everything below the intake.
     uint64_t logs_applied = 0;
 
@@ -3653,7 +3653,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// plus the exact 404 probes that fix each namespace's stop -- one for a quiet namespace, up to about
     /// `1 + log2(m + 1)` for one `m` records past its listed tail -- the reads that resolve a cold cursor,
     /// and one GET per manifest edge, which on a busy pool is where the round's object-read budget goes.
-    /// It also carries probe B1's two numbers -- reported on EVERY healthy round, so
+    /// It also carries the cursor-count probe's two numbers -- reported on EVERY healthy round, so
     /// "logs_accounted always equals logs_applied" becomes an observable property of the table rather than
     /// a claim in a comment.
     ///
@@ -3678,7 +3678,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     uint64_t intake_cursor_resolves = 0;
     uint64_t intake_cursor_resolve_ns = 0;
 
-    /// Probe B1's raw material: per namespace, the CONTIGUOUS runs of ids this round walked, one per epoch
+    /// Cursor-count probe's raw material: per namespace, the CONTIGUOUS runs of ids this round walked, one per epoch
     /// entered, recorded as `[first, last]`. The recomputation below turns them back into a count and
     /// compares it with the counter the advance site incremented -- so a cursor that moved over a position
     /// nothing applied inflates the first number and fails the round closed.
@@ -3837,7 +3837,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// Which exit left this namespace unproven, for the round's deficit tally. It starts at
         /// `Unattributed` so that an exit which forgets to name itself is reported as such.
         FoldResult::FrontierUnproven unproven_reason = FoldResult::FrontierUnproven::Unattributed;
-        /// Probe B1's per-epoch contiguous run: opened at the first position folded in an epoch, closed
+        /// Cursor-count probe's per-epoch contiguous run: opened at the first position folded in an epoch, closed
         /// when the walk leaves that epoch or stops.
         std::optional<RefTxnId> segment_first;
         std::vector<std::pair<RefTxnId, RefTxnId>> segments;
@@ -4388,7 +4388,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             }
             const RefTxnId log_id = *s.expected;
 
-            /// Probe B2: open this transaction's ledger entry. A clamped log is opened but never
+            /// Apply-ledger probe: open this transaction's ledger entry. A clamped log is opened but never
             /// committed, so it is correctly not reported unapplied.
             const uint32_t txn_ordinal = ledger.open(ns, log_id);
 
@@ -4611,7 +4611,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             if (!s.segment_first)
                 s.segment_first = log_id;   /// this epoch's contiguous run opens at the first applied id
             resolved_through = log_id;      /// this log fully folded
-            ++logs_applied;                 /// probe B1: the SINGLE cursor-advance site
+            ++logs_applied;                 /// cursor-count probe: the SINGLE cursor-advance site
             s.table_changed = true;
             s.open_transition = transition;
 
@@ -4906,7 +4906,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
     }
 
-    /// PROBE B1's recomputation, taken HERE rather than at the seal write: every input it reads
+    /// CURSOR-COUNT PROBE's recomputation, taken HERE rather than at the seal write: every input it reads
     /// (`walked_segments`, the sealed ref-life coverage) is final as of this line, and nothing
     /// between here and the seal write touches any of them. Computing it inside the intake phase is what
     /// lets the `ReadRefChanges` row carry both numbers; the comparison and its fail-closed throw stay
@@ -4920,7 +4920,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     ///
     /// BE HONEST ABOUT WHAT IS LEFT. The old formula could disagree with reality because it was derived
     /// from a different source (the listing) than the counter. This one is derived from the runs the
-    /// single advance site produced, so for the current code shape it is close to tautological, and B1's
+    /// single advance site produced, so for the current code shape it is close to tautological, and this probe's
     /// discriminating power went DOWN with this change rather than up. What it still asserts is worth
     /// keeping and is not free: THE SEALED CURSOR IS THE WALK'S CURSOR. The last run of each namespace is
     /// measured against the DURABLE ref-life coverage the next round will trust, not against the
@@ -5584,7 +5584,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 total_unmatched_removes, blobIdOf(example->ref), u128ToHex(example->source_id));
     }
 
-    /// PROBE B2's ledger verdict, computed inside the reduce phase so the row carries it; the
+    /// APPLY-LEDGER PROBE's ledger verdict, computed inside the reduce phase so the row carries it; the
     /// fail-closed throw it drives stays below, at its original site before the seal write.
     const std::vector<uint32_t> unapplied_txns = ledger.unapplied();
     transactions_unapplied_this_round = unapplied_txns.size();
@@ -5647,7 +5647,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// under correct operation and fail closed with `CORRUPTED_DATA`. A deposed leader writes under its
     /// own unadopted attempt so it never collides with the adopted seal — the occupant here is only ever
     /// our own prior attempt-scoped write.
-    /// PROBE B2's verdict. A committed transaction that produced deltas but whose deltas never
+    /// APPLY-LEDGER PROBE's verdict. A committed transaction that produced deltas but whose deltas never
     /// reached a reducer means this round LOST a durable record it had already read and decoded.
     /// Unlike a 404 during a fold (missing evidence, which must never wedge the round), this is proof
     /// of loss, so the round fails CLOSED: nothing is adopted, GC reclaims and deletes nothing, and an
@@ -5673,7 +5673,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             unapplied_txns.size(), detail, unapplied_txns.size() > 8 ? ", ..." : "", kCorruptBookkeeping);
     }
 
-    /// PROBE B1's comparison. Both terms were derived at the end of the ref intake (see the
+    /// CURSOR-COUNT PROBE's comparison. Both terms were derived at the end of the ref intake (see the
     /// recomputation there, which is also what the `ReadRefChanges` row reports) and are 0 on a
     /// ref-folding abort, where the identity does not apply -- so the inequality below can only fire on
     /// a round that actually folded.

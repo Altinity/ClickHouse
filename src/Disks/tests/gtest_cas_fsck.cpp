@@ -111,7 +111,7 @@ void expectIncompleteCoverage(const FsckReport & report)
     EXPECT_EQ(std::get<uint64_t>(is_partial), 1u);
 }
 
-/// B207 race-simulation harness: `InMemoryBackend` is documented "not final: tests subclass it to
+/// Race-simulation harness: `InMemoryBackend` is documented "not final: tests subclass it to
 /// distort single behaviors". `runFsck`'s ref-walk and its physical blob listing (`listAll` over
 /// `layout.blobsPrefix()`) are two separate calls to `Backend::list` minutes apart in production; here
 /// we fire an injected mutation the FIRST time `list` is called against the armed prefix — i.e.
@@ -5719,7 +5719,7 @@ TEST(CASFsckScoped, AMemoryLimitOnACommittedManifestReadStillRecordsTheDangle)
     EXPECT_EQ(scoped.unchecked, 0u);
 }
 
-/// B207: the ref-walk and the HEAD-confirm run minutes apart with no snapshot. A ref that gets
+/// The ref-walk and the HEAD-confirm run minutes apart with no snapshot. A ref that gets
 /// RE-PUBLISHED to a different manifest in that window, combined with a legitimate GC delete of the
 /// blob it used to name, must NOT surface as a phantom `dangling` — only a CURRENT ref over an absent
 /// object is a real dangle.
@@ -5740,7 +5740,7 @@ TEST(CASFsck, PhantomDanglingFromRepublishedRefIsReresolvedAway)
     writeFsckCheckpoint(*backend, store->layout(), ns, RefTxnId{1, initial_sequence});
 
     /// Fires strictly between the ref-walk (which captures ref "tbl" -> r1, blob h1, as reachable) and
-    /// the HEAD-confirm's physical listing — exactly the window B207 is about.
+    /// the HEAD-confirm's physical listing — exactly the window of this race.
     backend->armOnFirstList(store->layout().blobsPrefix(), [&]
     {
         writeBlobBody(*backend, store->layout(), h2);

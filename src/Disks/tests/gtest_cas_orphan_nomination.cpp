@@ -399,7 +399,7 @@ TEST(CASOrphanNomination, SuppressedRoundNominatesNothing)
 }
 
 /// The retirement input is deliberately outside both ref-transaction accounting mechanisms: a
-/// matching edge disappears, an already-absent one stays an idempotent no-op, and neither can alter B2.
+/// matching edge disappears, an already-absent one stays an idempotent no-op, and neither can alter the apply ledger.
 TEST(CASOrphanNomination, SourceRetirementIsAccountingNeutral)
 {
     InMemoryBackend backend;

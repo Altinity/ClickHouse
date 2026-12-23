@@ -126,7 +126,7 @@ TEST(CASLayout, RootNamespaceValidation)
     EXPECT_THROW(l.manifestNamespacePrefix(RootNamespace{""}), DB::Exception);
     EXPECT_THROW(l.manifestNamespacePrefix(RootNamespace{"/lead"}), DB::Exception);
     EXPECT_THROW(l.manifestNamespacePrefix(RootNamespace{"trail/"}), DB::Exception);
-    /// File names may be NESTED relative paths (M-W T2: deduplication_logs/...); only unclean
+    /// File names may be NESTED relative paths (deduplication_logs/...); only unclean
     /// shapes are rejected (empty, leading/trailing '/', empty segments, '..' escapes).
     const NamespaceLifeId ok_id = DB::Cas::tests::fixture::fixtureLife(RootNamespace{"ok"});
     EXPECT_NO_THROW(l.namespaceFileKey(ok_id, "a/b"));

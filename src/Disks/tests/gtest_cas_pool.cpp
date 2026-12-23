@@ -1301,7 +1301,7 @@ TEST(CASPool, ManifestDecodeCacheCountsNothingWhenDisabledOrFailed)
 
 TEST(CASPool, ResolveDecodeCacheInvalidatesOnWrite)
 {
-    /// B113: resolveRef uses a token-validated shard-manifest decode cache. A write to the shard
+    /// resolveRef uses a token-validated shard-manifest decode cache. A write to the shard
     /// mints a new token, so a subsequent resolve must observe the change (cache must NOT serve a
     /// stale decoded manifest). Without token invalidation this would still see the dropped ref.
     auto b = std::make_shared<InMemoryBackend>();

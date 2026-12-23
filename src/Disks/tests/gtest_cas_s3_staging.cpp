@@ -833,9 +833,9 @@ TEST(CASS3Staging, UnsupportedNativeOnlyCopyDoesNotFallBackToLocal)
         });
 }
 
-/// (a) A successful commit removes the S3 staging object of a pending blob it staged. Uses the B189
-/// orphan shape (the pending blob's entry is unlinked before commit) so `publishStaging` never calls
-/// `putBlob` for it — only `cleanupPendingTempFiles`'s Task 6 branch ever touches this staging object,
+/// (a) A successful commit removes the S3 staging object of a pending blob it staged. Uses the
+/// orphaned-pending-blob shape (the pending blob's entry is unlinked before commit) so `publishStaging` never calls
+/// `putBlob` for it — only `cleanupPendingTempFiles`'s S3-staging branch ever touches this staging object,
 /// which is exactly the seam this test targets.
 TEST(CASS3Staging, SuccessfulCommitRemovesOrphanedS3StagingObject)
 {

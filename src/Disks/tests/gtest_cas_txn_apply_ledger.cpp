@@ -66,7 +66,7 @@ TEST(CASTxnApplyLedger, OrdinalsIndexTheParallelVectors)
     EXPECT_EQ(ledger.txns[1], (RefTxnId{2, 3}));
 }
 
-/// PROBE B2's reach, pinned as a property rather than left to prose: a delta consumed by a reducer
+/// APPLY-LEDGER PROBE's reach, pinned as a property rather than left to prose: a delta consumed by a reducer
 /// clears its transaction, and only the transaction whose ordinal was never written stays reported.
 /// This is the exact shape a delta lost in gc-shard routing produces.
 TEST(CASTxnApplyLedger, OnlyTheTransactionWhoseDeltasVanishedIsReported)
@@ -87,7 +87,7 @@ TEST(CASTxnApplyLedger, OnlyTheTransactionWhoseDeltasVanishedIsReported)
     EXPECT_EQ(ledger.unapplied().front(), lost);
 }
 
-/// The reducer-side half of probe B2, proven POSITIVELY rather than by the absence of a throw. The
+/// The reducer-side half of the apply-ledger probe, proven POSITIVELY rather than by the absence of a throw. The
 /// three tests above exercise the ledger's own arithmetic; this one exercises the write that
 /// `foldDeltasIntoGeneration` performs inside its delta-consumption loop — the only new code on the
 /// fold's hot path — and pins that a routed delta marks its ordinal while an ordinal no delta carries

@@ -267,7 +267,7 @@ TEST(CASGCLease, StealAfterObservedNonRenewalAdvancesLease)
 
 TEST(CASGCLease, HeartbeatBlocksFalseStealOfAliveLeader)
 {
-    /// B160: a slow-but-alive incumbent whose lease.seq is frozen for its (long) round must NOT be
+    /// A slow-but-alive incumbent whose lease.seq is frozen for its (long) round must NOT be
     /// stolen from, because its advisory heartbeat keeps advancing.
     std::shared_ptr<InMemoryBackend> b;
     auto s = openTestPool(b);
@@ -318,7 +318,7 @@ TEST(CASGCLease, ManualObservationNeverArmsTheLoopsStealDecision)
     EXPECT_EQ(readState(*b, *s).lease.owner, kGcB);
 }
 
-/// P3-B1 (2026-07-11 mid-switch soak wedge): CasGcScheduler used to flip its `i_am_leader` flag (which
+/// CasGcScheduler used to flip its `i_am_leader` flag (which
 /// gates the heartbeat thread's pulses) only AFTER `runRegularRound` RETURNS, while the lease is
 /// acquired INSIDE the round, before the (potentially long) fold. A brand-new leader's FIRST round
 /// therefore ran the whole fold with no heartbeat cover: a follower observing the frozen (owner, seq)
@@ -410,7 +410,7 @@ TEST(CASGCLease, StaleOwnerHeartbeatDoesNotEnableFalseSteal)
 
 TEST(CASGCLease, FailoverStealOnceHeartbeatStops)
 {
-    /// B160: once the incumbent stops heartbeating (it died), a follower observing the now-frozen
+    /// Once the incumbent stops heartbeating (it died), a follower observing the now-frozen
     /// heartbeat steals — automatic failover is preserved.
     std::shared_ptr<InMemoryBackend> b;
     auto s = openTestPool(b);
@@ -863,7 +863,7 @@ TEST(CASGCRound, PureCarryRoundPreservesAuthoritativeShardRowsVerbatim)
     }
 }
 
-/// Attempt-scoping (B2): a fold seal planted under a NON-adopted attempt at the adopted generation
+/// Attempt-scoping: a fold seal planted under a NON-adopted attempt at the adopted generation
 /// must be INVISIBLE to every reader. A deposed leader writes its fold seal under its own (unadopted)
 /// `lease.seq`; that artifact lives at `foldSealKey(snap_generation, snap_attempt + k)` and no decision
 /// path may resolve it. `previewDeletes` reads the in-degree generation strictly at the adopted
@@ -902,7 +902,7 @@ TEST(CASGCRound, NonAdoptedAttemptSealIgnored)
     EXPECT_NO_THROW(gc.runRegularRound());
 }
 
-/// B11: the round summary must count manifest-body (tree) deletes separately from blob deletes. A drop
+/// The round summary must count manifest-body (tree) deletes separately from blob deletes. A drop
 /// that reclaims one manifest body must report manifests_deleted >= 1 in the RoundReport of the
 /// reclaiming round, while blobs and manifests remain separately countable.
 TEST(CASGCRound, RoundSummaryCountsManifestBodyDeletes)
@@ -940,7 +940,7 @@ TEST(CASGCRound, RoundSummaryCountsManifestBodyDeletes)
             break;
     }
 
-    /// B11: the manifest-body delete must be counted separately from the blob delete.
+    /// The manifest-body delete must be counted separately from the blob delete.
     EXPECT_GE(total_manifests_deleted, 1u)
         << "round summary must count the owner-removed manifest body delete (B11 — manifests_deleted)";
     /// Blobs and manifests are separately countable: the blob delete (deleted >= 1) is independent.
@@ -1493,7 +1493,7 @@ TEST(CASGCRound, SplitBrainLeadersOnlyDuplicateWork)
     EXPECT_EQ(inDegreeOf(*backend, store->layout(), DB::UInt128(1)), 0);
 }
 
-/// (`CASGCRound.TrimOnlyBelowSealedCoverage` and the B12 lazy/batched-trim tests
+/// (`CASGCRound.TrimOnlyBelowSealedCoverage` and the lazy/batched-trim tests
 /// `LazyTrimSkipsSmallJournalAndKeepsTokenStable`, `LazyTrimCompactsAtThresholdOrSoftLimit`,
 /// `MaintenanceTrimCompactsEverythingOnce` were removed with the snapshot+log ref model. They asserted
 /// GC compacts a MUTABLE shard journal in place (INV-JOURNAL-COVERAGE / `gc_trim_min_events` gates).
@@ -1538,7 +1538,7 @@ TEST(CASGCRound, SplitBrainLeadersOnlyDuplicateWork)
 ///     (an exact `owner_transition` on abandon, or a fenced successor's stale-precommit sweep); GC no
 ///     longer reclaims abandoned precommits. Exercised by the orphan-manifest-sweep / build-root suites.
 
-/// B9 snap-generation retention, reimplemented over the run/generation model: after a generation is
+/// Snap-generation retention, reimplemented over the run/generation model: after a generation is
 /// adopted the GC prunes the per-generation seal/run/cleanup objects of generations at or below the
 /// retention floor (snap_generation - gc_snapshot_generations_to_keep), advancing snap_pruned_through. This
 /// test drives enough rounds to accumulate several generations, then asserts that everything at or below

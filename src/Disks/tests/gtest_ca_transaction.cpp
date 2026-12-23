@@ -709,7 +709,7 @@ TEST(CASTransactionAllTree, CommittedTxnVersionStoreRepoints)
     EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// all-tree-part-files Task 8 (B123 evolution):
+/// Surgical unlink:
 /// a lone surgical unlink of ONE committed content file (not followed by a whole-part removal in the
 /// same transaction — the ATTACH `removeVersionMetadata` shape) must actually delete the file via a
 /// repoint-remove, closing the pre-Task-8 fail-open (unlinkFile of a committed content file used to be
@@ -751,7 +751,7 @@ TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
     EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// all-tree-part-files Task 8 (B123 evolution, spec §6): the DOMINANT CA removal path — the MergeTree
+/// The DOMINANT CA removal path — the MergeTree
 /// fast-removal shape that unlinks every part file one by one and THEN calls removeDirectory — must
 /// stay exactly one ref-drop and pay ZERO repoints. The per-file removal marks staged by the unlink
 /// storm are superseded by the ref-drop, not individually repointed.
@@ -773,7 +773,7 @@ TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 
     const auto events = captureEvents(*storage);
 
-    /// 2. The MergeTree fast-removal shape (IMergeTreeDataPart::remove, B123): unlink every file
+    /// 2. The MergeTree fast-removal shape (IMergeTreeDataPart::remove): unlink every file
     /// one-by-one, THEN removeDirectory the part — all in one transaction.
     {
         auto tx = storage->createTransaction();

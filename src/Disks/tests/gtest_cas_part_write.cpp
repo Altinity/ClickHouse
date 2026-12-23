@@ -480,7 +480,7 @@ TEST(CASPartWriteTxn, StageManifestOrdinalCap)
     EXPECT_EQ(next_build->stageManifest({}).ref.manifest_ordinal, 1u);
 }
 
-/// B171: the `cas_owner` owner-triple stamping (`PartWriteTxn::ownerMeta`) was DELETED — protection is now
+/// The `cas_owner` owner-triple stamping (`PartWriteTxn::ownerMeta`) was DELETED — protection is now
 /// the build-root precommit edge (reachability), not revocable object metadata GC reads per-candidate.
 /// The old `CASPartWriteTxn.BlobCarriesOwnerTripleInMetadata` asserted that stamping; its coverage is replaced
 /// by the build-root precommit/reclaim tests (`CASPartWriteTxnRoot*`, `CASPartWriteTxnRootDangle*`), which prove a
@@ -712,8 +712,8 @@ TEST(CASPartWriteTxn, PutBlobStreamsSourceOnceNoFullMaterialization)
     EXPECT_EQ(raw->bytes.substr(h.header_len), payload);
 }
 
-/// B190: reuseBlob is removed (it had no production callers post-B188). Its behaviors are now covered by:
-///   - trusted adopted leaf at gate: PromoteTrustsAdoptedLeafNoProbeManifestTrust (CasPartWriteTxn) — §4
+/// reuseBlob is removed (it had no production callers). Its behaviors are now covered by:
+///   - trusted adopted leaf at gate: PromoteTrustsAdoptedLeafNoProbeManifestTrust (CasPartWriteTxn) —
 ///     manifest-trust: a committed-source adopted leaf publishes with NO per-file probe; a materialized leaf
 ///     is edge-protected (Phase A) and never re-observed at the gate.
 ///   - absent adopted leaf trusted:  PromoteTrustsAdoptedLeafEvenIfBackendRaced (CasPartWriteTxn) — the D4
@@ -752,7 +752,7 @@ TEST(CASPartWriteTxnReuseBlob, DependencyProofDistinguishesMaterializedAndTruste
     EXPECT_EQ(build->dependencyProof(idOf("unknown")), std::nullopt);
 }
 
-/// B190: ReuseBlobCondemnedThrowsAbortedRetryable is removed (reuseBlob is gone). §4 manifest-trust: a
+/// ReuseBlobCondemnedThrowsAbortedRetryable is removed (reuseBlob is gone). Manifest trust: a
 /// committed-source adopted leaf is TRUSTED at the promote gate (no HEAD/loadMeta probe), so a condemned
 /// pool blob no longer surfaces at promote — covered by PromoteTrustsAdoptedLeafNoProbeManifestTrust.
 
@@ -1562,7 +1562,7 @@ TEST(CASPartWriteTxn, FirstPublishMakesNamespaceDiscoverable)
 
 TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutIO)
 {
-    /// B188: `adoptEvidence` records `TrustedManifest` from an already resolved `ManifestEntry`
+    /// `adoptEvidence` records `TrustedManifest` from an already resolved `ManifestEntry`
     /// WITHOUT any backend call (no HEAD, no GET, no PUT).
     ///
     /// Two behavioural assertions:
@@ -1573,7 +1573,7 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
     auto s = Pool::open(counting, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
     auto build = s->beginPartWrite({});
 
-    /// A Blob ManifestEntry. adoptEvidence is called on a hand-crafted entry — that IS the B188 interface.
+    /// A Blob ManifestEntry. adoptEvidence is called on a hand-crafted entry — that IS the `adoptEvidence` interface.
     const ManifestEntry entry = blobManifestEntry("b188.bin", "b188-content");
 
     /// Reset the counters after Pool::open (which may HEAD/GET gc/server-roots etc. during startup).
@@ -1585,7 +1585,7 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
     EXPECT_EQ(counting->writeTotal() + counting->publishTotal(), 0u) << "adoptEvidence must not PUT to the backend";
     EXPECT_EQ(counting->getTotal(), 0u) << "adoptEvidence must not GET from the backend";
 
-    /// The dep is recorded as trusted manifest evidence; the no-backend-op counts above are the B188
+    /// The dep is recorded as trusted manifest evidence; the no-backend-op counts above are the
     /// contract's primary guard.
     EXPECT_EQ(build->dependencyProof(entry.ref), BlobDependencyProof::TrustedManifest);
 
@@ -1603,7 +1603,7 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
 
 TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
 {
-    /// B167/B171 LIVENESS — the re-upload/condemn livelock, now closed by the build-root precommit edge.
+    /// LIVENESS — the re-upload/condemn livelock, now closed by the build-root precommit edge.
     ///
     /// THE BUG (before the fix): a blob H was referenced, dropped, and GC-condemned (everEdged ∧ InDeg=0,
     /// condemned in the retire view). A NEW build dedup-HITS H by content and must re-upload it from
@@ -1611,7 +1611,7 @@ TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
     /// zero-in-degree candidate every round, kept RE-CONDEMNING and exact-token-DELETING that fresh
     /// incarnation in the build's upload→commit window. The build never converged → livelock.
     ///
-    /// THE FIX (B171): protection is the build-root PRECOMMIT EDGE. PartWriteTxn B precommits its manifest (naming
+    /// THE FIX: protection is the build-root PRECOMMIT EDGE. PartWriteTxn B precommits its manifest (naming
     /// H) BEFORE the adversarial loop, so the GC fold lifts H to in-degree ≥ 1 — H is never even a
     /// zero-in-degree candidate and is SPARED every round until B promotes (the committed ref then pins H).
     ///
@@ -1666,7 +1666,7 @@ TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
     const ManifestId mid_b = build_b->stageManifest({blobManifestEntry("f", content)});
     build_b->precommitAdd(ns, "part_2", mid_b);
 
-    /// B190: use `putBlob` (holds source bytes). It detects the condemned observation and publishes
+    /// Use `putBlob` (holds source bytes). It detects the condemned observation and publishes
     /// unconditionally — no GET of the dying object.
     const auto ref_b = build_b->putBlob(h, BlobSource::fromString(content));
     ASSERT_EQ(ref_b.ref, h);

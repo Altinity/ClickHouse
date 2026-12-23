@@ -822,7 +822,7 @@ void runGcToFixpoint(const PoolPtr & s, Gc & gc, size_t max_rounds = 64)
 
 }
 
-/// B170 Task 4 acceptance: drive a full publish -> drop -> GC-to-delete lifecycle through a capturing
+/// Drive a full publish -> drop -> GC-to-delete lifecycle through a capturing
 /// sink and assert (a) the taxonomy of events is emitted, (b) EVERY event carries a non-empty reason,
 /// (c) the deleted blob's rows reconstruct its activate/release/condemn/delete chain in order.
 TEST(CASEvent, LifecycleReconstructionFromRows)

@@ -40,7 +40,7 @@ inline static constexpr uint64_t DEFAULT_MAX_REDIRECTS = 10;
 /// Gate for the `Expect: 100-continue` negotiation on a conditional write (If-None-Match / If-Match):
 /// `0` = disabled (never negotiate Expect); a positive `N` negotiates Expect for a conditional `PUT`
 /// whose body is at least `N` bytes, so the server can reject (e.g. 412) BEFORE the body is streamed
-/// (B118). The default is DISABLED: only a CAS conditional-write client raises this (see the
+/// The default is DISABLED: only a CAS conditional-write client raises this (see the
 /// single-attempt client built in `ObjectStorageBackend`), so non-CAS S3 traffic keeps upstream
 /// behaviour instead of negotiating Expect on large conditional PUTs it never negotiated before.
 inline static constexpr uint64_t DEFAULT_EXPECT_CONTINUE_MIN_BYTES = 0;

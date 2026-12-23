@@ -2444,7 +2444,7 @@ TEST(CASRefWriterAppendLane, WedgeResolutionJoinsTailCountersAndFoldsOverlay)
         << "both the wedge resolution and the ordinary commit fold their overlay in place at install";
 }
 
-/// B3: `Pool::wedgedRefLaneCount()` (the accessor `CasGcScheduler::gcHealth()` reads for
+/// `Pool::wedgedRefLaneCount()` (the accessor `CasGcScheduler::gcHealth()` reads for
 /// `system.cas_disks.namespaces_wedged`) must count EXACTLY the tables with a live
 /// wedge -- neither a cached-but-healthy table nor an unrelated table's own successful mutation may move
 /// it, and it must track the wedge's full lifecycle (0 -> 1 -> 0), not just a one-shot snapshot.

@@ -476,7 +476,7 @@ private:
 /// Builds the one authoritative ref-life key set used by ordinary GC and healthy `REBUILD`.
 /// Adapters run only after the catalog loop has frozen that set and attach observations by `at`-style
 /// lookup; unknown, absent, or `Creating` ids are counted and dropped.
-/// PROBE B2 — end-to-end transaction accounting for ONE round. Round-local, never persisted.
+/// APPLY-LEDGER PROBE — end-to-end transaction accounting for ONE round. Round-local, never persisted.
 ///
 /// The naive "intended vs applied" counter pair is VACUOUS: in the intake both counts increment in the
 /// same basic block, so they cannot differ. This ledger separates them across the whole pipeline
@@ -489,7 +489,7 @@ private:
 /// unmatched `-1` and a duplicate `+1` legitimately vanish inside the reducer and a flush-side mark
 /// would fire on healthy rounds. Loss INSIDE the reducer's own set collapse is a different class,
 /// covered by `CASGCUnmatchedRemoveDeltas` and by the mirror safety test in
-/// `gtest_cas_holey_list_detector.cpp`; probe B2 does not claim it.
+/// `gtest_cas_holey_list_detector.cpp`; the apply-ledger probe does not claim it.
 ///
 /// SINGLE-THREADED: the shard reducers run sequentially on the fold thread (`Gc::fold`), so `applied`
 /// needs no synchronisation. A future parallel reducer must revisit this.
@@ -1475,7 +1475,7 @@ private:
     /// read+validated: `nullopt` => ABSENT body (404; the caller decides per the 404 rule). A body that is
     /// PRESENT but fails refMatchesBody / manifestNamespaceMatches throws CORRUPTED_DATA.
     /// `txn_ordinal` stamps every delta this call pushes with the round-local ordinal of the ref
-    /// transaction that emitted it (probe B2 — see `TxnApplyLedger`).
+    /// transaction that emitted it (apply-ledger probe — see `TxnApplyLedger`).
     /// `staged_events`, when set and the store has an event sink, gets the manifest's `ManifestActivate` or
     /// `ManifestRelease` event with what the body alone tells; the caller completes and emits it once the
     /// transaction merges.
@@ -1796,7 +1796,7 @@ private:
     mutable std::mutex blob_chunk_mutex;
     BlobChunkSize blob_chunk_size;
 
-    /// Probe B1's two numbers for the round: the ref-log POSITIONS the sealed coverage declares covered
+    /// Cursor-count probe's two numbers for the round: the ref-log POSITIONS the sealed coverage declares covered
     /// (counted arithmetically over each namespace's cut -- not by listed ids, which under arithmetic
     /// intake say nothing about what was applied), and the ref logs that actually folded. They are EQUAL
     /// on every committed round (the fold throws otherwise) -- carrying them is what turns "they are
@@ -1806,7 +1806,7 @@ private:
     uint64_t logs_accounted_this_round = 0;
     uint64_t logs_applied_this_round = 0;
 
-    /// Probe B2's verdict for the round: ref transactions the round folded and merged but whose blob
+    /// Apply-ledger probe's verdict for the round: ref transactions the round folded and merged but whose blob
     /// deltas never reached a shard reducer. 0 on every COMMITTED round -- a nonzero value is
     /// accompanied by the fold's fail-closed throw, so the value only ever exists as the forensic
     /// record of a round that then failed.
