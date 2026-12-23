@@ -445,3 +445,23 @@ TEST(CASDiskGcWarning, OnlyAStoppedSchedulerIsWarnedAbout)
     (void)storage->stateMetrics(std::nullopt);
     EXPECT_EQ(log.count("is stopped on this server"), 1u) << log.captured();
 }
+
+/// `SYSTEM CAS GC START` is refused while the pool is not live, so the advice waits for the recovery.
+TEST(CASDiskGcWarning, APoolThatIsNotLiveIsWarnedAboutOnlyAfterItRecovers)
+{
+    const auto storage = openDiskWithGc(/*gc_enabled=*/true);
+    storage->startup();
+    SCOPE_EXIT({ storage->shutdown(); });
+    tests::ScopedLogCapture log(gcWarningLogger(*storage), "warning");
+    storage->gcStart();
+    storage->gcStop();
+
+    const auto pool = storage->store();
+    pool->setLifecycleForTest(PoolLifecycle::TransientNotLive);
+    (void)storage->stateMetrics(std::nullopt);
+    EXPECT_EQ(log.captured(), "");
+
+    pool->setLifecycleForTest(PoolLifecycle::Live);
+    (void)storage->stateMetrics(std::nullopt);
+    EXPECT_EQ(log.count("is stopped on this server"), 1u) << "the skipped warning used up the limit: " << log.captured();
+}

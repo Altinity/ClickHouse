@@ -504,8 +504,17 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics(const
 void ContentAddressedMetadataStorage::warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const
 {
     const bool stopped = live && live->state == Cas::GcLiveState::State::Stopped;
+    if (gc_enabled && !stopped)
+        return;
+
+    Cas::PoolPtr pool;
+    {
+        std::lock_guard lock(pointer_mutex);
+        pool = cas_store;
+    }
+    /// `SYSTEM CAS GC START` is refused unless the pool is live, so the advice waits, and so does the limiter below.
     /// `read_only` is set before the pool is published, so it is read only after a pool was seen.
-    if ((gc_enabled && !stopped) || !holdsMountedPoolIdentity() || read_only)
+    if (!pool || pool->lifecycle() != Cas::PoolLifecycle::Live || read_only)
         return;
 
     /// `LogSeriesLimiter` keys on the logger name, so the name carries the disk.

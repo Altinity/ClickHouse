@@ -824,7 +824,7 @@ private:
     mutable std::mutex last_fsck_mutex;
     mutable std::optional<Cas::FsckMetricsSample> last_fsck TSA_GUARDED_BY(last_fsck_mutex);
 
-    /// Warns, at most once per 10 minutes and disk, that this server reclaims no space on a mounted writable disk,
+    /// Warns, at most once per 10 minutes and disk, that this server reclaims no space on a live writable disk,
     /// because GC is disabled in the configuration or stopped. `live` is nullopt when the disk has no scheduler.
     void warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const;
 
