@@ -285,6 +285,8 @@ struct Reader
         /// the column overlaps it. The later header check reuses these flags.
         bool needs_header = false;
         bool needs_body = true;
+        /// Set after the Offset Index span of this page has been checked against the page header.
+        bool header_checked = false;
     };
 
     struct PageState
@@ -382,6 +384,10 @@ struct Reader
         PrefetchHandle column_index_prefetch;
         PrefetchHandle offset_index_prefetch;
         PrefetchHandle data_pages_prefetch;
+        /// Same bytes as `data_pages_prefetch`, registered only when constant subgroups may check
+        /// page headers. Split ranges from the two handles land in different prefetch sets, so a
+        /// header read cannot pull a page body that the later data-page prefetch has not started.
+        PrefetchHandle header_pages_prefetch;
         size_t data_pages_bytes = 0;
 
         /// Smaller prefetches for parts of bloom_filter_data_prefetch that we actually need.
@@ -653,8 +659,8 @@ struct Reader
     void determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out, MemoryUsageDiff & diff);
     /// Split `data_pages_prefetch` into the pages that intersect the row group's surviving ranges.
     /// `header_check_columns` is null for the normal decode split. Otherwise it marks columns whose
-    /// constant subgroups need page-header bytes, and the split emits those prefixes in the same range set
-    /// so the prefetcher can coalesce them.
+    /// constant subgroups need page-header bytes, and the split records on each page whether a later
+    /// header check or a later decode needs it. Page bodies stay on this handle.
     void splitDataPagesPrefetch(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, const std::vector<uint8_t> * header_check_columns);
 
     /// Guess how much memory ColumnSubchunk::{column, arrays_offsets} will use, per row.
@@ -678,9 +684,18 @@ struct Reader
         bool & out_all_null, Field & out_value) const;
 
     /// After every subgroup of the row group is classified, read the page headers that constant
-    /// subgroups skipped. Header ranges are split out of `data_pages_prefetch` and prefetched together,
-    /// so nearby headers share reads instead of one synchronous `readSync` per page.
+    /// subgroups skipped. Pages that no subgroup decodes are split out of `header_pages_prefetch`
+    /// and prefetched together, so nearby headers share reads instead of one synchronous `readSync`
+    /// per page. A page that a later subgroup still decodes is left unread here: its header is
+    /// checked from the full page when that page is prefetched for decode, so neighbouring mixed
+    /// pages stay one coalesced remote read.
     void prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff);
+
+    /// Check Offset Index spans of mixed pages that a constant subgroup skipped. The page bodies
+    /// are already prefetched for the later decode, so this does not issue a separate header read.
+    void checkConstantSubchunkPageHeaders(
+        ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        const RowSubgroup & row_subgroup, const RowGroup & row_group);
 
     /// Row count stored in a data page header, or empty when the page type does not give one.
     /// Shared by `initializeDataPage` and the constant-subchunk header check.

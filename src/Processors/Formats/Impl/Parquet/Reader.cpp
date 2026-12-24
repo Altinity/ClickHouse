@@ -1278,6 +1278,13 @@ void Reader::initializePrefetches()
                 size_t(column.meta->meta_data.data_page_offset),
                 column.data_pages_bytes + data_pages_extra_bytes,
                 data_pages_likely_to_be_used);
+            /// Header checks split this copy. The decode split of `data_pages_prefetch` stays unread
+            /// until a subgroup asks for the page, so the header stage cannot retain those bodies.
+            if (force_column_index_for_const)
+                column.header_pages_prefetch = prefetcher.registerRange(
+                    size_t(column.meta->meta_data.data_page_offset),
+                    column.data_pages_bytes + data_pages_extra_bytes,
+                    /*likely_to_be_used=*/ false);
         }
     }
 
@@ -2526,9 +2533,6 @@ void Reader::splitDataPagesPrefetch(
         }
     }
 
-    /// Header prefixes share this split with the page bodies. A later split of one page would put
-    /// that page's ranges in their own set, and those ranges could not coalesce with other pages.
-    constexpr size_t header_prefix_cap = 16 << 10;
     const bool check_headers = header_check_columns && (*header_check_columns)[column_idx];
 
     /// Pages and subgroups are both ordered by row. Advance one subgroup cursor and visit only
@@ -2572,21 +2576,9 @@ void Reader::splitDataPagesPrefetch(
             }
             column.data_pages.push_back(DataPage {
                 .meta = &loc, .end_row_idx = page_end, .needs_header = needs_header, .needs_body = needs_body});
-            const size_t page_offset = size_t(loc.offset);
-            const size_t page_size = size_t(loc.compressed_page_size);
-            if (needs_header && !needs_body
-                && page_size >= options.min_bytes_for_seek + header_prefix_cap)
-            {
-                /// Large page that no subgroup will decode. Read only the header prefix. The tail stays
-                /// out of the range set so a header prefetch cannot pull the body in as an incidental read.
-                page_byte_ranges.emplace_back(page_offset, header_prefix_cap);
-            }
-            else
-            {
-                /// A page that some subgroup will decode stays one range. The header check can use
-                /// those bytes, and decode does not need a second handle for the tail.
-                page_byte_ranges.emplace_back(page_offset, page_size);
-            }
+            /// Decode reads the whole page. The header check uses `header_pages_prefetch`, so this
+            /// range stays unread until a subgroup that decodes the page starts it.
+            page_byte_ranges.emplace_back(size_t(loc.offset), size_t(loc.compressed_page_size));
         }
     }
     chassert(!page_byte_ranges.empty());
@@ -2624,10 +2616,17 @@ void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk
         if (passes_filter && row_subgroup.filter.rows_pass < row_subgroup.filter.rows_total)
             passes_filter = !memoryIsZero(row_subgroup.filter.filter.data(), start_row_idx - row_subgroup.start_row_idx, end_row_idx - row_subgroup.start_row_idx);
 
+        /// A constant subgroup decodes nothing. A mixed page still needs its body later, and the
+        /// header check of that page waits until the body is prefetched, so start the full page now.
+        const bool need_mixed_header = subchunk.is_constant && end_row_idx > start_row_idx
+            && page.needs_header && page.needs_body && !page.header_checked;
+
         /// This subgroup's column is constant, so it decodes nothing. A page fully inside the
         /// subgroup is released below; a page shared with a neighbouring subgroup is left for it.
-        if (subchunk.is_constant)
+        if (subchunk.is_constant && !need_mixed_header)
             passes_filter = false;
+        else if (need_mixed_header)
+            passes_filter = true;
 
         if (passes_filter)
             out.push_back(&page.prefetch); // this subgroup needs this page
@@ -2942,7 +2941,13 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
     /// Column Index stage, whose diff is the one passed in here.
     chassert(diff.cur_stage > ReadStage::NotStarted && diff.cur_stage < ReadStage::Deliver);
 
+    /// Header prefixes live in their own range set. Only pages that no subgroup will decode are
+    /// read here. A mixed page is checked later from the full page prefetch, so this stage does
+    /// not split that page into a prefix and an unread tail.
+    constexpr size_t header_prefix_cap = 16 << 10;
+    std::vector<std::vector<PrefetchHandle>> header_reads(primitive_columns.size());
     std::vector<PrefetchHandle *> header_handles;
+
     for (size_t i = 0; i < primitive_columns.size(); ++i)
     {
         if (!header_check_columns[i])
@@ -2952,18 +2957,54 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
             throw Exception(ErrorCodes::INCORRECT_DATA, "Constant subgroup requires an offset index");
         if (column.data_pages.empty())
             splitDataPagesPrefetch(column, row_group, i, &header_check_columns);
+        if (!column.header_pages_prefetch)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Constant subgroup header check has no header range");
 
+        std::vector<std::pair<size_t, size_t>> header_byte_ranges;
+        header_reads[i].resize(column.data_pages.size());
         for (DataPage & page : column.data_pages)
         {
-            if (!page.needs_header)
+            /// A page that a later subgroup decodes keeps its body on `data_pages`. Checking its
+            /// header here would need a separate prefix read per page, because a coalesced prefix
+            /// read would also download the unread body.
+            if (!page.needs_header || page.needs_body)
                 continue;
 
             const size_t page_offset = static_cast<size_t>(page.meta->offset);
             const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
             if (page_size == 0 || page_offset > prefetcher.getFileSize() || page_size > prefetcher.getFileSize() - page_offset)
                 throw Exception(ErrorCodes::INCORRECT_DATA, "Offset index page is outside the file");
-            header_handles.push_back(&page.prefetch);
+
+            if (page_size >= options.min_bytes_for_seek + header_prefix_cap)
+            {
+                /// Large page that no subgroup will decode. The body stays out of this range set, and
+                /// the gap to the next header is at least the seek size, so the prefix prefetch does
+                /// not read the body.
+                header_byte_ranges.emplace_back(page_offset, header_prefix_cap);
+            }
+            else
+            {
+                header_byte_ranges.emplace_back(page_offset, page_size);
+            }
         }
+
+        if (header_byte_ranges.empty())
+        {
+            column.header_pages_prefetch.reset(&diff);
+            continue;
+        }
+
+        auto handles = prefetcher.splitRange(std::move(column.header_pages_prefetch), header_byte_ranges, /*likely_to_be_used=*/ false);
+        size_t handle_idx = 0;
+        for (size_t page_idx = 0; page_idx < column.data_pages.size(); ++page_idx)
+        {
+            if (!column.data_pages[page_idx].needs_header || column.data_pages[page_idx].needs_body)
+                continue;
+            header_reads[i][page_idx] = std::move(handles[handle_idx]);
+            header_handles.push_back(&header_reads[i][page_idx]);
+            ++handle_idx;
+        }
+        chassert(handle_idx == handles.size());
     }
 
     prefetcher.startPrefetch(header_handles, &diff);
@@ -2974,14 +3015,16 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
             continue;
         ColumnChunk & column = row_group.columns[i];
         const auto & locations = column.offset_index.page_locations;
-        for (DataPage & page : column.data_pages)
+        for (size_t data_page_idx = 0; data_page_idx < column.data_pages.size(); ++data_page_idx)
         {
-            const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
-            if (!page.needs_header)
+            DataPage & page = column.data_pages[data_page_idx];
+            if (!page.needs_header || page.needs_body)
                 continue;
 
+            const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
             const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
-            std::span<const char> header_bytes = prefetcher.getRangeData(page.prefetch);
+            PrefetchHandle & read = header_reads[i][data_page_idx];
+            std::span<const char> header_bytes = prefetcher.getRangeData(read);
             std::vector<char> grown;
             bool parsed = false;
             try
@@ -3007,9 +3050,37 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
 
             checkConstantPageHeader(column, primitive_columns[i], page_idx, size_t(row_group.meta->num_rows), header_bytes);
 
-            if (!page.needs_body)
-                page.prefetch.reset(&diff);
+            page.header_checked = true;
+            read.reset(&diff);
+            page.prefetch.reset(&diff);
         }
+    }
+}
+
+void Reader::checkConstantSubchunkPageHeaders(
+    ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    const RowSubgroup & row_subgroup, const RowGroup & row_group)
+{
+    if (column.data_pages.empty() || column.offset_index.page_locations.empty())
+        return;
+
+    const auto & locations = column.offset_index.page_locations;
+    const size_t subgroup_start = row_subgroup.start_row_idx;
+    const size_t subgroup_end = subgroup_start + row_subgroup.filter.rows_total;
+    for (DataPage & page : column.data_pages)
+    {
+        const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
+        if (page_start >= subgroup_end)
+            break;
+        if (page.end_row_idx <= subgroup_start || !page.needs_header || !page.needs_body || page.header_checked)
+            continue;
+        if (!page.prefetch)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Mixed constant page has no prefetched body for the header check");
+
+        const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
+        checkConstantPageHeader(
+            column, column_info, page_idx, size_t(row_group.meta->num_rows), prefetcher.getRangeData(page.prefetch));
+        page.header_checked = true;
     }
 }
 
@@ -3031,6 +3102,9 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         }
         else
         {
+            /// Mixed pages were not header-checked with the constant-only pages. Their bodies are
+            /// already prefetched, and the Offset Index span must match before the constant is used.
+            checkConstantSubchunkPageHeaders(column, column_info, row_subgroup, row_group);
             ProfileEvents::increment(ProfileEvents::ParquetConstantColumnSubchunks);
         }
 

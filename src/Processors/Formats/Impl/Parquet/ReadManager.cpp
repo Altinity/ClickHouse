@@ -1108,6 +1108,7 @@ void ReadManager::clearColumnChunk(ColumnChunk & column, MemoryUsageDiff & diff)
     /// because stages can be skipped e.g. if the row group was filtered out by bloom filter.
 
     column.data_pages_prefetch.reset(&diff);
+    column.header_pages_prefetch.reset(&diff);
     /// Release the live pruning reservation for the decoded dictionary (see `runTask` /
     /// `PruningMemoryReservation`). Must happen before `column = {}` below drops the handle.
     /// Free the dictionary buffers first, then release the reservation that covers them, so a
@@ -1124,6 +1125,7 @@ void ReadManager::clearColumnChunk(ColumnChunk & column, MemoryUsageDiff & diff)
     column.column_index_prefetch.reset(&diff);
     column.offset_index_prefetch.reset(&diff);
     column.data_pages_prefetch.reset(&diff);
+    column.header_pages_prefetch.reset(&diff);
     for (auto & block : column.bloom_filter_blocks)
         block.prefetch.reset(&diff);
 

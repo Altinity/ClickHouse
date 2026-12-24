@@ -1,0 +1,6 @@
+-- decode and constant subgroups return the same sum
+24903680	2621440
+24903680	2621440
+-- constant subgroups counted
+1
+OK
