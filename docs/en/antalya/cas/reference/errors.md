@@ -60,7 +60,7 @@ The phrase, not the code, says whether the rows of a failed write can still appe
 | `CAS write could not be committed (...); retrying later` | `NETWORK_ERROR` | Wrapper: the phrase in the brackets decides |
 | `CAS request did not complete (...); retrying later` | `NETWORK_ERROR` | A read or request gave up. The cause is in the brackets |
 | `impossible foreign interference` | `CORRUPTED_DATA` | Another writer's object at this table's key. The server remounts. [Wedged table](/antalya/cas/operations/troubleshooting#cas-commit-errors) |
-| `did not converge after ... decisions` | `NETWORK_ERROR` | A conditional write lost too many races with other writers: see [slow writes](/antalya/cas/operations/troubleshooting#slow-writes) |
+| `did not converge after ... decisions`, `did not converge after ... submissions`, `did not converge after ... attempts` | `NETWORK_ERROR` | A conditional write lost too many races with other writers: see [slow writes](/antalya/cas/operations/troubleshooting#slow-writes) |
 | `did not converge after ... walks` | `NETWORK_ERROR` | Recovery of a table's ref log kept restarting. The next touch retries |
 
 ## Table removal {#table-removal}

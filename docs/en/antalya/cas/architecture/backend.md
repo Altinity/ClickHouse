@@ -68,7 +68,7 @@ A write ends as one of `Committed`, `Declined`, `Conflict`, `Refused` or `GaveUp
 | Backoff after a fault | uniform in `[0, min(5000, 200 << (attempt - 1))]` ms |
 | Window of one request | `cas_request_window_ms`, counted from the start of that request |
 | Budget of one HTTP attempt | `cas_attempt_timeout_ms` |
-| Decisions of one conditional update | at most 100; then `NETWORK_ERROR`, message `did not converge after 100 decisions` |
+| Decisions of one conditional update | at most 100; then `NETWORK_ERROR`, message `did not converge after 100 decisions`. For `cas/ref_catalog` the message says `submissions`, or `attempts` when `GC` erases rows |
 | Recovery walks of a table | at most 8; the eighth failure surfaces its own error |
 | Blob publication attempts | at most 8 (`CasPartWriteTxn.cpp`); each retry publishes a fresh envelope |
 

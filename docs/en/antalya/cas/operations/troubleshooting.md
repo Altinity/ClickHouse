@@ -109,6 +109,7 @@ Code 210 (`NETWORK_ERROR`) covers every retry-later refusal. The message tells w
 | `refused until the mount lease renewal is confirmed` | The lease has too little time left. A read of table refs is refused with no store request. `CASAdmissionRefusedReads` rises | Retry after the renewal |
 | `lost or re-armed its lease` | The lease was lost and the server is remounting | Wait for `Live` |
 | `gave up at the lease deadline after zero attempt(s)`, for example from `CREATE TABLE` | Writes are paused. This step sent nothing | A `CREATE TABLE`: repeat it when the disk is `Live` |
+| `gave up at the policy deadline after zero attempt(s)`, for example from `CREATE TABLE` | One `cas_request_window_ms` ended before this step sent a write. The statement waited too long behind other catalog writes of this server, or its read of the catalog kept failing | A `CREATE TABLE`: repeat it. A `GC` round tries again by itself. If it happens often: [slow writes](#slow-writes) |
 | `was not sent: the mount lease has too little time left` | Writes are paused. The manifest upload was refused before any request. `CASRequestGaveUp`, `CASRetryLater` and `CASMountWritePauses` rise; `CASAdmissionRefusedWrites` does not | Retry when the disk is `Live` |
 
 1. Read `state`, `state_detail` and `last_lease_renewal_error` in `system.cas_disks`. [Bad state A](/antalya/cas/operations/health#writes-paused) lists the causes.
