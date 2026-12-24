@@ -2,6 +2,7 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcAdaptiveDeleteChunkSize.h>
 #include <Common/ThreadPool_fwd.h>
+#include <Common/setThreadName.h>
 #include <base/scope_guard.h>
 
 #include <atomic>
@@ -45,7 +46,7 @@ struct DeleteJobCallbacks
 
 /// Pool jobs use indices [0, count_workers - 1). The round thread owns the last index.
 /// All accepted jobs finish before any borrowed callbacks or inputs are released.
-DeleteJobsResult runDeleteJobs(ThreadPool & pool, size_t count_workers, const DeleteJobCallbacks & callbacks);
+DeleteJobsResult runDeleteJobs(ThreadPool & pool, ThreadName thread_name, size_t count_workers, const DeleteJobCallbacks & callbacks);
 
 /// The worker guard owns cleanup. A shortened retry obtains new parameters within the same assignment.
 struct DeleteAssignment

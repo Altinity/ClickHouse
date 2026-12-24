@@ -277,7 +277,7 @@ void runIntentDeleteWave(
         for (size_t index = 0; index < workers; ++index)
             operations.emplace_back(op.forConcurrentWorker([&] { return !wave.isStopped(); }));
         const auto owner_check = OwnerScope::effectiveCheck();
-        const auto jobs = runDeleteJobs(dependencies.pool, workers, DeleteJobCallbacks{
+        const auto jobs = runDeleteJobs(dependencies.pool, ThreadName::CAS_GC_INTENT_DELETE, workers, DeleteJobCallbacks{
             .run_worker = [&](size_t index)
             {
                 std::optional<OwnerScope> owner;

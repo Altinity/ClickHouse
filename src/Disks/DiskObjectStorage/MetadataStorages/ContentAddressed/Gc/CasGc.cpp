@@ -906,7 +906,7 @@ BlobDeleteJobsResult Gc::runRedeleteIoJobs(
     ThreadPool & pool, const size_t count_workers, const CasOperation & op, const Liveness & liveness,
     const std::function<void(CasOperation &)> & job)
 {
-    return runDeleteJobs(pool, count_workers, {
+    return runDeleteJobs(pool, ThreadName::CAS_GC_REDELETE, count_workers, {
         .run_worker = [&, admitted_generation = op.generation()](size_t)
         {
             CasOperation job_op = store->openRequests().resume(admitted_generation, liveness);

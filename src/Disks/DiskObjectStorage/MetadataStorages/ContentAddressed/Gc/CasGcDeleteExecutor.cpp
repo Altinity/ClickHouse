@@ -8,11 +8,11 @@
 namespace DB::Cas
 {
 
-DeleteJobsResult runDeleteJobs(ThreadPool & pool, size_t count_workers, const DeleteJobCallbacks & callbacks)
+DeleteJobsResult runDeleteJobs(ThreadPool & pool, ThreadName thread_name, size_t count_workers, const DeleteJobCallbacks & callbacks)
 {
     chassert(count_workers);
     DeleteJobsResult result;
-    ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::CAS_GC_REDELETE);
+    ThreadPoolCallbackRunnerLocal<void> runner(pool, thread_name);
     std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
     handles.reserve(count_workers);
     SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
