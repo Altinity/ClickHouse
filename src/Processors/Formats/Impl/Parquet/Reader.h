@@ -349,6 +349,22 @@ struct Reader
         /// Whether ParquetConstantColumnChunks was already incremented for this chunk.
         bool constant_event_reported = false;
 
+        /// Per-page constant info from the Column Index (see applyColumnIndex and
+        /// detectConstantSubchunk). Populated only when the column index is loaded, indexed by data
+        /// page. `value` is in the decoded domain, which is also the output domain because columns
+        /// that need a cast are not eligible. Empty when unavailable.
+        /// `is_const` is set only when the page has no nulls and min_value == max_value. Bounds are
+        /// always valid and truncation only widens them, so that equality proves one exact value
+        /// even though the Column Index has no per-page exactness flag. Never set for floating-point
+        /// types: NaN is excluded from statistics and +0.0 == -0.0.
+        struct PageConstInfo
+        {
+            bool is_const = false;
+            bool all_null = false;
+            Field value;
+        };
+        std::vector<PageConstInfo> page_const_info;
+
         /// Prefetches.
         /// TODO [parquet]: Check that all handles and tokens are reset after correct stages.
         PrefetchHandle bloom_filter_header_prefetch;
@@ -629,7 +645,7 @@ struct Reader
     /// Call after prewhere is done on row subgroup. Un-requests prefetch for fully filtered out pages,
     /// adds pages that need prefetch to `out`. Must be called in order.
     /// May assign dictionary_page_prefetch.
-    void determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out);
+    void determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out);
 
     /// Guess how much memory ColumnSubchunk::{column, arrays_offsets} will use, per row.
     double estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const;
@@ -641,6 +657,14 @@ struct Reader
     /// column.constant_value.
     void detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group) const;
     bool constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const;
+
+    /// Using the per-page Column Index info, decide whether `column` is constant over the row range
+    /// [start_row, end_row). Returns true and sets out_all_null / out_value when every overlapping
+    /// page is all-null, or every overlapping page holds the same single value.
+    bool detectConstantSubchunk(
+        const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        size_t start_row, size_t end_row, size_t row_group_num_rows,
+        bool & out_all_null, Field & out_value) const;
 
     /// Returns mutable column because some of the recursive calls require it,
     /// e.g. ColumnArray::create does assumeMutable() on the nested columns.

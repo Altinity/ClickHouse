@@ -57,6 +57,7 @@ namespace ProfileEvents
     extern const Event ParquetReadPages;
     extern const Event ParquetPrunedPages;
     extern const Event ParquetConstantColumnChunks;
+    extern const Event ParquetConstantColumnSubchunks;
     extern const Event ParquetFooterSecondRead;
 }
 
@@ -1229,8 +1230,16 @@ void Reader::initializePrefetches()
                     max_header_length, /*likely_to_be_used=*/ true, bloom_group);
             }
 
+            /// Force-load the Column Index for an eligible column even without a predicate, so
+            /// detectConstantSubchunk can run. Needs the Offset Index too (page to row mapping).
+            const bool force_column_index_for_const =
+                options.format.parquet.use_column_index_for_constant_columns
+                && constColumnMaterializationEligible(primitive_columns[column_idx])
+                && column.meta->__isset.column_index_offset && column.meta->__isset.column_index_length
+                && column.meta->__isset.offset_index_offset && column.meta->__isset.offset_index_length;
+
             /// Offset index.
-            if (use_offset_index &&
+            if ((use_offset_index || force_column_index_for_const) &&
                 column.meta->__isset.offset_index_offset && column.meta->__isset.offset_index_length)
             {
                 column.offset_index_prefetch = prefetcher.registerRange(
@@ -1239,7 +1248,7 @@ void Reader::initializePrefetches()
             }
 
             /// Column index.
-            column.use_column_index = !primitive_columns[column_idx].column_index_conditions.empty()
+            column.use_column_index = (!primitive_columns[column_idx].column_index_conditions.empty() || force_column_index_for_const)
                 && column.offset_index_prefetch
                 && column.meta->__isset.column_index_offset && column.meta->__isset.column_index_length;
             if (column.use_column_index)
@@ -2096,7 +2105,8 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
     try
     {
         chassert(column.use_column_index);
-        chassert(!column_info.column_index_conditions.empty());
+        /// column_index_conditions may be empty when the Column Index was loaded only for
+        /// detectConstantSubchunk. Then per-page constant info is recorded and no page is pruned.
 
         auto data = prefetcher.getRangeData(column.column_index_prefetch);
         parq::ColumnIndex column_index;
@@ -2114,6 +2124,12 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
         /// against, which may differ from decoded_type - see cast_stats_to_output_type.
         const IDataType & output_block_type = *extended_sample_block_data_types.at(column_info.idx_in_output_block);
 
+        const bool record_page_const =
+            options.format.parquet.use_column_index_for_constant_columns
+            && constColumnMaterializationEligible(column_info) && !column.is_constant;
+        if (record_page_const)
+            column.page_const_info.assign(num_pages, ColumnChunk::PageConstInfo{});
+
         Hyperrectangle hyperrectangle(extended_sample_block.columns(), Range::createWholeUniverse());
         size_t prev_row_idx = 0; // start of the latest range of rows that pass filter
         size_t pruned_pages = 0;
@@ -2124,6 +2140,12 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
 
             bool always_null = !column_index.null_pages.empty() && column_index.null_pages[page_idx];
             bool can_be_null = !column_index.__isset.null_counts || column_index.null_counts[page_idx] != 0;
+
+            /// Trust an all-null page only when a null map is required. A Column Index that
+            /// contradicts a footer null_count of 0 is left to the normal decode path.
+            /// A required column cannot contain nulls even when the Column Index omits null_counts.
+            if (record_page_const)
+                column.page_const_info[page_idx].all_null = nullable && column.need_null_map && always_null;
 
             if (nullable && always_null)
             {
@@ -2137,6 +2159,25 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
             {
                 column_info.decoder.decodeField(column_index.min_values[page_idx], /*is_max=*/ false, *column_info.decoded_type, output_block_type, range.left);
                 column_info.decoder.decodeField(column_index.max_values[page_idx], /*is_max=*/ true, *column_info.decoded_type, output_block_type, range.right);
+
+                /// Record a single decoded value before adjustRangeFromIndexIfNeeded mutates the
+                /// range for null and default handling. Missing null_counts means the page may
+                /// contain nulls, so the page is not treated as constant.
+                const bool page_can_be_null = nullable && can_be_null;
+                if (record_page_const && !page_can_be_null
+                    && !WhichDataType(*column_info.decoded_type).isFloat()
+                    && column_index.min_values[page_idx] == column_index.max_values[page_idx])
+                {
+                    Field value;
+                    column_info.decoder.decodeField(
+                        column_index.min_values[page_idx], /*is_max=*/ false,
+                        *column_info.decoded_type, *column_info.decoded_type, value);
+                    if (!value.isNull())
+                    {
+                        column.page_const_info[page_idx].is_const = true;
+                        column.page_const_info[page_idx].value = std::move(value);
+                    }
+                }
 
                 /// Nullability is checked against each extracted condition below. A nullable
                 /// ClickHouse output can therefore keep the finite range from the column index.
@@ -2204,7 +2245,8 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                 column.row_ranges_after_column_index.emplace_back(0, size_t(row_group.meta->num_rows));
             return;
         }
-        e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 to ignore");
+        e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 and "
+            "input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
         throw;
     }
 }
@@ -2389,6 +2431,29 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
             }
             if (options.format.defaults_for_omitted_fields)
                 row_subgroup.block_missing_values.init(sample_block->columns());
+
+            /// For each column that is not already constant over the whole chunk, check whether
+            /// this subgroup's pages are a single value according to the Column Index.
+            if (row_group.need_to_process)
+            {
+                for (size_t i = 0; i < primitive_columns.size(); ++i)
+                {
+                    ColumnChunk & column = row_group.columns[i];
+                    if (column.is_constant)
+                        continue;
+                    bool all_null = false;
+                    Field value;
+                    if (detectConstantSubchunk(
+                            column, primitive_columns[i], substart, subend,
+                            size_t(row_group.meta->num_rows), all_null, value))
+                    {
+                        ColumnSubchunk & subchunk = row_subgroup.columns[i];
+                        subchunk.is_constant = true;
+                        subchunk.is_all_null = all_null;
+                        subchunk.constant_value = std::move(value);
+                    }
+                }
+            }
         }
     }
     row_group.intersected_row_ranges_after_column_index = std::move(row_ranges);
@@ -2427,7 +2492,7 @@ void Reader::decodeOffsetIndex(ColumnChunk & column, const RowGroup & row_group)
     }
 }
 
-void Reader::determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out)
+void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out)
 {
     chassert(row_subgroup.filter.rows_pass > 0);
     if (column.is_constant)
@@ -2495,6 +2560,11 @@ void Reader::determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & 
         bool passes_filter = row_subgroup.filter.rows_pass > 0 && end_row_idx > start_row_idx;
         if (passes_filter && row_subgroup.filter.rows_pass < row_subgroup.filter.rows_total)
             passes_filter = !memoryIsZero(row_subgroup.filter.filter.data(), start_row_idx - row_subgroup.start_row_idx, end_row_idx - row_subgroup.start_row_idx);
+
+        /// This subgroup's column is constant, so it decodes nothing. A page fully inside the
+        /// subgroup is released below; a page shared with a neighbouring subgroup is left for it.
+        if (subchunk.is_constant)
+            passes_filter = false;
 
         if (passes_filter)
             out.push_back(&page.prefetch); // this subgroup needs this page
@@ -2649,18 +2719,101 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     column.constant_value = std::move(value);
 }
 
+bool Reader::detectConstantSubchunk(
+    const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    size_t start_row, size_t end_row, size_t row_group_num_rows,
+    bool & out_all_null, Field & out_value) const
+{
+    if (column.page_const_info.empty())
+        return false;
+    const size_t num_pages = column.offset_index.page_locations.size();
+    if (num_pages == 0 || column.page_const_info.size() != num_pages)
+        return false;
+
+    bool any = false;
+    bool all_pages_null = true;
+    bool all_pages_const_same = true;
+    Field value;
+    bool value_set = false;
+
+    for (size_t p = 0; p < num_pages; ++p)
+    {
+        const size_t p_start = static_cast<size_t>(column.offset_index.page_locations[p].first_row_index);
+        const size_t p_end = (p + 1 < num_pages)
+            ? static_cast<size_t>(column.offset_index.page_locations[p + 1].first_row_index)
+            : row_group_num_rows;
+        if (p_start >= end_row)
+            break;
+        if (p_end <= start_row)
+            continue;
+
+        any = true;
+        const auto & pci = column.page_const_info[p];
+        if (!pci.all_null)
+            all_pages_null = false;
+        if (pci.is_const)
+        {
+            if (!value_set)
+            {
+                value = pci.value;
+                value_set = true;
+            }
+            else if (value != pci.value)
+            {
+                all_pages_const_same = false;
+            }
+        }
+        else
+        {
+            all_pages_const_same = false;
+        }
+    }
+
+    if (!any)
+        return false;
+
+    if (all_pages_null)
+    {
+        const bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
+        if (column_info.output_nullable)
+            out_value = Null{};
+        else if (null_as_default)
+            out_value = column_info.output_type->getDefault();
+        else
+            return false;
+        out_all_null = true;
+        return true;
+    }
+
+    if (all_pages_const_same && value_set)
+    {
+        out_all_null = false;
+        out_value = value;
+        return true;
+    }
+
+    return false;
+}
+
 void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
 {
-    if (column.is_constant)
+    if (column.is_constant || subchunk.is_constant)
     {
-        subchunk.is_constant = true;
-        subchunk.constant_value = column.constant_value;
-        subchunk.is_all_null = column.is_all_null;
-
-        if (!column.constant_event_reported)
+        if (column.is_constant)
         {
-            column.constant_event_reported = true;
-            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
+            subchunk.is_constant = true;
+            subchunk.constant_value = column.constant_value;
+            subchunk.is_all_null = column.is_all_null;
+
+            if (!column.constant_event_reported)
+            {
+                column.constant_event_reported = true;
+                ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
+            }
+        }
+        else
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnSubchunks);
         }
 
         OutputColumnState & state = row_subgroup.output.at(column_info.idx_in_output_block);
