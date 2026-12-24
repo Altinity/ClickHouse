@@ -1273,16 +1273,16 @@ TEST(CASRefCatalogRemoval, DeleteCompletedRemovingRequiresExactAdoptedProofAndAd
     auto cut = CasRefCatalog::read(op, layout);
     const uint64_t writes_after_seed = backend->writes(layout.refCatalogKey());
     EXPECT_FALSE(CasRefCatalog::isConfirmedRemoving(removing, held_parent));
-    EXPECT_NE(deleteConfirmedRemovingForTest(op, layout, held_parent, noAuthorityRefresh),
-        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, held_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::NoRowsLeft);
 
     CasFoldSeal mismatched_parent;
     mismatched_parent.ref_lives.emplace(UInt128{8}, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
     EXPECT_FALSE(CasRefCatalog::isConfirmedRemoving(removing, mismatched_parent));
-    EXPECT_NE(deleteConfirmedRemovingForTest(op, layout, mismatched_parent, noAuthorityRefresh),
-        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, mismatched_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::NoRowsLeft);
 
     CasFoldSeal ready_parent;
     ready_parent.ref_lives.emplace(removing.incarnation, RefLifeFoldState{

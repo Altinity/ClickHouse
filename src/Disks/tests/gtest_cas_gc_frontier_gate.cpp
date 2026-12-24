@@ -3958,6 +3958,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         CasRefCatalog::CatalogDrainProgress progress;
         std::optional<CasRefCatalog::ConfirmedRemovingDeleteOutcome> outcome;
         int code = 0;
+        String message;
         std::promise<void> holding;
         std::latch release(1);
         std::future<void> holder;
@@ -4002,6 +4003,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
             catch (const DB::Exception & e)
             {
                 code = e.code();
+                message = e.message();
             }
         });
         const auto ready = wait.wait_for(std::chrono::seconds(5));
@@ -4018,6 +4020,11 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         else
             EXPECT_FALSE(outcome);
         EXPECT_EQ(code, end == End::Stop ? DB::ErrorCodes::ABORTED : end == End::Deadline ? DB::ErrorCodes::NETWORK_ERROR : 0);
+        if (end == End::Deadline)
+        {
+            EXPECT_NE(message.find("gave up at the policy deadline after zero attempt(s)"), String::npos) << message;
+            EXPECT_NE(message.find("'" + key + "'"), String::npos) << message;
+        }
         ASSERT_TRUE(cut.etag);
         ASSERT_TRUE(token);
         EXPECT_TRUE(identicalToken(*cut.etag, *token));
@@ -4519,8 +4526,7 @@ TEST(CASGCFrontierGate, DepositionAfterTheBatchLeavesBothRowsErased)
     });
 
     Gc gc(store, kGc);
-    EXPECT_THROW(gc.runRegularRound(), DB::Exception)
-        << "a leader deposed inside its own drain must not finish the round";
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "pre-fold drain lost authority", [&] { gc.runRegularRound(); });
     EXPECT_TRUE(deposed) << "the round must have read the catalog after the batch write";
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_writes_before + 1)
         << "the two rows shared one catalog write";
