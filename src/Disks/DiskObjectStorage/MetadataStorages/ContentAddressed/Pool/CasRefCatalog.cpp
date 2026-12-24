@@ -9,6 +9,7 @@
 #include <fmt/format.h>
 #include <algorithm>
 #include <exception>
+#include <set>
 #include <span>
 #include <variant>
 
@@ -624,21 +625,8 @@ public:
             return;
 
         for (const auto & life : lives_pending_deletion)
-        {
-            // Allocate the marker before the callback so recording a successful announcement cannot fail afterwards.
-            const auto [it, inserted] = progress.announced.emplace(life.ns.string(), life.incarnation);
-            if (!inserted)
-                continue;
-            try
-            {
+            if (announced.emplace(life.ns.string(), life.incarnation).second)
                 before_erase(life);
-            }
-            catch (...)
-            {
-                progress.announced.erase(it);
-                throw;
-            }
-        }
     }
 
     /// A write whose outcome stayed unknown can land after a later read, so the flag is never cleared.
@@ -706,6 +694,7 @@ public:
 private:
     CasRefCatalog::CatalogDrainProgress & progress;
     std::vector<NamespaceLifeId> lives_pending_deletion;
+    std::set<std::pair<String, UInt128>> announced;
     size_t first_committed_index = 0;
     bool own_write_may_have_landed = false;
 };

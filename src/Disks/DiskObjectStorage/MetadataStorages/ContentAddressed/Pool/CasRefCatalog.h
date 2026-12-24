@@ -7,7 +7,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <functional>
 #include <optional>
-#include <set>
 #include <vector>
 
 namespace DB::Cas
@@ -134,8 +133,6 @@ public:
     /// What a drain did so far. It grows while `deleteConfirmedRemovingRows` runs and stays valid after it throws.
     struct CatalogDrainProgress
     {
-        /// Lives already passed to `before_erase`, by namespace and incarnation, so no retry announces one twice.
-        std::set<std::pair<String, UInt128>> announced;
         /// Lives that are gone from the catalog: the erased `Removing` rows, whoever erased or replaced them, and the
         /// `Creating` rows the drain cancelled.
         std::vector<NamespaceLifeId> retired_lives;
@@ -157,8 +154,8 @@ public:
     ///  - `refresh_authority` runs in every attempt, between the catalog read and the write, for a caller whose
     ///    liveness is a cached flag. It must bound its requests by the `Retry` it receives. A refresh that cannot
     ///    prove authority must leave `op` unadmitted; the attempt then sends nothing.
-    ///  - `before_erase` runs once per life, before the first write that could erase its row. If it throws, that
-    ///    write is not sent, and a later call announces the life again.
+    ///  - `before_erase` runs once per life in one call, before the first write that could erase its row. If it
+    ///    throws, that write is not sent. A later call announces the life again.
     ///
     /// `catalog` is replaced by the last complete catalog this call read, also when the call throws.
     ///

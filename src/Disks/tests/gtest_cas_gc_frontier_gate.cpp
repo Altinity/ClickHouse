@@ -3774,8 +3774,8 @@ TEST(CASCatalogLifecycleReconciler, AFailingAnnouncementSendsNoErase)
 
     const auto result = reconciler.reconcile(noAuthorityRefresh, announce);
     EXPECT_EQ(result.catalog_resolution, CatalogResolution::DrainComplete);
-    EXPECT_EQ(attempts, (std::vector<NamespaceLifeId>{first, second, second}));
-    EXPECT_EQ(announced, (std::vector<NamespaceLifeId>{first, second}));
+    EXPECT_EQ(attempts, (std::vector<NamespaceLifeId>{first, second, first, second}));
+    EXPECT_EQ(announced, (std::vector<NamespaceLifeId>{first, first, second}));
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 1u);
     EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
     EXPECT_EQ(reconciler.completedErases(), 2u);
