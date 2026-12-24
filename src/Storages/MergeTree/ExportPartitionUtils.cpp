@@ -1149,11 +1149,6 @@ namespace
         return direction == SortDirection::ASCENDING ? SortDirection::DESCENDING : SortDirection::ASCENDING;
     }
 
-    const char * sortDirectionName(SortDirection direction)
-    {
-        return direction == SortDirection::ASCENDING ? "ascending" : "descending";
-    }
-
     /// An export keeps the row order of a part, so the destination sort order `(d_0, ..., d_{k-1})` holds exactly when
     /// the source sorting key `(s_0, ..., s_{n-1})` has `k <= n` and every `d_i` is `s_i` or a monotonic function of it,
     /// in the same direction. A non-strict function (`day`) is only allowed as the last element. An empty destination
@@ -1272,8 +1267,8 @@ namespace
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Cannot export: the destination sort order element {} ('{}') is {}, but the source sorting key element {} "
                     "('{}') makes the exported data sorted in the {} direction.",
-                    i, destination_name, sortDirectionName(destination_direction), i, source_name,
-                    sortDirectionName(effective_source_direction));
+                    i, destination_name, magic_enum::enum_name(destination_direction), i, source_name,
+                    magic_enum::enum_name(effective_source_direction));
 
             if (!is_strict && i + 1 < destination_size)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
@@ -1373,7 +1368,11 @@ namespace
             }
 
             const String timezone = context->getSettingsRef()[Setting::iceberg_partition_timezone];
-            auto order_by = make_intrusive<ASTExpressionList>();
+            /// `getKeyFromAST` only unwraps a `tuple`, any other node is taken for a single key element.
+            auto order_by = make_intrusive<ASTFunction>();
+            order_by->name = "tuple";
+            order_by->arguments = make_intrusive<ASTExpressionList>();
+            order_by->children.push_back(order_by->arguments);
             for (UInt32 i = 0; i < fields->size(); ++i)
             {
                 const auto field = fields->getObject(i);
@@ -1416,7 +1415,7 @@ namespace
                 auto element = make_intrusive<ASTStorageOrderByElement>();
                 element->direction = direction == "asc" ? 1 : -1;
                 element->children.push_back(std::move(transform_ast));
-                order_by->children.push_back(std::move(element));
+                order_by->arguments->children.push_back(std::move(element));
             }
 
             return KeyDescription::getKeyFromAST(order_by, destination_columns, /*virtuals=*/ {}, context);
