@@ -271,17 +271,6 @@ FileCategory inspectFileCategory(const String & relative_path);
 
 KeyDescription getSortingKeyDescriptionFromMetadata(
     Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context);
-
-/// Same as `getSortingKeyDescriptionFromMetadata`, but for a caller that validates against the sort order.
-/// A sort order that cannot be represented as a ClickHouse key (a multi-argument transform, a transform with no ClickHouse
-/// equivalent, an unknown source column, ...) throws `BAD_ARGUMENTS` instead of being dropped or truncated, so the
-/// returned key always has exactly one element per field of the default sort order.
-/// `nulls_first` receives, for every element, whether the `null-order` of the Iceberg field is `nulls-first`.
-KeyDescription getStrictSortingKeyDescriptionFromMetadata(
-    Poco::JSON::Object::Ptr metadata_object,
-    const NamesAndTypesList & ch_schema,
-    ContextPtr local_context,
-    std::vector<bool> & nulls_first);
 /// Returns Iceberg/Spark-style display string for sort order, e.g. "id desc, hour(ts) asc".
 std::optional<String> getSortingKeyDisplayStringFromMetadata(
     Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema);

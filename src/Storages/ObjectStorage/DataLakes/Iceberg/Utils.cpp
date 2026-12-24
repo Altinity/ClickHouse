@@ -2135,19 +2135,7 @@ std::pair<Poco::JSON::Object::Ptr, Int32> parseTableSchemaV1Method(const Poco::J
     return {schema, current_schema_id};
 }
 
-/// Shared implementation of `getSortingKeyDescriptionFromMetadata` and `getStrictSortingKeyDescriptionFromMetadata`.
-///
-/// In the lenient mode (`strict == false`) a sort order that cannot be represented as a ClickHouse key is dropped
-/// (or truncated to its representable prefix), because the sort order is only an optimization hint for reads.
-/// In the strict mode it is an error instead: a caller that validates against the sort order must not take an
-/// unrepresentable one for a weaker or an empty one. In the strict mode `nulls_first` receives, for every field, whether
-/// the Iceberg `null-order` of the field is `nulls-first`.
-static KeyDescription parseSortingKeyDescription(
-    Poco::JSON::Object::Ptr metadata_object,
-    const NamesAndTypesList & ch_schema,
-    ContextPtr local_context,
-    bool strict,
-    std::vector<bool> * nulls_first)
+KeyDescription getSortingKeyDescriptionFromMetadata(Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context)
 {
     // sort-orders / default-sort-order-id are optional in Iceberg V1 metadata
     // (required only from V2); an unsorted table uses the no-op order-id 0.
@@ -2156,7 +2144,6 @@ static KeyDescription parseSortingKeyDescription(
         return KeyDescription{};
     auto sort_order_id = metadata_object->getValue<Int64>(f_default_sort_order_id);
     Poco::JSON::Array::Ptr sort_orders = metadata_object->getArray(f_sort_orders);
-    bool found_sort_order = false;
     std::unordered_map<Int64, String> source_id_to_column_name;
     auto [schema, current_schema_id] = parseTableSchemaV2Method(metadata_object);
 
@@ -2178,7 +2165,6 @@ static KeyDescription parseSortingKeyDescription(
         auto sort_order = sort_orders->getObject(i);
         if (sort_order->getValue<Int64>(f_order_id) != sort_order_id)
             continue;
-        found_sort_order = true;
         auto fields = sort_order->getArray(f_fields);
         for (UInt32 field_index = 0; field_index < fields->size(); ++field_index)
         {
@@ -2189,74 +2175,31 @@ static KeyDescription parseSortingKeyDescription(
             /// guaranteed sorted by prefixes — never by a suffix — so stop at the first
             /// unrepresentable field and return only the prefix before it.
             if (field->has(f_source_ids))
-            {
-                if (strict)
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                        "The Iceberg sort order field {} uses a multi-argument transform, which is not supported", field_index);
                 break;
-            }
 
             if (!field->has(f_source_id))
-            {
-                if (strict)
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                        "The Iceberg sort order field {} has no `{}`", field_index, f_source_id);
                 break;
-            }
 
             auto source_id = field->getValue<Int64>(f_source_id);
-            String column_name;
-            if (strict)
-            {
-                const auto column_it = source_id_to_column_name.find(source_id);
-                if (column_it == source_id_to_column_name.end())
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                        "The Iceberg sort order field {} refers to `{}` {}, which is not in the current schema",
-                        field_index, f_source_id, source_id);
-                column_name = column_it->second;
-            }
-            else
-            {
-                column_name = source_id_to_column_name[source_id];
-            }
+            auto column_name = source_id_to_column_name[source_id];
             int direction = field->getValue<String>(f_direction) == "asc" ? 1 : -1;
             auto iceberg_transform_name = field->getValue<String>(f_transform);
             std::optional<TransformAndArgument> clickhouse_transform_name;
-            if (strict)
+            try
             {
                 clickhouse_transform_name = parseTransformAndArgument(iceberg_transform_name,
                     local_context->getSettingsRef()[Setting::iceberg_partition_timezone]);
             }
-            else
+            catch (const Exception & e)
             {
-                try
-                {
-                    clickhouse_transform_name = parseTransformAndArgument(iceberg_transform_name,
-                        local_context->getSettingsRef()[Setting::iceberg_partition_timezone]);
-                }
-                catch (const Exception & e)
-                {
-                    if (e.code() != ErrorCodes::BAD_ARGUMENTS)
-                        throw;
-                }
+                if (e.code() != ErrorCodes::BAD_ARGUMENTS)
+                    throw;
             }
             if (!clickhouse_transform_name.has_value())
             {
-                if (strict)
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                        "The Iceberg sort order field {} uses the transform '{}', which has no ClickHouse equivalent",
-                        field_index, iceberg_transform_name);
-
                 /// An unknown or malformed transform is not a reason to reject the table: an Iceberg
                 /// sort order is only an optimization hint, so drop it and read/write the table as unsorted.
                 return KeyDescription{};
-            }
-            if (strict && nulls_first)
-            {
-                if (!field->has("null-order"))
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                        "The Iceberg sort order field {} has no `null-order`", field_index);
-                nulls_first->push_back(Poco::toLower(field->getValue<String>("null-order")) == "nulls-first");
             }
             /// Quote the column name so identifiers with special characters (e.g. `@timestamp`)
             /// produce a parseable ORDER BY clause.
@@ -2285,29 +2228,10 @@ static KeyDescription parseSortingKeyDescription(
         }
         break;
     }
-    /// The no-op order 0 stands for an unsorted table and does not have to be listed.
-    if (strict && !found_sort_order && sort_order_id != 0)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "The default sort order {} of the Iceberg table is not among its sort orders", sort_order_id);
     if (order_by_str.empty())
         return KeyDescription{};
     order_by_str.pop_back();
     return KeyDescription::parse(order_by_str, column_description, {}, local_context, true);
-}
-
-KeyDescription getSortingKeyDescriptionFromMetadata(Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context)
-{
-    return parseSortingKeyDescription(metadata_object, ch_schema, local_context, /* strict */ false, /* nulls_first */ nullptr);
-}
-
-KeyDescription getStrictSortingKeyDescriptionFromMetadata(
-    Poco::JSON::Object::Ptr metadata_object,
-    const NamesAndTypesList & ch_schema,
-    ContextPtr local_context,
-    std::vector<bool> & nulls_first)
-{
-    nulls_first.clear();
-    return parseSortingKeyDescription(metadata_object, ch_schema, local_context, /* strict */ true, &nulls_first);
 }
 
 /// Format a multi-argument partition field for display in Iceberg/Spark style, e.g. "bucket(16, a, b)".

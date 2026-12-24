@@ -50,6 +50,8 @@
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTExpressionList.h>
+#include <Parsers/ASTOrderByElement.h>
+#include <Poco/String.h>
 #include <Functions/CastOverloadResolver.h>
 #include <Functions/IFunction.h>
 #include <Interpreters/castColumn.h>
@@ -1302,6 +1304,124 @@ namespace
     }
 
 #if USE_AVRO
+    namespace
+    {
+        /// The default sort order of an Iceberg table as a ClickHouse key with one element per field, and the `null-order`
+        /// of each field. Unlike the Iceberg read path, a field that cannot be represented is an error and not a shorter key,
+        /// because the check must not take an unrepresentable sort order for a weaker one.
+        KeyDescription getIcebergSortKey(
+            const Poco::JSON::Object::Ptr & metadata_object,
+            const ColumnsDescription & destination_columns,
+            const ContextPtr & context,
+            std::vector<bool> & nulls_first)
+        {
+            if (!metadata_object->has(Iceberg::f_default_sort_order_id) || !metadata_object->has(Iceberg::f_sort_orders))
+                return {};
+
+            const auto sort_order_id = metadata_object->getValue<Int64>(Iceberg::f_default_sort_order_id);
+            const auto sort_orders = metadata_object->getArray(Iceberg::f_sort_orders);
+
+            Poco::JSON::Object::Ptr sort_order;
+            for (UInt32 i = 0; i < sort_orders->size(); ++i)
+            {
+                auto candidate = sort_orders->getObject(i);
+                if (candidate->getValue<Int64>(Iceberg::f_order_id) == sort_order_id)
+                {
+                    sort_order = candidate;
+                    break;
+                }
+            }
+
+            if (!sort_order)
+            {
+                /// The order 0 stands for an unsorted table and does not have to be listed.
+                if (sort_order_id == 0)
+                    return {};
+
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export to Iceberg table: the default sort order {} is not among its sort orders.", sort_order_id);
+            }
+
+            const auto fields = sort_order->getArray(Iceberg::f_fields);
+            if (!fields || fields->size() == 0)
+                return {};
+
+            const auto current_schema_id = metadata_object->getValue<Int64>(Iceberg::f_current_schema_id);
+            std::unordered_map<Int32, String> source_id_to_column_name;
+            {
+                const auto schemas = metadata_object->getArray(Iceberg::f_schemas);
+                bool found_schema = false;
+                for (UInt32 i = 0; i < schemas->size() && !found_schema; ++i)
+                {
+                    const auto schema = schemas->getObject(i);
+                    if (schema->getValue<Int64>(Iceberg::f_schema_id) != current_schema_id)
+                        continue;
+
+                    found_schema = true;
+                    const auto schema_fields = schema->getArray(Iceberg::f_fields);
+                    for (UInt32 j = 0; j < schema_fields->size(); ++j)
+                    {
+                        const auto schema_field = schema_fields->getObject(j);
+                        source_id_to_column_name[schema_field->getValue<Int32>(Iceberg::f_id)] = schema_field->getValue<String>(Iceberg::f_name);
+                    }
+                }
+
+                if (!found_schema)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: current-schema-id '{}' does not resolve to a schema.", current_schema_id);
+            }
+
+            const String timezone = context->getSettingsRef()[Setting::iceberg_partition_timezone];
+            auto order_by = make_intrusive<ASTExpressionList>();
+            for (UInt32 i = 0; i < fields->size(); ++i)
+            {
+                const auto field = fields->getObject(i);
+
+                /// Iceberg V3 multi-argument transforms use `source-ids` instead of `source-id`.
+                if (field->has(Iceberg::f_source_ids) || !field->has(Iceberg::f_source_id))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: the destination sort order field {} uses a multi-argument transform, "
+                        "which is not supported.", i);
+
+                const auto source_id = field->getValue<Int32>(Iceberg::f_source_id);
+                const auto column_it = source_id_to_column_name.find(source_id);
+                if (column_it == source_id_to_column_name.end())
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: the destination sort order field {} refers to source_id {}, "
+                        "which is not part of the current schema.", i, source_id);
+
+                const auto transform = field->getValue<String>(Iceberg::f_transform);
+                /// `void` stands for a constant, which no data is sorted by.
+                ASTPtr transform_ast;
+                if (Poco::toLower(transform) != "void")
+                    transform_ast = Iceberg::getASTFromTransform(transform, column_it->second, timezone);
+                if (!transform_ast)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: the destination sort order field on column '{}' uses the transform "
+                        "'{}', which has no ClickHouse equivalent.", column_it->second, transform);
+
+                const auto direction = Poco::toLower(field->getValue<String>(Iceberg::f_direction));
+                if (direction != "asc" && direction != "desc")
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: the destination sort order field on column '{}' has the unknown "
+                        "direction '{}'.", column_it->second, direction);
+
+                if (!field->has("null-order"))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: the destination sort order field on column '{}' has no `null-order`.",
+                        column_it->second);
+                nulls_first.push_back(Poco::toLower(field->getValue<String>("null-order")) == "nulls-first");
+
+                auto element = make_intrusive<ASTStorageOrderByElement>();
+                element->direction = direction == "asc" ? 1 : -1;
+                element->children.push_back(std::move(transform_ast));
+                order_by->children.push_back(std::move(element));
+            }
+
+            return KeyDescription::getKeyFromAST(order_by, destination_columns, /*virtuals=*/ {}, context);
+        }
+    }
+
     void verifyDestinationIcebergSortOrderCompatibility(
         const std::string & iceberg_metadata_json,
         const StorageMetadataPtr & source_metadata,
@@ -1313,8 +1433,11 @@ namespace
 
         /// Built over the destination types the metadata defines, not the in-memory columns of the destination table.
         std::vector<bool> nulls_first;
-        const auto destination_key = Iceberg::getStrictSortingKeyDescriptionFromMetadata(
-            metadata_object, destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypesList(), context, nulls_first);
+        const auto destination_key = getIcebergSortKey(
+            metadata_object,
+            ColumnsDescription::fromNamesAndTypes(destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypes()),
+            context,
+            nulls_first);
 
         verifySortKeyCompatibility(*source_metadata, destination_key, nulls_first, context);
     }
