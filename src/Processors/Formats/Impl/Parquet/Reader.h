@@ -280,6 +280,11 @@ struct Reader
         const parq::PageLocation * meta;
         size_t end_row_idx = 0;
         PrefetchHandle prefetch {};
+        /// Set when the page split classifies constant subgroups. `needs_header` means some
+        /// constant subgroup overlaps the page. `needs_body` means some subgroup that decodes
+        /// the column overlaps it. The later header check reuses these flags.
+        bool needs_header = false;
+        bool needs_body = true;
     };
 
     struct PageState

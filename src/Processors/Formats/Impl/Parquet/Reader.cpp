@@ -2530,47 +2530,50 @@ void Reader::splitDataPagesPrefetch(
     /// that page's ranges in their own set, and those ranges could not coalesce with other pages.
     constexpr size_t header_prefix_cap = 16 << 10;
     const bool check_headers = header_check_columns && (*header_check_columns)[column_idx];
-    std::vector<uint8_t> page_needs_header;
-    std::vector<uint8_t> page_needs_body;
-    if (check_headers)
-    {
-        page_needs_header.assign(locations.size(), 0);
-        page_needs_body.assign(locations.size(), 0);
-        for (const RowSubgroup & subgroup : row_group.subgroups)
-        {
-            const size_t sg_start = subgroup.start_row_idx;
-            const size_t sg_end = sg_start + subgroup.filter.rows_total;
-            const bool subgroup_constant = subgroup.columns[column_idx].is_constant;
-            for (size_t page_idx = 0; page_idx < locations.size(); ++page_idx)
-            {
-                const size_t page_start = static_cast<size_t>(locations[page_idx].first_row_index);
-                const size_t page_end = page_idx + 1 < locations.size()
-                    ? static_cast<size_t>(locations[page_idx + 1].first_row_index)
-                    : static_cast<size_t>(row_group.meta->num_rows);
-                if (page_start >= sg_end || page_end <= sg_start)
-                    continue;
-                if (subgroup_constant)
-                    page_needs_header[page_idx] = 1;
-                else if (subgroup.filter.rows_pass > 0)
-                    page_needs_body[page_idx] = 1;
-            }
-        }
-    }
 
+    /// Pages and subgroups are both ordered by row. Advance one subgroup cursor and visit only
+    /// the subgroups that can overlap the current page, instead of scanning every page for every
+    /// subgroup. The flags stay on `DataPage` for the later header check.
+    size_t subgroup_idx = 0;
     size_t ranges_idx = 0;
     for (size_t page_idx = 0; page_idx < locations.size(); ++page_idx)
     {
         const auto & loc = locations[page_idx];
-        while (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].second <= size_t(loc.first_row_index))
+        const size_t page_start = size_t(loc.first_row_index);
+        while (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].second <= page_start)
             ++ranges_idx;
         size_t page_end = size_t(page_idx + 1 < locations.size() ? locations[page_idx + 1].first_row_index : row_group.meta->num_rows);
+        if (check_headers)
+        {
+            while (subgroup_idx < row_group.subgroups.size()
+                   && row_group.subgroups[subgroup_idx].start_row_idx + row_group.subgroups[subgroup_idx].filter.rows_total <= page_start)
+                ++subgroup_idx;
+        }
         if (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].first < page_end)
         {
-            column.data_pages.push_back(DataPage {.meta = &loc, .end_row_idx = page_end});
+            bool needs_header = false;
+            bool needs_body = !check_headers;
+            if (check_headers)
+            {
+                for (size_t j = subgroup_idx; j < row_group.subgroups.size(); ++j)
+                {
+                    const RowSubgroup & subgroup = row_group.subgroups[j];
+                    const size_t sg_start = subgroup.start_row_idx;
+                    if (sg_start >= page_end)
+                        break;
+                    const size_t sg_end = sg_start + subgroup.filter.rows_total;
+                    if (page_start >= sg_end || page_end <= sg_start)
+                        continue;
+                    if (subgroup.columns[column_idx].is_constant)
+                        needs_header = true;
+                    else if (subgroup.filter.rows_pass > 0)
+                        needs_body = true;
+                }
+            }
+            column.data_pages.push_back(DataPage {
+                .meta = &loc, .end_row_idx = page_end, .needs_header = needs_header, .needs_body = needs_body});
             const size_t page_offset = size_t(loc.offset);
             const size_t page_size = size_t(loc.compressed_page_size);
-            const bool needs_header = check_headers && page_needs_header[page_idx];
-            const bool needs_body = !check_headers || page_needs_body[page_idx];
             if (needs_header && !needs_body
                 && page_size >= options.min_bytes_for_seek + header_prefix_cap)
             {
@@ -2952,21 +2955,7 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
 
         for (DataPage & page : column.data_pages)
         {
-            bool overlaps_constant = false;
-            const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
-            for (const RowSubgroup & subgroup : row_group.subgroups)
-            {
-                if (!subgroup.columns[i].is_constant)
-                    continue;
-                const size_t sg_start = subgroup.start_row_idx;
-                const size_t sg_end = sg_start + subgroup.filter.rows_total;
-                if (page_start < sg_end && page.end_row_idx > sg_start)
-                {
-                    overlaps_constant = true;
-                    break;
-                }
-            }
-            if (!overlaps_constant)
+            if (!page.needs_header)
                 continue;
 
             const size_t page_offset = static_cast<size_t>(page.meta->offset);
@@ -2988,21 +2977,7 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
         for (DataPage & page : column.data_pages)
         {
             const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
-            bool overlaps_constant = false;
-            bool needs_body = false;
-            const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
-            for (const RowSubgroup & subgroup : row_group.subgroups)
-            {
-                const size_t sg_start = subgroup.start_row_idx;
-                const size_t sg_end = sg_start + subgroup.filter.rows_total;
-                if (page_start >= sg_end || page.end_row_idx <= sg_start)
-                    continue;
-                if (subgroup.columns[i].is_constant)
-                    overlaps_constant = true;
-                else if (subgroup.filter.rows_pass > 0)
-                    needs_body = true;
-            }
-            if (!overlaps_constant)
+            if (!page.needs_header)
                 continue;
 
             const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
@@ -3032,7 +3007,7 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
 
             checkConstantPageHeader(column, primitive_columns[i], page_idx, size_t(row_group.meta->num_rows), header_bytes);
 
-            if (!needs_body)
+            if (!page.needs_body)
                 page.prefetch.reset(&diff);
         }
     }
