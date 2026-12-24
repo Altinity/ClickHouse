@@ -590,7 +590,7 @@ public:
     bool hasPending() const { return !lives_pending_deletion.empty(); }
     void dropPending() { lives_pending_deletion.clear(); }
 
-    void selectConfirmed(const RefCatalog & catalog, const CasFoldSeal & parent)
+    void collectConfirmedLives(const RefCatalog & catalog, const CasFoldSeal & parent)
     {
         for (const auto & row : catalog.entries)
         {
@@ -601,7 +601,7 @@ public:
         progress.retired_lives.reserve(progress.retired_lives.size() + lives_pending_deletion.size());
     }
 
-    /// `catalog` is the one `selectConfirmed` took the lives from, so the pending lives follow its row order.
+    /// `catalog` is the one `collectConfirmedLives` took the lives from, so the pending lives follow its row order.
     RefCatalog makeCatalogWithoutPendingLives(const RefCatalog & catalog) const
     {
         RefCatalog candidate;
@@ -758,7 +758,7 @@ DeleteOutcome deleteConfirmedRemovingRowsImpl(
             if (!op.admitted())
                 return std::nullopt;
 
-            deletion_state.selectConfirmed(cut.catalog, parent);
+            deletion_state.collectConfirmedLives(cut.catalog, parent);
             if (!deletion_state.hasPending())
                 return std::nullopt;
 
