@@ -1644,15 +1644,15 @@ TEST(CASRefCatalogRemoval, AConflictedEraseSendsTheNextWriteFromAReadTakenAfterT
         << "and the next erase write comes from that read: " << renderJournal(journal_since);
 }
 
-/// The authority refresh before a retried erase runs right after the pause (none after the first refusal), before the
-/// catalog read the erase is conditioned on, so no request of its own sits between that read and the erase.
+/// Every erase attempt, the retried ones included, refreshes the authority after the lane's catalog read and before
+/// the write conditioned on that read, so an authority read before the pause or the wait for the lane never allows a write.
 TEST(CASRefCatalogRemoval, EachRetriedEraseRefreshesAuthorityAfterReadingItsLaneBase)
 {
     auto backend = std::make_shared<WriteCountingBackend>();
     DB::Cas::tests::FakeClock clock;
     CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
     requests.setNowFnForTest(clock.nowFn());
-    const Layout layout("erase-refresh-before-read");
+    const Layout layout("erase-refresh-after-read");
     std::vector<size_t> journal_sizes_at_pause;
     std::vector<size_t> journal_sizes_at_refresh;
     String timeline;
