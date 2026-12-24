@@ -2149,6 +2149,77 @@ TEST(CASGCRedeleteConcurrency, OutcomeBudgetCapsAuditRowsButNotDeletes)
     EXPECT_EQ(deleted_total, kBlobs) << "`deleted` counts every delete, not only those with an audit row";
 }
 
+/// With no redelete cap one round answers every pending delete, and its counters follow the store's answers, not the
+/// capped audit rows. One body disappears and one is replaced between the `HEAD` and the delete.
+TEST(CASGCRedeleteConcurrency, CountersMatchTheAnswersOfAWaveAboveFiveThousandDeletes)
+{
+    constexpr uint64_t kWave = 5010;
+    constexpr uint64_t kGone = 2001;
+    constexpr uint64_t kReplacedInWave = 3003;
+    constexpr uint64_t kAuditRows = 3;
+    auto backend = std::make_shared<RedeleteDiagnosticsBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    auto store = openPoolWithIoConcurrency(backend, 4, /*gc_shards*/ 1, kAuditRows);
+    ASSERT_EQ(store->poolConfig().gc_round_redelete_budget, 0u);
+    Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
+    ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc, kWave));
+
+    bool pending = false;
+    for (int i = 0; i < 8 && !pending; ++i)
+    {
+        const RoundReport rep = runRegularRoundReclaiming(gc);
+        store->renewWatermarkOnce();
+        ASSERT_EQ(rep.bodies_deleted, 0u);
+        pending = rep.intent_confirmed == kWave;
+    }
+    ASSERT_TRUE(pending) << "the bodies never became pending together";
+
+    const String gone_key = blobKeyOf(*store, kGone);
+    const String replaced_key = blobKeyOf(*store, kReplacedInWave);
+    backend->delete_chunk_hook = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        for (const auto & removal : removals)
+        {
+            if (removal.key == gone_key)
+                EXPECT_EQ(backend->remove(removal.key, removal.expected_token, access), Backend::RawRemoval::Removed);
+            else if (removal.key == replaced_key)
+                EXPECT_TRUE(backend->write(removal.key, "a new body", removal.expected_token, access).has_value());
+        }
+    };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    gc.setPhaseSink(recordPendingDeletes(rows));
+    const RoundReport rep = runRegularRoundReclaiming(gc);
+    gc.setPhaseSink({});
+    backend->delete_chunk_hook = {};
+
+    EXPECT_EQ(rep.deleted, kWave - 1) << "every answer except the replaced one, the absent one included";
+    EXPECT_EQ(rep.absent, 1u);
+    EXPECT_EQ(rep.replaced, 1u);
+    EXPECT_EQ(rep.bodies_deleted, kWave) << "every pending delete was answered in one round";
+    EXPECT_EQ(rep.body_delete_failed, 0u);
+    EXPECT_EQ(rep.spared, 0u);
+
+    ASSERT_EQ(rows->rows.size(), 1u);
+    EXPECT_EQ(rows->last(GcKey::blob_delete_errors), 0u);
+    EXPECT_EQ(rows->last(GcKey::outcome_rows_dropped), kWave - kAuditRows);
+    std::map<String, std::vector<OutcomeRow>> logs;
+    collectOutcomeLogs(*backend, logs);
+    size_t audit_rows = 0;
+    for (const auto & [key, log] : logs)
+        audit_rows += log.size();
+    EXPECT_EQ(audit_rows, kAuditRows);
+
+    OperationForTest op(*backend);
+    const auto replacement = (*op).read(replaced_key, Retry::standard());
+    ASSERT_TRUE(replacement.has_value());
+    EXPECT_EQ(replacement->bytes, "a new body");
+    size_t survivors = 0;
+    for (uint64_t blob = 1; blob <= kWave; ++blob)
+        survivors += objectPresent(*backend, blobKeyOf(*store, blob));
+    EXPECT_EQ(survivors, 1u);
+}
+
 TEST(CASGCRedeleteConcurrency, RoundsWithoutRedeletesWriteNoOutcomeLog)
 {
     auto backend = std::make_shared<InMemoryBackend>();

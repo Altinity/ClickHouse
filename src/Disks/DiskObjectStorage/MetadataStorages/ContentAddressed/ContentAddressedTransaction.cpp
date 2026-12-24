@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasInlineCandidateWriteBuffer.h>
 #include <IO/ReadBuffer.h>
 #include <IO/ReadBufferFromFile.h>
@@ -25,6 +26,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/HashTable/Hash.h>
+#include <Common/LockMemoryExceptionInThread.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
 #include <Common/ThreadPool.h>
@@ -237,9 +239,8 @@ ContentAddressedTransaction::~ContentAddressedTransaction()
             /// A destructor must not throw. But a failed abandon can leave a LIVE-epoch precommit
             /// binding that neither GC nor the (prior-epoch-scoped) stale-precommit sweep reclaims
             /// until this mount remounts -- that must be diagnosable, not silently swallowed.
-            tryLogCurrentException(getLogger("ContentAddressedTransaction"),
-                                   "abandoning a build during transaction destruction "
-                                   "(a live precommit binding may persist until remount)");
+            Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction",
+                "abandoning a build during transaction destruction (a live precommit binding may persist until remount)");
         }
     }
 }
@@ -252,13 +253,13 @@ ContentAddressedTransaction::stagingFor(const ContentAddressedMetadataStorage::R
     if (it != parts.end())
         return it->second;
     /// Reading through `getView` leaves the retained view behind, so the unlink burst's memoized
-    /// ForceFresh proof (`force_fresh_validated_refs`) can start from this read instead of repeating it.
+    /// `ForceFresh` resolve (`force_fresh_resolved_refs`) can start from this read instead of repeating it.
     /// The record is inserted only after the read succeeds, so a throwing `getView` leaves no empty record.
     std::optional<Cas::ManifestRef> base;
     if (const auto view = metadata_storage.partAccess()->getView({r.ns, r.ref}, Cas::Freshness::ForceFresh))
     {
         base = view->manifestId().ref;
-        force_fresh_validated_refs.insert(r.refKey().cacheKey());
+        force_fresh_resolved_refs.insert(r.refKey().cacheKey());
     }
     PartStaging & st = parts[key];
     st.base_manifest_ref = base;
@@ -304,7 +305,7 @@ void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & sta
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("ContentAddressedTransaction"), "removing a private staging object");
+        Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction", "removing a private staging object");
     }
 }
 }
@@ -518,8 +519,8 @@ void ContentAddressedTransaction::confirmCopySources(const Cas::RootNamespace & 
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("ContentAddressedTransaction"),
-                fmt::format("while abandoning the build of {}/{} after its copy source was not confirmed", ns.string(), ref));
+            Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction",
+                "while abandoning the build of {}/{} after its copy source was not confirmed", ns.string(), ref);
         }
     };
     const auto access = metadata_storage.partAccess();
@@ -690,7 +691,7 @@ std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const
     const auto header_len = pool->poolMeta().blob_header_len;
     String header(header_len, '\0');
     staged->readStrict(header.data(), header.size());
-    const auto decoded = Cas::decodeEnvelopeHeader(header, header_len + size, Cas::ObjectKind::Blob);
+    const auto decoded = Cas::decodeEnvelopeHeader(header, Cas::ObjectKind::Blob);
 
     if (decoded.header_len != header_len)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected envelope length {} in staging object {}", decoded.header_len, staged_payload->staging_path);
@@ -826,12 +827,8 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
             throw Exception(ErrorCodes::ABORTED,
                 "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
-        /// Capture the exact `CommitOutcome` IMMEDIATELY -- into the caller-provided slot, before
-        /// the scratch-build cleanup and the test-only after-promote hook below (which can run
-        /// arbitrary test code) -- so a later throw cannot lose it (publish before any throwable
-        /// post-commit work).
-        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
-        out_slot = oc;   /// always created=false here: this block only runs once `existing_ref_view` already resolved
+        /// `created` is false here: the ref existed before this commit, so the rollback never drops it.
+        out_slot = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
         /// Test-only: models a concurrent writer racing in right after this transaction's own
         /// confirm (e.g. repointing `ref` again). A no-op in production.
         metadata_storage.runAfterPromoteHookForTest({ns, ref});
@@ -844,8 +841,8 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
             }
             catch (...)
             {
-                tryLogCurrentException(getLogger("ContentAddressedTransaction"),
-                    fmt::format("abandoning the scratch build of {}/{} after its repoint was published", ns.string(), ref));
+                Cas::logCurrentExceptionNoThrow("ContentAddressedTransaction",
+                    "abandoning the scratch build of {}/{} after its repoint was published", ns.string(), ref);
             }
             st.build.reset();      /// never re-abandon this build from the destructor
         }
@@ -877,13 +874,10 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         throw Exception(ErrorCodes::ABORTED,
             "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
-    /// The exact, in-lane-derived `created` from `promoteBuild` replaces the racy pre-check this used
-    /// to be (`existsRef` before promote, which a concurrent writer could invalidate in the window
-    /// before the promote's own append confirms). Captured into `out_slot` IMMEDIATELY -- before the
-    /// test-only after-promote hook below (which can run arbitrary test code) or `st.build.reset()`
-    /// -- so a later throw there cannot lose it.
-    const Cas::CommitOutcome oc = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), manifest_id);
-    out_slot = oc;
+    /// `created` comes from the append itself: a check before the promote could race with a concurrent writer.
+    /// Moved into the slot, not copied: the ref is durable, and a throw before the slot is written would hide it
+    /// from the rollback.
+    out_slot = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), manifest_id);
     /// The rollback must already know which manifest this attempt published.
     fiu_do_on(FailPoints::cas_fail_after_part_promote,
     {
@@ -899,7 +893,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
 
 void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &)
 {
-    throwIfFailed("commit");
+    throwIfFinished("commit");
 
     /// Operation gate (rev.7 §1). A commit with staged parts to publish is a `Write` (throws the typed
     /// Vanished [D5] refusal on a Vanished disk); a commit with nothing to publish is the DROP/rename path -- its ref mutations
@@ -914,7 +908,7 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         /// normal empty commit runs.
         committed = true;
         releaseStagedFiles();
-        force_fresh_validated_refs.clear();
+        force_fresh_resolved_refs.clear();
         return;
     }
 
@@ -962,18 +956,20 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         /// Publication may already have moved inline bytes out of staged entries into blob upload requests.
         /// Retrying requires a new transaction with fresh entries.
         failure = Failure::Publication;
-        /// Compensating rollback. Best-effort: a ref we cannot unpublish becomes unreferenced debris
-        /// (GC-reclaimed); never mask the original failure with a rollback failure. Only a slot whose
+        /// Compensating rollback. Best-effort: a ref we cannot unpublish stays live, and the failure is only
+        /// logged and counted; never mask the original failure with a rollback failure. Only a slot whose
         /// outcome `created` is true names a ref THIS commit made durable for the first time; a
         /// repoint of an already-committed ref (created=false) is pre-existing data and is never
         /// dropped. `dropRefIfMatches` additionally guards against a concurrent repoint of the SAME ref
         /// since this call's own publish: it removes the ref only if it still names the exact
         /// `manifest_ref` this commit bound, leaving a newer binding untouched.
-        /// Owed to the failed commit: a stopped owner must not leave a ref of that commit live.
+        /// Owed to the failed commit: neither a memory limit of this thread nor a stopped owner may leave a ref of that
+        /// commit live.
+        LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         const auto owed = Cas::OwnerScope::owed();
-        for (const auto & oc : part_outcomes)
+        for (auto & oc : part_outcomes)
             if (oc && oc->created)
-                metadata_storage.partAccess()->dropRefIfMatches({oc->ns, oc->ref}, oc->manifest_ref);
+                metadata_storage.partAccess()->dropRefIfMatches({std::move(oc->ns), std::move(oc->ref)}, oc->manifest_ref);
         throw;
     }
     committed = true;
@@ -983,9 +979,9 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         st.borrowed_blob_sources_by_path.clear();
     /// Uploads are complete. Readers opened during the transaction can still own their staging files.
     releaseStagedFiles();
-    /// This transaction's unlinkFile ForceFresh-proof memoization is scoped to this transaction only;
+    /// This transaction's `unlinkFile` record of refs resolved `ForceFresh` is scoped to this transaction only;
     /// clear it alongside the other per-transaction state resets above.
-    force_fresh_validated_refs.clear();
+    force_fresh_resolved_refs.clear();
 }
 
 TransactionCommitOutcomeVariant ContentAddressedTransaction::tryCommit(const TransactionCommitOptionsVariant & options)
@@ -1166,6 +1162,7 @@ void ContentAddressedTransaction::registerFinalizedPartFile(
     const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size, const std::shared_ptr<StagedPartFilePayload> & staged_payload)
 {
     std::lock_guard lock(file_registration_mutex);
+    throwIfFinished("registerFinalizedPartFile");
     auto & part_staging = stagingFor(route);
     const bool had_build = bool(part_staging.build);
     buildFor(route, part_staging);
@@ -1366,6 +1363,7 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
             });
     }
 
+    throwIfFinished("writeFile");
     auto p = Cas::parsePartFilePath(path);
     auto r = p ? metadata_storage.route(*p) : std::nullopt;
     if (!r || r->file.empty())
@@ -1652,8 +1650,9 @@ void ContentAddressedTransaction::throwIfFailed(std::string_view operation) cons
 
 void ContentAddressedTransaction::throwIfFinished(std::string_view operation) const
 {
-    /// Published entries can outlive their payloads. A failed publication or part rename can
-    /// leave entries partially moved. Reject transfers before touching staging or durable refs.
+    /// Published entries can outlive their payloads, and nothing publishes a change staged after `commit`.
+    /// A failed publication or part rename can leave entries partially moved. Reject the operation before
+    /// touching staging or durable refs.
     throwIfFailed(operation);
     if (committed)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -1698,7 +1697,9 @@ void ContentAddressedTransaction::createHardLink(const std::string & path_from, 
     }
 
     /// Carry forward from the COMMITTED source part: resolve it fresh, find the named entry, record a
-    /// TOKENLESS W-EVIDENCE dep for its blob (no HEAD before precommit; promote re-proves it). The decode is
+    /// TOKENLESS W-EVIDENCE dep for its blob (no HEAD before precommit). The promote gate requires a
+    /// dependency proof for every blob leaf and a live precommit owner; it probes no blob, a missing
+    /// adopted body is fsck's to report. The decode is
     /// served from the manifest cache when warm, so a burst of hardlinks from one source part costs no
     /// manifest request after the first.
     auto resolved = metadata_storage.partAccess()->resolveCopySource(src->refKey());
@@ -2136,6 +2137,7 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
         return;
     if (auto r = routeOf(path); r && !r->file.empty())
     {
+        throwIfFinished("unlinkFile");
         auto & st = stagingFor(*r);
         const bool staged_here = std::any_of(st.entries.begin(), st.entries.end(),
                            [&](const Cas::ManifestEntry & e) { return e.path == r->file; });
@@ -2148,11 +2150,11 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
             /// unlinks every file of the part through THIS transaction right before removeDirectory.
             /// The first unlink resolves ForceFresh; the rest of the burst reads the retained view.
             const String memo_key = r->refKey().cacheKey();
-            const bool already_proven = force_fresh_validated_refs.contains(memo_key);
+            const bool already_resolved = force_fresh_resolved_refs.contains(memo_key);
             const auto view = metadata_storage.partAccess()->getView(
-                r->refKey(), already_proven ? Cas::Freshness::CachedForLoad : Cas::Freshness::ForceFresh);
-            if (view && !already_proven)
-                force_fresh_validated_refs.insert(memo_key);
+                r->refKey(), already_resolved ? Cas::Freshness::CachedForLoad : Cas::Freshness::ForceFresh);
+            if (view && !already_resolved)
+                force_fresh_resolved_refs.insert(memo_key);
             if (!view || !view->hasFile(r->file))
             {
                 if (if_exists)
@@ -2259,8 +2261,8 @@ void fanOutBlobUploads(
     /// One result slot per unique ref, pre-sized so element addresses are STABLE: each task writes ONLY
     /// its own slot (no data race on the vector) and the vector never reallocates. Declared BEFORE the
     /// runner and the drain guard so it OUTLIVES them — the drain guard joins every scheduled task before
-    /// `result_slots` is destroyed on EVERY path, including a throw raised during the dispatch loop below (the
-    /// B90 lesson, `threadPoolCallbackRunner.h:68`). Tasks capture only owning/value state: a stable slot
+    /// `result_slots` is destroyed on EVERY path, including a throw raised during the dispatch loop below.
+    /// Tasks capture only owning/value state: a stable slot
     /// pointer, the request by value (its source is captured by value too), and the txn pointer whose
     /// pointee outlives the runner.
     std::vector<std::optional<BlobUploadResult>> result_slots(grouped.size());
@@ -2289,8 +2291,8 @@ void fanOutBlobUploads(
         /// before `results` and the upload sources are destroyed — including when the dispatch loop
         /// throws (an `on_dispatch`/`after_enqueue` seam, or a scheduling failure mid-loop). Declared
         /// AFTER `handles`/`runner` so it runs FIRST on scope exit, joining while both are still alive;
-        /// `waitForAllToFinish` only waits (never throws), so it is safe on the unwinding path (the B90
-        /// lesson, `threadPoolCallbackRunner.h:68`).
+        /// `waitForAllToFinish` only waits (never throws), so it is safe on the unwinding path (see
+        /// `ThreadPoolCallbackRunnerLocal`).
         SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
         /// Read on the publishing thread, so every worker is stopped, or not, as its publisher would be.
         const std::function<void()> upload_stop = UploadStopScope::current();

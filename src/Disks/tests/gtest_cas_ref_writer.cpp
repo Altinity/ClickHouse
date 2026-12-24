@@ -2444,7 +2444,7 @@ TEST(CASRefWriterAppendLane, WedgeResolutionJoinsTailCountersAndFoldsOverlay)
         << "both the wedge resolution and the ordinary commit fold their overlay in place at install";
 }
 
-/// B3: `Pool::wedgedRefLaneCount()` (the accessor `CasGcScheduler::gcHealth()` reads for
+/// `Pool::wedgedRefLaneCount()` (the accessor `CasGcScheduler::gcHealth()` reads for
 /// `system.cas_disks.namespaces_wedged`) must count EXACTLY the tables with a live
 /// wedge -- neither a cached-but-healthy table nor an unrelated table's own successful mutation may move
 /// it, and it must track the wedge's full lifecycle (0 -> 1 -> 0), not just a one-shot snapshot.
@@ -7314,6 +7314,67 @@ TEST(CASRefWriterNamespaceRemoval, OwnDropRefusesAWriterThatHoldsTheRuntimeWitho
     EXPECT_NE(writer.get().find("is Removing: positive ref mutation admission is closed"), String::npos);
     EXPECT_EQ(backend->getCount(layout.refCatalogKey()), catalog_gets);
     EXPECT_FALSE(journalHasLogPut(backend, log_prefix));
+}
+
+/// An append validated before a remount is refused at its id allocation, by the detached runtime's flag alone.
+TEST(CASRefWriterRemount, SupersededLeaderIsRefusedBeforeIdAllocationWithoutACatalogRead)
+{
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    CasRequestBudget budget;
+    budget.attempt_timeout_ms = 100;
+    budget.lease_safety_margin_ms = 100;
+    auto fake_boot = std::make_shared<std::atomic<uint64_t>>(0);
+    PoolConfig config;
+    config.cas_request_budget = budget;
+    config.boot_ms_fn = [fake_boot] { return fake_boot->load(); };
+    config.wait_sleep_fn = [fake_boot](uint64_t ms) { *fake_boot += ms; };
+    auto store = openPoolWithConfig(backend, config);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"srv1/remount_before_id_allocation"};
+    publishEmptyPart(store, ns, "owned");
+    const std::optional<NamespaceLifeId> cataloged = lifeIfCatalogedForTest(backend, layout, ns);
+    ASSERT_TRUE(cataloged);
+    const NamespaceLifeId life = *cataloged;
+    const String log_prefix = layout.namespaceStreamPrefix(life) + "_log/";
+
+    DB::Cas::tests::ManualBarrier park;
+    std::atomic<bool> parked_once{false};
+    SCOPE_EXIT({ store->setCarveHookForTest(nullptr); });
+    std::future<String> writer;
+    SCOPE_EXIT({ park.release(); });
+
+    store->setCarveHookForTest([&](CasRefLedger::CarvePhaseForTest phase)
+    {
+        if (phase == CasRefLedger::CarvePhaseForTest::ValidateFinalOps && !parked_once.exchange(true))
+            park.arriveAndWait();
+    });
+    writer = std::async(std::launch::async, [&]() -> String
+    {
+        try
+        {
+            updatePublishedAt(store, ns);
+            return "committed";
+        }
+        catch (const DB::Exception & e)
+        {
+            return e.message();
+        }
+    });
+    park.waitUntilArrived();
+
+    fenceOutRefMount(*backend, layout.mountKey("test"));
+    ASSERT_TRUE(store->tryRemountOnce());
+    const uint64_t catalog_gets = backend->getCount(layout.refCatalogKey());
+    backend->clearRequestJournal();
+
+    park.release();
+    ASSERT_EQ(writer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const String refusal = writer.get();
+    EXPECT_NE(refusal.find("superseded by a self-remount before id allocation"), String::npos) << refusal;
+    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), catalog_gets);
+    EXPECT_FALSE(journalHasLogPut(backend, log_prefix));
+
+    EXPECT_NO_THROW(updatePublishedAt(store, ns)) << "the retry runs against the fresh runtime";
 }
 
 /// A GC round reads the catalog; a resident runtime whose exact row it reads as `Removing` is closed, so a

@@ -103,7 +103,7 @@ The numbers and their relations are in [lease timing](#mount-lease-costs).
 | `cas_mount_renew_period_ms` | `UInt64` | `10000` | at least 1; must fit the lease rule below | Time between lease renewals | Rarely |
 | `cas_lease_safety_margin_ms` | `UInt64` | `2000` | must fit the lease rules below | Time kept in reserve before the lease ends. Part of every cutoff in [lease timing](#mount-lease-costs) | Rarely |
 | `cas_attempt_timeout_ms` | `UInt64` | `5000` | at least 1 | Budget of one HTTP attempt of a control-plane request. With the connect timeout it forms the attempt envelope | The store answers slowly, and the request window or lease rule refuses to open the disk |
-| `cas_request_window_ms` | `UInt64` | `120000` | above 2 × envelope on a writable disk, above 1 × envelope on a read-only one | How long one failing request keeps starting attempts, with a random wait of up to 5 s between them. Then it fails with a retryable `NETWORK_ERROR` | You raised the attempt or connect timeout, and the disk refuses to open |
+| `cas_request_window_ms` | `UInt64` | `120000` | above 2 × envelope on a writable disk, above 1 × envelope on a read-only one | How long one failing request keeps starting attempts, with a random wait of up to 5 s between them. Then it fails with a retryable `NETWORK_ERROR`. It does not limit a [blob upload](/antalya/cas/operations/troubleshooting#slow-writes) | You raised the attempt or connect timeout, and the disk refuses to open |
 
 ### Uploads, scratch and staging {#settings-uploads}
 
@@ -131,7 +131,7 @@ Notes on `cas_staging_backend = s3`:
 
 | Setting | Type | Default | Range | Meaning | Change it when |
 |---|---|---|---|---|---|
-| `cas_gc_enabled` | `Bool` | `true` | | Runs the background `GC` scheduler on this disk | Never in production. With `false`, garbage grows without limit and silently |
+| `cas_gc_enabled` | `Bool` | `true` | | Runs the background `GC` scheduler on this disk | Never in production. With `false`, garbage grows without limit unless another server runs `GC`. The server logs one `WARNING` per 10 minutes |
 | `cas_gc_interval_sec` | `UInt64` | `60` | at least 1 | Seconds between `GC` rounds | Space should return sooner (shorter interval), or the request traffic should drop (longer) |
 | `cas_gc_snapshot_generations_to_keep` | `UInt64` | `3` | at least 2; `1` loads as `2` with a warning; `0` is refused | `GC` snapshot generations kept. To keep very many, set a large number | Rarely |
 | `cas_gc_io_concurrency` | `UInt64` | `48` | at least 1; `1 =` sequential | Threads of the `GC` request pool, per disk. `clickhouse-disks cas-migrate-pool --concurrency` defaults to it | The store answers `SlowDown`: set `16`. Or a big backlog drains too slowly |
@@ -310,6 +310,8 @@ These limits pace the uploads of blob bodies and part files:
 | `max_remote_write_network_bandwidth` | The uploads of the query |
 | `max_remote_write_network_bandwidth_for_server` | Every upload of the server, also merges, mutations and moves |
 | `max_network_bandwidth_for_user`, `max_network_bandwidth_for_all_users` | Uploads that run under a query, with the query's other network traffic |
+
+**None of these limits paces the upload of a part that a replica fetches.** Limit the download instead: `max_replicated_fetches_network_bandwidth_for_server` (server) or `max_replicated_fetches_network_bandwidth` (table). This lowers only the average rate: with local staging, each part is still uploaded at full speed after its download. A change of either setting takes effect after a restart; for the table setting, `DETACH` and `ATTACH` of the table is enough. A [relink fetch](/antalya/cas/how-it-works#replica-fetch) uploads no blobs.
 
 Manifests, refs, the catalog, the mount lease, the `GC` state and deletes are never paced. A low server-wide limit makes merges and mutations hold their queue slots longer. A stop ends such an upload: see [stopping CAS work](/antalya/cas/operations/troubleshooting#stopping-cas-work).
 

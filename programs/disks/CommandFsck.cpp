@@ -30,11 +30,8 @@ public:
         exits_nonzero_on_error = true;
         description = "Independently verify content-addressed pool reachability and deletion intents. Reads only, "
                       "except `--fix legacy-markers`. "
-                      "Exits 1 on a hard finding: a reachable object missing (blobs_missing, manifests_missing_or_mismatched), a hole in a ref-log "
-                      "stream (namespaces_chain_broken), a corrupted GC run (gc_runs_corrupted), a malformed key (keys_unparsable), a malformed "
-                      "deletion intent (intents_malformed), a deletion intent, its body, a creator's mount slot, a manifest body or the GC "
-                      "snapshot that could not be read (checks_failed), or a `pending` GC row whose deletion intent is absent while its body is "
-                      "present (blobs_pending_without_intent). The summary line carries `status` and `first_failure_reason`. "
+                      "Exits 1 on any hard finding except stale references. The summary line carries `status` and `first_failure_reason`, "
+                      "which names the first hard finding. "
                       "Also exits 1 with TIMEOUT_EXCEEDED when `--partial` cut the scan short at its deadline, "
                       "unless a finding already failed it, and exits 1 when a namespace could not be checked (namespaces_unchecked). "
                       "Blobs with stale references (blobs_with_stale_references) are only checked with `--detail`, and are reported as a note, "
@@ -128,8 +125,8 @@ public:
             std::cout << "note: " << report.stale_edge
                       << " unreferenced object(s) carry ONLY source edges naming manifests that no longer "
                          "exist: their in-degree can never reach zero, so the incremental GC will never "
-                         "reclaim them — NOT expected, investigate (a rebuild of the in-degree state is the "
-                         "only way to clear them)\n";
+                         "reclaim them — NOT expected, investigate (only a rebuild of the in-degree state drops "
+                         "these edges, and it does not delete the blobs)\n";
         if (report.unchecked > 0)
             std::cout << "note: " << report.unchecked
                       << " namespace(s) could NOT be proved either way (an unprovable epoch crossing, an "

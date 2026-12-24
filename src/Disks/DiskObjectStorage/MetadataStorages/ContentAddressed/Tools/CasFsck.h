@@ -64,8 +64,9 @@ enum class FsckClass : uint8_t
     StaleEdge,     /// every source edge the GC snapshot still holds on this blob names a manifest that no
                    /// longer exists anywhere in the pool, so the matching `-1` can never fold: the blob's
                    /// in-degree can never reach zero and the incremental GC can never reclaim it. Only a
-                   /// full rebuild of the in-degree state can. ERROR — never an `AwaitingGc` "expected"
-                   /// backlog, which is exactly the label that used to hide it.
+                   /// full rebuild of the in-degree state drops the edge. It does not delete the blob: that
+                   /// needs a deletion intent, or a new reference that is dropped later. ERROR — never an
+                   /// `AwaitingGc` "expected" backlog.
     CorruptedRun,  /// a GC source-edge run, or the fold seal naming it, that a GC round refuses as corrupt
                    /// bookkeeping; the note says why. ERROR
     /// The two verdicts of the ref-stream walk. They are about a NAMESPACE, not an object; the row's `key`

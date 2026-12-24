@@ -261,7 +261,8 @@ published to the code that builds each body's throttler.
 - **Not stopped.** The first attempt of any other request, waits for other callers, cleanup after a
   failed write, rollback, `DROP TABLE`, `SYSTEM CAS FORGET`, and a running recovery walk. Code that is
   `owed` or `shared` has an empty check by design.
-- **Background owners.** `SYSTEM CAS GC STOP` stops the catalog drain of a scheduled round. Server
+- **Background owners.** `SYSTEM CAS GC STOP` stops the catalog drain of a scheduled round, and the
+  cleanup of this server's own `Creating` rows that precedes the round. Server
   shutdown stops the namespace removal of an `Atomic` table, which requeues and finishes after the
   restart.
 

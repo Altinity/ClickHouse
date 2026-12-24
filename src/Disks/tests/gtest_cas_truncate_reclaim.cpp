@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-/// B140 regression guard. The soak's Phase-1 sync run did a `TRUNCATE TABLE` at op 450 and then
+/// Dangle regression guard. The soak's Phase-1 sync run did a `TRUNCATE TABLE` at op 450 and then
 /// observed fsck `unreachable` STUCK above zero (1751) while the incremental GC reported
 /// `candidates=0` — i.e. the GC believed it was done while orphaned blobs remained. This file
 /// reproduces the soak shape at the CORE level (no server, no docker): publish many parts that
@@ -153,7 +153,7 @@ TEST(CASTruncateReclaim, PerRefDropOfSharedBlobsReclaimsToZero)
     /// via the background renewer ~2s; here the renewer is off, so drive it explicitly).
     s->renewWatermarkOnce();
 
-    /// Drive GC to a fixpoint and require full reclamation — this is the B140 assertion.
+    /// Drive GC to a fixpoint and require full reclamation — this is the regression's assertion.
     {
         Gc gc(s, hexToU128("00000000000000000000000000000001"));
         const size_t rounds = runGcToFixpoint(s, gc);

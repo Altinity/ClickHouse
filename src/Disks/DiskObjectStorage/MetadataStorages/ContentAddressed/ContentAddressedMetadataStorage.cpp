@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/CasBlobViewReadBuffer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasProbe.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
@@ -147,7 +148,7 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///   `server_root_id`, deliberately answerable in EVERY lifecycle state).
 /// Probe:       existsFile, existsDirectory, existsFileOrDirectory, listDirectory, iterateDirectory,
 ///              isDirectoryEmpty, getStorageObjectsIfExist, liveTreeDirHasChildren, listLiveTreeChildren.
-///              EMPTY-PROOF RULE (Task 9, spec §1 [B3]): on a NON-terminal (Live/read-only) pool, an
+///              EMPTY-PROOF RULE: on a NON-terminal (Live/read-only) pool, an
 ///              empty `listDirectory` answer at a `TableDir`/`DetachedContainer` root additionally runs
 ///              `confirmPoolIdentityBeforeAbsentAnswer` (one authoritative, UNCACHED `_pool_meta` probe)
 ///              -- a `KeyAbsent`/`ContainerAbsent` result throws `INVALID_STATE`, and an unconfirmed probe
@@ -306,9 +307,9 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , mount_lease_ttl(std::chrono::milliseconds(settings_[ContentAddressedSetting::mount_lease_ttl_ms].value))
     , mount_renew_period(std::chrono::milliseconds(settings_[ContentAddressedSetting::mount_renew_period_ms].value))
     , cas_unsafe_remount_no_delay(settings_[ContentAddressedSetting::unsafe_remount_no_delay].value)
-    , cas_part_folder_cache_bytes(settings_[ContentAddressedSetting::part_folder_cache_bytes].value)
-    , cas_part_folder_cache_max_entries(settings_[ContentAddressedSetting::part_folder_cache_max_entries].value)
-    , cas_part_folder_cache_max_entry_bytes(settings_[ContentAddressedSetting::part_folder_cache_max_entry_bytes].value)
+    , part_folder_cache_bytes(settings_[ContentAddressedSetting::part_folder_cache_bytes].value)
+    , part_folder_cache_max_entries(settings_[ContentAddressedSetting::part_folder_cache_max_entries].value)
+    , part_folder_cache_max_entry_bytes(settings_[ContentAddressedSetting::part_folder_cache_max_entry_bytes].value)
     , allow_packed_parts(settings_[ContentAddressedSetting::allow_packed_parts].value)
     , manifest_decode_cache_bytes(settings_[ContentAddressedSetting::manifest_decode_cache_bytes].value)
     , gc_io_concurrency(settings_[ContentAddressedSetting::gc_io_concurrency].value)
@@ -493,9 +494,39 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::stateMetrics(const
             has_pause_state ? std::optional<bool>(snapshot->state == CasDiskState::WritesPaused) : std::nullopt,
             snapshot->write_admission_remaining_milliseconds));
     }
-    if (const auto live = gcLiveState())
+    const auto live = gcLiveState();
+    if (live)
         append(Cas::gcSchedulerMetrics(*live, std::chrono::steady_clock::now()));
+    warnIfGcIsOff(live);
     return metrics;
+}
+
+void ContentAddressedMetadataStorage::warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const
+{
+    const bool stopped = live && live->state == Cas::GcLiveState::State::Stopped;
+    if (gc_enabled && !stopped)
+        return;
+
+    Cas::PoolPtr pool;
+    {
+        std::lock_guard lock(pointer_mutex);
+        pool = cas_store;
+    }
+    /// `SYSTEM CAS GC START` is refused unless the pool is live, so the advice waits, and so does the limiter below.
+    /// `read_only` is set before the pool is published, so it is read only after a pool was seen.
+    if (!pool || pool->lifecycle() != Cas::PoolLifecycle::Live || read_only)
+        return;
+
+    /// `LogSeriesLimiter` keys on the logger name, so the name carries the disk.
+    LogSeriesLimiter log(getLogger(fmt::format("CasGcNotRunning({})", disk_name)), /*allowed_count=*/1, /*interval_s=*/600);
+    if (stopped)
+        LOG_WARNING(log,
+            "Garbage collection of content-addressed disk '{}' is stopped on this server: garbage accumulates in the pool "
+            "unless another server collects it. `SYSTEM CAS GC START '{}'` resumes it.", disk_name, disk_name);
+    else
+        LOG_WARNING(log,
+            "Garbage collection of content-addressed disk '{}' is disabled on this server (`cas_gc_enabled` = 0): garbage "
+            "accumulates in the pool unless another server collects it.", disk_name);
 }
 
 CasDiskSnapshot ContentAddressedMetadataStorage::diskSnapshot() const
@@ -921,9 +952,9 @@ void ContentAddressedMetadataStorage::startup()
     auto uuid = Cas::u128ToHex(pool->poolMeta().pool_id);
     auto facade = std::make_shared<Cas::CachedPartFolderAccess>(pool,
         Cas::CachedPartFolderAccess::CacheParams{
-            .cache_bytes = cas_part_folder_cache_bytes,
-            .max_entries = cas_part_folder_cache_max_entries,
-            .max_entry_bytes = cas_part_folder_cache_max_entry_bytes});
+            .cache_bytes = part_folder_cache_bytes,
+            .max_entries = part_folder_cache_max_entries,
+            .max_entry_bytes = part_folder_cache_max_entry_bytes});
 
     /// Reclaim this mount's leaked `staging/<server_root_id>/` debris after an explicit, writable S3
     /// staging mount has passed the native-copy check above. The prefix is keyed by this mount's own
@@ -2053,7 +2084,7 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
             if (const auto life = readableNamespaceFilesLife(ns))
                 for (const auto & name : store()->listNamespaceFiles(*life))
                     addFirstComponent(result, name);
-            /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): an empty table root is exactly what a
+            /// EMPTY-PROOF RULE: an empty table root is exactly what a
             /// silently-erased backing looks like -- authorize the empty answer only against an
             /// authoritative, uncached `_pool_meta` positive (see the helper).
             /// `once`: an inconclusive probe is a refusal the caller retries; reissuing here would stall a directory
@@ -2068,7 +2099,7 @@ std::vector<std::string> ContentAddressedMetadataStorage::listDirectory(const st
             std::vector<std::string> result;
             for (const auto & ref : detachedRefNames(dr.r->ns))
                 result.push_back(ref.substr(Cas::kDetachedRefPrefix.size()));
-            /// EMPTY-PROOF RULE (Task 9, spec §1 [B3]): same for an empty detached container root.
+            /// EMPTY-PROOF RULE: same for an empty detached container root.
             if (result.empty())
                 confirmPoolIdentityBeforeAbsentAnswer("enumerating", path, "the empty answer", Cas::Retry::once());
             return result;
@@ -2529,8 +2560,7 @@ public:
             /// The removal append did not land. `PreparedPartWrite` stays non-terminal, so its own
             /// destructor retries it; beyond that the durable backstop is the ref lane's wedge, exactly
             /// as for every other abandon path.
-            tryLogCurrentException(getLogger("ContentAddressedMetadataStorage"),
-                fmt::format("aborting the prepared relink of part {}", ref_name));
+            Cas::logCurrentExceptionNoThrow("ContentAddressedMetadataStorage", "aborting the prepared relink of part {}", ref_name);
         }
     }
 
@@ -2581,7 +2611,7 @@ CaRelinkPrepare ContentAddressedMetadataStorage::prepareAdoptFromManifest(
 
     /// The RECEIVER's own (namespace, ref) for the target path — never the sender's `root_namespace_id`,
     /// which is foreign to this server's path-mirroring identity. Routing rather than composing is what
-    /// gives B66b its detached target for free: `TABLE/detached/DIR` folds onto `detached/DIR` in
+    /// gives a detached target for free: `TABLE/detached/DIR` folds onto `detached/DIR` in
     /// the table's OWN namespace, and a live target onto `DIR`, through the same `route` the reads use.
     /// A path that is not a part DIRECTORY here is a caller error, not a fallback: a byte fetch to the
     /// same place would be just as wrong, so it must not be quietly substituted. Shadow (FREEZE) paths

@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasCodecUtil.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadHelpers.h>
@@ -2707,9 +2708,9 @@ void CasRefLedger::requireRecoveryForTakenTombstoneSlot(
     rt.lane_state = RefLaneState::NeedsRecovery;
     if (!entering)
         return;
-    ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
     try
     {
+        ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
         LOG_WARNING(getLogger("CasPool"),
             "CAS ref table '{}' NEEDS RECOVERY: another record holds slot {}-{} of this lane's tombstone, so the "
             "tombstone did not land. New writes, snapshots, and confirmations are fenced until recovery adopts "
@@ -2718,7 +2719,7 @@ void CasRefLedger::requireRecoveryForTakenTombstoneSlot(
     }
     catch (...)   // NOLINT(bugprone-empty-catch)
     {
-        /// The state transition above is the safety mechanism; logging must not replace it.
+        /// The state transition above is the safety mechanism; counting and logging must not replace it.
     }
 }
 
@@ -2728,9 +2729,9 @@ void CasRefLedger::requireRecovery(RefTableRuntime & rt, const RootNamespace & n
     rt.lane_state = RefLaneState::NeedsRecovery;
     if (!entering)
         return;
-    ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
     try
     {
+        ProfileEvents::increment(ProfileEvents::CASRefNeedsRecovery);
         LOG_ERROR(getLogger("CasPool"),
             "CAS ref table '{}' NEEDS RECOVERY at {}: a transaction is known durable but could not be "
             "installed in this cached table. New writes, snapshots, and confirmations are fenced until "
@@ -2739,7 +2740,7 @@ void CasRefLedger::requireRecovery(RefTableRuntime & rt, const RootNamespace & n
     }
     catch (...)   // NOLINT(bugprone-empty-catch)
     {
-        /// The state transition above is the safety mechanism; logging must not replace the original
+        /// The state transition above is the safety mechanism; counting and logging must not replace the original
         /// post-durable exception.
     }
 }
@@ -3074,11 +3075,11 @@ CasRefLedger::resolveWedgeOnce(const RootNamespace & ns, const std::shared_ptr<R
             }
             catch (...)
             {
-                tryLogCurrentException(getLogger("CasPool"), fmt::format(
+                logCurrentExceptionNoThrow("CasPool",
                     "CAS ref-log append for namespace '{}': wedged txn {}-{} resolved durable and was "
                     "installed, but the post-install overlay fold failed and was retained coherently for "
                     "the next flush",
-                    ns.string(), wedge.txn_id.writer_epoch, wedge.txn_id.ref_sequence));
+                    ns.string(), wedge.txn_id.writer_epoch, wedge.txn_id.ref_sequence);
             }
             result.kind = WedgeResolution::Adopted;
         }
@@ -3573,10 +3574,10 @@ bool CasRefLedger::ensureEpochOpenForAppend(const RootNamespace & ns, const std:
                 }
                 catch (...)
                 {
-                    tryLogCurrentException(getLogger("CasPool"), fmt::format(
+                    logCurrentExceptionNoThrow("CasPool",
                         "CAS ref-log append for namespace '{}': tombstone {}-{} was installed, but the overlay fold "
                         "failed and was retained coherently for the next flush",
-                        ns.string(), id.writer_epoch, id.ref_sequence));
+                        ns.string(), id.writer_epoch, id.ref_sequence);
                 }
             }
         }
@@ -4796,10 +4797,10 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
                 }
                 catch (...)
                 {
-                    tryLogCurrentException(getLogger("CasPool"), fmt::format(
+                    logCurrentExceptionNoThrow("CasPool",
                         "CAS ref-log append for namespace '{}': committed txn {}-{} was applied durably, but "
                         "the post-commit overlay fold failed and was retained coherently for the next flush",
-                        ns.string(), id.writer_epoch, id.ref_sequence));
+                        ns.string(), id.writer_epoch, id.ref_sequence);
                 }
             }
         }
@@ -5340,10 +5341,9 @@ bool CasRefLedger::tryPublishSnapshotAndAdvanceCheckpointOnceOnRuntimeImpl(
         /// `tryPublishSnapshotAndAdvanceCheckpointOnce` is one best-effort attempt whose every other
         /// failure arm also returns false with a backoff. The
         /// counter and the log line are what keep it from being silent.
-        tryLogCurrentException(getLogger("CasPool"),
-            "CAS ref table '" + ns.string() + "': the snapshot body is durable but its _ckpt checkpoint "
-            "could not be advanced; the snapshot is not yet cleanup-authoritative and the publish will "
-            "be retried");
+        logCurrentExceptionNoThrow("CasPool",
+            "CAS ref table '{}': the snapshot body is durable but its _ckpt checkpoint could not be advanced; "
+            "the snapshot is not yet cleanup-authoritative and the publish will be retried", ns.string());
     }
     /// `_ckpt` already names a snapshot newer than this candidate: nothing to publish, so no adoption and no backoff.
     if (superseded)
@@ -5417,9 +5417,9 @@ void CasRefLedger::sweepStalePrecommitsForRead(const RootNamespace & ns, const s
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("CasPool"),
-            "CAS stale-precommit sweep deferred for namespace '" + ns.string()
-                + "' (a read-only caller observed the failure and is proceeding with its own read)");
+        logCurrentExceptionNoThrow("CasPool",
+            "CAS stale-precommit sweep deferred for namespace '{}' (a read-only caller observed the failure and is "
+            "proceeding with its own read)", ns.string());
     }
 }
 

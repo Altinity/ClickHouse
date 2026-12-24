@@ -107,10 +107,8 @@ String encodeEnvelopeHeader(EnvelopeHeader & header, uint32_t blob_header_len,
 /// Derives `header_len` from the terminating '\n' and requires every preceding byte in the pad zone to
 /// be an ASCII space, preventing bytes from being smuggled between the descriptor and payload. Malformed
 /// type, padding, or truncation produces `CORRUPTED_DATA`; a future `v` or unknown `!`-prefixed critical
-/// key produces `UNKNOWN_FORMAT_VERSION`. `object_size` is accepted for symmetry with read and GC call
-/// sites; the payload length is derived downstream as `object_size - header_len`, so this function does
-/// not otherwise inspect it.
-EnvelopeHeader decodeEnvelopeHeader(std::string_view head_bytes, uint64_t object_size, ObjectKind expected_kind);
+/// key produces `UNKNOWN_FORMAT_VERSION`.
+EnvelopeHeader decodeEnvelopeHeader(std::string_view head_bytes, ObjectKind expected_kind);
 
 /// Payload starts right after the header.
 inline uint64_t payloadOffset(const EnvelopeHeader & header)

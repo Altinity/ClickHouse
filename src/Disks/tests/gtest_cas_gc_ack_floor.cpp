@@ -464,7 +464,7 @@ TEST(CASGCRetire, CopyForwardedBlobSurvivesWhenRepublished)
 /// exact-token delete MISMATCHES — a no-op, the entry drops, the t1 incarnation is NEVER
 /// wrong-token-deleted (no wedge, no unsafe delete). This is a RAW-displacement model, stronger
 /// than the real flow: in real `republishRef` the dst precommit + body are durable BEFORE the
-/// promote pre-pass runs (reachability-before-content, B188), so an abandoned real copy-forward
+/// promote pre-pass runs (reachability before content), so an abandoned real copy-forward
 /// is fully reclaimed by the pipeline (+1 spare -> reclaim -1 -> transition to zero -> fresh
 /// (hash, t1) entry -> exact delete). The raw shape pins the GC-side invariant in isolation.
 TEST(CASGCRetire, AbandonedCopyForwardMovesTheRowBeforeAnyDelete)

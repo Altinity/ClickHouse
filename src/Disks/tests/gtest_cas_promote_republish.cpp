@@ -164,7 +164,7 @@ TEST(CASPromoteRepublish, RepublishReDriveOverCommittedDstIsIdempotent)
     const String src_path = "b09/b09b09b0-0909-4909-8909-090909090909/" + src_ref;
     const String dst_path = "b09/b09b09b0-0909-4909-8909-090909090909/" + dst_ref;
 
-    /// 1. Publish a committed src part via the normal write flow (tmp -> final rename, B151
+    /// 1. Publish a committed src part via the normal write flow (tmp -> final rename,
     ///    publish-at-rename), exactly as gtest_ca_transaction.cpp's fixtures do.
     {
         auto tx = storage->createTransaction();

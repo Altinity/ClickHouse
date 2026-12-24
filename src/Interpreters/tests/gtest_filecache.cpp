@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <thread>
+#include <unistd.h>
 
 #include <Core/ServerUUID.h>
 #include <Common/ThreadStatus.h>
@@ -160,10 +161,13 @@ using States = std::vector<State>;
 using Holder = FileSegmentsHolder;
 using HolderPtr = FileSegmentsHolderPtr;
 
-fs::path caches_dir = fs::current_path() / "lru_cache_test";
-std::string cache_base_path = caches_dir / "cache1" / "";
-std::string cache_base_path2 = caches_dir / "cache2" / "";
-std::string cache_base_path3 = caches_dir / "cache3" / "";
+/// Set in `SetUp`: `temp_directory_path` can throw, and a throw in a static initializer ends the whole test binary.
+fs::path caches_dir;
+std::string cache_base_path;
+std::string cache_base_path2;
+std::string cache_base_path3;
+/// The files the tests read through the cache.
+fs::path sources_dir;
 
 
 static void assertEqual(const FileSegmentsHolderPtr & file_segments, const Ranges & expected_ranges, const States & expected_states = {})
@@ -420,23 +424,22 @@ public:
         std::cout << "TEST_RANDOM_SEED=" << seed << std::endl;
         rng = pcg64(seed);
 
-        if (fs::exists(cache_base_path))
-            fs::remove_all(cache_base_path);
-        if (fs::exists(cache_base_path2))
-            fs::remove_all(cache_base_path2);
-        if (fs::exists(cache_base_path3))
-            fs::remove_all(cache_base_path3);
+        caches_dir = fs::temp_directory_path() / fmt::format("clickhouse_gtest_filecache_{}", ::getpid());
+        cache_base_path = caches_dir / "cache1" / "";
+        cache_base_path2 = caches_dir / "cache2" / "";
+        cache_base_path3 = caches_dir / "cache3" / "";
+        sources_dir = caches_dir / "sources";
+
+        fs::remove_all(caches_dir);
         fs::create_directories(cache_base_path);
         fs::create_directories(cache_base_path2);
         fs::create_directories(cache_base_path3);
+        fs::create_directories(sources_dir);
     }
 
     void TearDown() override
     {
-        if (fs::exists(cache_base_path))
-            fs::remove_all(cache_base_path);
-        if (fs::exists(cache_base_path3))
-            fs::remove_all(cache_base_path3);
+        fs::remove_all(caches_dir);
     }
 
     pcg64 rng;
@@ -1247,7 +1250,7 @@ TEST_F(FileCacheTest, CachedReadBuffer)
     read_settings.enable_filesystem_cache = true;
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
-    std::string file_path = fs::current_path() / "test";
+    std::string file_path = sources_dir / "test";
     auto read_buffer_creator = [&]()
     {
         return createReadBufferFromFileBase(file_path, read_settings, std::nullopt, std::nullopt);
@@ -1404,7 +1407,7 @@ TEST_F(FileCacheTest, CachedReadBufferTruncatedObject)
     /// The object was listed with size 30, but only 24 bytes exist by the time it is read.
     const std::string data = makeSourceData(24);
     const size_t expected_object_size = 30;
-    std::string file_path = fs::current_path() / "test_truncated_object";
+    std::string file_path = sources_dir / "test_truncated_object";
     writeSourceFile(file_path, data);
 
     auto read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -1466,7 +1469,7 @@ TEST_F(FileCacheTest, CachedReadBufferTruncatedObjectPredownload)
     /// The object was listed with size 10, but only 4 bytes exist by the time it is read.
     const std::string data = makeSourceData(4);
     const size_t expected_object_size = 10;
-    std::string file_path = fs::current_path() / "test_truncated_object_predownload";
+    std::string file_path = sources_dir / "test_truncated_object_predownload";
     writeSourceFile(file_path, data);
 
     auto read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -1538,7 +1541,7 @@ TEST_F(FileCacheTest, CachedReadBufferTruncatedObjectReadBigAt)
     /// The object was listed with size 10, but only 4 bytes exist by the time it is read.
     const std::string data = makeSourceData(4);
     const size_t expected_object_size = 10;
-    std::string file_path = fs::current_path() / "test_truncated_object_read_big_at";
+    std::string file_path = sources_dir / "test_truncated_object_read_big_at";
     writeSourceFile(file_path, data);
 
     auto read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -1597,7 +1600,7 @@ TEST_F(FileCacheTest, CachedReadBufferReadBigAtSourceFailure)
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
     const std::string data = makeSourceData(10);
-    std::string file_path = fs::current_path() / "test_read_big_at_source_failure";
+    std::string file_path = sources_dir / "test_read_big_at_source_failure";
     writeSourceFile(file_path, data);
 
     auto failing_read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -1655,7 +1658,7 @@ TEST_F(FileCacheTest, CachedReadBufferSourceFailure)
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
     const std::string data = makeSourceData(10);
-    std::string file_path = fs::current_path() / "test_source_failure";
+    std::string file_path = sources_dir / "test_source_failure";
     writeSourceFile(file_path, data);
 
     auto failing_read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -1718,7 +1721,7 @@ TEST_F(FileCacheTest, CachedReadBufferReadDuringExceptionUnwinding)
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
     const std::string data = makeSourceData(30);
-    std::string file_path = fs::current_path() / "test_read_during_unwinding";
+    std::string file_path = sources_dir / "test_read_during_unwinding";
     writeSourceFile(file_path, data);
 
     auto read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -1967,7 +1970,7 @@ try
 
         auto write_file = [](const std::string & filename, const std::string & s)
         {
-            std::string file_path = fs::current_path() / filename;
+            std::string file_path = sources_dir / filename;
             auto wb = std::make_unique<WriteBufferFromFile>(file_path, DBMS_DEFAULT_BUFFER_SIZE);
             wb->write(s.data(), s.size());
             wb->next();
@@ -2075,7 +2078,7 @@ TEST_F(FileCacheTest, SLRUDynamicResizeCorrectEviction)
 
     auto write_file = [](const std::string & filename, const std::string & s)
     {
-        std::string file_path = fs::current_path() / filename;
+        std::string file_path = sources_dir / filename;
         auto wb = std::make_unique<WriteBufferFromFile>(file_path, DBMS_DEFAULT_BUFFER_SIZE);
         wb->write(s.data(), s.size());
         wb->next();
@@ -4103,7 +4106,7 @@ TEST_F(FileCacheTest, CachedReadBufferConcurrentReadBigAtWithPrefetch)
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
     const std::string data = makeSourceData(300);
-    std::string file_path = fs::current_path() / "test_concurrent_read_big_at";
+    std::string file_path = sources_dir / "test_concurrent_read_big_at";
     writeSourceFile(file_path, data);
 
     auto read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>
@@ -4203,7 +4206,7 @@ TEST_F(FileCacheTest, CachedReadBufferConcurrentReadBigAtUnknownFileSize)
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
     const std::string data = makeSourceData(300);
-    std::string file_path = fs::current_path() / "test_concurrent_read_big_at_unknown_size";
+    std::string file_path = sources_dir / "test_concurrent_read_big_at_unknown_size";
     writeSourceFile(file_path, data);
 
     auto read_buffer_creator = [&]() -> std::unique_ptr<ReadBufferFromFileBase>

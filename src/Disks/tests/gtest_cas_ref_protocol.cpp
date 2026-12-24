@@ -7,6 +7,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcKeyReader.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Common/CurrentMetrics.h>
+#include <Common/ErrorCodes.h>
 #include <Common/ThreadPool.h>
 #include "cas_test_helpers.h"
 
@@ -518,6 +519,100 @@ TEST(CASRefProtocol, BaseMovedWhileLoadingTheBaseIsARestart)
         OperationForTest op(*f.backend);
         expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
             [&] { recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample); });
+    }
+}
+
+namespace
+{
+
+UInt64 corruptedDataCount()
+{
+    return DB::ErrorCodes::values[DB::ErrorCodes::CORRUPTED_DATA].get().local.count;
+}
+
+/// Removes the committed ref that `ordinaryAt(published)` adds.
+RefLogTxn removalOf(RefTxnId published, RefTxnId id)
+{
+    const RefOwnerBinding committed{
+        RefOwnerKind::Committed, "r" + std::to_string(published.ref_sequence),
+        ManifestRef{published.writer_epoch, published.ref_sequence, 1}};
+    return RefLogTxn{kWalkNs.string(), id, {DB::Cas::tests::ownerTransitionOp(committed, std::nullopt)}, std::nullopt};
+}
+
+}
+
+/// A view replayed while the table removes a ref sees a prefix of the log, so the removal finds the binding
+/// it names. When a new checkpoint retires the records under the walk, the replay restarts. Neither case
+/// counts an error.
+TEST(CASRefProtocol, RemovalAndCheckpointUnderAViewReplayCountNoCorruption)
+{
+    ScopedReadCeiling c(3);
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(ordinaryAt({1, 2}));
+        const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+        f.backend->watched_key = f.logKey({1, 2});
+        f.backend->after_read = [&] { f.putLog(removalOf({1, 2}, {1, 3})); };
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        const auto recovered = recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample);
+        EXPECT_EQ(corruptedDataCount(), before);
+        ASSERT_TRUE(recovered.has_value());
+        EXPECT_EQ(recovered->next_key, (RefTxnId{1, 4})) << "the replay must have applied the removal";
+        EXPECT_FALSE(recovered->state.getCommitted().contains("r2"));
+    }
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(ordinaryAt({1, 2}));
+        const CkptSample sample = f.putCkpt(DB::Cas::tests::refCkptOf(1, RefTxnId{1, 2}), 1);
+        f.backend->watched_key = f.logKey({1, 1});
+        f.backend->after_read = [&]
+        {
+            f.putLog(removalOf({1, 2}, {1, 3}));
+            f.putSnapshot({1, 3});
+            f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 3}), 3);
+            f.remove(f.logKey({1, 1}));
+            f.remove(f.logKey({1, 2}));
+        };
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        EXPECT_FALSE(recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample).has_value());
+        EXPECT_EQ(corruptedDataCount(), before);
+    }
+}
+
+TEST(CASRefProtocol, LostRecordAndUnmatchedRemovalUnderAStableCheckpointAreCorruption)
+{
+    ScopedReadCeiling c(3);
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(ordinaryAt({1, 2}));
+        const CkptSample sample = f.putCkpt(DB::Cas::tests::refCkptOf(1, RefTxnId{1, 2}), 1);
+        f.backend->watched_key = f.logKey({1, 1});
+        f.backend->after_read = [&] { f.remove(f.logKey({1, 2})); };
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
+            [&] { recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample); });
+        EXPECT_GT(corruptedDataCount(), before);
+    }
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(removalOf({1, 7}, {1, 2}));
+        const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
+            [&] { recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample); });
+        EXPECT_GT(corruptedDataCount(), before);
     }
 }
 

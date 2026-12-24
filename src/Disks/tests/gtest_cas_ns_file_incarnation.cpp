@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCkpt.h>
 #include "cas_test_helpers.h"
 #include <algorithm>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
 /// Namespace files are keyed by an opaque LIFE, not by its name: `cas/ns/state/<life_id>/_files/<name>`
@@ -785,8 +787,7 @@ TEST(CASNsFileIncarnation, PresenceProbeAnswersPresentWhenTheDrainAnnouncesDurin
 
 /// A cold writer reads the row `Live`; another server drops the namespace, drains the row and sweeps
 /// the life before the writer inserts its runtime. Nothing recorded the retirement here, so the writer
-/// publishes a runtime for the swept life. Its write must not land there. Covers a FULLY swept life only
-/// (the checkpoint is gone); a partly swept life, where the checkpoint delete leaked, is not covered.
+/// publishes a runtime for the swept life. Its write must not land there. The checkpoint is gone here.
 TEST(CASNsFileIncarnation, ColdWriterCannotWriteIntoALifeFullySweptByARemoteLeader)
 {
     auto backend = std::make_shared<ParkedAdmissionBackend>();
@@ -830,6 +831,120 @@ TEST(CASNsFileIncarnation, ColdWriterCannotWriteIntoALifeFullySweptByARemoteLead
 
     const NamespaceLifeId reborn = owner->namespaceLife(ns);
     EXPECT_NE(reborn.incarnation, swept_life.incarnation);
+}
+
+namespace
+{
+
+/// Refuses every delete of `kept_key`: a sweep that leaks one object.
+class LeakingSweepBackend : public ParkedAdmissionBackend
+{
+public:
+    String kept_key;
+
+    DB::Cas::Backend::RawRemoval remove(const String & key, const String & expected_value,
+                                        DB::Cas::TransportAccess & access) override
+    {
+        /// Not a `Poco::Exception`, so the request engine does not retry it.
+        if (!kept_key.empty() && key == kept_key)
+            throw std::runtime_error("injected delete failure of " + key);
+        return ParkedAdmissionBackend::remove(key, expected_value, access);
+    }
+};
+
+/// A cold admission on one server is parked after its `park_on_read`-th catalog read, which saw the row
+/// `Live`. Another server drops the namespace, drains the row and sweeps the life except its checkpoint, so
+/// the recovery of the admission walks an empty stream instead of failing on a missing checkpoint.
+struct PartlySweptLife
+{
+    std::shared_ptr<LeakingSweepBackend> backend = std::make_shared<LeakingSweepBackend>();
+    const RootNamespace ns{kNsString};
+    PoolPtr leader;
+    PoolPtr owner;
+    std::optional<NamespaceLifeId> life;
+    std::exception_ptr error;
+
+    void run(size_t park_on_read, const std::function<void(Pool &)> & admission)
+    {
+        leader = Pool::open(backend,
+            PoolConfig{.pool_prefix = "p", .server_root_id = "leader", .gc_fold_max_defer_rounds = 0});
+        publishWithProductionBirth(leader, ns, "x");
+        life = leader->namespaceLife(ns);
+        const String ckpt_key = leader->layout().refCkptKey(*life);
+
+        owner = Pool::open(backend,
+            PoolConfig{.pool_prefix = "p", .server_root_id = "owner", .gc_fold_max_defer_rounds = 0});
+        ASSERT_EQ(owner->refTableRuntimeIdentityForTest(ns), 0u);
+        backend->catalog_key = owner->layout().refCatalogKey();
+        backend->park_on_read = park_on_read;
+        auto parked = backend->parked.get_future();
+        ParkedReader parked_admission(*backend, [&] { admission(*owner); });
+        ASSERT_EQ(parked.wait_for(std::chrono::seconds(60)), std::future_status::ready)
+            << "the admission never reached its park";
+
+        leader->dropNamespace(ns);
+        backend->kept_key = ckpt_key;
+        Gc gc(leader, kGcId);
+        const std::set<String> only_checkpoint{ckpt_key};
+        for (int round = 0; round < 6 && lifeKeys(*backend, leader->layout(), *life) != only_checkpoint; ++round)
+            (void)runRegularRoundReclaiming(gc);
+        ASSERT_EQ(lifeKeys(*backend, leader->layout(), *life), only_checkpoint)
+            << "the sweep must delete the stream and leak the checkpoint";
+        CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+        ASSERT_FALSE(CasRefCatalog::lifeIfCataloged(op, leader->layout(), ns)) << "the leader must drain the row";
+        const std::optional<CkptSample> ckpt = readCkpt(op, leader->layout(), *life);
+        ASSERT_TRUE(ckpt);
+        ASSERT_FALSE(ckpt->ckpt.checkpoint_snapshot_id) << "a checkpoint with a base fails the recovery instead";
+
+        backend->releaseOnce();
+        parked_admission.join();
+        error = parked_admission.error;
+
+        EXPECT_EQ(owner->refTableLifeForTest(ns), std::nullopt) << "the recovery detaches the swept life";
+        EXPECT_EQ(lifeKeys(*backend, leader->layout(), *life), only_checkpoint)
+            << "an object was written into the swept life";
+
+        const NamespaceLifeId reborn = owner->namespaceLife(ns);
+        EXPECT_NE(reborn.incarnation, life->incarnation);
+        backend->kept_key.clear();
+        EXPECT_TRUE(runRoundsUntilCheckpointSwept(gc, *backend, leader->layout(), *life));
+    }
+};
+
+}
+
+TEST(CASNsFileIncarnation, ColdWriterCannotWriteIntoALifePartlySweptByARemoteLeader)
+{
+    PartlySweptLife swept;
+    std::optional<NamespaceLifeId> written_life;
+    swept.run(/*park_on_read=*/1, [&](Pool & owner)
+    {
+        const NamespaceLifeId life = owner.namespaceLife(swept.ns);
+        owner.putNamespaceFile(life, kFile, "written\n");
+        written_life = life;
+    });
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(written_life, std::nullopt) << "a write was acknowledged into the swept life";
+    ASSERT_TRUE(swept.error) << "the writer must be refused";
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { std::rethrow_exception(swept.error); });
+}
+
+TEST(CASNsFileIncarnation, ColdReaderAnswersAbsentForALifePartlySweptByARemoteLeader)
+{
+    PartlySweptLife swept;
+    std::optional<NamespaceLifeId> read_life;
+    bool answered = false;
+    /// A cold reader reads the catalog twice before it inserts its runtime.
+    swept.run(/*park_on_read=*/2, [&](Pool & owner)
+    {
+        read_life = owner.namespaceFilesLifeIfReadable(swept.ns);
+        answered = true;
+    });
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_FALSE(swept.error) << "a reader of a removed life must not throw";
+    EXPECT_TRUE(answered);
+    EXPECT_EQ(read_life, std::nullopt);
 }
 
 /// The owner's runtime becomes terminal through a presence probe of the `Removing` row, so its

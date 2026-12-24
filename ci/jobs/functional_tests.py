@@ -40,6 +40,15 @@ def stateless_memory_limit(source):
     return 10 * 2**30 if any(san in source for san in SANITIZERS) else 5 * 2**30
 
 
+# `clickhouse-local` serves the files of its working directory as tables of the default database, so a
+# file with one of these names in the repository root shadows the `default.test*` tables of the tests.
+SHADOWING_FILE_NAMES = ("test", "test1", "test2")
+
+
+def find_shadowing_files(root):
+    return [name for name in SHADOWING_FILE_NAMES if Path(root, name).is_file()]
+
+
 class JobStages(metaclass=MetaClasses.WithIter):
     INSTALL_CLICKHOUSE = "install"
     START = "start"
@@ -739,6 +748,14 @@ def main():
                 + ", ".join(paths_to_check)
                 + ". You can also specify path to binary via --path argument"
             )
+
+    if info.is_local_run:
+        shadowing_files = find_shadowing_files(Utils.cwd())
+        if shadowing_files:
+            Result.create_from(
+                status=Result.Status.ERROR,
+                info=f"Move or delete these files from [{Utils.cwd()}], they shadow test tables: {', '.join(shadowing_files)}",
+            ).complete_job()
 
     Shell.check(f"chmod +x {ch_path}/clickhouse")
 

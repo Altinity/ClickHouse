@@ -34,6 +34,7 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 | One pool prefix per shard, and no prefix inside another | `{shard}` is in the `endpoint` | One `GC` leader serves each pool, and its load grows with every server on it. Nested prefixes are not detected |
 | The object version marker (the `ETag` on S3) changes whenever the bytes change | Not probed. True for AWS S3. Check it before you use any other store | Stale manifests are served: wrong query results |
 | A version marker never recurs at a key | Not probed. True for AWS S3. Check it before you use any other store | A writer can adopt a blob that `GC` is deleting, and a part loses data |
+| Conditional requests are atomic: a conditional `DELETE` never removes an object that a concurrent `PUT` wrote. A `PUT` that answered success is never lost to a concurrent conditional `DELETE` of the same key | Not probed. Check it on any S3-compatible store. Ceph RGW fails it | `GC` can delete a blob that a part needs: data loss |
 | A delete of a missing key answers the error code `NoSuchKey` | Not probed. Check it on any S3-compatible store | A bare `404` without the code is retried, and `GC` cannot record the blob as gone |
 | All servers of a pool use the same kind of store | Compare the disk configurations | The open is refused: `CAS pool records token dialect '...', this disk uses '...': identities are not comparable` |
 | An [abort rule](#multipart-rule) for incomplete multipart uploads on the pool prefix | `aws s3api get-bucket-lifecycle-configuration --bucket <bucket>` shows it | Unfinished uploads stay in the bucket and are billed |
@@ -54,6 +55,7 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 |---|---|---|
 | AWS S3 | ✓ | The reference. Mutable objects use `ETag` conditions. Blob publication is unconditional |
 | Google Cloud Storage | not generally available | Needs `http_client = gcs_hmac` or `gcp_oauth`. See [GCS](#gcs) |
+| Ceph RGW | unsupported | It can lose data: when a `PUT` and a conditional `DELETE` of one object run at the same time, both can succeed and the new object is gone ([issue 2868](https://github.com/Altinity/ClickHouse/issues/2868)). The probe does not detect this, so the disk can still mount |
 | Other S3-compatible stores | only with enforced conditional operations | A store that ignores `If-None-Match` or `If-Match` fails the probe (Garage does) |
 | Azure Blob Storage | unsupported | A writable mount fails with `NOT_IMPLEMENTED` |
 | Local object storage | tests and development | Not for production |
@@ -71,6 +73,7 @@ The writable mount runs a capability probe (see [capability table](#capability-t
 | Conditional batch delete | `DeleteObjects` with a per-key `ETag` | Yes. A store that lacks it makes `GC` send one key per request |
 | Ranged `GET`, `UploadPartCopy`, multipart publication | | No. Check them on a new store yourself |
 | Same token means same bytes; a token never recurs | | No |
+| Conditional requests are atomic against concurrent ones, and a successful `PUT` is never lost to a concurrent conditional `DELETE` | | No |
 
 The batch-delete check in the log:
 

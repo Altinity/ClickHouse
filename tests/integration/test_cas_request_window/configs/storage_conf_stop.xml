@@ -15,12 +15,13 @@
                 <!-- A parked request is released after a kill handshake, so it must outlive that handshake.
                      Without adaptive timeouts a first attempt gets the full attempt timeout, not a short
                      first-byte limit. Envelope = 8000 + 2 * min(500, 8000) = 9000 ms; the window (19000)
-                     exceeds two envelopes, and renew period + two envelopes + margin = 20500 < lease TTL. -->
+                     exceeds two envelopes. Renew period + two envelopes + margin = 20500; the lease TTL (30000) is well
+                     above it, so a stalled renewal on a loaded host does not fail a write. -->
                 <use_adaptive_timeouts>false</use_adaptive_timeouts>
                 <connect_timeout_ms>500</connect_timeout_ms>
                 <cas_attempt_timeout_ms>8000</cas_attempt_timeout_ms>
                 <cas_request_window_ms>19000</cas_request_window_ms>
-                <cas_mount_lease_ttl_ms>21000</cas_mount_lease_ttl_ms>
+                <cas_mount_lease_ttl_ms>30000</cas_mount_lease_ttl_ms>
                 <cas_mount_renew_period_ms>2000</cas_mount_renew_period_ms>
                 <cas_lease_safety_margin_ms>500</cas_lease_safety_margin_ms>
             </disk_cas_stop>
@@ -41,7 +42,7 @@
                 <connect_timeout_ms>500</connect_timeout_ms>
                 <cas_attempt_timeout_ms>8000</cas_attempt_timeout_ms>
                 <cas_request_window_ms>19000</cas_request_window_ms>
-                <cas_mount_lease_ttl_ms>21000</cas_mount_lease_ttl_ms>
+                <cas_mount_lease_ttl_ms>30000</cas_mount_lease_ttl_ms>
                 <cas_mount_renew_period_ms>2000</cas_mount_renew_period_ms>
                 <cas_lease_safety_margin_ms>500</cas_lease_safety_margin_ms>
             </disk_cas_stop_s3>

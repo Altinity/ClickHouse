@@ -50,7 +50,7 @@ Find what you see in the [symptom index](#symptom-index), then follow the link. 
 |---|---|---|
 | `SELECT` fails with code 210 and `refused until the mount lease renewal is confirmed` | The lease has too little time left | [Code 210](#code-210) |
 | `SELECT` from the `CAS` volume is slow | Cold parts are read from the bucket | [Caches](/antalya/cas/deployment#caches), [store latency](/antalya/cas/operations/debugging#slow-inserts-latency) |
-| An S3 `NoSuchKey` on a key under `blobs/`, or `live ref names manifest at ... but its object is missing` | A blob or a manifest is missing | [Missing blob](#missing-blob) |
+| An S3 `NoSuchKey` on a key under `blobs/`, or `live ref names manifest at ... but its object is missing` | A blob or a manifest is missing. The alert `CasBlobMissing` fires for a blob | [Missing blob](#missing-blob) |
 | `CORRUPTED_DATA` on a read | Data loss, or a damaged ref log | [Check-tool findings](#fsck-findings) |
 | `CHECK TABLE` reports `file ... .tmp_proj not in manifest` (code 107) | A projection part that was rebuilt | [Detached part with a prefix](#attach-prefixed-detached-part) |
 | Part metadata looks stale after an out-of-band change to the pool | A cache serves a retained view | [Other symptoms](#other-symptoms) |
@@ -153,6 +153,8 @@ The store answers `SlowDown`, `ServiceUnavailable`, `RequestTimeout` or `Interna
 A write fails with `NETWORK_ERROR` in three cases: a request's window (`cas_request_window_ms`, 120 s by default) ends; 8 attempts to publish one blob fail; 100 races on one update are lost. Merges and mutations retry by themselves. An `INSERT` fails to the client and may still have landed: see [commit errors](#cas-commit-errors).
 
 **100 lost races take about 67 to 84 s of pauses.** There is no total time limit: each attempt has its own request window. A `CREATE` or `DROP` that waits about a minute under many concurrent `CREATE` and `DROP` statements on one pool is expected.
+
+**A blob above `s3_max_single_part_upload_size` (32 MiB by default) can wait much longer.** It is uploaded in parts, and the S3 client itself repeats a failed part. The limit is `s3_retry_attempts` (disk key or server setting, default 500), so in a long store failure one request can take over 40 minutes. A lower value on the disk shortens this, but also cuts the retries of its other requests, such as reads. No [stop](#stopping-cas-work) shortens the cleanup request `AbortMultipartUpload`.
 
 ## CAS commit errors and retries {#cas-commit-errors}
 
@@ -448,7 +450,7 @@ No tool returns the row to `Live`. The fix depends on the operation:
 | A failed rename that moved data (`RENAME TABLE move was only partially applied`) | Not a stuck removal: see [a table split by a failed rename](#rename-split) |
 | The log says `ref-log body '...' is unreadable` | A ref log object is lost or damaged: data loss. First [stop `GC` on every server](/antalya/cas/operations/debugging#hold-gc). Do not drop anything, and do not put the object back by hand. Stop writes to the table, keep the pool as it is, and [file a bug](/antalya/cas/operations/debugging#filing-a-bug) with the key and the full message |
 
-**`a removal write may still land`.** A `DROP` sent its `Live -> Removing` catalog write and failed before it learned if the write applied. The table stays closed for writes until a retried drop succeeds, even while its row reads `Live`. The log has `the outcome of its Live -> Removing catalog write is unknown`. **In an `Atomic` database, do not run `DROP TABLE` again: the server retries by itself, and the name can already belong to a new table.** In an `Ordinary` database, run `DROP TABLE` again. If the error repeats, restart the server; in an `Ordinary` database, then drop the table again. Restart only when the store answers ([why](/antalya/cas/operations/health#store-throttling)). A restart reopens the table but does not cancel the removal write.
+**`a removal write may still land`.** A `DROP` sent its `Live -> Removing` catalog write and then failed, so the write may still apply. The table stays closed for writes until a retried drop succeeds, even while its row reads `Live`. The log has `the outcome of its Live -> Removing catalog write is unknown`. **In an `Atomic` database, do not run `DROP TABLE` again: the server retries by itself, and the name can already belong to a new table.** In an `Ordinary` database, run `DROP TABLE` again. If the error repeats, restart the server; in an `Ordinary` database, then drop the table again. Restart only when the store answers ([why](/antalya/cas/operations/health#store-throttling)). A restart reopens the table for writes only while its row still reads `Live`, and does not cancel the removal write ([removal](/antalya/cas/architecture/namespaces#removal)).
 
 `its catalog row is Removing, so this server closes it` alone is normal after a drop on another server or before a restart, until `GC` erases the row.
 

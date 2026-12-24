@@ -59,6 +59,10 @@ public:
 
     /// Publishes every staged part. Publication is ordered so each new blob is named by a durable
     /// precommit edge first; if a later part fails, only refs created by this call are compensated.
+    /// Single use. After a `commit` that finished or failed to publish, or a `moveDirectory` that failed while it
+    /// moved staged files, another `commit` or a change of a part file throws `LOGICAL_ERROR`. `writeFile` and
+    /// `unlinkFile` ask the admission gate of the disk first, so on a disk that is not live they throw its error, and
+    /// `unlinkFile` on a vanished disk does nothing.
     void commit(const TransactionCommitOptionsVariant & options) override;
 
     /// Accepts only `NoCommitOptions`, delegates to `commit`, and returns its successful outcome.
@@ -226,7 +230,7 @@ private:
     /// transaction right before `removeDirectory`: the first unlink resolves fresh and bypasses the
     /// retained view; the rest of the burst reads the retained view (`Cas::Freshness::CachedForLoad`).
     /// Cleared in `commit()`'s epilogue.
-    std::unordered_set<String> force_fresh_validated_refs;
+    std::unordered_set<String> force_fresh_resolved_refs;
 
     void throwIfFailed(std::string_view operation) const;
     void throwIfFinished(std::string_view operation) const;

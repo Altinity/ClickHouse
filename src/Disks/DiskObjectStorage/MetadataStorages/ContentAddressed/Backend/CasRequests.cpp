@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasHotKeys.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 
 #include <Common/ErrorCodes.h>
@@ -377,6 +378,8 @@ CasRequests::CasRequests(BackendPtr backend_, Fence fence_,
     , hot_keys(hot_keys_ ? hot_keys_ : own_hot_keys.get())
 {
 }
+
+CasRequests::~CasRequests() = default;
 
 void CasRequests::setNowFnForTest(std::function<uint64_t()> now_ms_)
 {

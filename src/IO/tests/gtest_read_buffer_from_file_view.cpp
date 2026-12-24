@@ -12,7 +12,7 @@ using namespace DB;
 namespace
 {
 
-/// How the inner buffer reacts to setReadUntilPosition - the axis that broke B115.
+/// How the inner buffer reacts to setReadUntilPosition - the axis where the view can lose its position.
 enum class InnerMode : uint8_t
 {
     /// Like local file descriptors: setReadUntilPosition is a no-op, the buffer is kept.
@@ -187,11 +187,11 @@ TEST_P(ReadBufferFromFileViewTest, SeekAndRead)
     }
 }
 
-/// B115 regression. The in-order MergeTree reader adjusts the right mark (setReadUntilPosition)
+/// Regression test. The in-order MergeTree reader adjusts the right mark (setReadUntilPosition)
 /// while the consumer is mid-buffer. A remote-like inner buffer legitimately discards its working
-/// buffer on the range change; the view MUST keep reporting the consumer's position - before the
-/// fix it teleported forward by the discarded bytes, so the next seek was treated as "already
-/// there" and a stale block was re-served (duplicated + missing granules at the SQL level).
+/// buffer on the range change; the view MUST keep reporting the consumer's position - without
+/// that it teleports forward by the discarded bytes, so the next seek is treated as "already
+/// there" and a stale block is re-served (duplicated + missing granules at the SQL level).
 TEST_P(ReadBufferFromFileViewTest, SetReadUntilPositionMidBufferKeepsPosition)
 {
     const auto [chunk, mode] = GetParam();

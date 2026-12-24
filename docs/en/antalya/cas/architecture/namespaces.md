@@ -19,6 +19,9 @@ a table of an `Atomic` database (`srv1/data/<db>/<tbl>@cas@` otherwise), or
 `srv1/shadow/<backup>/store/<u3>/<uuid>` for a `FREEZE` shadow. `CAS` never interprets its contents beyond a
 shape check: non-empty, no empty or reserved path segment, at most 512 bytes (`kMaxNamespaceBytes`).
 
+The name starts with the server id, so replicas with the same table UUID have separate namespaces. A drop and
+recreate on one replica does not change the namespace of another.
+
 This page covers the namespace itself: its physical identity, the catalog that is the sole authority for
 whether it exists, and its lifetime from first write to the deletion of its catalog row. The ref table of a
 namespace is on the [manifests-and-refs page](/antalya/cas/architecture/manifests-and-refs#ref-table).
@@ -186,8 +189,8 @@ remount reopens the lane but does not cancel the write. Until one of the two hap
 - Writes to the table fail with a retry-later error that says "a removal write may still land".
 - Reads see the table as absent, although the catalog row can still be `Live`.
 - The ref-table cache does not evict the table, because a fresh runtime would start with the lane open.
-- The server logs `the outcome of its Live -> Removing catalog write is unknown` once per drop attempt
-  that ends this way.
+- The server logs `the outcome of its Live -> Removing catalog write is unknown` for each drop attempt
+  that sent the write and could not confirm it. A retry that sends nothing logs nothing.
 
 If the write lands after a remount, the row becomes `Removing` while the table keeps accepting writes
 and serving reads. The stop comes when an admission reads the row: a restart, a remount, a

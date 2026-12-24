@@ -1,5 +1,6 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasHotKeys.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBlobDigest.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
@@ -230,10 +231,9 @@ struct PoolConfig
     /// Mount-lease TTL: how long a freshly-renewed mount lease is valid. The local
     /// write fence's monotonic deadline is `renew_time + this`, so a superseded/paused writer is fenced
     /// once `this` elapses with no successful renew. The background renewer runs every
-    /// `mount_renew_period` so a healthy mount renews well before expiry. These are the values of a
-    /// pool opened without disk settings, which is how unit tests open one; a disk defaults to 40000/10000.
-    std::chrono::milliseconds mount_lease_ttl_ms{30000};
-    std::chrono::milliseconds mount_renew_period{10000};
+    /// `mount_renew_period` so a healthy mount renews well before expiry.
+    std::chrono::milliseconds mount_lease_ttl_ms{kDirectPoolMountLeaseTtlMs};
+    std::chrono::milliseconds mount_renew_period{kDefaultMountRenewPeriodMs};
 
     /// `cas_unsafe_remount_no_delay`: reclaim a same-uuid, different-epoch, uncertified mount slot at
     /// once, with no token-stability observation at all. Unsafe whenever two processes can hold the
@@ -524,8 +524,8 @@ public:
     /// Refresh the write-fence deadline (a CLOCK_BOOTTIME-milliseconds instant; release).
     /// renewer renew calls this on success.
     void setMountDeadline(uint64_t deadline_boot_ms);
-    /// Arm the fence at startup: set (uuid, epoch, deadline), clear `lost`.
-    void armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t deadline_boot_ms);
+    /// Arm the fence at startup: set the deadline, clear `lost`.
+    void armMountFence(uint64_t deadline_boot_ms);
     void setArmMountFenceInterpositionHookForTest(std::function<void()> hook)
     {
         mount_runtime.setArmMountFenceInterpositionHookForTest(std::move(hook));

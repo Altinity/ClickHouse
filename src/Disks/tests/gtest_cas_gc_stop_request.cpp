@@ -30,6 +30,17 @@
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
 
+namespace ProfileEvents
+{
+    extern const Event CASGCNamespaceCleanupLeaks;
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int ABORTED;
+    extern const int NETWORK_ERROR;
+}
+
 namespace
 {
 
@@ -663,4 +674,87 @@ TEST(CASGcStopRequest, ATickAfterAStopRequestSkipsTheOwnerCleanup)
     ASSERT_EQ(gets_at_round_start.size(), 2u) << "positive control: the tick after the stop request ran its round";
     EXPECT_GE(gets_at_round_start[0] - gets_at_tick[0], 1u) << "positive control: a tick reads the catalog for the owner cleanup";
     EXPECT_EQ(gets_at_round_start[1] - gets_at_tick[1], 0u) << "the owner cleanup read the catalog after the stop request";
+}
+
+namespace
+{
+
+/// Fails every delete of `undeletable`, and sets `stopped` while it fails the second `LIST` of `namespace_root`.
+class StopAtTheSecondJanitorPageBackend : public CountingBackend
+{
+public:
+    RawRemoval remove(const String & key, const String & expected_value, TransportAccess & access) override
+    {
+        if (key == undeletable)
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected delete failure");
+        return CountingBackend::remove(key, expected_value, access);
+    }
+
+    RawListPage list(const String & prefix, const String & cursor, size_t limit, TransportAccess & access) override
+    {
+        if (prefix == namespace_root && ++janitor_pages > 1)
+        {
+            stopped = true;
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected namespace LIST failure");
+        }
+        return CountingBackend::list(prefix, cursor, limit, access);
+    }
+
+    String undeletable;
+    String namespace_root;
+    std::atomic<size_t> janitor_pages{0};
+    std::atomic<bool> stopped{false};
+};
+
+}
+
+/// A later pass cannot count the keys that the first janitor page deleted, so the counts of that page are kept although
+/// a stop ends the round on the second page.
+TEST(CASGcStopRequest, AStopOnTheSecondJanitorPageKeepsTheCountsOfTheFirst)
+{
+    auto backend = std::make_shared<StopAtTheSecondJanitorPageBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    /// The failed delete is retried until the request window ends; a virtual clock ends it at once.
+    const auto clock = VirtualRetryClock::installOn(store);
+    const Layout & layout = store->layout();
+    const NamespaceLifeId dead = NamespaceLifeId::fromCatalogEntry(RootNamespace{"dead"}, UInt128{331});
+    const String checkpoint = layout.refCkptKey(dead);
+    {
+        OperationForTest op(*backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(checkpoint, "ckpt", Retry::once())));
+        for (uint64_t i = 1; i <= CasOperation::kCasListPageKeys; ++i)
+            ASSERT_TRUE(std::holds_alternative<Committed>(
+                (*op).create(layout.refLogKey(dead, RefTxnId{1, i}), "log", Retry::once())));
+    }
+    backend->undeletable = checkpoint;
+    backend->namespace_root = layout.namespaceRootPrefix();
+
+    /// The clock stands still, so the time budget of the janitor cannot end the pass before its second page.
+    Gc gc(store, kLeader, {}, [] { return uint64_t{1}; });
+    std::vector<GcPhaseRecord> janitor_rows;
+    gc.setPhaseSink([&](const GcPhaseRecord & record)
+    {
+        if (record.kind == GcPhase::DeleteRemovedNamespaceObjects)
+            janitor_rows.push_back(record);
+    });
+    const uint64_t leaks_before = ProfileEvents::global_counters[ProfileEvents::CASGCNamespaceCleanupLeaks];
+    {
+        const auto owner = OwnerScope::background([&]
+        {
+            if (backend->stopped)
+                throw DB::Exception(DB::ErrorCodes::ABORTED, "test owner stopped");
+        });
+        expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { runRegularRoundReclaiming(gc); });
+    }
+    gc.setPhaseSink({});
+
+    ASSERT_TRUE(backend->stopped) << "the pass did not reach its second page";
+    ASSERT_EQ(janitor_rows.size(), 1u);
+    EXPECT_TRUE(janitor_rows[0].failed);
+    const std::map<String, UInt64> & metrics = janitor_rows[0].metrics;
+    EXPECT_EQ(metricOr(metrics, String(GcKey::removed_namespace_pages)), 1u);
+    /// The page holds the checkpoint and one log less than were written.
+    EXPECT_EQ(metricOr(metrics, String(GcKey::removed_namespace_objects_deleted)), CasOperation::kCasListPageKeys - 1);
+    EXPECT_EQ(metricOr(metrics, String(GcKey::removed_namespace_objects_leaked)), 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCNamespaceCleanupLeaks] - leaks_before, 1u);
 }

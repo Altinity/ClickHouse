@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasBlobUploadPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBlobHashingWriteBuffer.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasManifestEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasByteBudget.h>
@@ -1254,7 +1255,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable promote");
+        logCurrentExceptionNoThrow("CasPartWriteTxn", "CAS event emission after durable promote");
     }
     try
     {
@@ -1272,7 +1273,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable promote");
+        logCurrentExceptionNoThrow("CasPartWriteTxn", "CAS event emission after durable promote");
     }
 
     /// The low-level audit event for an intended repoint, whichever caller opted into a replacing `PublishPolicy`.
@@ -1295,7 +1296,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable promote");
+            logCurrentExceptionNoThrow("CasPartWriteTxn", "CAS event emission after durable promote");
         }
     }
     return created;
@@ -1331,7 +1332,7 @@ void PartWriteTxn::abandon()
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable abandon");
+            logCurrentExceptionNoThrow("CasPartWriteTxn", "CAS event emission after durable abandon");
         }
         return;
     }
@@ -1443,7 +1444,7 @@ void PartWriteTxn::abandon()
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable abandon");
+            logCurrentExceptionNoThrow("CasPartWriteTxn", "CAS event emission after durable abandon");
         }
     }
 
@@ -1476,7 +1477,7 @@ void PartWriteTxn::abandon()
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable abandon");
+        logCurrentExceptionNoThrow("CasPartWriteTxn", "CAS event emission after durable abandon");
     }
 }
 

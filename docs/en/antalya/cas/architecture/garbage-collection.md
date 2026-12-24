@@ -222,9 +222,10 @@ rounds: a fold writes `cleanup_evidence` into its seal, and a **later** round er
 - If the lease check fails, the leader stops issuing catalog writes. A batch already sent can still commit against the
   catalog version it read. The leader checks its lease again before reporting the drain complete.
 - On a retryable conflict the leader releases its place in the queue before any backoff, then rejoins and selects the
-  batch again from the fresh catalog. If the batch still needs a retry after 100 attempts, the round fails with
-  `NETWORK_ERROR`. The same error ends the drain if it still finds work after 100 consecutive batch passes without
-  retiring a namespace life.
+  batch again from the fresh catalog. A write that lands during the pause cannot refuse the next attempt. The pauses are
+  those of [any lost race](/antalya/cas/architecture/backend#retries). If the batch still needs a retry after 100
+  attempts, the round fails with `NETWORK_ERROR`. The same error ends the drain if it still finds work after 100
+  consecutive batch passes without retiring a namespace life.
 - It also cancels a `Creating` row whose [creator cannot finish](/antalya/cas/architecture/namespaces#creation).
 - Before the first fold of a pool there is no seal, and the phase does nothing.
 
@@ -457,7 +458,7 @@ answer. A `Gc` instance keeps the size between rounds.
 - `cas_gc_blob_delete_max_keys_in_flight` is a target for one wave, not a hard cap: each worker gets at least one key.
 - The trial figures are fitted to AWS S3 and RustFS. Another store may keep a size that is not its best.
 
-The rules and figures are at `BlobChunkSize` in `Gc/CasGc.h`. The settings are in
+The rules and figures are at `AdaptiveDeleteChunkSize` in `Gc/CasGcAdaptiveDeleteChunkSize.h`. The settings are in
 [blob-delete size](/antalya/cas/configuration#gc-blob-delete-request-size).
 
 ### Outcome logs {#outcome-logs}
@@ -780,13 +781,12 @@ again. For each table with a known position the log has a WARNING with the reaso
 **What it does not reclaim:**
 
 - A body that no reference names, except when its intent is still there: the sweep adopts that one again. `cas-fsck` counts
-  the others in `blobs_unaccounted`.
+  the others in `blobs_unaccounted`. A blob of `blobs_with_stale_references` is one of these: the rebuild drops its stale edge.
 - The parts removed before the end of the chain, as above: their blobs and manifests, counted in `blobs_unaccounted` and
   `manifests_unreferenced`. The orphan sweep deletes such a manifest only when its build is below the watermark in the
   mount lease of its writer. A missing lease keeps it.
 - The blob of a `candidate` row: the row is gone, and no intent leads to the blob. **Before a planned rebuild,
   [wait until no candidate is left](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums).**
-- The body of a blob in `blobs_with_stale_references`. The rebuild drops the stale edge, the bytes stay.
 
 **The figures.** The rebuild recounts the eight sums of the [pool statistics](#pool-statistics). It compares them with the
 adopted seal when both end at the same ref logs (`Gc::reportRebuildSumsDrift`). A difference is a WARNING: the running sum

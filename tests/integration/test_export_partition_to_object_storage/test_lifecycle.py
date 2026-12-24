@@ -37,6 +37,9 @@ def test_export_partition_file_already_exists_policy(cluster, source_engine):
         f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}",
     )
 
+    # wait for the exports to finish
+    wait_for_export_status(node, mt_table, s3_table, "2020", "COMPLETED")
+
     # check system.partition_exports for the export
     assert node.query(
         f"""
@@ -46,9 +49,6 @@ def test_export_partition_file_already_exists_policy(cluster, source_engine):
           AND partition_id = '2020'
         """
     ) == "COMPLETED\n", "Export should be marked as COMPLETED"
-
-    # wait for the exports to finish
-    wait_for_export_status(node, mt_table, s3_table, "2020", "COMPLETED")
 
     # plain object storage destinations surface the commit marker file path via
     # system.partition_exports.committed_marker_file

@@ -42,8 +42,8 @@ namespace DB::ErrorCodes
     extern const int NOT_IMPLEMENTED;
 }
 
-/// M-W wiring tier (design 2026-06-11 section 7 tier 3): the ClickHouse-facing translation layer
-/// tested through its own seams. Task 1: PartPathParser — the path-classification rows plus the
+/// Wiring tier: the ClickHouse-facing translation layer
+/// tested through its own seams. PartPathParser — the path-classification rows plus the
 /// shadow/detached/mutable rows the later tasks route on.
 
 using namespace DB::Cas;
@@ -115,7 +115,7 @@ TEST(CASPartPathParser, ParsePartFilePathProjectionSubPath)
 TEST(CASPartPathParser, ParsePartFilePathNonAtomic)
 {
     // Non-Atomic (Ordinary/Memory/Lazy) layout: data/<db>/<table>/<part>/<file> — no uuid anchor;
-    // the part dir is recognized by its block-range suffix (B40).
+    // the part dir is recognized by its block-range suffix.
     auto file = parsePartFilePath("data/memory_01069/mt/all_1_1_0/data.cmrk4");
     ASSERT_TRUE(file.has_value());
     EXPECT_EQ(file->table_uuid, "data/memory_01069/mt");
@@ -201,7 +201,7 @@ TEST(CASPartPathParser, ShadowFreezePaths)
 
 TEST(CASPartPathParser, DetachedPathsReportTheSharedDetachedComponent)
 {
-    // The PoC contract (B36): "detached" parses as the part_name; the real detached part dir is
+    // The PoC contract: "detached" parses as the part_name; the real detached part dir is
     // the first component of `file`. The transaction/read routing re-splits on this shape.
     auto d = parsePartFilePath("a11/a11a11a1-1111-4111-8111-111111111111/detached/attaching_all_0_0_0/metadata_version.txt");
     ASSERT_TRUE(d.has_value());
@@ -291,7 +291,7 @@ TEST(CASPartPathParser, RawPathSplitMemoizedAcrossClassifiers)
 {
     // The CA read path runs isPartFilePath then parsePartFilePath on the SAME raw path several times
     // per logical file-open (existsFile -> getFileSize -> getStorageObjects). The split is a pure
-    // function of the path, so all of those must split the path exactly ONCE (B1).
+    // function of the path, so all of those must split the path exactly ONCE.
     resetSplitCacheForTest();
     const std::string path = "store/a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/columns.txt";
     EXPECT_TRUE(isPartFilePath(path));
@@ -514,7 +514,7 @@ TEST(CASWiringRead, ResolvesPublishedPart)
     auto parts = storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111");
     EXPECT_EQ(parts, (std::vector<std::string>{"all_1_1_0"}));
 
-    /// The part dir reports EMPTY (virtual files; B45) so removeDirectory goes straight to the
+    /// The part dir reports EMPTY (virtual files) so removeDirectory goes straight to the
     /// ref-unlink; the table dir keeps listing-based emptiness.
     EXPECT_TRUE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0"));
     EXPECT_FALSE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111"));
@@ -540,7 +540,7 @@ TEST(CASWiringRead, ResolvesPublishedPart)
 
 TEST(CASWiringRead, BlobViewPlanRidesTheStandardPipeline)
 {
-    /// The committed read path (B116): an in-manifest file is served from memory via
+    /// The committed read path: an in-manifest file is served from memory via
     /// prepareInManifestRead; a blob-backed file translates to its physical blob object +
     /// payload window (getBlobViewPlan) and rides the STANDARD object-storage pipeline,
     /// bounded by the FileView stage — composed here the way DiskObjectStorage::prepareRead
@@ -713,7 +713,7 @@ TEST(CASWiringRead, ProjectionDirectory)
     EXPECT_TRUE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"));
     EXPECT_FALSE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/q.proj"));
     EXPECT_EQ(storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"), (std::vector<std::string>{"data.bin"}));
-    EXPECT_TRUE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"));   /// B60
+    EXPECT_TRUE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"));
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj/data.bin"));
     EXPECT_EQ(storage->getFileSize("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj/data.bin"), 9u);
 }
@@ -721,7 +721,7 @@ TEST(CASWiringRead, ProjectionDirectory)
 TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
 {
     auto storage = openWiringStorage();
-    /// B181: a detached part is a `detached/`-prefixed ref INSIDE the table's own archive namespace,
+    /// A detached part is a `detached/`-prefixed ref INSIDE the table's own archive namespace,
     /// not a separate sibling namespace. Publish it that way through the core, and ALSO a live part
     /// that shares the same base name to prove the live↔detached collision is impossible (the ref
     /// names `all_1_1_0` and `detached/all_1_1_0` differ — one namespace, no re-split needed).
@@ -734,7 +734,7 @@ TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
     std::sort(top.begin(), top.end());
     EXPECT_EQ(top, (std::vector<std::string>{"broken_all_1_1_0", "detached"}));
 
-    /// The detached CONTAINER lists the detached part DIRECTORY names (B36's intent), prefix-stripped
+    /// The detached CONTAINER lists the detached part DIRECTORY names, prefix-stripped
     /// — and NOT the live part of the same base name.
     EXPECT_TRUE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/detached"));
     EXPECT_EQ(storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111/detached"), (std::vector<std::string>{"broken_all_1_1_0"}));
@@ -743,7 +743,7 @@ TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
     auto names = storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0");
     std::sort(names.begin(), names.end());
     EXPECT_EQ(names, (std::vector<std::string>{"data.bin", "metadata_version.txt", "p.proj", "uuid.txt"}));
-    /// The B62 shape: a detached part's mutable file resolves through the `detached/`-prefixed ref.
+    /// A detached part's mutable file resolves through the `detached/`-prefixed ref.
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0/metadata_version.txt"));
     EXPECT_EQ(storage->tryGetInManifestBytes("a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0/metadata_version.txt"),
               std::optional<String>("5"));
@@ -752,7 +752,7 @@ TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
 
 TEST(CASWiringRoute, DetachedFoldsIntoTableNamespaceWithPrefixedRef)
 {
-    /// B181: a detached part file routes to the table's OWN archive namespace under a
+    /// A detached part file routes to the table's OWN archive namespace under a
     /// `detached/`-prefixed ref — NOT a separate sibling namespace.
     auto storage = openWiringStorage();
     auto p = parsePartFilePath("store/a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0/data.bin");
@@ -1299,7 +1299,7 @@ TEST(CASWiringOps, RemovalsDropRefsAndNamespaces)
     tx->commit(DB::NoCommitOptions{});
     storage->store()->putNamespaceFile(wiringLife(*storage), "format_version.txt", "1\n");
 
-    /// The fast-removal path (all-tree Task 8, B123 evolution): per-file unlinks stage removal marks
+    /// The fast-removal path: per-file unlinks stage removal marks
     /// (`content_removed`) but nothing durable changes until commit; removeDirectory(<part>) drops the
     /// ref and supersedes any marks staged for it in the SAME transaction — still exactly one ref-drop,
     /// zero repoints. `existsFile` below stays true because this whole sequence is one uncommitted
@@ -1459,7 +1459,7 @@ TEST(CASWiringOps, TableRenameMovesRefsFilesAndDetached)
     EXPECT_TRUE(storage->existsDirectory("a22/a22a22a2-2222-4222-8222-222222222222/detached/all_1_1_0"));
 }
 
-/// B126: RENAME TABLE move_namespace is idempotent — re-driving the SAME rename after it completed is a
+/// RENAME TABLE move_namespace is idempotent — re-driving the SAME rename after it completed is a
 /// clean no-op (the source namespace is already gone), so a partial-failure re-drive is safe.
 TEST(CASWiringOps, TableRenameIsIdempotentOnRedrive)
 {
@@ -1483,7 +1483,7 @@ TEST(CASWiringOps, TableRenameIsIdempotentOnRedrive)
     EXPECT_FALSE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111"));
 }
 
-/// B123: a verbatim-file move (get->put->remove, no native rename) is idempotent on re-drive — once the
+/// A verbatim-file move (get->put->remove, no native rename) is idempotent on re-drive — once the
 /// source is gone but the destination is present, a re-driven move is a no-op, not a FILE_DOESNT_EXIST.
 TEST(CASWiringOps, VerbatimMoveIsIdempotentOnRedrive)
 {
@@ -1500,7 +1500,7 @@ TEST(CASWiringOps, VerbatimMoveIsIdempotentOnRedrive)
     EXPECT_ANY_THROW(ca_tx.moveFile("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mutation_8.txt", "a11/a11a11a1-1111-4111-8111-111111111111/mutation_8.txt"));
 }
 
-/// B124: moveDirectory's staged-merge is source-wins, and a genuine collision (the same mutable file
+/// moveDirectory's staged-merge is source-wins, and a genuine collision (the same mutable file
 /// staged under BOTH the source and destination part keys with DIFFERING bytes) fails loud instead of
 /// silently dropping a just-written file. Identical bytes are a benign idempotent re-key.
 ///
@@ -1669,13 +1669,13 @@ TEST(CASWiringInFlight, StagedFilesVisibleBeforeCommit)
     EXPECT_EQ(tx->tryGetInFlightFileSize("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/uuid.txt"), std::optional<uint64_t>(3));
     EXPECT_FALSE(tx->tryGetInFlightFileSize("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/missing.bin").has_value());
 
-    /// Bytes read back: a pending blob from the local temp file (B188); staged mutable bytes from memory.
+    /// Bytes read back: a pending blob from the local temp file; staged mutable bytes from memory.
     {
         auto buf = tx->tryReadFileInFlight("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin", {}, std::nullopt);
         ASSERT_TRUE(buf);
         String read;
         readStringUntilEOF(read, *buf);
-        EXPECT_EQ(read, "proj-bytes");   /// B188: served from local temp file (pending upload)
+        EXPECT_EQ(read, "proj-bytes");   /// Served from local temp file (pending upload)
     }
     {
         auto buf = tx->tryReadFileInFlight("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/uuid.txt", {}, std::nullopt);
@@ -1726,7 +1726,7 @@ TEST(CASWiringGc, DroppedPartIsReclaimedByRounds)
     storage->runOneGcRoundForTest();
 
     EXPECT_FALSE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0"));
-    /// The relink offer (B7 part_manifest_v2): a reclaimed part is no longer a committed CA part here,
+    /// The relink offer (part_manifest_v2): a reclaimed part is no longer a committed CA part here,
     /// so getRelinkOffer offers NOTHING and the sender streams bytes — the documented fallback.
     EXPECT_FALSE(exchange->getRelinkOffer("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0").has_value());
 
@@ -1738,7 +1738,7 @@ TEST(CASWiringGc, DroppedPartIsReclaimedByRounds)
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_9_9_0/data.bin"));
 }
 
-/// B199 (real-path displacement reclamation, ported off the tree model to part manifests): re-writing
+/// Real-path displacement reclamation: re-writing
 /// the SAME part path with DISTINCT content publishes a NEW part ManifestId over the ref (a true-removal
 /// of the old owner manifest + an activation of the new one in the single ordered journal — no shared
 /// content-addressed identity between the two parts). GC must reclaim the displaced (manifestA) unique
@@ -1836,13 +1836,13 @@ bool adoptPartFromManifestAndPromote(DB::IContentAddressedExchange & exchange, c
     if (exchange.prepareAdoptFromManifest(part_path, manifest_bytes, prepared)
         == DB::CaRelinkPrepare::MechanismFallbackAllowed)
         return false;
-    EXPECT_NE(prepared, nullptr) << "a Prepared outcome must carry the handle that owes the terminal operation";
-    return prepared->promote() == DB::CaRelinkPromote::Committed;
+    return DB::Cas::tests::requireFound(prepared.get(), static_cast<DB::ICaPreparedRelink *>(nullptr),
+               "the handle a Prepared outcome carries")->promote() == DB::CaRelinkPromote::Committed;
 }
 
 }
 
-/// B7 sender side: getRelinkOffer returns the COMMITTED part's encoded PartManifest body — the
+/// Sender side: getRelinkOffer returns the COMMITTED part's encoded PartManifest body — the
 /// opaque payload the receiver decodes. The bytes must decode to the same entries the part was
 /// published with; an absent part offers nothing (the sender streams bytes — the documented fallback).
 /// Task 13 adds the second half of the offer: the confirm token, which must name the SAME manifest the
@@ -1888,7 +1888,7 @@ TEST(CASWiringExchange, GetRelinkOfferReturnsBodyAndTokenForCommittedPart)
     EXPECT_FALSE(exchange->getRelinkOffer("a11/a11a11a1-1111-4111-8111-111111111111/all_9_9_9").has_value());
 }
 
-/// B7 receiver side (the core): take a COMMITTED part's transferred manifest bytes and adopt them into
+/// Receiver side (the core): take a COMMITTED part's transferred manifest bytes and adopt them into
 /// a DIFFERENT table namespace WITHOUT moving any blob body (blobs are shared by hash in the pool).
 /// The receiver stages its OWN fresh local manifest, precommitAdd + promote it, and reports success.
 /// Asserts: success; the adopted ref is live + loadable; the receiver's ManifestId differs from the
@@ -1944,7 +1944,7 @@ TEST(CASWiringExchange, AdoptPartFromManifestPublishesFreshLocalManifest)
     EXPECT_EQ(tokenText(headIncarnationOf(storage->store(), proj_key)), tokenText(proj_tok_before));
 }
 
-/// B7 fail-closed: if a referenced blob is absent/condemned in the pool, adoptPartFromManifest must
+/// Fail-closed: if a referenced blob is absent/condemned in the pool, adoptPartFromManifest must
 /// promote-abort and return FALSE (NOT throw) so the caller byte-fetches — exactly where the old pin
 /// protocol fell back. Nothing is published (no dangling ref).
 TEST(CASWiringExchange, AdoptFailsClosedAndFallsBackOnCondemnedBlob)
@@ -2129,8 +2129,8 @@ TEST(CASWiringExchange, PrepareAdoptOfAnUndecodableManifestAllowsTheByteFallback
     EXPECT_FALSE(storage->store()->resolveRef(receiver_ns, "tmp-fetch_all_1_1_0").has_value());
 }
 
-/// B66b: a relink whose TARGET is a DETACHED part dir -- what `FETCH PARTITION ... TO detached` now
-/// does instead of streaming bytes. Nothing about the detached case is special-cased on the receiver:
+/// A relink whose TARGET is a DETACHED part dir -- what `FETCH PARTITION ... TO detached` does instead of
+/// streaming bytes. Nothing about the detached case is special-cased on the receiver:
 /// `Fetcher::relinkPartToDisk` hands over the staging path under the `detached/` parent and the router
 /// folds it onto a `detached/`-prefixed ref in the table's OWN namespace, exactly as every other read
 /// and write of a detached part is routed.
@@ -2239,7 +2239,7 @@ TEST(CASWiringExchangeDeathTest, PrepareAdoptRefusesATargetThatIsNotAPartDirecto
 }
 #endif
 
-/// ==== Commit atomicity (B122): a publish failing mid-loop must not leave a PARTIAL commit ====
+/// ==== Commit atomicity: a publish failing mid-loop must not leave a PARTIAL commit ====
 
 
 namespace DB::ErrorCodes
@@ -2720,7 +2720,7 @@ TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)
     EXPECT_EQ(storage->getLastModified("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0").epochTime(), 0);
 }
 
-/// ==== B188 precommit-first order invariant (Task 6) ====
+/// ==== precommit-first order invariant ====
 ///
 /// A RecordingLocalObjectStorage records the four IObjectStorage methods the CA emulated-mode backend
 /// uses on the commit path — writeObject (PUT), exists + getObjectMetadata (the HEAD), and readObject
@@ -2734,7 +2734,7 @@ TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)
 /// happened before ALL ops (read OR write) on keys containing "/blobs/" or "/trees/". The precommit
 /// owner record is what pins the in-flight build-root closure so GC cannot reclaim the not-yet-uploaded
 /// content objects; therefore every pool op touching a content blob or the manifest tree must be AFTER
-/// the precommit owner record is durably written. The READ gating is the heart of the B188 fix: the
+/// the precommit owner record is durably written. The READ gating is the heart of the invariant: the
 /// original bug was an EAGER HEAD on a content blob during staging, before any precommit protection
 /// existed — a write-only assertion would not catch its reintroduction.
 
@@ -2870,7 +2870,7 @@ int firstPrecommitWriteIdx(const std::vector<RecordingLocalObjectStorage::Record
 
 }
 
-/// B188: every pool op (read OR write) on /blobs/ or /trees/ must come AFTER the first write that
+/// Every pool op (read OR write) on /blobs/ or /trees/ must come AFTER the first write that
 /// appends the create-precommit owner event (the first root-shard CAS) — including HEAD
 /// (exists/getObjectMetadata) and GET (readObject), since the
 /// exact bug was an eager HEAD on a content blob during staging. The transaction writes a fresh
@@ -2901,11 +2901,11 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     auto tx = storage->createTransaction();
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "fresh-content");
     /// Adopt by hardlinking a PENDING blob (the file just written above) into a SECOND fresh part
-    /// (all_2_2_0). This is the B188-relevant adopt: the cross-part pending-source branch copies the
+    /// (all_2_2_0). This is the precommit-first-relevant adopt: the cross-part pending-source branch copies the
     /// PendingBlob into the dst build (NO eager pool op — the blob is not durable yet, so a HEAD/GET on
     /// it before precommit would be the exact bug). We deliberately do NOT adopt from the committed
     /// source part here: adoptFromTree(committed source) legitimately READS that source's
-    /// already-durable, ref-pinned tree during staging — a foreign-tree read that is NOT a B188
+    /// already-durable, ref-pinned tree during staging — a foreign-tree read that is NOT a precommit-first
     /// violation (the invariant is about THIS build's own not-yet-uploaded content, never a committed
     /// object owned by a live part). Gating it would be a false positive; see the committed-source
     /// adopt coverage in CASWiringOps.HardLinkCarriesForwardWithoutReupload.
@@ -2915,8 +2915,8 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     const auto & log = recording->ops;
 
     /// The content objects THIS transaction publishes are exactly the BLOB keys it WRITES under
-    /// /blobs/ (the fresh/pending content blobs). The B188 invariant is that the build must not touch
-    /// ITS OWN not-yet-protected content before precommit. NOTE (rev. 15 manifest model): the staged
+    /// /blobs/ (the fresh/pending content blobs). The precommit-first invariant is that the build must not touch
+    /// ITS OWN not-yet-protected content before precommit. NOTE (manifest model): the staged
     /// part-manifest body (`/_manifests/...`) is the precommit's EVIDENCE and is therefore written
     /// BEFORE precommitAdd by design (stageManifest → precommitAdd → putBlob → promote) — it is NOT a
     /// gated content object. Only the content BLOBS must wait for the precommit. Reads of foreign
@@ -2935,7 +2935,7 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     /// Every op (read OR write) on one of THIS build's own content blobs must have an index AFTER
     /// first_precommit_idx. This gates HEAD (exists/getObjectMetadata) and GET (readObject), not just
     /// PUT (writeObject) — an eager HEAD/GET on the build's own pending blob before precommit is the
-    /// exact B188 regression this guards against.
+    /// exact precommit-first regression this guards against.
     for (int i = 0; i < static_cast<int>(log.size()); ++i)
     {
         if (!own_content_keys.contains(log[i].key))
@@ -2967,7 +2967,7 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     EXPECT_FALSE(own_content_keys.empty()) << "No own content keys collected — gate would be vacuous";
 }
 
-/// B188 committed-source adopt (the LITERAL bug path): when createHardLink carries forward a blob
+/// Committed-source adopt: when createHardLink carries forward a blob
 /// from a COMMITTED source part (the source is NOT staged in this transaction), it takes the
 /// adoptFromTree -> adoptEvidence branch — a TOKENLESS W-EVIDENCE dep with NO eager HEAD on the
 /// adopted blob. The regression this guards is reverting adoptEvidence to a reuseBlob(false) (or any
@@ -3059,7 +3059,7 @@ TEST(CASWiringPrecommitOrder, CommittedSourceAdoptNoHeadBeforePrecommit)
               storage->getStorageObjects("a11/a11a11a1-1111-4111-8111-111111111111/all_5_5_0/data.bin")[0].remote_path);
 }
 
-/// B188 pending-blob hardlink (Task 6 Test 2): within a SINGLE transaction, write a content file
+/// Pending-blob hardlink: within a SINGLE transaction, write a content file
 /// into part X (pending blob, not yet uploaded), then createHardLink that SAME file into part Y
 /// (the cross-part pending-source branch: `&dst_st != src_st`, copies the PendingBlob record so
 /// publishStaging uploads it for the dst part too). After commit both parts must read back the
@@ -3080,7 +3080,7 @@ TEST(CASWiringPending, HardlinkOfPendingBlobCommitsAndReadsBack)
     ///   - Neither build has a dependency proof until its post-precommit upload succeeds
     tx->createHardLink("a11/a11a11a1-1111-4111-8111-111111111111/all_10_10_0/data.bin", "a11/a11a11a1-1111-4111-8111-111111111111/all_11_11_0/data.bin");
 
-    /// Nothing visible yet (B188: no uploads before precommit).
+    /// Nothing visible yet (no uploads before precommit).
     EXPECT_FALSE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_10_10_0/data.bin"));
     EXPECT_FALSE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_11_11_0/data.bin"));
 
@@ -3102,9 +3102,9 @@ TEST(CASWiringPending, HardlinkOfPendingBlobCommitsAndReadsBack)
         << "Hardlinked pending blob must map to the SAME pool object in both parts";
 }
 
-/// ==== B190 Task 4: precommit-first for republishRef and committed-source createHardLink ====
+/// ==== precommit-first for republishRef and committed-source createHardLink ====
 ///
-/// B190-A: republishRef (called by moveDirectory for a COMMITTED part rename — RENAME TABLE, DETACH,
+/// republishRef (called by moveDirectory for a COMMITTED part rename — RENAME TABLE, DETACH,
 /// ATTACH, delete_tmp_ rename) must carry the source part's BLOBS forward by TOKENLESS W-EVIDENCE
 /// (adoptEvidence), NOT by HEAD/GET/PUT on the source blob before precommit. In the rev. 15 manifest
 /// model republishRef legitimately READS the FOREIGN source MANIFEST body (to copy its entries into a
@@ -3180,7 +3180,7 @@ TEST(CASWiringPrecommitOrder, RepublishRefNoTreeHeadBeforePrecommit)
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/delete_tmp_all_1_1_0/data.bin"));
 }
 
-/// B190-B: the adoptStagedBlob helper unifies the 6 inline pending/uploaded adopt blocks from
+/// The adoptStagedBlob helper unifies the inline pending/uploaded adopt blocks from
 /// createHardLink / moveFile / moveDirectory. The observable invariant: after refactoring, ALL
 /// six sites still produce the same result as before — pending blobs are copied (hardlink) or
 /// moved (moveFile/moveDirectory), and uploaded blobs are adopted with `TrustedManifest`. This test
@@ -3228,7 +3228,7 @@ TEST(CASWiringPrecommitOrder, AdoptStagedBlobHelperUnifiesSixSites)
         if (r.op == "writeObject" && r.key.find("/blobs/") != std::string::npos)
             own_content_keys.insert(r.key);
 
-    /// No own-content pool op before precommit (B188 invariant extends to all adopt sites).
+    /// No own-content pool op before precommit (the precommit-first invariant extends to all adopt sites).
     for (int i = 0; i < static_cast<int>(log.size()); ++i)
     {
         if (!own_content_keys.contains(log[i].key))
@@ -3253,12 +3253,12 @@ TEST(CASWiringPrecommitOrder, AdoptStagedBlobHelperUnifiesSixSites)
     EXPECT_EQ(storage->getFileSize("a11/a11a11a1-1111-4111-8111-111111111111/all_C_C_0/extra.bin"), 13u);   /// "blob-for-move" (13 bytes)
 }
 
-/// ==== B189: orphaned pending blob must NOT be uploaded after unlinkFile / replaceFile ====
+/// ==== Orphaned pending blob must NOT be uploaded after unlinkFile / replaceFile ====
 ///
 /// When a file is written (pending blob X) and then unlinked (or replaced) within the same
-/// transaction, X's tree entry is removed — so X is NOT referenced by the staged tree. Before the
-/// B189 fix, publishStaging iterated pending_blobs unconditionally and uploaded X anyway (a wasted
-/// PUT of an unreferenced blob). After the fix, publishStaging builds the set of blob hashes
+/// transaction, X's tree entry is removed — so X is NOT referenced by the staged tree. Without the
+/// orphan filter, publishStaging would iterate pending_blobs unconditionally and upload X anyway (a wasted
+/// PUT of an unreferenced blob). With the filter, publishStaging builds the set of blob hashes
 /// referenced by the staged tree entries and uploads ONLY those — orphaned blobs are skipped.
 ///
 /// The test uses RecordingLocalObjectStorage to capture every writeObject call. After commit it
@@ -3304,7 +3304,7 @@ TEST(CASWiringOps, OrphanedPendingBlobNotUploadedAfterUnlink)
             blob_writes.push_back(r.key);
 
     /// Exactly ONE blob must have been uploaded (the kept one). The orphaned blob's pool key must
-    /// NOT appear in any writeObject — B189: orphan is filtered out of the publish upload.
+    /// NOT appear in any writeObject — the orphan is filtered out of the publish upload.
     EXPECT_EQ(blob_writes.size(), 1u)
         << "Expected exactly 1 blob upload (the kept blob); got " << blob_writes.size()
         << ". If 2, the orphaned pending blob was uploaded — B189 regression.";
@@ -3315,7 +3315,7 @@ TEST(CASWiringOps, OrphanedPendingBlobNotUploadedAfterUnlink)
     EXPECT_FALSE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/orphan.bin"));
 }
 
-/// B189 companion: the same orphan-filter applies when the tree entry is removed by replaceFile
+/// The same orphan-filter applies when the tree entry is removed by replaceFile
 /// (the destination entry erased before the move). Write blob X to dst, then replaceFile src->dst
 /// (erases X's entry, moves src's entry to dst). The orphaned X must not be uploaded.
 TEST(CASWiringOps, OrphanedPendingBlobNotUploadedAfterReplace)

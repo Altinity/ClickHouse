@@ -295,7 +295,7 @@ static_assert(sizeof(BlobDelta) == kBlobDeltaSize,
               "BlobDelta is the fold's hot per-edge row; growing it is a hot-path change");
 
 /// One orphan-manifest source edge to retire without pretending it came from a ref transaction.
-/// The reducer applies this as an idempotent exact-key removal, but it deliberately consumes no B2
+/// The reducer applies this as an idempotent exact-key removal, but it deliberately consumes no apply-ledger
 /// transaction ordinal and an already-absent edge is not an unmatched-remove correctness signal.
 struct BlobSourceRetirement
 {

@@ -935,7 +935,7 @@ TEST(CASUploadFanout, DrainPrecedesUnwind)
 
 /// Test 6b: a throw injected DURING the dispatch loop (before all tasks are enqueued) still drains the
 /// tasks already scheduled -- the fan-out drains every already-scheduled task on the unwinding path
-/// before the captured storage is destroyed (the B90 lesson). The first task's body is present after the
+/// before the captured storage is destroyed (see `ThreadPoolCallbackRunnerLocal`). The first task's body is present after the
 /// dispatch throw is caught.
 ///
 /// The throw is GATED on the first task actually entering its body: the runner marks tasks that are

@@ -1807,7 +1807,7 @@ TEST_P(CASGcIntentsSharded, PendingWithAnotherTokenAtTheDeleteHeadTransitions)
     const auto requests = blobRequests(pool.backend->journal());
     EXPECT_EQ(requests, (std::vector<Request>{
         {JournalVerb::Head, pool.bodyKey(blob())}, {JournalVerb::Write, new_intent}, {JournalVerb::RemoveMany, old_intent}}));
-    EXPECT_TRUE(pool.bodyMeta(blob()).has_value());
+    ASSERT_TRUE(pool.bodyMeta(blob()).has_value());
     ASSERT_TRUE(pool.row(blob()));
     EXPECT_TRUE(pool.row(blob())->delete_pending);
     EXPECT_TRUE(sameIncarnation(pool.row(blob())->token, pool.bodyMeta(blob())->etag));
@@ -4597,7 +4597,7 @@ TEST(CASGcIntents, SpareIntentDeleteLandsAndTheRoundFails)
 
         const auto requests = blobRequests(pool.backend->journal());
         EXPECT_EQ(countOf(requests, JournalVerb::Remove, body), 0u) << "a body delete after the intent was gone";
-        EXPECT_TRUE(pool.bodyMeta(1).has_value());
+        ASSERT_TRUE(pool.bodyMeta(1).has_value());
         if (zero_next)
         {
             EXPECT_EQ(requests, (std::vector<Request>{
