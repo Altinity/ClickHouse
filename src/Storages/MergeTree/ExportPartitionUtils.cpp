@@ -52,6 +52,7 @@
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTOrderByElement.h>
 #include <Poco/String.h>
+#include <fmt/ranges.h>
 #include <Functions/CastOverloadResolver.h>
 #include <Functions/IFunction.h>
 #include <Interpreters/castColumn.h>
