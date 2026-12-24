@@ -1875,6 +1875,60 @@ std::shared_ptr<const DB::Iceberg::ViewMetadata> RestCatalog::tryGetViewMetadata
     }
 }
 
+void RestCatalog::createView(
+    const String & namespace_name,
+    const String & view_name,
+    Poco::JSON::Object::Ptr schema,
+    const String & sql,
+    const String & comment) const
+{
+    const auto state_snapshot = state.get();
+    const std::string endpoint
+        = (base_url / state_snapshot->config.prefix / NAMESPACES_ENDPOINT / encodeNamespaceForURI(namespace_name) / "views").generic_string();
+
+    Poco::JSON::Object::Ptr representation = new Poco::JSON::Object;
+    representation->set("type", "sql");
+    representation->set("sql", sql);
+    representation->set("dialect", "clickhouse");
+    Poco::JSON::Array::Ptr representations = new Poco::JSON::Array;
+    representations->add(representation);
+
+    Poco::JSON::Object::Ptr summary = new Poco::JSON::Object;
+    summary->set("engine-name", "ClickHouse");
+
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    Poco::JSON::Object::Ptr view_version = new Poco::JSON::Object;
+    view_version->set("version-id", 1);
+    view_version->set("schema-id", schema->getValue<Int32>("schema-id"));
+    view_version->set("timestamp-ms", std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    view_version->set("summary", summary);
+    view_version->set("representations", representations);
+    view_version->set("default-namespace", namespaceToJSON(namespace_name));
+
+    Poco::JSON::Object::Ptr properties = new Poco::JSON::Object;
+    if (!comment.empty())
+        properties->set("comment", comment);
+
+    /// No `location` is sent, so the catalog chooses it.
+    Poco::JSON::Object::Ptr request_body = new Poco::JSON::Object;
+    request_body->set("name", view_name);
+    request_body->set("schema", schema);
+    request_body->set("view-version", view_version);
+    request_body->set("properties", properties);
+
+    try
+    {
+        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ true);
+    }
+    catch (const DB::HTTPException & ex)
+    {
+        if (ex.getHTTPStatus() == Poco::Net::HTTPResponse::HTTPStatus::HTTP_CONFLICT)
+            throw DB::Exception(
+                DB::ErrorCodes::TABLE_ALREADY_EXISTS, "Table or view {}.{} already exists in the catalog: {}", namespace_name, view_name, ex.displayText());
+        throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Failed to create view {}.{}: {}", namespace_name, view_name, ex.displayText());
+    }
+}
+
 bool RestCatalog::existsTable(const std::string & namespace_name, const std::string & table_name) const
 {
     TableMetadata table_metadata;

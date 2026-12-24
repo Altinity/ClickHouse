@@ -285,6 +285,15 @@ public:
         return nullptr;
     }
 
+    /// Creates an Iceberg view with `sql` in the dialect `clickhouse`. `schema` is an Iceberg schema. The namespace must exist.
+    /// Requires `supportsViews`. Throws `TABLE_ALREADY_EXISTS` if the name is taken.
+    virtual void createView(
+        const String & namespace_name,
+        const String & view_name,
+        Poco::JSON::Object::Ptr schema,
+        const String & sql,
+        const String & comment) const;
+
     /// Get storage type, where Iceberg tables' data is stored.
     /// E.g. one of S3, Azure, Local, HDFS.
     [[nodiscard]] virtual std::optional<StorageType> getStorageType() const = 0;

@@ -2,6 +2,7 @@
 
 #if USE_AVRO
 
+#include <Databases/DataLake/Common.h>
 #include <Databases/DataLake/IcebergViewQuery.h>
 
 #include <unordered_set>
@@ -68,6 +69,8 @@ public:
     {
     }
 
+    virtual ~TableReferenceResolver() = default;
+
     void visit(ASTPtr & ast)
     {
         checkStackSize();
@@ -113,7 +116,7 @@ public:
 
     std::vector<String> referenced_tables;
 
-private:
+protected:
     void visitSelect(ASTSelectQuery & select)
     {
         Scope scope;
@@ -141,9 +144,10 @@ private:
 
     /// The table of the database that the identifier `ast` names, or `ast` itself if it names a common table expression.
     /// With `alias_short_name`, a table without an alias gets its short name as one, see below.
-    ASTPtr resolve(const ASTPtr & ast, bool alias_short_name)
+    virtual ASTPtr resolve(const ASTPtr & ast, bool alias_short_name)
     {
-        const auto & identifier = ast->as<ASTIdentifier &>();
+        /// Not `as`, which casts to the exact type: the parser makes an `ASTTableIdentifier` in `FROM` and an `ASTIdentifier` in `IN`.
+        const auto & identifier = dynamic_cast<const ASTIdentifier &>(*ast);
         if (identifier.isParam())
             throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "The SQL of Iceberg view `{}` has a query parameter in place of a table name", view_name);
 
@@ -206,6 +210,35 @@ private:
     const String & view_name;
     const String & default_namespace;
     std::vector<Scope> scopes;
+};
+
+/// The reverse of `TableReferenceResolver`: replaces the tables of the database (`db.\`ns.t\``) with table names of the catalog (`ns.t`).
+class TableReferenceExporter final : public TableReferenceResolver
+{
+public:
+    using TableReferenceResolver::TableReferenceResolver;
+
+private:
+    ASTPtr resolve(const ASTPtr & ast, bool /*alias_short_name*/) override
+    {
+        const auto & identifier = dynamic_cast<const ASTIdentifier &>(*ast);
+        const auto & parts = identifier.name_parts;
+        if (parts.size() == 1 && isCommonTableExpression(parts[0]))
+            return ast;
+        if (parts.size() != 2 || parts[0] != database_name)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Iceberg view `{}` cannot read `{}`: a view can only read the tables of its own database `{}`",
+                view_name,
+                identifier.name(),
+                database_name);
+
+        const auto [namespace_name, table_name] = DataLake::parseTableName(parts[1]);
+        auto exported = make_intrusive<ASTTableIdentifier>(namespace_name, table_name);
+        if (!identifier.alias.empty())
+            exported->setAlias(identifier.alias);
+        return exported;
+    }
 };
 
 ASTPtr parseSelect(const String & query, const String & description, const Settings & settings)
@@ -301,6 +334,15 @@ std::vector<String> parseIcebergViewDialects(std::string_view dialects)
         begin = end + 1;
     }
     return result;
+}
+
+String exportIcebergViewSQL(const IAST & select, const String & database_name, const String & view_name, const ContextPtr & context)
+{
+    /// Format and parse the query first, to work on what a reader of the view gets rather than on a query changed by the interpreter.
+    auto query = parseSelect(select.formatWithSecretsOneLine(), "SQL of Iceberg view", context->getSettingsRef());
+    const String no_default_namespace;
+    TableReferenceExporter(database_name, view_name, no_default_namespace).visit(query);
+    return query->formatWithSecretsOneLine();
 }
 
 IcebergViewDefinition buildIcebergViewDefinition(

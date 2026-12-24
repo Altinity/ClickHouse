@@ -38,6 +38,10 @@ std::vector<String> parseIcebergViewDialects(std::string_view dialects);
 /// A query that throws an exception with `message` when it is run.
 ASTPtr makeIcebergViewErrorQuery(const String & message, const ContextPtr & context);
 
+/// The SQL to store in the Iceberg view `view_name` for the query `select` of `CREATE VIEW`, whose table names must have a database.
+/// Tables of the database `database_name` get their names in the catalog, `ns.t`. Any other table or a table function throws.
+String exportIcebergViewSQL(const IAST & select, const String & database_name, const String & view_name, const ContextPtr & context);
+
 /// Builds the definition of the current version of the view `view_name` (`namespace.name`) of the database `database_name`.
 ///
 /// The SQL is parsed as ClickHouse SQL, whatever its dialect. Its table references are resolved as the view spec says:

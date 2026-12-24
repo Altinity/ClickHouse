@@ -3882,3 +3882,50 @@ def test_views_in_clickhouse_dialect(started_cluster):
         (namespace, "table_function"),
     ]:
         drop_view_via_rest(started_cluster, ns, name)
+
+
+def test_create_view(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace = f"test_create_view_{uuid.uuid4().hex[:8]}"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+    create_views_table(started_cluster, catalog, namespace, "t")
+    create_clickhouse_iceberg_database(started_cluster, node, VIEWS_DATABASE)
+
+    def full_name(name):
+        return f"{VIEWS_DATABASE}.`{namespace}.{name}`"
+
+    node.query(f"CREATE VIEW {full_name('v')} AS SELECT id, name FROM {full_name('t')} WHERE id >= 3 COMMENT 'last rows'")
+    assert node.query(f"SELECT * FROM {full_name('v')} ORDER BY id") == "3\tn3\n4\tn4\n"
+
+    # The catalog has the SQL with its own table names, so that it does not depend on the name of the ClickHouse database.
+    metadata = requests.get(
+        f"http://localhost:{started_cluster.iceberg_rest_catalog_port}/v1/namespaces/{namespace}/views/v"
+    ).json()["metadata"]
+    assert metadata["versions"][0]["representations"] == [
+        {"type": "sql", "sql": f"SELECT id, name FROM {namespace}.t WHERE id >= 3", "dialect": "clickhouse"}
+    ]
+    assert metadata["properties"]["comment"] == "last rows"
+
+    # A view of a view, with a common table expression, a table in `IN`, and a declared type instead of UInt64.
+    node.query(
+        f"CREATE VIEW {full_name('nested')} (total Int64) AS "
+        f"WITH c AS (SELECT id FROM {full_name('v')}) SELECT count() FROM c WHERE id IN (SELECT id FROM {full_name('t')})"
+    )
+    assert node.query(f"SELECT total, toTypeName(total) FROM {full_name('nested')}") == "2\tInt64\n"
+
+    node.query(f"CREATE VIEW IF NOT EXISTS {full_name('v')} AS SELECT 1 AS x")
+    assert "already exists" in node.query_and_get_error(f"CREATE VIEW {full_name('v')} AS SELECT 1 AS x")
+
+    for query, message in [
+        ("SELECT name FROM system.one AS o, system.tables", "can only read the tables of its own database"),
+        ("SELECT toInt64(number) AS n FROM numbers(3)", "uses the table function `numbers`"),
+        (f"SELECT count() AS c FROM {full_name('t')}", "UInt64 cannot be stored in Iceberg"),
+        (f"SELECT id FROM {full_name('t')} WHERE id = {{p:Int64}}", "cannot have query parameters"),
+    ]:
+        assert message in node.query_and_get_error(f"CREATE VIEW {full_name('bad')} AS {query}")
+    assert int(node.query(f"EXISTS TABLE {full_name('bad')}")) == 0
+
+    for name in ["v", "nested"]:
+        drop_view_via_rest(started_cluster, namespace, name)

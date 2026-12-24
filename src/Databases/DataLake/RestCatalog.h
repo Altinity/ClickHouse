@@ -106,6 +106,13 @@ public:
     std::shared_ptr<const DB::Iceberg::ViewMetadata> tryGetViewMetadata(
         const std::string & namespace_name, const std::string & view_name) const override;
 
+    void createView(
+        const String & namespace_name,
+        const String & view_name,
+        Poco::JSON::Object::Ptr schema,
+        const String & sql,
+        const String & comment) const override;
+
     /// The Iceberg REST spec makes the server write the metadata file on create.
     bool writesInitialMetadata() const override { return true; }
 

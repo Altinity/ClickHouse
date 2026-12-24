@@ -94,6 +94,7 @@ public:
 
     String getDefaultTableEngineName(const String & name) const override;
 
+    /// Creates an Iceberg view in the catalog for `CREATE VIEW`.
     /// Creates an Iceberg table in the catalog if there are no engine arguments and the catalog writes the first metadata file.
     /// Otherwise returns nullptr. In such cases the storage factory creates the table.
     StoragePtr maybeCreateTableInExternalCatalog(ContextPtr context_, const ASTCreateQuery & create, const ColumnsDescription & columns) const override;
@@ -213,6 +214,9 @@ private:
     /// With `check_references`, the view also checks that it does not refer to itself and is not nested deeper than
     /// `max_iceberg_view_depth`; if it does, its query throws. A query of the view needs the check; a listing does not run the view.
     StoragePtr tryGetViewImpl(const String & name, ContextPtr context_, bool check_references) const;
+
+    /// Creates an Iceberg view in the catalog for a `CREATE VIEW` query.
+    StoragePtr createView(ContextPtr context_, const ASTCreateQuery & create, const ColumnsDescription & columns) const;
 
     IcebergViewDefinition buildViewDefinition(const Iceberg::ViewMetadata & metadata, const String & name, ContextPtr context_) const;
 

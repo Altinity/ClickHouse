@@ -68,6 +68,7 @@
 
 #include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTSQLSecurity.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTFunction.h>
@@ -1188,7 +1189,10 @@ static std::optional<DatabaseDataLakeStorageType> getIcebergEngineStorageType(co
 
 StoragePtr DatabaseDataLake::maybeCreateTableInExternalCatalog(ContextPtr context_, const ASTCreateQuery & create, const ColumnsDescription & columns) const
 {
-    /// Views and dictionaries have no table engine.
+    if (create.is_ordinary_view)
+        return createView(context_, create, columns);
+
+    /// Dictionaries have no table engine.
     if (!create.storage || !create.storage->engine)
         return nullptr;
     const auto & engine = *create.storage->engine;
@@ -1297,6 +1301,41 @@ StoragePtr DatabaseDataLake::maybeCreateTableInExternalCatalog(ContextPtr contex
             "Table {} was created in the catalog of database {}, but the catalog does not return it",
             name, backQuoteIfNeed(getDatabaseName()));
 
+    return storage;
+}
+
+StoragePtr DatabaseDataLake::createView(ContextPtr context_, const ASTCreateQuery & create, const ColumnsDescription & columns) const
+{
+    const auto & name = create.getTable();
+    const auto catalog = getCatalog();
+    if (!catalog->supportsViews())
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Cannot create view {}: the catalog of database {} does not support Iceberg views",
+            name, backQuoteIfNeed(getDatabaseName()));
+
+    /// The view metadata has no place for these, so reject them rather than lose them. A view of the catalog runs as `INVOKER`.
+    if (create.isParameterizedView())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Cannot create view {}: an Iceberg view cannot have query parameters", name);
+    if (create.sql_security && create.sql_security->as<ASTSQLSecurity &>().type != SQLSecurityType::INVOKER)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Cannot create view {}: an Iceberg view supports only SQL SECURITY INVOKER", name);
+
+    const auto sql = exportIcebergViewSQL(*create.select, getDatabaseName(), name, context_);
+    const auto schema = Iceberg::createEmptyMetadataFile(
+        /* path_location */ "", columns, /* partition_by */ nullptr, /* order_by */ nullptr, context_).first->getArray("schemas")->getObject(0);
+    const String comment = create.comment ? create.comment->as<ASTLiteral &>().value.safeGet<String>() : "";
+
+    const auto [namespace_name, view_name] = DataLake::parseTableName(name);
+    catalog->createNamespaceIfNotExists(namespace_name);
+    catalog->createView(namespace_name, view_name, schema, sql, comment);
+    LOG_DEBUG(log, "Created view {} in the catalog of database {}", name, backQuoteIfNeed(getDatabaseName()));
+
+    auto storage = tryGetViewImpl(name, context_, /* check_references */ false);
+    if (!storage)
+        throw Exception(
+            ErrorCodes::DATALAKE_DATABASE_ERROR,
+            "View {} was created in the catalog of database {}, but the catalog does not return it",
+            name, backQuoteIfNeed(getDatabaseName()));
     return storage;
 }
 
@@ -2602,8 +2641,8 @@ The following settings are supported:
 
 ## Iceberg views {#iceberg-views}
 
-With `catalog_type = 'rest'`, the database also shows the [Iceberg views](https://iceberg.apache.org/view-spec/) of the catalog,
-read-only. A view is listed by `SHOW TABLES` and in `system.tables` with the engine `View`, `DESCRIBE` shows the columns of its
+With `catalog_type = 'rest'`, the database also shows the [Iceberg views](https://iceberg.apache.org/view-spec/) of the catalog.
+A view is listed by `SHOW TABLES` and in `system.tables` with the engine `View`, `DESCRIBE` shows the columns of its
 schema, and `SHOW CREATE TABLE` shows its SQL. A catalog whose configuration lists its endpoints without the view endpoints has no views.
 
 A view can store its SQL in several dialects. A query of the view runs the SQL in the first dialect it has among those that the
@@ -2625,6 +2664,14 @@ a view that refers to itself throws an exception when it is queried.
 SHOW TABLES FROM database_name;
 DESCRIBE TABLE database_name.`namespace_name.view_name`;
 SELECT * FROM database_name.`namespace_name.view_name` SETTINGS iceberg_view_dialects = 'clickhouse, spark';
+```
+
+`CREATE VIEW` creates a view in the catalog, with its SQL in the dialect `clickhouse`. The view can only read tables and views of the
+same database, and cannot use table functions, query parameters or `SQL SECURITY` other than `INVOKER`. Iceberg has no `UInt64` type,
+so give such a column another type in the column list. Views cannot be dropped or replaced.
+
+```sql
+CREATE VIEW database_name.`namespace_name.view_name` (total Int64) AS SELECT count() FROM database_name.`namespace_name.table_name`;
 ```
 
 ## Examples {#examples}
