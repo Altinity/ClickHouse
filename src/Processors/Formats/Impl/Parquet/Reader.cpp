@@ -2447,6 +2447,9 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
                             column, primitive_columns[i], substart, subend,
                             size_t(row_group.meta->num_rows), all_null, value))
                     {
+                        /// Header row counts are the only place a hole inside an Offset Index span shows up.
+                        checkConstantSubchunkPageSpans(
+                            column, primitive_columns[i], substart, subend, size_t(row_group.meta->num_rows));
                         ColumnSubchunk & subchunk = row_subgroup.columns[i];
                         subchunk.is_constant = true;
                         subchunk.is_all_null = all_null;
@@ -2747,6 +2750,11 @@ bool Reader::detectConstantSubchunk(
         if (p_end <= start_row)
             continue;
 
+        /// Claimed spans are contiguous with each other, but the first page may start after row 0
+        /// and a subgroup may begin in that uncovered prefix. Do not treat those rows as this page.
+        if (!any && p_start > start_row)
+            return false;
+
         any = true;
         const auto & pci = column.page_const_info[p];
         if (!pci.all_null)
@@ -2793,6 +2801,98 @@ bool Reader::detectConstantSubchunk(
     }
 
     return false;
+}
+
+void Reader::checkConstantSubchunkPageSpans(
+    ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    size_t start_row, size_t end_row, size_t row_group_num_rows)
+{
+    const auto & locations = column.offset_index.page_locations;
+    const size_t num_pages = locations.size();
+    if (column.page_row_span_checked.size() != num_pages)
+        column.page_row_span_checked.assign(num_pages, 0);
+
+    size_t covered_until = start_row;
+    for (size_t p = 0; p < num_pages; ++p)
+    {
+        const size_t p_start = static_cast<size_t>(locations[p].first_row_index);
+        const size_t p_end = (p + 1 < num_pages)
+            ? static_cast<size_t>(locations[p + 1].first_row_index)
+            : row_group_num_rows;
+        if (p_start >= end_row)
+            break;
+        if (p_end <= start_row)
+            continue;
+
+        if (p_start > covered_until)
+            throw Exception(ErrorCodes::INCORRECT_DATA,
+                "Offset index does not cover rows [{}, {})", covered_until, p_start);
+        covered_until = std::max(covered_until, p_end);
+
+        if (column.page_row_span_checked[p])
+            continue;
+
+        const size_t page_offset = static_cast<size_t>(locations[p].offset);
+        const size_t page_size = static_cast<size_t>(locations[p].compressed_page_size);
+        if (page_size == 0 || page_offset > prefetcher.getFileSize() || page_size > prefetcher.getFileSize() - page_offset)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Offset index page is outside the file");
+
+        /// Page headers are small, but string statistics can exceed the first prefix. Grow the read
+        /// until the header parses or the whole page has been read.
+        size_t prefix = std::min(page_size, size_t(256));
+        parq::PageHeader header;
+        while (true)
+        {
+            std::vector<char> buf(prefix);
+            prefetcher.readSync(buf.data(), prefix, page_offset);
+            try
+            {
+                deserializeThriftStruct(header, buf.data(), buf.size());
+                break;
+            }
+            catch (const Exception &)
+            {
+                if (prefix == page_size)
+                    throw;
+                prefix = std::min(page_size, prefix * 2);
+            }
+        }
+
+        checkThriftEnum(header.type, parq::_PageType_VALUES_TO_NAMES, "page type");
+
+        std::optional<size_t> num_rows_in_page;
+        if (header.type == parq::PageType::DATA_PAGE_V2)
+        {
+            if (!header.__isset.data_page_header_v2)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Data page v2 is missing its header");
+            if (header.data_page_header_v2.num_rows < 0)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Negative number of rows in DataPageV2");
+            num_rows_in_page = static_cast<size_t>(header.data_page_header_v2.num_rows);
+        }
+        else if (header.type == parq::PageType::DATA_PAGE && column_info.levels.back().rep == 0)
+        {
+            if (!header.__isset.data_page_header)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Data page is missing its header");
+            if (header.data_page_header.num_values < 0)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Negative number of values in data page");
+            num_rows_in_page = static_cast<size_t>(header.data_page_header.num_values);
+        }
+        else
+        {
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected page type in offset index: {}", thriftToString(header.type));
+        }
+
+        const size_t claimed_rows = p_end - p_start;
+        if (*num_rows_in_page != claimed_rows)
+            throw Exception(ErrorCodes::INCORRECT_DATA,
+                "Number of rows in page header doesn't match offset index: {} != {}", *num_rows_in_page, claimed_rows);
+
+        column.page_row_span_checked[p] = 1;
+    }
+
+    if (covered_until < end_row)
+        throw Exception(ErrorCodes::INCORRECT_DATA,
+            "Offset index does not cover rows [{}, {})", covered_until, end_row);
 }
 
 void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)

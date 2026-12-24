@@ -412,6 +412,10 @@ struct Reader
 
         std::vector<std::pair</*start*/ size_t, /*end*/ size_t>> row_ranges_after_column_index;
 
+        /// Pages whose header row count has already been checked against the Offset Index span.
+        /// Used by the constant-subchunk path, which does not decode pages. Empty until the first check.
+        std::vector<uint8_t> page_row_span_checked;
+
         PageState page; // TODO [parquet]: deallocate when column chunk is done (and check other fields too)
         /// Offset from the start of `data_pages_prefetch`, if not using offset index (`data_pages` is empty).
         size_t next_page_offset = 0;
@@ -665,6 +669,15 @@ struct Reader
         const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
         size_t start_row, size_t end_row, size_t row_group_num_rows,
         bool & out_all_null, Field & out_value) const;
+
+    /// The constant-subchunk path skips page decode, so `initializeDataPage` never compares the
+    /// page header row count with the Offset Index span. A hole such as `first_row_index` 0 then 110
+    /// on 100-row pages still looks contiguous in the Offset Index, and the neighbour page's constant
+    /// would fill the missing rows. Read each overlapping page header and reject that mismatch, and
+    /// reject a subgroup whose rows are not covered by the Offset Index page spans.
+    void checkConstantSubchunkPageSpans(
+        ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        size_t start_row, size_t end_row, size_t row_group_num_rows);
 
     /// Returns mutable column because some of the recursive calls require it,
     /// e.g. ColumnArray::create does assumeMutable() on the nested columns.
