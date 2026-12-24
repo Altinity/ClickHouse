@@ -124,14 +124,14 @@ public:
         uint64_t removal_started_round, const Retry & policy = Retry::standard());
 
     /// Outcome of the only fold-authorized catalog deletion.
-    enum class CompletedRemovingDeleteOutcome : uint8_t
+    enum class CompletedRemovingBatchOutcome : uint8_t
     {
-        Deleted,
-        EntryChanged,
+        Committed,
+        RowsGone,
         FencedOut,
     };
 
-    struct CompletedRemovingProgress
+    struct CatalogDrainProgress
     {
         std::set<std::pair<String, UInt128>> announced;
         std::vector<NamespaceLifeId> retired_lives;
@@ -142,10 +142,10 @@ public:
 
     /// Recompute the batch on the lane's fresh catalog. Replace the caller's cut with the last
     /// authoritative observation and retain progress even if the post-write read fails.
-    static CompletedRemovingDeleteOutcome deleteCompletedRemovingBatch(
+    static CompletedRemovingBatchOutcome deleteCompletedRemovingBatch(
         CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
         const std::function<void(const Retry &)> & refresh_authority,
-        const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress);
+        const std::function<void(const NamespaceLifeId &)> & before_erase, CatalogDrainProgress & progress);
 
     /// Outcome of exact stalled-creation cancellation, the only other exported deletion shape.
     enum class StalledCreatingCancelOutcome : uint8_t

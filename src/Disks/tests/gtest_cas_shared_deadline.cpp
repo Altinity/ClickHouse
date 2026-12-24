@@ -620,7 +620,7 @@ TEST(CASSharedDeadline, DeleteCompletedRemovingSendsItsResolutionReadAfterASlowE
     const String key = layout.refCatalogKey();
     plane.slowDown(Verb::Write, key);
     uint64_t started_ms = 0;
-    std::optional<CasRefCatalog::CompletedRemovingDeleteOutcome> outcome;
+    std::optional<CasRefCatalog::CompletedRemovingBatchOutcome> outcome;
     const auto failure = failureOf([&]
     {
         /// The helper reads the catalog first; the erase loop starts at the first authority refresh.
@@ -629,7 +629,7 @@ TEST(CASSharedDeadline, DeleteCompletedRemovingSendsItsResolutionReadAfterASlowE
     });
     const uint64_t first_ended_ms = started_ms + kFirstStepMs;
 
-    EXPECT_EQ(outcome, std::optional(CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted))
+    EXPECT_EQ(outcome, std::optional(CasRefCatalog::CompletedRemovingBatchOutcome::Committed))
         << sharedWindow(kWindowMs, started_ms, first_ended_ms, "the resolution read", sentSince(*plane.backend, first_ended_ms, Verb::Read, key))
         << "error: " << orNone(failure);
     /// The erase's own acknowledgment is not the answer; the resolution read is.

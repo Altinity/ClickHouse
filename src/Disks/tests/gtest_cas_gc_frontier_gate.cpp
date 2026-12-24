@@ -3216,7 +3216,7 @@ TEST(CASCatalogLifecycleReconciler, EmptyCatalogReturnsAuthoritativeCompleteCut)
     EXPECT_EQ(reconciler.completedErases(), 0);
 }
 
-TEST(CASCatalogLifecycleReconciler, DeletesEligibleRowsFromReturnedResolutionCuts)
+TEST(CASCatalogLifecycleReconciler, ErasesAllEligibleRowsInOneWrite)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     CasHotKeys lane(1024 * 1024);
@@ -3351,15 +3351,15 @@ TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplaceme
         }
         auto cut = CasRefCatalog::read(op, layout);
         backend->clearJournal();
-        CasRefCatalog::CompletedRemovingProgress progress;
+        CasRefCatalog::CatalogDrainProgress progress;
         const auto outcome = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
-        using Outcome = CasRefCatalog::CompletedRemovingDeleteOutcome;
+        using Outcome = CasRefCatalog::CompletedRemovingBatchOutcome;
         if (fence)
             EXPECT_EQ(outcome, Outcome::FencedOut);
         else if (reply == Reply::LostAndReplaced)
-            EXPECT_EQ(outcome, Outcome::EntryChanged);
+            EXPECT_EQ(outcome, Outcome::RowsGone);
         else
-            EXPECT_EQ(outcome, Outcome::Deleted);
+            EXPECT_EQ(outcome, Outcome::Committed);
         EXPECT_EQ(admitted, !fence);
         if (reply == Reply::FencedAfterMatch)
             EXPECT_TRUE(cut.catalog.entries.empty());
@@ -3509,7 +3509,7 @@ TEST(CASCatalogLifecycleReconciler, InitialFenceLossReportsEligibleRowStillPrese
         NamespaceLifeId::fromCatalogEntry(fixture.ns, fixture.life_id));
 }
 
-TEST(CASCatalogLifecycleReconciler, RetriesFromTheMandatoryConflictResolutionCut)
+TEST(CASCatalogLifecycleReconciler, RetriesAConflictFromAFreshLaneBase)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
@@ -3818,8 +3818,8 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         CasFoldSeal parent;
         parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
         std::atomic<bool> stopped = false;
-        CasRefCatalog::CompletedRemovingProgress progress;
-        std::optional<CasRefCatalog::CompletedRemovingDeleteOutcome> outcome;
+        CasRefCatalog::CatalogDrainProgress progress;
+        std::optional<CasRefCatalog::CompletedRemovingBatchOutcome> outcome;
         int code = 0;
         std::promise<void> holding;
         std::latch release(1);
@@ -3876,7 +3876,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         if (end == End::FenceLoss)
         {
             ASSERT_TRUE(outcome);
-            EXPECT_EQ(*outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
+            EXPECT_EQ(*outcome, CasRefCatalog::CompletedRemovingBatchOutcome::FencedOut);
         }
         else
             EXPECT_FALSE(outcome);

@@ -112,7 +112,7 @@ private:
     /// Namespaces whose `Creating` row this drain already tried. Each is tried once, so a row that
     /// keeps changing under the attempt cannot hold the drain; it waits for the next round.
     std::set<String> creating_tried;
-    CasRefCatalog::CompletedRemovingProgress progress;
+    CasRefCatalog::CatalogDrainProgress progress;
     uint64_t cancelled_creating = 0;
 };
 

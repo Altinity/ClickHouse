@@ -562,7 +562,7 @@ bool CasRefCatalog::isCompletedRemoving(const CatalogEntry & entry, const CasFol
 namespace
 {
 
-using EraseOutcome = CasRefCatalog::CompletedRemovingDeleteOutcome;
+using BatchOutcome = CasRefCatalog::CompletedRemovingBatchOutcome;
 
 /// Both sequences have the catalog's canonical namespace order.
 template <typename Visit>
@@ -580,7 +580,7 @@ void matchRowsByNamespace(const RefCatalog & catalog, std::span<NamespaceLifeId>
 class RemovingBatch
 {
 public:
-    explicit RemovingBatch(CasRefCatalog::CompletedRemovingProgress & progress_)
+    explicit RemovingBatch(CasRefCatalog::CatalogDrainProgress & progress_)
         : progress(progress_)
     {
     }
@@ -671,7 +671,7 @@ public:
     }
 
 private:
-    CasRefCatalog::CompletedRemovingProgress & progress;
+    CasRefCatalog::CatalogDrainProgress & progress;
     std::vector<NamespaceLifeId> pending;
     size_t first_committed = 0;
 };
@@ -696,10 +696,10 @@ void applyWriteObservation(const WriteResult & result, const String & key, CasRe
         throwMandatoryCatalogAbsent(key);
 }
 
-EraseOutcome eraseCompletedRemoving(
+BatchOutcome eraseCompletedRemoving(
     CasOperation & op, const Layout & layout, CasRefCatalog::Snapshot & cut, const CasFoldSeal & parent,
-    const std::function<void(const Retry &)> & refresh, const std::function<void(const NamespaceLifeId &)> & before_erase,
-    CasRefCatalog::CompletedRemovingProgress & progress)
+    const std::function<void(const Retry &)> & refresh_authority,
+    const std::function<void(const NamespaceLifeId &)> & before_erase, CasRefCatalog::CatalogDrainProgress & progress)
 {
     const String key = layout.refCatalogKey();
     const Retry policy = Retry::standard();
@@ -717,8 +717,8 @@ EraseOutcome eraseCompletedRemoving(
             batch.clear();
             if (!op.admitted())
                 return std::nullopt;
-            if (refresh)
-                refresh(policy);
+            if (refresh_authority)
+                refresh_authority(policy);
             if (!op.admitted())
                 return std::nullopt;
 
@@ -740,18 +740,18 @@ EraseOutcome eraseCompletedRemoving(
         const auto * conflict = std::get_if<Conflict>(&result);
         const auto * gave_up = std::get_if<GaveUp>(&result);
         if (gave_up && gave_up->why == GaveUp::Why::FenceLost)
-            return EraseOutcome::FencedOut;
+            return BatchOutcome::FencedOut;
         if (gave_up && !gave_up->sent_any)
             throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
         if (!op.admitted())
-            return EraseOutcome::FencedOut;
+            return BatchOutcome::FencedOut;
         if (std::holds_alternative<Declined>(result))
-            return EraseOutcome::EntryChanged;
+            return BatchOutcome::RowsGone;
 
         if (conflict && batch.empty())
-            return EraseOutcome::EntryChanged;
-        const bool retry = conflict && !conflict->observed_stop;
-        if (retry && attempt < kCasMaxDecisions && !ownerStopRequested())
+            return BatchOutcome::RowsGone;
+        const bool lost_race = conflict && !conflict->observed_stop;
+        if (lost_race && attempt < kCasMaxDecisions && !ownerStopRequested())
         {
             if (conflict->any_ambiguous)
             {
@@ -761,7 +761,7 @@ EraseOutcome eraseCompletedRemoving(
             else if (const uint64_t pause = Retry::conflictBackoff(++clean_losses))
                 op.sleepFor(pause);
             if (!op.admitted())
-                return EraseOutcome::FencedOut;
+                return BatchOutcome::FencedOut;
             if (!ownerStopRequested())
                 continue; // The next lane base resolves this attempt after the pause.
         }
@@ -783,12 +783,12 @@ EraseOutcome eraseCompletedRemoving(
         if (committed)
         {
             batch.throwIfCommittedLifeRemains(cut.catalog);
-            return EraseOutcome::Deleted;
+            return BatchOutcome::Committed;
         }
         batch.resolve(cut.catalog);
         if (batch.empty())
-            return EraseOutcome::EntryChanged;
-        if (!retry)
+            return BatchOutcome::RowsGone;
+        if (!lost_race)
             throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
         throwIfQueryStopped();
         throwIfBackgroundStopped();
@@ -798,10 +798,10 @@ EraseOutcome eraseCompletedRemoving(
 
 }
 
-CasRefCatalog::CompletedRemovingDeleteOutcome CasRefCatalog::deleteCompletedRemovingBatch(
+CasRefCatalog::CompletedRemovingBatchOutcome CasRefCatalog::deleteCompletedRemovingBatch(
     CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
     const std::function<void(const Retry &)> & refresh_authority,
-    const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress)
+    const std::function<void(const NamespaceLifeId &)> & before_erase, CatalogDrainProgress & progress)
 {
     if (!catalog.etag)
         throwMandatoryCatalogAbsent(layout.refCatalogKey());

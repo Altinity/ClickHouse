@@ -170,7 +170,7 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
         const auto outcome = CasRefCatalog::deleteCompletedRemovingBatch(
             op, layout, catalog, adopted_parent, refresh_authority, before_erase, progress);
         result.catalog_resolution = resolveExactRow(catalog, *eligible);
-        if (outcome == CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut)
+        if (outcome == CasRefCatalog::CompletedRemovingBatchOutcome::FencedOut)
         {
             result.authority_status = AuthorityStatus::FencedOut;
             return result;

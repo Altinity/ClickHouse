@@ -1128,18 +1128,18 @@ inline void injectCondemnedSummarySeal(
 
 /// Runs `CasRefCatalog::deleteCompletedRemovingBatch` from the caller's cut, with no retirement record:
 /// the erase alone.
-inline DB::Cas::CasRefCatalog::CompletedRemovingDeleteOutcome deleteCompletedRemovingForTest(
+inline DB::Cas::CasRefCatalog::CompletedRemovingBatchOutcome deleteCompletedRemovingForTest(
     DB::Cas::CasOperation & op, const DB::Cas::Layout & layout, DB::Cas::CasRefCatalog::Snapshot catalog,
     const DB::Cas::CasFoldSeal & adopted_parent, const std::function<void()> & refresh_authority)
 {
-    DB::Cas::CasRefCatalog::CompletedRemovingProgress progress;
+    DB::Cas::CasRefCatalog::CatalogDrainProgress progress;
     return DB::Cas::CasRefCatalog::deleteCompletedRemovingBatch(
         op, layout, catalog, adopted_parent, [&](const DB::Cas::Retry &) { refresh_authority(); },
         /*before_erase=*/{}, progress);
 }
 
 /// The same from a fresh catalog read.
-inline DB::Cas::CasRefCatalog::CompletedRemovingDeleteOutcome deleteCompletedRemovingForTest(
+inline DB::Cas::CasRefCatalog::CompletedRemovingBatchOutcome deleteCompletedRemovingForTest(
     DB::Cas::CasOperation & op, const DB::Cas::Layout & layout, const DB::Cas::CasFoldSeal & adopted_parent,
     const std::function<void()> & refresh_authority)
 {
