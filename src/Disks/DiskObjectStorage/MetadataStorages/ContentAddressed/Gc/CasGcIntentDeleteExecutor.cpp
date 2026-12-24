@@ -248,8 +248,9 @@ void runIntentDeleteWave(
     if (keys.empty())
         return;
     const size_t initial_max_keys_per_request = max_keys_per_request;
-    const size_t hint = dependencies.controller.next(initial_max_keys_per_request);
-    const size_t workers = std::min({std::max<size_t>(1, dependencies.concurrency), kMaxIntentDeleteWorkers, 1 + (keys.size() - 1) / hint});
+    const size_t keys_per_request = dependencies.controller.next(initial_max_keys_per_request);
+    const size_t request_count = 1 + (keys.size() - 1) / keys_per_request;
+    const size_t workers = std::min({std::max<size_t>(1, dependencies.concurrency), kMaxIntentDeleteWorkers, request_count});
     dependencies.controller.configureForWave(initial_max_keys_per_request, workers, keys.size());
     IntentDeleteWave wave(result, keys, dependencies.controller, initial_max_keys_per_request, dependencies.get_max_keys_per_request,
                           dependencies.mono_us_fn, dependencies.attempt_timeout_ms);
