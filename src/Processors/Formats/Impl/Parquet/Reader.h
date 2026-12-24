@@ -685,10 +685,12 @@ struct Reader
 
     /// After every subgroup of the row group is classified, read the page headers that constant
     /// subgroups skipped. Pages that no subgroup decodes are split out of `header_pages_prefetch`
-    /// and prefetched together, so nearby headers share reads instead of one synchronous `readSync`
-    /// per page. A page that a later subgroup still decodes is left unread here: its header is
-    /// checked from the full page when that page is prefetched for decode, so neighbouring mixed
-    /// pages stay one coalesced remote read.
+    /// and prefetched in bounded windows, so nearby headers share reads instead of one synchronous
+    /// `readSync` per page, and the reads of one window are released before the next window starts.
+    /// A page below the header-prefix threshold is read in full, so starting every such page at once
+    /// would retain those bodies. A page that a later subgroup still decodes is left unread here:
+    /// its header is checked from the full page when that page is prefetched for decode, so
+    /// neighbouring mixed pages stay one coalesced remote read.
     void prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff);
 
     /// Check Offset Index spans of mixed pages that a constant subgroup skipped. The page bodies

@@ -2945,8 +2945,17 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
     /// read here. A mixed page is checked later from the full page prefetch, so this stage does
     /// not split that page into a prefix and an unread tail.
     constexpr size_t header_prefix_cap = 16 << 10;
+    /// One remote read task is `bytes_per_read_task`. A local task is much smaller, and a window
+    /// that small would wait on many tiny reads. Keep at least one default I/O buffer live.
+    const size_t header_read_batch_bytes = std::max(options.bytes_per_read_task, size_t{1} << 20);
     std::vector<std::vector<PrefetchHandle>> header_reads(primitive_columns.size());
-    std::vector<PrefetchHandle *> header_handles;
+    struct PendingHeaderRead
+    {
+        size_t column_idx = 0;
+        size_t data_page_idx = 0;
+        size_t read_bytes = 0;
+    };
+    std::vector<PendingHeaderRead> pending_header_reads;
 
     for (size_t i = 0; i < primitive_columns.size(); ++i)
     {
@@ -3001,29 +3010,44 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
             if (!column.data_pages[page_idx].needs_header || column.data_pages[page_idx].needs_body)
                 continue;
             header_reads[i][page_idx] = std::move(handles[handle_idx]);
-            header_handles.push_back(&header_reads[i][page_idx]);
+            pending_header_reads.push_back(PendingHeaderRead{
+                .column_idx = i, .data_page_idx = page_idx, .read_bytes = header_byte_ranges[handle_idx].second});
             ++handle_idx;
         }
         chassert(handle_idx == handles.size());
     }
 
-    prefetcher.startPrefetch(header_handles, &diff);
-
-    for (size_t i = 0; i < primitive_columns.size(); ++i)
+    /// Starting every constant-only read before any header is checked keeps all of those buffers
+    /// live together. Pages below the prefix threshold are read in full, so that retains bodies
+    /// the later decode never needs. Start, check, and release one window at a time.
+    size_t pending_idx = 0;
+    while (pending_idx < pending_header_reads.size())
     {
-        if (!header_check_columns[i])
-            continue;
-        ColumnChunk & column = row_group.columns[i];
-        const auto & locations = column.offset_index.page_locations;
-        for (size_t data_page_idx = 0; data_page_idx < column.data_pages.size(); ++data_page_idx)
+        std::vector<PrefetchHandle *> batch_handles;
+        size_t batch_bytes = 0;
+        size_t batch_end = pending_idx;
+        while (batch_end < pending_header_reads.size())
         {
-            DataPage & page = column.data_pages[data_page_idx];
-            if (!page.needs_header || page.needs_body)
-                continue;
+            const size_t read_bytes = pending_header_reads[batch_end].read_bytes;
+            if (!batch_handles.empty() && batch_bytes + read_bytes > header_read_batch_bytes)
+                break;
+            const PendingHeaderRead & pending = pending_header_reads[batch_end];
+            batch_handles.push_back(&header_reads[pending.column_idx][pending.data_page_idx]);
+            batch_bytes += read_bytes;
+            ++batch_end;
+        }
 
+        prefetcher.startPrefetch(batch_handles, &diff);
+
+        for (size_t idx = pending_idx; idx < batch_end; ++idx)
+        {
+            const PendingHeaderRead & pending = pending_header_reads[idx];
+            ColumnChunk & column = row_group.columns[pending.column_idx];
+            DataPage & page = column.data_pages[pending.data_page_idx];
+            const auto & locations = column.offset_index.page_locations;
             const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
             const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
-            PrefetchHandle & read = header_reads[i][data_page_idx];
+            PrefetchHandle & read = header_reads[pending.column_idx][pending.data_page_idx];
             std::span<const char> header_bytes = prefetcher.getRangeData(read);
             std::vector<char> grown;
             bool parsed = false;
@@ -3048,12 +3072,15 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
                 header_bytes = grown;
             }
 
-            checkConstantPageHeader(column, primitive_columns[i], page_idx, size_t(row_group.meta->num_rows), header_bytes);
+            checkConstantPageHeader(
+                column, primitive_columns[pending.column_idx], page_idx, size_t(row_group.meta->num_rows), header_bytes);
 
             page.header_checked = true;
             read.reset(&diff);
             page.prefetch.reset(&diff);
         }
+
+        pending_idx = batch_end;
     }
 }
 
