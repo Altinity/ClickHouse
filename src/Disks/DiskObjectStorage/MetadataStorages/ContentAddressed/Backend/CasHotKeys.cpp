@@ -57,7 +57,7 @@ CasHotKeys::~CasHotKeys()
     chassert(lanes.empty());
 }
 
-WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retry & policy, const Decide & decide, Start start,
+WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retry & policy, const Decide & decide_new_content, Start start,
                                OnLoss on_loss)
 {
     /// The wait has its own end, taken here; each request after it binds its own window.
@@ -141,7 +141,7 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
         lane.cv.wait_for(lock.getUnderlyingLock(), kOwnerStopSlice);
     }
     ProfileEvents::increment(ProfileEvents::CASHotKeyQueueWaitMicroseconds, (op.owner.now_ms() - entered_ms) * 1000);
-    return hold(key, op, policy, decide, start, on_loss);
+    return hold(key, op, policy, decide_new_content, start, on_loss);
 }
 
 void CasHotKeys::leave(const String & key, Item & item, bool entered_hold, uint64_t entered_ms, CasOperation & op) noexcept
@@ -196,7 +196,7 @@ void CasHotKeys::leave(const String & key, Item & item, bool entered_hold, uint6
     }
 }
 
-WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry & policy, const Decide & decide, Start start,
+WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry & policy, const Decide & decide_new_content, Start start,
                              OnLoss on_loss)
 {
     /// Every write of this hold, and its base read, are one submission's: they share one record of what was sent.
@@ -237,7 +237,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     throwIfBackgroundStopped();
     try
     {
-        candidate = decide(base);
+        candidate = decide_new_content(base);
         verdict_on_hint = from_cache && !candidate;
     }
     catch (...)
@@ -245,7 +245,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
         if (!from_cache)
             throw;
         /// A stopped background owner's exception says nothing about the hint, so it is not worth a reread. A
-        /// lost admission `decide` may have thrown on goes first: the reread's own gate reports it. A killed
+        /// lost admission `decide_new_content` may have thrown on goes first: the reread's own gate reports it. A killed
         /// query rereads, as a healthy read is never refused.
         if (op.admitted())
             if (auto stop = backgroundStopRequested())
@@ -255,7 +255,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     if (verdict_on_hint)
     {
         /// A verdict rendered on a hint proves only that a hint is not a proof: the entry is dropped,
-        /// the key is read, and what the `decide` does on the read is the result. A read the caller's
+        /// the key is read, and what the `decide_new_content` does on the read is the result. A read the caller's
         /// own gate refuses is that give-up, as for any caller that cannot read.
         forget(key);
         ProfileEvents::increment(ProfileEvents::CASHotKeyCacheVerdictsReread);
@@ -263,7 +263,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
             return *refused;
         from_cache = false;
         throwIfBackgroundStopped();
-        candidate = decide(base);
+        candidate = decide_new_content(base);
     }
     const auto declined = [&]
     {
@@ -306,7 +306,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
             base = *object;
         from_cache = false;
         throwIfBackgroundStopped();
-        candidate = decide(base);
+        candidate = decide_new_content(base);
         if (!candidate)
             return declined();
         result = write();
