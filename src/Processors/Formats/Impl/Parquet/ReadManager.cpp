@@ -1067,10 +1067,7 @@ void ReadManager::runTask(Task task, bool last_in_batch, MemoryUsageDiff & diff)
                     row_group, row_subgroup, diff);
 
                 for (size_t i = prev_page_idx; i < column.data_pages_idx; ++i)
-                {
                     column.data_pages.at(i).prefetch.reset(&diff);
-                    column.data_pages.at(i).body_tail.reset(&diff);
-                }
                 break;
             }
             case ReadStage::NotStarted:
@@ -1120,10 +1117,7 @@ void ReadManager::clearColumnChunk(ColumnChunk & column, MemoryUsageDiff & diff)
     column.dictionary_reservation.release(column.dictionary_reserved_bytes);
     column.dictionary_reserved_bytes = 0;
     for (auto & page : column.data_pages)
-    {
         page.prefetch.reset(&diff);
-        page.body_tail.reset(&diff);
-    }
     column.bloom_filter_header_prefetch.reset(&diff);
     column.bloom_filter_data_prefetch.reset(&diff);
     column.dictionary_page_prefetch.reset(&diff);

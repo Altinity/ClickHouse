@@ -280,9 +280,6 @@ struct Reader
         const parq::PageLocation * meta;
         size_t end_row_idx = 0;
         PrefetchHandle prefetch {};
-        /// Set when the constant-subchunk header check split this page into a header prefix
-        /// (`prefetch`) and the rest of the page. Decode concatenates the two ranges.
-        PrefetchHandle body_tail {};
     };
 
     struct PageState
@@ -414,10 +411,6 @@ struct Reader
         size_t dictionary_reserved_bytes = 0;
 
         std::vector<std::pair</*start*/ size_t, /*end*/ size_t>> row_ranges_after_column_index;
-
-        /// Concatenation of `DataPage::prefetch` and `DataPage::body_tail` while that page is decoded.
-        /// `PageState::data` points into this buffer, so it stays alive until the next page replaces it.
-        PaddedPODArray<char> page_bytes_buf;
 
         PageState page; // TODO [parquet]: deallocate when column chunk is done (and check other fields too)
         /// Offset from the start of `data_pages_prefetch`, if not using offset index (`data_pages` is empty).
@@ -679,18 +672,14 @@ struct Reader
         size_t start_row, size_t end_row, size_t row_group_num_rows,
         bool & out_all_null, Field & out_value) const;
 
-    /// The constant-subchunk path skips page decode, so `initializeDataPage` never compares the
-    /// page header row count with the Offset Index span. A hole such as `first_row_index` 0 then 110
-    /// on 100-row pages still looks contiguous in the Offset Index, and the neighbour page's constant
-    /// would fill the missing rows. Reject a subgroup whose rows are not covered by the Offset Index
-    /// page spans.
-    void checkConstantSubchunkPageCoverage(
-        const ColumnChunk & column, size_t start_row, size_t end_row, size_t row_group_num_rows) const;
-
     /// After every subgroup of the row group is classified, read the page headers that constant
     /// subgroups skipped. Header ranges are split out of `data_pages_prefetch` and prefetched together,
     /// so nearby headers share reads instead of one synchronous `readSync` per page.
     void prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff);
+
+    /// Row count stored in a data page header, or empty when the page type does not give one.
+    /// Shared by `initializeDataPage` and the constant-subchunk header check.
+    std::optional<size_t> pageRowCountFromHeader(const parq::PageHeader & header, const PrimitiveColumnInfo & column_info) const;
 
     /// Parse one page header and require its row count to equal the Offset Index span.
     void checkConstantPageHeader(
