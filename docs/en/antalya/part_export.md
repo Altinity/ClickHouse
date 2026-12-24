@@ -70,7 +70,6 @@ The following requirements apply to the source and destination:
   In this case, the export throws a `BAD_ARGUMENTS` exception whose message includes `partition key column 't' has a different Tuple element layout in the source (Tuple(a Int32, b Int32)) and destination (Tuple(b Int32, a Int32)). Tuple element names must be declared in the same order in both tables`.
 
   For partition expressions containing functions, the check applies to their input columns. For example, `PARTITION BY (toYYYYMM(ts), category)` requires both `ts` and `category` to have the same names at the same top-level positions in both tables.
-4. **Destination sort order** - for an Apache Iceberg destination, the sort order of the destination table has to be guaranteed by the source `ORDER BY`: a prefix of the source sorting key, where each element is the source one or a monotonic function of it in the same direction. See [Destination sort order compatibility](/docs/en/antalya/partition_export.md#destination-sort-order-compatibility).
 
 In case a table function is used as the destination, the schema can be omitted and it will be inferred from the source table.
 

@@ -8900,6 +8900,8 @@ void MergeTreeData::exportPartToTable(
             {part},
             part->info.getPartitionId(),
             query_context);
+
+        ExportPartitionUtils::verifyPlainSortOrderCompatibility(source_metadata_ptr, destination_metadata_ptr, query_context);
     }
 
     if (part->getState() == MergeTreeDataPartState::Outdated && !allow_outdated_parts)

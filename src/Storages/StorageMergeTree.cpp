@@ -4202,6 +4202,7 @@ void StorageMergeTree::exportPartitionToTable(const PartitionCommand & command, 
     {
         ExportPartitionUtils::verifyPlainPartitionCompatibility(
             src_snapshot, destination_snapshot, parts, partition_id, query_context);
+        ExportPartitionUtils::verifyPlainSortOrderCompatibility(src_snapshot, destination_snapshot, query_context);
     }
 
     std::vector<MergeTreeData::DataPartPtr> part_references(parts.begin(), parts.end());

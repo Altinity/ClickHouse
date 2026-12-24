@@ -8930,6 +8930,7 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
     {
         ExportPartitionUtils::verifyPlainPartitionCompatibility(
             src_snapshot, destination_snapshot, parts, partition_id, query_context);
+        ExportPartitionUtils::verifyPlainSortOrderCompatibility(src_snapshot, destination_snapshot, query_context);
     }
 
     ops.emplace_back(zkutil::makeCreateRequest(

@@ -1129,25 +1129,34 @@ namespace
         }
     }
 
-    int getSortDirection(const KeyDescription & key, size_t position)
+    enum class SortDirection
+    {
+        ASCENDING,
+        DESCENDING,
+    };
+
+    SortDirection getSortDirection(const KeyDescription & key, size_t position)
     {
         /// An empty `reverse_flags` means that no element of the key is descending.
-        return !key.reverse_flags.empty() && key.reverse_flags.at(position) ? -1 : 1;
+        return !key.reverse_flags.empty() && key.reverse_flags.at(position) ? SortDirection::DESCENDING : SortDirection::ASCENDING;
     }
 
-    /// An export writes the rows of a part in the order they are stored, and splits them into files only by row and byte
-    /// limits, so every destination file is a contiguous run of a part that is sorted by the source sorting key. A destination
-    /// sort order is therefore honoured by the files exactly when the source sorting key guarantees it.
-    ///
-    /// The source sorting key `(s_0, ..., s_{n-1})` guarantees the destination sort order `(d_0, ..., d_{k-1})` when `k <= n`
-    /// and, for every `i`, `d_i` is `s_i` or a monotonic function of `s_i` in the same effective direction:
-    ///  - a strictly monotonic function keeps ties between rows tied on `s_i`, so what follows it is still ordered;
-    ///  - a non-strict one (`toRelativeDayNum`, ...) merges distinct values of `s_i` into ties that the rows are not ordered
-    ///    within, so it is only allowed on the last element, the same rule `applyActionsToSortDescription` applies.
-    /// A destination without a sort order (`k == 0`) holds any order.
-    ///
-    /// `destination_nulls_first`, when not empty, has the `null-order` of each destination element. The rows with NULL
-    /// in a `Nullable` source element are stored last for an ascending element and first for a descending one.
+    SortDirection reverseSortDirection(SortDirection direction)
+    {
+        return direction == SortDirection::ASCENDING ? SortDirection::DESCENDING : SortDirection::ASCENDING;
+    }
+
+    const char * sortDirectionName(SortDirection direction)
+    {
+        return direction == SortDirection::ASCENDING ? "ascending" : "descending";
+    }
+
+    /// An export keeps the row order of a part, so the destination sort order `(d_0, ..., d_{k-1})` holds exactly when
+    /// the source sorting key `(s_0, ..., s_{n-1})` has `k <= n` and every `d_i` is `s_i` or a monotonic function of it,
+    /// in the same direction. A non-strict function (`day`) is only allowed as the last element. An empty destination
+    /// sort order is always accepted.
+    /// `destination_nulls_first`, if not empty, is the `null-order` of each destination element; `MergeTree` stores
+    /// NULLs last for an ascending element and first for a descending one.
     void verifySortKeyCompatibility(
         const StorageInMemoryMetadata & source_metadata,
         const KeyDescription & destination_key,
@@ -1252,15 +1261,16 @@ namespace
 
             const int monotonicity_direction = (match.monotonicity ? match.monotonicity->direction : 1) * cast_direction;
             const bool is_strict = (match.monotonicity ? match.monotonicity->strict : true) && cast_is_strict;
-            const int source_direction = getSortDirection(source_key, i);
-            const int destination_direction = getSortDirection(destination_key, i);
+            const auto source_direction = getSortDirection(source_key, i);
+            const auto destination_direction = getSortDirection(destination_key, i);
+            const auto effective_source_direction = monotonicity_direction < 0 ? reverseSortDirection(source_direction) : source_direction;
 
-            if (source_direction * monotonicity_direction != destination_direction)
+            if (effective_source_direction != destination_direction)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Cannot export: the destination sort order element {} ('{}') is {}, but the source sorting key element {} "
                     "('{}') makes the exported data sorted in the {} direction.",
-                    i, destination_name, destination_direction > 0 ? "ascending" : "descending", i, source_name,
-                    source_direction * monotonicity_direction > 0 ? "ascending" : "descending");
+                    i, destination_name, sortDirectionName(destination_direction), i, source_name,
+                    sortDirectionName(effective_source_direction));
 
             if (!is_strict && i + 1 < destination_size)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
@@ -1271,7 +1281,7 @@ namespace
 
             if (!destination_nulls_first.empty() && isNullableOrLowCardinalityNullable(source_key.data_types.at(i)))
             {
-                const bool source_nulls_first = source_direction < 0;
+                const bool source_nulls_first = source_direction == SortDirection::DESCENDING;
                 if (destination_nulls_first.at(i) != source_nulls_first)
                     throw Exception(ErrorCodes::BAD_ARGUMENTS,
                         "Cannot export: the source sorting key element {} ('{}') is Nullable and stores NULLs {}, but the "
@@ -1283,6 +1293,14 @@ namespace
     }
 }
 
+    void verifyPlainSortOrderCompatibility(
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const ContextPtr & context)
+    {
+        verifySortKeyCompatibility(*source_metadata, destination_metadata->getSortingKey(), /*destination_nulls_first=*/ {}, context);
+    }
+
 #if USE_AVRO
     void verifyDestinationIcebergSortOrderCompatibility(
         const std::string & iceberg_metadata_json,
@@ -1293,8 +1311,7 @@ namespace
         Poco::JSON::Parser parser; /// For some reason base/base/JSON.h can not parse this json file
         const auto metadata_object = parser.parse(iceberg_metadata_json).extract<Poco::JSON::Object::Ptr>();
 
-        /// The destination key is built over the destination types that the metadata defines, the same ones the
-        /// export is validated and run against, not over the in-memory columns of the destination table.
+        /// Built over the destination types the metadata defines, not the in-memory columns of the destination table.
         std::vector<bool> nulls_first;
         const auto destination_key = Iceberg::getStrictSortingKeyDescriptionFromMetadata(
             metadata_object, destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypesList(), context, nulls_first);
