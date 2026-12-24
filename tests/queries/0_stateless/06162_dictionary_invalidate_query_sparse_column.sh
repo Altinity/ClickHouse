@@ -56,7 +56,9 @@ DICT_INFO="FROM system.dictionaries WHERE database = currentDatabase()"
 # The reloaded dictionary is a new object, so its \`query_count\` is 0 again (the \`dictGet\` above made it 1).
 wait_until "SELECT sum(query_count) = 0 $DICT_INFO"
 
+# With LIFETIME(1) the dictionary is checked every second, and a later check can start one more reload (e.g. if the
+# invalidate query fails under load, the dictionary is reloaded). The status is LOADED_AND_RELOADING while it runs.
 $CLICKHOUSE_CLIENT --query "
-SELECT name, status, query_count, last_exception $DICT_INFO ORDER BY name;
+SELECT name, last_exception, status IN ('LOADED', 'LOADED_AND_RELOADING'), query_count $DICT_INFO ORDER BY name;
 SELECT dictGet('dict_local', 'val', toUInt64(2)), dictGet('dict_local_tuple', 'val', toUInt64(2)), dictGet('dict_remote', 'val', toUInt64(2));
 "
