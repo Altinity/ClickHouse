@@ -37,14 +37,14 @@ def timestamp(value):
     return parsed.astimezone(timezone.utc)
 
 
-def snapshot_predicate(snapshots):
+def snapshot_predicate(snapshots, config=SELECTION_CONFIG):
     if not snapshots:
         raise ValueError("Coverage snapshot is empty")
     keys = ", ".join(
         f"(toDateTime({sql_string(s['check_start_time'])}, 'UTC'), {sql_string(s['check_name'])})"
         for s in snapshots
     )
-    return f"(check_start_time, check_name) IN ({keys})"
+    return f"(check_start_time, check_name) IN ({keys}){_branch_predicate(config)}"
 
 
 def snapshot_query_settings(config=SELECTION_CONFIG):
@@ -65,7 +65,7 @@ def snapshot_times_query(cutoff, config=SELECTION_CONFIG):
     # `check_name`, which would read that column for billions of rows.
     return f"""
         SELECT DISTINCT check_start_time
-        FROM checks_coverage_lines
+        FROM checks_coverage_lines FINAL
         WHERE check_start_time <= toDateTime({sql_string(cutoff)}, 'UTC')
           AND check_start_time > toDateTime({sql_string(cutoff)}, 'UTC')
               - INTERVAL {config.coverage_search_days} DAY
@@ -83,7 +83,7 @@ def snapshot_query(times, config=SELECTION_CONFIG):
     keys = ", ".join(f"toDateTime({sql_string(t)}, 'UTC')" for t in times)
     return f"""
         SELECT check_start_time, check_name, uniqExact(test_name) AS exported_tests
-        FROM checks_coverage_lines
+        FROM checks_coverage_lines FINAL
         WHERE check_start_time IN ({keys})
           AND check_name LIKE {sql_string(config.coverage_check_name_like)}
           AND match(test_name, {sql_string(config.coverage_test_name_pattern)})
@@ -147,13 +147,6 @@ def validate_snapshots(snapshots, cutoff, config=SELECTION_CONFIG):
         raise ValueError(
             f"Missing healthy coverage shards: {sorted(expected - set(newest))}"
         )
-    stale = [
-        n
-        for n, when in newest.items()
-        if cutoff_time - when > timedelta(hours=config.coverage_max_age_hours)
-    ]
-    if stale:
-        raise ValueError(f"Stale coverage shards: {stale}; newest timestamps: {newest}")
 
 
 def build_selector_smoke_seed_query(source, config=SELECTION_CONFIG):
@@ -210,8 +203,8 @@ def build_candidate_query(
             SELECT if(startsWith(file, './'), substring(file, 3), file) AS canonical_file,
                    line_start, line_end, test_name, check_start_time, check_name,
                    medianExact(min_depth) AS entry_count
-            FROM checks_coverage_lines
-            WHERE {snapshot_predicate(snapshots)}
+            FROM checks_coverage_lines FINAL
+            WHERE {snapshot_predicate(snapshots, config)}
               AND match(test_name, {sql_string(config.coverage_test_name_pattern)})
               AND line_end >= line_start
               AND ({' OR '.join(conditions)})
@@ -246,8 +239,8 @@ def build_bracket_spans_query(hunk_ranges, snapshots, config=SELECTION_CONFIG):
     return f"""
         SELECT DISTINCT if(startsWith(file, './'), substring(file, 3), file) AS canonical_file,
                line_start, line_end, toString(check_start_time) AS observed_at, check_name
-        FROM checks_coverage_lines
-        WHERE {snapshot_predicate(snapshots)}
+        FROM checks_coverage_lines FINAL
+        WHERE {snapshot_predicate(snapshots, config)}
           AND match(test_name, {sql_string(config.coverage_test_name_pattern)})
           AND line_end >= line_start
           AND ({' OR '.join(conditions)})
@@ -323,8 +316,8 @@ def build_bracket_owners_query(brackets, snapshots, config=SELECTION_CONFIG):
         SELECT if(startsWith(file, './'), substring(file, 3), file) AS canonical_file,
                line_start, line_end, toString(check_start_time) AS observed_at, check_name,
                groupUniqArray(test_name) AS owners
-        FROM checks_coverage_lines
-        WHERE {snapshot_predicate(snapshots)}
+        FROM checks_coverage_lines FINAL
+        WHERE {snapshot_predicate(snapshots, config)}
           AND match(test_name, {sql_string(config.coverage_test_name_pattern)})
           AND ({' OR '.join(conditions)})
         GROUP BY canonical_file, line_start, line_end, observed_at, check_name

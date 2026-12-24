@@ -86,6 +86,7 @@ workflow = Workflow.Config(
         # NOTE (strtgbb): per-test coverage runs on master; targeted PR selection
         # reads these rows, scoped to the branch (see SelectionConfig.branch).
         *JobConfigs.functional_tests_jobs_coverage,
+        *JobConfigs.integration_test_per_test_coverage_jobs,
         *JobConfigs.functional_tests_jobs_azure,
         *JobConfigs.integration_test_jobs_required,
         *JobConfigs.integration_test_jobs_non_required,

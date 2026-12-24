@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 
 @dataclass(frozen=True)
 class SelectionConfig:
-    version: str = "precise-coverage-v6"
+    version: str = "precise-coverage-v7"
     path_version: str = "repo-relative-v1-with-dotted-compatibility"
     narrow_region_max_lines: int = 40
     max_precise_region_owners: int = 150
@@ -13,9 +13,11 @@ class SelectionConfig:
     # coverage for every maintained branch in one table, so the fork scopes
     # snapshot discovery to the branch the run belongs to.
     branch: str = ""
-    coverage_run_count: int = 3
+    # Only the newest healthy export of each shard: a region is keyed by line
+    # numbers in the revision it ran on, so an older export matches changed
+    # lines against code that has since moved.
+    coverage_run_count: int = 1
     coverage_search_days: int = 14
-    coverage_max_age_hours: int = 72
     coverage_settle_hours: int = 1
     coverage_shards: int = 8
     min_exported_tests_per_shard: int = 100
@@ -53,7 +55,7 @@ SELECTION_CONFIG = SelectionConfig()
 # and the targeted job runs its selection once, so it takes fewer tests.
 INTEGRATION_SELECTION_CONFIG = replace(
     SELECTION_CONFIG,
-    version="precise-coverage-v6-integration",
+    version="precise-coverage-v7-integration",
     max_selected_tests_temporary=100,
     bracket_gap_lines=40,
     min_exported_tests_per_shard=50,
