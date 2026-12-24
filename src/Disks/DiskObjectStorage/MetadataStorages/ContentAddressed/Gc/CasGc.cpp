@@ -920,7 +920,7 @@ BlobDeleteJobsResult Gc::runRedeleteIoJobs(
                 throw Exception(ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", index);
             }
         },
-        .on_schedule_failure = [](std::exception_ptr) { return true; },
+        .run_inline_after_partial_schedule = true,
         .after_join = [this]
         {
             if (blob_delete_test_hooks.wave_fault_hook)

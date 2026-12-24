@@ -33,8 +33,10 @@ struct DeleteJobCallbacks
 {
     std::function<void(size_t)> run_worker;
     std::function<void(size_t)> before_enqueue = {};
-    /// Called on every enqueue refusal, even the first. True allows inline participation after a partial refusal.
-    std::function<bool(std::exception_ptr)> on_schedule_failure = {};
+    /// Called on every enqueue refusal, even the first.
+    std::function<void(std::exception_ptr)> on_schedule_failure = {};
+    /// After a refusal the calling thread still runs its worker if the pool accepted at least one job.
+    bool run_inline_after_partial_schedule = false;
     /// May be called concurrently. Failure observers must preserve the initiating exception.
     std::function<void(std::exception_ptr)> on_worker_failure = {};
     std::function<void()> after_join = {};

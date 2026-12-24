@@ -45,8 +45,9 @@ DeleteJobsResult runDeleteJobs(ThreadPool & pool, size_t count_workers, const De
     {
         auto error = std::current_exception();
         result.job_schedule_error = DeleteJobsResult::SchedulingFailure{result.scheduled, error};
-        const bool allow_partial = callbacks.on_schedule_failure && callbacks.on_schedule_failure(error);
-        run_inline = result.scheduled > 0 && allow_partial;
+        if (callbacks.on_schedule_failure)
+            callbacks.on_schedule_failure(error);
+        run_inline = result.scheduled > 0 && callbacks.run_inline_after_partial_schedule;
     }
 
     std::exception_ptr inline_error;

@@ -293,11 +293,7 @@ void runIntentDeleteWave(
                     throw Exception(ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC intent delete enqueue refusal at index {}", index);
                 }
             },
-            .on_schedule_failure = [&](std::exception_ptr error)
-            {
-                wave.stop(std::move(error));
-                return false;
-            },
+            .on_schedule_failure = [&](std::exception_ptr error) { wave.stop(std::move(error)); },
             .on_worker_failure = [&](std::exception_ptr error) { wave.stop(std::move(error)); },
             .worker_name = "CAS GC intent delete worker"});
         for (const auto & error : jobs.job_errors)
