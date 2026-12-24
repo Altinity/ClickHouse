@@ -384,10 +384,6 @@ struct Reader
         PrefetchHandle column_index_prefetch;
         PrefetchHandle offset_index_prefetch;
         PrefetchHandle data_pages_prefetch;
-        /// Same bytes as `data_pages_prefetch`, registered only when constant subgroups may check
-        /// page headers. Split ranges from the two handles land in different prefetch sets, so a
-        /// header read cannot pull a page body that the later data-page prefetch has not started.
-        PrefetchHandle header_pages_prefetch;
         size_t data_pages_bytes = 0;
 
         /// Smaller prefetches for parts of bloom_filter_data_prefetch that we actually need.
@@ -683,15 +679,20 @@ struct Reader
         size_t start_row, size_t end_row, size_t row_group_num_rows,
         bool & out_all_null, Field & out_value) const;
 
-    /// After every subgroup of the row group is classified, read the page headers that constant
-    /// subgroups skipped. Pages that no subgroup decodes are split out of `header_pages_prefetch`
-    /// and prefetched in bounded windows, so nearby headers share reads instead of one synchronous
-    /// `readSync` per page, and the reads of one window are released before the next window starts.
-    /// A page below the header-prefix threshold is read in full, so starting every such page at once
-    /// would retain those bodies. A page that a later subgroup still decodes is left unread here:
-    /// its header is checked from the full page when that page is prefetched for decode, so
-    /// neighbouring mixed pages stay one coalesced remote read.
+    /// After every subgroup of the row group is classified, split the data pages of columns that
+    /// have a constant subgroup. The header reads themselves wait until that subgroup is prefetched,
+    /// so a coalesced read does not pin every decoded page of the row group before decode starts.
     void prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff);
+
+    /// Read the headers of constant-only pages that overlap this subgroup, and of the following
+    /// constant-only pages that fit in one read window. The read uses the same page handle decode
+    /// uses, so nearby headers share reads and a coalesced neighbour keeps its bytes for the later
+    /// decode. A page that a later subgroup still decodes is not started here: its header is
+    /// checked from the full page when that page is prefetched.
+    void checkConstantOnlyPagesForSubgroup(
+        ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group,
+        MemoryUsageDiff & diff);
 
     /// Check Offset Index spans of mixed pages that a constant subgroup skipped. The page bodies
     /// are already prefetched for the later decode, so this does not issue a separate header read.
