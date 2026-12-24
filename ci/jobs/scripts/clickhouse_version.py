@@ -1,4 +1,6 @@
+import os
 import re
+import time
 from pathlib import Path
 from shlex import quote
 from typing import Any, Iterable, Optional, Set
@@ -89,13 +91,118 @@ def _tweak_from_git(githash, target: str = "HEAD") -> int:
     )
 
 
+def release_tags(version: "CHVersion", retries=3) -> dict:
+    """Remote tags matching `v<version.major>.<version.minor>.<version.patch>.*`, mapped
+    to commit SHA.
+
+    Raises if `git ls-remote` still fails after retries. An empty dict means
+    there are no releases yet, so a failed lookup must not look like one."""
+    command = (
+        f"git ls-remote --tags origin "
+        f"'refs/tags/v{version.major}.{version.minor}.{version.patch}.*'"
+    )
+    for attempt in range(retries):
+        code, stdout, stderr = Shell.get_res_stdout_stderr(command)
+        if code == 0:
+            break
+        if attempt < retries - 1:
+            time.sleep(2**attempt)
+    else:
+        raise RuntimeError(f"[{command}] failed: {stderr}")
+    tags = {}
+    for line in stdout.splitlines():
+        sha, ref = line.split()
+        # Annotated tags also list the commit as `<tag>^{}`.
+        tag = ref.removeprefix("refs/tags/").removesuffix("^{}")
+        tags[tag] = sha
+    return tags
+
+
+def next_release_tweak(
+    tags: dict, version: "CHVersion", track: int, current_sha: str
+) -> int:
+    """Next tweak on this track: `track`xxxx, one past the highest existing
+    counter. Tags on `current_sha` are skipped so a tag push keeps its own number.
+    """
+    prefix = f"v{version.major}.{version.minor}.{version.patch}."
+    last_tweak = track * 10000
+    for tag, sha in tags.items():
+        if sha == current_sha or not tag.startswith(prefix):
+            continue
+        tweak = tag.split(".")[3]
+        if tweak.isdigit() and int(tweak) // 10000 == track:
+            last_tweak = max(last_tweak, int(tweak))
+    return last_tweak + 1
+
+
+ALTINITY_TRACK_BY_FLAVOUR = {
+    "altinitystable": 1,
+    "altinityantalya": 2,
+    "altinityfips": 3,
+}
+
+
+def check_tag_against_versions(
+    tag: str, versions: dict, tags: dict, sha: str
+) -> None:
+    # NOTE (strtgbb): Altinity tags are v<major>.<minor>.<patch>.<tweak>.<flavour>.
+    # The tweak must be the next unused number on the tag's track. Tags already
+    # on this commit are skipped.
+    expected_prefix = (
+        f"v{versions['major']}.{versions['minor']}.{versions['patch']}."
+    )
+    if not tag.startswith(expected_prefix):
+        raise ValueError(
+            f"Tag [{tag}] does not start with [{expected_prefix}]"
+        )
+    try:
+        tag_tweak_str, tag_flavour = tag[len(expected_prefix) :].split(".", 1)
+        tag_tweak = int(tag_tweak_str)
+    except ValueError:
+        raise ValueError(
+            f"Tag [{tag}] is not v<major>.<minor>.<patch>.<tweak>.<flavour>"
+        )
+    track = ALTINITY_TRACK_BY_FLAVOUR.get(tag_flavour)
+    if track is None:
+        raise ValueError(
+            f"Tag [{tag}] flavour [{tag_flavour}] is not one of "
+            f"{sorted(ALTINITY_TRACK_BY_FLAVOUR)}"
+        )
+    if tag_tweak // 10000 != track:
+        raise ValueError(
+            f"Tag [{tag}] tweak [{tag_tweak}] does not match the "
+            f"{track}xxxx track for flavour [{tag_flavour}]"
+        )
+    expected_tweak = next_release_tweak(
+        tags,
+        CHVersion(versions["major"], versions["minor"], versions["patch"], 0),
+        track,
+        sha,
+    )
+    if tag_tweak != expected_tweak:
+        raise ValueError(
+            f"Tag [{tag}] tweak [{tag_tweak}] is not the next release on the "
+            f"{track}xxxx track (expected [{expected_tweak}])"
+        )
+
+
+def check_tag_version(tag: str) -> None:
+    versions = _read_versions()
+    tags = release_tags(
+        CHVersion(versions["major"], versions["minor"], versions["patch"], 0)
+    )
+    check_tag_against_versions(tag, versions, tags, os.getenv("GITHUB_SHA", ""))
+    print(f"Tag [{tag}] matches {FILE_WITH_VERSION_PATH}")
+
+
 def _version_type_from_describe(versions: dict) -> str:
     """Recover the version type from the file's `VERSION_DESCRIBE` suffix, which
     is `v<string>-<version_type>` upstream and `v<string>` for Altinity
     flavoured versions."""
     describe = str(versions.get("describe", ""))
     flavour = str(versions.get("flavour") or "")
-    if flavour and describe == f"v{versions.get('string', '')}":
+    # NOTE (strtgbb): VERSION_DESCRIBE is left as is to avoid merge conflicts
+    if flavour:
         return flavour
     return describe.rsplit("-", 1)[1] if "-" in describe else ""
 
@@ -490,5 +597,13 @@ def get_supported_versions(
 
 
 if __name__ == "__main__":
-    # test;
-    print(CHVersion.get_current_version().to_dict())
+    import sys
+
+    if "--check-tag" in sys.argv:
+        tag = os.getenv("GITHUB_REF_NAME", "")
+        if not tag:
+            raise ValueError("GITHUB_REF_NAME is empty")
+        check_tag_version(tag)
+    else:
+        # test;
+        print(CHVersion.get_current_version().to_dict())
