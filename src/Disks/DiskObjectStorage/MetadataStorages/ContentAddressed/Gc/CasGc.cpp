@@ -7517,7 +7517,8 @@ CatalogLifecycleReconcileResult Gc::drainCompletedRemoving(
         throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", failure);
     }
 
-    /// The GC plane's fence is open. Re-read leader authority in each catalog decision, after waiting
+    /// The GC plane's fence is open, so without the predicate below `op.admitted` would always be true, and a deposed
+    /// leader would go on erasing rows. Re-read leader authority in each catalog decision, after waiting
     /// for local writers, and at the final verdict before the round uses the resulting catalog.
     const uint64_t admitted_generation = leased_state.lease.seq;
     refreshAuthority(admitted_generation);

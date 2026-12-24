@@ -627,6 +627,14 @@ public:
         }
     }
 
+    /// A write whose outcome stayed unknown can land after a later read, so the flag is never cleared.
+    void recordUnresolvedWrite(const WriteResult & result)
+    {
+        const auto * conflict = std::get_if<Conflict>(&result);
+        const auto * gave_up = std::get_if<GaveUp>(&result);
+        own_write_may_have_landed |= (conflict && conflict->any_ambiguous) || (gave_up && gave_up->sent_any);
+    }
+
     void recordCommitted()
     {
         first_committed = progress.retired_lives.size();
@@ -636,8 +644,9 @@ public:
         pending.clear();
     }
 
-    /// Keep the still-cataloged lives until the next observation. A successor retires the old life,
-    /// but only an absent name counts as an erase when the write was unacknowledged.
+    /// Keep the still-cataloged lives until the next observation. Any other life is retired. Its absent row counts
+    /// as an erase only if a write of this batch may have landed unacknowledged; a refused write erased nothing, so
+    /// then another actor did. A successor's row never counts.
     void resolve(const RefCatalog & catalog)
     {
         auto retained = pending.begin();
@@ -651,7 +660,7 @@ public:
             }
             else
             {
-                progress.completed_erases += !row;
+                progress.completed_erases += !row && own_write_may_have_landed;
                 progress.retired_lives.push_back(std::move(life));
             }
         });
@@ -670,10 +679,19 @@ public:
             });
     }
 
+    /// Names the write in errors.
+    String describe(const String & key) const
+    {
+        const String what = fmt::format("CAS ref catalog '{}' erase of completed `Removing` rows", key);
+        return pending.empty()
+            ? what : fmt::format("{} ({} rows, the first of namespace '{}')", what, pending.size(), pending.front().ns.string());
+    }
+
 private:
     CasRefCatalog::CatalogDrainProgress & progress;
     std::vector<NamespaceLifeId> pending;
     size_t first_committed = 0;
+    bool own_write_may_have_landed = false;
 };
 
 void applyWriteObservation(const WriteResult & result, const String & key, CasRefCatalog::Snapshot & cut, RemovingBatch & batch)
@@ -713,6 +731,7 @@ BatchOutcome eraseCompletedRemoving(
                 throwMandatoryCatalogAbsent(key);
             cut = decodeCatalogSnapshot(*base);
             cut.life_index.throwIfAmbiguous("CAS completed-removal deletion");
+            /// Before the refresh: a deposed leader still has to retire the lives this read shows gone.
             batch.resolve(cut.catalog);
             batch.clear();
             if (!op.admitted())
@@ -732,6 +751,7 @@ BatchOutcome eraseCompletedRemoving(
 
         WriteResult result = op.hotKeys().submit(key, op, policy, decide, CasHotKeys::Start::Read,
             attempt == kCasMaxDecisions ? CasHotKeys::OnLoss::End : CasHotKeys::OnLoss::SubmitAgain);
+        batch.recordUnresolvedWrite(result);
         const bool committed = std::holds_alternative<Committed>(result);
         if (committed)
             batch.recordCommitted();
@@ -742,7 +762,7 @@ BatchOutcome eraseCompletedRemoving(
         if (gave_up && gave_up->why == GaveUp::Why::FenceLost)
             return BatchOutcome::FencedOut;
         if (gave_up && !gave_up->sent_any)
-            throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
+            throwCatalogWriteFailure(std::move(result), batch.describe(key));
         if (!op.admitted())
             return BatchOutcome::FencedOut;
         if (std::holds_alternative<Declined>(result))
@@ -755,6 +775,7 @@ BatchOutcome eraseCompletedRemoving(
         {
             if (conflict->any_ambiguous)
             {
+                /// This conflict also settled a transport fault: it ends the run of clean losses and is paced as a fault.
                 clean_losses = 0;
                 op.sleepFor(Retry::backoff(attempt));
             }
@@ -768,15 +789,18 @@ BatchOutcome eraseCompletedRemoving(
 
         try
         {
+            /// Owed to the attempted erase: a stopped owner must still learn whether it landed.
             const auto owed = OwnerScope::owed();
             cut = CasRefCatalog::read(op, layout, policy);
             cut.life_index.throwIfAmbiguous("CAS completed-removal resolution");
         }
         catch (...)
         {
+            /// The erase may still land, so a stopped owner whose read failed reports that unknown outcome and not
+            /// the read's error. A local fault says nothing about the erase and propagates unchanged.
             if (gave_up && gave_up->why == GaveUp::Why::Unresolved && gave_up->sent_any && ownerStopRequested()
                 && !isLocalFault(std::current_exception()))
-                throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
+                throwCatalogWriteFailure(std::move(result), batch.describe(key));
             throw;
         }
 
@@ -789,11 +813,11 @@ BatchOutcome eraseCompletedRemoving(
         if (batch.empty())
             return BatchOutcome::RowsGone;
         if (!lost_race)
-            throwCatalogWriteFailure(std::move(result), "CAS completed-removal catalog write");
+            throwCatalogWriteFailure(std::move(result), batch.describe(key));
         throwIfQueryStopped();
         throwIfBackgroundStopped();
     }
-    throwDidNotConverge("CAS completed-removal catalog erase", kCasMaxDecisions, "attempts");
+    throwDidNotConverge(batch.describe(key), kCasMaxDecisions, "attempts");
 }
 
 }

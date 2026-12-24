@@ -151,6 +151,23 @@ public:
         conflict_next_catalog_cas = true;
     }
 
+    /// From now on every conditional write of `key` times out while its request stays in flight: nothing is
+    /// applied, and the first request's bytes are kept, so a test can apply them after the caller gave up.
+    void holdCatalogWrites(const String & key)
+    {
+        std::lock_guard lock(control_mutex);
+        catalog_key = key;
+        hold_catalog_writes = true;
+    }
+
+    /// Ends the hold and returns the bytes of the first held request.
+    std::optional<String> takeHeldCatalogWrite()
+    {
+        std::lock_guard lock(control_mutex);
+        hold_catalog_writes = false;
+        return std::exchange(held_catalog_write, std::nullopt);
+    }
+
     void waitForBlockedCatalogCas()
     {
         std::unique_lock lock(control_mutex);
@@ -216,6 +233,7 @@ public:
         record((conditional ? "cas_begin " : "put_begin ") + key);
         bool lose_response = false;
         bool force_conflict = false;
+        bool stays_in_flight = false;
         {
             std::unique_lock lock(control_mutex);
             if (conditional && key == catalog_key && block_next_catalog_cas)
@@ -235,6 +253,17 @@ public:
                 conflict_next_catalog_cas = false;
                 force_conflict = true;
             }
+            if (conditional && key == catalog_key && hold_catalog_writes)
+            {
+                if (!held_catalog_write)
+                    held_catalog_write = bytes;
+                stays_in_flight = true;
+            }
+        }
+        if (stays_in_flight)
+        {
+            record("cas_in_flight " + key);
+            throw Poco::TimeoutException("injected catalog CAS timeout; the request is still in flight");
         }
         if (force_conflict)
         {
@@ -274,6 +303,8 @@ private:
     bool release_catalog_cas = false;
     bool lose_next_catalog_cas_response = false;
     bool conflict_next_catalog_cas = false;
+    bool hold_catalog_writes = false;
+    std::optional<String> held_catalog_write;
     String after_read_key;
     std::function<void()> after_read_hook;
 };
@@ -3592,7 +3623,113 @@ TEST(CASCatalogLifecycleReconciler, RetryErasesOnlyStillEligibleRows)
     EXPECT_EQ(CasRefCatalog::read(peer, layout).catalog, remaining);
     EXPECT_EQ(announcements, old_lives);
     EXPECT_EQ(reconciler.retiredLives(), old_lives);
-    EXPECT_EQ(reconciler.completedErases(), 2u) << "the absent first name and the acknowledged erase of the third";
+    EXPECT_EQ(reconciler.completedErases(), 1u) << "the acknowledged erase of the third; the peer erased the first";
+}
+
+/// The batch write gets no answer, its call gives up, and the store applies the request only then. The request is
+/// conditional on the catalog the batch was selected from, so it erases exactly that batch or, once anything else
+/// was written, nothing.
+TEST(CASCatalogLifecycleReconciler, ABatchLandingAfterItsCallGaveUpErasesOnlyWhatItSelected)
+{
+    enum class BeforeLanding { Nothing, AnotherAdmission, NextDrainAndRecreation };
+    for (const auto before_landing :
+         {BeforeLanding::Nothing, BeforeLanding::AnotherAdmission, BeforeLanding::NextDrainAndRecreation})
+    {
+        SCOPED_TRACE(static_cast<int>(before_landing));
+        auto backend = std::make_shared<DrainRaceBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+        CasRequests peer_requests = openRequestsForTest(backend);
+        CasOperation peer = peer_requests.admit();
+        const Layout & layout = store->layout();
+        const String key = layout.refCatalogKey();
+        seedCompletedRemovingBatch(peer, store, kGc, 2);
+        const auto seal = peer.read(layout.foldSealKey(1, 1), Retry::once());
+        ASSERT_TRUE(seal);
+        const CasFoldSeal parent = decodeFoldSeal(seal->bytes);
+        const CasRefCatalog::Snapshot selected_from = CasRefCatalog::read(peer, layout);
+        ASSERT_EQ(selected_from.catalog.entries.size(), 2u);
+
+        /// The unanswered write is resent until the request window ends; a virtual clock ends it at once.
+        DB::Cas::tests::FakeClock clock;
+        CasRequests requests = openRequestsForTest(backend);
+        requests.setNowFnForTest(clock.nowFn());
+        requests.setSleepFnForTest(clock.sleepFn());
+        CasOperation op = requests.admit();
+        backend->holdCatalogWrites(key);
+        CatalogLifecycleReconciler unresolved(op, layout, parent, noCreatorProvedTerminal);
+        expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR,
+            "2 rows, the first of namespace '" + selected_from.catalog.entries.front().ns.string() + "'",
+            [&] { (void)unresolved.reconcile(noAuthorityRefresh, noRetirementRecord); });
+        const std::optional<String> in_flight = backend->takeHeldCatalogWrite();
+        ASSERT_TRUE(in_flight) << "the batch write must have been sent";
+        EXPECT_EQ(unresolved.completedErases(), 0u) << "nothing proved the erase";
+        EXPECT_TRUE(unresolved.retiredLives().empty());
+        ASSERT_EQ(CasRefCatalog::read(peer, layout).catalog, selected_from.catalog) << "the request has not landed yet";
+
+        const auto drain = [&]
+        {
+            CatalogLifecycleReconciler next(op, layout, parent, noCreatorProvedTerminal);
+            const auto result = next.reconcile(noAuthorityRefresh, noRetirementRecord);
+            EXPECT_EQ(result.authority_status, AuthorityStatus::Authoritative);
+            EXPECT_EQ(result.catalog_resolution, CatalogResolution::DrainComplete);
+            return next.completedErases();
+        };
+        const auto land = [&]
+        {
+            return std::holds_alternative<Committed>(peer.replace(key, *in_flight, *selected_from.etag, Retry::once()));
+        };
+
+        std::vector<CatalogEntry> expected;
+        switch (before_landing)
+        {
+            case BeforeLanding::Nothing:
+                EXPECT_TRUE(land());
+                EXPECT_EQ(drain(), 0u) << "the late request already erased the batch";
+                break;
+            case BeforeLanding::AnotherAdmission:
+                expected.push_back(CatalogEntry{
+                    .ns = RootNamespace{"z"}, .state = NsState::Live, .incarnation = UInt128{1000}});
+                CasRefCatalog::casAdmitEntry(peer, layout, store->poolConfig().gc_shards, expected.back());
+                EXPECT_FALSE(land()) << "the admission moved the catalog the request was conditioned on";
+                EXPECT_EQ(drain(), 2u);
+                break;
+            case BeforeLanding::NextDrainAndRecreation:
+                EXPECT_EQ(drain(), 2u);
+                expected.push_back(CatalogEntry{
+                    .ns = selected_from.catalog.entries.front().ns, .state = NsState::Live, .incarnation = UInt128{1000}});
+                CasRefCatalog::casAdmitEntry(peer, layout, store->poolConfig().gc_shards, expected.back());
+                EXPECT_FALSE(land()) << "a late request must not erase the namespace's next life";
+                break;
+        }
+        EXPECT_EQ(CasRefCatalog::read(peer, layout).catalog.entries, expected);
+    }
+}
+
+/// One line per batch, with a bounded list of names, however many rows the write erased.
+TEST(CASCatalogLifecycleReconciler, AnErasedBatchLogsOneLine)
+{
+    auto backend = std::make_shared<DrainRaceBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const Layout & layout = store->layout();
+    seedCompletedRemovingBatch(op, store, kGc, 12);
+    const auto seal = op.read(layout.foldSealKey(1, 1), Retry::once());
+    ASSERT_TRUE(seal);
+    const CasFoldSeal parent = decodeFoldSeal(seal->bytes);
+    String log;
+    {
+        ScopedCasGcLogCapture capture("CatalogLifecycleReconciler", "information");
+        CatalogLifecycleReconciler reconciler(op, layout, parent, noCreatorProvedTerminal);
+        reconciler.reconcile(noAuthorityRefresh, noRetirementRecord);
+        EXPECT_EQ(reconciler.completedErases(), 12u);
+        log = capture.captured();
+    }
+
+    EXPECT_EQ(std::count(log.begin(), log.end(), '\n'), 1) << log;
+    EXPECT_NE(log.find("erased 12 `Removing` rows"), String::npos) << log;
+    EXPECT_NE(log.find("'00/drain-batch-0@cas@'"), String::npos) << log;
+    EXPECT_NE(log.find("and 2 more"), String::npos) << log;
 }
 
 /// A failing announcement aborts the drain before any erase is sent: no record means no erase.
@@ -4551,12 +4688,26 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
     backend->clearJournal();
     backend->blockNextCatalogCas(layout.refCatalogKey());
 
+    /// `removing_rows_erased` of the `ReconcileNamespaceCatalog` phase that the sink's leader reported.
+    const auto capture_erased = [](std::optional<UInt64> & erased)
+    {
+        return [&erased](const GcPhaseRecord & rec)
+        {
+            if (rec.phase != gcPhaseName(GcPhase::ReconcileNamespaceCatalog))
+                return;
+            const auto it = rec.metrics.find(GcKey::removing_rows_erased);
+            erased = it == rec.metrics.end() ? 0 : it->second;
+        };
+    };
+    std::optional<UInt64> erased_by_a;
+    std::optional<UInt64> erased_by_b;
     std::exception_ptr leader_a_failure;
     std::thread leader_a([&]
     {
         try
         {
             Gc gc_a(store, kGc);
+            gc_a.setPhaseSink(capture_erased(erased_by_a));
             (void)runRegularRoundReclaiming(gc_a);
         }
         catch (...)
@@ -4581,6 +4732,7 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
         Gc gc_b(store_b, leader_b);
         gc_b.setPhaseSink([&](const GcPhaseRecord & rec)
         {
+            capture_erased(erased_by_b)(rec);
             if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
                 janitor_metrics_b = rec.metrics;
         });
@@ -4642,6 +4794,9 @@ TEST(CASGCFrontierGate, StaleIssuedCatalogCasLosesAfterNewLeaderHelpsBeforeListi
 
     ASSERT_TRUE(leader_a_failure);
     EXPECT_FALSE(CasRefCatalog::lifeIfCataloged(op, layout, fixture.ns));
+    /// The metric is summed over the servers of a cluster, so the row counts once, for the leader whose write erased it.
+    EXPECT_EQ(erased_by_b, 1u);
+    EXPECT_EQ(erased_by_a, 0u) << "a refused write followed by an absent row is the other leader's erase";
     /// Same discrimination as `CleanupEvidenceLeavesRemovedNamespaceCheckpointForJanitor`: leader_b's
     /// round both drops `fixture.ns`'s catalog row AND, because the resulting cut is genuinely,
     /// provably empty, opens the destructive gate -- so the namespace janitor reclaims the checkpoint

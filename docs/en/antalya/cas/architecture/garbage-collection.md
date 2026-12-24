@@ -230,8 +230,7 @@ rounds: a fold writes `cleanup_evidence` into its seal, and a **later** round er
 - On a retryable conflict the leader releases its place in the queue before any backoff, then rejoins and selects the
   batch again from the fresh catalog. A write that lands during the pause cannot refuse the next attempt. The pauses are
   those of [any lost race](/antalya/cas/architecture/backend#retries). If the batch still needs a retry after 100
-  attempts, the round fails with `NETWORK_ERROR`. The same error ends the drain if it still finds work after 100
-  consecutive batch passes without retiring a namespace life.
+  attempts, the round fails with `NETWORK_ERROR`.
 - It also cancels a `Creating` row whose [creator cannot finish](/antalya/cas/architecture/namespaces#creation).
 - Before the first fold of a pool there is no seal, and the phase does nothing.
 

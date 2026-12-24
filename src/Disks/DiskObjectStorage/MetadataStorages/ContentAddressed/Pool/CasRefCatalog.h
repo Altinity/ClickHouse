@@ -131,17 +131,41 @@ public:
         FencedOut,
     };
 
+    /// What a drain did so far. It grows while `deleteCompletedRemovingBatch` runs and stays valid after it throws.
     struct CatalogDrainProgress
     {
+        /// Lives already passed to `before_erase`, by namespace and incarnation, so no retry announces one twice.
         std::set<std::pair<String, UInt128>> announced;
+        /// Lives that are gone from the catalog: the erased `Removing` rows, whoever erased or replaced them, and the
+        /// `Creating` rows the drain cancelled.
         std::vector<NamespaceLifeId> retired_lives;
+        /// `Removing` rows this drain erased: the acknowledged erases, and the rows found absent after a write of the
+        /// same call whose outcome stayed unknown. A row found absent after refused writes only is another actor's
+        /// erase and is not counted, nor is a row that a successor of the same name replaced.
         uint64_t completed_erases = 0;
     };
 
     static bool isCompletedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent);
 
-    /// Recompute the batch on the lane's fresh catalog. Replace the caller's cut with the last
-    /// authoritative observation and retain progress even if the post-write read fails.
+    /// Erases every row `adopted_parent` proves complete in one conditional write. Each attempt runs in the hot-key
+    /// lane of `cas/ref_catalog`, where it reads the catalog and selects the batch again.
+    ///
+    /// Both callbacks run inside that lane: local DDL on the catalog waits for them, and neither may write the
+    /// catalog through it, because that write would wait for its own caller. In detail:
+    ///  - `refresh_authority` runs in every attempt, between the catalog read and the write, for a caller whose
+    ///    liveness is a cached flag. It must bound its requests by the `Retry` it receives. A refresh that cannot
+    ///    prove authority must leave `op` unadmitted; the attempt then sends nothing.
+    ///  - `before_erase` runs once per life, before the first write that could erase its row. If it throws, that
+    ///    write is not sent, and a later call announces the life again.
+    ///
+    /// `catalog` is replaced by the last complete catalog this call read, also when the call throws.
+    ///
+    /// Returns `Committed` when the store acknowledged the write, `RowsGone` when nothing was eligible or every
+    /// selected life was gone without an acknowledgement, and `FencedOut` when `op` lost its admission. A batch sent
+    /// before the loss can still commit. Throws `NETWORK_ERROR` when the outcome of a write stays unknown, when the
+    /// batch still conflicts after `kCasMaxDecisions` attempts, or when the read after an acknowledged write still
+    /// finds an erased life. A store refusal keeps the store's own code, and an exception of a callback propagates
+    /// unchanged.
     static CompletedRemovingBatchOutcome deleteCompletedRemovingBatch(
         CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
         const std::function<void(const Retry &)> & refresh_authority,

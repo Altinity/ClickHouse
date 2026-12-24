@@ -76,8 +76,8 @@ public:
 
     /// The records below grow as `reconcile` runs and stay readable after it throws.
 
-    /// `Removing` rows erased: erases the store acknowledged, plus erases whose resolution read found the row
-    /// absent after an unacknowledged attempt; each erase counts once.
+    /// `Removing` rows this drain erased; `CatalogDrainProgress::completed_erases` says which absent rows
+    /// count. Each erase counts once, and one that another leader made does not count.
     uint64_t completedErases() const { return progress.completed_erases; }
 
     /// `Creating` rows whose cancel returned `Cancelled`.

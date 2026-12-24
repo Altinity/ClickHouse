@@ -4,8 +4,10 @@
 
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
+#include <Common/scope_guard_safe.h>
 #include <fmt/format.h>
 #include <algorithm>
+#include <span>
 #include <utility>
 
 namespace DB
@@ -18,6 +20,27 @@ namespace ErrorCodes
 
 namespace DB::Cas
 {
+
+namespace
+{
+
+/// One line for the whole batch: a round after a mass `DROP` erases thousands of rows.
+void logErasedRows(uint64_t erased, std::span<const NamespaceLifeId> retired, uint64_t parent_generation)
+{
+    if (!erased)
+        return;
+    constexpr size_t max_names = 10;
+    String names;
+    for (const NamespaceLifeId & life : retired.first(std::min(retired.size(), max_names)))
+        names += fmt::format("{}'{}'", names.empty() ? "" : ", ", life.ns.string());
+    if (retired.size() > max_names)
+        names += fmt::format(" and {} more", retired.size() - max_names);
+    LOG_INFO(getLogger("CatalogLifecycleReconciler"),
+        "CAS GC catalog drain: erased {} `Removing` rows whose removal the fold seal of generation {} proved complete; "
+        "namespaces of the retired lives: {}", erased, parent_generation, names);
+}
+
+}
 
 CatalogLifecycleReconciler::CatalogLifecycleReconciler(
     CasOperation & op_, const Layout & layout_, const CasFoldSeal & adopted_parent_,
@@ -129,7 +152,8 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
     CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
 
     catalog.life_index.throwIfAmbiguous("CAS catalog lifecycle reconciliation");
-    uint32_t passes_without_progress = 0;
+    /// The loop is bounded: a `Creating` row is tried once, and a batch that does not end the drain either retires
+    /// a life the adopted parent proved complete or leaves a cut with no such life.
     for (;;)
     {
         throwIfQueryStopped();
@@ -152,9 +176,6 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
             return result;
         }
 
-        if (passes_without_progress >= kCasMaxDecisions)
-            throwDidNotConverge("CAS completed-removal catalog drain", kCasMaxDecisions, "passes without progress");
-
         if (eligible->state == NsState::Creating)
         {
             if (const auto stopped = cancelStalledCreating(*eligible, refresh_authority, catalog))
@@ -166,7 +187,13 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
             continue;
         }
 
+        const uint64_t erased_before = progress.completed_erases;
         const size_t retired_before = progress.retired_lives.size();
+        /// Also when the call throws: its write may have landed before that.
+        SCOPE_EXIT_SAFE({
+            logErasedRows(progress.completed_erases - erased_before,
+                std::span(progress.retired_lives).subspan(retired_before), adopted_parent.generation);
+        });
         const auto outcome = CasRefCatalog::deleteCompletedRemovingBatch(
             op, layout, catalog, adopted_parent, refresh_authority, before_erase, progress);
         result.catalog_resolution = resolveExactRow(catalog, *eligible);
@@ -175,10 +202,6 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
             result.authority_status = AuthorityStatus::FencedOut;
             return result;
         }
-        if (progress.retired_lives.size() != retired_before)
-            passes_without_progress = 0;
-        else
-            ++passes_without_progress;
     }
 }
 
