@@ -4574,6 +4574,122 @@ TEST(CASGCFrontierGate, AnAbortedDrainReportsTheRowsItErased)
     EXPECT_EQ(drain_metrics->at(GcKey::removing_rows_erased), 2u);
 }
 
+TEST(CASGCFrontierGate, ADuplicateLifeIdEndsTheRoundBeforeTheMountLeases)
+{
+    for (const bool removal_confirmed : {true, false})
+    {
+        SCOPED_TRACE(removal_confirmed);
+        auto backend = std::make_shared<DrainRaceBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+        CasRequests requests = openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+        const Layout & layout = store->layout();
+        const String catalog_key = layout.refCatalogKey();
+        seedCompletedRemovingBatch(op, store, kGc, /*count=*/2);
+
+        CasRefCatalog::Snapshot ambiguous = CasRefCatalog::read(op, layout);
+        ASSERT_EQ(ambiguous.catalog.entries.size(), 2u);
+        ASSERT_TRUE(ambiguous.etag);
+        ambiguous.catalog.entries[1].incarnation = ambiguous.catalog.entries[0].incarnation;
+        if (!removal_confirmed)
+            for (CatalogEntry & entry : ambiguous.catalog.entries)
+            {
+                entry.state = NsState::Live;
+                entry.removal_started_round.reset();
+            }
+        const String ambiguous_bytes = encodeRefCatalog(ambiguous.catalog);
+        ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(catalog_key, ambiguous_bytes, *ambiguous.etag, Retry::once())));
+        backend->resetCounts();
+
+        std::set<String> phases;
+        Gc gc(store, kGc);
+        gc.setPhaseSink([&](const GcPhaseRecord & rec) { phases.insert(rec.phase); });
+        expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, "CAS catalog lifecycle reconciliation: catalog life_id",
+            [&] { runRegularRoundReclaiming(gc); });
+        gc.setPhaseSink({});
+
+        EXPECT_TRUE(phases.contains(gcPhaseName(GcPhase::ReconcileNamespaceCatalog)));
+        EXPECT_FALSE(phases.contains(gcPhaseName(GcPhase::CheckMountLeases)));
+        EXPECT_EQ(backend->putOverwriteCount(catalog_key), 0u);
+        EXPECT_EQ(backend->deletedKeys(), std::vector<String>{});
+        expectBytes(*backend, catalog_key, ambiguous_bytes);
+    }
+}
+
+TEST(CASGCFrontierGate, ARoundThatNeverGetsTheCatalogQueueFailsAndTheNextOneErasesTheRows)
+{
+    auto backend = std::make_shared<DrainRaceBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    const auto clock = VirtualRetryClock::installOn(store);
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const Layout & layout = store->layout();
+    const String catalog_key = layout.refCatalogKey();
+    seedCompletedRemovingBatch(op, store, kGc, /*count=*/2);
+    const std::vector<CatalogEntry> seeded = CasRefCatalog::read(op, layout).catalog.entries;
+    ASSERT_EQ(seeded.size(), 2u);
+
+    std::latch holding(1);
+    std::latch release(1);
+    std::thread local_writer([&]
+    {
+        CasOperation writer_op = store->mountRequests().admit();
+        (void)writer_op.hotKeys().submit(catalog_key, writer_op, Retry::standard(),
+            [&](const std::optional<Object> &) -> std::optional<String>
+            {
+                holding.count_down();
+                release.wait();
+                return std::nullopt;
+            });
+    });
+    holding.wait();
+    backend->resetCounts();
+
+    std::set<String> phases;
+    Gc gc(store, kGc);
+    gc.setPhaseSink([&](const GcPhaseRecord & rec) { phases.insert(rec.phase); });
+    int code = 0;
+    String message;
+    std::atomic<bool> round_returned = false;
+    auto round = std::async(std::launch::async, [&]
+    {
+        try
+        {
+            runRegularRoundReclaiming(gc);
+        }
+        catch (const DB::Exception & e)
+        {
+            code = e.code();
+            message = e.message();
+        }
+        round_returned = true;
+    });
+    CasOperation queue_op = store->openRequests().admit();
+    const bool round_queued = waitForLaneDepth(queue_op, catalog_key, 2, round_returned);
+    clock->advance(store->poolConfig().cas_request_budget.request_window_ms);
+    const bool round_left_while_the_writer_held = round.wait_for(std::chrono::minutes(1)) == std::future_status::ready;
+    release.count_down();
+    local_writer.join();
+    round.get();
+
+    ASSERT_TRUE(round_queued) << "the round returned, or did not queue for the catalog within a minute";
+    ASSERT_TRUE(round_left_while_the_writer_held);
+    EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << message;
+    EXPECT_NE(message.find("gave up at the policy deadline after zero attempt(s)"), String::npos) << message;
+    EXPECT_NE(message.find("'" + catalog_key + "'"), String::npos) << message;
+    EXPECT_TRUE(phases.contains(gcPhaseName(GcPhase::ReconcileNamespaceCatalog)));
+    EXPECT_FALSE(phases.contains(gcPhaseName(GcPhase::CheckMountLeases)));
+    EXPECT_EQ(backend->putOverwriteCount(catalog_key), 0u);
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, seeded);
+
+    phases.clear();
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    gc.setPhaseSink({});
+    EXPECT_TRUE(phases.contains(gcPhaseName(GcPhase::CheckMountLeases)));
+    EXPECT_EQ(backend->putOverwriteCount(catalog_key), 1u);
+    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
+}
+
 TEST(CASGCFrontierGate, HealthyRebuildUsesTheCatalogLifecycleReconciler)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
