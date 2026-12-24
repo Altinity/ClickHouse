@@ -3779,8 +3779,8 @@ struct IntentDeleteRun
 
     explicit IntentDeleteRun(
         std::shared_ptr<ScriptedIntentDeleteBackend> backend_ = std::make_shared<ScriptedIntentDeleteBackend>(),
-        uint64_t concurrency = 1, uint64_t request_limit = 8)
-        : backend(std::move(backend_)), pool(backend, {.io_concurrency = concurrency, .delete_chunk_keys = request_limit, .max_defer_rounds = 0})
+        uint64_t concurrency = 1, uint64_t max_keys_per_request = 8)
+        : backend(std::move(backend_)), pool(backend, {.io_concurrency = concurrency, .delete_chunk_keys = max_keys_per_request, .max_defer_rounds = 0})
     {
     }
 
@@ -3949,7 +3949,7 @@ TEST(CASGcIntents, ParallelIntentDeletesPreserveConfirmedPositionsOnRefusal)
     {
         SCOPED_TRACE(denied_position);
         auto backend = std::make_shared<OutOfOrderIntentDeleteBackend>();
-        IntentDeleteRun run(backend, /*concurrency=*/2, /*request_limit=*/4);
+        IntentDeleteRun run(backend, /*concurrency=*/2, /*max_keys_per_request=*/4);
         ASSERT_NO_FATAL_FAILURE(run.prepare(/*spare_after_first_=*/true, /*ordinary_count=*/6));
         run.startSend({});
         const size_t allowed_position = 4 - denied_position;
@@ -3992,7 +3992,7 @@ TEST(CASGcIntents, ParallelIntentDeletesPreserveConfirmedPositionsOnRefusal)
 TEST(CASGcIntents, LostParallelReplyAndDeniedSuffixCreditOnlyConfirmedPositions)
 {
     auto backend = std::make_shared<OutOfOrderIntentDeleteBackend>();
-    IntentDeleteRun run(backend, /*concurrency=*/2, /*request_limit=*/4);
+    IntentDeleteRun run(backend, /*concurrency=*/2, /*max_keys_per_request=*/4);
     ASSERT_NO_FATAL_FAILURE(run.prepare());
     run.startSend({});
     backend->denied_first_key = run.keys[0];
@@ -4024,7 +4024,7 @@ TEST(CASGcIntents, LostParallelReplyAndDeniedSuffixCreditOnlyConfirmedPositions)
     EXPECT_EQ(committedState(run.pool).round, run.before.round + 1);
 }
 
-TEST(CASGcIntents, AdaptiveRetryCreditsOnlyTheConfirmedPrefixAcrossSparedRows)
+TEST(CASGcIntents, AdaptiveRetryCreditsOnlyTheConfirmedLeadingKeysAcrossSparedRows)
 {
     using Fault = IntentDeleteRun::Fault;
     for (const Fault first : {Fault::TimeoutBeforeDelete, Fault::LoseReply})

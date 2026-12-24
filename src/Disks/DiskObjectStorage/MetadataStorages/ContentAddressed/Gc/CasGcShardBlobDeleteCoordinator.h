@@ -110,7 +110,7 @@ private:
     struct DeleteQueueState : DeleteQueueCounters
     {
         std::deque<PendingDeleteWork> pending_work;
-        DeleteGroupStop stop_state{};
+        DeleteWaveStop stop_state{};
         bool shouldWaitForWork() const
         {
             /// An in-flight request can put unanswered keys back into an empty queue.

@@ -927,7 +927,7 @@ TEST(CASGcIntentDeletes, LateSlowSuccessConfirmsItsRangeWithoutExtendingTheHold)
     Gc gc(store, kGcId);
     backend->pinConditionalBatchDeleteSupport(true);
     gc.setConditionalDeleteKeysPerChunkForTest(32);
-    gc.setBlobDeleteClockForTest([&] { return backend->now_us.load(); });
+    gc.setDeleteClockForTest([&] { return backend->now_us.load(); });
     OperationForTest op(*backend);
     std::vector<WriteOnceKey> keys;
     for (size_t i = 1; i <= 68; ++i)
@@ -1150,7 +1150,7 @@ TEST(CASGcIntentDeletes, ConsecutiveFailuresLowerTheSizeAcrossSends)
     EXPECT_EQ(first_failure.stats.size_reductions, 2u);
     const auto empty_send = f.gc->sendIntentDeletes(op, {});
     ASSERT_NO_THROW(empty_send.rethrowIfFailed());
-    EXPECT_EQ(empty_send.stats, Gc::IntentDeleteStats{});
+    EXPECT_EQ(empty_send.stats, IntentDeleteStats{});
     EXPECT_EQ(f.backend->attempts.size(), 2u);
 
     const auto second_failure = f.gc->sendIntentDeletes(op, f.keys);
@@ -1213,7 +1213,7 @@ TEST(CASGcIntentDeletes, SlowFinalSingletonHoldsTheSizeAcrossSendsUntilRecovery)
         OperationForTest op(*f.backend);
         const uint64_t half_timeout_us = f.store->poolConfig().cas_request_budget.attempt_timeout_ms * 500;
         uint64_t now_us = 0;
-        f.gc->setBlobDeleteClockForTest([&] { return now_us; });
+        f.gc->setDeleteClockForTest([&] { return now_us; });
         f.backend->before_delete = [&](size_t call)
         {
             if (call == 2)
@@ -1381,7 +1381,7 @@ TEST(CASGcIntentDeletes, UnsupportedSingletonFallsBackExactlyOnce)
 
 TEST(CASGcIntentDeletes, StopReasonsBelongToOneRequestEvenWhenTheOperationIsReused)
 {
-    using Stop = CasOperation::PrefixDeleteObservation::Stop;
+    using Stop = CasOperation::LeadingKeysDeleteReport::Stop;
     IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
     FakeClock clock;
     Fence fence = Fence::open();
@@ -1389,11 +1389,11 @@ TEST(CASGcIntentDeletes, StopReasonsBelongToOneRequestEvenWhenTheOperationIsReus
     fence.admit = [&](uint64_t, uint64_t) { return admission; };
     CasRequests requests(f.backend, std::move(fence), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
     auto op = requests.admit();
-    CasOperation::PrefixDeleteObservation observation;
+    CasOperation::LeadingKeysDeleteReport report;
     const auto send = [&](const Retry & policy)
     {
         auto request = f.keys;
-        return op.removeWriteOncePrefix(request, policy, observation, [] { return 2; }, [&] { return clock.now.load() * 1000; });
+        return op.removeLeadingWriteOnceKeys(request, policy, report, [] { return 2; }, [&] { return clock.now.load() * 1000; });
     };
 
     f.backend->before_delete = [&](size_t)
@@ -1402,41 +1402,41 @@ TEST(CASGcIntentDeletes, StopReasonsBelongToOneRequestEvenWhenTheOperationIsReus
         throw Poco::TimeoutException("no time for a retry");
     };
     EXPECT_THROW(send(Retry::standard()), DB::Exception);
-    EXPECT_EQ(observation.stop, Stop::PolicyExhausted);
-    EXPECT_TRUE(observation.transient_failure);
-    EXPECT_EQ(observation.attempts, 1u);
-    EXPECT_EQ(observation.submitted_keys, 8u);
+    EXPECT_EQ(report.stop, Stop::PolicyExhausted);
+    EXPECT_TRUE(report.transient_failure);
+    EXPECT_EQ(report.attempts, 1u);
+    EXPECT_EQ(report.submitted_keys, 8u);
     admission = Fence::Admit::NoBudget;
     EXPECT_THROW(send(Retry::standard()), DB::Exception);
-    EXPECT_EQ(observation.stop, Stop::NoBudgetLease);
-    EXPECT_FALSE(observation.transient_failure);
-    EXPECT_EQ(observation.attempts, 0u);
-    EXPECT_EQ(observation.submitted_keys, 0u);
+    EXPECT_EQ(report.stop, Stop::NoBudgetLease);
+    EXPECT_FALSE(report.transient_failure);
+    EXPECT_EQ(report.attempts, 0u);
+    EXPECT_EQ(report.submitted_keys, 0u);
     admission = Fence::Admit::LostOrRearmed;
     EXPECT_THROW(send(Retry::standard()), DB::Exception);
-    EXPECT_EQ(observation.stop, Stop::FenceLost);
+    EXPECT_EQ(report.stop, Stop::FenceLost);
     admission = Fence::Admit::Ok;
     EXPECT_THROW(send(Retry::within(0)), DB::Exception);
-    EXPECT_EQ(observation.stop, Stop::PolicyExhausted);
-    EXPECT_FALSE(observation.transient_failure);
-    EXPECT_EQ(observation.attempts, 0u);
+    EXPECT_EQ(report.stop, Stop::PolicyExhausted);
+    EXPECT_FALSE(report.transient_failure);
+    EXPECT_EQ(report.attempts, 0u);
     {
         auto owner = OwnerScope::background([] { throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "owner stopped"); });
         EXPECT_THROW(send(Retry::standard()), DB::Exception);
-        EXPECT_EQ(observation.stop, Stop::Cancelled);
-        EXPECT_EQ(observation.attempts, 0u);
+        EXPECT_EQ(report.stop, Stop::Cancelled);
+        EXPECT_EQ(report.attempts, 0u);
     }
     f.backend->before_delete = [](size_t) { throw std::runtime_error("local failure"); };
     EXPECT_THROW(send(Retry::standard()), std::runtime_error);
-    EXPECT_EQ(observation.stop, Stop::LocalFailure);
-    EXPECT_EQ(observation.attempts, 1u);
+    EXPECT_EQ(report.stop, Stop::LocalFailure);
+    EXPECT_EQ(report.attempts, 1u);
     EXPECT_EQ(f.backend->attempts.size(), 2u);
 
     f.backend->before_delete = [](size_t) { throw Poco::TimeoutException("one attempt only"); };
     EXPECT_THROW(send(Retry::once()), Poco::TimeoutException);
-    EXPECT_EQ(observation.stop, Stop::PolicyExhausted);
-    EXPECT_TRUE(observation.transient_failure);
-    EXPECT_EQ(observation.attempts, 1u);
+    EXPECT_EQ(report.stop, Stop::PolicyExhausted);
+    EXPECT_TRUE(report.transient_failure);
+    EXPECT_EQ(report.attempts, 1u);
 }
 
 TEST(CASGcIntentDeletes, MemoryLimitDoesNotPenalizeTheRequestSize)
@@ -1464,14 +1464,14 @@ TEST(CASGcIntentDeletes, MemoryLimitDoesNotPenalizeTheRequestSize)
 }
 
 #if USE_AWS_S3
-TEST(CASGcIntentDeletes, FuseAndCredentialRefreshRetryTheSamePrefixWithoutSamplingWaits)
+TEST(CASGcIntentDeletes, FuseAndCredentialRefreshRetryTheSameKeysWithoutSamplingWaits)
 {
     using S3Errors = Aws::S3::S3Errors;
     IntentDeleteFixture f(8, /*create=*/true, /*limit=*/8);
     f.backend->setRefreshCredentialsResult(true);
     FakeClock clock;
     uint64_t now_us = 0;
-    f.gc->setBlobDeleteClockForTest([&] { return now_us; });
+    f.gc->setDeleteClockForTest([&] { return now_us; });
     CasRequests requests(f.backend, Fence::open(), clock.nowFn(), [&](uint64_t) { now_us += 10'000'000; }, nullptr, kDefaultRequestWindowMs);
     auto op = requests.admit();
     f.backend->before_delete = [&](size_t call)

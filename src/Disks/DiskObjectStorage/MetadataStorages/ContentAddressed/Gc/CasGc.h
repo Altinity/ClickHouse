@@ -756,8 +756,8 @@ public:
         std::lock_guard lock(blob_chunk_mutex);
         blob_chunk_size = AdaptiveDeleteChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     }
-    /// TEST SEAM: the monotonic clock for blob and intent requests, in microseconds. Called by every blob worker.
-    void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
+    /// TEST SEAM: the monotonic clock for blob and intent requests, in microseconds. Called by every blob and intent worker.
+    void setDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
     /// Replace all hooks between rounds, after joining every worker. Pass `{}` to clear them.
     void setBlobDeleteTestHooks(BlobDeleteTestHooks hooks) { blob_delete_test_hooks = std::move(hooks); }
 
@@ -766,9 +766,6 @@ public:
         std::lock_guard lock(blob_chunk_mutex);
         return blob_chunk_size.trialLargerSlotsForTest();
     }
-
-    using IntentDeleteStats = DB::Cas::IntentDeleteStats;
-    using IntentDeleteResult = WriteOnceDeleteResult;
 
     /// Join all workers before returning the acknowledged positions and any failure.
     [[nodiscard]] IntentDeleteResult sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys);
@@ -1182,9 +1179,9 @@ private:
     void addWaveStatsToRound(
         RedeleteRoundContext & ctx, uint64_t elapsed_us, const BlobDeleteJobsResult & jobs, const BlobDeleteStats & stats) const;
 
-    [[nodiscard]] IntentDeleteResult tryDeleteIntents(
+    [[nodiscard]] IntentDeleteResult deleteIntentsOfRound(
         CasOperation & op, const FoldResult & folded, const Layout & layout, const GcEventRound & event_round);
-    void recordFinalIntentDeleteStats(IntentDeleteStats & stats, size_t request_limit, const Stopwatch & elapsed) const;
+    void recordFinalIntentDeleteStats(IntentDeleteStats & stats, size_t max_keys_per_request, const Stopwatch & elapsed) const;
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 

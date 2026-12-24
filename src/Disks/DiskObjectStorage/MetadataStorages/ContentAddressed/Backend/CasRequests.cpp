@@ -883,71 +883,71 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
     });
 }
 
-size_t CasOperation::removeWriteOncePrefix(
-    std::vector<WriteOnceKey> & keys, const Retry & policy, PrefixDeleteObservation & observation,
-    const std::function<size_t()> & shorter_prefix, const std::function<uint64_t()> & mono_us_fn)
+size_t CasOperation::removeLeadingWriteOnceKeys(
+    std::vector<WriteOnceKey> & keys, const Retry & policy, LeadingKeysDeleteReport & report,
+    const std::function<size_t()> & reduce_key_count, const std::function<uint64_t()> & mono_us_fn)
 {
-    using Stop = PrefixDeleteObservation::Stop;
-    observation = {};
+    using Stop = LeadingKeysDeleteReport::Stop;
+    report = {};
     last_read_stop.reset();
-    observation.stop = Stop::LocalFailure;
+    report.stop = Stop::LocalFailure;
     if (keys.empty() || keys.size() > kBulkDeleteMaxKeys)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS removeWriteOncePrefix: expected 1 to {} keys, got {}", kBulkDeleteMaxKeys, keys.size());
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS removeLeadingWriteOnceKeys: expected 1 to {} keys, got {}", kBulkDeleteMaxKeys, keys.size());
 
-    observation.stop = Stop::Cancelled;
+    report.stop = Stop::Cancelled;
     throwIfBackgroundStopped();
-    observation.stop = Stop::LocalFailure;
-    const String subject = fmt::format("prefix of {} keys starting at '{}'", keys.size(), keys.front().str());
+    report.stop = Stop::LocalFailure;
+    const String subject = fmt::format("{} keys starting at '{}'", keys.size(), keys.front().str());
     ReadRetryFeedback feedback;
     try
     {
-        return readLoop("removeWriteOncePrefix", subject, policy, [&](auto & access)
+        return readLoop("removeLeadingWriteOnceKeys", subject, policy, [&](auto & access)
         {
             /// At this point the reissue has passed the owner, fence, lease and policy checks.
             if (feedback.transient_failure && keys.size() > 1)
             {
-                const size_t count = shorter_prefix();
+                const size_t count = reduce_key_count();
                 if (!count || count >= keys.size())
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS cannot shorten a prefix of {} keys to {}", keys.size(), count);
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS cannot reduce a request of {} keys to {}", keys.size(), count);
                 keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(count), keys.end());
                 feedback.transient_failure = false;
             }
 
             const uint64_t started_us = mono_us_fn();
-            observation.last_attempt_us = 0;
+            report.last_attempt_us = 0;
             try
             {
-                SCOPE_EXIT_SAFE({ observation.last_attempt_us = mono_us_fn() - started_us; });
-                observation.submitted_keys = keys.size();
-                ++observation.attempts;
+                SCOPE_EXIT_SAFE({ report.last_attempt_us = mono_us_fn() - started_us; });
+                report.submitted_keys = keys.size();
+                ++report.attempts;
                 owner.backend->removeManyWriteOnce(keys, access);
             }
             catch (const Exception & e)
             {
                 if (e.code() == ErrorCodes::NOT_IMPLEMENTED && !isQueryStoredCause(std::current_exception()))
-                    observation.stop = Stop::Unsupported;
+                    report.stop = Stop::Unsupported;
                 throw;
             }
-            observation.stop = Stop::None;
+            report.stop = Stop::None;
             return keys.size();
         }, OnMemoryLimit::Propagate, &feedback);
     }
     catch (...)
     {
-        observation.transient_failure = feedback.transient_failure;
+        report.transient_failure = feedback.transient_failure;
         if (last_read_stop)
         {
             switch (*last_read_stop)
             {
-                case ReadStop::FenceLost:       observation.stop = Stop::FenceLost; break;
-                case ReadStop::NoBudgetLease:   observation.stop = Stop::NoBudgetLease; break;
-                case ReadStop::PolicyExhausted: observation.stop = Stop::PolicyExhausted; break;
+                case ReadStop::FenceLost:       report.stop = Stop::FenceLost; break;
+                case ReadStop::NoBudgetLease:   report.stop = Stop::NoBudgetLease; break;
+                case ReadStop::PolicyExhausted: report.stop = Stop::PolicyExhausted; break;
             }
         }
         else if (feedback.cancelled)
-            observation.stop = Stop::Cancelled;
+            report.stop = Stop::Cancelled;
         else if (feedback.refused)
-            observation.stop = Stop::Refused;
+            report.stop = Stop::Refused;
         throw;
     }
 }

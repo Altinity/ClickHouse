@@ -84,7 +84,7 @@ DeleteJobsResult runDeleteJobs(ThreadPool & pool, size_t count_workers, const De
     return result;
 }
 
-void DeleteAssignment::takeRequest(AdaptiveDeleteChunkSize & controller, size_t allowed, size_t max_per_assignment, size_t remaining)
+void DeleteAssignment::takeChunkParams(AdaptiveDeleteChunkSize & controller, size_t allowed, size_t max_per_assignment, size_t remaining)
 {
     chassert(controller_slot_released);
     chunk_params = controller.take(allowed, max_per_assignment, remaining);
@@ -119,7 +119,7 @@ void DeleteAssignment::onAbandoned(AdaptiveDeleteChunkSize & controller)
 void DeleteQueueCounters::beginAssignment(
     DeleteAssignment & assignment, AdaptiveDeleteChunkSize & controller, size_t allowed, size_t max_per_assignment)
 {
-    assignment.takeRequest(controller, allowed, max_per_assignment, queued_keys);
+    assignment.takeChunkParams(controller, allowed, max_per_assignment, queued_keys);
     queued_keys -= assignment.chunk_params.keys;
     ++chunks_assigned;
     ++in_flight;

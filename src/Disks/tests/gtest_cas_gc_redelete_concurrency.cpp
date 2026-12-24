@@ -294,7 +294,7 @@ PoolPtr openPoolWithIoConcurrency(
 /// is never a slow answer that lowers the request size.
 void untimeBlobDeletes(Gc & gc)
 {
-    gc.setBlobDeleteClockForTest([] { return uint64_t{0}; });
+    gc.setDeleteClockForTest([] { return uint64_t{0}; });
 }
 
 String blobKeyOf(const Pool & store, uint64_t blob)
@@ -3688,7 +3688,7 @@ struct ChunkSizeFixture
         /// A request that retries ends at its window on this clock instead of in real time.
         VirtualRetryClock::installOn(store);
         gc = std::make_unique<Gc>(store, kGc, std::function<uint64_t()>{}, [clock = mono_us] { return clock->load() / 1000; });
-        gc->setBlobDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
+        gc->setDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
         auto request_order_gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate);
         gc->setBlobDeleteTestHooks({
             .blob_chunk_hook = [gate = std::move(request_order_gate)](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)

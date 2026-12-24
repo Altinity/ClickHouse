@@ -3692,9 +3692,9 @@ TEST(CASOwnerStop, StoredNotImplementedStartsNoSingleKeyDeletes)
     EXPECT_EQ(single, 0) << "no single-key delete after the stored cause";
 }
 
-TEST(CASOwnerStop, StoredNotImplementedDoesNotSplitAnIntentPrefix)
+TEST(CASOwnerStop, StoredNotImplementedDoesNotSplitAnIntentRequest)
 {
-    Gc::IntentDeleteResult result;
+    IntentDeleteResult result;
     onThread(true, [&]
     {
         auto backend = std::make_shared<CountingBackend>();

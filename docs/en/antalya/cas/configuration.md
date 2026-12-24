@@ -211,7 +211,7 @@ GC deletes eligible intent keys using up to four workers, including the round th
 by `cas_gc_io_concurrency` and the number of requests estimated for the group. Each worker submits its own range.
 The initial request size is bounded by `cas_gc_bulk_delete_chunk_keys` and the storage limit for ordinary batch deletion.
 
-After a retryable storage failure a worker can retry a shorter prefix within the same retry window. It then processes
+After a retryable storage failure a worker can retry with fewer keys within the same retry window. It then processes
 the remaining keys from its range. A slow successful response can lower the request size for subsequent work.
 With single-key deletion, workers can send concurrent requests for distinct input positions.
 If cleanup fails, GC records every confirmed position in input order, including replies from already admitted requests.

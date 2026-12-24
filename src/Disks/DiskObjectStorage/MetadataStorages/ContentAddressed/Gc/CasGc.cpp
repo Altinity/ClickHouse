@@ -750,24 +750,24 @@ void tryAddIntentDeleteKeyToException(Exception & e, const WriteOnceKey & first_
 
 }
 
-void Gc::recordFinalIntentDeleteStats(IntentDeleteStats & stats, size_t request_limit, const Stopwatch & elapsed) const
+void Gc::recordFinalIntentDeleteStats(IntentDeleteStats & stats, size_t max_keys_per_request, const Stopwatch & elapsed) const
 {
     /// Even the final request may have disabled batch deletion. If reading the current
     /// limit fails, preserve the original error and use the last limit we submitted under.
     try
     {
-        request_limit = bulkDeleteChunkKeys();
+        max_keys_per_request = bulkDeleteChunkKeys();
     }
     catch (...)
     {
         tryLogCurrentException(logger);
     }
-    stats.keys_per_chunk = intent_chunk_size.next(request_limit);
+    stats.keys_per_chunk = intent_chunk_size.next(max_keys_per_request);
     stats.keys_ceiling = intent_chunk_size.ceiling();
     stats.microseconds = elapsed.elapsedMicroseconds();
 }
 
-Gc::IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)
+IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)
 {
     if (keys.empty())
         return {};
@@ -776,17 +776,17 @@ Gc::IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vecto
     try
     {
         Stopwatch elapsed;
-        size_t limit = bulkDeleteChunkKeys();
-        SCOPE_EXIT({ recordFinalIntentDeleteStats(result.stats, limit, elapsed); });
-        executeIntentDeletes(
-            result, keys, op, limit,
+        size_t max_keys_per_request = bulkDeleteChunkKeys();
+        SCOPE_EXIT({ recordFinalIntentDeleteStats(result.stats, max_keys_per_request, elapsed); });
+        runIntentDeleteWave(
+            result, keys, op, max_keys_per_request,
             {.pool = *io_pool,
              .concurrency = store->poolConfig().gc_io_concurrency,
              .controller = intent_chunk_size,
-             .read_limit = [this] { return bulkDeleteChunkKeys(); },
+             .get_max_keys_per_request = [this] { return bulkDeleteChunkKeys(); },
              .mono_us_fn = mono_us_fn,
              .attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms,
-             .refuse_enqueue_at = io_pool_refuse_at_for_test});
+             .refuse_enqueue_at_for_test = io_pool_refuse_at_for_test});
         if (result.error && result.failed_position)
         {
             try
@@ -806,7 +806,7 @@ Gc::IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vecto
     return result;
 }
 
-Gc::IntentDeleteResult Gc::tryDeleteIntents(
+IntentDeleteResult Gc::deleteIntentsOfRound(
     CasOperation & op, const FoldResult & folded, const Layout & layout, const GcEventRound & event_round)
 {
     const RetiredMergeDiagnostics diagnostics(folded.retired_merge);
@@ -1466,7 +1466,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
 
     {
         /// After every body delete answered: an intent removal never shares a job with the delete of its body.
-        const auto intent_delete_result = tryDeleteIntents(op, folded, layout, event_round);
+        const auto intent_delete_result = deleteIntentsOfRound(op, folded, layout, event_round);
         intent_stats = intent_delete_result.stats;
         intent_delete_result.rethrowIfFailed();
     }

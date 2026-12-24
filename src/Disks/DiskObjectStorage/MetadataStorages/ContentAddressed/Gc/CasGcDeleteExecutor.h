@@ -52,16 +52,16 @@ struct DeleteAssignment
     bool controller_slot_released = true;
     bool settled = false;
 
-    void takeRequest(AdaptiveDeleteChunkSize & controller, size_t allowed, size_t max_per_assignment, size_t remaining);
+    void takeChunkParams(AdaptiveDeleteChunkSize & controller, size_t allowed, size_t max_per_assignment, size_t remaining);
     void onAnswered(AdaptiveDeleteChunkSize & controller, uint64_t elapsed_us, uint64_t attempt_timeout_ms);
     void onPartlyAnswered(AdaptiveDeleteChunkSize & controller);
     size_t onFailed(AdaptiveDeleteChunkSize & controller);
     void onAbandoned(AdaptiveDeleteChunkSize & controller);
 };
 
-/// Stop is published under the group mutex alongside the terminal outcome. Request admission
+/// Stop is published under the wave mutex alongside the terminal outcome. Request admission
 /// may check it without taking that mutex.
-class DeleteGroupStop
+class DeleteWaveStop
 {
 public:
     bool isStopped() const noexcept { return stopped.load(std::memory_order_acquire); }

@@ -417,10 +417,10 @@ public:
     /// consumer chunks, so that every chunk that succeeded is recorded before a later one can fail.
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, const Retry & policy);
 
-    /// The last prefix submitted can be shorter than the original request, even on failure. A throw
+    /// The last attempt can submit fewer keys than the original request, even on failure. A throw
     /// never confirms a position. Only policy exhaustion with a transient failure of the current
-    /// prefix is evidence about its size. An owner or admission refusal takes precedence.
-    struct PrefixDeleteObservation
+    /// request is evidence about its size. An owner or admission refusal takes precedence.
+    struct LeadingKeysDeleteReport
     {
         enum class Stop : uint8_t { None, PolicyExhausted, FenceLost, NoBudgetLease, Cancelled, Refused, Unsupported, LocalFailure };
 
@@ -432,11 +432,11 @@ public:
     };
 
     /// Retry within one policy window. Only an admitted ordinary retry of a multi-key request
-    /// asks for a shorter prefix. Erase the suffix from the caller's scratch vector and return
+    /// asks for fewer keys. Erase the last keys from the caller's scratch vector and return
     /// the number of acknowledged positions. Neither callback escapes this synchronous call.
-    size_t removeWriteOncePrefix(
-        std::vector<WriteOnceKey> & keys, const Retry & policy, PrefixDeleteObservation & observation,
-        const std::function<size_t()> & shorter_prefix, const std::function<uint64_t()> & mono_us_fn);
+    size_t removeLeadingWriteOnceKeys(
+        std::vector<WriteOnceKey> & keys, const Retry & policy, LeadingKeysDeleteReport & report,
+        const std::function<size_t()> & reduce_key_count, const std::function<uint64_t()> & mono_us_fn);
     /// `answered`, when given, gets one entry per key of `removals`: the outcome a reply gave that key, or nullopt. It is
     /// filled on a throw too, so a caller that sent one attempt keeps what the reply settled.
     std::vector<Removal> removeManyByConditional(
