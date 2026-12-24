@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
@@ -17,9 +18,14 @@
 #include <Common/CurrentThread.h>
 #include <Common/ErrorCodes.h>
 #include <Common/Exception.h>
+#include <Common/MemoryTracker.h>
+#include <Common/MemoryTrackerSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Poco/Exception.h>
+#include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -829,6 +835,92 @@ TEST(CASTwoCursorMerge, MalformedRunFailsClosed)
         EXPECT_THROW(runs2.push_back(foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{bad}, foldParent(0), 2, 0, 0, {})),
                      DB::Exception);
     }
+}
+
+/// The stored bytes and checksum of a run with all three markers that is larger than one read buffer. The expected
+/// text is written out here, so a change in what the fold stores fails even when two folds still agree.
+TEST(CASBlobInDegree, StoredRunBytesAndChecksumArePinned)
+{
+    constexpr uint64_t kFirstEdge = 100;
+    constexpr uint64_t kEdges = 4000;
+    InMemoryBackend backend;
+    DB::Cas::tests::OperationForTest backend_req(backend);
+    Layout layout{"pool"};
+
+    std::vector<std::pair<UInt128, UInt128>> edges;
+    for (uint64_t i = 0; i < kEdges; ++i)
+        edges.emplace_back(b(kFirstEdge + i), s(1));
+    const RunRef gen1 = writeSourceEdgeRun(backend, layout, 1, 0, 0, {{b(3), condemnedRowFor(2, "t3")}}, edges);
+
+    /// b2 is added and removed, so it leaves a zero marker. b3's candidate row is carried, as no create hook is set.
+    RetiredMergeResult rmr;
+    const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{gen1}, foldParentOf(*backend_req, {gen1}, 3), 2, 0, 0,
+        {{bh(5), s(7), false}, {bh(2), s(1), false}, {bh(2), s(1), true}},
+        {.current_round = 4, .condemn_round = 4, .out_retired = &rmr});
+
+    String expected = fmt::format("{{\"type\":\"cas_run\",\"v\":{},\"kind\":\"source_edge\"}}\n", currentCompatibilityVersion());
+    expected += "{\"ref\":\"0100000000000000000000000000000002\",\"src\":\"00000000000000000000000000000000\",\"mark\":\"zero\"}\n";
+    expected += "{\"ref\":\"0100000000000000000000000000000003\",\"src\":\"00000000000000000000000000000000\",\"mark\":\"condemned\","
+                "\"pending\":false,\"token_type\":\"emulated\",\"token\":\"t3\",\"size\":1,\"condemn_round\":\"2\",\"confirmed\":false}\n";
+    expected += "{\"ref\":\"0100000000000000000000000000000005\",\"src\":\"00000000000000000000000000000007\",\"mark\":\"edge\"}\n";
+    for (uint64_t i = 0; i < kEdges; ++i)
+        expected += fmt::format("{{\"ref\":\"01{:032x}\",\"src\":\"00000000000000000000000000000001\",\"mark\":\"edge\"}}\n", kFirstEdge + i);
+    expected += fmt::format("{{\"n\":{}}}\n", kEdges + 3);
+    ASSERT_GT(expected.size(), static_cast<size_t>(kLegacyBlockSize));
+
+    const auto stored = (*backend_req).read(run.key, Retry::standard());
+    ASSERT_TRUE(stored.has_value());
+    EXPECT_TRUE(stored->bytes == expected) << "stored " << stored->bytes.size() << " bytes, expected " << expected.size()
+                                           << "; the stored run starts with:\n" << stored->bytes.substr(0, 700);
+    EXPECT_EQ(run.checksum, sourceEdgeRunChecksum(expected));
+}
+
+/// Samples what `tracker` holds when the fold hands its run to the store, before the store copies it.
+class HeldAtWriteBackend : public InMemoryBackend
+{
+public:
+    std::expected<String, RawConflict> write(const String & key, const String & bytes, const std::optional<String> & expected_value,
+                                             TransportAccess & access) override
+    {
+        DB::CurrentThread::flushUntrackedMemory();
+        held = tracker->get();
+        run_bytes = bytes.size();
+        return InMemoryBackend::write(key, bytes, expected_value, access);
+    }
+
+    MemoryTracker * tracker = nullptr;
+    Int64 held = 0;
+    size_t run_bytes = 0;
+};
+
+/// The finished run is in memory once when it is written. The run nearly fills a power of two, and the string it is
+/// built in can hold one and a half times that; a second copy of the run does not fit under the bound.
+TEST(CASBlobInDegree, FoldHoldsOneCopyOfTheRunAtItsWrite)
+{
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
+    HeldAtWriteBackend backend;
+    Layout layout{"pool"};
+    std::vector<BlobDelta> deltas;
+    for (uint64_t i = 0; i < 20000; ++i)
+        deltas.push_back({bh(i), s(1), false});
+
+    DB::Cas::tests::onThread(/*with_thread_status=*/true, [&]
+    {
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        MemoryTracker tracker(&total_memory_tracker, VariableContext::Process, /*log_peak_memory_usage_in_destructor_=*/false);
+        backend.tracker = &tracker;
+        DB::MemoryTrackerSwitcher switcher(&tracker);
+        DB::CurrentThread::get().untracked_memory_limit = 1;
+        foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{}, foldParent(0), 1, 0, 0, std::move(deltas));
+    });
+
+    const Int64 buffer = static_cast<Int64>(std::bit_ceil(backend.run_bytes));
+    ASSERT_GT(static_cast<Int64>(backend.run_bytes), buffer * 9 / 10) << "the run must nearly fill its buffer";
+    EXPECT_GE(backend.held, static_cast<Int64>(backend.run_bytes)) << "positive control: the run is tracked";
+    EXPECT_LT(backend.held, buffer * 7 / 4);
+#endif
 }
 
 /// A prior run several times larger than one buffer folds correctly with the streaming prior cursor
@@ -2688,3 +2780,138 @@ TEST(CASThreeCursorMergeDeathTest, NominationInASuppressedRoundIsALogicalError)
     CAS_EXPECT_DEATH({ foldNominations(layout, {nominationOf(1, kTaggedIdentity)}, /*suppressed*/true); }, "suppressed round");
 }
 #endif
+
+namespace
+{
+/// Folds `first` onto an empty pool as generation 1, then `second` (and `retirements`) onto it as generation 2,
+/// and returns the generation-2 reducer result.
+RetiredMergeResult foldTwoGenerations(
+    const std::vector<BlobDelta> & first, const std::vector<BlobDelta> & second,
+    std::vector<BlobSourceRetirement> retirements = {})
+{
+    InMemoryBackend backend;
+    DB::Cas::tests::OperationForTest backend_req(backend);
+    Layout layout{"pool"};
+    std::vector<RunRef> gen1;
+    gen1.push_back(foldDeltasIntoGeneration(*backend_req, layout, {}, foldParent(0), 1, 0, 0, first));
+    RetiredMergeResult rmr;
+    foldDeltasIntoGeneration(
+        *backend_req, layout, gen1, foldParent(0), 2, 0, 0, second,
+        {.out_retired = &rmr, .source_retirements = std::move(retirements)});
+    return rmr;
+}
+}
+
+TEST(CASBlobInDegree, FirstEdgeAddsDistinctAndReferenceBytes)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations({}, {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}});
+    EXPECT_EQ(rmr.distinct_bytes_added, 700u);
+    EXPECT_EQ(rmr.reference_bytes_added, 700u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.prior_blobs_referenced, 0u);
+    EXPECT_EQ(rmr.prior_blob_references, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, SecondEdgeAddsReferenceBytesOnly)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(2), .size = 700}});
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_added, 700u);
+    EXPECT_EQ(rmr.prior_blobs_referenced, 1u);
+    EXPECT_EQ(rmr.prior_blob_references, 1u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, ReleaseOfOneOfTwoSubtractsReferenceBytesOnly)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_removed, 700u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.prior_blobs_referenced, 1u);
+    EXPECT_EQ(rmr.prior_blob_references, 2u);
+}
+
+TEST(CASBlobInDegree, ReleaseOfLastSubtractsDistinctBytes)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_removed, 700u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 700u);
+}
+
+TEST(CASBlobInDegree, DuplicateAddAndUnmatchedRemoveChangeNoBytes)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobDelta{.ref = bh(1), .source_id = s(9), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_EQ(rmr.unmatched_removes, 1u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, UntouchedAndAddedThenRemovedBlobsChangeNoBytes)
+{
+    /// Blob 2 keeps its edge untouched; blob 1 is added and removed in one merge.
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(2), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, ReferenceBytesMultiplyOverflowSetsDoubt)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = UINT64_MAX}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = UINT64_MAX}});
+    EXPECT_TRUE(rmr.doubt);
+    EXPECT_EQ(rmr.blob_references, 2u);
+}
+
+TEST(CASBlobInDegree, ReferenceBytesSumOverflowSetsDoubt)
+{
+    /// Blob 2 gains a second edge (distinct bytes unchanged); blob 1 is new. Only the reference sum can overflow.
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(2), .source_id = s(1), .size = 1}},
+        {BlobDelta{.ref = bh(2), .source_id = s(2), .size = 1}, BlobDelta{.ref = bh(1), .source_id = s(1), .size = UINT64_MAX}});
+    EXPECT_TRUE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, MatchedRetirementSubtractsBytesAndCounts)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = 700}},
+        {},
+        {BlobSourceRetirement{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobSourceRetirement{.ref = bh(1), .source_id = s(7), .size = 700}});
+    EXPECT_EQ(rmr.retirements_matched, 1u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 700u);
+    EXPECT_EQ(rmr.blob_references, 1u);
+    EXPECT_EQ(rmr.unmatched_removes, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, SizeConflictSetsDoubt)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {}, {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = 701}});
+    EXPECT_TRUE(rmr.doubt);
+    EXPECT_EQ(rmr.blobs_referenced, 1u);
+    EXPECT_EQ(rmr.blob_references, 2u);
+}

@@ -10,26 +10,40 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/CasBlobViewReadBuffer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Core/ServerUUID.h>
+#include <Disks/DiskFactory.h>
+#include <Disks/registerDisks.h>
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
+#include <Poco/Util/XMLConfiguration.h>
+#include <sstream>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadPipeline.h>
 #include <Poco/AutoPtr.h>
 #include <Poco/Util/MapConfiguration.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Common/Exception.h>
+#include <Storages/MergeTree/MergeTreeData.h>
+#include <base/scope_guard.h>
 #include <algorithm>
+#include <fstream>
+#include <atomic>
+#include <mutex>
 #include <set>
+#include <string_view>
 
 namespace DB::ErrorCodes
 {
     extern const int NOT_IMPLEMENTED;
 }
 
-/// M-W wiring tier (design 2026-06-11 section 7 tier 3): the ClickHouse-facing translation layer
-/// tested through its own seams. Task 1: PartPathParser — the path-classification rows plus the
+/// Wiring tier: the ClickHouse-facing translation layer
+/// tested through its own seams. PartPathParser — the path-classification rows plus the
 /// shadow/detached/mutable rows the later tasks route on.
 
 using namespace DB::Cas;
@@ -101,7 +115,7 @@ TEST(CASPartPathParser, ParsePartFilePathProjectionSubPath)
 TEST(CASPartPathParser, ParsePartFilePathNonAtomic)
 {
     // Non-Atomic (Ordinary/Memory/Lazy) layout: data/<db>/<table>/<part>/<file> — no uuid anchor;
-    // the part dir is recognized by its block-range suffix (B40).
+    // the part dir is recognized by its block-range suffix.
     auto file = parsePartFilePath("data/memory_01069/mt/all_1_1_0/data.cmrk4");
     ASSERT_TRUE(file.has_value());
     EXPECT_EQ(file->table_uuid, "data/memory_01069/mt");
@@ -187,7 +201,7 @@ TEST(CASPartPathParser, ShadowFreezePaths)
 
 TEST(CASPartPathParser, DetachedPathsReportTheSharedDetachedComponent)
 {
-    // The PoC contract (B36): "detached" parses as the part_name; the real detached part dir is
+    // The PoC contract: "detached" parses as the part_name; the real detached part dir is
     // the first component of `file`. The transaction/read routing re-splits on this shape.
     auto d = parsePartFilePath("a11/a11a11a1-1111-4111-8111-111111111111/detached/attaching_all_0_0_0/metadata_version.txt");
     ASSERT_TRUE(d.has_value());
@@ -206,6 +220,11 @@ TEST(CASPartPathParser, MovingPathsReportTheSharedMovingComponent)
     EXPECT_EQ(d->part_name, std::string(kMovingDirName));
     EXPECT_EQ(d->file, "all_1_1_0/data.bin");
 }
+
+static_assert(std::string_view(DB::MergeTreeData::DETACHED_DIR_NAME) == DB::Cas::kDetachedDirName,
+    "The CAS part path parser and MergeTreeData must agree on the detached directory name");
+static_assert(std::string_view(DB::MergeTreeData::MOVING_DIR_NAME) == DB::Cas::kMovingDirName,
+    "The CAS part path parser and MergeTreeData must agree on the moving directory name");
 
 TEST(CASPartPathParser, MovingPathsNonAtomicFoldIntoTheTableNamespace)
 {
@@ -272,7 +291,7 @@ TEST(CASPartPathParser, RawPathSplitMemoizedAcrossClassifiers)
 {
     // The CA read path runs isPartFilePath then parsePartFilePath on the SAME raw path several times
     // per logical file-open (existsFile -> getFileSize -> getStorageObjects). The split is a pure
-    // function of the path, so all of those must split the path exactly ONCE (B1).
+    // function of the path, so all of those must split the path exactly ONCE.
     resetSplitCacheForTest();
     const std::string path = "store/a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/columns.txt";
     EXPECT_TRUE(isPartFilePath(path));
@@ -355,6 +374,7 @@ namespace DB::ContentAddressedSetting
 {
     extern const ContentAddressedSettingsString staging_backend;
     extern const ContentAddressedSettingsUInt64 mount_lease_ttl_ms;
+    extern const ContentAddressedSettingsBool gc_enabled;
 }
 
 namespace
@@ -494,7 +514,7 @@ TEST(CASWiringRead, ResolvesPublishedPart)
     auto parts = storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111");
     EXPECT_EQ(parts, (std::vector<std::string>{"all_1_1_0"}));
 
-    /// The part dir reports EMPTY (virtual files; B45) so removeDirectory goes straight to the
+    /// The part dir reports EMPTY (virtual files) so removeDirectory goes straight to the
     /// ref-unlink; the table dir keeps listing-based emptiness.
     EXPECT_TRUE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0"));
     EXPECT_FALSE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111"));
@@ -520,7 +540,7 @@ TEST(CASWiringRead, ResolvesPublishedPart)
 
 TEST(CASWiringRead, BlobViewPlanRidesTheStandardPipeline)
 {
-    /// The committed read path (B116): an in-manifest file is served from memory via
+    /// The committed read path: an in-manifest file is served from memory via
     /// prepareInManifestRead; a blob-backed file translates to its physical blob object +
     /// payload window (getBlobViewPlan) and rides the STANDARD object-storage pipeline,
     /// bounded by the FileView stage — composed here the way DiskObjectStorage::prepareRead
@@ -599,6 +619,34 @@ TEST(CASWiringRead, BlobViewPlanRidesTheStandardPipeline)
     }
 }
 
+/// The plan carries the factory of the reporting view buffer, also when the storage has no context (no sink).
+TEST(CASWiringRead, BlobViewPlanCarriesTheViewFactory)
+{
+    auto object_storage = DB::Cas::tests::makeLocalObjectStorageForTest();
+    auto settings = DB::Cas::tests::makeSettingsForTest(
+        "test", std::filesystem::temp_directory_path() / "ca_wiring_view_factory");
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
+        object_storage, "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    publishWiredPart(*storage, storage->liveNamespace("a11a11a1-1111-4111-8111-111111111111"), "all_1_1_0");
+
+    const std::string path = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin";
+    auto plan = storage->getBlobViewPlan(path);
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_TRUE(static_cast<bool>(plan->make_view));
+    EXPECT_TRUE(plan->object.remote_path.ends_with(storage->store()->layout().blobKey(DB::Cas::tests::idOf("payload-A"))));
+
+    DB::ReadPipeline pipeline;
+    pipeline.setSource(object_storage, {plan->object}, DB::ReadSettings{});
+    pipeline.needGather();
+    pipeline.needFileView(path, plan->payload_offset, plan->payload_end, plan->make_view);
+    auto buf = pipeline.build();
+    EXPECT_NE(dynamic_cast<DB::Cas::CasBlobViewReadBuffer *>(buf.get()), nullptr);
+    String bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, "payload-A");
+}
+
 /// A retained view whose blob the collector has since removed still plans the read (no I/O), and the
 /// read itself throws a typed exception at the first byte; it never returns an empty payload, and
 /// the size it reports comes from the manifest, not from the missing object.
@@ -665,7 +713,7 @@ TEST(CASWiringRead, ProjectionDirectory)
     EXPECT_TRUE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"));
     EXPECT_FALSE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/q.proj"));
     EXPECT_EQ(storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"), (std::vector<std::string>{"data.bin"}));
-    EXPECT_TRUE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"));   /// B60
+    EXPECT_TRUE(storage->isDirectoryEmpty("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj"));
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj/data.bin"));
     EXPECT_EQ(storage->getFileSize("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/p.proj/data.bin"), 9u);
 }
@@ -673,7 +721,7 @@ TEST(CASWiringRead, ProjectionDirectory)
 TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
 {
     auto storage = openWiringStorage();
-    /// B181: a detached part is a `detached/`-prefixed ref INSIDE the table's own archive namespace,
+    /// A detached part is a `detached/`-prefixed ref INSIDE the table's own archive namespace,
     /// not a separate sibling namespace. Publish it that way through the core, and ALSO a live part
     /// that shares the same base name to prove the live↔detached collision is impossible (the ref
     /// names `all_1_1_0` and `detached/all_1_1_0` differ — one namespace, no re-split needed).
@@ -686,7 +734,7 @@ TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
     std::sort(top.begin(), top.end());
     EXPECT_EQ(top, (std::vector<std::string>{"broken_all_1_1_0", "detached"}));
 
-    /// The detached CONTAINER lists the detached part DIRECTORY names (B36's intent), prefix-stripped
+    /// The detached CONTAINER lists the detached part DIRECTORY names, prefix-stripped
     /// — and NOT the live part of the same base name.
     EXPECT_TRUE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/detached"));
     EXPECT_EQ(storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111/detached"), (std::vector<std::string>{"broken_all_1_1_0"}));
@@ -695,7 +743,7 @@ TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
     auto names = storage->listDirectory("a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0");
     std::sort(names.begin(), names.end());
     EXPECT_EQ(names, (std::vector<std::string>{"data.bin", "metadata_version.txt", "p.proj", "uuid.txt"}));
-    /// The B62 shape: a detached part's mutable file resolves through the `detached/`-prefixed ref.
+    /// A detached part's mutable file resolves through the `detached/`-prefixed ref.
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0/metadata_version.txt"));
     EXPECT_EQ(storage->tryGetInManifestBytes("a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0/metadata_version.txt"),
               std::optional<String>("5"));
@@ -704,7 +752,7 @@ TEST(CASWiringRead, DetachedFoldedIntoTableNamespace)
 
 TEST(CASWiringRoute, DetachedFoldsIntoTableNamespaceWithPrefixedRef)
 {
-    /// B181: a detached part file routes to the table's OWN archive namespace under a
+    /// A detached part file routes to the table's OWN archive namespace under a
     /// `detached/`-prefixed ref — NOT a separate sibling namespace.
     auto storage = openWiringStorage();
     auto p = parsePartFilePath("store/a11/a11a11a1-1111-4111-8111-111111111111/detached/broken_all_1_1_0/data.bin");
@@ -1251,7 +1299,7 @@ TEST(CASWiringOps, RemovalsDropRefsAndNamespaces)
     tx->commit(DB::NoCommitOptions{});
     storage->store()->putNamespaceFile(wiringLife(*storage), "format_version.txt", "1\n");
 
-    /// The fast-removal path (all-tree Task 8, B123 evolution): per-file unlinks stage removal marks
+    /// The fast-removal path: per-file unlinks stage removal marks
     /// (`content_removed`) but nothing durable changes until commit; removeDirectory(<part>) drops the
     /// ref and supersedes any marks staged for it in the SAME transaction — still exactly one ref-drop,
     /// zero repoints. `existsFile` below stays true because this whole sequence is one uncommitted
@@ -1411,7 +1459,7 @@ TEST(CASWiringOps, TableRenameMovesRefsFilesAndDetached)
     EXPECT_TRUE(storage->existsDirectory("a22/a22a22a2-2222-4222-8222-222222222222/detached/all_1_1_0"));
 }
 
-/// B126: RENAME TABLE move_namespace is idempotent — re-driving the SAME rename after it completed is a
+/// RENAME TABLE move_namespace is idempotent — re-driving the SAME rename after it completed is a
 /// clean no-op (the source namespace is already gone), so a partial-failure re-drive is safe.
 TEST(CASWiringOps, TableRenameIsIdempotentOnRedrive)
 {
@@ -1435,7 +1483,7 @@ TEST(CASWiringOps, TableRenameIsIdempotentOnRedrive)
     EXPECT_FALSE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111"));
 }
 
-/// B123: a verbatim-file move (get->put->remove, no native rename) is idempotent on re-drive — once the
+/// A verbatim-file move (get->put->remove, no native rename) is idempotent on re-drive — once the
 /// source is gone but the destination is present, a re-driven move is a no-op, not a FILE_DOESNT_EXIST.
 TEST(CASWiringOps, VerbatimMoveIsIdempotentOnRedrive)
 {
@@ -1452,7 +1500,7 @@ TEST(CASWiringOps, VerbatimMoveIsIdempotentOnRedrive)
     EXPECT_ANY_THROW(ca_tx.moveFile("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mutation_8.txt", "a11/a11a11a1-1111-4111-8111-111111111111/mutation_8.txt"));
 }
 
-/// B124: moveDirectory's staged-merge is source-wins, and a genuine collision (the same mutable file
+/// moveDirectory's staged-merge is source-wins, and a genuine collision (the same mutable file
 /// staged under BOTH the source and destination part keys with DIFFERING bytes) fails loud instead of
 /// silently dropping a just-written file. Identical bytes are a benign idempotent re-key.
 ///
@@ -1561,7 +1609,7 @@ TEST(CASWiringOps, MoveDirectoryOntoExistingDestinationBuildSurvives)
     /// the re-key merge, i.e. the intended neither-branch no-op merge ran, not the two-builds
     /// merge-and-abandon branch. Checked right after the re-key so it stays scoped to the merge.
     EXPECT_FALSE(std::any_of(events.begin(), events.end(),
-        [](const DB::Cas::CasEvent & e) { return e.type == DB::Cas::CasEventType::BuildAbort; }))
+        [](const DB::Cas::CasEvent & e) { return (e.event_type == DB::Cas::CasLogEventType::BuildAbort); }))
         << "src_st.build->abandon() fired — the source unexpectedly has a real PartWriteTxn again";
 
     /// [TXN-ONE-PIPELINE] the re-key does not publish; the destination's build is materialized only at
@@ -1613,24 +1661,21 @@ TEST(CASWiringInFlight, StagedFilesVisibleBeforeCommit)
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin", "proj-bytes");
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/uuid.txt", "u-9");
 
-    /// B188 precommit-first: content blobs are PENDING (staged locally, not yet uploaded). So
-    /// tryGetInFlightStorageObjects returns {} — the pool object does not exist yet. The caller
-    /// (DataPartStorageOnDiskFull::prepareRead) falls back to tryGetInFlightFileSize to get the size
-    /// and then serves the content via tryReadFileInFlight (local temp file). File sizes and directory
-    /// overlay still work because they are driven by the staged tree entry, not the pool.
+    /// `data.bin` cannot be stored inline. Until upload it has no storage object, but the
+    /// transaction can already report its size and read its bytes from local staging.
     auto objects = tx->tryGetInFlightStorageObjects("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin");
     EXPECT_FALSE(objects.has_value());
     EXPECT_EQ(tx->tryGetInFlightFileSize("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin"), std::optional<uint64_t>(10));
     EXPECT_EQ(tx->tryGetInFlightFileSize("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/uuid.txt"), std::optional<uint64_t>(3));
     EXPECT_FALSE(tx->tryGetInFlightFileSize("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/missing.bin").has_value());
 
-    /// Bytes read back: a pending blob from the local temp file (B188); staged mutable bytes from memory.
+    /// Bytes read back: a pending blob from the local temp file; staged mutable bytes from memory.
     {
         auto buf = tx->tryReadFileInFlight("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/p.proj/data.bin", {}, std::nullopt);
         ASSERT_TRUE(buf);
         String read;
         readStringUntilEOF(read, *buf);
-        EXPECT_EQ(read, "proj-bytes");   /// B188: served from local temp file (pending upload)
+        EXPECT_EQ(read, "proj-bytes");   /// Served from local temp file (pending upload)
     }
     {
         auto buf = tx->tryReadFileInFlight("a11/a11a11a1-1111-4111-8111-111111111111/tmp_mut_all_1_1_0/uuid.txt", {}, std::nullopt);
@@ -1681,7 +1726,7 @@ TEST(CASWiringGc, DroppedPartIsReclaimedByRounds)
     storage->runOneGcRoundForTest();
 
     EXPECT_FALSE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0"));
-    /// The relink offer (B7 part_manifest_v2): a reclaimed part is no longer a committed CA part here,
+    /// The relink offer (part_manifest_v2): a reclaimed part is no longer a committed CA part here,
     /// so getRelinkOffer offers NOTHING and the sender streams bytes — the documented fallback.
     EXPECT_FALSE(exchange->getRelinkOffer("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0").has_value());
 
@@ -1693,7 +1738,7 @@ TEST(CASWiringGc, DroppedPartIsReclaimedByRounds)
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_9_9_0/data.bin"));
 }
 
-/// B199 (real-path displacement reclamation, ported off the tree model to part manifests): re-writing
+/// Real-path displacement reclamation: re-writing
 /// the SAME part path with DISTINCT content publishes a NEW part ManifestId over the ref (a true-removal
 /// of the old owner manifest + an activation of the new one in the single ordered journal — no shared
 /// content-addressed identity between the two parts). GC must reclaim the displaced (manifestA) unique
@@ -1758,14 +1803,14 @@ TEST(CASWiringGc, DisplacedTreeBlobsReclaimedThroughRealPath)
         storage->runOneGcRoundForTest();
 
     const DB::Cas::FsckReport after = DB::Cas::runFsck(*storage->store(), /*detail=*/false);
-    EXPECT_EQ(after.dangling, 0u) << "displacement must never lose a reachable object (manifestB stays live)";
+    EXPECT_EQ(after.dangling(), 0u) << "displacement must never lose a reachable object (manifestB stays live)";
     EXPECT_GT(after.reachable, 0u) << "the live ref points at manifestB; manifestB's closure is reachable";
     /// The REAL path: `runOneGcRoundForTest` drives the production scheduler, so the displaced closure
     /// is not merely recognized as unreachable but actually reclaimed -- recognition alone would leave
     /// every displacement leaking one part's unique blobs forever.
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "manifestA's unique blobs (data-A / mark-A) must be RECLAIMED once the displacement folds, "
-        << "not just recognized as unreachable; unreachable=" << after.unreachable;
+        << "not just recognized as unreachable; unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced);
 }
 
 /// ==== The DataPartsExchange facade (manifest relink, part_manifest_v2) ====
@@ -1791,13 +1836,13 @@ bool adoptPartFromManifestAndPromote(DB::IContentAddressedExchange & exchange, c
     if (exchange.prepareAdoptFromManifest(part_path, manifest_bytes, prepared)
         == DB::CaRelinkPrepare::MechanismFallbackAllowed)
         return false;
-    EXPECT_NE(prepared, nullptr) << "a Prepared outcome must carry the handle that owes the terminal operation";
-    return prepared->promote() == DB::CaRelinkPromote::Committed;
+    return DB::Cas::tests::requireFound(prepared.get(), static_cast<DB::ICaPreparedRelink *>(nullptr),
+               "the handle a Prepared outcome carries")->promote() == DB::CaRelinkPromote::Committed;
 }
 
 }
 
-/// B7 sender side: getRelinkOffer returns the COMMITTED part's encoded PartManifest body — the
+/// Sender side: getRelinkOffer returns the COMMITTED part's encoded PartManifest body — the
 /// opaque payload the receiver decodes. The bytes must decode to the same entries the part was
 /// published with; an absent part offers nothing (the sender streams bytes — the documented fallback).
 /// Task 13 adds the second half of the offer: the confirm token, which must name the SAME manifest the
@@ -1843,7 +1888,7 @@ TEST(CASWiringExchange, GetRelinkOfferReturnsBodyAndTokenForCommittedPart)
     EXPECT_FALSE(exchange->getRelinkOffer("a11/a11a11a1-1111-4111-8111-111111111111/all_9_9_9").has_value());
 }
 
-/// B7 receiver side (the core): take a COMMITTED part's transferred manifest bytes and adopt them into
+/// Receiver side (the core): take a COMMITTED part's transferred manifest bytes and adopt them into
 /// a DIFFERENT table namespace WITHOUT moving any blob body (blobs are shared by hash in the pool).
 /// The receiver stages its OWN fresh local manifest, precommitAdd + promote it, and reports success.
 /// Asserts: success; the adopted ref is live + loadable; the receiver's ManifestId differs from the
@@ -1899,7 +1944,7 @@ TEST(CASWiringExchange, AdoptPartFromManifestPublishesFreshLocalManifest)
     EXPECT_EQ(tokenText(headIncarnationOf(storage->store(), proj_key)), tokenText(proj_tok_before));
 }
 
-/// B7 fail-closed: if a referenced blob is absent/condemned in the pool, adoptPartFromManifest must
+/// Fail-closed: if a referenced blob is absent/condemned in the pool, adoptPartFromManifest must
 /// promote-abort and return FALSE (NOT throw) so the caller byte-fetches — exactly where the old pin
 /// protocol fell back. Nothing is published (no dangling ref).
 TEST(CASWiringExchange, AdoptFailsClosedAndFallsBackOnCondemnedBlob)
@@ -1938,8 +1983,8 @@ TEST(CASWiringExchange, AdoptFailsClosedAndFallsBackOnCondemnedBlob)
     /// reachable-but-absent scan (the backstop — INV-NO-DANGLE-via-fsck).
     EXPECT_TRUE(storage->store()->resolveRef(storage->liveNamespace("a22a22a2-2222-4222-8222-222222222222"), "tmp-fetch_all_1_1_0").has_value());
     const DB::Cas::FsckReport rep = DB::Cas::runFsck(*storage->store(), /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u) << "§4 D4 backstop: the deleted pool blob must surface as an fsck dangling "
-                                   "finding (dangling=" << rep.dangling << ")";
+    EXPECT_GE(rep.dangling(), 1u) << "§4 D4 backstop: the deleted pool blob must surface as an fsck dangling "
+                                   "finding (dangling=" << rep.dangling() << ")";
 }
 
 /// All-tree task 7/9: relink self-containment. Task 6 routes uuid.txt/metadata_version.txt through
@@ -2084,8 +2129,8 @@ TEST(CASWiringExchange, PrepareAdoptOfAnUndecodableManifestAllowsTheByteFallback
     EXPECT_FALSE(storage->store()->resolveRef(receiver_ns, "tmp-fetch_all_1_1_0").has_value());
 }
 
-/// B66b: a relink whose TARGET is a DETACHED part dir -- what `FETCH PARTITION ... TO detached` now
-/// does instead of streaming bytes. Nothing about the detached case is special-cased on the receiver:
+/// A relink whose TARGET is a DETACHED part dir -- what `FETCH PARTITION ... TO detached` does instead of
+/// streaming bytes. Nothing about the detached case is special-cased on the receiver:
 /// `Fetcher::relinkPartToDisk` hands over the staging path under the `detached/` parent and the router
 /// folds it onto a `detached/`-prefixed ref in the table's OWN namespace, exactly as every other read
 /// and write of a detached part is routed.
@@ -2194,7 +2239,7 @@ TEST(CASWiringExchangeDeathTest, PrepareAdoptRefusesATargetThatIsNotAPartDirecto
 }
 #endif
 
-/// ==== Commit atomicity (B122): a publish failing mid-loop must not leave a PARTIAL commit ====
+/// ==== Commit atomicity: a publish failing mid-loop must not leave a PARTIAL commit ====
 
 
 namespace DB::ErrorCodes
@@ -2230,14 +2275,10 @@ public:
     }
 };
 
-/// True for a per-part manifest BODY object (<...>/cas/manifests/<namespace...>/<epoch-seq>/<NNNNNN>.zst)
-/// — the FIRST durable object `publishStaging` writes for a part (via `PartWriteTxn::stageManifest`). Since Task B
-/// (chaos-tolerance-report) that write rides the CAS request controller: a transient fault is retried
-/// (budgeted attempts + resolve-before-reissue), so an injected fault must be PERSISTENT to fail the
-/// publish — the controller exhausts its budget and `stageManifest` throws ABORTED out of `publishStaging`.
-/// Exactly one body per part (retries re-PUT the same per-part key), so counting FIRST attempts isolates
-/// part publishes one-for-one. Ref-log txns (`cas/ns/stream/.../_log/...`), tree blobs (`blobs/`), GC state
-/// (`gc/`) and verbatim files are excluded.
+/// True for a per-part manifest BODY object (<...>/cas/manifests/<namespace...>/<epoch-seq>/<NNNNNN>.zst).
+/// The fixture uses this predicate to recognize the per-part manifest bodies written through
+/// `PartWriteTxn::stageManifest`. A path matches if it contains `/cas/manifests/` and ends with the
+/// registered `PartManifest` suffix. Each matching `writeObject` call matches again on reissue.
 ///
 /// The suffix is taken from `storedSuffix(FormatId::PartManifest)` (the registered v3 stored suffix, now
 /// `.zst`) rather than hard-coded: codecs-v3 phase-3 made the part manifest an Always-compressed text
@@ -2275,10 +2316,9 @@ TEST(CASWiringWrite, PartialCommitRollsBackPublishedParts)
     auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
         faulty, "pool", "srv1", "", nullptr, settings);
     storage->startup();
-    /// The manifest-body PUT rides the CAS request controller, whose inter-attempt backoff would
-    /// otherwise serve the REAL capped-exponential sleeps (~56s at the default budget) while the
-    /// persistent injected fault exhausts the whole attempt budget. Neutralize only the sleeps — the
-    /// retry/exhaustion/rollback semantics under test are unchanged.
+    /// The manifest-body PUT rides the CAS request engine. `CORRUPTED_DATA` is a deterministic local
+    /// failure (`isDeterministicLocalFailure`), so the engine rethrows it on the failing attempt, before any
+    /// retry pause. The no-op sleep keeps the test fast if a retry ever happens.
     storage->store()->setCasRetrySleepForTest([](uint64_t) {});
 
     /// Two parts in ONE transaction, published sequentially at commit (the staging map orders all_1_1_0
@@ -2288,17 +2328,12 @@ TEST(CASWiringWrite, PartialCommitRollsBackPublishedParts)
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "content-A");
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_2_2_0/data.bin", "content-B");
 
-    /// Fail the SECOND part's manifest-body write (all_2_2_0's stageManifest) — by then all_1_1_0 has
-    /// fully published (its manifest body + blob + promoted ref). A pre-B122 commit() would leave
-    /// all_1_1_0 durably visible: a partial commit. PERSISTENT (`>= 2`, not one-shot): the manifest
-    /// body PUT rides the CAS request controller (Task B), which absorbs a transient fault by design —
-    /// only a fault that outlasts the whole attempt budget fails the publish (as ABORTED).
-    /// CORRUPTED_DATA (not LOGICAL_ERROR): `handle_error_code` (Exception.cpp) aborts the whole
-    /// process for LOGICAL_ERROR under debug/sanitizer builds, since that code means "an internal
-    /// invariant broke" there -- but this is a simulated BACKEND write failure, not an invariant
-    /// violation, so it must stay a catchable exception. CORRUPTED_DATA keeps the exact same
-    /// `isDeterministicLocalFailure` classification LOGICAL_ERROR had (CasRequestControl.cpp), so the
-    /// controller's retry/exhaustion behavior under test is unchanged.
+    /// The fixture stages two parts in publish order. The hook throws before opening the buffer on the second
+    /// and every later matching write, including reissues. If the second publish fails after the first succeeds,
+    /// `commit` compensates by dropping the first part's newly published ref if it still matches.
+    /// `Exception::handleErrorCode` aborts on `LOGICAL_ERROR` in debug and sanitizer builds. The injected
+    /// backend exception uses `CORRUPTED_DATA` so it remains catchable. The request engine classifies it as a
+    /// deterministic local failure and rethrows it before a retry pause.
     int manifest_writes = 0;
     faulty->on_write = [&](const std::string & path)
     {
@@ -2352,6 +2387,12 @@ TEST(CASWiringReadOnly, ObserveOnlyOpenReadsButRejectsWrites)
     ro->startup();   /// must NOT throw: read-only mounts cannot enter staged publication
 
     EXPECT_TRUE(ro->isReadOnly());
+    /// The manual GC seam refuses at the same gate as `SYSTEM CAS GC RUN`, before any round row.
+    std::atomic<size_t> ro_gc_rows{0};
+    ro->setGcRoundRowHookForTest([&](const DB::Cas::GcRoundLogRecord &) { ++ro_gc_rows; });
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, "GC round is rejected",
+        [&] { ro->runOneGcRoundForTest(); });
+    EXPECT_EQ(ro_gc_rows.load(), 0u);
     /// Reads work:
     EXPECT_TRUE(ro->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin"));
     EXPECT_EQ(ro->getFileSize("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin"), 8u);
@@ -2364,6 +2405,302 @@ TEST(CASWiringReadOnly, ObserveOnlyOpenReadsButRejectsWrites)
             std::unique_ptr<DB::ICaPreparedRelink> prepared;
             ro->prepareAdoptFromManifest("a11/a11a11a1-1111-4111-8111-111111111111/tmp-fetch", std::string{}, prepared);
         });
+}
+
+namespace
+{
+
+String freshPoolRoot(const String & name)
+{
+    const auto root = (std::filesystem::temp_directory_path() / (name + "_" + std::to_string(::getpid()))).string();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    return root;
+}
+
+void plantFile(const std::filesystem::path & path)
+{
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path) << "leftover";
+    ASSERT_TRUE(std::filesystem::exists(path));
+}
+
+std::shared_ptr<DB::ContentAddressedMetadataStorage> startLocalPool(const String & root, bool read_only, const String & scratch)
+{
+    auto settings = DB::Cas::tests::makeSettingsForTest("test", std::filesystem::temp_directory_path() / scratch);
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
+        std::make_shared<DB::LocalObjectStorage>(DB::LocalObjectStorageSettings("test", root, read_only)),
+        "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    return storage;
+}
+
+}
+
+/// A leftover under `_tmp/` does not make an empty pool directory look like a damaged pool.
+TEST(CASWiringPublicationTemp, ALeftoverInThePrefixDoesNotBlockTheFirstStart)
+{
+    const String root = freshPoolRoot("ca_publication_temp_bootstrap");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    const std::filesystem::path leftover = std::filesystem::path(root) / "pool/_tmp/aa00.publish-1.tmp";
+    plantFile(leftover);
+
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+    ASSERT_NO_THROW(storage = startLocalPool(root, /*read_only=*/false, "ca_scratch_bootstrap_scratch"));
+    EXPECT_TRUE(std::filesystem::exists(leftover)) << "the start removes nothing under `_tmp/`";
+    storage->shutdown();
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int PATH_ACCESS_DENIED;
+}
+
+namespace
+{
+
+/// The regular files under `dir`, without following a symbolic link.
+std::vector<std::filesystem::path> regularFilesUnder(const std::filesystem::path & dir)
+{
+    std::vector<std::filesystem::path> files;
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(dir))
+        if (entry.is_regular_file() && !entry.is_symlink())
+            files.push_back(entry.path());
+    return files;
+}
+
+/// Records the physical path of every object written.
+class WritePathRecordingLocalObjectStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+
+    std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
+        const DB::StoredObject & object,
+        DB::WriteMode mode,
+        std::optional<DB::ObjectAttributes> attributes,
+        size_t buf_size,
+        const DB::WriteSettings & write_settings) override
+    {
+        {
+            std::lock_guard lock(mutex);
+            written.push_back(object.remote_path);
+        }
+        return DB::LocalObjectStorage::writeObject(object, mode, attributes, buf_size, write_settings);
+    }
+
+    std::vector<String> writtenPaths() const
+    {
+        std::lock_guard lock(mutex);
+        return written;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::vector<String> written;
+};
+
+}
+
+/// A mount writes the temporary of a blob publication under its own pool's `_tmp/`, not under the backend's default.
+TEST(CASWiringPublicationTemp, APublicationWritesItsTemporaryUnderThePoolsOwnPrefix)
+{
+    const String root = freshPoolRoot("ca_publication_temp_wiring");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    auto object_storage = std::make_shared<WritePathRecordingLocalObjectStorage>(
+        DB::LocalObjectStorageSettings("test", root, /*read_only=*/false));
+    auto settings = DB::Cas::tests::makeSettingsForTest(
+        "test", std::filesystem::temp_directory_path() / "ca_publication_temp_wiring_scratch");
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(object_storage, "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    auto tx = storage->createTransaction();
+    writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "publication-temp-wiring");
+    tx->commit(DB::NoCommitOptions{});
+    storage->shutdown();
+
+    size_t temporaries = 0;
+    for (const String & path : object_storage->writtenPaths())
+    {
+        if (path.find(".publish-") == String::npos)
+            continue;
+        ++temporaries;
+        EXPECT_EQ(std::filesystem::path(path).lexically_normal().parent_path(), std::filesystem::path(root) / "pool" / "_tmp") << path;
+    }
+    EXPECT_GE(temporaries, 1u) << "positive control: the commit published a blob";
+}
+
+/// A process that dies during a local publication leaves its temporary file under `<pool>/_tmp/`. Nothing removes it: it
+/// survives a restart, and a later publication of the same blob writes a temporary of its own and succeeds.
+TEST(CASWiringPublicationTemp, ALeftoverSurvivesARestartAndTheSameBlobStillPublishes)
+{
+    const String reference_root = freshPoolRoot("ca_publication_temp_reference");
+    const String root = freshPoolRoot("ca_publication_temp_leftover");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(reference_root, ec);
+        std::filesystem::remove_all(root, ec);
+    });
+    const String file = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin";
+    const String content = "leftover-then-publish";
+    const auto publish = [&](const String & pool_root, const String & scratch)
+    {
+        auto storage = startLocalPool(pool_root, /*read_only=*/false, scratch);
+        auto tx = storage->createTransaction();
+        writeThroughTransaction(*tx, file, content);
+        tx->commit(DB::NoCommitOptions{});
+        storage->shutdown();
+    };
+
+    /// A pool that published the same content names the blob files the second pool must end up with.
+    publish(reference_root, "ca_publication_temp_reference_scratch");
+    const std::filesystem::path reference_pool = std::filesystem::path(reference_root) / "pool";
+    const std::vector<std::filesystem::path> reference_blobs = regularFilesUnder(reference_pool / "blobs");
+    ASSERT_FALSE(reference_blobs.empty()) << "positive control: the commit published a blob";
+
+    startLocalPool(root, /*read_only=*/false, "ca_publication_temp_leftover_scratch")->shutdown();
+    const std::filesystem::path pool = std::filesystem::path(root) / "pool";
+    std::vector<std::filesystem::path> leftovers;
+    for (const auto & blob : reference_blobs)
+    {
+        leftovers.push_back(pool / "_tmp" / (blob.filename().string() + ".publish-00000000-0000-4000-8000-000000000000.tmp"));
+        plantFile(leftovers.back());
+    }
+
+    publish(root, "ca_publication_temp_leftover_scratch");
+
+    for (const auto & blob : reference_blobs)
+        EXPECT_TRUE(std::filesystem::exists(pool / std::filesystem::relative(blob, reference_pool))) << blob;
+    std::vector<std::filesystem::path> in_temp_dir = regularFilesUnder(pool / "_tmp");
+    std::sort(in_temp_dir.begin(), in_temp_dir.end());
+    std::sort(leftovers.begin(), leftovers.end());
+    EXPECT_EQ(in_temp_dir, leftovers) << "the leftovers survive the restart and the publication removes only its own temporary";
+}
+
+/// No start removes anything under `_tmp`. A publication refuses a `_tmp` that is a symbolic link: its temporary would land wherever
+/// the link points, `blobs/` included, where a listing would show a half-written body.
+TEST(CASWiringPublicationTemp, APublicationRefusesASymlinkedTempDirectoryAndWritesNothingThroughIt)
+{
+    const String root = freshPoolRoot("ca_publication_temp_symlink");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    startLocalPool(root, /*read_only=*/false, "ca_publication_temp_symlink_scratch")->shutdown();
+    const std::filesystem::path pool = std::filesystem::path(root) / "pool";
+    const std::filesystem::path target = std::filesystem::path(root) / "elsewhere";
+    std::filesystem::create_directories(target);
+    std::filesystem::remove_all(pool / "_tmp");
+    std::filesystem::create_directory_symlink(target, pool / "_tmp");
+
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+    ASSERT_NO_THROW(storage = startLocalPool(root, /*read_only=*/false, "ca_publication_temp_symlink_scratch"));
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::PATH_ACCESS_DENIED, "symbolic link",
+        [&]
+        {
+            auto tx = storage->createTransaction();
+            writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "symlinked-temp-dir");
+            tx->commit(DB::NoCommitOptions{});
+        });
+    storage->shutdown();
+
+    EXPECT_TRUE(regularFilesUnder(target).empty()) << "a temporary was written through the link";
+    EXPECT_TRUE(std::filesystem::is_symlink(pool / "_tmp")) << "the link is left as it was";
+}
+
+/// Only `_tmp` itself is judged: a pool reached through a symbolic link to its root publishes into the real directory.
+TEST(CASWiringPublicationTemp, APoolReachedThroughASymlinkedAncestorStillPublishes)
+{
+    const String root = freshPoolRoot("ca_publication_temp_ancestor_link");
+    const std::filesystem::path link = root + "_link";
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove(link, ec);
+        std::filesystem::remove_all(root, ec);
+    });
+    std::filesystem::create_directory_symlink(root, link);
+
+    auto storage = startLocalPool(link.string(), /*read_only=*/false, "ca_publication_temp_ancestor_link_scratch");
+    auto tx = storage->createTransaction();
+    writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "through-an-ancestor-link");
+    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+    storage->shutdown();
+
+    EXPECT_FALSE(regularFilesUnder(std::filesystem::path(root) / "pool" / "blobs").empty()) << "the blob is under the real directory";
+}
+
+/// A regular file named `_tmp` passes every start; a publication then fails to create the directory and leaves the file.
+TEST(CASWiringPublicationTemp, ARegularFileNamedTmpFailsThePublicationAndStaysAsItWas)
+{
+    const String root = freshPoolRoot("ca_publication_temp_file");
+    SCOPE_EXIT({
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    });
+    startLocalPool(root, /*read_only=*/false, "ca_publication_temp_file_scratch")->shutdown();
+    const std::filesystem::path temp_file = std::filesystem::path(root) / "pool" / "_tmp";
+    std::filesystem::remove_all(temp_file);
+    plantFile(temp_file);
+
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+    ASSERT_NO_THROW(storage = startLocalPool(root, /*read_only=*/false, "ca_publication_temp_file_scratch"));
+    String error;
+    try
+    {
+        auto tx = storage->createTransaction();
+        writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "file-named-tmp");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    catch (...)
+    {
+        error = DB::getCurrentExceptionMessage(/*with_stacktrace=*/false);
+    }
+    storage->shutdown();
+    EXPECT_NE(error.find(temp_file.string()), String::npos) << "the error names the path it could not create: " << error;
+
+    ASSERT_TRUE(std::filesystem::is_regular_file(temp_file));
+    std::ifstream in(temp_file);
+    EXPECT_EQ(String(std::istreambuf_iterator<char>(in), {}), "leftover");
+}
+
+TEST(CASWiringGc, ManualRoundRefusesWhenDisabled)
+{
+    std::atomic<size_t> rows{0};
+    auto settings = DB::Cas::tests::makeSettingsForTest(
+        "test", std::filesystem::temp_directory_path() / "ca_wiring_gc_disabled_scratch");
+    settings[DB::ContentAddressedSetting::gc_enabled] = false;
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
+        DB::Cas::tests::makeLocalObjectStorageForTest(), "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    storage->setGcRoundRowHookForTest([&](const DB::Cas::GcRoundLogRecord &) { ++rows; });
+
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::BAD_ARGUMENTS, "not enabled",
+        [&] { storage->runOneGcRoundForTest(); });
+    EXPECT_EQ(rows.load(), 0u);
+}
+
+TEST(CASWiringGc, ManualRoundRunsWhenEnabled)
+{
+    std::atomic<size_t> led_manual_finishes{0};
+    auto storage = openWiringStorage();
+    storage->setGcRoundRowHookForTest([&](const DB::Cas::GcRoundLogRecord & row)
+    {
+        using Rec = DB::Cas::GcRoundLogRecord;
+        if (row.event_type == Rec::EventType::RoundFinish && row.trigger == Rec::Trigger::Manual
+            && (row.status == Rec::Status::Ok || row.status == Rec::Status::TooFewChanges))
+            ++led_manual_finishes;
+    });
+
+    storage->runOneGcRoundForTest();
+    /// A `RoundStart` row is emitted before the lease is tried, so only a `RoundFinish` row that is neither
+    /// `NotLeader` nor a failure shows the round ran.
+    EXPECT_EQ(led_manual_finishes.load(), 1u);
 }
 
 TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)
@@ -2383,7 +2720,7 @@ TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)
     EXPECT_EQ(storage->getLastModified("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0").epochTime(), 0);
 }
 
-/// ==== B188 precommit-first order invariant (Task 6) ====
+/// ==== precommit-first order invariant ====
 ///
 /// A RecordingLocalObjectStorage records the four IObjectStorage methods the CA emulated-mode backend
 /// uses on the commit path — writeObject (PUT), exists + getObjectMetadata (the HEAD), and readObject
@@ -2397,7 +2734,7 @@ TEST(CASWiringRead, UnsetPublishedAtMsReturnsEpoch)
 /// happened before ALL ops (read OR write) on keys containing "/blobs/" or "/trees/". The precommit
 /// owner record is what pins the in-flight build-root closure so GC cannot reclaim the not-yet-uploaded
 /// content objects; therefore every pool op touching a content blob or the manifest tree must be AFTER
-/// the precommit owner record is durably written. The READ gating is the heart of the B188 fix: the
+/// the precommit owner record is durably written. The READ gating is the heart of the invariant: the
 /// original bug was an EAGER HEAD on a content blob during staging, before any precommit protection
 /// existed — a write-only assertion would not catch its reintroduction.
 
@@ -2438,6 +2775,23 @@ public:
         return logical;
     }
 
+    /// An emulated publication writes `<pool>/_tmp/<hex>.publish-<uuid>.tmp` and renames it to its blob key, which the
+    /// recorder cannot observe. Record the blob key: it is what the order checks compare with later reads. The tests
+    /// using this recorder open the pool `pool` with the default hash algorithm.
+    static std::string publishedBlobKey(const std::string & logical)
+    {
+        static const DB::Cas::Layout layout("pool");
+        const String temp_prefix = layout.publicationTempPrefix();
+        const size_t suffix = logical.find(".publish-");
+        if (!logical.starts_with(temp_prefix) || suffix == std::string::npos)
+            return logical;
+        const String hex = logical.substr(temp_prefix.size(), suffix - temp_prefix.size());
+        const String key = layout.blobsPrefix() + String(DB::Cas::blobHashAlgoName(DB::Cas::BlobHashAlgo::CityHash128)) + "/"
+            + hex.substr(0, 2) + "/" + hex;
+        EXPECT_TRUE(layout.parseBlobKey(key).has_value()) << key;
+        return key;
+    }
+
     std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
         const DB::StoredObject & object,
         DB::WriteMode mode,
@@ -2445,7 +2799,7 @@ public:
         size_t buf_size,
         const DB::WriteSettings & write_settings) override
     {
-        ops.push_back({"writeObject", toLogical(object.remote_path)});
+        ops.push_back({"writeObject", publishedBlobKey(toLogical(object.remote_path))});
         return DB::LocalObjectStorage::writeObject(object, mode, attributes, buf_size, write_settings);
     }
 
@@ -2516,7 +2870,7 @@ int firstPrecommitWriteIdx(const std::vector<RecordingLocalObjectStorage::Record
 
 }
 
-/// B188: every pool op (read OR write) on /blobs/ or /trees/ must come AFTER the first write that
+/// Every pool op (read OR write) on /blobs/ or /trees/ must come AFTER the first write that
 /// appends the create-precommit owner event (the first root-shard CAS) — including HEAD
 /// (exists/getObjectMetadata) and GET (readObject), since the
 /// exact bug was an eager HEAD on a content blob during staging. The transaction writes a fresh
@@ -2547,11 +2901,11 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     auto tx = storage->createTransaction();
     writeThroughTransaction(*tx, "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", "fresh-content");
     /// Adopt by hardlinking a PENDING blob (the file just written above) into a SECOND fresh part
-    /// (all_2_2_0). This is the B188-relevant adopt: the cross-part pending-source branch copies the
+    /// (all_2_2_0). This is the precommit-first-relevant adopt: the cross-part pending-source branch copies the
     /// PendingBlob into the dst build (NO eager pool op — the blob is not durable yet, so a HEAD/GET on
     /// it before precommit would be the exact bug). We deliberately do NOT adopt from the committed
     /// source part here: adoptFromTree(committed source) legitimately READS that source's
-    /// already-durable, ref-pinned tree during staging — a foreign-tree read that is NOT a B188
+    /// already-durable, ref-pinned tree during staging — a foreign-tree read that is NOT a precommit-first
     /// violation (the invariant is about THIS build's own not-yet-uploaded content, never a committed
     /// object owned by a live part). Gating it would be a false positive; see the committed-source
     /// adopt coverage in CASWiringOps.HardLinkCarriesForwardWithoutReupload.
@@ -2561,8 +2915,8 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     const auto & log = recording->ops;
 
     /// The content objects THIS transaction publishes are exactly the BLOB keys it WRITES under
-    /// /blobs/ (the fresh/pending content blobs). The B188 invariant is that the build must not touch
-    /// ITS OWN not-yet-protected content before precommit. NOTE (rev. 15 manifest model): the staged
+    /// /blobs/ (the fresh/pending content blobs). The precommit-first invariant is that the build must not touch
+    /// ITS OWN not-yet-protected content before precommit. NOTE (manifest model): the staged
     /// part-manifest body (`/_manifests/...`) is the precommit's EVIDENCE and is therefore written
     /// BEFORE precommitAdd by design (stageManifest → precommitAdd → putBlob → promote) — it is NOT a
     /// gated content object. Only the content BLOBS must wait for the precommit. Reads of foreign
@@ -2581,7 +2935,7 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     /// Every op (read OR write) on one of THIS build's own content blobs must have an index AFTER
     /// first_precommit_idx. This gates HEAD (exists/getObjectMetadata) and GET (readObject), not just
     /// PUT (writeObject) — an eager HEAD/GET on the build's own pending blob before precommit is the
-    /// exact B188 regression this guards against.
+    /// exact precommit-first regression this guards against.
     for (int i = 0; i < static_cast<int>(log.size()); ++i)
     {
         if (!own_content_keys.contains(log[i].key))
@@ -2613,7 +2967,7 @@ TEST(CASWiringPrecommitOrder, NoContentPoolOpBeforePrecommit)
     EXPECT_FALSE(own_content_keys.empty()) << "No own content keys collected — gate would be vacuous";
 }
 
-/// B188 committed-source adopt (the LITERAL bug path): when createHardLink carries forward a blob
+/// Committed-source adopt: when createHardLink carries forward a blob
 /// from a COMMITTED source part (the source is NOT staged in this transaction), it takes the
 /// adoptFromTree -> adoptEvidence branch — a TOKENLESS W-EVIDENCE dep with NO eager HEAD on the
 /// adopted blob. The regression this guards is reverting adoptEvidence to a reuseBlob(false) (or any
@@ -2705,7 +3059,7 @@ TEST(CASWiringPrecommitOrder, CommittedSourceAdoptNoHeadBeforePrecommit)
               storage->getStorageObjects("a11/a11a11a1-1111-4111-8111-111111111111/all_5_5_0/data.bin")[0].remote_path);
 }
 
-/// B188 pending-blob hardlink (Task 6 Test 2): within a SINGLE transaction, write a content file
+/// Pending-blob hardlink: within a SINGLE transaction, write a content file
 /// into part X (pending blob, not yet uploaded), then createHardLink that SAME file into part Y
 /// (the cross-part pending-source branch: `&dst_st != src_st`, copies the PendingBlob record so
 /// publishStaging uploads it for the dst part too). After commit both parts must read back the
@@ -2726,7 +3080,7 @@ TEST(CASWiringPending, HardlinkOfPendingBlobCommitsAndReadsBack)
     ///   - Neither build has a dependency proof until its post-precommit upload succeeds
     tx->createHardLink("a11/a11a11a1-1111-4111-8111-111111111111/all_10_10_0/data.bin", "a11/a11a11a1-1111-4111-8111-111111111111/all_11_11_0/data.bin");
 
-    /// Nothing visible yet (B188: no uploads before precommit).
+    /// Nothing visible yet (no uploads before precommit).
     EXPECT_FALSE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_10_10_0/data.bin"));
     EXPECT_FALSE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_11_11_0/data.bin"));
 
@@ -2748,9 +3102,9 @@ TEST(CASWiringPending, HardlinkOfPendingBlobCommitsAndReadsBack)
         << "Hardlinked pending blob must map to the SAME pool object in both parts";
 }
 
-/// ==== B190 Task 4: precommit-first for republishRef and committed-source createHardLink ====
+/// ==== precommit-first for republishRef and committed-source createHardLink ====
 ///
-/// B190-A: republishRef (called by moveDirectory for a COMMITTED part rename — RENAME TABLE, DETACH,
+/// republishRef (called by moveDirectory for a COMMITTED part rename — RENAME TABLE, DETACH,
 /// ATTACH, delete_tmp_ rename) must carry the source part's BLOBS forward by TOKENLESS W-EVIDENCE
 /// (adoptEvidence), NOT by HEAD/GET/PUT on the source blob before precommit. In the rev. 15 manifest
 /// model republishRef legitimately READS the FOREIGN source MANIFEST body (to copy its entries into a
@@ -2826,7 +3180,7 @@ TEST(CASWiringPrecommitOrder, RepublishRefNoTreeHeadBeforePrecommit)
     EXPECT_TRUE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/delete_tmp_all_1_1_0/data.bin"));
 }
 
-/// B190-B: the adoptStagedBlob helper unifies the 6 inline pending/uploaded adopt blocks from
+/// The adoptStagedBlob helper unifies the inline pending/uploaded adopt blocks from
 /// createHardLink / moveFile / moveDirectory. The observable invariant: after refactoring, ALL
 /// six sites still produce the same result as before — pending blobs are copied (hardlink) or
 /// moved (moveFile/moveDirectory), and uploaded blobs are adopted with `TrustedManifest`. This test
@@ -2874,7 +3228,7 @@ TEST(CASWiringPrecommitOrder, AdoptStagedBlobHelperUnifiesSixSites)
         if (r.op == "writeObject" && r.key.find("/blobs/") != std::string::npos)
             own_content_keys.insert(r.key);
 
-    /// No own-content pool op before precommit (B188 invariant extends to all adopt sites).
+    /// No own-content pool op before precommit (the precommit-first invariant extends to all adopt sites).
     for (int i = 0; i < static_cast<int>(log.size()); ++i)
     {
         if (!own_content_keys.contains(log[i].key))
@@ -2899,12 +3253,12 @@ TEST(CASWiringPrecommitOrder, AdoptStagedBlobHelperUnifiesSixSites)
     EXPECT_EQ(storage->getFileSize("a11/a11a11a1-1111-4111-8111-111111111111/all_C_C_0/extra.bin"), 13u);   /// "blob-for-move" (13 bytes)
 }
 
-/// ==== B189: orphaned pending blob must NOT be uploaded after unlinkFile / replaceFile ====
+/// ==== Orphaned pending blob must NOT be uploaded after unlinkFile / replaceFile ====
 ///
 /// When a file is written (pending blob X) and then unlinked (or replaced) within the same
-/// transaction, X's tree entry is removed — so X is NOT referenced by the staged tree. Before the
-/// B189 fix, publishStaging iterated pending_blobs unconditionally and uploaded X anyway (a wasted
-/// PUT of an unreferenced blob). After the fix, publishStaging builds the set of blob hashes
+/// transaction, X's tree entry is removed — so X is NOT referenced by the staged tree. Without the
+/// orphan filter, publishStaging would iterate pending_blobs unconditionally and upload X anyway (a wasted
+/// PUT of an unreferenced blob). With the filter, publishStaging builds the set of blob hashes
 /// referenced by the staged tree entries and uploads ONLY those — orphaned blobs are skipped.
 ///
 /// The test uses RecordingLocalObjectStorage to capture every writeObject call. After commit it
@@ -2950,7 +3304,7 @@ TEST(CASWiringOps, OrphanedPendingBlobNotUploadedAfterUnlink)
             blob_writes.push_back(r.key);
 
     /// Exactly ONE blob must have been uploaded (the kept one). The orphaned blob's pool key must
-    /// NOT appear in any writeObject — B189: orphan is filtered out of the publish upload.
+    /// NOT appear in any writeObject — the orphan is filtered out of the publish upload.
     EXPECT_EQ(blob_writes.size(), 1u)
         << "Expected exactly 1 blob upload (the kept blob); got " << blob_writes.size()
         << ". If 2, the orphaned pending blob was uploaded — B189 regression.";
@@ -2961,7 +3315,7 @@ TEST(CASWiringOps, OrphanedPendingBlobNotUploadedAfterUnlink)
     EXPECT_FALSE(storage->existsFile("a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/orphan.bin"));
 }
 
-/// B189 companion: the same orphan-filter applies when the tree entry is removed by replaceFile
+/// The same orphan-filter applies when the tree entry is removed by replaceFile
 /// (the destination entry erased before the move). Write blob X to dst, then replaceFile src->dst
 /// (erases X's entry, moves src's entry to dst). The orphaned X must not be uploaded.
 TEST(CASWiringOps, OrphanedPendingBlobNotUploadedAfterReplace)
@@ -3215,14 +3569,19 @@ TEST(CASWiringOps, CommittedPlainRenameIsOneOwnerMove)
     storage->store()->setEventSink(nullptr);
 
     EXPECT_EQ(storage->getStorageObjects(table + "all_1_1_0/data.bin")[0].remote_path, blob_before);
-    const auto moves = std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::RefMove; });
-    const auto publishes = std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::BuildPublish; });
+    const auto moves = std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefMove); });
+    const auto publishes = std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefPublish); });
     EXPECT_EQ(moves, 1);
     EXPECT_EQ(publishes, 0);
-    const auto mv = std::find_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::RefMove; });
+    const auto mv = std::find_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefMove); });
     ASSERT_NE(mv, events.end());
-    EXPECT_EQ(mv->ref_name, "tmp_insert_all_1_1_0");
-    EXPECT_EQ(mv->detail.at("dst_ref"), "all_1_1_0");
+    EXPECT_EQ(mv->ref_name, "all_1_1_0");
+    EXPECT_EQ(mv->old_ref_name, "tmp_insert_all_1_1_0");
+    EXPECT_EQ(mv->status, DB::Cas::CasEventStatus::Ok);
+    EXPECT_EQ(mv->reason, DB::Cas::CasReasonCode::None);
+    EXPECT_FALSE(mv->namespace_.empty());
+    EXPECT_FALSE(mv->manifest_id.empty());
+    EXPECT_TRUE(DB::Cas::parseRefTxnId(mv->ref_log_id).has_value()) << mv->ref_log_id;
 }
 
 TEST(CASWiringOps, CrossNamespacePartDirectoryMoveRepublishes)
@@ -3239,7 +3598,7 @@ TEST(CASWiringOps, CrossNamespacePartDirectoryMoveRepublishes)
     tx2->moveDirectory(table_a + "all_1_1_0", table_b + "all_1_1_0");
     tx2->commit(DB::NoCommitOptions{});
     storage->store()->setEventSink(nullptr);
-    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::RefMove; }), 0);
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefMove); }), 0);
     EXPECT_TRUE(storage->existsDirectory(table_b + "all_1_1_0"));
     EXPECT_FALSE(storage->existsDirectory(table_a + "all_1_1_0"));
 }
@@ -3257,8 +3616,8 @@ TEST(CASWiringOps, DetachRenameIsOneOwnerMove)
     tx2->moveDirectory(table + "all_1_1_0", table + "detached/all_1_1_0");
     tx2->commit(DB::NoCommitOptions{});
     storage->store()->setEventSink(nullptr);
-    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::RefMove; }), 1);
-    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::BuildPublish; }), 0);
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefMove); }), 1);
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefPublish); }), 0);
     EXPECT_TRUE(storage->existsDirectory(table + "detached/all_1_1_0"));
 }
 
@@ -3275,8 +3634,8 @@ TEST(CASWiringOps, MovingToLiveRenameIsOneOwnerMove)
     tx2->moveDirectory(table + "moving/all_1_1_0", table + "all_1_1_0");
     tx2->commit(DB::NoCommitOptions{});
     storage->store()->setEventSink(nullptr);
-    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::RefMove; }), 1);
-    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::BuildPublish; }), 0);
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefMove); }), 1);
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefPublish); }), 0);
     EXPECT_TRUE(storage->existsDirectory(table + "all_1_1_0"));
     EXPECT_FALSE(storage->existsDirectory(table + "moving/all_1_1_0"));
 }
@@ -3303,7 +3662,7 @@ TEST(CASWiringOps, RedriveOverEqualCommittedDestinationCompletesTheMove)
     storage->store()->setEventSink(nullptr);
     EXPECT_FALSE(storage->existsDirectory(table + "tmp_X"));
     EXPECT_TRUE(storage->existsDirectory(table + "X"));
-    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return e.type == DB::Cas::CasEventType::RefMove; }), 0);
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto & e) { return (e.event_type == DB::Cas::CasLogEventType::RefMove); }), 0);
 }
 
 /// A pool mounted from a 1-hour `cas_mount_lease_ttl_ms` declares the clamped 10 minutes in its slot.
@@ -3324,4 +3683,54 @@ TEST(CASWiringMount, OverlongConfiguredLeaseIsDeclaredClamped)
     ASSERT_EQ(mounts.size(), 1u);
     EXPECT_GT(mounts[0].lease.started_at_ms, 0u);
     EXPECT_EQ(mounts[0].lease.expires_at_ms - mounts[0].lease.started_at_ms, 600'000u);
+}
+
+/// A real disk composes the file-view stage with the plan's factory.
+class CASWiringDisk : public ::testing::Test
+{
+public:
+    static void SetUpTestSuite()
+    {
+        DB::ServerUUID::setRandomForUnitTests();
+        DB::clearDiskRegistry();
+        DB::registerDisks(/*global_skip_access_check=*/true);
+    }
+
+    static void TearDownTestSuite() { DB::clearDiskRegistry(); }
+};
+
+TEST_F(CASWiringDisk, DiskObjectStorageUsesTheViewFactory)
+{
+    const auto root = std::filesystem::temp_directory_path() / ("ca_wiring_disk_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+
+    std::ostringstream xml;
+    xml << "<clickhouse><disk><type>object_storage</type><object_storage_type>local</object_storage_type>"
+        << "<metadata_type>cas</metadata_type><path>" << (root / "pool").string() << "/</path>"
+        << "<cas_server_root_id>srv1</cas_server_root_id><cas_scratch_path>" << (root / "scratch").string() << "/</cas_scratch_path>"
+        << "<cas_gc_enabled>0</cas_gc_enabled></disk></clickhouse>";
+    std::istringstream in(xml.str());
+    Poco::AutoPtr<Poco::Util::XMLConfiguration> config(new Poco::Util::XMLConfiguration(in));
+
+    auto disk = DB::DiskFactory::instance().create(
+        "ca_wiring_disk", *config, "disk", getContext().context, {}, /*attach=*/true, /*custom_disk=*/true);
+    auto * object_disk = dynamic_cast<DB::DiskObjectStorage *>(disk.get());
+    ASSERT_NE(object_disk, nullptr);
+    auto storage = std::dynamic_pointer_cast<DB::ContentAddressedMetadataStorage>(object_disk->getMetadataStorage());
+    ASSERT_NE(storage, nullptr);
+    publishWiredPart(*storage, storage->liveNamespace("a11a11a1-1111-4111-8111-111111111111"), "all_1_1_0");
+
+    DB::ReadPipeline pipeline;
+    object_disk->prepareRead(
+        "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", DB::ReadSettings{}, std::nullopt, pipeline);
+    auto buf = pipeline.build();
+    EXPECT_NE(dynamic_cast<DB::Cas::CasBlobViewReadBuffer *>(buf.get()), nullptr);
+    String bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, "payload-A");
+
+    buf.reset();
+    disk->shutdown();
+    std::filesystem::remove_all(root);
 }

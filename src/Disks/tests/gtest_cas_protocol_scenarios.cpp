@@ -560,8 +560,8 @@ TEST(CASProtocol, NewNamespacePublishGatedByShardFenceFloor)
     /// absent scan (INV-NO-DANGLE-via-fsck).
     EXPECT_TRUE(s->resolveRef(RootNamespace{"srv2/new"}, "part_x").has_value());
     const FsckReport rep = runFsck(*s, /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u) << "§4 D4 backstop: part_x committed over the GC-deleted blob; fsck must "
-                                   "report it dangling (dangling=" << rep.dangling << ")";
+    EXPECT_GE(rep.dangling(), 1u) << "§4 D4 backstop: part_x committed over the GC-deleted blob; fsck must "
+                                   "report it dangling (dangling=" << rep.dangling() << ")";
 }
 
 TEST(CASProtocol, FreshEvidenceDepWithViewHitIsResolvedByGate)
@@ -607,7 +607,7 @@ TEST(CASProtocol, FreshEvidenceDepWithViewHitIsResolvedByGate)
 
 TEST(CASProtocol, AdoptedLeafCarriesRealBlobSize)
 {
-    /// B92 round-trip (re-expressed on the manifest model): an adopted leaf must carry its real
+    /// Size round-trip: an adopted leaf must carry its real
     /// blob_size, NOT 0. PartWriteTxn A publishes a blob; build B adopts that leaf into a second ref. The
     /// adopted manifest's entry must report the same non-zero blob_size as the original.
     auto b = std::make_shared<InMemoryBackend>();
@@ -632,7 +632,7 @@ TEST(CASProtocol, AdoptedLeafCarriesRealBlobSize)
     build_b->precommitAdd(ns, "ref_b", id_b);
     build_b->promote(ns, "ref_b", build_b->buildId(), id_b);
 
-    /// Resolve ref B: the adopted leaf's blob_size must match ref A (round-trip invariant for B92).
+    /// Resolve ref B: the adopted leaf's blob_size must match ref A (size round-trip invariant).
     const PartManifest manifest_b = s->readManifest(s->resolveRef(ns, "ref_b")->manifest_id);
     const auto * entry_b = findEntry(manifest_b.entries, "data.bin");
     ASSERT_TRUE(entry_b != nullptr);

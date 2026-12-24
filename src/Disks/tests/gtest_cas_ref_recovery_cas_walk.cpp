@@ -17,6 +17,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Disks/tests/cas_test_watchdog.h>
 #include <Common/Exception.h>
 #include <Common/ThreadStatus.h>
 #include <Common/tests/gtest_global_context.h>
@@ -27,9 +28,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -71,13 +74,7 @@ extern const int READONLY;
 
 namespace ProfileEvents
 {
-extern const Event CASRefRecoveryRestarts;
 extern const Event CASRefRecoveryEpochSealed;
-extern const Event CASRefRecoveryEpochSealAdopted;
-extern const Event CASRefRecoveryStragglerAdopted;
-extern const Event CASRefRecoveryCancelled;
-extern const Event CASRefCheckpointPublished;
-extern const Event CASRefCheckpointStamped;
 extern const Event CASRefAppendTombstoneWritten;
 extern const Event CASRefRecoveryRetries;
 }
@@ -1086,9 +1083,7 @@ TEST(CASRefRecoveryCasWalk, ConcurrentRecoverersSealIsAdoptedNotContested)
     auto store = openWalkPool(backend);
     ASSERT_TRUE(store);
 
-    const uint64_t adopted_before = counterOf(ProfileEvents::CASRefRecoveryEpochSealAdopted);
     ASSERT_EQ(store->listRefs(ns).size(), 1u);
-    EXPECT_GT(counterOf(ProfileEvents::CASRefRecoveryEpochSealAdopted), adopted_before);
     EXPECT_EQ(store->lastEpochSealForTest(ns), std::optional<RefTxnId>(RefTxnId{1, 2}))
         << "an adopted seal is this namespace's chain link exactly as a minted one is";
 }
@@ -1115,11 +1110,9 @@ TEST(CASRefRecoveryCasWalk, StragglerAtTPlusOneIsAdoptedAndResealedAtTheNewTPlus
     auto store = openWalkPool(backend);
     ASSERT_TRUE(store);
 
-    const uint64_t straggler_before = counterOf(ProfileEvents::CASRefRecoveryStragglerAdopted);
     const auto refs = store->listRefs(ns);
     EXPECT_EQ(refs.size(), 2u) << "the straggler's transaction is durable and must be applied, not skipped";
     EXPECT_TRUE(refs.contains("late"));
-    EXPECT_GT(counterOf(ProfileEvents::CASRefRecoveryStragglerAdopted), straggler_before);
 
     const auto seal = readLogTxn(*backend, layout, ns, RefTxnId{1, 3});
     ASSERT_TRUE(seal.has_value()) << "the epoch must be re-sealed at the NEW T+1 = {1,3}, never at a blindly minted T+2";
@@ -1546,10 +1539,21 @@ TEST(CASRefRecoveryCasWalk, RemountBarrierBlocksUntilAPausedRecoveryAcknowledges
         cv.wait(lock, [&] { return release_recovery; });
     };
 
-    const uint64_t ckpt_before = counterOf(ProfileEvents::CASRefCheckpointPublished);
-    const uint64_t cancelled_before = counterOf(ProfileEvents::CASRefRecoveryCancelled);
+    const String ckpt_key = layout.refCkptKey(catalogLife(backend, layout, ns));
+    const uint64_t ckpt_writes_before = backend->writeCount(ckpt_key);
 
-    std::thread recovery([&] { try { store->listRefs(ns); } catch (...) {} }); // NOLINT(bugprone-empty-catch): the outcome is asserted below via the ProfileEvents counters, not this thread's exception
+    std::exception_ptr recovery_error;
+    std::thread recovery([&]
+    {
+        try
+        {
+            store->listRefs(ns);
+        }
+        catch (...)
+        {
+            recovery_error = std::current_exception();
+        }
+    });
 
     {
         std::unique_lock lock(m);
@@ -1583,9 +1587,22 @@ TEST(CASRefRecoveryCasWalk, RemountBarrierBlocksUntilAPausedRecoveryAcknowledges
     recovery.join();
     EXPECT_TRUE(barrier_returned.load());
 
-    EXPECT_GT(counterOf(ProfileEvents::CASRefRecoveryCancelled), cancelled_before)
+    ASSERT_TRUE(recovery_error)
         << "the released recovery must observe the cancellation rather than run to completion";
-    EXPECT_EQ(counterOf(ProfileEvents::CASRefCheckpointPublished), ckpt_before)
+    try
+    {
+        std::rethrow_exception(recovery_error);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_NE(e.message().find("cancelled by a self-remount"), String::npos)
+            << "the recovery must end by the cancellation, not by another error: " << e.message();
+    }
+    catch (...)
+    {
+        ADD_FAILURE() << "the recovery must end with the cancellation exception";
+    }
+    EXPECT_EQ(backend->writeCount(ckpt_key), ckpt_writes_before)
         << "a cancelled recovery performs ZERO _ckpt CASes";
     EXPECT_FALSE(store->refTableRecoveredForTest(ns)) << "and ZERO installs";
 }
@@ -1948,14 +1965,33 @@ TEST(CASRefRecoveryCasWalk, UndecodableOccupantAtTheSealSlotFailsClosedAndLeaves
 /// already the most expensive one in the system.
 TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
 {
-    auto backend = std::make_shared<GetSeamBackend>();
     const Layout layout("p");
     const RootNamespace ns{"srv1/serialized"};
+    const auto seed = [&](const std::shared_ptr<GetSeamBackend> & target)
+    {
+        burnEpochsUpTo(target, layout, /*target_live_epoch=*/2);
+        seedCkpt(*target, layout, ns, lifeEpochCkpt(1, RefTxnId{1, 1}));
+        seedTxn(*target, layout, ns, RefTxnId{1, 1}, "a", /*birth=*/true);
+    };
 
-    burnEpochsUpTo(backend, layout, /*target_live_epoch=*/2);
-    seedCkpt(*backend, layout, ns, lifeEpochCkpt(1, RefTxnId{1, 1}));
-    seedTxn(*backend, layout, ns, RefTxnId{1, 1}, "a", /*birth=*/true);
+    /// One caller alone reads the first log key this many times.
+    uint64_t baseline = 0;
+    String first_log_key;
+    {
+        auto control_backend = std::make_shared<GetSeamBackend>();
+        seed(control_backend);
+        auto control_store = openWalkPool(control_backend);
+        ASSERT_TRUE(control_store);
+        control_backend->watched_substr = "_log/";
+        control_backend->on_key = [&](const String & key) { first_log_key = key; };
+        control_store->listRefs(ns);
+        ASSERT_FALSE(first_log_key.empty()) << "positive control: the walk read a log key";
+        baseline = control_backend->getCount(first_log_key);
+    }
+    ASSERT_GT(baseline, 0u);
 
+    auto backend = std::make_shared<GetSeamBackend>();
+    seed(backend);
     auto store = openWalkPool(backend);
     ASSERT_TRUE(store);
 
@@ -1965,15 +2001,15 @@ TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
     bool release = false;
 
     backend->watched_substr = "_log/";
-    backend->on_key = [&](const String &)
+    backend->on_key = [&](const String & key)
     {
         std::unique_lock lock(m);
+        EXPECT_EQ(key, first_log_key);
         parked = true;
         cv.notify_all();
         cv.wait(lock, [&] { return release; });
     };
 
-    const uint64_t adopted_before = counterOf(ProfileEvents::CASRefRecoveryEpochSealAdopted);
     std::thread first([&] { store->listRefs(ns); });
     {
         std::unique_lock lock(m);
@@ -1984,8 +2020,11 @@ TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
     /// walk holds no lock while parked, so nothing but the serialization flag can be keeping it out.
     std::atomic<bool> second_done{false};
     std::thread second([&] { store->listRefs(ns); second_done.store(true); });
-    for (int i = 0; i < 50 && !second_done.load(); ++i)
+    /// Positive evidence, not an absence of progress: the second caller is counted as parked on the in-flight walk.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (store->refRecoveryWaitersForTest(ns) < 1 && !second_done.load() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
+    EXPECT_GE(store->refRecoveryWaitersForTest(ns), 1u) << "a second caller must wait out the in-flight walk, not race it";
     EXPECT_FALSE(second_done.load()) << "a second caller must wait out the in-flight walk, not race it";
 
     {
@@ -1996,11 +2035,8 @@ TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
     first.join();
     second.join();
 
+    EXPECT_EQ(backend->getCount(first_log_key), baseline) << "a second caller re-read the chain";
     EXPECT_TRUE(store->refTableRecoveredForTest(ns));
-    /// Exactly ONE walk minted the seal, and no second walk ever met it as an occupant. Adopting is the
-    /// CORRECT outcome for a concurrent recoverer -- it is just work this serialization exists to avoid
-    /// paying inside one process, so observing zero adoptions is what proves the second caller waited.
-    EXPECT_EQ(counterOf(ProfileEvents::CASRefRecoveryEpochSealAdopted), adopted_before);
     const auto seal = readLogTxn(*backend, layout, ns, RefTxnId{1, 2});
     ASSERT_TRUE(seal.has_value());
     EXPECT_TRUE(refLogTxnIsEpochSeal(*seal));
@@ -2083,11 +2119,9 @@ TEST(CASRefRecoveryCasWalk, RecoveryRequestSequenceStampsThenWritesOneTombstone)
     const String ckpt_key = layout.refCkptKey(life);
 
     backend->clearJournal();
-    const uint64_t stamped_before = ProfileEvents::global_counters[ProfileEvents::CASRefCheckpointStamped];
     const uint64_t sealed_before = ProfileEvents::global_counters[ProfileEvents::CASRefRecoveryEpochSealed];
     const uint64_t lane_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendTombstoneWritten];
     EXPECT_EQ(store->listRefs(ns).size(), 3u);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefCheckpointStamped] - stamped_before, 1u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRecoveryEpochSealed] - sealed_before, 1u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendTombstoneWritten] - lane_before, 0u);
 
@@ -2129,7 +2163,8 @@ TEST(CASRefRecoveryCasWalk, KilledColdReaderStillRecoversWithStampOrTombstone)
 
     auto store = openWalkPool(backend);
     ASSERT_TRUE(store);
-    const uint64_t stamped_before = ProfileEvents::global_counters[ProfileEvents::CASRefCheckpointStamped];
+    const String ckpt_key = layout.refCkptKey(catalogLife(backend, layout, ns));
+    backend->clearJournal();
     const uint64_t sealed_before = ProfileEvents::global_counters[ProfileEvents::CASRefRecoveryEpochSealed];
 
     size_t refs = 0;
@@ -2144,7 +2179,7 @@ TEST(CASRefRecoveryCasWalk, KilledColdReaderStillRecoversWithStampOrTombstone)
     reader.join();
 
     EXPECT_EQ(refs, 3u) << "every committed ref stays visible";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefCheckpointStamped] - stamped_before, 1u)
+    EXPECT_EQ(std::ranges::count(backend->journal(), std::pair<String, String>{"CAS", ckpt_key}), 1)
         << "the walk stamped the checkpoint";
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRecoveryEpochSealed] - sealed_before, 1u)
         << "the walk sealed the dead epoch with a tombstone";
@@ -3266,6 +3301,132 @@ TEST(CASRefWriterTombstone, DetachedRuntimeInARemountWindowWritesNoTombstone)
         << "no tombstone naming the new epoch, and no head";
 }
 
+namespace
+{
+
+/// Set by an append's own thread to park its next read of the boot clock.
+thread_local bool park_next_boot_clock_read = false;
+
+/// Where an append admitted before a remount waits until the remount published its epoch.
+enum class ParkedAppend : uint8_t
+{
+    BeforeEpochRead,
+    /// Between the append's read of the epoch and its read of the detach flag: `mayMutate` reads the lost
+    /// latch, then the clock.
+    InsideFenceCheck,
+};
+
+/// Runs one append over a warm lane, holds it at `where` until a remount published its epoch and did not
+/// detach the table yet, and returns the append's error.
+String errorOfAppendReleasedInsideARemount(ParkedAppend where)
+{
+    auto backend = std::make_shared<HidingListBackend>();
+    const Layout layout("p");
+    const RootNamespace ns{"srv1/admitted_append_meets_remount"};
+    burnEpochsUpTo(backend, layout, 3);
+    seedCleanFarewell(*backend, layout, 2, 0);
+    const NamespaceLifeId life = seedTwoRecordChain(backend, layout, ns);
+
+    struct Window
+    {
+        std::weak_ptr<Pool> store;
+        DB::Cas::tests::ManualBarrier park;
+        std::future<String> append;
+        uint64_t live_epoch = 0;
+        bool old_runtime_cached = false;
+        bool finished = false;
+        std::vector<RefTxnId> logs_after_append;
+    };
+    auto window = std::make_shared<Window>();
+    PoolConfig config = walkTestConfig();
+    config.boot_ms_fn = [window]
+    {
+        if (std::exchange(park_next_boot_clock_read, false))
+            window->park.arriveAndWait();
+        return Pool::bootMs();
+    };
+    config.remount_epoch_published_hook_for_test = [window, backend, layout, ns, life]
+    {
+        const PoolPtr pool = window->store.lock();
+        if (!pool || !window->append.valid())
+            return;
+        window->live_epoch = pool->liveEpochPairForTest().writer_epoch;
+        window->old_runtime_cached = pool->refTableRecoveredForTest(ns);
+        window->park.release();
+        window->finished = window->append.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        window->logs_after_append = logIdsInEpochs(*backend, layout, life, 1, 4);
+    };
+
+    auto store = openWalkPool(backend, config);
+    window->store = store;
+    EXPECT_EQ(store->liveEpochPairForTest(), (LiveEpochPair{3, 0}));
+    publishRefForTest(store, ns, "c", manifestRef(3, 1, 1));
+    const std::vector<RefTxnId> logs_before = logIdsInEpochs(*backend, layout, life, 1, 4);
+
+    std::atomic<bool> parked_once{false};
+    SCOPE_EXIT({ store->setRefPreCarveHookForTest(nullptr); });
+    SCOPE_EXIT({
+        window->park.release();
+        if (window->append.valid())
+            window->append.wait();
+    });
+    store->setRefPreCarveHookForTest([&]
+    {
+        if (parked_once.exchange(true))
+            return;
+        if (where == ParkedAppend::InsideFenceCheck)
+            park_next_boot_clock_read = true;
+        else
+            window->park.arriveAndWait();
+    });
+    window->append = std::async(std::launch::async, [&]() -> String
+    {
+        try
+        {
+            publishRefForTest(store, ns, "d", manifestRef(3, 2, 1));
+            return "committed";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            return e.message();
+        }
+    });
+    window->park.waitUntilArrived();
+
+    fenceOutMountForRemount(*backend, layout.mountKey("test"));
+    EXPECT_THROW(store->renewWatermarkOnce(), DB::Exception);
+    EXPECT_TRUE(store->tryRemountOnce());
+
+    EXPECT_EQ(window->live_epoch, 4u) << "the append is released after the new epoch is published";
+    EXPECT_TRUE(window->old_runtime_cached) << "and before the old runtime is detached";
+    EXPECT_TRUE(window->finished) << "the append did not end inside the remount";
+    EXPECT_EQ(window->logs_after_append, logs_before);
+    const String error = window->append.get();
+
+    publishRefForTest(store, ns, "d", manifestRef(4, 1, 1));
+    EXPECT_TRUE(store->listRefs(ns).contains("d")) << "the retry runs against the fresh runtime";
+    return error;
+}
+
+}
+
+/// The append reads the new epoch over the old runtime; the fence check after that read refuses it.
+TEST(CASRefWriterTombstone, AdmittedAppendThatReadsTheNewEpochInARemountWindowIsRetryLater)
+{
+    const String error = errorOfAppendReleasedInsideARemount(ParkedAppend::BeforeEpochRead);
+    EXPECT_NE(error.find("refusing to append ref-log transactions"), String::npos) << error;
+}
+
+/// The append passes both flag checks although the remount published its epoch meanwhile. It read the epoch
+/// first, so it prepares no tombstone naming the new epoch.
+TEST(CASRefWriterTombstone, AdmittedAppendThatPassesTheFenceCheckInARemountWindowNamesTheOldEpoch)
+{
+    const String error = errorOfAppendReleasedInsideARemount(ParkedAppend::InsideFenceCheck);
+    EXPECT_NE(error.find("was refused BEFORE any request was sent"), String::npos) << error;
+    EXPECT_EQ(error.find("tombstone"), String::npos) << error;
+}
+
 TEST(CASRefWriterTombstone, LateRecoveryTombstoneOfAnEarlierBuildIsAdopted)
 {
     auto backend = std::make_shared<HidingListBackend>();
@@ -3394,11 +3555,9 @@ TEST(CASRefWriterTombstone, LaneTombstoneFollowsTheStampOfAnOldCheckpoint)
     EXPECT_EQ(storedCkptHeader(*backend, layout, life), 2u);
 
     backend->clearJournal();
-    const uint64_t stamped_before = ProfileEvents::global_counters[ProfileEvents::CASRefCheckpointStamped];
     const uint64_t lane_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendTombstoneWritten];
     const uint64_t sealed_before = ProfileEvents::global_counters[ProfileEvents::CASRefRecoveryEpochSealed];
     publishRefForTest(store, ns, "c", manifestRef(3, 1, 1));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefCheckpointStamped] - stamped_before, 1u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendTombstoneWritten] - lane_before, 1u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRecoveryEpochSealed] - sealed_before, 0u);
     const auto journal = backend->journal();
@@ -3576,7 +3735,8 @@ namespace
 
 /// Loses the reply of the next `lost_replies` writes of `watched_key` before they apply, after `on_lost`
 /// runs, so the settling read finds the old state, which proves neither way. `refused_writes` refuses
-/// the next writes of the key instead. Counts every write of the key.
+/// the next writes of the key instead. Counts every write of the key. `on_settle` runs once, in the first read of
+/// the key after its second write returned a conflict.
 class LostWriteReplyBackend : public JournalingBackend
 {
 public:
@@ -3584,7 +3744,20 @@ public:
     std::atomic<int> lost_replies{0};
     std::atomic<int> refused_writes{0};
     std::atomic<int> writes_of_watched_key{0};
+    std::atomic<bool> second_write_conflicted{false};
+    std::atomic<int> settle_hooks_run{0};
     std::function<void()> on_lost;
+    std::function<void()> on_settle;
+
+    std::optional<DB::Cas::Backend::Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        if (key == watched_key && second_write_conflicted && on_settle)
+        {
+            ++settle_hooks_run;
+            std::exchange(on_settle, nullptr)();
+        }
+        return JournalingBackend::read(key, access);
+    }
 
     std::expected<String, DB::Cas::Backend::RawConflict> write(
         const String & key, const String & bytes, const std::optional<String> & expected_value,
@@ -3592,7 +3765,7 @@ public:
     {
         if (key == watched_key)
         {
-            ++writes_of_watched_key;
+            const int write_number = ++writes_of_watched_key;
             if (refused_writes.fetch_sub(1) > 0)
                 throw DB::Exception(DB::ErrorCodes::READONLY, "test: the store refuses the write");
             if (lost_replies.fetch_sub(1) > 0)
@@ -3601,6 +3774,10 @@ public:
                     on_lost();
                 throw Poco::TimeoutException("test: the write's reply is lost");
             }
+            auto result = JournalingBackend::write(key, bytes, expected_value, access);
+            if (write_number == 2 && !result)
+                second_write_conflicted = true;
+            return result;
         }
         return JournalingBackend::write(key, bytes, expected_value, access);
     }
@@ -3707,6 +3884,43 @@ TEST(CASRefWriterRecoveryRetry, UnresolvedStampThenStopKeepsUnresolvedExitThroug
 TEST(CASRefWriterRecoveryRetry, UnresolvedTombstoneThenStopKeepsUnresolvedExitThroughNamespaceLife)
 {
     expectStoppedOwnerKeepsUnresolvedRecoveryWrite(/*tombstone=*/true);
+}
+
+/// Walk 1 loses the reply of its stamp, which leaves the stamp unresolved. Walk 2's stamp meets a clean 412 whose
+/// settling read the query's stop cuts short. Recovery ends with the earlier unresolved error, not with the later
+/// refusal's own "the query stopped after its refused generation 3 stamp".
+TEST(CASRefWriterRecoveryRetry, UnresolvedStampThenRefusedStampUnderKillKeepsFirst210)
+{
+    auto fx = openResidentStampRecovery("unresolved_then_refused_stamp");
+    fx.store->setRefRecoveryRetrySliceSleepForTest([](uint64_t) {});
+    const uint64_t installs_before = fx.store->recoveryInstallCountForTest();
+    fx.backend->watched_key = fx.ckpt_key;
+    fx.backend->lost_replies = 1;
+    fx.backend->on_lost = [&] { fx.backend->refuseNextWrite(fx.ckpt_key); };
+
+    DB::Cas::tests::WatchedThread<int> worker("recovery under a killed query", [&]
+    {
+        std::optional<DB::ThreadStatus> thread_status;
+        thread_status.emplace();
+        DB::Cas::tests::CasKillableQuery query(getContext().context);
+        fx.backend->on_settle = [&query]
+        {
+            query.kill();
+            throw Poco::TimeoutException("test: the settling read timed out");
+        };
+        SCOPE_EXIT({ fx.backend->on_settle = nullptr; });
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR,
+            "the generation 3 stamp of its `_ckpt` is unresolved", [&] { (void)fx.store->namespaceLife(fx.ns); });
+        return 0;
+    });
+    worker.get();
+    fx.backend->on_lost = {};
+
+    EXPECT_TRUE(fx.backend->second_write_conflicted) << "walk 2's stamp met a clean refusal";
+    EXPECT_EQ(fx.backend->settle_hooks_run.load(), 1) << "the stop came in the read that settled the refusal";
+    EXPECT_EQ(fx.backend->writes_of_watched_key.load(), 2) << "two stamp writes, one per walk";
+    EXPECT_FALSE(fx.store->refTableRecoveredForTest(fx.ns));
+    EXPECT_EQ(fx.store->recoveryInstallCountForTest(), installs_before) << "nothing was installed";
 }
 
 /// The catalog row is removed and replaced while the stamp's reply is lost: the stopped caller sees the

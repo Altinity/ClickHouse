@@ -2,12 +2,15 @@
 
 #include "config.h"
 
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if USE_AWS_S3
 
 #include <Common/HistogramMetrics.h>
+#include <Common/ProfileEvents.h>
 #include <Common/RemoteHostFilter.h>
 #include <Common/ProxyConfiguration.h>
 #include <IO/ConnectionTimeouts.h>
@@ -96,7 +99,7 @@ struct PocoHTTPClientConfiguration : public Aws::Client::ClientConfiguration
 
     /// See PoolBase::BehaviourOnLimit
     bool s3_use_adaptive_timeouts = true;
-    /// Conditional PUT (If-None-Match / If-Match) bodies >= this negotiate Expect: 100-continue (B118).
+    /// Conditional PUT (If-None-Match / If-Match) bodies >= this negotiate Expect: 100-continue.
     /// `0` (the default) disables it, so non-CAS S3 clients keep upstream behaviour; only a CAS
     /// conditional-write client raises it (see the single-attempt client in `ObjectStorageBackend`).
     size_t expect_continue_min_bytes = DEFAULT_EXPECT_CONTINUE_MIN_BYTES;
@@ -131,6 +134,46 @@ private:
     friend ClientFactory;
 };
 
+
+/// The request error of one HTTP attempt whose error answer `Client::BuildAWSError` classifies after parsing.
+/// Counted at most once: `settle` decides, `handOver` leaves it to the caller's network error handler, and an
+/// armed one nobody settled counts when it is destroyed.
+class DeferredRequestError
+{
+public:
+    DeferredRequestError() = default;
+    DeferredRequestError(const DeferredRequestError &) = delete;
+    DeferredRequestError & operator=(const DeferredRequestError &) = delete;
+    ~DeferredRequestError() { settle(/*expected=*/false); }
+
+    void arm(ProfileEvents::Event event_, std::optional<ProfileEvents::Event> disk_event_)
+    {
+        event = event_;
+        disk_event = disk_event_;
+        armed = true;
+    }
+
+    bool isArmed() const { return armed; }
+
+    void settle(bool expected) noexcept
+    {
+        if (!armed)
+            return;
+        armed = false;
+        if (expected)
+            return;
+        ProfileEvents::increment(event);
+        if (disk_event)
+            ProfileEvents::increment(*disk_event);
+    }
+
+    void handOver() noexcept { armed = false; }
+
+private:
+    bool armed = false;
+    ProfileEvents::Event event{};
+    std::optional<ProfileEvents::Event> disk_event;
+};
 
 class PocoHTTPResponse : public Aws::Http::Standard::StandardHttpResponse
 {
@@ -167,7 +210,10 @@ public:
         return std::move(body_stream);
     }
 
+    DeferredRequestError & getDeferredRequestError() { return deferred_request_error; }
+
 private:
+    DeferredRequestError deferred_request_error;
     Aws::Utils::Stream::ResponseStream body_stream;
 };
 
@@ -234,6 +280,9 @@ protected:
 
     static S3MetricKind getMetricKind(const Aws::Http::HttpRequest & request);
     void addMetric(const Aws::Http::HttpRequest & request, S3MetricType type, ProfileEvents::Count amount = 1) const;
+    /// The event `addMetric` increments, and the disk event it also increments for a disk client.
+    std::pair<ProfileEvents::Event, std::optional<ProfileEvents::Event>> getMetricEvents(
+        const Aws::Http::HttpRequest & request, S3MetricType type) const;
     void observeLatency(const Aws::Http::HttpRequest & request, S3LatencyType type, HistogramMetrics::Value latency) const;
 
     std::function<ProxyConfiguration()> per_request_configuration;

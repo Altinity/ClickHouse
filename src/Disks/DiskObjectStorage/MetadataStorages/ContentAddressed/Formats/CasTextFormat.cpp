@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <zstd.h>
+#include <zstd_errors.h>
 
 namespace DB
 {
@@ -24,6 +25,7 @@ namespace ErrorCodes
     extern const int CANNOT_READ_ALL_DATA;
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
     extern const int INCORRECT_DATA;
+    extern const int CANNOT_ALLOCATE_MEMORY;
 }
 }
 
@@ -283,6 +285,24 @@ uint64_t JsonObjectReader::readU64String()
     });
 }
 
+std::optional<uint64_t> JsonObjectReader::readU64StringOrUnknown()
+{
+    return guarded([&]() -> std::optional<uint64_t>
+    {
+        if (in->eof() || *in->position() != '"')
+        {
+            skipJSONField(*in, "value", jsonReadSettings());
+            return std::nullopt;
+        }
+        const std::string_view s = readStringIntoScratch();
+        ReadBufferFromMemory buf(s);
+        uint64_t v = 0;
+        if (s.starts_with('+') || !tryReadIntText<ReadIntTextCheckOverflow::CHECK_OVERFLOW>(v, buf) || !buf.eof())
+            return std::nullopt;
+        return v;
+    });
+}
+
 uint64_t JsonObjectReader::readU64Number()
 {
     return guarded([&]
@@ -477,6 +497,13 @@ String sealObject(FormatId id, String text)
     return out;
 }
 
+int zstdDecompressErrorCode(size_t zstd_result)
+{
+    return ZSTD_getErrorCode(zstd_result) == ZSTD_error_memory_allocation
+        ? ErrorCodes::CANNOT_ALLOCATE_MEMORY
+        : ErrorCodes::CORRUPTED_DATA;
+}
+
 String openObject(FormatId id, std::string_view stored)
 {
     const FormatTraits & t = traitsFor(id);
@@ -502,7 +529,7 @@ String openObject(FormatId id, std::string_view stored)
     out.resize(content);
     const size_t got = ZSTD_decompress(out.data(), out.size(), stored.data(), stored.size());
     if (ZSTD_isError(got) || got != content)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "CAS {}: zstd decompression failed: {}",
+        throw Exception(zstdDecompressErrorCode(got), "CAS {}: zstd decompression failed: {}",
             t.type, ZSTD_isError(got) ? ZSTD_getErrorName(got) : "short output");
     return out;
 }

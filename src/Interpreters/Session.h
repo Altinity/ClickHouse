@@ -3,6 +3,7 @@
 #include <Common/SettingsChanges.h>
 #include <Access/AuthenticationData.h>
 #include <Access/ForwardedAuthToken.h>
+#include <Access/SessionRolesAndProfiles.h>
 #include <Interpreters/ClientCertificateInfo.h>
 #include <Interpreters/ClientInfo.h>
 #include <Interpreters/Context_fwd.h>
@@ -75,6 +76,10 @@ public:
     /// Returns a reference to the session's ClientInfo.
     const ClientInfo & getClientInfo() const;
 
+    /// Returns the name of the session context's user, which `EXECUTE AS` may have switched from the authenticated user,
+    /// or `std::nullopt` if that user no longer exists.
+    std::optional<String> tryGetSessionUserName() const;
+
     /// Modify the session's ClientInfo.
     void setClientInfo(const ClientInfo & client_info);
     void setClientName(const String & client_name);
@@ -135,6 +140,7 @@ private:
     mutable UserPtr user;
     std::optional<UUID> user_id;
     std::vector<UUID> external_roles;
+    std::shared_ptr<const SessionRolesAndProfiles> session_roles_and_profiles;
     AuthenticationData user_authenticated_with;
 
     /// TLS client certificate presented on this connection, if any.

@@ -30,19 +30,20 @@ public:
         exits_nonzero_on_error = true;
         description = "Independently verify content-addressed pool reachability and deletion intents. Reads only, "
                       "except `--fix legacy-markers`. "
-                      "Exits 1 on a hard finding: a reachable object missing (dangling), a hole in a ref-log "
-                      "stream (chain_broken), a corrupted GC run, a malformed key (lifeless_keys), a malformed "
-                      "deletion intent (intent_malformed), a deletion intent or its body that could not be read "
-                      "(intent_unread), or a `pending` GC row whose deletion intent is absent while its body is "
-                      "present (pending_without_intent). "
+                      "Exits 1 on any hard finding except stale references. The summary line carries `status` and `first_failure_reason`, "
+                      "which names the first hard finding. "
                       "Also exits 1 with TIMEOUT_EXCEEDED when `--partial` cut the scan short at its deadline, "
-                      "unless a finding already failed it.";
+                      "unless a finding already failed it, and exits 1 when a namespace could not be checked (namespaces_unchecked). "
+                      "Blobs with stale references (blobs_with_stale_references) are only checked with `--detail`, and are reported as a note, "
+                      "not as an exit code.";
         options_description.add_options()("detail", "list per-object rows (class, key, size, reachable_from)")(
             "timeout", po::value<UInt64>(), "abort the scan after N seconds with a clear error instead of hanging (default 600; 0 = unbounded)")(
             "namespace", po::value<String>(), "scope the scan to namespaces with this prefix (skips the pool-wide "
                                                "physical/pipeline classification; still reports the scoped namespaces' "
-                                               "dangling refs and orphan-manifest debris as unreachable)")(
-            "partial", "on --timeout, print the counts accumulated so far flagged partial=1 instead of aborting empty-handed; "
+                                               "missing objects and orphan-manifest debris as unreferenced)")(
+            "partial", "on --timeout, print the counts of finished phases flagged is_partial=1 instead of aborting empty-handed; "
+                                                                                                           "counts of unfinished phases are left out, except a nonzero finding, a nonzero namespaces_unchecked and the "
+                                                                                                           "counts of a started --fix; "
                                                                                                            "the command still exits 1 with TIMEOUT_EXCEEDED unless a finding already failed it")(
             "fix", po::value<String>(), "repair: `legacy-markers` deletes the `.meta` markers left from the marker protocol "
                                         "(whole-pool scans only; nothing else is ever deleted; not on a local object "
@@ -107,9 +108,11 @@ public:
                                                      concurrency, /*read_creator_slots=*/true);
 
         /// Built by `Cas::formatFsckSummary` rather than here, so the line is reachable from a unit test.
-        /// It was assembled inline until 2026-07-26, and in that time `corrupted_runs` was added to the
-        /// report and to `clean()` without ever being rendered — a hard finding no run could report.
         std::cout << Cas::formatFsckSummary(report) << "\n";
+
+        /// A note on a class the scan did not measure would explain a number the summary line omits.
+        const bool backlog_measured = Cas::fsckBacklogClassesMeasured(report);
+        const bool pending_measured = Cas::fsckPendingClassesMeasured(report);
 
         /// De-alarm the pipeline classes for humans: on an active pool a nonzero pending/awaiting
         /// count is the ack-floor deletion pipeline working as designed, not a leak. `stale_edge` is
@@ -122,42 +125,40 @@ public:
             std::cout << "note: " << report.stale_edge
                       << " unreferenced object(s) carry ONLY source edges naming manifests that no longer "
                          "exist: their in-degree can never reach zero, so the incremental GC will never "
-                         "reclaim them — NOT expected, investigate (a rebuild of the in-degree state is the "
-                         "only way to clear them)\n";
-        /// `unchecked` is not a finding and does not exit nonzero — it says the audit could not PROVE
-        /// those namespaces either way, which is a statement about coverage. Saying so out loud is the
-        /// whole point: a silent verdict of "no complaints" would read as a clean bill of health.
+                         "reclaim them — NOT expected, investigate (only a rebuild of the in-degree state drops "
+                         "these edges, and it does not delete the blobs)\n";
         if (report.unchecked > 0)
             std::cout << "note: " << report.unchecked
                       << " namespace(s) could NOT be proved either way (an unprovable epoch crossing, an "
                          "unreadable record, or a namespace the scan could not examine) — this run says "
-                         "nothing about them; the per-namespace reason is listed as an `unchecked` row "
-                         "under --detail\n";
+                         "nothing about them; under --detail each is listed as an `unchecked` row with its reason, "
+                         "and so is every object that looks unreferenced, since such a namespace may reference it\n";
         /// A deletion intent outlives its body until GC's later round, so a missing body is the normal state
         /// of a deleted blob. Saying so keeps `intent_body_gone` from reading as damage.
-        if (!report.intents_verified && report.intents_listed > 0)
+        if (!report.intents_verified && report.coverage.intents_listed && report.intents_listed > 0)
             std::cout << "note: " << report.intents_listed
                       << " deletion intent(s) were counted from the listing; the bytes of an intent and the body behind it "
                          "are read only with --verify-intents (two requests per intent)\n";
-        if (report.intent_body_gone > 0)
+        const bool intents_verified = report.intents_verified && report.coverage.intents_listed;
+        if (intents_verified && report.intent_body_gone > 0)
             std::cout << "note: " << report.intent_body_gone
                       << " deletion intent(s) have no body — normal: GC removes an intent in a later round than "
                          "the body, no action needed\n";
-        if (report.intent_replaced > 0)
+        if (intents_verified && report.intent_replaced > 0)
             std::cout << "note: " << report.intent_replaced
                       << " deletion intent(s) name an incarnation that is no longer the body — GC removes each once "
                          "no part references its blob, no action needed\n";
-        if (report.pending_intent_absent > 0)
+        if (pending_measured && report.pending_intent_absent > 0)
             std::cout << "note: " << report.pending_intent_absent
                       << " `pending` GC row(s) have no deletion intent, but their body is gone or replaced — the row is "
                          "about to become `standing` or to move, nothing is at risk\n";
-        if (report.pending_token_rejected > 0)
+        if (pending_measured && report.pending_token_rejected > 0)
             std::cout << "note: " << report.pending_token_rejected
                       << " `pending` GC row(s) carry a token with no canonical identity, so no intent key exists for them\n";
-        if (report.standing_present > 0)
+        if (backlog_measured && report.standing_present > 0)
             std::cout << "note: " << report.standing_present
                       << " `standing` GC row(s) have their body present again with the same token — GC records it and "
-                         "deletes nothing, and the intent is present so a writer publishes fresh; investigate if it persists\n";
+                         "deletes nothing; investigate if it persists\n";
         if (report.legacy_marker > 0)
             std::cout << "note: " << report.legacy_marker
                       << " legacy `.meta` marker(s) are debris of the marker protocol — nothing reads them; "
@@ -169,17 +170,16 @@ public:
                       << " legacy `.meta` marker(s) changed between their `HEAD` and the delete and were left; run the fix again\n";
         for (const Cas::FsckCreatingRow & row : report.creating_rows)
             std::cout << Cas::formatFsckCreatingRow(row) << "\n";
-        if (report.unaccounted > 0)
+        if (backlog_measured && report.unaccounted > 0)
             std::cout << "note: " << report.unaccounted
                       << " object(s) are outside the current GC view — normal only as a transient "
                          "(created+dropped between GC rounds); re-run cas-fsck after the next round and "
-                         "investigate any that persist; a malformed key under `blobs/` also counts here "
-                         "(`--detail` names it; keys ending in `.meta` are not examined by this class)\n";
+                         "investigate any that persist\n";
         /// Not a finding: a canonical namespace-life key whose life is absent from the catalog is the
         /// protocol-produced interval between a fenced GC exact-deleting a `Removing` row and the
         /// perpetual namespace janitor reaching it on a later bounded page (its own deletes are
         /// suppressed for the whole of Stage A). Persistent non-convergence is a leak/liveness question
-        /// for `CASGCNamespaceCleanupLeaks` and the `namespace_cleanup` GC-log phase, not this scan.
+        /// for `CASGCNamespaceCleanupLeaks` and the `DeleteRemovedNamespaceObjects` GC-log phase, not this scan.
         if (report.namespace_janitor_pending > 0)
             std::cout << "note: " << report.namespace_janitor_pending
                       << " namespace-life object(s) (" << report.namespace_janitor_pending_bytes
@@ -194,12 +194,12 @@ public:
         {
             for (const auto & o : report.objects)
             {
-                const char * c = "unreachable"; // NOLINT(clang-analyzer-deadcode.DeadStores) - defensive fallback if the enum grows
+                const char * c = "unknown"; // NOLINT(clang-analyzer-deadcode.DeadStores) - defensive fallback if the enum grows
                 switch (o.cls)
                 {
                     case Cas::FsckClass::Reachable:   c = "reachable"; break;
-                    case Cas::FsckClass::Dangling:    c = "dangling"; break;
-                    case Cas::FsckClass::Unreachable: c = "unreachable"; break;
+                    case Cas::FsckClass::Dangling:    c = "missing"; break;
+                    case Cas::FsckClass::Unreachable: c = "manifest-unreferenced"; break;
                     case Cas::FsckClass::PendingGc:   c = "pending-gc"; break;
                     case Cas::FsckClass::AwaitingGc:  c = "awaiting-gc"; break;
                     case Cas::FsckClass::Unaccounted: c = "unaccounted"; break;
@@ -207,7 +207,7 @@ public:
                     case Cas::FsckClass::CorruptedRun: c = "corrupted-run"; break;
                     case Cas::FsckClass::ChainBroken: c = "chain-broken"; break;
                     case Cas::FsckClass::Unchecked:   c = "unchecked"; break;
-                    case Cas::FsckClass::LifelessKey: c = "lifeless-key"; break;
+                    case Cas::FsckClass::LifelessKey: c = "key-unparsable"; break;
                     case Cas::FsckClass::JanitorPending: c = "janitor-pending"; break;
                     case Cas::FsckClass::IntentCurrent: c = "intent-current"; break;
                     case Cas::FsckClass::IntentReplaced: c = "intent-replaced"; break;
@@ -227,9 +227,9 @@ public:
             }
         }
 
-        if (report.dangling > 0)
+        if (report.dangling() > 0)
             throw Exception(
-                ErrorCodes::BAD_ARGUMENTS, "cas-fsck: {} reachable object(s) MISSING (INV-NO-LOSS violation)", report.dangling);
+                ErrorCodes::BAD_ARGUMENTS, "cas-fsck: {} reachable object(s) MISSING", report.dangling());
         /// A hole in a ref stream is loss of a different kind: the records above it are unreachable, so
         /// the table's own history is truncated wherever recovery next reads it. Fatal in the summary AND
         /// in the exit code (spec §7) — a verdict only a `--detail` reader would notice is a verdict no
@@ -238,7 +238,7 @@ public:
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "cas-fsck: {} namespace(s) have a HOLE in their ref-log stream — an id is absent below a "
-                "durable id of the same epoch, which contiguity (INV-1) makes impossible without a lost "
+                "durable id of the same epoch, which makes a hole impossible without a lost "
                 "record; every transaction above the hole is unreachable (positions are listed as "
                 "`chain-broken` rows under --detail)", report.chain_broken);
         /// A GC round fails on the same run, so GC cannot advance past it.
@@ -250,15 +250,15 @@ public:
                 report.corrupted_runs);
         /// A key the `Layout` parsers refuse (no current writer can produce it), or a catalog
         /// incarnation that is ambiguous or unreadable, is corruption nothing clears on its own: the
-        /// namespace enumeration now reports it instead of aborting, which is what makes an exit code
+        /// namespace enumeration reports it instead of aborting, which is what makes an exit code
         /// the only signal automation can act on. A COMPLETE, canonical namespace-life key whose life is
-        /// simply absent from the catalog is NOT counted here — see the `janitor-pending` note above.
+        /// simply absent from the catalog is not counted here — see the `janitor-pending` note above.
         if (report.lifeless_keys > 0)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "cas-fsck: {} key(s) under this pool name are malformed or unresolvable — no current "
                 "writer could have produced them, or their catalog incarnation is ambiguous/unreadable "
-                "(the keys are listed as `lifeless-key` rows under --detail)", report.lifeless_keys);
+                "(the keys are listed as `key-unparsable` rows under --detail)", report.lifeless_keys);
         /// A key under `blob-intents/` that is no intent key, or an intent with other bytes than the record, is
         /// not something this build writes: GC's confirmation and the reuse read both compare those bytes.
         if (report.intent_malformed > 0)
@@ -270,7 +270,7 @@ public:
         if (report.intent_unread > 0)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
-                "cas-fsck: {} check(s) could not be completed (a deletion intent, its body or the GC snapshot could not be "
+                "cas-fsck: {} check(s) could not be completed (a deletion intent, its body, a creator's mount slot or the GC snapshot could not be "
                 "read), so the pool could not be fully checked; first failure: {}",
                 report.intent_unread, report.intent_unread_reason);
         /// `pending` is the one GC state a body is deleted from without re-reading the intent.
@@ -284,11 +284,17 @@ public:
         if (report.partial)
             throw Exception(
                 ErrorCodes::TIMEOUT_EXCEEDED,
-                "cas-fsck: the scan was cut short by its deadline and is NOT a clean result: the counts are lower bounds "
-                "over the part scanned: {}", report.partial_reason);
-        /// `unreachable` stays a soft finding: it counts every present blob no ref names, and that includes
-        /// the GC pipeline's `pending_gc`/`awaiting_gc` and an in-flight build's not-yet-adopted blobs
-        /// (`unaccounted`), so a healthy pool under load is never clean by that measure.
+                "cas-fsck: the scan was cut short by its deadline and is NOT a clean result: the summary line leaves "
+                "out the counts of unfinished phases, except a nonzero finding, a nonzero namespaces_unchecked and the "
+                "counts of a started --fix; nonzero findings are lower bounds: {}", report.partial_reason);
+        if (report.unchecked > 0)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "cas-fsck: {} namespace(s) could not be checked and the scan is NOT a clean result (the reasons are listed "
+                "as `unchecked` rows under --detail)", report.unchecked);
+        /// `blobs_unreferenced` is no finding: it counts every present blob no ref names, and that includes
+        /// the GC pipeline's classes and an in-flight build's not-yet-adopted blobs, so a healthy pool under load
+        /// is never clean by that measure.
     }
 };
 

@@ -142,16 +142,16 @@ public:
         const bool ok = cv.wait_for(lock, timeout, [&]
         {
             for (size_t i = from; i < records.size(); ++i)
-                if (records[i].event_type == GcRoundLogRecord::EventType::Finish
-                    && records[i].outcome == GcRoundLogRecord::Outcome::Success)
+                if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish
+                    && records[i].status == GcRoundLogRecord::Status::Ok)
                     return true;
             return false;
         });
         if (!ok)
             return std::nullopt;
         for (size_t i = from; i < records.size(); ++i)
-            if (records[i].event_type == GcRoundLogRecord::EventType::Finish
-                && records[i].outcome == GcRoundLogRecord::Outcome::Success)
+            if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish
+                && records[i].status == GcRoundLogRecord::Status::Ok)
                 return records[i];
         return std::nullopt;
     }
@@ -210,7 +210,7 @@ TEST(CASGCStopStart, SchedulerSelfExitsOnNaturalVanished)
     /// No further round-log rows appear after the self-exit: both loops have returned, so capture the
     /// count, reap them with stop() (a hang/double-terminate here would fail the test), and assert stable.
     const size_t count_at_exit = sink.mark();
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(sink.mark(), count_at_exit) << "a self-exited pacing loop must emit no further round records";
     EXPECT_FALSE(sched.gcHealth().is_leader);
 }
@@ -238,7 +238,7 @@ TEST(CASGCStopStart, SchedulerSelfExitsOnIdentityLost)
         << "IdentityLost is terminal (rev.8): both the pacing and heartbeat loops must self-exit";
 
     const size_t count_at_exit = sink.mark();
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(sink.mark(), count_at_exit) << "a self-exited pacing loop must emit no further round records";
     EXPECT_FALSE(sched.gcHealth().is_leader) << "a self-exited scheduler must report it no longer leads";
 }
@@ -262,8 +262,8 @@ TEST(CASGCStopStart, StopAndDestroyCleanAfterSelfExit)
         sched.requestRoundSoon();
         ASSERT_TRUE(sched.waitForTerminalSelfExitForTest(kSelfExitWait));
 
-        EXPECT_NO_THROW(sched.stop()) << "stop() must cleanly join the self-exited threads";
-        EXPECT_NO_THROW(sched.stop()) << "a second stop() after self-exit is a safe no-op";
+        EXPECT_NO_THROW(sched.stop("test")) << "stop() must cleanly join the self-exited threads";
+        EXPECT_NO_THROW(sched.stop("test")) << "a second stop() after self-exit is a safe no-op";
         /// Destruction at scope exit runs stop() a third time — also clean (test completing proves it).
     }
     SUCCEED();
@@ -287,7 +287,7 @@ TEST(CASGCStopStart, StopJoinsWorkersAndClearsLeadershipHint)
     ASSERT_TRUE(sched.gcHealth().is_leader) << "leadership must be true BEFORE stop for the clear to prove anything";
     ASSERT_TRUE(sched.isQuiescent()) << "the manual round completed; nothing is in flight";
 
-    sched.stop();   /// joins loop + heartbeat threads (the test completing without hanging proves the join)
+    sched.stop("test");   /// joins loop + heartbeat threads (the test completing without hanging proves the join)
 
     EXPECT_TRUE(sched.isQuiescent()) << "no GC round may be in flight after stop joined the workers";
     EXPECT_FALSE(sched.gcHealth().is_leader)
@@ -318,7 +318,7 @@ TEST(CASGCStopStart, StartAfterStopResumesBackgroundRoundsWithSameGcId)
     EXPECT_FALSE(gc_id_before.empty());
 
     /// Stop: leadership hint cleared, threads joined.
-    sched.stop();
+    sched.stop("test");
     EXPECT_FALSE(sched.gcHealth().is_leader) << "stop clears the leadership hint";
     const size_t after_stop = sink.mark();
 
@@ -332,7 +332,7 @@ TEST(CASGCStopStart, StartAfterStopResumesBackgroundRoundsWithSameGcId)
     EXPECT_TRUE(sched.gcHealth().is_leader)
         << "leadership is re-entered via the restarted round's normal lease acquisition";
 
-    sched.stop();
+    sched.stop("test");
 }
 
 /// (c) STOP and START are both idempotent: a second STOP on an already-stopped scheduler is a safe no-op,
@@ -346,8 +346,8 @@ TEST(CASGCStopStart, StopAndStartAreIdempotent)
     sched.start();
     EXPECT_NO_THROW(sched.start()) << "a second START on a running scheduler is a no-op";
 
-    sched.stop();
-    EXPECT_NO_THROW(sched.stop()) << "a second STOP on a stopped scheduler is a safe no-op";
+    sched.stop("test");
+    EXPECT_NO_THROW(sched.stop("test")) << "a second STOP on a stopped scheduler is a safe no-op";
     EXPECT_TRUE(sched.isQuiescent());
     EXPECT_FALSE(sched.gcHealth().is_leader);
 
@@ -355,7 +355,7 @@ TEST(CASGCStopStart, StopAndStartAreIdempotent)
     sched.start();
     const RoundReport rep = sched.runOneRoundNow();
     EXPECT_TRUE(rep.acquired_lease) << "the restarted scheduler still runs rounds after idempotent stop/start";
-    sched.stop();
+    sched.stop("test");
 }
 
 TEST(CASGCStopStart, StopClearsLeadershipAfterManualRoundWithoutStart)
@@ -368,7 +368,7 @@ TEST(CASGCStopStart, StopClearsLeadershipAfterManualRoundWithoutStart)
     ASSERT_TRUE(report.acquired_lease);
     ASSERT_TRUE(sched.gcHealth().is_leader);
 
-    sched.stop();
+    sched.stop("test");
     EXPECT_FALSE(sched.gcHealth().is_leader);
 }
 
@@ -390,7 +390,7 @@ TEST(CASGCStopStart, StartFailureRollsBackAndCanBeRetried)
         EXPECT_TRUE(sched.isQuiescent());
 
         EXPECT_NO_THROW(sched.start());
-        sched.stop();
+        sched.stop("test");
         EXPECT_TRUE(sched.isQuiescent());
     }
 }
@@ -513,7 +513,7 @@ TEST(CASGCStopStart, RequestRoundSoonConcurrentWithStopStartDoesNotRace)
         begin.wait();
         for (size_t i = 0; i < 1000; ++i)
         {
-            sched.stop();
+            sched.stop("test");
             sched.start();
         }
     });
@@ -524,7 +524,7 @@ TEST(CASGCStopStart, RequestRoundSoonConcurrentWithStopStartDoesNotRace)
     requester.get();
     lifecycle.get();
 
-    sched.stop();
+    sched.stop("test");
     EXPECT_FALSE(sched.gcHealth().is_leader);
 }
 
@@ -553,7 +553,7 @@ TEST(CASGCStopStart, OperatorStopPersistsAcrossTransientRecovery)
     ASSERT_TRUE(sched.gcHealth().is_leader);
 
     /// The operator STOPs GC (stop-in-place: threads joined, leadership hint cleared).
-    sched.stop();
+    sched.stop("test");
     ASSERT_FALSE(sched.gcHealth().is_leader);
     const size_t after_stop = sink.mark();
 
@@ -582,5 +582,5 @@ TEST(CASGCStopStart, OperatorStopPersistsAcrossTransientRecovery)
     const auto resumed = sink.waitForSuccessFinish(after_stop, kRoundWait);
     ASSERT_TRUE(resumed.has_value()) << "an explicit START must resume background rounds after the recovery";
     EXPECT_TRUE(sched.gcHealth().is_leader);
-    sched.stop();
+    sched.stop("test");
 }

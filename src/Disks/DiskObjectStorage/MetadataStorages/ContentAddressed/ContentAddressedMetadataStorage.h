@@ -1,6 +1,7 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/CasDiskMetrics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedExchange.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedSettings.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartPathParser.h>
@@ -62,7 +63,7 @@ namespace DB
 /// (rev.7 spec §1). Every public metadata/transaction entry declares its class so a single place decides
 /// what happens per pool-lifecycle condition:
 ///   - `Factory`     — I/O-free construction / capability / introspection (`createTransaction`, the
-///                     `getType`/`getPath`/capability getters, `gcHealth`, `lifecycleSnapshot`). NEVER
+///                     `getType`/`getPath`/capability getters, `gcHealth`, `diskSnapshot`). NEVER
 ///                     gated: it works in every state. Such call sites do not invoke `checkOpAdmitted`.
 ///   - `Probe`       — existence / enumeration (`existsFile`/`existsDirectory`/`listDirectory`/
 ///                     `iterateDirectory`/`isDirectoryEmpty`/`getStorageObjectsIfExist`). Answers the
@@ -76,6 +77,8 @@ namespace DB
 ///   - `Remove`      — ref/file removal (`removeRecursive`/`removeDirectory`/`unlinkFile`, and an
 ///                     empty/pure-remove `commit`). No-op SUCCESS on `Vanished` so a vanished-disk table's
 ///                     `DROP` completes.
+///                     Exception: `removeRecursive` of a temporary projection directory is not gated while the
+///                     transaction is unfinished and has a staging for the part: it only drops staged entries.
 ///   - `Admin`       — `store()`-reaching admin + GC round entry points.
 enum class CasOpClass : uint8_t
 {
@@ -97,36 +100,43 @@ enum class CasOpAdmission : uint8_t
     TruthAbsent,
 };
 
-/// A non-gated lifecycle snapshot of one content-addressed disk for `system.cas_mounts`
-/// (rev.7 spec §7, [C5]-visibility). It is a Factory-class read (§1): I/O-free, no `store()`/`poolAccess`,
-/// truthful in EVERY state — including a not-live / vanished pool the store()-class surface refuses, and a
-/// null pool (before `startup` / after `shutdown`). This is what keeps a disappearing disk VISIBLE to the
-/// operator instead of silently missing from the table.
-///   - `lifecycle`      — one of `live` / `not_live` / `identity_lost` / `vanished` (a live pool), or
-///                        `constructing` / `shutdown` (no pool published).
-///   - `reason`         — the ENUM-CLEAN sub-state word: `replaced` / `forgotten` for a
-///                        `vanished` pool, `lease_expired` for a `not_live` row whose pool is `Live` but
-///                        whose lease has too little time left to admit a write, empty otherwise. Kept a
-///                        small closed vocabulary so a downstream
-///                        `lifecycle || '(' || reason || ')'` yields e.g. exactly `vanished(forgotten)` —
-///                        the [D5] free text lives in `detail`, never here.
-///   - `detail`         — the full [D5] reason text naming the actual failure (the replaced
-///                        diagnosis, the timestamped `FORGET` message, or the identity-loss message); spec §1
-///                        requires it appear verbatim in the snapshot. Empty while `live`, for
-///                        `lease_expired`, and for a null pool.
-///   - `since`          — wall-clock second the current non-`live` state was entered (for
-///                        `lease_expired`, when writes paused); 0 while `live`/no pool.
-///   - `pool_id`        — last-known pool UUID (empty before the first `startup`); the disk stays
-///                        introspectable under its identity even once the pool is gone.
-///   - `server_root_id` — this server's node-local root id owning the mount slot.
-struct CasLifecycleSnapshot
+/// Values of `system.cas_disks.state`, which shows them by name.
+enum class CasDiskState : int8_t
 {
-    String lifecycle;
-    String reason;
-    String detail;
-    time_t since = 0;
+    Live,
+    /// The mount lease has too little time left to admit a write, or it was lost and a remount is pending.
+    WritesPaused,
+    IdentityLost,
+    /// The pool's data root belongs to another pool now.
+    PoolReplaced,
+    /// `SYSTEM CAS FORGET` decommissioned the disk.
+    PoolForgotten,
+    /// No pool published and `startup` never succeeded.
+    Constructing,
+    /// No pool published after a successful `startup`.
+    Shutdown,
+};
+
+/// The local state of one content-addressed disk, as `system.cas_disks` shows it. Taken without a store
+/// request and valid in every lifecycle state, including a disk that never mounted.
+struct CasDiskSnapshot
+{
+    /// Empty before the first successful `startup`; kept after `shutdown`.
     String pool_id;
     String server_root_id;
+    CasDiskState state = CasDiskState::Constructing;
+    String state_detail;
+    /// Wall-clock second the current non-`Live` condition began; empty while `Live` and when no pool is published.
+    std::optional<time_t> non_live_start_time;
+    bool is_read_only = false;
+    /// Of the writable incarnation; empty on a read-only open and without a pool.
+    std::optional<uint64_t> writer_epoch;
+    std::optional<uint64_t> write_admission_remaining_milliseconds;
+    Cas::RenewalDriverState lease_renewal_state = Cas::RenewalDriverState::Dormant;
+    bool is_lease_renewal_in_progress = false;
+    uint64_t lease_renewal_attempts = 0;
+    String last_lease_renewal_error;
+    uint64_t namespaces_wedged = 0;
 };
 
 /// Adapts ClickHouse's `IMetadataStorage` path-based interface to the content-addressed pool.
@@ -184,13 +194,27 @@ public:
     /// Returns the content-addressed metadata storage backing `disk`, or nullptr if `disk` is not
     /// content-addressed. Plain (non-object-storage) disks do not implement `getMetadataStorage` at
     /// all and throw `NOT_IMPLEMENTED`; that is treated as "not content-addressed" rather than
-    /// propagated. Any other exception from `getMetadataStorage` is rethrown. Centralizes the
-    /// detection lambda duplicated across `InterpreterSystemQuery` and
-    /// `StorageSystemContentAddressedMounts`; callers there have not yet been migrated to it.
+    /// propagated. Any other exception from `getMetadataStorage` is rethrown.
     static ContentAddressedMetadataStorage * tryFromDisk(const DiskPtr & disk);
+
+    /// As `tryFromDisk`, but nullptr for a disk that only wraps the storage of another disk, such as a cache
+    /// disk over a CAS disk. Enumerations over all disks use it to show each pool once, under its own disk.
+    static ContentAddressedMetadataStorage * tryFromOwningDisk(const DiskPtr & disk);
+
+    /// Builds the per-event CAS audit sink: the `std::function` the pool calls on every
+    /// content-addressed decision. Converts the decoupled Core POD `Cas::CasEvent` into a
+    /// ContentAddressedLogElement and adds it to the process-wide `cas_log` queue (best-effort), which also
+    /// holds rows emitted before the system logs exist. Returns an empty sink when context is null or
+    /// expired. The sink is falsy while `ContentAddressedLog::tryGetLogQueue` returns null, so emitters build
+    /// no event.
+    Cas::CasEventSink makeCasEventSink() const;
+
+    /// Name of the disk this storage was created for.
+    const std::string & diskName() const { return disk_name; }
 
     /// Runs one synchronous GC round for tests and diagnostics. If the scheduler is not running,
     /// this lazily creates one so repeated calls retain the same lease-observation history.
+    /// Applies the same gates as `runGarbageCollectionRoundNow`.
     void runOneGcRoundForTest();
 
     /// Test-only shared-ownership snapshot of the pool, including during teardown tests that must
@@ -209,19 +233,18 @@ public:
         const ObjectStoragePtr & object_storage, uint64_t cas_attempt_timeout_ms);
 
     /// Runs one synchronous GC round on the caller's thread and emits Start and Finish rows to
-    /// `system.cas_gc_log`. Throws `BAD_ARGUMENTS` when GC is disabled
-    /// by read-only mode or configuration.
+    /// `system.cas_gc_log`. Throws `READONLY` on a read-only mount and
+    /// `BAD_ARGUMENTS` when GC is disabled by configuration.
     Cas::RoundReport runGarbageCollectionRoundNow();
 
     /// Coalesce an administrative liveness hint into the existing periodic GC worker. If this disk has
     /// no running scheduler, the normal operator-visible retry path remains unchanged.
     void requestGcRoundSoon();
 
-    /// Rebuilds the GC baseline for the `SYSTEM` disaster-recovery command. Each invocation uses a
-    /// fresh GC identity because `rebuildBaseline` performs its own lease check. A refused rebuild
-    /// (`report.performed == false`) installs no baseline; the `SYSTEM` interpreter surfaces the refusal.
-    /// Throws `BAD_ARGUMENTS` when GC is disabled by read-only mode or configuration.
-    Cas::RebuildReport runGcRebuildNow(bool force) const;
+    /// The `SYSTEM CAS GC REBUILD` handler: queues the rebuild on this disk's GC scheduler, which runs it as its next
+    /// round, and returns without waiting for it. Throws `BAD_ARGUMENTS` when GC is disabled by read-only mode or
+    /// configuration, when the scheduler is stopped, and with every refusal of `CasGcScheduler::queueRebuild`.
+    Cas::RebuildRequestReport queueGcRebuild(bool force);
 
     /// The `SYSTEM CAS FSCK` handler: a read-only, independent reachability audit.
     ///
@@ -233,21 +256,49 @@ public:
     /// authoritative read before being reported, so a legitimate concurrent republish/drop + GC delete
     /// never surfaces as a phantom. Held under `lifecycle_mutex` for the whole scan so a concurrent
     /// lifecycle-control verb (FORGET / GC STOP / GC START) cannot race it.
-    Cas::FsckReport runFsckNow(bool detail) const;
+    ///
+    /// `check_interrupted` runs right after the lifecycle lock and during the scan. The exception it
+    /// throws ends the scan, publishes no report, is not counted as a failed run, and is the one the caller receives,
+    /// also when a store failure met the stop. A failure after which the check, asked once more, throws is the same.
+    Cas::FsckReport runFsckNow(bool detail, const std::function<void()> & check_interrupted = {}) const;
 
-    /// Returns per-disk GC health for `system.cas_mounts`. Returns nullopt when this
+    /// Returns per-disk GC health. Returns nullopt when this
     /// disk has no scheduler because GC is disabled, the disk is read-only, or startup has not run.
-    /// Holds `gc_scheduler_mutex` for the entire call so a concurrent system-table query cannot
-    /// observe a scheduler while `shutdown` destroys it.
+    /// Takes only a brief `pointer_mutex` snapshot, so it never waits behind a running GC round; the snapshot
+    /// keeps the scheduler alive if `shutdown` resets the member concurrently.
     std::optional<Cas::CasGcScheduler::GcHealth> gcHealth() const;
 
-    /// The non-gated lifecycle snapshot for `system.cas_mounts` (spec §7, Factory class):
-    /// I/O-free, reachable in EVERY state — a live pool (forwards `Pool::lifecycleSnapshot`), a terminal
-    /// pool the store()-class surface refuses, and a null pool (before `startup`/after `shutdown`, reported
-    /// as `constructing`/`shutdown`). Never calls `store()`/`poolAccess()`, never touches the backend, so
-    /// the very disk that vanished stays visible. Takes only a brief `pointer_mutex` snapshot of the pool
-    /// pointer; the identity fields are read from immutable-after-startup storage members.
-    CasLifecycleSnapshot lifecycleSnapshot() const;
+    /// What this disk's GC scheduler does now, for `system.cas_gc`; nullopt when the disk has no scheduler. Takes
+    /// only the brief `pointer_mutex`, released before the scheduler is asked, so it never waits for a round or a
+    /// stop and does no store I/O.
+    std::optional<Cas::GcLiveState> gcLiveState() const;
+
+    /// The pool statistics head this server shows for `system.cas_gc`; nullopt when the disk has no scheduler or
+    /// no longer holds its pool identity (`holdsMountedPoolIdentity`). Same locking as `gcLiveState`.
+    std::optional<Cas::CasGcScheduler::PoolStatisticsView> poolStatisticsView() const;
+
+    /// The pool statistics, the duration of the last GC round this server led and the last `fsck` of this server as
+    /// asynchronous metrics of this disk. An unknown value is left out. A disk that no longer holds its pool
+    /// identity has none and forgets its `fsck` report. The wedged count is the one of `snapshot`, and is left out
+    /// without one. Same locking as `gcLiveState`, plus the short `last_fsck_mutex`; no store I/O.
+    std::vector<Cas::DiskMetric> statisticsMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
+
+    /// Metrics of the disk's own lifecycle and GC scheduler, not behind the pool-identity gate of `statisticsMetrics`:
+    /// `CASDiskIsLive` exists in every state, the others where they have a value. The disk state is the one of `snapshot`;
+    /// without one the metrics read from it are left out. Same locking as `statisticsMetrics`; no store I/O.
+    /// The asynchronous metrics thread calls it periodically, so it also logs the warning about GC that is off.
+    std::vector<Cas::DiskMetric> stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
+
+    /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). Statistics of the
+    /// pool and the `fsck` report describe one mounted identity and are not shown past it. Forget and shutdown
+    /// also destroy the scheduler that holds the statistics head.
+    bool holdsMountedPoolIdentity() const;
+
+    /// The local state of this disk for `system.cas_disks`. Not gated by `checkOpAdmitted`, reachable in every
+    /// state, never calls `store()` and sends no store request, so a vanished disk stays visible. Takes only the
+    /// brief `pointer_mutex`, then reads the pool's atomics and short locks that no store request holds.
+    /// Throws `LOGICAL_ERROR` for an invalid lifecycle value.
+    CasDiskSnapshot diskSnapshot() const;
 
     MetadataStorageType getType() const override { return MetadataStorageType::CAS; }
     const std::string & getPath() const override { return storage_path_full; }
@@ -270,7 +321,7 @@ public:
     ///     `shutdown`) -> throws "not started" for EVERY class, `Probe` included: a storage that has
     ///     never published a pool (or torn one down) has no benign "absent" answer to give.
     ///   - `TransientNotLive` / `IdentityLost` -> throws 668 for every class but `Factory` (uncertain
-    ///     backing; the sub-state distinction is surfaced in `system.cas_mounts`, not the
+    ///     backing; the sub-state distinction is surfaced in `system.cas_disks`, not the
     ///     op error).
     ///   - `Vanished*` -> `Probe`/`Remove` answer `TruthAbsent` (absent-empty / no-op success);
     ///     `ContentRead`/`Write`/`Admin` throw the typed per-reason [D5] message (via
@@ -387,7 +438,7 @@ public:
     std::optional<RelinkOffer> getRelinkOffer(const String & part_path) const override;
     /// Stages a peer-supplied manifest into this server's namespace without transferring blob bodies and
     /// hands back the durable-but-unpromoted handle. The receiver's `part_path` is routed exactly as any
-    /// other part path, so a live target and a `detached/` one (B66b) differ only in the ref the router
+    /// other part path, so a live target and a `detached/` one differ only in the ref the router
     /// derives. Answers `MechanismFallbackAllowed` for a decode failure or a retryable staging failure so
     /// the caller can byte-fetch instead; read-only disks throw `READONLY`.
     CaRelinkPrepare prepareAdoptFromManifest(
@@ -479,6 +530,26 @@ public:
     /// construction rather than by remembering to check something.
     std::optional<Cas::NamespaceLifeId> readableNamespaceFilesLife(const Cas::RootNamespace & ns) const;
 
+    /// EMPTY-PROOF RULE: called by `listDirectory` when a `TableDir`/
+    /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
+    /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
+    /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
+    /// directory creation and the `format_version.txt` write on a read-only disk) -- enumeration is its
+    /// ONLY line of defense against ATTACHing an empty table over an erased pool. So before answering
+    /// empty, this confirms the pool identity object (`_pool_meta`) with an AUTHORITATIVE, UNCACHED
+    /// probe: `Present` authorizes the empty answer (the pool is genuinely there and genuinely empty);
+    /// `KeyAbsent`/`ContainerAbsent` throw `INVALID_STATE` "backing may be erased"; `AccessDenied`/
+    /// `Indeterminate` throw the transient `NETWORK_ERROR` (fail-closed, retryable). NEVER reached on a
+    /// `Vanished` pool -- `checkOpAdmitted`'s `Probe`->`TruthAbsent` short-circuit answers truth-empty
+    /// before any classification runs, so the terminal path never pays the probe. Cost: one uncached read
+    /// of `_pool_meta`, plus the reissues `policy` allows after a failed one, per empty table-root enumeration or unlink
+    /// of a missing verbatim file.
+    /// `unlinkFile` asks the same before it reports a verbatim file missing: its delete's bodyless `HEAD` 404 does
+    /// not tell a missing key from a missing container. `policy` bounds the probe's retries. `action` and `answer` only
+    /// word the refusal.
+    void confirmPoolIdentityBeforeAbsentAnswer(
+        std::string_view action, const std::string & path, std::string_view answer, const Cas::Retry & policy) const;
+
     /// Returns the root prefix for mirrored live-tree objects. The persistent layout identity is
     /// `server_root_id`; `ServerUUID` remains only the mount-owner token.
     std::string serverPrefix() const;
@@ -565,10 +636,11 @@ public:
     /// dispatch order directly.
     DirRoute classifyDirectoryForTest(const std::string & path) const { return classifyDirectory(path); }
 
-    /// Test seams for the EMPTY-PROOF RULE (Task 9, spec §1 [B3]). The counter is bumped on every
+    /// Test seams for the EMPTY-PROOF RULE. The counter is bumped on every
     /// authoritative pool-identity probe the empty-proof issues, so a test can assert it fires EXACTLY
     /// once per EMPTY `TableDir`/`DetachedContainer` enumeration and NEVER on the non-empty hot path,
-    /// a deeper part-dir, or a terminal (`Vanished`) pool. `setEmptyProofProbeOverrideForTest` replaces
+    /// a deeper part-dir, or a terminal (`Vanished`) pool; an unlink that reports a missing verbatim file issues it
+    /// too. `setEmptyProofProbeOverrideForTest` replaces
     /// the real backend probe so a test can inject a transport/permission fault (`Indeterminate`/
     /// `AccessDenied`) deterministically -- the storage builds its own `ObjectStorageBackend` internally,
     /// so a backend decorator cannot reach it otherwise. Both are inert in production.
@@ -583,10 +655,14 @@ public:
     /// can deterministically interleave a concurrent FORGET. For the round verbs
     /// (`runOneGcRoundForTest`/`runGarbageCollectionRoundNow`) it fires PRE-lock, in the admission->lock
     /// TOCTOU window (I-1: the call is admitted while `Live`, parks here until FORGET drives the pool
-    /// `Vanished`, then hits the under-lock re-check). For `runGcRebuildNow` it fires WHILE the rebuild HOLDS
+    /// `Vanished`, then hits the under-lock re-check). For `queueGcRebuild` it fires WHILE the queueing HOLDS
     /// `gc_scheduler_mutex` (I-2: the in-flight window a concurrent FORGET must serialize behind). Empty by
     /// default; production installs none.
     void setGcVerbAdmitWindowHookForTest(std::function<void()> fn) { gc_verb_admit_window_hook_for_test = std::move(fn); }
+
+    /// Test-only seam (inert in production): called by `gcStop` after its first stop signal and before it waits for
+    /// `lifecycle_mutex`, so a test can park STOP there while other lifecycle commands run.
+    void setGcStopAfterEarlySignalHookForTest(std::function<void()> fn) { gc_stop_after_early_signal_hook_for_test = std::move(fn); }
 
     /// Test-only: sees every round-log row the storage's own scheduler emits (Start, Phase, Finish),
     /// before and independently of the system-log path -- which a unit-test storage (null `Context`)
@@ -626,6 +702,9 @@ public:
     }
 
 private:
+    /// Asks the scheduler, if any, to stop its running round; takes only `pointer_mutex`.
+    void signalGcSchedulerStop();
+
     /// A single coherent snapshot of the pool and its cached part-folder facade, taken under ONE
     /// `pointer_mutex` acquisition (see `poolAccess()`) so no caller can observe `pool` from one mount
     /// generation and `part_access` from another -- the two used to be fetched by two separate calls
@@ -658,6 +737,7 @@ private:
     const std::chrono::seconds gc_interval;
     const uint64_t gc_snapshot_generations_to_keep;  /// Number of GC snapshots retained (the disk setting refuses 0 and loads 1 as 2; `PoolConfig` 0 prunes nothing).
     const uint64_t gc_shards;                    /// Blob-hash-prefix reducer shard count, fixed at pool creation.
+    const bool gc_shards_set_explicitly;         /// The disk configuration sets `cas_gc_shards`.
     const uint64_t manifest_sweep_list_budget_keys;
     const uint64_t intent_sweep_list_budget_keys;
     const uint64_t manifest_sweep_delete_budget_keys;
@@ -675,10 +755,10 @@ private:
     /// See `PoolConfig::unsafe_remount_no_delay` -- the operator's explicit acceptance of an
     /// unobserved same-uuid reclaim.
     const bool cas_unsafe_remount_no_delay;
-    /// Part-folder view cache settings. `cas_part_folder_cache_bytes == 0` disables retention.
-    const uint64_t cas_part_folder_cache_bytes;
-    const uint64_t cas_part_folder_cache_max_entries;
-    const uint64_t cas_part_folder_cache_max_entry_bytes;
+    /// Part-folder view cache settings. `part_folder_cache_bytes == 0` disables retention.
+    const uint64_t part_folder_cache_bytes;
+    const uint64_t part_folder_cache_max_entries;
+    const uint64_t part_folder_cache_max_entry_bytes;
     const bool allow_packed_parts;
     /// Byte bound for the manifest decode cache in `Cas::Pool`. Zero disables decode caching.
     const uint64_t manifest_decode_cache_bytes;
@@ -740,6 +820,14 @@ private:
     /// `lifecycle_mutex` first (if held at all), then `gc_scheduler_mutex`, then `pointer_mutex`
     /// nested inside, never the reverse.
     mutable std::mutex pointer_mutex;
+    /// The numbers of the last `fsck` this server ran on the disk, for the `CASFsck*` metrics. In memory only.
+    mutable std::mutex last_fsck_mutex;
+    mutable std::optional<Cas::FsckMetricsSample> last_fsck TSA_GUARDED_BY(last_fsck_mutex);
+
+    /// Warns, at most once per 10 minutes and disk, that this server reclaims no space on a live writable disk,
+    /// because GC is disabled in the configuration or stopped. `live` is nullopt when the disk has no scheduler.
+    void warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const;
+
     /// Derived from object_storage->isReadOnly() at startup (the disk's <readonly> config). When set:
     /// the probe is skipped, no watermark, no GC scheduler, and the mutating surface fails closed.
     bool read_only = false;
@@ -768,24 +856,9 @@ private:
     /// and the synchronous GC round entry points throw when no pool is published -- the storage-level
     /// Constructing (before `startup`) / ShutDown (after `shutdown`) lifecycle. `pool_uuid` (written once
     /// at the end of a successful `startup`, never reset) distinguishes the two in the message, exactly
-    /// as `lifecycleSnapshot()` reports `constructing`/`shutdown`. A normal, operator-facing refusal,
+    /// as `diskSnapshot()` reports `Constructing`/`Shutdown`. A normal, operator-facing refusal,
     /// never a `LOGICAL_ERROR` (which would abort under debug/ASan builds).
     [[noreturn]] void throwStorageNotStarted() const;
-
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
-    /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
-    /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
-    /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
-    /// directory creation and the `format_version.txt` write on a read-only disk) -- enumeration is its
-    /// ONLY line of defense against ATTACHing an empty table over an erased pool. So before answering
-    /// empty, this confirms the pool identity object (`_pool_meta`) with an AUTHORITATIVE, UNCACHED
-    /// probe: `Present` authorizes the empty answer (the pool is genuinely there and genuinely empty);
-    /// `KeyAbsent`/`ContainerAbsent` throw the typed 668 "backing may be erased"; `AccessDenied`/
-    /// `Indeterminate` throw the typed transient 668 (fail-closed, retryable). NEVER reached on a
-    /// `Vanished` pool -- `checkOpAdmitted`'s `Probe`->`TruthAbsent` short-circuit answers truth-empty
-    /// before any classification runs, so the terminal path never pays the probe. Cost: one extra backend
-    /// HEAD per EMPTY table-root enumeration only (attach/load-time); the non-empty hot path is untouched.
-    void confirmPoolIdentityForEmptyEnumeration(const std::string & path) const;
 
     /// A pool opened as a standalone, UNPUBLISHED view: never touches `cas_store`/`part_access`/
     /// `gc_scheduler` -- the caller owns it entirely and drops it when done.
@@ -821,17 +894,10 @@ private:
     /// themselves in their per-shape arms, exactly as before this refactor.
     DirRoute classifyDirectory(const std::string & path) const;
 
-    /// Build the GC round sink: the std::function the scheduler calls per Start/Finish. Captures the
-    /// weak `Context` reference, converts the POD GcRoundLogRecord into a
-    /// ContentAddressedGarbageCollectionLogElement, and appends it to the SystemLog (best-effort).
-    /// Returns an empty sink when context is null.
+    /// Build the GC round sink: the std::function the scheduler calls per Start/Finish. Calls the test hook,
+    /// then converts the POD GcRoundLogRecord into a ContentAddressedGarbageCollectionLogElement and adds it
+    /// to the process-wide `cas_gc_log` queue (best-effort). Returns only the test hook when context is null.
     Cas::GcRoundLogger makeGcRoundLogger() const;
-
-    /// Builds the per-event CAS audit sink: the `std::function` the pool calls on every
-    /// content-addressed decision. Captures the weak `Context` reference, converts the decoupled Core POD
-    /// `Cas::CasEvent` into a ContentAddressedLogElement, and appends it to the SystemLog
-    /// (best-effort). Returns an empty sink when context is null (unit tests).
-    Cas::CasEventSink makeCasEventSink() const;
 
     /// Backing state for the `*ForTest` promote fault-injection/hook seam declared above. Empty in
     /// production (no test ever arms them); consulted only by `ContentAddressedTransaction::publishStaging`.
@@ -848,6 +914,7 @@ private:
     /// TOCTOU tests). Empty in production; a `const` GC verb reads it and calls the const-qualified
     /// `std::function::operator()`, so it needs no `mutable`.
     std::function<void()> gc_verb_admit_window_hook_for_test;
+    std::function<void()> gc_stop_after_early_signal_hook_for_test;
     std::function<void(const Cas::GcRoundLogRecord &)> gc_round_row_hook_for_test;
 };
 

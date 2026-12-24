@@ -1,5 +1,5 @@
 ---
-description: 'The Cas::Backend storage seam, its token contract, the per-provider conditional-write dialects, and the mount-time capability probe.'
+description: 'The Cas::Backend storage seam, the request engine above it, the token contract, the per-provider conditional-write dialects, and the mount-time capability probe.'
 sidebar_label: 'Backend abstraction'
 sidebar_position: 11
 slug: /antalya/cas/architecture/backend
@@ -9,145 +9,194 @@ doc_type: 'reference'
 
 # Backend abstraction {#backend-abstraction}
 
-Every protocol described elsewhere in this set — blobs, manifests, refs, mounts, GC — is written
-against one interface, `Cas::Backend` (`Backend/CasBackend.h`). It is a token-aware storage seam:
-every present key has exactly one current incarnation identified by an opaque `Token`, and
-`putOverwrite`/`casPut` succeed only against the expected current token (or expected absence).
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
 
-## The interface {#interface}
+All CAS protocols (blobs, manifests, refs, mounts, GC) reach the object store through two layers in `Backend/`:
 
-| Method | Contract |
+| Layer | Class | Owns |
+|---|---|---|
+| Transport | `Cas::Backend` (`CasBackend.h`) | One request to the store. No retries, no fence, no clock. |
+| Request engine | `CasRequests` and `CasOperation` (`CasRequests.h`) | Handles every ordinary pool operation. Fence checks, deadlines and the retry policy. Mount setup also asks `Backend` directly for its capability checks, because an admitted operation has no route back to it (`CasPool.cpp`). |
+
+Every present key has one current incarnation, named by an opaque `Token`. A conditional write or delete succeeds only against the token it names, or against absence.
+
+## Backend primitives {#interface}
+
+| Primitive | Contract |
 |---|---|
-| `get` / `getStream` | Read bytes (or a forward-only stream, for write-once objects) plus the token of the incarnation read |
-| `head` | Existence, size, token, and metadata without reading the body |
-| `putIfAbsent` | Create a write-once metadata/control object only when absent; `PreconditionFailed` is a returned outcome, never an exception |
-| `publishBlob` | Publish a complete blob unconditionally by streaming rewrite or native same-store copy; it makes no lifecycle decision and returns no token |
-| `putOverwrite` | Replace the current object only when its token equals `expected`; a mismatch is a returned outcome |
-| `casPut` | `expected == nullopt` ⇒ create-if-absent CAS (used for the first write of a root object); a set `expected` conditionally replaces that exact incarnation |
-| `deleteExact` | Delete only the incarnation named by `token`; a token mismatch (`TokenMismatch`) leaves the object untouched and is distinguished from `NotFound` |
-| `list` | One page of keys under a prefix, resumed by the backend's own cursor |
-| `supportsListTokens` | Whether `list` can surface a per-key incarnation token, letting GC discovery skip an unchanged root shard without a `GET` |
+| `read` | Bytes of the object and the token of the incarnation read |
+| `head` | Existence, size and token, without the body |
+| `list` | One page of keys under a prefix, resumed by the backend's cursor |
+| `write` | `expected_value == nullopt`: create if absent. Otherwise replace only the incarnation named by the token. A lost precondition is a returned outcome, not an exception |
+| `stream` | Read of a write-once object as a forward-only stream |
+| `publish` | Unconditional blob publication, by streaming rewrite or native same-store copy. It makes no lifecycle decision and returns no token |
+| `remove` | Delete only the incarnation named by the token. The result is `Removed`, `Gone` or `Mismatch`, and says whether the store created a delete marker |
+| `removeManyWriteOnce` | Delete up to 1000 write-once keys in one request |
+| `removeManyIfTokensMatch` | Batch delete with one token per key |
+| `probeSentinelRaw`, `dialect`, `attemptTimeoutMs`, `attemptEnvelopeMs`, `refreshCredentials`, `supportsListTokens` | Capability and timing queries |
+| `checkPoolPreconditions`, `checkSkipAccessCheckSupport`, `checkConditionalWriteSingleAttemptSupport` | Mount gates, see [the capability probe](#capability-probe) |
 
-`deleteExact`, `putIfAbsent`, and `putOverwrite`/`casPut` are safety-critical for exact deletion,
-write-once metadata/control objects, and mutual exclusion. Blob-body publication deliberately has
-different semantics: `PartWriteTxn::ensureBlobPresent` owns `HEAD`, the read of the deletion intent, and proof;
-`publishBlob` only moves the selected bytes.
+Blob-body publication has different semantics from the conditional primitives. `PartWriteTxn::ensureBlobPresent` owns the `HEAD`, the read of the deletion intent and the proof; `publish` only moves the selected bytes.
 
-Writer readiness is represented by `BlobDependencyProof`, not by token presence. `Materialized`
-means the writer observed a present body whose deletion intent is absent, or completed publication. `TrustedManifest` means a durable source manifest proves the blob and requires no
-blob I/O. Pending state and writer tokens are not stored in the dependency record.
+Writer readiness is represented by `BlobDependencyProof`, not by token presence. `Materialized` means the writer saw a present body whose deletion intent is absent, or finished publication. `TrustedManifest` means a durable source manifest proves the blob and needs no blob I/O.
 
-**`TOKEN ⟹ CONTENT`** is the one contract item the capability probe cannot check: a token must
-uniquely identify the byte content of the incarnation it labels, so that a repeated token never
-means different bytes. The read-path decode cache skips a re-read on a token match, so a backend
-that recycled tokens across different content would serve stale manifests — a wrong-result bug, not
-merely inefficiency. `S3` `ETag`s are content-derived; the in-memory and emulated backends mint a
-strictly monotonic sequence that is never reused. This remains a standing requirement of every
-backend implementation, not a property the probe verifies.
+## Request engine {#request-engine}
+
+`CasOperation` verbs:
+
+| Verb | What it does |
+|---|---|
+| `read`, `head`, `list`, `forEachListedKey` | Reads and paged listing |
+| `stream`, `publish` | Write-once stream and blob publication |
+| `create`, `replace` | Conditional create and conditional replace |
+| `readModifyWrite`, `readModifyWriteOnPresence` | Read, change, write under the token read; repeat on a lost race |
+| `remove`, `removeCurrent`, `removeCurrentFound` | Exact-token delete; the `Current` forms read the token first |
+| `removeManyWriteOnce`, `removeManyByConditional` | Batch deletes |
+| `probeSentinel` | Probe of the mount-time sentinel |
+
+A write ends as one of `Committed`, `Declined`, `Conflict`, `Refused` or `GaveUp` (`CasWriteResult.h`). `GaveUp` carries the reason: deadline, lost fence, unresolved outcome or too many attempts.
+
+### Retries and bounds {#retries}
+
+`SlowDown`, `5xx` and timeouts are ambiguous: the write may have landed. The engine resolves them with a read, then retries. Only a definite refusal (malformed request, entity too large, access denied that no credential refresh fixes) is not retried.
+
+| Rule | Value |
+|---|---|
+| Retry policies (`CasRetry.h`) | `standard`, `once`, `within`, `untilLeaseSafe`, `untilDefinitive` |
+| Backoff after a fault | uniform in `[0, min(5000, 200 << (attempt - 1))]` ms |
+| Window of one request | `cas_request_window_ms`, counted from the start of that request |
+| Budget of one HTTP attempt | `cas_attempt_timeout_ms` |
+| Decisions of one conditional update | at most 100; then `NETWORK_ERROR`, message `did not converge after 100 decisions` |
+| Recovery walks of a table | at most 8; the eighth failure surfaces its own error |
+| Blob publication attempts | at most 8 (`CasPartWriteTxn.cpp`); each retry publishes a fresh envelope |
+
+The window and the attempt envelope are validated against each other and against the lease TTL when a disk opens. The formulas and the refusal messages are on the [configuration](/antalya/cas/configuration) page.
+
+Every request has its own window. A series of requests is bounded only by the deadlines the requests share: the mount lease, and the `--timeout` of an offline tool. A killed query ends a loop at the next failed answer from the store. `SYSTEM CAS GC STOP` stops the catalog updates of GC at their next attempt.
+
+A lost race pauses before the next attempt. The first lost race retries at once. After the n-th lost race in a row the base pause is `min(750, 40 * (n - 1))` ms, plus a random addition of up to a quarter of it: at most 937 ms. 100 lost races cost about 75 s of pauses (67 to 84 s). A race lost on a transport fault is paced as a fault, and the next lost race counts as a first one.
+
+An update may start from a cached value without a read. If the cache is stale, the store refuses the write, and the update reads and writes again at once, without a pause and without counting a lost race. 100 decisions can therefore send 101 conditional writes.
+
+Profile events: `CASRequestReissue` counts every retry the engine admits, including a retry that ends before it sends. `CASBlobPublishAttemptFailed` counts a failed publication attempt that counts toward the 8, the eighth included. `CASBlobPublishGaveUp` counts publications that ended with an exception after at least one failed attempt.
+
+### Hot keys {#hot-keys}
+
+`CasHotKeys` (`CasHotKeys.h`) is a per-pool write lane for a key that many writers of one server update. The ref catalog (`cas/ref_catalog`) uses it. Compare-and-swap is needed only against other servers, so the lane orders the writers inside one server:
+
+- One conditional write per key is in flight at a time. Waiters take a FIFO ticket and re-check their own fence, lease and deadline while they wait.
+- The lane caches the last object it saw per key. The cache is a hint: a stale entry costs one `412` and one read to resolve.
+- A `Conflict` is a lost race against another server. The caller submits again after `Retry::conflictBackoff`, starting with a read.
+
+GCS limits repeated writes to one object name to about one per second. The catalog is the only name written often enough to meet it: twice at namespace creation and once at `DROP`. A ref-log transaction creates a new key, so it never repeats a name.
+
+## Token contract {#token-contract}
+
+A token must name exactly the bytes it was read with, so that a conditional write or delete replaces or deletes those bytes and nothing else. The capability probe cannot check this. Every backend must provide it:
+
+- A repeated token at a key means unchanged bytes. `S3` ETags are content-derived.
+- A blob body token never recurs. The blob header carries a fresh incarnation tag, so a rewrite of equal content still gets a new token. A deletion intent and an exact-token delete each name one incarnation. A store that gave a later body an earlier body's token would let a writer adopt a body that GC is deleting.
+- A token must render to the pool's recorded dialect. The probe checks this on its own scratch object.
 
 ## Provider dialects {#dialects}
 
-`ObjectStorageBackend` (`Backend/CasObjectStorageBackend.cpp`) wraps one `IObjectStorage` and picks
-its token dialect from `IObjectStorage::conditionalOpsUseGenerationTokens`:
+`ObjectStorageBackend` (`Backend/CasObjectStorageBackend.cpp`) wraps one `IObjectStorage`. The pool records the dialect in `_pool_meta`.
 
-| Dialect | Token type | How a conditional write is expressed |
+| Dialect | Token | How a conditional write is expressed |
 |---|---|---|
-| `AWS` (default) | `ETag` | `If-None-Match: *` / `If-Match: <etag>` sent as-is |
-| `GCS` | `Generation` | The backend rewrites conditional headers before the request goes out: `If-None-Match: *` becomes `x-goog-if-generation-match: 0`, and `If-Match: <etag>` becomes `x-goog-if-generation-match: <generation>` (`applyGcsConditionalDialectToRequest`, `IO/S3/GCSConditionalDialect.cpp`) |
+| `etag` | `ETag` | `If-None-Match: *` and `If-Match: <etag>` as is |
+| `generation` | Generation number | The backend rewrites the headers: `If-None-Match: *` becomes `x-goog-if-generation-match: 0`, `If-Match` becomes `x-goog-if-generation-match: <generation>` (`applyGcsConditionalDialectToRequest`, `IO/S3/GCSConditionalDialect.cpp`) |
+| `emulated` | File ETag, or `etag#N` after a rewrite with an unchanged ETag | `LocalObjectStorage` only. A token is valid for one process, so this is for tests and single-node use. |
 
-The GCS dialect is opted into by client configuration (`http_client = gcs_hmac` or `gcp_oauth`), not
-auto-detected from the endpoint host. Within such a disk it applies only to `CAS`'s own requests;
-ordinary reads, writes, copies, and all blob-body publications through the same disk keep standard
-`ETag` semantics. Every conditional non-blob write rejects conditional `CompleteMultipartUpload`
-rather than silently dropping the precondition, so create-if-absent artifacts (`putIfAbsent` and
-`casPut` with no expected token) and conditional replacements (`putOverwrite` and `casPut` with an
-expected token) take the single-`PUT` path on a generation-dialect backend. Unconditional
-`publishBlob` uses Default request mode and ordinary multipart policy, including above the
-conditional cap.
+`CasInMemoryBackend` is the in-memory test backend. Its tokens are strictly monotonic.
 
-With `http_client = gcs_hmac`, requests are signed with Google's native `GOOG4-HMAC-SHA256` scheme,
-and the request is deliberately normalised to `x-goog-` prefixes before signing. Every `x-amz-*`
-header must therefore have a known GCS counterpart before signing, and one that does not is refused
-with an error naming it. Two configurations reach that refusal: server-side encryption, whether
-KMS-based or with a customer-supplied key, because GCS expresses encryption through a different
-contract than `x-amz-server-side-encryption*`; and any custom `x-amz-*` header set on the disk with
-`<header>`. Both fail with a clear error rather than being sent under a guessed `x-goog-` name GCS
-would not honour. Configure such a disk against an AWS-compatible endpoint instead.
+Do not set `If-Match`, `If-None-Match` or `x-goog-if-generation-match` with `<header>` on a CAS disk. The header goes on every request, so the store can evaluate it instead of the request's own condition: CAS can misread the outcome, and the S3 error counters can be wrong.
 
-`gcs_max_conditional_put_bytes` bounds every conditional non-blob `PUT` on a generation dialect,
-including create-if-absent metadata/control artifacts and conditional replacements. It does not
-apply to blob publication because the writer neither consumes nor records the write-response
-generation.
+### GCS {#dialect-gcs}
 
-The two authentication paths clean up differently, and neither renames headers wholesale. On
-`gcs_hmac` every request the client sends — marked or not — goes through
-`prepareGcsRequestForGoog4Authentication`, which drops the stale AWS signing artifacts and then
-resolves each remaining `x-amz-*` header against an explicit per-header rule table, raising an error
-naming any header for which there is no rule. On `gcp_oauth` only a marked request is touched at all,
-by `prepareGcsRequestForOAuthAuthentication`: it removes the AWS signing artifacts so the Bearer
-token is the sole credential and passes every other `x-amz-*` header through unchanged.
+The GCS dialect comes from client configuration (`http_client = gcs_hmac` or `gcp_oauth`), not from the endpoint host. It applies only to CAS's own conditional requests. Ordinary reads, writes, copies and blob publications on the same disk keep `ETag` semantics.
 
-Azure Blob Storage's REST API documents equivalent conditional headers (`If-None-Match`,
-`If-Match`), but no third dialect exists in this backend yet — `IObjectStorage`'s Azure
-implementation does not currently wire up a `CAS` conditional path, so Azure is untested by the
-capability probe below, not merely a slower-verified third case.
+- A conditional write is one `PUT`. A conditional `CompleteMultipartUpload` throws `LOGICAL_ERROR` in the rewrite, and the writer throws `NOT_IMPLEMENTED` before it starts a conditional multipart upload. `gcs_max_conditional_put_bytes` bounds the size of a conditional `PUT`. It does not apply to blob publication.
+- On `gcs_hmac` every request goes through `prepareGcsRequestForGoog4Authentication`. It drops the AWS signing artifacts and resolves each `x-amz-*` header by a rule table: `x-amz-meta-*`, `storage-class`, `copy-source`, `copy-source-range` and `metadata-directive` map to `x-goog-*` names; `sdk-checksum-algorithm` and `checksum-*` are consumed; `x-amz-trailer` and `x-amz-decoded-content-length` (aws-chunked) are rejected. An `x-amz-*` header without a rule fails with `BAD_ARGUMENTS` naming it. Two configurations reach that refusal: server-side encryption, and a custom header set with `<header>`. Use an AWS-compatible endpoint for such a disk.
+- On `gcp_oauth` only a marked request is touched, by `prepareGcsRequestForOAuthAuthentication`. It removes the AWS signing artifacts, so the Bearer token is the only credential. Other `x-amz-*` headers pass unchanged.
+- Bucket versioning must be off, see [the capability probe](#capability-probe). `skip_access_check` is refused.
 
-## Exact-token delete, per provider {#exact-token-delete}
+### Azure {#dialect-azure}
 
-`CasOperation::remove` sends a conditional `DELETE` naming the token as a precondition:
-an `If-Match`-style delete on `AWS` (`ETag`), a generation-match delete on `GCS`. A precondition
-failure is reported as a token mismatch, never as
-an exception; the object is left untouched. The result also says whether
-the backend created a delete marker instead of actually removing the object, which the capability
-probe rejects: a bucket with versioning enabled would let `CAS` "delete" a blob without freeing any
-storage, and GC would silently stop reclaiming. A `404` without a body carries no `NoSuchKey` and does not
-prove the key is absent: the one-key delete retries it, and when the retries run out the row fails and the
-next round tries again.
+Azure Blob Storage has equivalent conditional headers, but `IObjectStorage`'s Azure implementation has no CAS conditional path. Azure is not supported and the probe does not cover it.
 
-## The capability probe {#capability-probe}
+## Exact-token delete {#exact-token-delete}
 
-The probe runs a throwaway-key battery when a writable
-disk starts, described in full on the [bucket requirements](/antalya/cas/bucket-requirements) page. It is
-fail-closed: any check that does not pass throws, usually `NOT_IMPLEMENTED`, naming the specific failure (a store's own refusal keeps the store's error code), and
-the mount refuses to become writable. The one tolerated exception is a versioning probe that cannot
-answer at all, described in the first bullet below. The conditional batch delete check is optional: it
-fails the mount only on a delete marker, an access or credentials error on its batch request, on one of its keys or on a read, an internal error
-(`LOGICAL_ERROR`) or an exception that is neither a `DB::Exception` nor a `Poco::Exception`, and any other
-failure leaves GC on one-key deletes. Two further gates run as the battery's opening steps, and one
-sits genuinely alongside it. The distinction matters: because the versioning check runs *inside* the
-battery, skipping the battery used to skip it too, which is exactly why the third gate exists.
+`CasOperation::remove` sends a `DELETE` that names the token: `If-Match` on `etag`, generation match on `generation`. A lost precondition is `Mismatch`, never an exception, and leaves the object untouched. The result also says whether the store created a delete marker instead of removing the object.
 
-- `checkPoolPreconditions` — inside the battery. On the `GCS`-dialect combination only, checks that
-  bucket versioning is off. A confirmed `Enabled` throws: what `CAS` would do on a versioned bucket is
-  delete objects it believes it reclaimed. An inconclusive probe — the credential may not read the
-  bucket's versioning configuration, or the backend cannot answer at all — logs a warning and lets
-  the mount proceed, since it is not evidence of a versioned bucket; verifying it then falls to the
-  operator, as it already does for soft delete.
-- `checkSkipAccessCheckSupport` — alongside the battery, in the skip branch of `Pool::open`, since it
-  is the gate that decides whether the battery may be skipped at all. It asks whether the backend may serve a writable mount that skips the
-  battery at all. The `GCS`-dialect combination refuses, so `skip_access_check = true` cannot reach a
-  writable generation-token mount; every other backend still skips only its permitted access-check
-  I/O. This is what makes the exact-token delete check below unskippable on an *ordinary* writable
-  mount. Decommissioning a pool member is the deliberate exception — it opens writable with the
-  battery skipped and logs one line naming what went unverified (versioning, conditional writes,
-  list-after-write), because the fail-closed tradeoff inverts there: refusing an ordinary mount costs
-  availability and protects data, whereas refusing a decommission strands a pool with a dead replica
-  in it and leaves the operator no way forward.
-- The single-attempt conditional-write check — runs on every ordinary writable start, with or without `skip_access_check`. Refuses to mount writable unless the underlying
-  object storage supports a single-HTTP-attempt retry profile for conditional writes. A hidden SDK
-  retry can outlive the writer's mount lease and obscure whether a conditional operation actually
-  committed, so retries on the conditional path must be explicit CAS state-machine transitions, not
-  transparent client behavior.
+A delete marker is unacceptable: on a versioned bucket CAS would "delete" a blob without freeing storage, and GC would stop reclaiming. The probe rejects it, and `CAS_DELETE_MARKER` is thrown after mount if one appears.
 
-Blob publication is unconditional and does not use that profile, but its object-creating request
-(`PutObject`, `CopyObject`, `CompleteMultipartUpload`) is also sent once. On a store with
-content-derived ETags, a resent body that lands after GC deleted its incarnation brings that ETag
-back, and the pending exact-ETag delete then removes a live body. The request runs on a clone of the
-disk client with the disk's `request_timeout_ms`, no adaptive first-attempt timeouts, and the connect
-timeout capped as for the control plane. `CreateMultipartUpload`, `UploadPart` and `UploadPartCopy`
-keep the disk client's retries.
+A `404` without a body carries no `NoSuchKey` and does not prove the key is absent. The one-key delete retries it. When the retries run out, the row fails and the next GC round tries again.
 
-A third staging check requires `supportsCopyMode(ObjectStorageCopyMode::NativeOnly)` when
-`cas_staging_backend = s3`. Writable mount fails closed when native same-store copy is unavailable; it
-does not silently fall back to local staging. Ordinary non-CAS `copyObject` fallback behavior is
-unchanged.
+## Capability probe {#capability-probe}
+
+A writable disk runs a battery of checks on scratch keys at start. The [bucket requirements](/antalya/cas/bucket-requirements) page lists what a store must do. The battery is fail-closed: a check that does not pass throws, usually `NOT_IMPLEMENTED`, naming the failure (a store's own refusal keeps the store's error code). The mount then refuses to become writable.
+
+Order in `Pool::open`, after the zero-write residual check:
+
+| `skip_access_check` | Steps |
+|---|---|
+| off | 1. `checkPoolPreconditions` and `checkConditionalWriteSingleAttemptSupport`, before any write. 2. `runCapabilityProbe` on `<prefix>/_probe/<128-bit hex>`. 3. `runIntentPrefixProbe` on `blob-intents/`. 4. `pinConditionalBatchDeleteSupport`. |
+| on | `checkSkipAccessCheckSupport`, then `checkConditionalWriteSingleAttemptSupport`, then one log line naming what went unverified. |
+
+`openForDecommission` skips the battery and does not call `checkSkipAccessCheckSupport`. Refusing an ordinary mount costs availability and protects data. Refusing a decommission would strand a pool with a dead member in it and leave the operator no way forward.
+
+### Gates {#probe-gates}
+
+- `checkPoolPreconditions`: on the generation dialect, checks that bucket versioning is off. A confirmed `Enabled` throws. A probe that cannot answer (the credential may not read the versioning configuration, the backend cannot report it, or the probe timed out) logs a warning and lets the mount proceed. A refusal here would turn a missing grant into an outage. The operator must check versioning instead. The probe uses the control-plane single-attempt profile and the `cas_attempt_timeout_ms` budget, and runs once per disk start. A remount after a lost lease does not repeat it.
+- `checkSkipAccessCheckSupport`: decides whether the battery may be skipped at all. The generation dialect refuses with `NOT_IMPLEMENTED`, so the exact-token delete check is unskippable on an ordinary writable mount there.
+- `checkConditionalWriteSingleAttemptSupport`: runs on every writable start, with or without `skip_access_check`. The mount refuses unless the object storage can send a conditional write as one HTTP attempt. A hidden SDK retry can outlive the writer's lease and hide whether the write committed. Retries on the conditional path must be explicit engine transitions.
+
+### Probe steps {#probe-steps}
+
+`runCapabilityProbe` works on one scratch key. The steps are in `Backend/CasProbe.cpp`, the reasons in
+[why each request is needed](#probe-why). Three checks are easy to miss:
+
+- A stale token must be refused by a replace and by a delete. This catches a store that ignores `If-Match`.
+- The token of a `HEAD` must have a canonical form: a blob incarnation is compared only in that form.
+- A delete must not create a delete marker (`CasProbe: remove succeeded but created a versioning delete marker`).
+
+### Conditional batch delete {#probe-batch-delete}
+
+The optional probe tells GC whether `DeleteObjects` honors per-key tokens. It is skipped on the generation dialect and when `batchDeleteKeyLimit` is below 4 (`kConditionalBatchProbeKeys`): `objects_chunk_size_to_delete` below 4, or `support_batch_delete = false`. A skip logs `Conditional batch delete probe skipped` with the reason.
+
+The probe creates three keys, replaces one so its token is stale, and sends one `removeManyByConditional` under `Retry::once` with four entries: a matching key, the stale key, a matching key, an absent key. It expects `Removed`, `Mismatch`, `Removed`, `Gone`. Then it reads the keys back. Both matching objects must be gone and the replaced one must remain.
+
+| Result | Effect |
+|---|---|
+| All as expected | Logs `Conditional batch delete probe passed` |
+| `LOGICAL_ERROR`, `CAS_DELETE_MARKER`, an access or credentials error on the request, on one key or on a read, or an exception that is neither `DB::Exception` nor `Poco::Exception` | The mount fails |
+| Anything else (a rejected request such as `NotImplemented`, `InvalidRequest`, `InvalidArgument` or `MalformedXML`, an unexpected valid outcome, a timeout, a missing key in the response, a refused write of a scratch key, a wrong state on read-back) | Logs `Conditional batch delete disabled for '<prefix>': <reason>`. GC deletes one key per request |
+
+Access errors are `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken` and `AccountProblem`. For a missing key the store must return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a [retry with the original ETag](/antalya/cas/architecture/garbage-collection#conditional-batch-delete). GC can still use ordinary `DeleteObjects` to clean up `blob-intents/` on stores that support it.
+
+### Why each request is needed {#probe-why}
+
+| Requirement | Why |
+|---|---|
+| Read-after-write on a fresh key | Point reads must see what was just written: recovery and GC read records by exact key |
+| Conditional create | Write-once creation of manifests and control and log objects |
+| Conditional overwrite | The one mutual-exclusion primitive: mount leases, `gc/state` |
+| Unconditional complete-object publication | An absent or condemned body is replaced atomically |
+| Native same-store copy, with `cas_staging_backend = s3` | The first absent staged publication copies its complete object without a client-side fallback |
+| Exact-token delete | GC deletes only the incarnation it condemned, never a replacement |
+| Ranged same-store copy (`UploadPartCopy`), backups only | A `BACKUP` to an `S3(...)` destination on the pool's own endpoint copies a payload without its header. Optional, see [the copy path](/antalya/cas/operations/backup#copy-path) |
+| Ranged `GET` | A read of a blob-backed file asks for a bounded range of its blob, so no separate header read is needed |
+| `LIST` with a resumable cursor | GC discovery and the orphan-manifest sweep page through the pool without an index |
+| No versioning, no delete markers | A delete marker over a live key breaks exact-token semantics |
+| `GET` of an absent key answers `404` | Reusing a present body whose token has a canonical form reads the intent of that body. `404` means no intent exists now, so the body is reused. `200` means an intent exists, so the body is published again. Any other answer, including `403`, fails the part write. A body without a canonical token skips the read and is published again. Adopting a body by evidence from a committed manifest makes neither request |
+
+## Blob publication requests {#blob-publication}
+
+Blob publication is unconditional and does not use the single-attempt conditional profile, but its object-creating request (`PutObject`, `CopyObject`, `CompleteMultipartUpload`) is also sent once. On a store with content-derived ETags, a resent body that lands after GC deleted its incarnation brings that ETag back, and the pending exact-ETag delete then removes a live body.
+
+The request runs on a clone of the disk client (`S3ObjectStorage::objectCreationClient`) with the disk's `request_timeout_ms`, no adaptive first-attempt timeouts, and the connect timeout capped as for the control plane. `CreateMultipartUpload`, `UploadPart` and `UploadPartCopy` keep the disk client's retries.
+
+For the publication sequence and retry rules, see [blob publication](/antalya/cas/architecture/blob-protocol). For staging and the native copy requirement, see the [part lifecycle](/antalya/cas/architecture/part-lifecycle#protocol).

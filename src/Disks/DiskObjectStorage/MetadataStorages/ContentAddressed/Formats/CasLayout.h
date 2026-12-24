@@ -406,6 +406,23 @@ public:
         return gcGenAttemptPrefix(generation, attempt) + "fold_seal";
     }
 
+    /// The generation a key under `<prefix>/gc/gen/` names: its first segment after that exact prefix, a canonical
+    /// decimal followed by `/`. `std::nullopt` for any other shape. Never throws.
+    std::optional<uint64_t> generationOfGcGenKey(std::string_view key) const;
+
+    /// The attempt of `key` when it is exactly `foldSealKey(generation, attempt)` for a canonical `attempt`, else
+    /// `std::nullopt`. Parses after the exact generation prefix, so a pool prefix that itself contains `/attempt/`
+    /// does not hide the seal. Never throws.
+    std::optional<uint64_t> foldSealAttemptOf(std::string_view key, uint64_t generation) const;
+
+    /// Advisory statistics of one fold, an attempt-scoped object of its own:
+    /// <prefix>/gc/gen/<generation>/attempt/<attempt>/fold_stats.zst. The `.zst` suffix comes from the
+    /// traits table, as for the outcome log.
+    String foldStatsKey(uint64_t generation, uint64_t attempt) const
+    {
+        return gcGenAttemptPrefix(generation, attempt) + "fold_stats" + String(storedSuffix(FormatId::FoldStats));
+    }
+
     /// One blob-target in-degree/delta run segment:
     ///   <prefix>/gc/gen/<generation>/attempt/<attempt>/blob_target/<shard>/<seq>
     String blobTargetRunKey(uint64_t generation, uint64_t attempt, uint64_t shard, uint64_t seq) const
@@ -446,13 +463,14 @@ public:
     /// component (the hex digest), which stays correct regardless of the algo segment (`CasGc.cpp` /
     /// `CasFsck.cpp` already do this via `rfind('/')`).
     ///
-    /// The S3-staging area lives under `<prefix>/staging/<mount_id>/` — a distinct top-level sibling of
-    /// `blobs/`, `cas/ns/`, and
-    /// `cas/manifests/`, never a sub-path of any of them. Every GC blob-discovery LIST (`CasGc.cpp`,
-    /// `CasFsck.cpp`) enumerates ONLY this `blobsPrefix()`, so a `staging/` object can never be listed,
-    /// HEAD'd, or condemned as an orphan blob — `Cas::sweepOwnMountStaging` (`CasStagingSweeper.h`) is
-    /// the sole reclaimer of `staging/` debris.
+    /// The S3-staging area `<prefix>/staging/<mount_id>/` is a sibling of `blobs/`, never under it, so no
+    /// listing of `blobsPrefix()` shows a staged object; `Cas::sweepOwnMountStaging` reclaims `staging/` debris.
     String blobsPrefix() const { return prefix + "/blobs/"; }
+
+    /// Temporary files of a local (emulated) pool's blob publications, renamed into `blobs/` when complete. Not pool
+    /// data: no listing of a pool family reaches it; the bootstrap residue LIST of the pool root sees it and skips it.
+    static constexpr std::string_view kPublicationTempDir = "_tmp";
+    String publicationTempPrefix() const { return prefix + "/" + String(kPublicationTempDir) + "/"; }
 
     /// One mount's S3 staging area: `<prefix>/staging/<server_root_id>/`.
     String stagingPrefix(const String & server_root_id) const { return prefix + "/staging/" + server_root_id + "/"; }
@@ -527,12 +545,6 @@ public:
     {
         return prefix + "/cas/ref_catalog";
     }
-
-    /// Public validator for a namespace reconstructed from an untrusted listed key (GC ref intake):
-    /// `parseRefObjectKey` returns the namespace without checking its shape, so a
-    /// consumer that will act on it must re-validate. Throws BAD_ARGUMENTS on a malformed namespace,
-    /// exactly as every key-building method does.
-    void validateNamespace(const RootNamespace & ns) const { checkNamespace(ns); }
 
     /// The pool's root key prefix, i.e. the constructor's `prefix_` verbatim. Exposed for diagnostics
     /// only (e.g. scoping a free-function's log line to the pool it operates on when no LoggerPtr is

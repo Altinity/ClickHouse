@@ -1,7 +1,11 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcLiveState.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 #include <Common/ThreadPool.h>
+#include <Interpreters/Context_fwd.h>
 #include <base/types.h>
 #include <base/defines.h>
 #include <atomic>
@@ -10,87 +14,11 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <span>
 
 namespace DB::Cas
 {
-
-/// The decoupled, pure-data record the Disks-layer GC scheduler emits per round. It carries NO
-/// Interpreters dependency: the metadata storage converts it into a
-/// ContentAddressedGarbageCollectionLogElement and forwards it to the SystemLog. Keeping it a plain
-/// POD lets the scheduler (and its unit tests) stay free of the system-log machinery.
-struct GcRoundLogRecord
-{
-    /// `Phase`: one row per GC phase of the round, carrying that phase's own duration, semantic counts,
-    /// and `ProfileEvents` delta. Emitted between the round's `Start` and `Finish`, correlated with them
-    /// by `round_id`.
-    enum class EventType { Start, Finish, Phase };
-    /// `Deferred`: the round acquired the lease and took the skip-unchanged fast path (`RoundReport::deferred`)
-    /// -- no fold, no pre-CAS deletes, no `gc/state` CAS. Distinct from `Success` so a reader of
-    /// `system.cas_gc_log` (or this scheduler's own log line) can tell a round
-    /// that genuinely folded and found nothing apart from one that never folded at all.
-    /// `Aborted`: the round threw an exception whose code names a transient condition (backend
-    /// unavailability, a lost lease, a concurrent leader) -- the next scheduled round retries it and
-    /// nothing durable is wrong. `Stopped`: the same transient class, observed after the pool's
-    /// teardown began -- a correlation, not a cause: the engine reports a refused teardown fence
-    /// exactly like a lost mount fence, so the flag is the only witness, and the row says so honestly
-    /// rather than reading a clean restart as a backend incident. `Stopped` also names a round that ended
-    /// at a scheduler stop it observed itself (`Gc::roundStopObserved`), and a manual round that ended with
-    /// `QUERY_WAS_CANCELLED` or with a transient code while its query was stopped. `Failed` is reserved for everything
-    /// else (a logic error, corrupted data, an unclassified code): fail-closed, an unrecognised
-    /// failure reads as real -- during a teardown too.
-    enum class Outcome { Unknown, Success, NotALeader, Failed, Deferred, Aborted, Stopped };
-    enum class Trigger { Scheduled, Manual };
-
-    EventType event_type = EventType::Start;
-    Outcome outcome = Outcome::Unknown;   /// Unknown until a round finishes
-    Trigger trigger = Trigger::Scheduled;
-    String disk_name;
-    String srid;          /// server_root_id of the mount that ran this round (this pool's poolConfig())
-    String gc_id;        /// hex of the scheduler's gc_id
-    UInt64 round = 0;
-    UInt64 candidates_marked = 0;
-    UInt64 objects_deleted = 0;
-    UInt64 objects_absent = 0;
-    UInt64 objects_replaced = 0;
-    UInt64 objects_spared = 0;
-    UInt64 manifests_deleted = 0;   /// owner-removed manifest bodies deleted, distinct from blob deletes
-    /// Counts for the three-stage deletion pipeline reported by `Cas::RoundReport`.
-    UInt64 entries_condemned = 0;   /// entries newly condemned into the retired list this round
-    UInt64 entries_intent_confirmed = 0;   /// entries newly floor-passed (published delete_pending) this round
-    UInt64 entries_bodies_deleted = 0;   /// pending exact-token blob deletes executed this round
-    /// Counts one failed `HEAD`, conditional `DELETE`, or refused re-delete enqueue
-    /// per affected `delete_pending` entry.
-    UInt64 entries_body_delete_failed = 0;
-    UInt64 fence_outs = 0;          /// expired mounts fenced-out by the round's heartbeat floor
-    UInt64 anomalies = 0;           /// fold clamps surfaced (never wedging) this round
-    UInt64 duration_ms = 0;
-    String error;
-    /// `getCurrentExceptionCode()` of the failure on an `Aborted`/`Failed` Finish row; 0 otherwise.
-    /// The structured twin of `error`: oracles and operators key on this, never on message wording.
-    Int32 error_code = 0;
-    /// On a `Start`/`Finish` row: the whole round's delta. On a `Phase` row: THAT PHASE's delta.
-    std::map<String, UInt64> profile_events;
-
-    /// Correlator for every row of ONE round attempt: a fresh random hex id minted per `runRoundLogged`
-    /// invocation and stamped on the `Start` row, every `Phase` row, and the `Finish` row.
-    ///
-    /// DELIBERATELY NOT `round`. `round` is 0 on `Start`, is only known after the round's single
-    /// `gc/state` CAS on a folding round, and does not exist AT ALL on a `NotALeader` round -- and the
-    /// rounds a reader most needs to reconstruct are exactly the ones that never got that far.
-    String round_id;
-    /// The GC phase this row describes; empty on `Start`/`Finish`. The literals are the ones passed to
-    /// `Cas::GcPhaseTimer` at each phase's single instrumentation site.
-    String phase;
-    /// Wall time of this phase. MICROseconds, not milliseconds: `round_commit` and
-    /// `parent_seal_read` are routinely sub-millisecond and the whole point of the row is seeing when
-    /// they are not.
-    UInt64 phase_duration_microseconds = 0;
-    /// Phase-specific semantic counts (`Phase` rows only). The per-phase verb counts ride
-    /// `profile_events` above instead, so no verb columns are invented.
-    std::map<String, UInt64> phase_metrics;
-};
-
-using GcRoundLogger = std::function<void(const GcRoundLogRecord &)>;
 
 /// True when an exception code names a condition that clears by itself -- the backend was unreachable
 /// or slow, or another actor legitimately moved shared state -- so the next scheduled round is the
@@ -98,16 +26,29 @@ using GcRoundLogger = std::function<void(const GcRoundLogRecord &)>;
 /// failure must read as a real one.
 bool isTransientGcRoundError(int code);
 
+/// The answer of `SYSTEM CAS GC REBUILD`: the request this server's scheduler queued.
+struct RebuildRequestReport
+{
+    /// The identity of the scheduler that runs the request; the `gc_id` of its `system.cas_gc_log` rows.
+    String gc_id;
+    /// The flag of the request now queued: the OR of the requests it joined, not the caller's own.
+    bool is_forced = false;
+    /// Whether a request was already queued, so this one merged into it.
+    bool joined = false;
+};
+
+/// Columns of `SYSTEM CAS GC REBUILD` after `disk_name`.
+std::span<const ReportField<RebuildRequestReport>> rebuildRequestReportFields();
+
 /// Paces regular content-addressed garbage-collection rounds for one pool. The scheduler does not
 /// implement the GC protocol: `Cas::Gc` owns lease acquisition, work deduplication, and the
 /// split-brain-safe round operations, so schedulers on different mounters may run independently.
 /// This class waits for a tick, runs one round, records its result, and retries after exceptions;
 /// round operations are idempotent, while `LOGICAL_ERROR` exceptions remain visible in the log.
 ///
-/// The background and heartbeat workers are `ThreadFromGlobalPool` instances. The background worker
-/// therefore has the attached `ThreadStatus` required by `ProfileEventsScope` for per-round
-/// `ProfileEvents` deltas. A manual round runs on the caller's thread; if that thread has no
-/// `ThreadStatus`, the per-round delta is omitted rather than making the GC round fail.
+/// The `ProfileEvents` of a round's rows are differences of the attempt's thread group counters
+/// (`gcAttemptCounters`), so they include the GC I/O workers. On a thread without a `ThreadStatus` they are
+/// omitted rather than making the GC round fail.
 class CasGcScheduler
 {
 public:
@@ -116,7 +57,8 @@ public:
         std::chrono::seconds interval_,
         const String & log_name,
         String disk_name_,
-        GcRoundLogger logger_ = {});
+        GcRoundLogger logger_ = {},
+        ContextPtr global_context_ = nullptr);
     ~CasGcScheduler();
 
     /// Starts the periodic round and heartbeat workers. Calling `start` more than once while the
@@ -128,8 +70,15 @@ public:
     /// Stops both workers, wakes them if they are waiting, and joins them before returning. It is
     /// safe to call `stop` when the scheduler is not running and from the destructor. It also clears
     /// the in-process `i_am_leader` hint (after the joins), so a stopped scheduler reports it no longer
-    /// leads GC; the durable `gc/state` lease is untouched (`SYSTEM CAS GC STOP`).
-    void stop();
+    /// leads GC; the durable `gc/state` lease is untouched (`SYSTEM CAS GC STOP`). A rebuild request still queued is
+    /// dropped and logged with `reason`.
+    void stop(std::string_view reason);
+
+    /// The first half of `stop`: marks the scheduler stopped and wakes its workers without waiting for them. The
+    /// round in flight ends at its next stop check. A caller that must wait for a lock a manual round holds calls
+    /// this first, so the rebuild that manual round waits behind ends. `stop` still joins. A rebuild request still
+    /// queued is dropped and logged with `reason`.
+    void requestStop(std::string_view reason);
 
     /// Whether `stop` was called since the last `start`. A background round asks it between ref-intake steps,
     /// so `stop` does not wait for a long intake to finish.
@@ -144,22 +93,36 @@ public:
     /// report so the SYSTEM command / tests can inspect it. Emits a Start + Finish record.
     Cas::RoundReport runOneRoundNow(GcRoundLogRecord::Trigger trigger = GcRoundLogRecord::Trigger::Manual);
 
-    /// Returns per-disk GC health for `system.cas_mounts`. The fields describing
-    /// rounds snapshot this scheduler's state, while `wedged_namespace_count` is read live from the
-    /// store's ref lanes; keeping the state here avoids process-global gauges colliding across disks.
+    /// Queues a baseline rebuild that the loop runs as its next round, with trigger `Rebuild`, and wakes the loop.
+    /// Reads `gc/state` once and throws `BAD_ARGUMENTS` with the refusal when the scheduler is stopped, when the
+    /// state is readable and `force` is false, or when another identity holds the lease; a state of a newer format
+    /// throws `UNKNOWN_FORMAT_VERSION`. An absent or undecodable state is queued with or without `force`. The
+    /// request is held in memory only and coalesces with one already queued; `stop` drops it.
+    RebuildRequestReport queueRebuild(bool force);
+
+    /// Per-disk GC health for the `CASGC*_<disk>` asynchronous metrics; per scheduler, so disks do not share a gauge.
     struct GcHealth
     {
         bool is_leader = false;
-        /// A round completed as leader, `Deferred` included; gates every use of the age.
+        /// A round completed as leader, `TooFewChanges` included; gates every use of the age.
         bool ever_succeeded = false;
-        Int64 pending_reclaim = 0;             /// cumulative condemned - executed deletes (this process)
         UInt64 last_success_age_seconds = 0;   /// seconds since the last led round; meaningful only when `ever_succeeded`
-        UInt64 wedged_namespace_count = 0;
     };
-    /// Takes a consistent-enough atomic snapshot for diagnostics. The returned counters are local
-    /// health indicators rather than durable GC state, and the wedged-namespace count is queried
-    /// directly from the store.
+    /// Local health indicators, not durable GC state.
     GcHealth gcHealth() const;
+
+    /// The pool statistics head this server shows, and whether it held the GC lease at its last round.
+    struct PoolStatisticsView
+    {
+        std::optional<Cas::FoldStatsHead> head;
+        bool is_leader = false;
+    };
+    /// For the asynchronous metrics and `system.cas_gc`. No store I/O; takes only the slot's short lock.
+    PoolStatisticsView poolStatistics() const;
+
+    /// A copy of what this scheduler does now, for `system.cas_gc`. Takes only the short `mutex`: never waits for a
+    /// round, a stop or store I/O.
+    GcLiveState liveState() const;
 
     /// Whether GC is quiescent right now: TRUE iff NO round is currently in flight on this scheduler
     /// (`round_in_flight` is held for the WHOLE round body via `SCOPE_EXIT` in `runRoundLogged`, on both the
@@ -214,12 +177,51 @@ private:
     /// The same hook is used by scheduled and manual rounds so both acquisition paths are protected.
     void onLeaseAcquired();
 
-    /// Run one round through the full logging path (Start record, ProfileEventsScope, Finish
-    /// record). Used by BOTH loop() and runOneRoundNow. Logging is best-effort - the logger sink
+    /// Runs the round of one attempt into `report` and returns how it ended. Fills `error` when the round returned
+    /// without doing what it was run for, and sets `is_refused_before_lease` when it refused before taking the GC lease.
+    using RoundBody = std::function<GcRoundLogRecord::Status(
+        Cas::RoundReport & report, const String & round_attempt_id, String & error, bool & is_refused_before_lease)>;
+
+    /// One round attempt: the kind of round its body runs, known before the body's first request, and the body.
+    struct Round
+    {
+        Cas::GcRoundKind kind;
+        RoundBody body;
+    };
+
+    /// Run one round through the full logging path (Start record, phase records, Finish record with the
+    /// attempt's `ProfileEvents` difference). Used by BOTH loop() and runOneRoundNow. Logging is best-effort - the logger sink
     /// never throws into the round. Rethrows a round exception (after emitting an Aborted Finish).
-    /// `allow_steal` is forwarded to `Cas::Gc::runRegularRound` verbatim (see its doc comment).
-    Cas::RoundReport runRoundLogged(Cas::Gc & round_gc, GcRoundLogRecord::Trigger trigger,
-                                     std::function<void()> on_lease_acquired = {}, bool allow_steal = true);
+    Cas::RoundReport runRoundLogged(GcRoundLogRecord::Trigger trigger, const Round & round);
+
+    /// A regular round: `Folding` kind and its body. `allow_steal` is forwarded to `Cas::Gc::runRegularRound` verbatim (see its doc
+    /// comment).
+    Round regularRound(bool allow_steal);
+
+    /// The queued rebuild round: `Rebuild` kind and its body.
+    Round rebuildRound(bool force);
+
+    /// Writes the phase of the attempt in flight into `live`.
+    class LivePublisher final : public GcLivePublisher
+    {
+    public:
+        explicit LivePublisher(CasGcScheduler & scheduler_) : scheduler(scheduler_) {}
+        void phaseStarted(Cas::GcPhase phase, Cas::GcRoundKind round_kind) noexcept override;
+        void phaseEnded() noexcept override;
+        void roundNumberKnown(UInt64 round) noexcept override;
+        void phaseProgress(std::optional<UInt64> done, std::optional<UInt64> total,
+                           std::initializer_list<std::pair<std::string_view, UInt64>> keys) noexcept override;
+        void leaderObserved(UInt128 owner, std::optional<std::chrono::system_clock::time_point> last_progress) noexcept override;
+
+    private:
+        CasGcScheduler & scheduler;
+        /// The phase whose keys `phaseProgress` may show.
+        Cas::GcPhase current_phase = Cas::GcPhase::AcquireLease;
+    };
+
+    /// Ends the attempt in `live` and records how it finished. A `Failed` attempt counts in `CASGCRoundsFailed` unless
+    /// it was refused before taking the GC lease.
+    void publishAttemptEnd(const GcRoundLogRecord & fin, bool is_refused_before_lease) noexcept;
 
     const Cas::PoolPtr store;
     const std::chrono::seconds interval;
@@ -228,6 +230,11 @@ private:
     const UInt128 gc_id;
     const String disk_name;
     const GcRoundLogger logger;
+    /// For the thread group of a round run on a thread without one. Weak, because the disk that owns this
+    /// scheduler must not keep the server's context alive. Null in unit tests that build no context.
+    const ContextWeakPtr global_context;
+    /// A failed attach to a round's thread group is logged once per scheduler.
+    std::atomic<bool> attempt_group_attach_failure_logged{false};
 
     /// One persistent Gc for BOTH loop() and runOneRoundNow: the lease's observation-window steal
     /// protocol REQUIRES a stable observer (it compares the lease across consecutive runRegularRound
@@ -237,15 +244,39 @@ private:
     /// (not-thread-safe) `gc` concurrently. Distinct from `mutex`: the loop releases `mutex` before
     /// the round so stop()/heartbeatLoop are not blocked, so the round cannot hold `mutex`.
     std::mutex gc_round_mutex;
+    /// Used by the loop thread only, after it released `gc_round_mutex`.
+    Cas::PoolStatisticsFollower statistics_follower;
 
     std::mutex threads_mutex;
     ThreadFromGlobalPool thread TSA_GUARDED_BY(threads_mutex);
     ThreadFromGlobalPool hb_thread TSA_GUARDED_BY(threads_mutex);
 
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable wake;
     SchedulerState scheduler_state TSA_GUARDED_BY(mutex) = SchedulerState::Stopped;
     bool round_requested TSA_GUARDED_BY(mutex) = false;   /// coalesced external wake request
+    /// The `force` flag of the rebuild the next tick runs; empty when none is queued.
+    std::optional<bool> rebuild_request TSA_GUARDED_BY(mutex);
+    /// The loop returned, by `stop` or by itself on a terminal pool; `scheduler_state` stays `Running` in the latter.
+    bool loop_exited TSA_GUARDED_BY(mutex) = false;
+    /// Only assignments and one copy under `mutex`: no I/O, no logging. `state`, `is_leader` and the identity
+    /// fields are filled by `liveState`.
+    GcLiveState live TSA_GUARDED_BY(mutex);
+
+    /// Keeps the first stop time when the scheduler stops more than once.
+    void recordStopTime() TSA_REQUIRES(mutex);
+
+    enum class QueueClose
+    {
+        Stopped,
+        LoopExited,
+    };
+    /// Closes the queue and takes the rebuild request out of it, in one critical section: `queueRebuild` admits
+    /// under the same `mutex` and refuses once the queue is closed, so no request can arrive after the take.
+    /// The caller logs a taken request with `logDroppedRebuild`, after it released `mutex`.
+    std::optional<bool> closeQueueAndTakeRebuild(QueueClose how) TSA_REQUIRES(mutex);
+    void logDroppedRebuild(const std::optional<bool> & taken, std::string_view reason) const;
+    LivePublisher live_publisher{*this};
     /// Set by the round worker and read by the heartbeat worker. It is only an in-process hint: the
     /// durable lease remains the authority, and a failed round clears the hint before retrying.
     std::atomic<bool> i_am_leader{false};
@@ -268,9 +299,6 @@ private:
     /// See `setTickFailureHookForTest`. Empty in production.
     std::function<void()> tick_failure_hook_for_test;
 
-    /// Cumulative condemned entries minus exact-token deletes completed by this scheduler while it
-    /// led. It is an approximate health gauge, not durable GC state.
-    std::atomic<Int64> pending_reclaim{0};
     /// Steady-clock timestamp of the last round that acquired the lease; zero means never.
     std::atomic<UInt64> last_success_ms{0};
 };

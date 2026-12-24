@@ -241,13 +241,35 @@ bool optionalBoolsEqual(const Poco::JSON::Object::Ptr & first, const Poco::JSON:
     return !first_has || first->getValue<bool>(key) == second->getValue<bool>(key);
 }
 
+/// Whether an optional field of Iceberg type `iceberg_type` still reads as the non-`Nullable` `type`, as
+/// `IcebergSchemaProcessor::getFieldType` reads it: a struct, list or map, or a type that can't be inside `Nullable`.
+bool readsAsRequiredWhenOptional(const Poco::Dynamic::Var & iceberg_type, const DataTypePtr & type)
+{
+    return !iceberg_type.isString() || !type->canBeInsideNullable();
+}
+
+/// With `annotated_type`, the ClickHouse type of the field the flag `key` applies to, a flag that is false in `old_object`
+/// and true in `new_object` also matches when that field of Iceberg type `old_field_type` reads as `annotated_type` anyway.
+bool requiredFlagsMatch(
+    const Poco::JSON::Object::Ptr & old_object,
+    const Poco::JSON::Object::Ptr & new_object,
+    const char * key,
+    const Poco::Dynamic::Var & old_field_type,
+    const DataTypePtr & annotated_type)
+{
+    if (optionalBoolsEqual(old_object, new_object, key))
+        return true;
+    return annotated_type && old_object->has(key) && new_object->has(key) && !old_object->getValue<bool>(key)
+        && new_object->getValue<bool>(key) && readsAsRequiredWhenOptional(old_field_type, annotated_type);
+}
+
 }
 
 /// Only the properties that define the type are compared. Field ids are ignored because
 /// `getIcebergType` allocates them from a running counter, so a previous attempt may have written
 /// the very same type with lower ids. Other keys (`doc`, defaults, the `required` that
 /// `getIcebergType` puts on a list) are ignored because other writers emit or omit them freely.
-bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type)
+bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type, const DataTypePtr & annotated_type)
 {
     if (old_type.isString() || new_type.isString())
     {
@@ -278,17 +300,25 @@ bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Va
     if (kind != new_object->getValue<String>(Iceberg::f_type))
         return false;
 
+    /// `new_type` is the Iceberg type of `annotated_type`, so the kinds of both match.
+    const DataTypePtr annotated_nested_type = annotated_type ? removeNullable(annotated_type) : nullptr;
+
     if (kind == Iceberg::f_list)
     {
-        return optionalBoolsEqual(old_object, new_object, Iceberg::f_element_required)
-            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_element), new_object->get(Iceberg::f_element));
+        const DataTypePtr element_type
+            = annotated_nested_type ? assert_cast<const DataTypeArray &>(*annotated_nested_type).getNestedType() : nullptr;
+        return requiredFlagsMatch(old_object, new_object, Iceberg::f_element_required, old_object->get(Iceberg::f_element), element_type)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_element), new_object->get(Iceberg::f_element), element_type);
     }
 
     if (kind == Iceberg::f_map)
     {
-        return optionalBoolsEqual(old_object, new_object, Iceberg::f_value_required)
-            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_key), new_object->get(Iceberg::f_key))
-            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_value), new_object->get(Iceberg::f_value));
+        const auto * map_type = annotated_nested_type ? &assert_cast<const DataTypeMap &>(*annotated_nested_type) : nullptr;
+        const DataTypePtr key_type = map_type ? map_type->getKeyType() : nullptr;
+        const DataTypePtr value_type = map_type ? map_type->getValueType() : nullptr;
+        return requiredFlagsMatch(old_object, new_object, Iceberg::f_value_required, old_object->get(Iceberg::f_value), value_type)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_key), new_object->get(Iceberg::f_key), key_type)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_value), new_object->get(Iceberg::f_value), value_type);
     }
 
     if (kind == Iceberg::f_struct)
@@ -297,14 +327,16 @@ bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Va
         auto new_fields = new_object->getArray(Iceberg::f_fields);
         if (!old_fields || !new_fields || old_fields->size() != new_fields->size())
             return false;
+        const auto * tuple_type = annotated_nested_type ? &assert_cast<const DataTypeTuple &>(*annotated_nested_type) : nullptr;
         for (UInt32 i = 0; i < old_fields->size(); ++i)
         {
             auto old_field = old_fields->getObject(i);
             auto new_field = new_fields->getObject(i);
+            const DataTypePtr element_type = tuple_type ? tuple_type->getElement(i) : nullptr;
             if (!old_field || !new_field
                 || old_field->getValue<String>(Iceberg::f_name) != new_field->getValue<String>(Iceberg::f_name)
-                || !optionalBoolsEqual(old_field, new_field, Iceberg::f_required)
-                || !icebergTypesEqualIgnoringIds(old_field->get(Iceberg::f_type), new_field->get(Iceberg::f_type)))
+                || !requiredFlagsMatch(old_field, new_field, Iceberg::f_required, old_field->get(Iceberg::f_type), element_type)
+                || !icebergTypesEqualIgnoringIds(old_field->get(Iceberg::f_type), new_field->get(Iceberg::f_type), element_type))
                 return false;
         }
         return true;
@@ -318,7 +350,9 @@ bool clickHouseTypeAnnotationFitsField(const DataTypePtr & annotated_type, const
 {
     Int32 unused_field_id = 0;
     const auto [annotated_iceberg_type, annotated_required] = getIcebergType(annotated_type, unused_field_id, /*format_version=*/ 3);
-    return annotated_required == required && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type);
+    /// Another engine may make a field optional, at any depth, that still reads as the annotated type.
+    return (annotated_required == required || (annotated_required && !required && readsAsRequiredWhenOptional(iceberg_type, annotated_type)))
+        && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type, annotated_type);
 }
 
 }
@@ -2596,7 +2630,9 @@ void forEachAvroEntry(
 }
 
 PartitionColumnValues getIdentityPartitionColumnValues(
-    const ProcessedManifestFileEntry & manifest_file_entry, const IcebergSchemaProcessor & schema_processor)
+    const ProcessedManifestFileEntry & manifest_file_entry,
+    const IcebergSchemaProcessor & schema_processor,
+    std::optional<Int32> target_schema_id)
 {
     const auto & partition_key_value = manifest_file_entry.parsed_entry->partition_key_value;
     if (partition_key_value.empty())
@@ -2608,19 +2644,47 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (Poco::toLower(partition_field.transform_name) != "identity")
             continue;
 
+        if (partition_field.source_ids.empty())
+            continue;
+
         if (partition_field.tuple_index < 0 || static_cast<size_t>(partition_field.tuple_index) >= partition_key_value.size())
             continue;
 
+        const Int32 source_id = partition_field.source_ids[0];
         const auto name_and_type
-            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, partition_field.source_ids[0]);
+            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, source_id);
         if (!name_and_type.has_value())
             continue;
+
+        std::optional<NameAndTypePair> target_name_and_type;
+        if (target_schema_id.has_value())
+        {
+            target_name_and_type = schema_processor.tryGetFieldCharacteristics(*target_schema_id, source_id);
+            if (!target_name_and_type.has_value())
+                continue;
+        }
 
         const Field & raw_value = partition_key_value[partition_field.tuple_index];
         /// Avro has no `timestamp-nanos` logical type, so `timestamp_ns` / `timestamptz_ns` (and
         /// similarly `Time64`) identity partition values arrive as a raw Int64 of ticks at the
         /// column's scale. `convertFieldToType` would treat that integer as whole seconds and
         /// overflow while rescaling, so wrap the ticks directly instead (mirrors the pruning path).
+        auto convert_or_skip = [&](const Field & src, const IDataType & dst_type, Field & out) -> bool
+        {
+            if (target_schema_id.has_value())
+            {
+                if (src.isNull())
+                {
+                    out = Field();
+                    return true;
+                }
+                out = convertFieldToType(src, dst_type);
+                return !out.isNull();
+            }
+            out = convertFieldToTypeOrThrow(src, dst_type);
+            return true;
+        };
+
         Field value;
         if (!raw_value.isNull() && raw_value.getType() == Field::Types::Int64)
         {
@@ -2630,14 +2694,28 @@ PartitionColumnValues getIdentityPartitionColumnValues(
                 value = DecimalField<DateTime64>(DateTime64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
             else if (which.isTime64())
                 value = DecimalField<Time64>(Time64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else
-                value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
+            else if (!convert_or_skip(raw_value, *name_and_type->type, value))
+                continue;
+        }
+        else if (!convert_or_skip(raw_value, *name_and_type->type, value))
+        {
+            continue;
+        }
+        if (target_name_and_type.has_value())
+        {
+            if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
+            {
+                Field target_value;
+                if (!convert_or_skip(value, *target_name_and_type->type, target_value))
+                    continue;
+                value = std::move(target_value);
+            }
+            result.emplace_back(target_name_and_type->name, std::move(value));
         }
         else
         {
-            value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
+            result.emplace_back(name_and_type->name, std::move(value));
         }
-        result.emplace_back(name_and_type->name, std::move(value));
     }
 
     return result;

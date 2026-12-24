@@ -281,6 +281,9 @@ namespace CurrentMetrics
     extern const Metric IcebergCatalogThreads;
     extern const Metric IcebergCatalogThreadsActive;
     extern const Metric IcebergCatalogThreadsScheduled;
+    extern const Metric CacheDictionaryThreads;
+    extern const Metric CacheDictionaryThreadsActive;
+    extern const Metric CacheDictionaryThreadsScheduled;
     extern const Metric IndexMarkCacheBytes;
     extern const Metric IndexMarkCacheFiles;
     extern const Metric MarkCacheBytes;
@@ -366,6 +369,8 @@ namespace Setting
     extern const SettingsBool page_cache_inject_eviction;
     extern const SettingsParallelReplicasMode parallel_replicas_mode;
     extern const SettingsString parallel_replicas_custom_key;
+    extern const SettingsUInt64 parallel_replicas_count;
+    extern const SettingsBool parallel_replicas_plan_based;
     extern const SettingsBool parallel_replicas_prefer_local_replica;
     extern const SettingsUInt64 prefetch_buffer_size;
     extern const SettingsBool read_from_filesystem_cache_if_exists_otherwise_bypass_cache;
@@ -453,6 +458,7 @@ namespace ServerSetting
     extern const ServerSettingsUInt64 threadpool_writer_queue_size;
     extern const ServerSettingsUInt64 iceberg_catalog_threadpool_pool_size;
     extern const ServerSettingsUInt64 iceberg_catalog_threadpool_queue_size;
+    extern const ServerSettingsNonZeroUInt64 max_cache_dictionary_update_thread_pool_size;
     extern const ServerSettingsBool dictionaries_lazy_load;
     extern const ServerSettingsInt32 os_threads_nice_value_zookeeper_client_send_receive;
     extern const ServerSettingsBool enforce_keeper_component_tracking;
@@ -632,6 +638,8 @@ struct ContextSharedPart : boost::noncopyable
     mutable OnceFlag iceberg_catalog_threadpool_initialized;
     mutable OnceFlag build_vector_similarity_index_threadpool_initialized;
     mutable std::unique_ptr<ThreadPool> build_vector_similarity_index_threadpool; /// Threadpool for vector-similarity index creation.
+    mutable OnceFlag cache_dictionary_update_threadpool_initialized;
+    mutable std::unique_ptr<ThreadPool> cache_dictionary_update_threadpool; /// Threadpool for the updates of all cache dictionaries.
     mutable UncompressedCachePtr index_uncompressed_cache TSA_GUARDED_BY(mutex);      /// The cache of decompressed blocks for MergeTree indices.
     mutable bool index_uncompressed_cache_enabled TSA_GUARDED_BY(mutex) = false;      /// Whether index_uncompressed_cache should be used.
     mutable VectorSimilarityIndexCachePtr vector_similarity_index_cache TSA_GUARDED_BY(mutex);         /// Cache of deserialized secondary index granules.
@@ -1465,6 +1473,7 @@ ContextData::ContextData(const ContextData &o) :
     user_id(o.user_id),
     current_roles(o.current_roles),
     external_roles(o.external_roles),
+    session_roles_and_profiles(o.session_roles_and_profiles),
     settings_constraints_and_current_profiles(o.settings_constraints_and_current_profiles),
     access(o.access),
     need_recalculate_access(o.need_recalculate_access),
@@ -1511,6 +1520,7 @@ ContextData::ContextData(const ContextData &o) :
     is_recovery_from_stored_metadata(o.is_recovery_from_stored_metadata),
     is_analyzing_background_expressions(o.is_analyzing_background_expressions),
     is_view_inner_query(o.is_view_inner_query),
+    is_sql_security_overridden_body(o.is_sql_security_overridden_body),
     positional_arguments_already_resolved(o.positional_arguments_already_resolved),
     join_analyze_mode(o.join_analyze_mode),
     allow_expressions_in_input_data(o.allow_expressions_in_input_data),
@@ -2260,7 +2270,10 @@ ConfigurationPtr Context::getUsersConfig()
     return shared->users_config;
 }
 
-void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_roles_)
+void Context::setUser(
+    const UUID & user_id_,
+    const std::vector<UUID> & external_roles_,
+    const std::shared_ptr<const SessionRolesAndProfiles> & session_roles_and_profiles_)
 {
     /// Prepare lists of user's profiles, constraints, settings, roles.
     /// NOTE: AccessControl::read<User>() and other AccessControl's functions may require some IO work,
@@ -2268,6 +2281,8 @@ void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_
 
     auto & access_control = getAccessControl();
     auto user = access_control.read<User>(user_id_);
+    if (session_roles_and_profiles_)
+        user = session_roles_and_profiles_->applyTo(user);
 
     auto default_roles = user->granted_roles.findGranted(user->default_roles);
     auto enabled_roles = access_control.getEnabledRolesInfo(default_roles, {});
@@ -2287,6 +2302,8 @@ void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_
 
     setCurrentRolesWithLock(default_roles, lock);
     setExternalRolesWithLock(external_roles_, lock);
+    /// Replaced unconditionally, like the external roles, so that switching the principal does not carry them over.
+    session_roles_and_profiles = session_roles_and_profiles_;
 
     /// It's optional to specify the DEFAULT DATABASE in the user's definition.
     if (!database.empty())
@@ -2319,6 +2336,12 @@ std::optional<UUID> Context::getUserID() const
 {
     SharedLockGuard lock(mutex);
     return user_id;
+}
+
+std::shared_ptr<const SessionRolesAndProfiles> Context::getSessionRolesAndProfiles() const
+{
+    SharedLockGuard lock(mutex);
+    return session_roles_and_profiles;
 }
 
 void Context::setCurrentRolesWithLock(const std::vector<UUID> & new_current_roles, const std::lock_guard<ContextSharedMutex> &)
@@ -2402,6 +2425,14 @@ std::vector<UUID> Context::getCurrentRoles() const
     return getRolesInfo()->getCurrentRoles();
 }
 
+std::vector<UUID> Context::getExternalRoles() const
+{
+    SharedLockGuard lock(mutex);
+    if (external_roles)
+        return *external_roles;
+    return {};
+}
+
 std::vector<UUID> Context::getEnabledRoles() const
 {
     return getRolesInfo()->getEnabledRoles();
@@ -2467,7 +2498,7 @@ std::shared_ptr<const ContextAccessWrapper> Context::getAccess() const
             initial_user_id = getAccessControl().find<User>(client_info.initial_user);
 
         return ContextAccessParams{
-            user_id, full_access, /* use_default_roles= */ false, current_roles, external_roles, *settings, current_database, client_info, initial_user_id};
+            user_id, full_access, /* use_default_roles= */ false, current_roles, external_roles, session_roles_and_profiles, *settings, current_database, client_info, initial_user_id};
     };
 
     /// Check if the current access rights are still valid, otherwise get parameters for recalculating access rights.
@@ -3904,9 +3935,9 @@ void Context::setCurrentDatabase(const String & name)
     setCurrentDatabaseWithLock(name, lock);
 }
 
-void Context::setCurrentDatabaseUnchecked(const String & name)
+void Context::setCurrentDatabaseUnchecked(const String & name, bool allow_empty)
 {
-    if (name.empty())
+    if (name.empty() && !allow_empty)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Database name cannot be empty");
 
     std::lock_guard lock(mutex);
@@ -4952,6 +4983,26 @@ ThreadPool & Context::getIcebergCatalogThreadpool() const
     });
 
     return *shared->iceberg_catalog_threadpool;
+}
+
+ThreadPool & Context::getCacheDictionaryUpdateThreadPool() const
+{
+    callOnce(shared->cache_dictionary_update_threadpool_initialized, [&]
+    {
+        size_t pool_size = shared->server_settings[ServerSetting::max_cache_dictionary_update_thread_pool_size];
+
+        /// The queue size equals the pool size: a job gets a thread at once or is refused, it never waits for a thread.
+        shared->cache_dictionary_update_threadpool = std::make_unique<ThreadPool>(
+            CurrentMetrics::CacheDictionaryThreads,
+            CurrentMetrics::CacheDictionaryThreadsActive,
+            CurrentMetrics::CacheDictionaryThreadsScheduled,
+            pool_size,
+            /*max_free_threads_=*/ 0,
+            /*queue_size_=*/ pool_size,
+            /*shutdown_on_exception_=*/ false);
+    });
+
+    return *shared->cache_dictionary_update_threadpool;
 }
 
 void Context::setPrimaryIndexCache(const String & cache_policy, size_t max_cache_size_in_bytes, double size_ratio)
@@ -7248,30 +7299,6 @@ std::shared_ptr<PartLog> Context::getPartLog() const
     return shared->system_logs->part_log;
 }
 
-std::shared_ptr<ContentAddressedGarbageCollectionLog> Context::getContentAddressedGarbageCollectionLog() const
-{
-    std::lock_guard lock(mutex_shared_context);
-    if (!shared)
-        return {};
-
-    SharedLockGuard lock2(shared->mutex);
-    if (!shared->system_logs)
-        return {};
-    return shared->system_logs->cas_gc_log;
-}
-
-std::shared_ptr<ContentAddressedLog> Context::getContentAddressedLog() const
-{
-    std::lock_guard lock(mutex_shared_context);
-    if (!shared)
-        return {};
-
-    SharedLockGuard lock2(shared->mutex);
-    if (!shared->system_logs)
-        return {};
-    return shared->system_logs->cas_log;
-}
-
 std::shared_ptr<BackgroundSchedulePoolLog> Context::getBackgroundSchedulePoolLog() const
 {
     SharedLockGuard lock(shared->mutex);
@@ -8473,6 +8500,20 @@ void Context::resetInputCallbacks()
         input_blocks_reader = {};
 }
 
+void Context::resetClientRequestCallbacks()
+{
+    resetInputCallbacks();
+    external_tables_initializer_callback = {};
+    query_plan_deserialization_callback = {};
+    progress_callback = {};
+    file_progress_callback = {};
+    interactive_cancel_callback = {};
+    next_task_callback.reset();
+    merge_tree_read_task_callback.reset();
+    merge_tree_all_ranges_callback.reset();
+    block_marshalling_callback = {};
+}
+
 void Context::clearTableFunctionResults()
 {
     std::lock_guard lock(table_function_results_mutex);
@@ -9313,7 +9354,8 @@ bool Context::canUseTaskBasedParallelReplicas() const
 
 bool Context::canUseParallelReplicasOnInitiator() const
 {
-    return canUseTaskBasedParallelReplicas() && !getClientInfo().collaborate_with_initiator;
+    return canUseTaskBasedParallelReplicas() && !getClientInfo().collaborate_with_initiator
+        && (!is_sql_security_overridden_body || getSettingsRef()[Setting::parallel_replicas_plan_based]);
 }
 
 bool Context::canUseParallelReplicasOnFollower() const
@@ -9336,7 +9378,8 @@ bool Context::canUseParallelReplicasCustomKey() const
 
 bool Context::canUseParallelReplicasCustomKeyForCluster(const Cluster & cluster) const
 {
-    return canUseParallelReplicasCustomKey() && cluster.getShardCount() == 1 && cluster.getShardsInfo()[0].getAllNodeCount() > 1;
+    return canUseParallelReplicasCustomKey() && cluster.getShardCount() == 1 && cluster.getShardsInfo()[0].getAllNodeCount() > 1
+        && !is_sql_security_overridden_body;
 }
 
 bool Context::canUseOffsetParallelReplicas() const
@@ -9358,6 +9401,45 @@ bool Context::canUseOffsetParallelReplicas() const
            has_enough_servers &&
            parallel_replicas_enabled &&
            is_parallel_replicas_with_custom_key_or_native_sampling_key;
+}
+
+void Context::restrictParallelReplicasInSQLSecurityOverriddenBody()
+{
+    chassert(is_sql_security_overridden_body);
+
+    /// The body is read locally unless plan-based parallel replicas ship its already resolved plan, see `canUseParallelReplicasOnInitiator`.
+    /// Turn the other modes off in the body itself, so that the checks rejecting what parallel replicas do not support
+    /// (`FINAL`, `JOIN` with a custom key, ...) do not fire for a body that does not use them.
+    /// A follower keeps task-based parallel replicas to read its part.
+    if (getClientInfo().collaborate_with_initiator)
+        return;
+
+    const auto & settings_ref = getSettingsRef();
+
+    /// A `sampling_key` follower reads the slice it is assigned by `parallel_replicas_count` / `parallel_replica_offset`.
+    /// Without the setting it would read the whole table, and the result would be multiplied by the number of replicas.
+    /// The body cannot fan out on its own: `updateSettingsAndClientInfoForCluster` keeps only the assigned slice for its shards.
+    if (isSamplingKeyParallelReplicasFollower())
+        return;
+
+    if (!settings_ref[Setting::parallel_replicas_custom_key].value.empty())
+    {
+        setSetting("allow_experimental_parallel_reading_from_replicas", Field(0));
+        setSetting("parallel_replicas_custom_key", String{});
+    }
+
+    if (settings_ref[Setting::allow_experimental_parallel_reading_from_replicas] > 0
+        && !(canUseTaskBasedParallelReplicas() && settings_ref[Setting::parallel_replicas_plan_based]))
+        setSetting("allow_experimental_parallel_reading_from_replicas", Field(0));
+}
+
+bool Context::isSamplingKeyParallelReplicasFollower() const
+{
+    const auto & settings_ref = getSettingsRef();
+    return getClientInfo().query_kind == ClientInfo::QueryKind::SECONDARY_QUERY
+        && settings_ref[Setting::allow_experimental_parallel_reading_from_replicas] > 0
+        && settings_ref[Setting::parallel_replicas_mode] == ParallelReplicasMode::SAMPLING_KEY
+        && settings_ref[Setting::parallel_replicas_count] > 1;
 }
 
 void Context::disableOffsetParallelReplicas()

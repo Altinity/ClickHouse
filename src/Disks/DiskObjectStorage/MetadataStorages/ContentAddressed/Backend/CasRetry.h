@@ -17,22 +17,25 @@ inline constexpr uint64_t kCasConflictPauseStepMs = 40;
 /// The ceiling of the pause's base: 100 lost races cost about 67 to 84 s of pauses, under the waits other parts of
 /// the server put on these loops. A pause adds up to a quarter of its base.
 inline constexpr uint64_t kCasConflictPauseCeilingMs = 750;
-/// The walk that fails at this count propagates its own error; a restart at it fails as "did not converge".
+/// The walk that fails at this count propagates its own error. A restart at it fails as "did not converge", unless it
+/// also exhausts the recovery's restart limit, which reports the hole or the vanished snapshot instead.
 inline constexpr uint32_t kCasMaxRecoveryWalks = 8;
 
 /// A retry policy for one logical CAS request, expressed WITHOUT touching a clock.
 ///
 /// Every request gets its OWN window, measured from the entry of the engine call that sends it: `window_ms`
-/// if set, else the default window of the plane it runs on. A window bounds one request or one local wait
-/// (the hot-key queue wait), so `cas_request_window_ms` means one step.
+/// if set, else the default window of the plane it runs on. A window covers one request or one local wait
+/// (the hot-key queue wait), so `cas_request_window_ms` means one step. It limits when an attempt may start:
+/// an attempt already sent can end after it.
 ///
 /// A loop that runs too long gets a smaller count, an owner's stop, or a time budget that decides only whether its
 /// next pass starts (the copy-source confirm poll, the GC janitor's pages, the GC ref intake), never a deadline of its
 /// own shared between its requests: a shared one leaves a later request no time after a slow early one and can refuse
 /// the read that settles a write already sent. The only shared deadlines are absolute bounds from outside the loop,
-/// below. Accepted cost: a conflict loop on a slow store can run about 100 windows. Two have neither: a paged listing
-/// (`CasOperation::forEachListedKey`) runs until its callback stops it, and a request under `untilDefinitive` has no
-/// window.
+/// below. Accepted cost: a conflict loop on a slow store has no total time budget, and one decision can spend several
+/// windows: a queue wait, a base read, a write and a settling read. Two things have no count cap either: a paged
+/// listing (`CasOperation::forEachListedKey`) runs until its callback stops it, and a request under
+/// `untilDefinitive`, which has no window.
 ///
 /// Two things can end a request earlier, and `bind` takes the minimum of all three:
 ///   - `lease_deadline_ms`: an absolute bound (already reduced by the caller's safety margin) on the clock
@@ -41,6 +44,7 @@ inline constexpr uint32_t kCasMaxRecoveryWalks = 8;
 ///   - `outside_cap_ms`: an absolute bound from a caller that has a deadline of its own (an offline tool's
 ///     `--timeout`). Successive requests under it share it. Set it only through `cappedAt`, never by hand, and
 ///     never to carry a loop's own budget: a cap never lengthens a window.
+/// Like the window, both limit when an attempt may start, not when it ends.
 /// Binding is deferred to `bind`, which takes the caller's `now_ms`: `CasRequests` runs on an injected clock
 /// in tests, and `GaveUp` must tell the lease's bound from the others.
 struct Retry
@@ -115,8 +119,8 @@ struct Retry
         return spacedPause(drawSpacing(attempt_spacing_ms_), attempt_started_ms, now_ms);
     }
 
-    /// This policy ending no later than `deadline_ms` on the caller's clock; the window and the lease bound
-    /// still apply, and an earlier cap stays.
+    /// This policy, but an attempt starts only if it fits before `deadline_ms` on the caller's clock; an attempt
+    /// already sent can end later. The window and the lease bound still apply, and an earlier cap stays.
     Retry cappedAt(uint64_t deadline_ms) const
     {
         Retry copy = *this;

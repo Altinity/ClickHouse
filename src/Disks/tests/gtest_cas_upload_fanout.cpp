@@ -58,6 +58,13 @@ extern const int NOT_IMPLEMENTED;
 extern const int QUERY_WAS_CANCELLED;
 }
 
+namespace ProfileEvents
+{
+extern const Event CASBlobsReused;
+extern const Event CASBlobsWritten;
+extern const Event CASBlobsWrittenBytes;
+}
+
 namespace DB::FailPoints
 {
 extern const char thread_group_switcher_post_attach_failure[];
@@ -535,6 +542,27 @@ TEST(CASUploadFanout, DuplicateRefsLaunchOneTask)
     EXPECT_EQ(build->depsSnapshotForTest().size(), 1u) << "exactly one dep for the unique ref";
 }
 
+/// Hardlinked copies in one part need one blob: one upload task, so one write.
+TEST(CASObjectEvents, HardlinkedCopiesCountOneBlob)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-dup"};
+    auto build = precommitBuildFor(s, ns, "part");
+    const String payload = "events-dup-fresh-payload";
+    std::vector<BlobUploadRequest> reqs{localRequest(payload), localRequest(payload)};
+    const uint64_t written_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten];
+    const uint64_t written_bytes_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenBytes];
+    const uint64_t reused_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsReused];
+
+    auto pool = makePool(4);
+    fanOutBlobUploads(*build, reqs, *pool);
+
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten] - written_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenBytes] - written_bytes_before, payload.size());
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsReused] - reused_before, 0u);
+}
+
 /// Test 2, conflicting-size backstop: two records for the SAME ref with different declared sizes are a
 /// staging bug -- rejected with LOGICAL_ERROR before any task runs. LOGICAL_ERROR aborts under
 /// debug/sanitizer builds, so the abort is proven positively there (DeathTest) and the exception +
@@ -907,7 +935,7 @@ TEST(CASUploadFanout, DrainPrecedesUnwind)
 
 /// Test 6b: a throw injected DURING the dispatch loop (before all tasks are enqueued) still drains the
 /// tasks already scheduled -- the fan-out drains every already-scheduled task on the unwinding path
-/// before the captured storage is destroyed (the B90 lesson). The first task's body is present after the
+/// before the captured storage is destroyed (see `ThreadPoolCallbackRunnerLocal`). The first task's body is present after the
 /// dispatch throw is caught.
 ///
 /// The throw is GATED on the first task actually entering its body: the runner marks tasks that are

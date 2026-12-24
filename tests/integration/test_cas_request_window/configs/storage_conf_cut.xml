@@ -24,7 +24,7 @@
                 <connect_timeout_ms>500</connect_timeout_ms>
                 <cas_attempt_timeout_ms>8000</cas_attempt_timeout_ms>
                 <cas_request_window_ms>19000</cas_request_window_ms>
-                <cas_mount_lease_ttl_ms>21000</cas_mount_lease_ttl_ms>
+                <cas_mount_lease_ttl_ms>30000</cas_mount_lease_ttl_ms>
                 <cas_mount_renew_period_ms>2000</cas_mount_renew_period_ms>
                 <cas_lease_safety_margin_ms>500</cas_lease_safety_margin_ms>
             </disk_cas_cut>
@@ -46,7 +46,7 @@
                 <connect_timeout_ms>500</connect_timeout_ms>
                 <cas_attempt_timeout_ms>8000</cas_attempt_timeout_ms>
                 <cas_request_window_ms>19000</cas_request_window_ms>
-                <cas_mount_lease_ttl_ms>21000</cas_mount_lease_ttl_ms>
+                <cas_mount_lease_ttl_ms>30000</cas_mount_lease_ttl_ms>
                 <cas_mount_renew_period_ms>2000</cas_mount_renew_period_ms>
                 <cas_lease_safety_margin_ms>500</cas_lease_safety_margin_ms>
             </disk_cas_cut_s3>
@@ -70,7 +70,7 @@
                 <connect_timeout_ms>500</connect_timeout_ms>
                 <cas_attempt_timeout_ms>8000</cas_attempt_timeout_ms>
                 <cas_request_window_ms>19000</cas_request_window_ms>
-                <cas_mount_lease_ttl_ms>21000</cas_mount_lease_ttl_ms>
+                <cas_mount_lease_ttl_ms>30000</cas_mount_lease_ttl_ms>
                 <cas_mount_renew_period_ms>2000</cas_mount_renew_period_ms>
                 <cas_lease_safety_margin_ms>500</cas_lease_safety_margin_ms>
             </disk_cas_cut_mp>
@@ -93,7 +93,7 @@
                 <connect_timeout_ms>500</connect_timeout_ms>
                 <cas_attempt_timeout_ms>8000</cas_attempt_timeout_ms>
                 <cas_request_window_ms>19000</cas_request_window_ms>
-                <cas_mount_lease_ttl_ms>21000</cas_mount_lease_ttl_ms>
+                <cas_mount_lease_ttl_ms>30000</cas_mount_lease_ttl_ms>
                 <cas_mount_renew_period_ms>2000</cas_mount_renew_period_ms>
                 <cas_lease_safety_margin_ms>500</cas_lease_safety_margin_ms>
             </disk_cas_cut_s3_mp>

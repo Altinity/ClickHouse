@@ -5,7 +5,7 @@ using namespace DB;
 
 TEST(CASPartRefKey, CacheKeyIsUnambiguous)
 {
-    /// Refs may contain '/' (the `detached/<part>` fold, B181); the '\0' join keeps
+    /// Refs may contain '/' (the `detached/<part>` fold); the '\0' join keeps
     /// (ns="a", ref="b/c") distinct from (ns="a/b", ref="c").
     const Cas::PartRefKey k1{Cas::RootNamespace{"a"}, "b/c"};
     const Cas::PartRefKey k2{Cas::RootNamespace{"a/b"}, "c"};

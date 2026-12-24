@@ -36,8 +36,8 @@
 ///                                                     or a durable record was lost. Hold the namespace
 ///                                                     (classification `Clamped`), cursor unmoved.
 ///
-/// Epochs are crossed ONLY by consuming the `EpochSeal` that closes an epoch (INV-2). The seal folds as
-/// an applied no-op (probe B2: `produced=false`), and the next epoch's start is `{E', 1}` -- reached
+/// Epochs are crossed ONLY by consuming the `EpochSeal` that closes an epoch. The seal folds as
+/// an applied no-op (apply-ledger probe: `produced=false`), and the next epoch's start is `{E', 1}` -- reached
 /// through the `prev_epoch_seal` back-chain, never guessed from the hint, so an epoch the hint omits
 /// entirely is still walked.
 ///
@@ -92,18 +92,19 @@ CoverageClass classificationOf(Backend & backend, const Layout & layout, const R
     return cov ? cov->classification : CoverageClass::Absent;
 }
 
-/// The `fold_ref_intake` phase metrics of the round `sched` runs -- the only place probe B1's two
-/// numbers are observable.
+/// The `ReadRefChanges` phase metrics a round records: the only place `ref_logs_accounted` and `ref_logs_applied`
+/// are observable.
 std::map<String, UInt64> runRoundAndReadIntakeMetrics(const PoolPtr & store)
 {
-    std::vector<GcRoundLogRecord> rows;
-    CasGcScheduler sched(store, std::chrono::seconds(1), "test::gc", "ca",
-                         [&](const GcRoundLogRecord & r) { rows.push_back(r); });
-    EXPECT_TRUE(sched.runOneRoundNow(GcRoundLogRecord::Trigger::Manual).acquired_lease);
-    for (const GcRoundLogRecord & r : rows)
-        if (r.event_type == GcRoundLogRecord::EventType::Phase && r.phase == "fold_ref_intake")
-            return r.phase_metrics;
-    return {};
+    std::map<String, UInt64> intake;
+    Gc gc(store, DB::UInt128{4242});
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.kind == GcPhase::ReadRefChanges)
+            intake = rec.metrics;
+    });
+    EXPECT_TRUE(gc.runRegularRound().acquired_lease);
+    return intake;
 }
 
 }
@@ -251,7 +252,7 @@ TEST(CASGCArithmeticIntake, ChainedEmptyEpochSealsBothConsumedInOneRound)
     backend->hide(layout.refLogKey(fixture::fixtureLife(ns), RefTxnId{2, 1}));
 
     const auto intake = runRoundAndReadIntakeMetrics(store);
-    ASSERT_FALSE(intake.empty()) << "no fold_ref_intake row";
+    ASSERT_FALSE(intake.empty()) << "no ReadRefChanges row";
     ASSERT_GT(backend->holesServed(), 0u);
 
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{3, 1}));
@@ -261,12 +262,12 @@ TEST(CASGCArithmeticIntake, ChainedEmptyEpochSealsBothConsumedInOneRound)
     /// THE ASSERTION THAT MAKES THIS TEST ABOUT THE CHAIN. Every check above is also satisfied by an
     /// id-ordered walk over the listed keys. Two crossings can only happen by consuming `seal{1,2}` and
     /// then `seal{2,1}`, and the hint never mentions `{2,1}`: only the seal's successor leads there.
-    EXPECT_EQ(intake.at("epoch_crossings"), 2u)
+    EXPECT_EQ(intake.at(GcKey::tombstones_crossed), 2u)
         << "the walk must cross TWICE, through a hidden epoch it can only reach by the seal chain";
-    EXPECT_EQ(intake.at("logs_accounted"), intake.at("logs_applied"));
-    EXPECT_EQ(intake.at("logs_applied"), 4u) << "two records and two seals, all applied";
+    EXPECT_EQ(intake.at(GcKey::ref_logs_accounted), intake.at(GcKey::ref_logs_applied));
+    EXPECT_EQ(intake.at(GcKey::ref_logs_applied), 4u) << "two records and two seals, all applied";
     /// One absent probe, past `{3,1}`, proves the frontier.
-    EXPECT_EQ(intake.at("absent_probes"), 1u);
+    EXPECT_EQ(intake.at(GcKey::ref_log_absent_reads), 1u);
 }
 
 /// A round that ends ON a seal (nothing above it yet) leaves the cursor there. The NEXT round must
@@ -511,7 +512,7 @@ TEST(CASGCArithmeticIntake, CorruptBodyClampsOneNamespaceWhileAnotherFolds)
     EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(12)), 1);
 }
 
-/// ===================== PROBE B1 OVER AN ARITHMETIC CUT =====================
+/// ===================== CURSOR-COUNT PROBE OVER AN ARITHMETIC CUT =====================
 ///
 /// `logs_accounted` is recomputed from the SEALED cut -- the arithmetic distance the round's cursors
 /// claim to cover -- and compared with the count the walk incremented once per applied record. The two
@@ -543,11 +544,11 @@ TEST(CASGCArithmeticIntake, B1IdentityHoldsOverAHoleyCutThatCrossesASeal)
     backend->hide(layout.refLogKey(fixture::fixtureLife(ns), RefTxnId{1, 2}));
 
     const auto intake = runRoundAndReadIntakeMetrics(store);
-    ASSERT_FALSE(intake.empty()) << "no fold_ref_intake row";
+    ASSERT_FALSE(intake.empty()) << "no ReadRefChanges row";
     ASSERT_GT(backend->holesServed(), 0u);
 
-    EXPECT_EQ(intake.at("logs_accounted"), intake.at("logs_applied"));
-    EXPECT_EQ(intake.at("logs_applied"), 5u)
+    EXPECT_EQ(intake.at(GcKey::ref_logs_accounted), intake.at(GcKey::ref_logs_applied));
+    EXPECT_EQ(intake.at(GcKey::ref_logs_applied), 5u)
         << "four records and the seal: the seal is APPLIED, as a no-op";
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{2, 2}));
 }
@@ -596,18 +597,29 @@ TEST(CASGCArithmeticIntake, WhollyOmittedNamespaceFoldsThroughAuthoritativeCheck
 namespace
 {
 
-/// One round of `gc` and the metrics of its `fold_ref_intake` row.
-std::map<String, UInt64> runRoundReadingIntake(Gc & gc)
+/// One round of `gc` and the metrics of its `ReadRefChanges` row.
+/// The `ReadRefChanges` row of one round and the round's report.
+struct IntakeRound
 {
     std::map<String, UInt64> metrics;
+    RoundReport report;
+
+    UInt64 at(const String & key) const { return metrics.at(key); }
+    bool empty() const { return metrics.empty(); }
+};
+
+IntakeRound runRoundReadingIntake(Gc & gc)
+{
+    IntakeRound round;
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_ref_intake")
-            metrics = record.metrics;
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
+            round.metrics = record.metrics;
     });
     SCOPE_EXIT({ gc.setPhaseSink({}); });
-    EXPECT_TRUE(gc.runRegularRound().acquired_lease);
-    return metrics;
+    round.report = gc.runRegularRound();
+    EXPECT_TRUE(round.report.acquired_lease);
+    return round;
 }
 
 /// The journal entries since it was cleared that name `key`, of `verb`.
@@ -682,8 +694,8 @@ TEST(CASGCArithmeticIntake, ASealSendsThePlannerToTheHeadItsBodyNames)
         EXPECT_EQ(requestsOn(*backend, JournalVerb::Read, layout.refLogKey(fixture::fixtureLife(ns), RefTxnId{1, 4})), 0u)
             << "a key past the seal in the sealed epoch was read";
         EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{5, 2}));
-        EXPECT_EQ(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
-        EXPECT_EQ(intake.at("absent_probes"), 1u);
+        EXPECT_EQ(intake.report.namespaces_proven, intake.report.namespaces_in_frontier);
+        EXPECT_EQ(intake.at(GcKey::ref_log_absent_reads), 1u);
         EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(51)), 1) << "the head's owner edge was not folded";
         EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(52)), 1);
     }
@@ -702,8 +714,8 @@ TEST(CASGCArithmeticIntake, ASealSendsThePlannerToTheHeadItsBodyNames)
             << "a key past the seal in the sealed epoch was read";
         EXPECT_EQ(requestsOn(*backend, JournalVerb::Read, layout.refLogKey(fixture::fixtureLife(ns), RefTxnId{5, 1})), 1u);
         EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 3}));
-        EXPECT_EQ(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
-        EXPECT_EQ(intake.at("absent_probes"), 1u);
+        EXPECT_EQ(intake.report.namespaces_proven, intake.report.namespaces_in_frontier);
+        EXPECT_EQ(intake.at(GcKey::ref_log_absent_reads), 1u);
     }
 }
 
@@ -741,7 +753,7 @@ TEST(CASGCArithmeticIntake, MoreSealCrossingsThanThePlannerFollowsLeaveTheLifeUn
               /*birth=*/false, /*prev_epoch_seal=*/seal);
 
     backend->clearJournal();
-    std::map<String, UInt64> intake;
+    IntakeRound intake;
     {
         ScopedLogCapture capture("CasGc", "information");
         intake = runRoundReadingIntake(gc);
@@ -756,7 +768,7 @@ TEST(CASGCArithmeticIntake, MoreSealCrossingsThanThePlannerFollowsLeaveTheLifeUn
         EXPECT_GT(capture.count("destructive work SUPPRESSED"), 0u);
     }
     ASSERT_FALSE(intake.empty());
-    EXPECT_LT(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
+    EXPECT_LT(intake.report.namespaces_proven, intake.report.namespaces_in_frontier);
     EXPECT_EQ(deletesSent(*backend), 0u);
     /// Planning crossed 64 seals: from `{1,2}` to the head of epoch 65, which is the 65th seal.
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{65, 1})) << "the planned prefix was not kept";
@@ -768,7 +780,7 @@ TEST(CASGCArithmeticIntake, MoreSealCrossingsThanThePlannerFollowsLeaveTheLifeUn
 
     const auto next = runRoundReadingIntake(gc);
     ASSERT_FALSE(next.empty());
-    EXPECT_EQ(next.at("frontier_proven"), next.at("frontier_namespaces"));
+    EXPECT_EQ(next.report.namespaces_proven, next.report.namespaces_in_frontier);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{seal_only_epochs + 1, 1}));
     EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(2)), 1);
 }
@@ -887,8 +899,8 @@ TEST(CASGCArithmeticIntake, AQuietLifeCostsOneCheckpointReadAndOneAbsentFirstKey
         EXPECT_EQ(other_log_requests, 0u);
         EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 2}));
     }
-    EXPECT_EQ(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
-    EXPECT_EQ(intake.at("absent_probes"), quiet.size());
+    EXPECT_EQ(intake.report.namespaces_proven, intake.report.namespaces_in_frontier);
+    EXPECT_EQ(intake.at(GcKey::ref_log_absent_reads), quiet.size());
     const size_t lists = std::count_if(journal.begin(), journal.end(),
                                        [](const JournalEntry & entry) { return entry.verb == JournalVerb::List; });
     EXPECT_EQ(lists, base_round_lists);
@@ -1080,8 +1092,8 @@ TEST(CASGCArithmeticIntake, UnlistedRecordsBelowTheStopAreReadAhead)
     EXPECT_GT(backend->holesServed(), 0u);
     EXPECT_TRUE(backend->fillWitnessReached()) << "the walk never had " << width << " distinct ref logs outstanding";
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 2 + hidden}));
-    EXPECT_EQ(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
-    EXPECT_EQ(intake.at("reflog_reads_issued"), intake.at("reflog_takes")) << "a ref log was hinted and never taken";
+    EXPECT_EQ(intake.report.namespaces_proven, intake.report.namespaces_in_frontier);
+    EXPECT_EQ(intake.at(GcKey::ref_log_reads_ahead), intake.at(GcKey::ref_log_reads_ahead_used)) << "a ref log was hinted and never taken";
 
     const RefTxnId stop{1, 3 + hidden};
     EXPECT_EQ(requestsOn(*backend, JournalVerb::Read, layout.refLogKey(life, stop)), 1u)
@@ -1140,10 +1152,10 @@ TEST(CASGCArithmeticIntake, AHintBehindTheTailStopsAtTheObservedMiss)
     EXPECT_EQ(requestsOn(*backend, JournalVerb::Read, layout.refLogKey(life, RefTxnId{1, tail + 1})), 1u)
         << "the stop was not read exactly once, by planning";
     EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(late_blob)), 0) << "the record written after its miss was folded";
-    EXPECT_EQ(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
+    EXPECT_EQ(intake.report.namespaces_proven, intake.report.namespaces_in_frontier);
     /// `2 * ceil(log2(hidden + 1)) + 2`.
-    EXPECT_LE(intake.at("absent_probes"), 2 * std::bit_width(hidden) + 2);
-    EXPECT_GT(intake.at("absent_probes"), 0u);
+    EXPECT_LE(intake.at(GcKey::ref_log_absent_reads), 2 * std::bit_width(hidden) + 2);
+    EXPECT_GT(intake.at(GcKey::ref_log_absent_reads), 0u);
 
     size_t read_ahead_unlisted = 0;
     for (const String & key : backend->logsReadOffThread(std::this_thread::get_id()))
@@ -1229,7 +1241,7 @@ TEST(CASGCArithmeticIntake, ConcurrencyOneIsSequentialAndDecidesAsSixteen)
             std::map<String, UInt64> metrics;
             gc.setPhaseSink([&](const GcPhaseRecord & record)
             {
-                if (record.phase == "fold_ref_intake")
+                if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
                     metrics = record.metrics;
             });
             runRegularRoundReclaiming(gc);
@@ -1282,7 +1294,7 @@ TEST(CASGCArithmeticIntake, ConcurrencyOneIsSequentialAndDecidesAsSixteen)
     for (const auto & intake : sequential.intakes)
     {
         ASSERT_FALSE(intake.empty());
-        EXPECT_EQ(intake.at("reflog_reads_issued"), intake.at("reflog_takes"));
+        EXPECT_EQ(intake.at(GcKey::ref_log_reads_ahead), intake.at(GcKey::ref_log_reads_ahead_used));
     }
     EXPECT_EQ(sequential.cursors, parallel.cursors);
     EXPECT_EQ(sequential.cursors.at("00/aa@cas@"), (RefTxnId{1, 41})) << "positive control: the drop was folded";
@@ -1308,13 +1320,13 @@ TEST(CASGCArithmeticIntake, ConcurrencyOneIsSequentialAndDecidesAsSixteen)
 namespace
 {
 
-/// One round of `gc`: its report and the metrics of its `fold_ref_intake` row.
+/// One round of `gc`: its report and the metrics of its `ReadRefChanges` row.
 std::pair<RoundReport, std::map<String, UInt64>> runRoundReadingReportAndIntake(Gc & gc)
 {
     std::map<String, UInt64> metrics;
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_ref_intake")
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             metrics = record.metrics;
     });
     SCOPE_EXIT({ gc.setPhaseSink({}); });
@@ -1377,7 +1389,7 @@ TEST(CASGCArithmeticIntake, ASealBelowAStrayWastesAtMostTheWindow)
         out.cursor = cursorOf(*backend, layout, ns);
         const auto coverage = coverageOf(*backend, layout, ns);
         out.held = coverage && coverage->hold;
-        out.proven = intake.at("frontier_proven");
+        out.proven = intake.report.namespaces_proven;
         for (const String & key : backend->logsReadOffThread(std::this_thread::get_id()))
         {
             const auto parsed = layout.parseRefObjectKey(key);
@@ -1556,9 +1568,9 @@ TEST(CASGCArithmeticIntake, AListedKeyRemovedBeforeTheWalkHoldsOrBecomesTheStop)
         ASSERT_EQ(removal.fired(), 1u);
         ASSERT_FALSE(intake.empty());
         EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, tail - 1}));
-        EXPECT_EQ(intake.at("frontier_proven"), intake.at("frontier_namespaces"));
+        EXPECT_EQ(report.namespaces_proven, report.namespaces_in_frontier);
         EXPECT_EQ(requestsOn(*backend, JournalVerb::Read, lost), 1u) << "the stop was not read exactly once, by planning";
         EXPECT_EQ(readAheadAbove(*backend, layout, tail - 1), 0u) << "the removed listed key was read ahead";
-        EXPECT_EQ(intake.at("reflog_reads_issued"), intake.at("reflog_takes")) << "a ref log was hinted and never taken";
+        EXPECT_EQ(intake.at(GcKey::ref_log_reads_ahead), intake.at(GcKey::ref_log_reads_ahead_used)) << "a ref log was hinted and never taken";
     }
 }

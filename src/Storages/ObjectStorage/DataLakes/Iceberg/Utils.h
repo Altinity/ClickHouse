@@ -27,10 +27,13 @@ namespace DB::Iceberg
 std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version);
 
 /// Whether two Iceberg type descriptors denote the same type, ignoring the ids of nested fields.
-bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type);
+/// With `annotated_type`, of which `new_type` must be the Iceberg type, a nested field that is optional in `old_type` also
+/// matches a required one in `new_type` when it still reads as its type in `annotated_type`: a struct, list or map,
+/// or a type that can't be inside `Nullable`.
+bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type, const DataTypePtr & annotated_type = nullptr);
 
 /// Whether a ClickHouse type annotation of type `annotated_type` is valid for a field of Iceberg type `iceberg_type`:
-/// ClickHouse writes that Iceberg type for it.
+/// ClickHouse writes that Iceberg type for it, though a field that still reads as the annotated type may be optional.
 bool clickHouseTypeAnnotationFitsField(const DataTypePtr & annotated_type, const Poco::Dynamic::Var & iceberg_type, bool required);
 
 }
@@ -287,7 +290,9 @@ void forEachAvroEntry(
 using PartitionColumnValues = std::vector<std::pair<String, DB::Field>>;
 
 PartitionColumnValues getIdentityPartitionColumnValues(
-    const ProcessedManifestFileEntry & manifest_file_entry, const IcebergSchemaProcessor & schema_processor);
+    const ProcessedManifestFileEntry & manifest_file_entry,
+    const IcebergSchemaProcessor & schema_processor,
+    std::optional<Int32> target_schema_id = std::nullopt);
 
 /// Walk a schema's fields array and return field-id -> raw Iceberg type string
 /// (e.g. "date", "timestamptz") for every leaf field, including nested struct members.

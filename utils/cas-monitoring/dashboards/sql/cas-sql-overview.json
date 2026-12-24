@@ -1,0 +1,5398 @@
+{
+ "uid": "cas-sql-overview",
+ "title": "CAS overview (SQL)",
+ "description": "Health of content-addressed storage on one screen: top row is the page-worthy signals, then state per server, then trends. Data comes from system tables of every server in the cluster.",
+ "tags": [
+  "cas",
+  "sql"
+ ],
+ "schemaVersion": 39,
+ "version": 1,
+ "editable": true,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "browser",
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   },
+   {
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "enable": true,
+    "iconColor": "orange",
+    "name": "Server restarts",
+    "query": "SELECT (toUInt64(toUnixTimestamp(event_time)) - toUInt64(value)) * 1000 AS time, 'Server restart' AS title, hostname AS text, 'restart' AS tags\nFROM (\n  SELECT hostname, event_time, value, lagInFrame(value, 1, 0) OVER (PARTITION BY hostname ORDER BY event_time ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE event_date >= toDate($from) AND event_time >= toDateTime($from) AND event_time <= toDateTime($to) AND metric = 'Uptime' AND hostname IN ($host)\n)\nWHERE value < prev",
+    "hide": true
+   }
+  ]
+ },
+ "links": [
+  {
+   "asDropdown": true,
+   "icon": "external link",
+   "includeVars": true,
+   "keepTime": true,
+   "tags": [
+    "cas",
+    "sql"
+   ],
+   "targetBlank": false,
+   "title": "CAS dashboards",
+   "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "Prometheus version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-prom-overview"
+  }
+ ],
+ "templating": {
+  "list": [
+   {
+    "name": "ds",
+    "label": "ClickHouse",
+    "type": "datasource",
+    "query": "vertamedia-clickhouse-datasource",
+    "refresh": 1,
+    "current": {},
+    "hide": 0,
+    "includeAll": false,
+    "multi": false,
+    "options": []
+   },
+   {
+    "name": "cluster",
+    "label": "Cluster (all CAS servers)",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT cluster FROM system.clusters GROUP BY cluster ORDER BY count() DESC, cluster",
+    "refresh": 2,
+    "sort": 0,
+    "includeAll": false,
+    "multi": false,
+    "current": {},
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "disk",
+    "label": "Disk",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT DISTINCT disk_name FROM clusterAllReplicas('$cluster', system.cas_disks) ORDER BY disk_name",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "host",
+    "label": "Server",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT DISTINCT FQDN() FROM clusterAllReplicas('$cluster', system.one) ORDER BY 1",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "header_len",
+    "label": "Blob header bytes (blob_header_len)",
+    "type": "textbox",
+    "query": "256",
+    "current": {
+     "selected": false,
+     "text": "256",
+     "value": "256"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "256",
+      "value": "256"
+     }
+    ],
+    "hide": 2
+   },
+   {
+    "name": "gc_interval_sec",
+    "label": "GC interval, s",
+    "type": "textbox",
+    "query": "60",
+    "current": {
+     "selected": false,
+     "text": "60",
+     "value": "60"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "60",
+      "value": "60"
+     }
+    ],
+    "hide": 0,
+    "description": "The `cas_gc_interval_sec` setting of the disk."
+   }
+  ]
+ },
+ "panels": [
+  {
+   "type": "row",
+   "title": "Right now: is the pool healthy? (red or orange = look below)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "id": 1
+  },
+  {
+   "type": "stat",
+   "title": "Not live",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (asynchronous metric `CASDiskIsLive`, 0 means not live). `state` in `system.cas_disks` tells which. Red above 0. A server that is down drops out of this count: see `No answer`. Shows `no value` when no server reports the disk.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf(value = 0)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskIsLive_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(value = 0)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskIsLive_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 2,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 1
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Paused",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Short pauses after a store blip are normal. Counts 0 for a disk that holds no lease: use `Not live` for that case. Shows `no value` when no server reports the metric.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskWritesPaused_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASDiskWritesPaused_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 1
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 3
+  },
+  {
+   "type": "stat",
+   "title": "Write left",
+   "description": "Lowest number of seconds any server can still admit writes without a successful lease renewal. The value falls and jumps back after each renewal. Stays low or reaches 0 when renewals fail (store outage, slow store). Shows `no value` when no server holds a lease.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT minOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT minOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 5
+       },
+       {
+        "color": "green",
+        "value": 10
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 4,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 1
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "≠1 leader",
+   "description": "Pools that do not have exactly one GC leader, counted per disk and `pool_id`. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min. Shows `no value` when no server runs GC for the selected disks: no row, or every row `Disabled`.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(sum(enabled) = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       max(last_ok_age_s) AS last_gc_age_s,\n       if(sum(enabled) = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = count() AND uniqExact(disk_name) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0, NULL, toInt64(max(s.6))))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(s.8 IS NULL) > 0, NULL, max(s.8)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0 OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name, pool_id,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name, pool_id\n  HAVING pool_id != ''\n)",
+     "rawQuery": "SELECT if(sum(enabled) = 0, NULL, countIf(enabled > 0 AND leaders != 1)) AS not_one_leader,\n       max(last_ok_age_s) AS last_gc_age_s,\n       if(sum(enabled) = 0, NULL, sum(failed)) AS gc_failed,\n       countIf(has_stats) = count() AND uniqExact(disk_name) = arrayUniq([$disk]) AS stats_complete,\n       if(NOT stats_complete, NULL, maxIf(s.1, has_stats)) AS garbage_age_rounds,\n       if(NOT stats_complete OR countIf(has_stats AND s.2 IS NULL) > 0, NULL, sumIf(s.2, has_stats)) AS live_stored_bytes,\n       if(NOT stats_complete OR countIf(has_stats AND (s.3 IS NULL OR s.2 IS NULL)) > 0, NULL, sumIf(s.3, has_stats) / nullIf(sumIf(s.3, has_stats) + sumIf(s.2, has_stats), 0)) AS garbage_share,\n       if(NOT stats_complete OR countIf(has_stats AND (s.4 IS NULL OR s.5 IS NULL)) > 0, NULL, sumIf(s.4, has_stats) / nullIf(sumIf(s.5, has_stats), 0)) AS dedup_by_bytes,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0, NULL, toInt64(max(s.6))))) AS drop_rounds,\n       if(NOT stats_complete, NULL, groupBitOrIf(s.7, has_stats)) AS sums_unknown,\n       if(NOT stats_complete OR countIf(s.8 IS NULL) > 0, NULL, max(s.8)) AS drops,\n       if(NOT stats_complete, NULL, if(countIf(s.8 IS NULL) = 0 AND max(s.8) = 0, -1, if(countIf(s.8 IS NULL OR (s.8 > 0 AND s.6 IS NULL)) > 0 OR countIf(s.6 IS NOT NULL AND leader_round_s IS NULL) > 0, NULL, max(s.6 * (leader_round_s + $gc_interval_sec))))) AS drop_age_s\nFROM (\n  SELECT disk_name, pool_id,\n         countIf(state != 'Disabled') AS enabled,\n         countIf(state != 'Disabled' AND is_leader = 1) AS leaders,\n         minIf(dateDiff('second', last_success_time, now()), state != 'Disabled') AS last_ok_age_s,\n         countIf(state != 'Disabled' AND last_round_status = 'Failed') AS failed,\n         countIf(statistics_generation IS NOT NULL) > 0 AS has_stats,\n         argMaxIf(tuple(blobs_condemned_oldest_age_rounds,\n                        blobs_referenced_payload_bytes + blobs_referenced * $header_len,\n                        blobs_condemned_stored_bytes,\n                        blob_references_payload_bytes,\n                        blobs_referenced_payload_bytes,\n                        namespaces_removing_oldest_age_rounds,\n                        toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL),\n                        namespaces_removing),\n                  statistics_generation, statistics_generation IS NOT NULL) AS s,\n         maxIf(last_round_duration_microseconds / 1000000, is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) AS leader_round_s\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk)\n  GROUP BY disk_name, pool_id\n  HAVING pool_id != ''\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^not_one_leader$/",
+     "values": false
+    }
+   },
+   "id": 5,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 1
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "GC off",
+   "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP` or whose GC scheduler exited (`CASGCIsStopped` is 1). Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0. Shows `no value` when no server reports the disk.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(value = 1)) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCIsStopped_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 1
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 6
+  },
+  {
+   "type": "stat",
+   "title": "Last GC",
+   "description": "Time since the last good GC round: the newest success of each pool, and of these the oldest. Orange at 120 s, red at 600 s. A pool with `GC` disabled on every server is not counted here or in `≠1 leader`, and has no row in `GC leader and last success per disk`, `Garbage now` and `Pool inventory`. The table `Scheduler state per server` on the GC dashboard shows its servers as `Disabled`. A pool with no recorded success is left out: its row in the table `GC leader and last success per disk` has an empty `last ok`. Shows `no recorded success` on blue while no server has led a good round since it started, or GC is disabled; the leader is in the table `GC leader and last success per disk`.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 120
+       },
+       {
+        "color": "red",
+        "value": 600
+       }
+      ]
+     },
+     "noValue": "no recorded success",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no recorded success",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^last_gc_age_s$/",
+     "values": false
+    }
+   },
+   "id": 7,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 1
+   },
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "GC running",
+   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a round stuck in a request or phase: open the GC dashboard. Shows `no value` when no server reports the disk.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT maxOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT maxOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASGCRoundRunningSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 300
+       },
+       {
+        "color": "red",
+        "value": 900
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 5
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 8
+  },
+  {
+   "type": "stat",
+   "title": "Wedged",
+   "description": "Ref appends stopped until an uncertain write resolves. Shows `no value` when no server reports the disk.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, sum(namespaces_wedged)) AS wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, sum(namespaces_wedged)) AS wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 9,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 5
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Servers",
+   "description": "Number of servers that have a CAS disk. Compare with the expected server count. An unreachable server fails the query, unless the datasource user sets `skip_unavailable_shards = 1`; then the server drops out.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT uniqExact(hostName()) AS servers\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
+     "rawQuery": "SELECT uniqExact(hostName()) AS servers\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 10,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 5
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Missing",
+   "description": "Manifest reads that found the object absent or invalid, and GC folds held because a manifest is missing, in the last hour. A held fold (`HeldManifestMissing`) can clear by itself. The rows are in the `Manifest read failures and missing-manifest holds` table of the incident dashboard. Shows `no rows in the last hour` when `system.cas_log` has no row of the selected disks in that hour.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))) AS findings FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))) AS findings FROM clusterAllReplicas('$cluster', system.cas_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 11,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 5
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Fsck finds",
+   "description": "Hard findings of the newest fsck scan of each pool, added up: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A failed or partial scan with no findings is shown by `Fsck result` and `Fsck scan`, not here. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, pool_id, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS m\n  LEFT JOIN (SELECT hostName() AS h, disk_name AS d, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS p USING (h, d)\n  GROUP BY d, pool_id\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
+     "rawQuery": "SELECT sumOrNullIf(x.3, match(x.2, '^CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_')) AS finds,\n       minOrNullIf(x.3, startsWith(x.2, 'CASFsckAgeSeconds_')) AS age_s,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(Status)_')) AS result,\n       maxOrNullIf(x.3, match(x.2, '^CASFsck(IsPartial)_')) AS partial\nFROM (\n  SELECT d, pool_id, argMinIf(h, value, startsWith(metric, 'CASFsckAgeSeconds_')) AS newest, groupArray((h, metric, value)) AS rows\n  FROM (SELECT hostName() AS h, substring(metric, position(metric, '_') + 1) AS d, metric, value FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASFsck') AND substring(metric, position(metric, '_') + 1) IN ($disk)) AS m\n  LEFT JOIN (SELECT hostName() AS h, disk_name AS d, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS p USING (h, d)\n  GROUP BY d, pool_id\n)\nARRAY JOIN arrayFilter(x -> x.1 = newest, rows) AS x",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 5
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^finds$/",
+     "values": false
+    }
+   },
+   "id": 12
+  },
+  {
+   "type": "stat",
+   "title": "Last fsck",
+   "description": "Time since the newest fsck scan on any server finished. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 12,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 604800
+       },
+       {
+        "color": "red",
+        "value": 2592000
+       }
+      ]
+     },
+     "noValue": "no fsck result yet",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 5
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^age_s$/",
+     "values": false
+    }
+   },
+   "id": 13
+  },
+  {
+   "type": "stat",
+   "title": "Fsck result",
+   "description": "Worst result over the newest fsck scan of each pool: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck scan` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 12,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "Ok",
+         "color": "green",
+         "index": 1
+        },
+        "5": {
+         "text": "Failed",
+         "color": "red",
+         "index": 2
+        }
+       }
+      }
+     ],
+     "noValue": "no fsck result yet"
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 9
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^result$/",
+     "values": false
+    }
+   },
+   "id": 14
+  },
+  {
+   "type": "stat",
+   "title": "Fsck scan",
+   "description": "`Partial` when the newest stored fsck scan of any pool left namespaces unchecked. A pool whose servers hold no fsck result is left out, so this tile says nothing about it. A server keeps its fsck result in memory, so a restart clears it until the next `SYSTEM CAS FSCK`. While no server holds a result, the tile says `no fsck result yet` on blue: unknown, not healthy.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 12,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no fsck result yet",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "Complete",
+         "color": "green",
+         "index": 1
+        },
+        "1": {
+         "text": "Partial",
+         "color": "orange",
+         "index": 2
+        }
+       }
+      }
+     ],
+     "noValue": "no fsck result yet"
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 9
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^partial$/",
+     "values": false
+    }
+   },
+   "id": 15
+  },
+  {
+   "type": "stat",
+   "title": "GC failed",
+   "description": "Servers whose last GC round failed. Shows `no value` when no server runs GC for the selected disks. Round outcomes per server over the last hour: check 4 in docs/en/antalya/cas/operations/health.md#check-gc-rounds.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 2
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^gc_failed$/",
+     "values": false
+    }
+   },
+   "id": 16,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 9
+   },
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Nonstop",
+   "description": "Rounds in the last hour that held the GC lease (`gc_round_number` is set; an attempt refused before it got the lease is left out) after which the next round started at once: the round took at least 90 percent of the time to the next round start. A growing count means GC does not keep up with its period. Needs at least two rounds in the last hour. Shows `no rows in the last hour` when no such round finished in that hour, for example while GC is stopped.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400)) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND gc_round_number != 0 AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400)) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND gc_round_number != 0 AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 5
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 9
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 17
+  },
+  {
+   "type": "stat",
+   "title": "Safety",
+   "description": "GC safety counter events in the last hour. Standing-row anomaly, unapplied folded transactions, undecodable body, digest mismatch. Not proof of a wrongly deleted object: run SYSTEM CAS FSCK. Shows `no rows in the last hour` when `system.metric_log` has no row of the selected servers in that hour; `Refused` and `Throttled` read the same query.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch)) AS safety,\n       if(count() = 0, NULL, sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused)) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       if(count() = 0, NULL, sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling)) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
+     "rawQuery": "SELECT if(count() = 0, NULL, sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch)) AS safety,\n       if(count() = 0, NULL, sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused)) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       if(count() = 0, NULL, sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling)) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^safety$/",
+     "values": false
+    }
+   },
+   "id": 18,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 9
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Mount err",
+   "description": "Fences and failed remounts in the last hour: `MountFence` rows and failed `MountRemount` rows. Shows `no rows in the last hour` when `system.cas_log` has no row of the selection in that hour.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf(event_type = 'MountFence') + countIf(event_type = 'MountRemount' AND status = 'Failed')) AS n\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host)",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(event_type = 'MountFence') + countIf(event_type = 'MountRemount' AND status = 'Failed')) AS n\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 3
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 19,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 9
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Refused",
+   "description": "Refused or given-up CAS requests in the last hour. Writes that ended without a proven outcome, or that the store refused.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 18,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^refused$/",
+     "values": false
+    }
+   },
+   "id": 20,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 13
+   },
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Store err",
+   "description": "Share of object-store requests that failed in the last hour, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %. Shows `no requests or no data` when no S3 request was made in that hour or `system.metric_log` has no row of the selected servers.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 18,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 0.03
+       },
+       {
+        "color": "red",
+        "value": 0.1
+       }
+      ]
+     },
+     "decimals": 2,
+     "noValue": "no requests or no data",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no requests or no data",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 13
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^error_share$/",
+     "values": false
+    }
+   },
+   "id": 21
+  },
+  {
+   "type": "stat",
+   "title": "Throttled",
+   "description": "Throttled object-store requests in the last hour. S3 requests answered with 429 or 503 (SlowDown), summed over the selected servers.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 18,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 100
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 13
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^throttled$/",
+     "values": false
+    }
+   },
+   "id": 22
+  },
+  {
+   "type": "stat",
+   "title": "Bad parts",
+   "description": "`NewPart` rows of `system.part_log` with an error other than deduplication (error 389), on the selected disks, in the last hour. A non-replicated `INSERT` that fails to commit leaves no row, so 0 does not rule out a failed commit: check `system.query_log` for exceptions. With a cache disk over the CAS disk, rows name the cache disk and are not counted. Shows `no rows in the last hour` when no part was written to the selected disks in that hour.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, countIf(error NOT IN (0, 389))) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
+     "rawQuery": "SELECT if(count() = 0, NULL, countIf(error NOT IN (0, 389))) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 10
+       }
+      ]
+     },
+     "noValue": "no rows in the last hour",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no rows in the last hour",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 13
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 23
+  },
+  {
+   "type": "stat",
+   "title": "Garbage age",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each pool. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "suffix: rounds",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 5
+       },
+       {
+        "color": "red",
+        "value": 120
+       }
+      ]
+     },
+     "noValue": "none waiting, or unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "none waiting, or unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 13
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^garbage_age_rounds$/",
+     "values": false
+    }
+   },
+   "id": 24
+  },
+  {
+   "type": "stat",
+   "title": "No answer",
+   "description": "Servers that the selected `cluster` lists but that do not answer: the cluster definition minus the servers that return a row. Needs `skip_unavailable_shards = 1` for the datasource user; without it one unreachable server fails every panel that reads all servers. Red above 0. A running server that waits for its old mount lease at start also does not answer: see docs/en/antalya/cas/operations/health.md#restart-wait.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT count() FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
+     "rawQuery": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT count() FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "no value",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 51,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 13
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Pool size, garbage and deduplication (newest GC statistics; select one disk per pool)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 17
+   },
+   "id": 42
+  },
+  {
+   "type": "stat",
+   "title": "Live data",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^live_stored_bytes$/",
+     "values": false
+    }
+   },
+   "id": 43,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 0,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Garbage %",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in the tile `Live data`, so header_len applies. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 0.2
+       },
+       {
+        "color": "red",
+        "value": 0.4
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^garbage_share$/",
+     "values": false
+    }
+   },
+   "id": 44,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 6,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Refs/byte",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "decimals": 2,
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^dedup_by_bytes$/",
+     "values": false
+    }
+   },
+   "id": 45,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 12,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Drop rounds",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in the README of the kit, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk or pool shows no statistics.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "suffix: rounds",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^drop_rounds$/",
+     "values": false
+    }
+   },
+   "id": 46,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 18,
+    "y": 18
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Drops",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last one or two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. More in the README of the kit, section Panel notes. With several pools, the largest count of one pool. Shows `unknown` when a selected disk or pool shows no statistics or no count.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^drops$/",
+     "values": false
+    }
+   },
+   "id": 49,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 0,
+    "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Drop age",
+   "description": "Oldest dropped table age in seconds, estimated per pool as rounds x (length of the leader's last finished round of that pool, when it was good, + `gc_interval_sec`); the tile shows the oldest pool. The rounds are exact and the length is the last one, so the figure is approximate. Shows `none waiting` when `Drops` is 0, and `unknown` when a selected disk or pool shows no statistics, its drop round is unknown, or a pool with waiting drops has no leader or its leader's last round failed.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "none waiting",
+         "color": "blue",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^drop_age_s$/",
+     "values": false
+    }
+   },
+   "id": 50,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 6,
+    "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Unknown sums",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (`Live data`, `Garbage %`, `Refs/byte`) show `unknown`. 2: a manifest figure is unknown, so the manifest and inline panels that use it show `unknown`. 3: both. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "datasource": {
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 5,
+     "refId": "A",
+     "withTransforms": false
+    }
+   ],
+   "datasource": {
+    "type": "datasource",
+    "uid": "-- Dashboard --"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 0
+       },
+       {
+        "color": "orange",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "unknown",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "unknown",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "all known",
+         "color": "green",
+         "index": 1
+        },
+        "1": {
+         "text": "blob sums unknown",
+         "color": "orange",
+         "index": 2
+        },
+        "2": {
+         "text": "manifest sums unknown",
+         "color": "orange",
+         "index": 3
+        },
+        "3": {
+         "text": "blob and manifest sums unknown",
+         "color": "orange",
+         "index": 4
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/^sums_unknown$/",
+     "values": false
+    }
+   },
+   "id": 47,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 12,
+    "y": 22
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Growth/day",
+   "description": "(estimate) Compares `Live data` near the start of the range with `Live data` near its end: (end - start) / time between them x 1 day. A minute counts when a server at the newest generation has both measurements in it; a minute where none has is no endpoint. Start: the last known minute in the first 15 minutes of the range; end: the last in the last 15 minutes. No sample outside the range counts. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if($to - $from < 21600 OR isNull(t0) OR isNull(t1), NULL, (v1 - v0) / (t1 - t0) * 86400) AS growth_bytes_per_day\nFROM\n(\n  SELECT maxOrNullIf(g, g <= $from + 900) AS t0, argMaxIf(live, g, g <= $from + 900) AS v0,\n         maxOrNullIf(g, g > $to - 840) AS t1, argMaxIf(live, g, g > $to - 840) AS v1\n  FROM\n  (\n    SELECT g, if(count(live) != arrayUniq([$disk]), NULL, sum(live)) AS live\n    FROM\n    (\n      SELECT g, disk, if(countIf(gen = newest AND complete) = 0, NULL, maxIf(p, gen = newest AND complete) + $header_len * maxIf(b, gen = newest AND complete)) AS live\n      FROM\n      (\n        SELECT g, disk, gen, p, b, t_p = t_gen AND t_b = t_gen AS complete, max(gen) OVER (PARTITION BY g, disk) AS newest\n        FROM\n        (\n          SELECT intDiv(toUInt32(event_time) + 59, 60) * 60 AS g, hostname, substring(metric, position(metric, '_') + 1) AS disk,\n                 argMaxIf(value, event_time, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS gen,\n                 countIf(startsWith(metric, 'CASPoolStatisticsGeneration_')) > 0 AS has_gen,\n                 maxIf(event_time, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS t_gen,\n                 argMaxIf(value, event_time, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) AS p,\n                 maxIf(event_time, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) AS t_p,\n                 argMaxIf(value, event_time, startsWith(metric, 'CASPoolBlobsReferenced_')) AS b,\n                 maxIf(event_time, startsWith(metric, 'CASPoolBlobsReferenced_')) AS t_b\n          FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n          WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk)\n            AND (startsWith(metric, 'CASPoolStatisticsGeneration_') OR startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\n            AND ((toUInt32(event_time) > $from AND toUInt32(event_time) <= $from + 900) OR (toUInt32(event_time) > $to - 900 AND toUInt32(event_time) <= $to))\n          GROUP BY g, hostname, disk\n          HAVING has_gen AND ((g > $from + 60 AND g <= $from + 900) OR (g > $to - 840 AND g <= $to))\n        )\n      )\n      GROUP BY g, disk\n    )\n    GROUP BY g\n  )\n  WHERE live IS NOT NULL\n)",
+     "rawQuery": "SELECT if($to - $from < 21600 OR isNull(t0) OR isNull(t1), NULL, (v1 - v0) / (t1 - t0) * 86400) AS growth_bytes_per_day\nFROM\n(\n  SELECT maxOrNullIf(g, g <= $from + 900) AS t0, argMaxIf(live, g, g <= $from + 900) AS v0,\n         maxOrNullIf(g, g > $to - 840) AS t1, argMaxIf(live, g, g > $to - 840) AS v1\n  FROM\n  (\n    SELECT g, if(count(live) != arrayUniq([$disk]), NULL, sum(live)) AS live\n    FROM\n    (\n      SELECT g, disk, if(countIf(gen = newest AND complete) = 0, NULL, maxIf(p, gen = newest AND complete) + $header_len * maxIf(b, gen = newest AND complete)) AS live\n      FROM\n      (\n        SELECT g, disk, gen, p, b, t_p = t_gen AND t_b = t_gen AS complete, max(gen) OVER (PARTITION BY g, disk) AS newest\n        FROM\n        (\n          SELECT intDiv(toUInt32(event_time) + 59, 60) * 60 AS g, hostname, substring(metric, position(metric, '_') + 1) AS disk,\n                 argMaxIf(value, event_time, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS gen,\n                 countIf(startsWith(metric, 'CASPoolStatisticsGeneration_')) > 0 AS has_gen,\n                 maxIf(event_time, startsWith(metric, 'CASPoolStatisticsGeneration_')) AS t_gen,\n                 argMaxIf(value, event_time, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) AS p,\n                 maxIf(event_time, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) AS t_p,\n                 argMaxIf(value, event_time, startsWith(metric, 'CASPoolBlobsReferenced_')) AS b,\n                 maxIf(event_time, startsWith(metric, 'CASPoolBlobsReferenced_')) AS t_b\n          FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n          WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk)\n            AND (startsWith(metric, 'CASPoolStatisticsGeneration_') OR startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\n            AND ((toUInt32(event_time) > $from AND toUInt32(event_time) <= $from + 900) OR (toUInt32(event_time) > $to - 900 AND toUInt32(event_time) <= $to))\n          GROUP BY g, hostname, disk\n          HAVING has_gen AND ((g > $from + 60 AND g <= $from + 900) OR (g > $to - 840 AND g <= $to))\n        )\n      )\n      GROUP BY g, disk\n    )\n    GROUP BY g\n  )\n  WHERE live IS NOT NULL\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "range under 6 h, or no data at one end",
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "range under 6 h, or no data at one end",
+         "color": "blue",
+         "index": 0
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 48,
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 18,
+    "y": 22
+   }
+  },
+  {
+   "type": "row",
+   "title": "State per server",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 26
+   },
+   "id": 25
+  },
+  {
+   "type": "table",
+   "title": "Disk state per server",
+   "description": "One row per server and CAS disk. Lease columns are this server's own view; the slot of other members is in the pool members table.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT hostName() AS server, disk_name, state, state_detail, non_live_start_time, is_read_only,\n       writer_epoch, write_admission_remaining_milliseconds AS write_admission_ms,\n       lease_renewal_state, lease_renewal_attempts, last_lease_renewal_error, namespaces_wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)\nORDER BY state = 'Live', server, disk_name",
+     "rawQuery": "SELECT hostName() AS server, disk_name, state, state_detail, non_live_start_time, is_read_only,\n       writer_epoch, write_admission_remaining_milliseconds AS write_admission_ms,\n       lease_renewal_state, lease_renewal_attempts, last_lease_renewal_error, namespaces_wedged\nFROM clusterAllReplicas('$cluster', system.cas_disks)\nWHERE disk_name IN ($disk)\nORDER BY state = 'Live', server, disk_name",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "minWidth": 90
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Live": {
+            "color": "green",
+            "index": 0
+           },
+           "WritesPaused": {
+            "color": "orange",
+            "index": 1
+           },
+           "Constructing": {
+            "color": "orange",
+            "index": 2
+           },
+           "Shutdown": {
+            "color": "orange",
+            "index": 3
+           },
+           "IdentityLost": {
+            "color": "red",
+            "index": 4
+           },
+           "PoolReplaced": {
+            "color": "red",
+            "index": 5
+           },
+           "PoolForgotten": {
+            "color": "red",
+            "index": 6
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "write_admission_ms"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "red",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 10000
+          },
+          {
+           "color": "green",
+           "value": 20000
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "unit",
+        "value": "ms"
+       },
+       {
+        "id": "displayName",
+        "value": "write left"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespaces_wedged"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "red",
+           "value": 1
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "displayName",
+        "value": "wedged"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state_detail"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "detail"
+       },
+       {
+        "id": "custom.width",
+        "value": 160
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "non_live_start_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "not live since"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_read_only"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "read only"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "writer_epoch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "epoch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_renewal_state"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "renewal"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_renewal_attempts"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "renew tries"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_lease_renewal_error"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "renew error"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 26,
+   "gridPos": {
+    "h": 8,
+    "w": 14,
+    "x": 0,
+    "y": 27
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "GC leader and last success per disk",
+   "description": "One row per disk and pool with `GC` enabled on at least one server. last_success_age_s is the minimum over the servers of the pool: the age of its freshest success. NULL until a server of the pool has led a good round since start. Orange at 120 s, red at 600 s, as on the tile `Last GC`.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
+     "rawQuery": "SELECT disk_name, pool_id,\n       countIf(is_leader = 1) AS leaders,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       argMaxIf(server, last_success_time, is_leader = 1) AS leader_host,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name, pool_id\nORDER BY disk_name, pool_id",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "minWidth": 90
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leaders"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "red",
+           "value": null
+          },
+          {
+           "color": "green",
+           "value": 1
+          },
+          {
+           "color": "red",
+           "value": 2
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_success_age_s"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 120
+          },
+          {
+           "color": "red",
+           "value": 600
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "last ok"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "too_few_changes_rounds"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 3
+          },
+          {
+           "color": "red",
+           "value": 10
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "displayName",
+        "value": "too few"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "running_now"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "running"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leader_host"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "leader"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leader_last_status"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last status"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 27,
+   "gridPos": {
+    "h": 8,
+    "w": 10,
+    "x": 14,
+    "y": 27
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Pool members that can hold GC back",
+   "description": "Runs on the server the datasource points to. Each run reads the store, a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Slots in state `Expired` or `Corrupt`: they can hold GC back. `Terminated`, `Fenced` and `Retired` slots are terminal and are not listed. Empty when healthy. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT disk_name, server_root_id, state, hostname, writer_epoch, lease_expiration_time,\n       is_fenced, is_retirement_verified\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk) AND state IN ('Expired', 'Corrupt')\nORDER BY disk_name, server_root_id",
+     "rawQuery": "SELECT disk_name, server_root_id, state, hostname, writer_epoch, lease_expiration_time,\n       is_fenced, is_retirement_verified\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk) AND state IN ('Expired', 'Corrupt')\nORDER BY disk_name, server_root_id",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "minWidth": 90
+     },
+     "noValue": "none: no slot is Expired or Corrupt"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Expired": {
+            "color": "red",
+            "index": 0
+           },
+           "Corrupt": {
+            "color": "red",
+            "index": 1
+           },
+           "Fenced": {
+            "color": "orange",
+            "index": 2
+           },
+           "Terminated": {
+            "color": "orange",
+            "index": 3
+           },
+           "Retired": {
+            "color": "text",
+            "index": 4
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "server_root_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "server root id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "writer_epoch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "writer epoch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_expiration_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "lease expiration time"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_fenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is fenced"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_retirement_verified"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is retirement verified"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 28,
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 0,
+    "y": 35
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Server versions and uptime",
+   "description": "Mixed versions in the pool show here. Format version, effective settings and config hashes are not exposed in a table.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT hostName() AS server, version() AS version, uptime() AS uptime_s\nFROM clusterAllReplicas('$cluster', system.one)\nORDER BY server",
+     "rawQuery": "SELECT hostName() AS server, version() AS version, uptime() AS uptime_s\nFROM clusterAllReplicas('$cluster', system.one)\nORDER BY server",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "minWidth": 90
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "uptime_s"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "uptime"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "version"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 220
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 29,
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 12,
+    "y": 35
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Garbage now: bytes, blobs, age",
+   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds; rounds x cas_gc_interval_sec estimates the wait for scheduled rounds and leaves out the round length. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT disk_name, pool_id,\n       s.1 AS garbage_bytes,\n       s.2 AS garbage_blobs,\n       s.3 AS oldest_candidate_age_rounds,\n       dateDiff('second', s.4, now()) AS statistics_age_s,\n       dateDiff('second', oldest_time, now()) AS oldest_server_age_s,\n       oldest_server\nFROM\n(\n  SELECT disk_name, pool_id,\n         argMax(tuple(blobs_condemned_stored_bytes, blobs_condemned, blobs_condemned_oldest_age_rounds, statistics_time), statistics_generation) AS s,\n         min(statistics_time) AS oldest_time,\n         argMin(server, statistics_time) AS oldest_server\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\n  GROUP BY disk_name, pool_id\n)\nORDER BY disk_name, pool_id",
+     "rawQuery": "SELECT disk_name, pool_id,\n       s.1 AS garbage_bytes,\n       s.2 AS garbage_blobs,\n       s.3 AS oldest_candidate_age_rounds,\n       dateDiff('second', s.4, now()) AS statistics_age_s,\n       dateDiff('second', oldest_time, now()) AS oldest_server_age_s,\n       oldest_server\nFROM\n(\n  SELECT disk_name, pool_id,\n         argMax(tuple(blobs_condemned_stored_bytes, blobs_condemned, blobs_condemned_oldest_age_rounds, statistics_time), statistics_generation) AS s,\n         min(statistics_time) AS oldest_time,\n         argMin(server, statistics_time) AS oldest_server\n  FROM (SELECT * FROM (SELECT hostName() AS server, * FROM clusterAllReplicas('$cluster', system.cas_gc) WHERE disk_name IN ($disk)) AS g\n        LEFT JOIN (SELECT hostName() AS server, disk_name, pool_id FROM clusterAllReplicas('$cluster', system.cas_disks)) AS d USING (server, disk_name))\n  WHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\n  GROUP BY disk_name, pool_id\n)\nORDER BY disk_name, pool_id",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "minWidth": 90
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "garbage_bytes"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "garbage bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_candidate_age_rounds"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 60
+          },
+          {
+           "color": "red",
+           "value": 120
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "displayName",
+        "value": "oldest candidate, rounds"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "statistics_age_s"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 1800
+          },
+          {
+           "color": "red",
+           "value": 3600
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "stats age"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_server_age_s"
+      },
+      "properties": [
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "text",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 1800
+          },
+          {
+           "color": "red",
+           "value": 3600
+          }
+         ]
+        }
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "oldest server age"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "garbage_blobs"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "garbage blobs"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_server"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "oldest server"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 30,
+   "gridPos": {
+    "h": 5,
+    "w": 16,
+    "x": 0,
+    "y": 41
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Pool members by state",
+   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT disk_name, state, count() AS members, min(lease_expiration_time) AS oldest_lease_expiration, max(lease_expiration_time) AS newest_lease_expiration\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk)\nGROUP BY disk_name, state\nORDER BY disk_name, state",
+     "rawQuery": "SELECT disk_name, state, count() AS members, min(lease_expiration_time) AS oldest_lease_expiration, max(lease_expiration_time) AS newest_lease_expiration\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk)\nGROUP BY disk_name, state\nORDER BY disk_name, state",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      },
+      "minWidth": 90
+     },
+     "noValue": "no pool members listed"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": ""
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Expired": {
+            "color": "red",
+            "index": 0
+           },
+           "Corrupt": {
+            "color": "red",
+            "index": 1
+           },
+           "Fenced": {
+            "color": "orange",
+            "index": 2
+           },
+           "Terminated": {
+            "color": "orange",
+            "index": 3
+           },
+           "Retired": {
+            "color": "text",
+            "index": 4
+           },
+           "Live": {
+            "color": "green",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_lease_expiration"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "oldest lease expiration"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "newest_lease_expiration"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "newest lease expiration"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 52,
+   "gridPos": {
+    "h": 5,
+    "w": 8,
+    "x": 16,
+    "y": 41
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Trends",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 46
+   },
+   "id": 31
+  },
+  {
+   "type": "timeseries",
+   "title": "Throttling and object-store errors per second",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see the README of the kit.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled_429_503,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / $interval AS s3_errors,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS cas_request_gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS cas_request_refused,\n       sum(ProfileEvent_CASRetryLater) / $interval AS cas_retry_later,\n       sum(ProfileEvent_CASRequestReissue) / $interval AS cas_request_reissue\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled_429_503,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / $interval AS s3_errors,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS cas_request_gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS cas_request_refused,\n       sum(ProfileEvent_CASRetryLater) / $interval AS cas_retry_later,\n       sum(ProfileEvent_CASRequestReissue) / $interval AS cas_request_reissue\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_throttled_429_503"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 throttled (429, 503)"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_errors"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 errors"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_gave_up"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS gave up"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_refused"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS refused"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_retry_later"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS retry later"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cas_request_reissue"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CAS reissued"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 32,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 47
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Write time left per server (s)",
+   "description": "Seconds each server can still admit writes without a lease renewal. A sawtooth is normal: it falls and resets at each renewal. A line that reaches 0 means writes pause on that server. With several CAS disks the line shows the disk with the least time left.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, hostname AS series, min(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t, series",
+     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, min(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk) GROUP BY t, series ORDER BY t, series",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "15s",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": true
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 47
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 33
+  },
+  {
+   "type": "timeseries",
+   "title": "Lease loss, write pauses, fencing and remounts per minute",
+   "description": "`write pauses` counts pauses seen at a renewal attempt or an asynchronous metrics update. Any non-zero `exclusivity violation`, `identity lost` or `vanished` needs a look at once. Flat zero when healthy.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASMountLeasesLost) * 60 / $interval AS mount_leases_lost,\n       sum(ProfileEvent_CASMountWritePauses) * 60 / $interval AS write_pauses,\n       sum(ProfileEvent_CASMountRemountsFailed) * 60 / $interval AS remounts_failed,\n       sum(ProfileEvent_CASMountRenewalDeadlineExceeded) * 60 / $interval AS renewal_deadline_exceeded,\n       sum(ProfileEvent_CASMountsFencedByGC) * 60 / $interval AS mounts_fenced_by_gc,\n       sum(ProfileEvent_CASMountExclusivityViolation) * 60 / $interval AS exclusivity_violation,\n       sum(ProfileEvent_CASDisksIdentityLost) * 60 / $interval AS identity_lost,\n       sum(ProfileEvent_CASDisksVanished) * 60 / $interval AS vanished\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASMountLeasesLost) * 60 / $interval AS mount_leases_lost,\n       sum(ProfileEvent_CASMountWritePauses) * 60 / $interval AS write_pauses,\n       sum(ProfileEvent_CASMountRemountsFailed) * 60 / $interval AS remounts_failed,\n       sum(ProfileEvent_CASMountRenewalDeadlineExceeded) * 60 / $interval AS renewal_deadline_exceeded,\n       sum(ProfileEvent_CASMountsFencedByGC) * 60 / $interval AS mounts_fenced_by_gc,\n       sum(ProfileEvent_CASMountExclusivityViolation) * 60 / $interval AS exclusivity_violation,\n       sum(ProfileEvent_CASDisksIdentityLost) * 60 / $interval AS identity_lost,\n       sum(ProfileEvent_CASDisksVanished) * 60 / $interval AS vanished\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "opm",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 1,
+      "fillOpacity": 80,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "axisSoftMax": 1
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mount_leases_lost"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "mount leases lost"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "write_pauses"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "write pauses"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "remounts_failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "remounts failed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "renewal_deadline_exceeded"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "renewal deadline exceeded"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mounts_fenced_by_gc"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "mounts fenced by GC"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "exclusivity_violation"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "exclusivity violation"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "identity_lost"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "identity lost"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 34,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 55
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Part publish time, p50 and p99 (ms)",
+   "description": "Time from build start to ref publish for each new part, taken from cas_log (BuildStart to RefPublish with the same build id). cas_log writer rows carry no duration of their own, so the time comes from the two timestamps.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, r[1] AS p50_ms, r[2] AS p99_ms\nFROM (\n  SELECT t, quantilesMerge(0.5, 0.99)(s) AS r\n  FROM clusterAllReplicas('$cluster', view(\n    SELECT (intDiv(toUInt32(finished_at), $interval) * $interval) * 1000 AS t, quantilesState(0.5, 0.99)(ms) AS s\n    FROM (SELECT build_id, max(event_time) AS finished_at,\n                 dateDiff('millisecond', minIf(event_time_microseconds, event_type = 'BuildStart'), minIf(event_time_microseconds, event_type = 'RefPublish')) AS ms\n          FROM system.cas_log\n          WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type IN ('BuildStart', 'RefPublish') AND status = 'Ok' AND build_id != ''\n          GROUP BY build_id\n          HAVING countIf(event_type = 'BuildStart') = 1 AND countIf(event_type = 'RefPublish') = 1)\n    WHERE ms >= 0\n    GROUP BY t))\n  GROUP BY t)\nORDER BY t",
+     "rawQuery": "SELECT t, r[1] AS p50_ms, r[2] AS p99_ms\nFROM (\n  SELECT t, quantilesMerge(0.5, 0.99)(s) AS r\n  FROM clusterAllReplicas('$cluster', view(\n    SELECT (intDiv(toUInt32(finished_at), $interval) * $interval) * 1000 AS t, quantilesState(0.5, 0.99)(ms) AS s\n    FROM (SELECT build_id, max(event_time) AS finished_at,\n                 dateDiff('millisecond', minIf(event_time_microseconds, event_type = 'BuildStart'), minIf(event_time_microseconds, event_type = 'RefPublish')) AS ms\n          FROM system.cas_log\n          WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type IN ('BuildStart', 'RefPublish') AND status = 'Ok' AND build_id != ''\n          GROUP BY build_id\n          HAVING countIf(event_type = 'BuildStart') = 1 AND countIf(event_type = 'RefPublish') = 1)\n    WHERE ms >= 0\n    GROUP BY t))\n  GROUP BY t)\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p50_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "p50"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p99_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "p99"
+       }
+      ]
+     }
+    ]
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 55
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 35
+  },
+  {
+   "type": "timeseries",
+   "title": "Parts committed, deduplicated and failed per interval",
+   "description": "`NewPart` rows of `system.part_log` per interval on the selected disks: committed, deduplicated (error 389) and failed. A non-replicated `INSERT` that fails to commit leaves no row. With a cache disk over the CAS disk, rows name the cache disk and are not shown.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, countIf(error = 0) AS committed, countIf(error = 389) AS deduplicated, countIf(error NOT IN (0, 389)) AS failed\nFROM clusterAllReplicas('$cluster', system.part_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, countIf(error = 0) AS committed, countIf(error = 389) AS deduplicated, countIf(error NOT IN (0, 389)) AS failed\nFROM clusterAllReplicas('$cluster', system.part_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     },
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 63
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 36
+  },
+  {
+   "type": "timeseries",
+   "title": "Write rate: uploaded, reused and inline bytes per second",
+   "description": "Payload bytes per second of part writes: uploaded, found already present (dedup), stored inline in manifests.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASBlobsWrittenBytes) / $interval AS blob_bytes_uploaded,\n       sum(ProfileEvent_CASBlobsReusedBytes) / $interval AS blob_bytes_reused,\n       sum(ProfileEvent_CASInlineFilesWrittenBytes) / $interval AS inline_bytes\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASBlobsWrittenBytes) / $interval AS blob_bytes_uploaded,\n       sum(ProfileEvent_CASBlobsReusedBytes) / $interval AS blob_bytes_reused,\n       sum(ProfileEvent_CASInlineFilesWrittenBytes) / $interval AS inline_bytes\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "Bps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 15,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_bytes_uploaded"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "uploaded"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_bytes_reused"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reused"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "inline_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "inline"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 37,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 63
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Store error ratio, as the alert sees it (5 min window)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 71
+   },
+   "id": 38
+  },
+  {
+   "type": "timeseries",
+   "title": "Failed or throttled share of S3 requests (5 min)",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, arraySort(groupArray((hostname, sum_num / nullIf(sum_den, 0)))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, arraySort(groupArray((hostname, sum_num / nullIf(sum_den, 0)))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 0.05
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true,
+      "thresholdsStyle": {
+       "mode": "line"
+      },
+      "axisSoftMax": 0.1
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 72
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 39
+  },
+  {
+   "type": "timeseries",
+   "title": "Throttled share of S3 requests (5 min)",
+   "description": "Share of S3 requests in the last 5 minutes answered with 429 or 503 (SlowDown). Above 2 % the store is rate-limiting this server: lower the load or raise the store limits. Points with fewer than 100 requests in the window are not drawn.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, arraySort(groupArray((hostname, sum_num / nullIf(sum_den, 0)))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, arraySort(groupArray((hostname, sum_num / nullIf(sum_den, 0)))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 0.02
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true,
+      "thresholdsStyle": {
+       "mode": "line"
+      },
+      "axisSoftMax": 0.05
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 72
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 40
+  },
+  {
+   "type": "timeseries",
+   "title": "Failed or throttled S3 requests in the last minute",
+   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, arraySort(groupArray((hostname, num))) AS v\nFROM (\n  SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num\n  FROM clusterAllReplicas('$cluster', system.metric_log)\n  WHERE $timeFilter AND hostname IN ($host)\n  GROUP BY t, hostname\n)\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, arraySort(groupArray((hostname, num))) AS v\nFROM (\n  SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num\n  FROM clusterAllReplicas('$cluster', system.metric_log)\n  WHERE $timeFilter AND hostname IN ($host)\n  GROUP BY t, hostname\n)\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 10
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true,
+      "thresholdsStyle": {
+       "mode": "line"
+      },
+      "axisSoftMax": 20
+     },
+     "min": 0,
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 80
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 41
+  },
+  {
+   "type": "row",
+   "title": "INSERT pressure: delayed, rejected, parts per partition",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 88
+   },
+   "id": 53
+  },
+  {
+   "type": "timeseries",
+   "title": "Delayed and rejected INSERTs per second",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_DelayedInserts) / $interval AS delayed,\n       sum(ProfileEvent_RejectedInserts) / $interval AS rejected\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_DelayedInserts) / $interval AS delayed,\n       sum(ProfileEvent_RejectedInserts) / $interval AS rejected\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "axisSoftMax": 1
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 54,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 89
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Most parts in one partition",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). More in the README of the kit, section Panel notes.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND metric = 'MaxPartCountForPartition'\nGROUP BY t, series\nORDER BY t, series",
+     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND metric = 'MaxPartCountForPartition'\nGROUP BY t, series\nORDER BY t, series",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": false,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull"
+     ],
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 55,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 89
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  }
+ ]
+}

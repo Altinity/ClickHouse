@@ -27,7 +27,6 @@
 namespace ProfileEvents
 {
     extern const Event CASInlineWriteMemoryBudgetSpills;
-    extern const Event CASManifestInlineEntriesSelectedForBlob;
 }
 
 namespace DB::ErrorCodes
@@ -526,7 +525,7 @@ TEST(CASInlineCapGaps, UploadReadersShareBytesAndOwnIndependentPositions)
 namespace
 {
 
-/// The emulated backend writes a blob into a unique temporary object before renaming it.
+/// The emulated backend writes a blob into a unique temporary object under the pool's `_tmp/` before renaming it.
 class FailBlobWriteStorage : public DB::LocalObjectStorage
 {
 public:
@@ -538,7 +537,8 @@ public:
         const DB::StoredObject & object, DB::WriteMode mode, std::optional<DB::ObjectAttributes> attributes,
         size_t buffer_size, const DB::WriteSettings & settings) override
     {
-        if (!fail_key.empty() && object.remote_path.find(fail_key + ".publish-") != std::string::npos)
+        if (!fail_key.empty()
+            && object.remote_path.find("/_tmp/" + fail_key.substr(fail_key.rfind('/') + 1) + ".publish-") != std::string::npos)
         {
             ++failures;
             throw DB::Exception(DB::ErrorCodes::INCORRECT_DATA, "Fault while publishing the selected spill");
@@ -645,9 +645,9 @@ TEST(CASInlineCapGaps, RepointRefusesBaseChangedAfterSpillUpload)
     /// thread, after fan-out has joined and before promotion checks the expected base.
     storage->store()->setEventSink([&](const DB::Cas::CasEvent & event)
     {
-        if (event.type == DB::Cas::CasEventType::BlobPut)
+        if (event.event_type == DB::Cas::CasLogEventType::BlobWrite)
             uploaded = true;
-        if (event.type == DB::Cas::CasEventType::ManifestPut && uploaded && !interposed)
+        if (event.event_type == DB::Cas::CasLogEventType::ManifestWrite && uploaded && !interposed)
         {
             interposed = true;
             auto rival = storage->createTransaction();
@@ -960,9 +960,7 @@ TEST(CASInlineCandidateMemory, ManifestPlacementIsIndependentOfLocalSpillOrder)
         ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
         EXPECT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), disk_files);
         EXPECT_EQ(events[ProfileEvents::CASInlineWriteMemoryBudgetSpills] - spills_before, static_cast<size_t>(disk_files));
-        const auto selected_before = events[ProfileEvents::CASManifestInlineEntriesSelectedForBlob];
         tx->commit(DB::NoCommitOptions{});
-        EXPECT_EQ(events[ProfileEvents::CASManifestInlineEntriesSelectedForBlob] - selected_before, blob_count);
 
         const auto manifest = manifestOf(*storage, uuid, ref);
         ASSERT_EQ(manifest.entries.size(), file_count);
@@ -1005,6 +1003,38 @@ std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> openWritersToForceLoca
     return writers;
 }
 
+}
+
+TEST(CASInlineCandidateMemory, InFlightInlineCandidatesExposePathAndSizeInMemoryAndOnDisk)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto dir = table_dir + "all_2_2_0/";
+    const auto spilled_path = dir + "spilled.idx";
+    const auto memory_path = dir + "memory.idx";
+    const auto bytes = payload(600 * kib, 42);
+
+    auto writers = openWritersToForceLocalSpill(ca_tx, bytes);
+    writeFileTx(*tx, spilled_path, bytes);
+    for (auto & writer : writers)
+        writer->cancel();
+    ASSERT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), 0);
+    ASSERT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), 1);
+
+    writeFileTx(*tx, memory_path, bytes);
+    ASSERT_GE(ca_tx.inlineCandidateReservedBytesForTest(), bytes.size());
+
+    for (const auto & path : {spilled_path, memory_path})
+    {
+        SCOPED_TRACE(path);
+        const auto objects = tx->tryGetInFlightStorageObjects(path);
+        ASSERT_TRUE(objects.has_value());
+        ASSERT_EQ(objects->size(), 1u);
+        EXPECT_TRUE(objects->front().remote_path.empty());
+        EXPECT_EQ(objects->front().local_path, path);
+        EXPECT_EQ(objects->front().bytes_size, bytes.size());
+    }
 }
 
 TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainTheirSource)
@@ -1160,6 +1190,29 @@ TEST(CASInlineCandidateMemory, FailedRegistrationReturnsTheMemoryReservation)
     writeFileTx(*tx, path, "retry");
     tx->commit(DB::NoCommitOptions{});
     EXPECT_EQ(readPartFile(*storage, path), "retry");
+}
+
+/// A failed finalize removes the local file of its writer. A later write of the same content must upload its
+/// own file, and the failed path must not reach the manifest.
+TEST(CASInlineCandidateMemory, SpilledFileAfterAFailedRegistrationUploadsFromItsOwnSource)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const std::string ref = "all_1_1_0";
+    const auto bytes = payload(2 * mib, 52);
+
+    ca_tx.failNextFileRegistrationForTest();
+    EXPECT_THROW(writeFileTx(*tx, table_dir + ref + "/failed.idx", bytes), DB::Exception);
+    EXPECT_FALSE(ca_tx.tryGetInFlightFileSize(table_dir + ref + "/failed.idx").has_value());
+    ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
+    EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath())) << "the failed write left its file";
+
+    writeFileTx(*tx, table_dir + ref + "/written.idx", bytes);
+    EXPECT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), 1);
+    EXPECT_EQ(commitErrorOf(*tx), "");
+    expectBlob(*storage, ref, "written.idx", bytes);
+    EXPECT_EQ(DB::Cas::findEntry(manifestOf(*storage, uuid, ref).entries, "failed.idx"), nullptr);
 }
 
 TEST(CASInlineCandidateMemory, FailedLocalSpillReleasesAnOpenWritersReservation)

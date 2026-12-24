@@ -1,6 +1,10 @@
 #pragma once
 
 #include <exception>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 #include <mutex>
 #include <unordered_set>
 #include <Interpreters/Context_fwd.h>
@@ -18,6 +22,29 @@ struct PrewhereInfo;
 using PrewhereInfoPtr = std::shared_ptr<PrewhereInfo>;
 struct FilterDAGInfo;
 using FilterDAGInfoPtr = std::shared_ptr<FilterDAGInfo>;
+
+/// Iceberg name mapping (`schema.name-mapping.default`): maps column names found in a data file
+/// without field ids to field ids. A node is a mapped field; its `fields` are the mapped nested
+/// fields (struct fields, or `element` of a list, or `key` and `value` of a map).
+/// The root node has no field id and its `fields` are the top-level columns.
+struct NameMappingNode
+{
+    /// Absent for a field of the data files that is not in the Iceberg schema (the field id is optional in the spec).
+    std::optional<Int64> field_id;
+    /// The names of this field, in the order of the mapping.
+    std::vector<String> names;
+    std::vector<NameMappingNode> fields;
+    /// Any name of a nested field -> index in `fields`.
+    std::unordered_map<String, size_t> field_by_name;
+
+    const NameMappingNode * findField(const String & name) const
+    {
+        auto it = field_by_name.find(name);
+        return it == field_by_name.end() ? nullptr : &fields[it->second];
+    }
+};
+
+using NameMappingPtr = std::shared_ptr<const NameMappingNode>;
 
 /// Some formats needs to custom mapping between columns in file and clickhouse columns.
 class ColumnMapper
@@ -54,6 +81,23 @@ public:
     }
     bool hasIcebergRequiredInfo() const { return has_iceberg_required_info; }
     bool isIcebergOptionalPath(const String & path) const { return iceberg_optional_paths.contains(path); }
+
+    /// Used to resolve columns of files without field ids. May be null.
+    void setNameMapping(NameMappingPtr name_mapping_) { name_mapping = std::move(name_mapping_); }
+    const NameMappingNode * getNameMapping() const { return name_mapping.get(); }
+    const NameMappingPtr & getNameMappingPtr() const { return name_mapping; }
+
+    /// Storage encoding of the schema the file was written with, set when the file is read with another schema.
+    /// The name mapping can give two columns of a file without field ids the same field (a column renamed onto the
+    /// name of another one): the columns of the file have the names of this schema, so it tells them apart.
+    void setWriteSchemaEncoding(std::unordered_map<String, Int64> write_schema_encoding_)
+    {
+        write_schema_encoding = std::move(write_schema_encoding_);
+    }
+    const std::unordered_map<String, Int64> & getWriteSchemaEncoding() const
+    {
+        return write_schema_encoding ? *write_schema_encoding : storage_encoding;
+    }
 
     void setLastAssignedFieldId(Int64 last_assigned_field_id_) { last_assigned_field_id = last_assigned_field_id_; }
     std::optional<Int64> getLastAssignedFieldId() const { return last_assigned_field_id; }
@@ -112,6 +156,8 @@ private:
     std::unordered_set<String> iceberg_optional_paths;
     bool has_iceberg_required_info = false;
     std::optional<Int64> last_assigned_field_id;
+    NameMappingPtr name_mapping;
+    std::optional<std::unordered_map<String, Int64>> write_schema_encoding;
     std::unordered_map<String, IcebergInitialDefault> iceberg_initial_defaults;
     std::unordered_map<String, String> iceberg_struct_paths;
 };

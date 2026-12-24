@@ -16,6 +16,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPoolMetaFormat.h>
@@ -346,6 +347,17 @@ private:
     std::vector<uint64_t> values;
 };
 
+/// Whether `event` is a typed event of `type` with `status`.
+inline bool isTypedEvent(const CasEvent & event, CasLogEventType type, CasEventStatus status)
+{
+    return event.event_type == type && event.status == status;
+}
+
+inline bool isTypedEvent(const CasEvent & event, CasLogEventType type)
+{
+    return event.event_type == type;
+}
+
 /// Heap-owned event log for an `event_sink`-shaped test hook: a hook that pushed into a stack-local
 /// vector would read (or write) a dead frame if a background completion outlives the test -- a `Pool`'s
 /// own detached publish can hold `shared_from_this()` past the test function's return, and its farewell
@@ -364,6 +376,16 @@ public:
     {
         std::lock_guard lock(mutex);
         return values;
+    }
+    /// The typed events of `type`, in delivery order.
+    std::vector<CasEvent> typed(CasLogEventType type) const
+    {
+        std::lock_guard lock(mutex);
+        std::vector<CasEvent> result;
+        for (const CasEvent & event : values)
+            if (event.event_type == type)
+                result.push_back(event);
+        return result;
     }
 
 private:
@@ -1161,12 +1183,14 @@ inline bool runRoundsUntilAbsent(
     return blobAbsent(backend, layout, hash);
 }
 
-/// The CURRENT condemned entries for `shard`, read from the adopted fold seal's `blob_target_runs`
-///: the round no longer writes a separate retired-list object — condemned
-/// entries RIDE the source-edge run as `RunMarker::Condemned` sentinel rows at the zero-sentinel key. This reads
-/// the seal at (snap_generation, snap_attempt), opens every run for `shard`, and reconstructs the
-/// `RetiredEntry` shape (hash from the run key, the rest from the decoded `CondemnedRow`). Empty when
-/// gc/state / the seal / the runs are absent. Used by ack-floor tests to assert pending/condemn state.
+/// Returns the condemned blob entries for `shard` from the runs referenced by the fold seal selected by `<pool-prefix>/gc/state`.
+/// Condemned entries ride the source-edge run as `RunMarker::Condemned` rows at the zero-sentinel key
+/// (`source_id = 0`). The helper reads the seal at (snap_generation, snap_attempt), opens each of its
+/// `blob_target_runs` for `shard`, and builds a `RetiredEntry` with kind `Blob` from each `Condemned`
+/// record (ref, token, size, condemn_round, delete_pending, standing). The result is empty when
+/// `<pool-prefix>/gc/state` is absent, `snap_generation` is `0`, the seal is absent, or no run for `shard`
+/// contains a `Condemned` row. The helper throws `CORRUPTED_DATA` if a matching run named by the seal is
+/// absent. GC tests use the entries to assert pending and condemned state.
 inline std::vector<DB::Cas::RetiredEntry> currentRetiredSet(
     DB::Cas::Backend & backend, const DB::Cas::Layout & layout, uint64_t shard)
 {
@@ -1236,7 +1260,7 @@ inline DB::Cas::Etag displaceObjectToken(
         throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "displaceObjectToken: object {} absent", key);
 
     DB::Cas::EnvelopeHeader header =
-        DB::Cas::decodeEnvelopeHeader(got->bytes, got->bytes.size(), kind);
+        DB::Cas::decodeEnvelopeHeader(got->bytes, kind);
     /// A fresh, distinct incarnation_tag forces a distinct body so the displaced incarnation differs.
     header.incarnation_tag = header.incarnation_tag + DB::UInt128(1);
     /// Re-encode at the SAME header length the object was decoded with (the v3 pad target).
@@ -2696,7 +2720,7 @@ private:
     Rewrite rewrite;
 };
 
-/// Appends `cut_complete` to the journal when the round emits its `fold_ref_intake` row. The row is emitted
+/// Appends `cut_complete` to the journal when the round emits its `ReadRefChanges` row. The row is emitted
 /// on the round thread at the end of intake, so every request issued later, on any thread, follows the mark.
 /// The boundary orders blob `HEAD`s, deletes and writes against the cut; intake reads (a read-ahead read
 /// nobody took) can still be journalled after it. Replaces any phase sink installed on `gc`.
@@ -2704,7 +2728,7 @@ inline void markCutComplete(DB::Cas::Gc & gc, CountingBackend & backend)
 {
     gc.setPhaseSink([&backend](const DB::Cas::GcPhaseRecord & record)
     {
-        if (record.phase == "fold_ref_intake")
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             backend.mark("cut_complete");
     });
 }
@@ -2722,6 +2746,7 @@ inline const char * roundInterleavePointName(RoundInterleavePoint point)
         /// The name the generated test parameters and their gtest filters use.
         case RoundInterleavePoint::AfterNamespaceWalk: return "BetweenNamespaces";
         case RoundInterleavePoint::AfterIntake: return "AfterIntake";
+        case RoundInterleavePoint::AfterFoldSeal: return "AfterFoldSeal";
         case RoundInterleavePoint::AfterRequestsBeforeCommit: return "AfterRequestsBeforeCommit";
     }
     return "?";
@@ -3131,7 +3156,7 @@ inline void tombstoneOwnerForTest(DB::Cas::Backend & backend, const String & own
 /// AFTER the reaction. It bumps the fence GENERATION, exactly as a real re-arm does.
 inline void rearmMountFenceAfterAnomalyForTest(const DB::Cas::PoolPtr & store)
 {
-    store->armMountFence(DB::UInt128{0, 1}, store->liveWriterEpoch(), store->bootMsNow() + 600000);
+    store->armMountFence(store->bootMsNow() + 600000);
 }
 
 /// Delegates the FIRST matching create-shaped write to `CountingBackend` -- so the write actually
@@ -3488,6 +3513,40 @@ void expectThrowsCodeWithMessage(int expected_code, const String & expected_subs
         EXPECT_NE(e.message().find(expected_substring), String::npos)
             << "wrong branch: " << e.message();
     }
+}
+
+/// The value of `value`, or a `std::runtime_error` naming `what`. Unlike `*value` it cannot abort the binary,
+/// and unlike `ASSERT_TRUE` it works in functions that return a value and in lambdas.
+template <typename T>
+T & requireValue(std::optional<T> & value, std::string_view what)
+{
+    if (!value)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return *value;
+}
+
+template <typename T>
+const T & requireValue(const std::optional<T> & value, std::string_view what)
+{
+    if (!value)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return *value;
+}
+
+/// A reference into a temporary would dangle.
+template <typename T>
+T & requireValue(std::optional<T> &&, std::string_view) = delete;
+
+template <typename T>
+const T & requireValue(const std::optional<T> &&, std::string_view) = delete;
+
+/// `it`, or a `std::runtime_error` naming `what` when `it == end`.
+template <typename Iterator>
+Iterator requireFound(Iterator it, Iterator end, std::string_view what)
+{
+    if (it == end)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return it;
 }
 
 /// The message of the DB::Exception `fn` throws, after expecting EXACTLY `code`; empty if it throws none.

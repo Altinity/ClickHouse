@@ -17,6 +17,7 @@
 
 #include <Common/logger_useful.h>
 #include <Common/Stopwatch.h>
+#include <Common/HostResolvePool.h>
 #include <Common/Throttler.h>
 #include <Common/re2.h>
 #include <IO/Expect404ResponseScope.h>
@@ -307,6 +308,18 @@ namespace
 
         return false;
     }
+
+    ExpectedAnswers getDeclaredAnswers(const Aws::Http::HttpRequest & request)
+    {
+        const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
+        return extended_request ? extended_request->getExpectedAnswers() : ExpectedAnswers{};
+    }
+
+    bool isErrorCountedAfterParsing(const Aws::Http::HttpRequest & request)
+    {
+        const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
+        return extended_request && extended_request->isErrorCountedAfterParsing();
+    }
 }
 
 PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::HttpRequest & request)
@@ -330,6 +343,15 @@ PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::Http
 
 void PocoHTTPClient::addMetric(const Aws::Http::HttpRequest & request, S3MetricType type, ProfileEvents::Count amount) const
 {
+    const auto [event, disk_event] = getMetricEvents(request, type);
+    ProfileEvents::increment(event, amount);
+    if (disk_event)
+        ProfileEvents::increment(*disk_event, amount);
+}
+
+std::pair<ProfileEvents::Event, std::optional<ProfileEvents::Event>> PocoHTTPClient::getMetricEvents(
+    const Aws::Http::HttpRequest & request, S3MetricType type) const
+{
     static const ProfileEvents::Event events_map[static_cast<size_t>(S3MetricType::EnumSize)][static_cast<size_t>(S3MetricKind::EnumSize)] =
     {
         {ProfileEvents::S3ReadMicroseconds, ProfileEvents::S3WriteMicroseconds},
@@ -350,9 +372,10 @@ void PocoHTTPClient::addMetric(const Aws::Http::HttpRequest & request, S3MetricT
 
     S3MetricKind kind = getMetricKind(request);
 
-    ProfileEvents::increment(events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)], amount);
-    if (for_disk_s3)
-        ProfileEvents::increment(disk_s3_events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)], amount);
+    const auto event = events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)];
+    if (!for_disk_s3)
+        return {event, std::nullopt};
+    return {event, disk_s3_events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)]};
 }
 
 void PocoHTTPClient::observeLatency(const Aws::Http::HttpRequest & request, S3LatencyType type, HistogramMetrics::Value latency) const
@@ -634,8 +657,8 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// A conditional write (`If-None-Match` / `If-Match`) that loses its precondition can waste
             /// a LARGE body: streaming multi-MB into a request the server has already decided to reject
             /// makes some stores (e.g. RustFS) close mid-upload or answer a retryable 500, which the SDK
-            /// then RETRIES up to `s3_retry_attempts` (500) times — a ~40-min stall that hangs CA INSERTs
-            /// (see B118). `Expect: 100-continue` lets the server reject (e.g. 412) BEFORE the body, so we
+            /// then RETRIES up to `s3_retry_attempts` (500) times — a ~40-min stall that hangs CA INSERTs.
+            /// `Expect: 100-continue` lets the server reject (e.g. 412) BEFORE the body, so we
             /// skip the doomed upload.
             ///
             /// `expect_continue_min_bytes` is the negotiation gate: `0` (the default, carried by every
@@ -725,12 +748,63 @@ void PocoHTTPClient::makeRequestInternalImpl(
 
             if (enable_s3_requests_logging)
                 LOG_TEST(log, "Receiving response...");
+            /// Measure time-to-first-byte: the wait for and read of the response status line and
+            /// headers. This isolates request latency (network RTT + server/backend first-byte
+            /// time) from the connect and body-transfer phases, and is fed back per resolved
+            /// address to drive latency-aware host selection when it is enabled. Only successful
+            /// (`2xx`) `GET` and `HEAD` responses are fed back as latency samples: for a request with
+            /// a body the wait also covers the server-side processing of the upload (for example
+            /// `CompleteMultipartUpload`), and error or fast-fail responses (`4xx`/`5xx`, such as
+            /// edge throttling, `404` existence probes, or unhealthy front-ends returning `500`/
+            /// `503` without consulting storage) complete much faster than real storage reads and
+            /// would otherwise create positive feedback towards failing or misbehaving addresses.
+            /// `5xx` and `429` responses are instead fed back as a penalty (see below).
+            Stopwatch first_byte_watch;
             auto & response_body_stream = session->receiveResponse(poco_response);
+            const UInt64 first_byte_us = first_byte_watch.elapsedMicroseconds();
 
             watch.stop();
             addMetric(request, S3MetricType::Microseconds, watch.elapsedMicroseconds());
 
             int status_code = static_cast<int>(poco_response.getStatus());
+            const auto declared_answers = getDeclaredAnswers(request);
+
+            const bool is_read_request = request.GetMethod() == Aws::Http::HttpMethod::HTTP_GET
+                || request.GetMethod() == Aws::Http::HttpMethod::HTTP_HEAD;
+            const bool is_success_status = status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX;
+            /// A `5xx` or `429` response (for example `503 SlowDown`) comes from an unhealthy or
+            /// throttling front-end. It is not a latency sample, but it must count against the
+            /// address: otherwise its EWMA stays frozen at the value from before it started failing,
+            /// it stays ranked first, and the retry goes back to the same front-end.
+            const bool is_server_error_status = status_code >= Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR
+                || status_code == Poco::Net::HTTPResponse::HTTP_TOO_MANY_REQUESTS;
+            if (((is_read_request && is_success_status) || is_server_error_status) && HostResolver::latencyAwareSelectionEnabled())
+            {
+                /// Requests that go through a proxy are not measured, but they need no separate check:
+                /// a connection to the proxy keeps `_resolved_host` empty (the proxy resolves the
+                /// target), which is skipped below. A request that matches `no_proxy` connects to
+                /// the resolved target address directly and is measured like any other.
+                ///
+                /// No `try`/`catch` here: `reportLatency` itself does not allocate, and the only
+                /// remaining failures are a memory limit exception from the address parsing below or
+                /// a query cancellation, which must propagate like in any other allocation of this
+                /// request instead of being swallowed and logged.
+                Poco::Net::IPAddress resolved_ip;
+                const std::string resolved_host = session->getResolvedHost();
+                if (!resolved_host.empty() && Poco::Net::IPAddress::tryParse(resolved_host, resolved_ip))
+                {
+                    /// Use `tryGetResolver` rather than `getResolver`: if the DNS cache was just
+                    /// dropped (`SYSTEM DROP DNS CACHE`) and DNS is transiently failing, creating
+                    /// a resolver here would run DNS and throw.
+                    if (auto resolver = HostResolversPool::instance().tryGetResolver(target_uri.getHost()))
+                    {
+                        if (is_server_error_status)
+                            resolver->reportErrorResponse(resolved_ip);
+                        else
+                            resolver->reportLatency(resolved_ip, first_byte_us);
+                    }
+                }
+            }
 
             if (status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX)
             {
@@ -743,6 +817,10 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 /// (e.g. If-None-Match: *), not a genuine error.
                 LOG_INFO(log, "Response status: {}, {}", status_code, poco_response.getReason());
             }
+            else if (Poco::Net::HTTPResponse::HTTP_CONFLICT == status_code && declared_answers.conflict)
+            {
+                LOG_INFO(log, "Response status: {}, {}", status_code, poco_response.getReason());
+            }
             else if (isS3WrongSigningRegionBadRequest(status_code, poco_response))
             {
                 /// Wrong signing region: S3 returns 400 and `x-amz-bucket-region`; `getRegionForBucket` recovers.
@@ -752,7 +830,9 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     status_code,
                     poco_response.getReason());
             }
-            else if (Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code || !Expect404ResponseScope::is404Expected())
+            else if (Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code
+                     || !(Expect404ResponseScope::is404Expected() || declared_answers.missing_key
+                          || declared_answers.missing_key_by_status))
             {
                 /// Error statuses are more important so we show them even if `enable_s3_requests_logging == false`.
                 LOG_ERROR(log, "Response status: {}, {}", status_code, poco_response.getReason());
@@ -797,6 +877,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 apply_gcs_native_response_adaptation();
             }
 
+            bool is_error_answer = false;
             /// Request is successful but for some special requests we can have actual error message in body
             if (status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX && checkRequestCanReturn2xxAndErrorInBody(request))
             {
@@ -812,7 +893,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     LOG_WARNING(log, "Response for the request contains an <Error> tag in the body, will treat it as an internal server error (code 500)");
                     response->SetResponseCode(Aws::Http::HttpResponseCode::INTERNAL_SERVER_ERROR);
 
-                    addMetric(request, S3MetricType::Errors);
+                    is_error_answer = true;
                     if (error_report)
                         error_report(proxy_configuration);
                 }
@@ -829,13 +910,26 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 }
                 else if (status_code >= 300)
                 {
-                    addMetric(request, S3MetricType::Errors);
+                    is_error_answer = true;
                     if (status_code >= 500 && error_report)
                         error_report(proxy_configuration);
                 }
 
                 /// expose stream, after that client reads data from that stream without built-in retries
                 response->SetResponseBody(response_body_stream, session);
+            }
+
+            /// Counted after the last statement that can throw: an exception above is counted by the handlers below.
+            if (is_error_answer)
+            {
+                /// `Client::BuildAWSError` decides whether to count the answer.
+                if (isErrorCountedAfterParsing(request))
+                {
+                    const auto [event, disk_event] = getMetricEvents(request, S3MetricType::Errors);
+                    response->getDeferredRequestError().arm(event, disk_event);
+                }
+                else
+                    addMetric(request, S3MetricType::Errors);
             }
 
             return;

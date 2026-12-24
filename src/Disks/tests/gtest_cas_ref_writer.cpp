@@ -47,6 +47,7 @@
 namespace DB::ErrorCodes
 {
 extern const int ABORTED;
+extern const int CAS_OWNERSHIP_CONFLICT;
 extern const int FILE_DOESNT_EXIST;
 extern const int CORRUPTED_DATA;
 extern const int INVALID_STATE;
@@ -60,18 +61,15 @@ extern const int TIMEOUT_EXCEEDED;
 
 namespace ProfileEvents
 {
-extern const Event CASRefSweepDeferred;
-extern const Event CASRefSweepRearmed;
-extern const Event CASRefStalePrecommitsReclaimed;
 extern const Event CASRefSnapshotPutBytes;
-extern const Event CASRefSnapshotTailLogs;
 extern const Event CASRefSnapshotPublishDispatched;
-extern const Event CASRefSnapshotPublishBackoff;
 extern const Event CASRefCheckpointNotAdvanced;
-extern const Event CASRequestFenceLostPostWrite;
+extern const Event CASRetryLater;
 extern const Event CASRefRecoveryEpochSealed;
 extern const Event CASRefRecoveryRetries;
 extern const Event CASGCStuckRemovals;
+extern const Event CASAdmissionRefusedReads;
+extern const Event CASAdmissionRefusedWrites;
 }
 
 using namespace DB::Cas;
@@ -2064,6 +2062,36 @@ TEST(CASRefWriterAppendLane, PartPublishCostsTwoLogCreatesAndNoCatalogOrCkptRequ
     EXPECT_EQ(backend->writeCount(ckpt_key), ckpt_writes);
 }
 
+/// The requests of an insert into a warm namespace, from the manifest to the move to the final name: one manifest
+/// create and three ref-log creates (precommit, publish under the temporary name, move), nothing else.
+TEST(CASRefWriterAppendLane, InsertIsOneManifestCreateAndThreeLogCreates)
+{
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/one_request_insert"};
+    publishEmptyPart(store, ns, "all_1_1_0");
+    const NamespaceLifeId life = lifeIfCatalogedForTest(backend, store->layout(), ns).value();
+    const String log_prefix = store->layout().namespaceStreamPrefix(life) + "_log/";
+    const String manifest_prefix = store->layout().casManifestsPrefix();
+    auto build = startBuildFor(store, ns, "tmp_insert_all_2_2_0");
+    CachedPartFolderAccess access(store);
+    const uint64_t total = totalRequests(*backend);
+    backend->clearRequestJournal();
+
+    const ManifestId id = build->stageManifest({});
+    build->precommitAdd(ns, "tmp_insert_all_2_2_0", id);
+    build->promote(ns, "tmp_insert_all_2_2_0", build->buildId(), id);
+    EXPECT_TRUE(access.moveRefExact({ns, "tmp_insert_all_2_2_0"}, {ns, "all_2_2_0"}, id.ref));
+
+    EXPECT_EQ(totalRequests(*backend) - total, 4u);
+    const std::vector<String> journal = backend->requestJournal();
+    ASSERT_EQ(journal.size(), 4u) << ::testing::PrintToString(journal);
+    EXPECT_EQ(journal[0].find("PUT " + manifest_prefix), 0u) << journal[0];
+    for (size_t i = 1; i < journal.size(); ++i)
+        EXPECT_EQ(journal[i].find("PUT " + log_prefix), 0u) << journal[i];
+    EXPECT_TRUE(store->resolveRef(ns, "all_2_2_0"));
+}
+
 TEST(CASRefWriterAppendLane, CommittedChunkInstallsBeforeAck)
 {
     auto backend = std::make_shared<RefWriterTestBackend>();
@@ -2416,8 +2444,8 @@ TEST(CASRefWriterAppendLane, WedgeResolutionJoinsTailCountersAndFoldsOverlay)
         << "both the wedge resolution and the ordinary commit fold their overlay in place at install";
 }
 
-/// B3: `Pool::wedgedRefLaneCount()` (the accessor `CasGcScheduler::gcHealth()` reads for
-/// `system.cas_mounts.wedged_namespace_count`) must count EXACTLY the tables with a live
+/// `Pool::wedgedRefLaneCount()` (the accessor `CasGcScheduler::gcHealth()` reads for
+/// `system.cas_disks.namespaces_wedged`) must count EXACTLY the tables with a live
 /// wedge -- neither a cached-but-healthy table nor an unrelated table's own successful mutation may move
 /// it, and it must track the wedge's full lifecycle (0 -> 1 -> 0), not just a one-shot snapshot.
 TEST(CASRefWriterAppendLane, WedgedRefLaneCountTracksExactlyTheWedgedTableThroughItsLifecycle)
@@ -2450,6 +2478,31 @@ TEST(CASRefWriterAppendLane, WedgedRefLaneCountTracksExactlyTheWedgedTableThroug
     EXPECT_NO_THROW(store->dropRef(ns_a, "y"));
     EXPECT_FALSE(store->refLaneWedgedForTest(ns_a));
     EXPECT_EQ(store->wedgedRefLaneCount(), 0u);
+}
+
+/// `Pool::localState` (behind `system.cas_disks.namespaces_wedged`) counts a wedged table without any GC
+/// scheduler: a pool has none, so the count cannot depend on one.
+TEST(CASRefWriterAppendLane, LocalStateCountsAWedgedTable)
+{
+    const CasRequestBudget budget = wedgeTestBudget();
+
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend, budget);
+    auto clock = VirtualRetryClock::installOn(store);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"srv1/local_state_wedge"};
+    publishEmptyPart(store, ns, "x");
+    publishEmptyPart(store, ns, "y");
+    ASSERT_EQ(store->localState().wedged_namespaces, 0u);
+
+    backend->fault_key_substr = layout.namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    driveToTheWedge(*clock, *backend, [&] { store->dropRef(ns, "x"); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(store->localState().wedged_namespaces, 1u);
+
+    backend->materializePendingDelayedWrite();
+    EXPECT_NO_THROW(store->dropRef(ns, "y"));
+    EXPECT_EQ(store->localState().wedged_namespaces, 0u);
 }
 
 /// ===================================================================================
@@ -2653,10 +2706,15 @@ TEST(CASAnomalyPolicy, ForeignBytesAtWedgeKeyTripFenceAndRemount)
     EXPECT_EQ(store->scheduleRemountCallCountForTest(), 1u)
         << "reportImpossibleInterference must have called scheduleRemount exactly once";
 
-    const std::vector<CasEvent> observed = seen->snapshot();
-    const auto has_event = std::any_of(observed.begin(), observed.end(),
-        [](const CasEvent & e) { return e.type == CasEventType::ForeignInterference; });
-    EXPECT_TRUE(has_event) << "a ForeignInterference CasEvent must be audited";
+    const std::vector<CasEvent> detections = seen->typed(CasLogEventType::ForeignInterferenceDetect);
+    ASSERT_EQ(detections.size(), 1u) << "the foreign interference must be audited once";
+    EXPECT_EQ(detections[0].status, CasEventStatus::Conflict);
+    EXPECT_EQ(detections[0].reason, CasReasonCode::None);
+    EXPECT_EQ(detections[0].error_code, DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT);
+    EXPECT_FALSE(detections[0].error.empty());
+    EXPECT_EQ(detections[0].object_key, wedged_key);
+    EXPECT_EQ(detections[0].namespace_, ns.string());
+    EXPECT_EQ(detections[0].writer_epoch, store->liveWriterEpoch());
 }
 
 /// An impossible non-`Ready` state at new-id allocation must refuse before minting an id, fault the
@@ -2726,10 +2784,15 @@ TEST(CASAnomalyPolicy, NonReadyAtNewIdAllocationFaultsAndFailsClosed)
     EXPECT_EQ(store->scheduleRemountCallCountForTest(), 1u)
         << "reportImpossibleInterference must have called scheduleRemount exactly once";
 
-    const std::vector<CasEvent> observed = seen->snapshot();
-    const auto has_event = std::any_of(observed.begin(), observed.end(),
-        [](const CasEvent & e) { return e.type == CasEventType::ForeignInterference; });
-    EXPECT_TRUE(has_event) << "a ForeignInterference CasEvent must be audited";
+    const std::vector<CasEvent> detections = seen->typed(CasLogEventType::ForeignInterferenceDetect);
+    ASSERT_EQ(detections.size(), 1u) << "the foreign interference must be audited once";
+    EXPECT_EQ(detections[0].status, CasEventStatus::Conflict);
+    EXPECT_EQ(detections[0].reason, CasReasonCode::None);
+    EXPECT_EQ(detections[0].error_code, DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT);
+    EXPECT_FALSE(detections[0].error.empty());
+    EXPECT_EQ(detections[0].object_key, "bogus/_log/key");
+    EXPECT_EQ(detections[0].namespace_, ns.string());
+    EXPECT_EQ(detections[0].writer_epoch, store->liveWriterEpoch());
 }
 
 /// A failed best-effort diagnostic dispatch must not replace the fail-closed exception raised by the
@@ -2753,24 +2816,21 @@ TEST(CASAnomalyPolicy, DiagnosticDispatchLoggingCannotReplaceFailClosedException
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { store->dropRef(ns, "x"); });
 }
 
-/// A write whose attempt landed but whose post-commit admission check failed is counted separately,
-/// not folded into the generic unresolved give-up: the object may exist, and only the caller's own
-/// resolution of the key may say so.
-TEST(CASRefWriteContract, PostWriteFenceLossIsCounted)
+/// A write whose attempt landed but whose post-commit admission check failed gives up as a fence loss,
+/// not as the generic unresolved give-up: the object may exist, and only the caller's own resolution
+/// of the key may say so.
+TEST(CASRefWriteContract, PostWriteFenceLossGivesUpAsAFenceLoss)
 {
-    using ProfileEvents::global_counters;
     auto backend = std::make_shared<CountingBackend>();
     bool live = true;
     backend->onWriteCommitted("k", [&live] { live = false; });
     CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     CasOperation op = requests.admit([&live] { return live; });
 
-    const auto before = global_counters[ProfileEvents::CASRequestFenceLostPostWrite];
     const WriteResult result = op.create("k", "v", Retry::standard());
     const auto * gave_up = std::get_if<GaveUp>(&result);
     ASSERT_TRUE(gave_up != nullptr) << "a post-write fence loss must never be reported as committed";
     EXPECT_EQ(gave_up->why, GaveUp::Why::FenceLost);
-    EXPECT_EQ(global_counters[ProfileEvents::CASRequestFenceLostPostWrite], before + 1);
 }
 
 /// A commit surfaces the incarnation it created -- from the attempt's own response, and equally from a
@@ -3384,27 +3444,24 @@ TEST(CASRefWriterSnapshotPublish, CandidateOlderThanTheDurableSnapshotIsDropped)
         hook_fired = true;
     });
     const auto not_advanced_before = global_counters[ProfileEvents::CASRefCheckpointNotAdvanced];
-    const auto backoff_before = global_counters[ProfileEvents::CASRefSnapshotPublishBackoff];
+    const uint64_t backoff_before = store->snapshotPublishBackoffMsForTest(ns);
     EXPECT_FALSE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
     store->setSnapshotBeforeCkptCasHookForTest(nullptr);
 
     ASSERT_TRUE(hook_fired);
     EXPECT_EQ(global_counters[ProfileEvents::CASRefCheckpointNotAdvanced], not_advanced_before);
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefSnapshotPublishBackoff], backoff_before);
+    EXPECT_EQ(store->snapshotPublishBackoffMsForTest(ns), backoff_before);
     EXPECT_EQ(store->newestPublishedSnapshotIdForTest(ns), base_before);
     const auto durable_after = readCkptForTest(backend, layout, life);
     ASSERT_TRUE(durable_after);
     EXPECT_EQ(durable_after->ckpt.checkpoint_snapshot_id, newer);
 }
 
-/// A threshold snapshot publish increments the writer-side observability counters -- snapshot PUT bytes
-/// and the tail-logs-compacted count (logs-per-table-after-snapshot). Before/after deltas prove both
-/// sites fire.
+/// A threshold snapshot publish counts its snapshot PUT bytes.
 TEST(CASRefWriterSnapshotPublish, PublishIncrementsSnapshotCounters)
 {
     using ProfileEvents::global_counters;
     const auto bytes_before = global_counters[ProfileEvents::CASRefSnapshotPutBytes];
-    const auto logs_before  = global_counters[ProfileEvents::CASRefSnapshotTailLogs];
 
     auto backend = std::make_shared<RefWriterTestBackend>();
     const Layout layout("p");
@@ -3421,7 +3478,6 @@ TEST(CASRefWriterSnapshotPublish, PublishIncrementsSnapshotCounters)
     ASSERT_TRUE(listGreatestSnapshotIdForTest(*backend, layout, ns).has_value())
         << "the threshold trigger must have published a snapshot";
     EXPECT_GT(global_counters[ProfileEvents::CASRefSnapshotPutBytes], bytes_before);
-    EXPECT_GT(global_counters[ProfileEvents::CASRefSnapshotTailLogs], logs_before);
 }
 
 /// A fresh mount that recovers a large PRE-EXISTING tail (left by a predecessor whose own thresholds
@@ -4148,12 +4204,9 @@ TEST(CASRefWriterStalePrecommitSweep, BoundedBatchesAndInterruptionResumeAcrossM
 
     /// The sweep is piggybacked on this mount's very first touch; its (uncertain) failure is INSULATED
     /// from the read (resolveRef/listRefs call `sweepStalePrecommitsForRead`, not
-    /// `maybeSweepStalePrecommits` directly): the read itself still succeeds, the failure is counted.
-    const uint64_t deferred_before = ProfileEvents::global_counters[ProfileEvents::CASRefSweepDeferred];
-    EXPECT_NO_THROW(successor->listRefs(ns));
-    const uint64_t deferred_after = ProfileEvents::global_counters[ProfileEvents::CASRefSweepDeferred];
-    EXPECT_EQ(deferred_after, deferred_before + 1)
-        << "the read-only caller must observe (and count) the deferred sweep failure, not throw";
+    /// `maybeSweepStalePrecommits` directly): the read itself still succeeds.
+    EXPECT_NO_THROW(successor->listRefs(ns))
+        << "the read-only caller must observe the deferred sweep failure, not throw";
     EXPECT_TRUE(successor->refLaneWedgedForTest(ns));
     backend->disarmFaults();
     EXPECT_GT(clock->pauseCount(), 1u)
@@ -4214,10 +4267,9 @@ TEST(CASRefWriterStalePrecommitSweep, BoundedBatchesAndInterruptionResumeAcrossM
 /// S13 regression fix (triage `.superpowers/sdd/s13-triage-report.md`, run 20260713T172032_S13_seed42):
 /// a FAILED sweep attempt must NOT consume the once-per-mount shot. The failure re-arms
 /// `needs_stale_precommit_sweep` (with a bounded backoff, so a saturated backend is not stormed), the
-/// read that piggybacked the sweep still succeeds (existing `CASRefSweepDeferred` contract), and a later
-/// trigger -- here a mutation -- retries until a pass completes verified clean, clearing the flag
-/// permanently. Each reclaimed binding is audited: one `precommit_reclaim` CA-log event + one
-/// `CASRefStalePrecommitsReclaimed` increment, exactly per binding.
+/// read that piggybacked the sweep still succeeds, and a later trigger -- here a mutation -- retries until
+/// a pass completes verified clean, clearing the flag permanently. Each reclaimed binding is audited by
+/// exactly one `precommit_reclaim` CA-log event.
 TEST(CASRefWriterStalePrecommitSweep, FailedSweepRearmsAndRetriesUntilClean)
 {
     using ProfileEvents::global_counters;
@@ -4289,25 +4341,24 @@ TEST(CASRefWriterStalePrecommitSweep, FailedSweepRearmsAndRetriesUntilClean)
     backend->fault_latched = true;
 
     /// FIRST trigger (read path): the sweep's removal PUT is uncertain -> the lane wedges; the read
-    /// itself still succeeds and counts the deferral (existing contract) -- but the shot must NOT be
-    /// consumed: the flag is re-armed for a later trigger.
-    const uint64_t deferred_before = global_counters[ProfileEvents::CASRefSweepDeferred];
-    const uint64_t rearmed_before = global_counters[ProfileEvents::CASRefSweepRearmed];
-    const uint64_t reclaimed_before = global_counters[ProfileEvents::CASRefStalePrecommitsReclaimed];
+    /// itself still succeeds -- but the shot must NOT be consumed: the flag is re-armed for a later trigger.
     EXPECT_NO_THROW(successor->listRefs(ns));
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefSweepDeferred], deferred_before + 1);
     EXPECT_TRUE(successor->refLaneWedgedForTest(ns));
     EXPECT_TRUE(successor->needsStalePrecommitSweepForTest(ns))
         << "a failed sweep must re-arm needs_stale_precommit_sweep, not consume the once-per-mount shot";
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefSweepRearmed], rearmed_before + 1);
     backend->disarmFaults();
     EXPECT_GT(clock->pauseCount(), 1u)
         << "the reissues must pace through the injected sleep, never a real one";
 
     /// Within the backoff window (the injected clock has not advanced) a read must NOT re-attempt --
-    /// the bounded-backoff storm latch: no new deferral, flag still armed.
+    /// the bounded-backoff storm latch: no request on the ref log, flag still armed.
+    const auto log_requests = [&]
+    {
+        return std::ranges::count_if(backend->requestJournal(), [](const String & request) { return request.contains("_log/"); });
+    };
+    const auto log_requests_before = log_requests();
     EXPECT_NO_THROW(successor->listRefs(ns));
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefSweepDeferred], deferred_before + 1)
+    EXPECT_EQ(log_requests(), log_requests_before)
         << "within the backoff window the sweep must not re-attempt (PUT-storm latch)";
     EXPECT_TRUE(successor->needsStalePrecommitSweepForTest(ns));
 
@@ -4330,12 +4381,19 @@ TEST(CASRefWriterStalePrecommitSweep, FailedSweepRearmsAndRetriesUntilClean)
     /// Audit (INTROSPECTION-1): exactly ONE `precommit_reclaim` event per reclaimed stale binding --
     /// this is what makes the S13 card's "abandoned precommits reclaimed" counter falsifiable.
     std::vector<String> reclaimed_refs;
-    for (const CasEvent & e : seen->snapshot())
-        if (e.type == CasEventType::PrecommitReclaim)
-            reclaimed_refs.push_back(e.ref_name);
+    for (const CasEvent & e : seen->typed(CasLogEventType::PrecommitRemove))
+    {
+        reclaimed_refs.push_back(e.ref_name);
+        EXPECT_EQ(e.status, CasEventStatus::Ok);
+        EXPECT_EQ(e.reason, CasReasonCode::WriterSuperseded);
+        EXPECT_EQ(e.namespace_, ns.string());
+        EXPECT_FALSE(e.manifest_id.empty());
+        EXPECT_NE(e.writer_epoch, 0u);
+        EXPECT_LT(e.writer_epoch, successor->liveWriterEpoch()) << "the superseded epoch, not the live one";
+        EXPECT_TRUE(e.ref_log_id.empty());
+    }
     std::sort(reclaimed_refs.begin(), reclaimed_refs.end());
     EXPECT_EQ(reclaimed_refs, (std::vector<String>{"stale_a", "stale_b", "stale_c"}));
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefStalePrecommitsReclaimed], reclaimed_before + 3);
 }
 
 /// Verified-clean semantics: a sweep that finds NOTHING stale clears the flag on its very first pass
@@ -4362,16 +4420,14 @@ TEST(CASRefWriterStalePrecommitSweep, VerifiedCleanSweepClearsFlagWithoutEvents)
         seen->push(e);
     });
 
-    const uint64_t deferred_before = ProfileEvents::global_counters[ProfileEvents::CASRefSweepDeferred];
-    const uint64_t reclaimed_before = global_counters[ProfileEvents::CASRefStalePrecommitsReclaimed];
     EXPECT_NO_THROW(successor->listRefs(ns));
     EXPECT_FALSE(successor->needsStalePrecommitSweepForTest(ns))
         << "a clean first pass IS the verified-clean sweep: the flag clears without any removal";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefSweepDeferred], deferred_before);
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefStalePrecommitsReclaimed], reclaimed_before);
     const std::vector<CasEvent> observed = seen->snapshot();
-    EXPECT_EQ(std::count_if(observed.begin(), observed.end(),
-        [](const CasEvent & e) { return e.type == CasEventType::PrecommitReclaim; }), 0);
+    EXPECT_EQ(std::count_if(observed.begin(), observed.end(), [](const CasEvent & e)
+        {
+            return e.event_type == CasLogEventType::PrecommitRemove;
+        }), 0);
 }
 
 namespace
@@ -5324,7 +5380,9 @@ TEST(CASRefWriterNamespaceRemoval, AmbiguousBeginRemovingKeepsTheWriteLaneClosed
     publishEmptyPart(store, ns, "owned");
 
     dropWithAmbiguousCatalogWrite(backend, store, ns, RefWriterTestBackend::CatalogCasFault::HoldUncommitted);
+    const auto retry_later_before = ProfileEvents::global_counters[ProfileEvents::CASRetryLater];
     expectPositiveLaneClosed(store, ns);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRetryLater] - retry_later_before, 1);
 
     ASSERT_TRUE(backend->releaseHeldCatalogWrite()) << "the kept write must still apply";
     EXPECT_EQ(catalogEntryOrThrow(backend, store->layout(), ns).state, NsState::Removing);
@@ -5510,6 +5568,134 @@ TEST(CASRefWriter, WarmNamespaceLifeExpiredGenerationReturnsFenceVerdict)
 
     EXPECT_EQ(store->refTableRuntimeIdentityForTest(ns), runtime);
     EXPECT_EQ(store->laneStateForTest(ns), lane);
+}
+
+/// A warm read refused for lack of lease time counts as a refused read, a write-path admission as a refused
+/// write, and an admitted operation counts neither.
+TEST(CASRefWriter, AdmissionRefusalsAreCountedByKind)
+{
+    using ProfileEvents::global_counters;
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/refusal_counters"};
+    publishEmptyPart(store, ns, "owned");
+    const auto reads = [] { return global_counters[ProfileEvents::CASAdmissionRefusedReads]; };
+    const auto writes = [] { return global_counters[ProfileEvents::CASAdmissionRefusedWrites]; };
+
+    const auto reads_before_admitted = reads();
+    const auto writes_before_admitted = writes();
+    EXPECT_NO_THROW((void)store->listRefs(ns));
+    EXPECT_NO_THROW((void)store->namespaceLife(ns));
+    EXPECT_EQ(reads(), reads_before_admitted);
+    EXPECT_EQ(writes(), writes_before_admitted);
+
+    store->setMountDeadline(store->bootMsNow() + 1);
+
+    const auto reads_before = reads();
+    const auto writes_before = writes();
+    try
+    {
+        (void)store->listRefs(ns);
+        ADD_FAILURE() << "expected DB::Exception";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+        const String message = e.message();
+        EXPECT_NE(message.find("reads and writes of this disk are refused until the mount lease renewal is confirmed"), String::npos)
+            << message;
+    }
+    EXPECT_EQ(reads(), reads_before + 1);
+    EXPECT_EQ(writes(), writes_before);
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "no longer admitted", [&] { (void)store->namespaceLife(ns); });
+    EXPECT_EQ(reads(), reads_before + 1);
+    EXPECT_EQ(writes(), writes_before + 1);
+    store->setMountDeadline(store->bootMsNow() + 600'000);
+}
+
+/// A refusal after the mount lease was re-armed is counted by kind like one for lack of lease time.
+TEST(CASRefWriter, AdmissionRefusalsAfterALostFenceAreCountedByKind)
+{
+    using ProfileEvents::global_counters;
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/refusal_counters_fence"};
+    publishEmptyPart(store, ns, "owned");
+    const auto reads = [] { return global_counters[ProfileEvents::CASAdmissionRefusedReads]; };
+    const auto writes = [] { return global_counters[ProfileEvents::CASAdmissionRefusedWrites]; };
+
+    DB::Cas::tests::rearmMountFenceAfterAnomalyForTest(store);
+    const auto reads_before = reads();
+    const auto writes_before = writes();
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "re-armed", [&] { (void)store->listRefs(ns); });
+    EXPECT_EQ(reads(), reads_before + 1);
+    EXPECT_EQ(writes(), writes_before);
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "re-armed", [&] { (void)store->namespaceLife(ns); });
+    EXPECT_EQ(reads(), reads_before + 1);
+    EXPECT_EQ(writes(), writes_before + 1);
+}
+
+/// A read of a table that is not loaded yet is refused by the request engine on its own catalog request, not at the
+/// admission check, so it fails without counting.
+TEST(CASRefWriter, ColdReadRefusedByTheRequestEngineIsNotCounted)
+{
+    using ProfileEvents::global_counters;
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/refusal_counters_cold"};
+    const auto reads = [] { return global_counters[ProfileEvents::CASAdmissionRefusedReads]; };
+    const auto writes = [] { return global_counters[ProfileEvents::CASAdmissionRefusedWrites]; };
+
+    store->setMountDeadline(store->bootMsNow() + 1);
+    const auto reads_before = reads();
+    const auto writes_before = writes();
+    EXPECT_ANY_THROW((void)store->listRefs(ns));
+    EXPECT_EQ(reads(), reads_before);
+    EXPECT_EQ(writes(), writes_before);
+    store->setMountDeadline(store->bootMsNow() + 600'000);
+}
+
+/// A read refused for lack of lease time promises a retry; one refused after the lease was lost or re-armed does not.
+TEST(CASRefWriter, RefusedReadSaysWhetherARetryHelps)
+{
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/refused_read_message"};
+    publishEmptyPart(store, ns, "owned");
+
+    const auto refusal = [&]
+    {
+        try
+        {
+            (void)store->namespaceLife(ns);
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            return String(e.message());
+        }
+        ADD_FAILURE() << "expected DB::Exception";
+        return String();
+    };
+
+    store->setMountDeadline(store->bootMsNow() + 1);
+    const String short_lease = refusal();
+    EXPECT_NE(short_lease.find("no longer admitted"), String::npos) << short_lease;
+    EXPECT_NE(short_lease.find("too little time left"), String::npos) << short_lease;
+    EXPECT_NE(short_lease.find("reads and writes of this disk"), String::npos) << short_lease;
+    EXPECT_NE(short_lease.find("retry the query"), String::npos) << short_lease;
+    store->setMountDeadline(store->bootMsNow() + 600'000);
+
+    DB::Cas::tests::rearmMountFenceAfterAnomalyForTest(store);
+    const String rearmed = refusal();
+    EXPECT_NE(rearmed.find("no longer admitted"), String::npos) << rearmed;
+    EXPECT_NE(rearmed.find("re-armed"), String::npos) << rearmed;
+    EXPECT_NE(rearmed.find("detached or replaced"), String::npos) << rearmed;
+    EXPECT_NE(rearmed.find("SYSTEM CAS FORGET"), String::npos) << rearmed;
+    EXPECT_NE(rearmed.find("`system.cas_disks`"), String::npos) << rearmed;
+    EXPECT_EQ(rearmed.find("retry the query"), String::npos) << "a refusal after a lost lease must not promise a retry: " << rearmed;
 }
 
 /// The guard must not reopen after an earlier ambiguous `Live -> Removing` send: that write may still land.
@@ -6439,6 +6625,80 @@ TEST(CASRefWriterNamespaceRemoval, DropSendsItsCreatorFenceReadAfterASlowFirstRe
         << "the creator-fence read outlived its own window";
 }
 
+namespace
+{
+
+/// A foreign `Creating` row under `foreign-creator` at writer epoch 7, seeded into a fresh pool.
+void seedForeignCreating(const std::shared_ptr<RefWriterTestBackend> & backend, const Layout & layout, const RootNamespace & ns)
+{
+    CatalogEntry creating;
+    creating.ns = ns;
+    creating.state = NsState::Creating;
+    creating.incarnation = UInt128{0xc001};
+    creating.creator = CreatorFence{.server_root_id = "foreign-creator", .writer_epoch = 7, .fence_generation = 1};
+    casAdmitEntryForTest(backend, layout, 1, creating);
+}
+
+/// Runs `refuse` once, which must throw `NETWORK_ERROR` after exactly one read of the creator's mount
+/// slot, leaving the row `Creating`. Returns the message.
+String refusalMessageWithOneSlotRead(
+    const std::shared_ptr<RefWriterTestBackend> & backend, const Layout & layout, const std::function<void()> & refuse)
+{
+    const auto reads_before = backend->getCount(layout.mountKey("foreign-creator"));
+    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::NETWORK_ERROR, refuse);
+    EXPECT_EQ(backend->getCount(layout.mountKey("foreign-creator")) - reads_before, 1u);
+    const auto catalog = readCatalogForTest(backend, layout).catalog;
+    EXPECT_EQ(catalog.entries.size(), 1u);
+    if (!catalog.entries.empty())
+        EXPECT_EQ(catalog.entries.front().state, NsState::Creating);
+    return message;
+}
+
+}
+
+/// The refusal names the creator's fence and what its mount slot holds, so a regressed slot can be
+/// told from a live creator.
+TEST(CASRefWriterNamespaceRemoval, DropReportsCreatorFenceAndMountSlot)
+{
+    const RootNamespace ns{"srv1/creator_fence_message"};
+    {
+        auto backend = std::make_shared<RefWriterTestBackend>();
+        auto store = openPool(backend, wedgeTestBudget());
+        const Layout & layout = store->layout();
+        seedForeignCreating(backend, layout, ns);
+        ASSERT_EQ(claimMount(*DB::Cas::tests::OperationForTest(backend), layout, "foreign-creator", UInt128(1), 3, 1000, 500).kind,
+                  MountClaimResult::Claimed);
+        const String message = refusalMessageWithOneSlotRead(backend, layout, [&] { store->dropNamespace(ns); });
+        EXPECT_NE(message.find("root 'foreign-creator', writer epoch 7"), String::npos) << message;
+        EXPECT_NE(message.find("mount slot is at writer epoch 3"), String::npos) << message;
+    }
+    {
+        auto backend = std::make_shared<RefWriterTestBackend>();
+        auto store = openPool(backend, wedgeTestBudget());
+        const Layout & layout = store->layout();
+        seedForeignCreating(backend, layout, ns);
+        const String message = refusalMessageWithOneSlotRead(backend, layout, [&] { store->dropNamespace(ns); });
+        EXPECT_NE(message.find("mount slot is absent"), String::npos) << message;
+        ASSERT_TRUE(createRaw(backend, layout.mountKey("foreign-creator"), "garbage-not-a-lease"));
+        const String garbled = refusalMessageWithOneSlotRead(backend, layout, [&] { store->dropNamespace(ns); });
+        EXPECT_NE(garbled.find("mount slot does not decode"), String::npos) << garbled;
+    }
+}
+
+TEST(CASRefWriterNamespaceRemoval, RecoveryReportsCreatorFenceAndMountSlot)
+{
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    auto store = openPool(backend, wedgeTestBudget());
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"srv1/creator_fence_recovery_message"};
+    seedForeignCreating(backend, layout, ns);
+    ASSERT_EQ(claimMount(*DB::Cas::tests::OperationForTest(backend), layout, "foreign-creator", UInt128(1), 3, 1000, 500).kind,
+              MountClaimResult::Claimed);
+    const String message = refusalMessageWithOneSlotRead(backend, layout, [&] { (void)store->namespaceLife(ns); });
+    EXPECT_NE(message.find("root 'foreign-creator', writer epoch 7"), String::npos) << message;
+    EXPECT_NE(message.find("mount slot is at writer epoch 3"), String::npos) << message;
+}
+
 /// A slow first catalog read carries the clock past a whole window; the `gc/state` read of the removal
 /// decision is sent and ends at its own window.
 TEST(CASRefWriterNamespaceRemoval, DropSendsItsGcStateReadAfterASlowFirstRead)
@@ -6774,9 +7034,13 @@ TEST(CASRefWriterRemount, PromoteStalledAcrossARemountAfterTheStaleSweepIsRefuse
 
     fenceOutRefMount(*backend, layout.mountKey("test"));
     ASSERT_TRUE(store->tryRemountOnce());
-    const uint64_t reclaimed = ProfileEvents::global_counters[ProfileEvents::CASRefStalePrecommitsReclaimed];
+    auto reclaims = std::make_shared<SharedEventLog>();
+    store->setEventSink([reclaims](const CasEvent & e) { reclaims->push(e); });
     EXPECT_NO_THROW(updatePublishedAt(store, ns));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefStalePrecommitsReclaimed] - reclaimed, 1u);
+    store->setEventSink(nullptr);
+    const auto reclaimed = reclaims->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(reclaimed.size(), 1u);
+    EXPECT_EQ(reclaimed[0].reason, CasReasonCode::WriterSuperseded);
     const std::vector<RefTxnId> logs = listLogIdsForTest(*backend, layout, ns);
 
     park.release();
@@ -7050,6 +7314,67 @@ TEST(CASRefWriterNamespaceRemoval, OwnDropRefusesAWriterThatHoldsTheRuntimeWitho
     EXPECT_NE(writer.get().find("is Removing: positive ref mutation admission is closed"), String::npos);
     EXPECT_EQ(backend->getCount(layout.refCatalogKey()), catalog_gets);
     EXPECT_FALSE(journalHasLogPut(backend, log_prefix));
+}
+
+/// An append validated before a remount is refused at its id allocation, by the detached runtime's flag alone.
+TEST(CASRefWriterRemount, SupersededLeaderIsRefusedBeforeIdAllocationWithoutACatalogRead)
+{
+    auto backend = std::make_shared<RefWriterTestBackend>();
+    CasRequestBudget budget;
+    budget.attempt_timeout_ms = 100;
+    budget.lease_safety_margin_ms = 100;
+    auto fake_boot = std::make_shared<std::atomic<uint64_t>>(0);
+    PoolConfig config;
+    config.cas_request_budget = budget;
+    config.boot_ms_fn = [fake_boot] { return fake_boot->load(); };
+    config.wait_sleep_fn = [fake_boot](uint64_t ms) { *fake_boot += ms; };
+    auto store = openPoolWithConfig(backend, config);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"srv1/remount_before_id_allocation"};
+    publishEmptyPart(store, ns, "owned");
+    const std::optional<NamespaceLifeId> cataloged = lifeIfCatalogedForTest(backend, layout, ns);
+    ASSERT_TRUE(cataloged);
+    const NamespaceLifeId life = *cataloged;
+    const String log_prefix = layout.namespaceStreamPrefix(life) + "_log/";
+
+    DB::Cas::tests::ManualBarrier park;
+    std::atomic<bool> parked_once{false};
+    SCOPE_EXIT({ store->setCarveHookForTest(nullptr); });
+    std::future<String> writer;
+    SCOPE_EXIT({ park.release(); });
+
+    store->setCarveHookForTest([&](CasRefLedger::CarvePhaseForTest phase)
+    {
+        if (phase == CasRefLedger::CarvePhaseForTest::ValidateFinalOps && !parked_once.exchange(true))
+            park.arriveAndWait();
+    });
+    writer = std::async(std::launch::async, [&]() -> String
+    {
+        try
+        {
+            updatePublishedAt(store, ns);
+            return "committed";
+        }
+        catch (const DB::Exception & e)
+        {
+            return e.message();
+        }
+    });
+    park.waitUntilArrived();
+
+    fenceOutRefMount(*backend, layout.mountKey("test"));
+    ASSERT_TRUE(store->tryRemountOnce());
+    const uint64_t catalog_gets = backend->getCount(layout.refCatalogKey());
+    backend->clearRequestJournal();
+
+    park.release();
+    ASSERT_EQ(writer.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const String refusal = writer.get();
+    EXPECT_NE(refusal.find("superseded by a self-remount before id allocation"), String::npos) << refusal;
+    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), catalog_gets);
+    EXPECT_FALSE(journalHasLogPut(backend, log_prefix));
+
+    EXPECT_NO_THROW(updatePublishedAt(store, ns)) << "the retry runs against the fresh runtime";
 }
 
 /// A GC round reads the catalog; a resident runtime whose exact row it reads as `Removing` is closed, so a
@@ -7953,13 +8278,13 @@ TEST(CASRefWriterNamespaceRemoval, SameNameSameWriterEpochRebirthInvalidatesResi
     const RoundReport successor_round = runRegularRoundReclaiming(gc);
     const auto decision = std::find_if(successor_phases.begin(), successor_phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "defer_decision";
+        return phase.phase == gcPhaseName(GcPhase::PlanFold);
     });
     ASSERT_NE(decision, successor_phases.end());
     ASSERT_FALSE(successor_round.deferred)
         << "successor stream keys=" << successor_stream.keys.size()
-        << ", changed_shards=" << decision->metrics.at("changed_shards")
-        << ", dead_life_debris=" << decision->metrics.at("dead_life_debris");
+        << ", namespaces_changed=" << decision->metrics.at(GcKey::namespaces_changed)
+        << ", removed_namespace_ref_lives_listed=" << decision->metrics.at(GcKey::removed_namespace_ref_lives_listed);
     state = decodeGcState(readOf(backend, layout.gcStateKey())->bytes);
     seal = decodeFoldSeal(readOf(backend, layout.foldSealKey(state.snap_generation, state.snap_attempt))->bytes);
     EXPECT_FALSE(seal.ref_lives.contains(predecessor.incarnation));
@@ -8159,7 +8484,7 @@ TEST(CASRefWriterNamespaceBirth, BirthFromNeverBornUsesOrdinaryPath)
 }
 
 /// Coverage gap (Task 13a): the "one op per ref name per batch" cut in `flushRefBatch` (the `seen_refs`
-/// guard, `CASRefBatchScopeCuts`) had no test after the shard-lane `CasShardQueue.SameRefMutations
+/// guard) had no test after the shard-lane `CasShardQueue.SameRefMutations
 /// SplitAcrossFlushes` was retired. Two payload mutations of the SAME committed ref, made co-pending by
 /// the pre-carve hook (mirrors `CompatibleMutationsShareOneCreate`), must NOT co-batch: per-request undo
 /// validates each op against the pre-batch state, so the batch carries at most one op per ref name and

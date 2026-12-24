@@ -1,10 +1,15 @@
 #pragma once
 
+#include <Common/Logger.h>
 #include <Common/PODArray.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
+#include <atomic>
+#include <chrono>
+#include <map>
 #include <optional>
 #include <span>
+#include <tuple>
 
 namespace DB
 {
@@ -89,8 +94,45 @@ public:
     /// Pass-through read from the underlying ReadBuffer.
     void readSync(char * to, size_t n, size_t offset);
 
+    /// The most bytes that `retainTail` keeps. The retained chunk is kept for the whole lifetime of the reader, so it
+    /// must not grow with the explicit `input_format_parquet_footer_read_size`. The Column Index and the Offset Index
+    /// are just below the footer, so the bytes closest to the footer are the ones that matter.
+    static constexpr size_t max_retained_tail_size = 2ul << 20;
+
+    /// Retains a chunk of the file that was already read to parse the footer, so that a range that is
+    /// registered later and lies fully inside the chunk (notably the Column Index and the Offset Index, which
+    /// are just below the footer) is served from this copy instead of being read again.
+    /// The first `length` bytes of `data` are the file bytes [file_offset, file_offset + length); the rest of
+    /// `data` (e.g. the footer) is dropped. `data` is moved from, the bytes are not copied, so that the chunk
+    /// does not take memory twice. It is left untouched if nothing is retained.
+    /// `length` must not exceed `max_retained_tail_size`.
+    /// Does nothing if the whole file is in memory already or `length` is 0.
+    /// Must be called before `finalizeRanges`, and from one thread. A repeated call does nothing: the footer of
+    /// the file may be read again, and the first retained chunk is kept.
+    void retainTail(PaddedPODArray<char> && data, size_t length, size_t file_offset);
+
     size_t getFileSize() const { return file_size; }
     bool isLocalFile() const { return is_local_file; }
+
+    /// The throughput is reported as unknown until this many bytes were read by completed tasks and this
+    /// much time passed since init.
+    static constexpr size_t throughput_estimate_min_bytes = 1ul << 20;
+    static constexpr double throughput_estimate_min_seconds = 0.05;
+    /// While the throughput is still unknown, the prefetch stage admits no more row groups once it
+    /// buffers this many compressed bytes. Read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds) can't tell how much is too much before the
+    /// first estimate, but the memory limit alone would let the whole first scheduling pass (up to the
+    /// stage's memory budget, gigabytes by default) go out as one burst. This is a threshold checked
+    /// before admitting a row group, not a hard cap: a row group is always admitted when nothing is
+    /// buffered, whatever its size, and the last admitted one may overshoot. Must be larger than
+    /// throughput_estimate_min_bytes: the admitted reads are what produces the first estimate.
+    static constexpr size_t bootstrap_prefetch_bytes = 2 * throughput_estimate_min_bytes;
+    static_assert(bootstrap_prefetch_bytes > throughput_estimate_min_bytes);
+
+    /// Average completed-read throughput (bytes/sec) since init, or 0 if not enough has been read to
+    /// estimate (see throughput_estimate_min_bytes). Used for read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds).
+    double averageThroughputBytesPerSec() const;
 
 private:
     friend class PrefetchHandle;
@@ -218,6 +260,20 @@ private:
     bool coalesce_group_across_gaps = false;
     uint8_t coalesce_group_for_all_ranges = 0;
 
+    /// Total bytes read by completed tasks, and when reading started, for throughput estimation.
+    std::atomic<size_t> total_bytes_read{0};
+    std::chrono::steady_clock::time_point read_start_time{};
+
+    /// Read alignment: ranges are not merged into one task across a multiple of read_alignment_stride
+    /// (0 = off), unless the piece of neighbouring ranges that the cut would leave before the last
+    /// multiple inside the merge is smaller than read_alignment_min_bytes. A single requested range that crosses a
+    /// multiple is still read as one task. Set in init(), read-only after.
+    size_t read_alignment_stride = 0;
+    size_t read_alignment_min_bytes = 0;
+
+    /// Looking a logger up by name takes a global lock, so it is done once, not for each task.
+    LoggerPtr log = getLogger("ParquetPrefetcher");
+
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 
     /// Locked when creating a Task.
@@ -230,6 +286,12 @@ private:
 
     std::atomic<bool> ranges_finalized {false};
 
+    /// The chunk retained by `retainTail`: file bytes [retained_tail_start, retained_tail_end), empty if nothing
+    /// is retained. Written once before any range is finalized, read-only afterwards, so needs no locking.
+    PaddedPODArray<char> retained_tail;
+    size_t retained_tail_start = 0;
+    size_t retained_tail_end = 0;
+
     /// (One mutex for all tasks because it's not used frequently.)
     std::mutex exception_mutex;
 
@@ -239,6 +301,49 @@ private:
     /// If splitting, the request is being cancelled and replaced by a smaller range
     /// (splitAndPrefetchRange), and only subrange [subrange_start, subrange_end) needs to be read.
     void pickRangesAndCreateTaskIfNotExists(RequestState *, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock);
+    /// Read alignment, called with the mutex held.
+    ///
+    /// The results of shouldCutForAlignment for the pairs met by the walks in alignmentPieceStart, during one
+    /// pickRangesAndCreateTaskIfNotExists. The key is the earlier range and the extent of the later one
+    /// (the extent of the later one is not always its RangeState, because the range that starts a splitting
+    /// task is smaller than its RangeState).
+    using AlignmentDecisionKey = std::tuple<size_t, size_t, size_t>;
+    using AlignmentDecisions = std::map<AlignmentDecisionKey, bool>;
+    /// The range that starts the task, with the extents it is read with: the subrange when splitting, which is
+    /// smaller than its RangeState. The read alignment has to measure the initial range with these extents.
+    struct AlignmentInitialRange
+    {
+        size_t idx;
+        size_t start;
+        size_t end;
+    };
+    /// Limits of the read alignment decisions of one pickRangesAndCreateTaskIfNotExists. The walks and the decisions
+    /// they need call each other, so the nesting is bounded by `max_depth`. The steps of all the walks of the pick are
+    /// bounded by `steps_per_range` times the number of ranges of the range set that the pick works on (all the
+    /// ranges of the file, or the subranges of one split): a walk over a guard window of small ranges takes a step per
+    /// range, so this is not a fixed count of steps. When a limit is reached, the pick stops making
+    /// cuts, so the read stays merged, as when the guard holds a merge. Without the limits, ranges that overlap a lot
+    /// make the recursion as deep as their number, and the walks as long.
+    struct AlignmentWalkBudget
+    {
+        static constexpr size_t steps_per_range = 16;
+        static constexpr size_t max_depth = 64;
+
+        explicit AlignmentWalkBudget(size_t ranges_count) : steps_left(steps_per_range * ranges_count) {}
+
+        size_t steps_left;
+        size_t depth = 0;
+        bool exhausted = false;
+    };
+    /// Whether the task has to be cut between a pair of neighbouring ranges, see
+    /// pickRangesAndCreateTaskIfNotExists. `ranges` is the sorted range set, `earlier_idx` is the index of the
+    /// earlier range of the pair. The extents of the pair are passed explicitly, because the range that starts
+    /// a splitting task is smaller than its RangeState.
+    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const;
+    /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
+    /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
+    /// meets a pair that is cut, or a range beyond the limit on the size of a task (see alignmentPieceStart in the .cpp).
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const;
     /// `diff` records the release of a coalesced-buffer charge when the last reference drops.
     /// Nullptr on shutdown, where that accounting is abandoned with the reader.
     static void decreaseTaskRefcount(Task * task, size_t amount, MemoryUsageDiff * diff);

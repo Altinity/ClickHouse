@@ -12,18 +12,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Disks/tests/cas_test_helpers.h>
-#include <Common/ProfileEvents.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
 
 /// `removeManyWriteOnce` deletes up to 1000 write-once keys in one request with no precondition:
 /// an absent key is success, a present one is gone afterwards, and every backend honours the same
 /// fault knobs the single-key delete has.
-
-namespace ProfileEvents
-{
-    extern const Event CASBulkDeleteRequests;
-    extern const Event CASManifestDelete;
-    extern const Event CASRootDelete;
-}
 
 namespace DB::ErrorCodes
 {
@@ -118,7 +111,7 @@ TEST(CASBulkDeleteBackend, InMemoryArmedFailureFiresOnceAndTheHookRunsBeforeTheD
         EXPECT_FALSE(op.head(key.str(), Retry::once()).has_value()) << key.str();
 }
 
-TEST(CASBulkDeleteBackend, InstrumentedCountsOneRequestAndOneDeletePerKeyClass)
+TEST(CASBulkDeleteBackend, InstrumentedCountsAMixedBatchAsOneRequestOfOther)
 {
     auto inner = std::make_shared<InMemoryBackend>();
     auto backend = std::make_shared<InstrumentedBackend>(inner, kLayout.poolPrefix());
@@ -129,17 +122,20 @@ TEST(CASBulkDeleteBackend, InstrumentedCountsOneRequestAndOneDeletePerKeyClass)
     const WriteOnceKey log = kLayout.writeOnceRefLogKey(life, RefTxnId{1, 1});
     ASSERT_TRUE(std::holds_alternative<Committed>(op.create(log.str(), "log", Retry::once())));
 
-    const auto requests_before = ProfileEvents::global_counters[ProfileEvents::CASBulkDeleteRequests];
-    const auto manifest_before = ProfileEvents::global_counters[ProfileEvents::CASManifestDelete];
-    const auto root_before = ProfileEvents::global_counters[ProfileEvents::CASRootDelete];
+    const auto batches = [](CasObject object) { return casRequestCount(object, CasRequest::DeleteBatch, CasRequestOutcome::Ok); };
+    const double other_before = batches(CasObject::Other);
+    const double manifest_before = batches(CasObject::Manifest);
+    const double ref_before = batches(CasObject::Ref);
 
     std::vector<WriteOnceKey> batch = keys.present;
     batch.push_back(log);
     op.removeManyWriteOnce(batch, Retry::once());
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBulkDeleteRequests] - requests_before, 1u);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestDelete] - manifest_before, 3u);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRootDelete] - root_before, 1u);
+    EXPECT_EQ(batches(CasObject::Other) - other_before, 1);
+    EXPECT_EQ(batches(CasObject::Manifest) - manifest_before, 0);
+    EXPECT_EQ(batches(CasObject::Ref) - ref_before, 0);
+    for (const WriteOnceKey & key : batch)
+        EXPECT_FALSE(op.head(key.str(), Retry::once()).has_value()) << key.str();
 }
 
 TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendForwardsMultiKeyConditionalRemove)
@@ -163,8 +159,9 @@ TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendForwardsMultiKeyCondit
     EXPECT_FALSE(op.head(second_key, Retry::once()).has_value());
 }
 
-/// A reply that deletes the requested keys and reports a delete marker on another key still counts those deletes.
-TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendCountsTheDeletesOfAReplyWithAMarkerOnAnotherKey)
+/// A reply that deletes the requested keys and reports a delete marker on another key passes through the instrumented
+/// backend with its marker.
+TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendForwardsAReplyWithAMarkerOnAnotherKey)
 {
     class MarkerOnOtherKeyBackend final : public InMemoryBackend
     {
@@ -190,11 +187,9 @@ TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendCountsTheDeletesOfARep
         ASSERT_TRUE(meta.has_value());
         removals.push_back({key.str(), meta->etag});
     }
-    const auto manifest_before = ProfileEvents::global_counters[ProfileEvents::CASManifestDelete];
 
     expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&] { op.removeManyByConditional(removals, Retry::once()); });
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestDelete] - manifest_before, keys.present.size());
     for (const WriteOnceKey & key : keys.present)
         EXPECT_FALSE(op.head(key.str(), Retry::once()).has_value()) << key.str();
 }

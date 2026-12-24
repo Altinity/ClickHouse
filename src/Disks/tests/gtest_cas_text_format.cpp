@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <zstd.h>
+#include <zstd_errors.h>
 
 using namespace DB::Cas;
 
@@ -17,6 +19,7 @@ namespace DB::ErrorCodes
 {
     extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_FORMAT_VERSION;
+    extern const int CANNOT_ALLOCATE_MEMORY;
 }
 
 namespace
@@ -68,7 +71,8 @@ TEST(CASFormatTraits, CompleteUniqueAndGated)
                             FormatId::GcOutcomes, FormatId::PartManifest, FormatId::RunFile,
                             FormatId::FoldSeal, FormatId::Owner, FormatId::ServerEpoch, FormatId::MountLease,
                             FormatId::RefLog, FormatId::RefSnapshot, FormatId::BlobMeta, FormatId::GcHeartbeat,
-                            FormatId::RefCkpt, FormatId::RefCatalog, FormatId::GcMaintenanceState, FormatId::BlobIntent};
+                            FormatId::RefCkpt, FormatId::RefCatalog, FormatId::GcMaintenanceState, FormatId::BlobIntent,
+                            FormatId::FoldStats};
     std::set<std::string_view> types;
     for (FormatId id : all)
     {
@@ -324,6 +328,19 @@ TEST(CASZstdArm, SealOpenPolicyAndCaps)
     String corrupted = sealed;
     corrupted[corrupted.size() / 2] ^= 0x01;
     expectCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { openObject(FormatId::RefSnapshot, corrupted); });
+}
+
+TEST(CASZstdArm, AllocationFailureIsNotReportedAsCorruption)
+{
+    /// zstd returns an error as the negated error code.
+    const auto failed_with = [](ZSTD_ErrorCode code) { return static_cast<size_t>(0) - static_cast<size_t>(code); };
+
+    const size_t out_of_memory = failed_with(ZSTD_error_memory_allocation);
+    ASSERT_TRUE(ZSTD_isError(out_of_memory));
+    EXPECT_EQ(zstdDecompressErrorCode(out_of_memory), DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY);
+    EXPECT_EQ(zstdDecompressErrorCode(failed_with(ZSTD_error_checksum_wrong)), DB::ErrorCodes::CORRUPTED_DATA);
+    /// A short output is not a zstd error.
+    EXPECT_EQ(zstdDecompressErrorCode(1), DB::ErrorCodes::CORRUPTED_DATA);
 }
 
 TEST(CASTextValueEscaping, ForwardSlashPinnedUnescaped)

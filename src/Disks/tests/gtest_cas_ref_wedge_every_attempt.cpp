@@ -57,11 +57,8 @@
 
 namespace ProfileEvents
 {
-extern const Event CASRefAppendSealRejected;
 extern const Event CASRefAppendOccupantUnreadable;
 extern const Event CASRefAppendWedged;
-extern const Event CASRefAppendDefiniteFailure;
-extern const Event CASRefRecoveryRestarts;
 }
 
 namespace DB::ErrorCodes
@@ -472,7 +469,7 @@ String epochSealBytes(const RootNamespace & ns, const RefTxnId & id, std::option
 void bumpFenceGeneration(const PoolPtr & store, uint64_t writer_epoch)
 {
     store->tripMountLost();
-    store->armMountFence(DB::UInt128{0, 1}, writer_epoch, store->bootMsNow() + 600000);
+    store->armMountFence(store->bootMsNow() + 600000);
     /// The fence re-arm alone moves the GENERATION; the live incarnation's writer epoch is a separate
     /// publication (`tryRemountOnce` does both), and the append lane derives its ids from that one.
     store->setLiveWriterEpochForTest(writer_epoch);
@@ -828,7 +825,6 @@ TEST(CASRefWedgeEveryAttempt, ADefiniteRefusalAfterAnAmbiguousAttemptOfTheSameCa
     backend->s3_definite_latched = true;
 
     const uint64_t wedged_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendWedged];
-    const uint64_t definite_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendDefiniteFailure];
     const size_t pauses_before = clock->pauseCount();
 
     expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { store->dropRef(ns, "x"); });
@@ -842,8 +838,6 @@ TEST(CASRefWedgeEveryAttempt, ADefiniteRefusalAfterAnAmbiguousAttemptOfTheSameCa
         << "one call whose first attempt is unresolved leaves an object that may become durable";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Wedged)
         << "the id must NOT be declared never-used: the marker stands until the key itself resolves";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendDefiniteFailure], definite_before)
-        << "this append was never definitively rejected -- only one of its attempts was";
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendWedged], wedged_before + 1);
     EXPECT_TRUE(store->resolveRef(ns, "x").has_value()) << "nothing is applied while the lane is wedged";
     const String wedged_key = store->wedgedKeyForTest(ns);
@@ -1244,7 +1238,6 @@ TEST(CASRefWedgeEveryAttempt, AppendSiteMeetingASuccessorSealIsAConclusiveReject
     const RefTxnId next{epoch, 3};
     ASSERT_EQ(store->lastEpochSealForTest(ns), std::nullopt);
     const uint64_t remounts_before = store->scheduleRemountCallCountForTest();
-    const uint64_t sealed_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendSealRejected];
 
     /// The successor's seal lands at exactly the id this table's next append derives.
     backend->conflict_substr = layout.refLogKey(DB::Cas::tests::fixture::fixtureLife(ns), next);
@@ -1259,9 +1252,6 @@ TEST(CASRefWedgeEveryAttempt, AppendSiteMeetingASuccessorSealIsAConclusiveReject
         << "the rejected attempt is not applied, so the table crossed no tombstone";
     EXPECT_TRUE(store->mayMutate()) << "the designed path must not fence the mount";
     EXPECT_EQ(store->scheduleRemountCallCountForTest(), remounts_before) << "nor schedule a remount";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendSealRejected], sealed_before + 1)
-        << "a deposed writer must still be COUNTED: this is the protocol working, and also the signal "
-           "that this mount has lost its lease and does not know it";
 }
 
 
@@ -1624,7 +1614,6 @@ TEST(CASRefLane, RefusedReturnsTheAttemptToReadyAndDoesNotWedge)
     backend->s3_definite_count = 1;
 
     const uint64_t wedged_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendWedged];
-    const uint64_t definite_before = ProfileEvents::global_counters[ProfileEvents::CASRefAppendDefiniteFailure];
 
     DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR,
         "nothing is durable, so a retry cannot duplicate this transaction", [&] { store->dropRef(ns, "x"); });
@@ -1632,7 +1621,6 @@ TEST(CASRefLane, RefusedReturnsTheAttemptToReadyAndDoesNotWedge)
     EXPECT_FALSE(store->refLaneWedgedForTest(ns))
         << "a proven refusal wrote nothing, so there is nothing for a wedge to resolve";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendDefiniteFailure], definite_before + 1);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefAppendWedged], wedged_before);
     EXPECT_TRUE(store->resolveRef(ns, "x").has_value()) << "the refused drop applied nothing";
 

@@ -126,7 +126,7 @@ TEST(CASLayout, RootNamespaceValidation)
     EXPECT_THROW(l.manifestNamespacePrefix(RootNamespace{""}), DB::Exception);
     EXPECT_THROW(l.manifestNamespacePrefix(RootNamespace{"/lead"}), DB::Exception);
     EXPECT_THROW(l.manifestNamespacePrefix(RootNamespace{"trail/"}), DB::Exception);
-    /// File names may be NESTED relative paths (M-W T2: deduplication_logs/...); only unclean
+    /// File names may be NESTED relative paths (deduplication_logs/...); only unclean
     /// shapes are rejected (empty, leading/trailing '/', empty segments, '..' escapes).
     const NamespaceLifeId ok_id = DB::Cas::tests::fixture::fixtureLife(RootNamespace{"ok"});
     EXPECT_NO_THROW(l.namespaceFileKey(ok_id, "a/b"));
@@ -161,6 +161,17 @@ TEST(CASLayout, AttemptScopedGenKeys)
     EXPECT_EQ(layout.outcomesKey(5, 42, 7, 3), "p/gc/gen/5/attempt/42/outcomes/7/3.zst");
     EXPECT_EQ(layout.gcGenPrefix(4), "p/gc/gen/4/");
     EXPECT_EQ(layout.gcGenAttemptPrefix(4, 42), "p/gc/gen/4/attempt/42/");
+}
+
+TEST(CASLayout, FoldStatsKeyIsAnAttemptScopedObjectOfItsOwn)
+{
+    DB::Cas::Layout layout("p");
+    const String key = layout.foldStatsKey(4, 42);
+    EXPECT_EQ(key, "p/gc/gen/4/attempt/42/fold_stats.zst");
+    EXPECT_TRUE(key.starts_with(layout.gcGenAttemptPrefix(4, 42)));
+    EXPECT_TRUE(key.starts_with(layout.gcGenPrefix(4)));
+    EXPECT_NE(key, layout.foldSealKey(4, 42));
+    EXPECT_FALSE(layout.parseBlobTargetRunKey(key).has_value());
 }
 
 TEST(CASLayout, RegistryDeletedGcDiscoveryViaList)

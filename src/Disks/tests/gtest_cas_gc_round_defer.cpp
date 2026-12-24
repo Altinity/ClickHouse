@@ -10,16 +10,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasNamespaceJanitor.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
-#include <Common/ProfileEvents.h>
 #include "cas_test_helpers.h"
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
 
-namespace ProfileEvents
-{
-extern const Event CASGCRefWalkPlansBuilt;
-}
 
 namespace
 {
@@ -284,16 +279,12 @@ TEST(CASGCRoundDefer, IdleRoundDefersAndReadsNoGeneration)
     const uint64_t defer_round_gets = backend->getTotal();
 
     EXPECT_TRUE(rep.deferred) << "a settled idle round must re-adopt the sealed generation, not fold";
-    /// A deferred round mints no new round (CasGc.cpp:runRegularRound's defer branch), so the honest
-    /// `report.round` is the round that was ALREADY adopted before this round started -- the same round
-    /// the preceding fold round committed. Guards against the bug where the defer path returned WITHOUT
-    /// ever assigning `report.round`, leaving it at its zero-initialized default and making every
-    /// deferred round print `CA GC round 0` regardless of how far GC had actually progressed.
-    EXPECT_NE(rep.round, 0u) << "a deferred round must report a truthful, nonzero round number";
-    EXPECT_EQ(rep.round, fold_rep.round)
-        << "a deferred round re-adopts the already-committed round, not a fabricated new one";
+    /// `report.round` is the round this attempt tried, as in its `system.cas_gc_log` rows, though a deferred
+    /// round commits nothing.
+    EXPECT_EQ(rep.round, fold_rep.round + 1);
 
     const auto st_after = decodeGcState((*raw_op).read(store->layout().gcStateKey(), Retry::once())->bytes);
+    EXPECT_EQ(st_after.round, fold_rep.round) << "the deferred round did not advance the durable round";
     EXPECT_EQ(st_after.snap_generation, st_before.snap_generation)
         << "a deferred round must not mint a new generation (snapshot rebuild elided)";
     EXPECT_EQ(st_after.snap_attempt, st_before.snap_attempt);
@@ -326,10 +317,7 @@ TEST(CASGCRoundDefer, FoldAndDeferEachBuildExactlyOneCompletePostListWalkPlan)
     gc.setPhaseSink([&](const GcPhaseRecord & phase) { phases.push_back(phase); });
 
     backend->resetCounts();
-    const uint64_t fold_builds_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
     ASSERT_FALSE(gc.runRegularRound().deferred);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - fold_builds_before, 1u);
     EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u)
         << "the hot walk must enumerate the stream tree exactly once";
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 1u)
@@ -339,24 +327,20 @@ TEST(CASGCRoundDefer, FoldAndDeferEachBuildExactlyOneCompletePostListWalkPlan)
            "page, and `planManifestCursorPage` takes its own";
     const auto fold_decision = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "defer_decision";
+        return phase.phase == gcPhaseName(GcPhase::PlanFold);
     });
     ASSERT_NE(fold_decision, phases.end());
-    EXPECT_EQ(fold_decision->metrics.at("walk_plan_builds"), 1u);
-    EXPECT_EQ(fold_decision->metrics.at("walk_plan_rows"), 1u);
+    EXPECT_EQ(fold_decision->metrics.at(GcKey::walk_plan_namespaces), 1u);
     const auto fold_cleanup = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "namespace_cleanup";
+        return phase.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects);
     });
     ASSERT_NE(fold_cleanup, phases.end());
-    EXPECT_EQ(fold_cleanup->metrics.at("janitor_pages"), 1u);
+    EXPECT_EQ(fold_cleanup->metrics.at(GcKey::removed_namespace_pages), 1u);
 
     phases.clear();
     backend->resetCounts();
-    const uint64_t defer_builds_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
     ASSERT_TRUE(gc.runRegularRound().deferred);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - defer_builds_before, 1u);
     EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u)
         << "a deferred round still builds exactly one complete hot walk plan";
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 1u)
@@ -365,20 +349,19 @@ TEST(CASGCRoundDefer, FoldAndDeferEachBuildExactlyOneCompletePostListWalkPlan)
         << "one adopted-parent drain cut, one post-hot-LIST cut, and one post-janitor-page cut";
     const auto defer_decision = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "defer_decision";
+        return phase.phase == gcPhaseName(GcPhase::PlanFold);
     });
     ASSERT_NE(defer_decision, phases.end());
-    EXPECT_EQ(defer_decision->metrics.at("walk_plan_builds"), 1u);
-    EXPECT_EQ(defer_decision->metrics.at("walk_plan_rows"), 1u);
-    EXPECT_EQ(defer_decision->metrics.at("walk_plan_dropped_parent_rows"), 0u);
-    EXPECT_EQ(defer_decision->metrics.at("walk_plan_dropped_listed_lives"), 0u);
-    EXPECT_EQ(defer_decision->metrics.at("walk_plan_dropped_tails"), 0u);
+    EXPECT_EQ(defer_decision->metrics.at(GcKey::walk_plan_namespaces), 1u);
+    EXPECT_EQ(defer_decision->metrics.at(GcKey::parent_namespaces_dropped), 0u);
+    EXPECT_EQ(defer_decision->metrics.at(GcKey::listed_ref_lives_dropped), 0u);
+    EXPECT_EQ(defer_decision->metrics.at(GcKey::listed_tails_dropped), 0u);
     const auto defer_cleanup = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "namespace_cleanup";
+        return phase.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects);
     });
     ASSERT_NE(defer_cleanup, phases.end());
-    EXPECT_EQ(defer_cleanup->metrics.at("janitor_pages"), 1u);
+    EXPECT_EQ(defer_cleanup->metrics.at(GcKey::removed_namespace_pages), 1u);
 }
 
 /// A maintenance cursor can be left between pages while the correctness state is already quiescent.
@@ -429,28 +412,24 @@ TEST(CASGCRoundDefer, DeferredRoundRetriesPartialJanitorPageAtForcedFoldWithoutP
     std::vector<GcPhaseRecord> phases;
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & phase) { phases.push_back(phase); });
-    const uint64_t plans_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
-
     const RoundReport report = gc.runRegularRound();
 
     ASSERT_TRUE(report.acquired_lease);
     ASSERT_TRUE(report.deferred);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - plans_before, 1u)
+    EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u)
         << "DEFER still constructs its one immutable hot walk plan, never a second janitor-derived plan";
-    EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u);
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 1u)
         << "the deferred round must inspect exactly one separately paced janitor page";
     EXPECT_EQ(backend->getCount(layout.refCatalogKey()), 2u)
         << "generation zero pays one hot walk-plan cut and one post-janitor-page cut";
     const auto cleanup = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "namespace_cleanup";
+        return phase.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects);
     });
     ASSERT_NE(cleanup, phases.end());
-    EXPECT_EQ(cleanup->metrics.at("janitor_pages"), 1u);
-    EXPECT_GE(cleanup->metrics.at("janitor_keys"), 1u);
-    EXPECT_EQ(cleanup->metrics.at("janitor_deleted"), 0u);
+    EXPECT_EQ(cleanup->metrics.at(GcKey::removed_namespace_pages), 1u);
+    EXPECT_GE(cleanup->metrics.at(GcKey::removed_namespace_objects_listed), 1u);
+    EXPECT_EQ(cleanup->metrics.at(GcKey::removed_namespace_objects_deleted), 0u);
 
     const GcMaintenanceReadResult deferred_progress = readGcMaintenanceState(op, layout);
     ASSERT_EQ(deferred_progress.status, GcMaintenanceReadStatus::Valid);
@@ -477,12 +456,12 @@ TEST(CASGCRoundDefer, DeferredRoundRetriesPartialJanitorPageAtForcedFoldWithoutP
         << "one janitor run, not one per call site: the page that deletes, then one from the stream start";
     const auto folded_cleanup = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "namespace_cleanup";
+        return phase.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects);
     });
     ASSERT_NE(folded_cleanup, phases.end());
-    EXPECT_EQ(folded_cleanup->metrics.at("janitor_pages"), 2u);
-    EXPECT_GE(folded_cleanup->metrics.at("janitor_keys"), 1u);
-    EXPECT_EQ(folded_cleanup->metrics.at("janitor_deleted"), 1u);
+    EXPECT_EQ(folded_cleanup->metrics.at(GcKey::removed_namespace_pages), 2u);
+    EXPECT_GE(folded_cleanup->metrics.at(GcKey::removed_namespace_objects_listed), 1u);
+    EXPECT_EQ(folded_cleanup->metrics.at(GcKey::removed_namespace_objects_deleted), 1u);
     EXPECT_EQ(static_cast<uint64_t>(op.head(key_a, Retry::once()).has_value()) + static_cast<uint64_t>(op.head(key_b, Retry::once()).has_value()), 0u)
         << "the fold must retry and delete the exact page that DEFER left undecided";
     const GcMaintenanceReadResult completed = readGcMaintenanceState(op, layout);
@@ -491,9 +470,8 @@ TEST(CASGCRoundDefer, DeferredRoundRetriesPartialJanitorPageAtForcedFoldWithoutP
     EXPECT_TRUE(completed.state->janitor_cursor.empty());
 }
 
-/// The same idle-defer property under a sharded blob-target GC (gc_shards=2): rowDecisionDue's loop
-/// over state.retired_refs and `listRefPrefix`'s discovery must both settle to "nothing due" once
-/// quiesced, regardless of how many gc-shards partition the retired bookkeeping.
+/// With `gc_shards = 2`, the first round folds the publish. The next round defers with the fixture's default
+/// thresholds, no changed ref-life rows, and no due decision in the adopted seal's per-shard `condemned_summary`.
 TEST(CASGCRoundDefer, IdleRoundDefersUnderShardedGc)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -558,7 +536,7 @@ TEST(CASGCRoundDefer, DueGraduationForcesFoldAndSparesReReferencedBlob)
     EXPECT_FALSE(blobAbsent(*backend, store->layout(), blob)) << "the re-referenced blob must survive";
 
     const FsckReport fsck = runFsck(*store, /*detail*/true);
-    EXPECT_EQ(fsck.dangling, 0u);
+    EXPECT_EQ(fsck.dangling(), 0u);
 }
 
 /// Companion to the test above: it proves `rowDecisionDue` is the SOLE fold trigger at the assertion
@@ -628,7 +606,7 @@ TEST(CASGCRoundDefer, DueGraduationIsSoleFoldTriggerAtHighThreshold)
     EXPECT_FALSE(blobAbsent(*backend, layout, blob)) << "the re-referenced blob must survive the forced fold";
 
     const FsckReport fsck = runFsck(*store, /*detail*/true);
-    EXPECT_EQ(fsck.dangling, 0u);
+    EXPECT_EQ(fsck.dangling(), 0u);
 }
 
 /// Bounded deferral: with a large fold_threshold and a small standing delta (one shard changed,
@@ -674,18 +652,20 @@ TEST(CASGCRoundDefer, OneShardMergesWhenATableChangedWithoutAnyBlobDelta)
     const auto reduceMetrics = [&]() -> std::map<String, UInt64>
     {
         const auto it = std::find_if(phases.begin(), phases.end(),
-            [](const GcPhaseRecord & phase) { return phase.phase == "fold_reduce"; });
+            [](const GcPhaseRecord & phase) { return phase.phase == gcPhaseName(GcPhase::ReduceBlobReferences); });
         EXPECT_NE(it, phases.end());
         return it == phases.end() ? std::map<String, UInt64>{} : it->metrics;
     };
 
     ASSERT_FALSE(runRegularRoundReclaiming(gc).deferred);
     const auto changed = reduceMetrics();
-    EXPECT_EQ(changed.at("shards_total"), 1u);
-    EXPECT_EQ(changed.at("deltas_in"), 0u) << "the change must carry no blob delta, or the test proves nothing";
-    EXPECT_EQ(changed.at("shards_pure_carry"), 0u) << "a changed table must merge the shard";
+    const auto intake = std::find_if(phases.begin(), phases.end(),
+        [](const GcPhaseRecord & phase) { return phase.phase == gcPhaseName(GcPhase::ReadRefChanges); });
+    ASSERT_NE(intake, phases.end());
+    EXPECT_EQ(intake->metrics.at(GcKey::deltas_emitted), 0u) << "the change must carry no blob delta, or the test proves nothing";
+    EXPECT_EQ(changed.at(GcKey::gc_shards_carried), 0u) << "a changed table must merge the shard";
 
     phases.clear();
     ASSERT_FALSE(runRegularRoundReclaiming(gc).deferred);
-    EXPECT_EQ(reduceMetrics().at("shards_pure_carry"), 1u) << "positive control: nothing changed, so the shard is carried";
+    EXPECT_EQ(reduceMetrics().at(GcKey::gc_shards_carried), 1u) << "positive control: nothing changed, so the shard is carried";
 }

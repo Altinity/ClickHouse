@@ -610,6 +610,8 @@ TEST(CASOwnerScope, WaitStoppableInsideOwedDoesNotThrow)
 /// With no background owner to ask, nothing but a notification can end the wait, so it does not wake on a timer.
 TEST(CASOwnerScope, WaitStoppableWithNoOwnerToAskWaitsForANotification)
 {
+    constexpr int spurious_wakes = 1;
+    constexpr int idle_slices = 5;
     enum class Scope : uint8_t { None, OwedOverBackground, SharedOverBackground };
     for (const Scope scope : {Scope::None, Scope::OwedOverBackground, Scope::SharedOverBackground})
     {
@@ -626,28 +628,42 @@ TEST(CASOwnerScope, WaitStoppableWithNoOwnerToAskWaitsForANotification)
             }
             std::mutex mutex;
             std::condition_variable cv;
+            std::condition_variable evaluated;
             bool ready = false;
             int evaluations = 0;
             std::unique_lock lock(mutex);
-            /// Three owner-stop slices: a waiter that polls evaluates `ready` at least once per slice.
             std::thread notifier([&]
             {
-                std::this_thread::sleep_for(3 * kOwnerStopSlice);
+                {
+                    std::unique_lock notifier_lock(mutex);
+                    /// Each wake with nothing to do is seen by the waiter before the next one, so they do not merge.
+                    for (int i = 0; i < spurious_wakes; ++i)
+                    {
+                        const int before = evaluations;
+                        cv.notify_all();
+                        if (!evaluated.wait_for(notifier_lock, WATCHDOG, [&] { return evaluations > before; }))
+                            break;
+                    }
+                }
+                /// A waiter that polls evaluates `ready` about once per slice here.
+                std::this_thread::sleep_for(idle_slices * kOwnerStopSlice);
                 {
                     std::lock_guard notifier_lock(mutex);
                     ready = true;
                 }
                 cv.notify_all();
             });
-            waitStoppable(cv, lock, [&]
+            EXPECT_NO_THROW(waitStoppable(cv, lock, [&]
             {
                 ++evaluations;
+                evaluated.notify_all();
                 return ready;
-            });
+            }));
             EXPECT_TRUE(ready) << "the wait returned before the notification";
             lock.unlock();
             notifier.join();
-            EXPECT_LE(evaluations, 2) << "the wait woke on a timer";
+            /// The first and the last evaluation, the wakes above, and room for real spurious ones.
+            EXPECT_LE(evaluations, 2 + spurious_wakes + idle_slices / 2) << "the wait woke on a timer";
             inner.reset();
         });
     }

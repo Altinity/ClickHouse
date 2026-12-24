@@ -39,6 +39,7 @@ struct ReadFamilyStats
     UInt64 issued = 0;
     UInt64 takes = 0;
     UInt64 awaited = 0;
+    UInt64 unhinted = 0;
     UInt64 wait_ns = 0;
     UInt64 apply_ns = 0;
 
@@ -68,14 +69,15 @@ UInt64 steadyNowNs() noexcept;
 /// next, in its epoch, up to the greatest key planning read present there. At most the window of them are
 /// in flight, within the walk's read budget, and bodies planning kept are skipped. `walkRefChain`, through `ReadAheadKeyReader`, hints inside the
 /// current epoch, up to a generation 1 or 2 `committed_through` when it has one. A hinted key the walk
-/// never takes -- past a tombstone, past the chain's end, or after a hold -- is discarded and counted
-/// wasted.
+/// never takes -- past a tombstone, past the chain's end, or after a hold -- is discarded.
 ///
 /// Memory is the CALLER's to bound: `pending` counts hinted-but-untaken slots and `window` is how
 /// many a hinting site keeps in flight. A key hinted twice is one request. Results never taken are
-/// awaited by the destructor and counted as wasted, or discarded explicitly by `discardRead`/
-/// `discardHead`, which counts them at once. Only the owning thread touches the maps; a worker
+/// awaited by the destructor, or discarded explicitly by `discardRead`/`discardHead`. Only the owning thread touches the maps; a worker
 /// touches only its own slot.
+///
+/// A read or head worker runs under the background owner of the thread that hinted it (`OwnerScope::effectiveCheck`), so
+/// that owner's check must stay callable until the destructor returns. A `startJob` worker runs under none.
 class GcReadAhead
 {
 public:
@@ -99,7 +101,7 @@ public:
     /// Starts counting tagged reads on this object; off until called, and then an untagged read is still
     /// not counted, polls nothing and reads no clock. Per family: `issued` counts accepted hints and inline
     /// takes; `takes` every take, absent or throwing included; `awaited` inline takes and hinted takes
-    /// whose result was not ready at one poll before `get`; `wait_ns` the time from the take's entry
+    /// whose result was not ready at one poll before `get`; `unhinted` the inline takes; `wait_ns` the time from the take's entry
     /// to its result (the whole read when inline), and the wait of a discard of the family's slot; `apply_ns` the time from a take's return to the next tagged take
     /// or `closeApply`, less the timed discard waits and the job waits. Owner thread only; `clock` is the seam for a fake clock.
     void enableFamilyAccounting(UInt64 (*clock)() noexcept = &steadyNowNs);
@@ -108,8 +110,7 @@ public:
     const ReadFamilyStats & familyStats(ReadFamily family) const { return stats[static_cast<size_t>(family)]; }
 
     /// Drops a hinted key the caller will never take. The request is already in flight or done; the
-    /// wait is bounded by that one request, its result and its exception are dropped, and the slot is
-    /// counted as wasted now rather than in the destructor. The exception is dropped because no
+    /// wait is bounded by that one request, and its result and its exception are dropped. The exception is dropped because no
     /// sequential walk would have issued this request, so none could have failed on it; the fence and
     /// the budget are re-observed by the very next request anyway. A key nobody hinted is a no-op.
     void discardRead(const String & key);

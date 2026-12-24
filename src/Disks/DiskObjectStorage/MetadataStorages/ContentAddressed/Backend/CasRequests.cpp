@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasHotKeys.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 
 #include <Common/ErrorCodes.h>
@@ -34,15 +35,11 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASRequestAttempt;
     extern const Event CASRequestReissue;
-    extern const Event CASRequestConflictPause;
-    extern const Event CASRequestResolveRead;
     extern const Event CASRequestGaveUp;
     extern const Event CASRequestRefused;
-    extern const Event CASRequestFenceLostPostWrite;
     extern const Event CASRequestConnectFailureHint;
-    extern const Event CASRequestFirstAttemptFuse;
+    extern const Event CASRetryLater;
 }
 
 namespace DB::ErrorCodes
@@ -64,24 +61,9 @@ namespace DB::Cas
 namespace detail
 {
 
-void recordAttempt()
-{
-    ProfileEvents::increment(ProfileEvents::CASRequestAttempt);
-}
-
 void recordReissue()
 {
     ProfileEvents::increment(ProfileEvents::CASRequestReissue);
-}
-
-void recordConflictPause()
-{
-    ProfileEvents::increment(ProfileEvents::CASRequestConflictPause);
-}
-
-void recordFirstAttemptFuse()
-{
-    ProfileEvents::increment(ProfileEvents::CASRequestFirstAttemptFuse);
 }
 
 }
@@ -96,6 +78,7 @@ namespace
 /// CAS logs directly should see it without having to know to look at system.replication_queue.
 void logCasWriteRetryLater(const String & why)
 {
+    ProfileEvents::incrementNoTrace(ProfileEvents::CASRetryLater);
     LogSeriesLimiter log(getLogger("CasWriteRetryLater"), /*allowed_count=*/1, /*interval_s=*/30);
     LOG_WARNING(log, "CAS write could not be committed ({}); retrying later", why);
 }
@@ -114,6 +97,7 @@ void logCasWriteRetryLater(const String & why)
 
 [[noreturn]] void throwCasRequestRetryLater(const String & why)
 {
+    ProfileEvents::incrementNoTrace(ProfileEvents::CASRetryLater);
     LogSeriesLimiter log(getLogger("CasRequestRetryLater"), /*allowed_count=*/1, /*interval_s=*/30);
     LOG_WARNING(log, "CAS request did not complete ({}); retrying later", why);
     throw Exception(ErrorCodes::NETWORK_ERROR, "CAS request did not complete ({}); retrying later", why);
@@ -395,6 +379,8 @@ CasRequests::CasRequests(BackendPtr backend_, Fence fence_,
 {
 }
 
+CasRequests::~CasRequests() = default;
+
 void CasRequests::setNowFnForTest(std::function<uint64_t()> now_ms_)
 {
     now_ms = now_ms_ ? std::move(now_ms_) : std::function<uint64_t()>(bootClockMs);
@@ -602,7 +588,8 @@ std::optional<CasOperation::PauseStop> CasOperation::pauseUnderPolicy(uint64_t m
         return stop;
     if (ms == 0 && zero_is_no_pause)
         return std::nullopt;
-    record();
+    if (record)
+        record();
     /// A query cut short here is reported by the check below, after the typed bounds.
     if (after == PauseAfter::Failure)
         sleepUnlessQueryStops(ms, [this](uint64_t slice_ms) { sleep(slice_ms); });
@@ -852,11 +839,14 @@ ListPage CasOperation::list(const String & prefix, const String & cursor, size_t
 }
 
 void CasOperation::forEachListedKey(const String & prefix, const ListedKeyFn & fn, const Retry & per_page,
-                                    size_t page_limit, const std::function<void()> & on_page_fetched)
+                                    size_t page_limit, const std::function<void()> & on_page_fetched,
+                                    const std::function<void()> & before_next_page)
 {
     String cursor;
     for (;;)
     {
+        if (!cursor.empty() && before_next_page)
+            before_next_page();
         ListPage page = list(prefix, cursor, page_limit, per_page);
         if (on_page_fetched)
             on_page_fetched();
@@ -1085,14 +1075,22 @@ Removal CasOperation::remove(const String & key, const Etag & seen, const Retry 
 
 Removal CasOperation::removeCurrent(const String & key, const Retry & policy)
 {
+    return removeCurrentFound(key, policy).removal;
+}
+
+CasOperation::CurrentRemoval CasOperation::removeCurrentFound(const String & key, const Retry & policy)
+{
+    bool found_at_start = false;
     for (uint32_t attempt = 1;; ++attempt)
     {
         const std::optional<Meta> seen = headUnder(key, policy);
+        if (attempt == 1)
+            found_at_start = seen.has_value();
         if (!seen)
-            return Removal::Gone;
+            return {Removal::Gone, found_at_start};
         const Removal removed = removeUnder(key, owner.valueFor(key, seen->etag), policy);
         if (removed != Removal::Mismatch)
-            return removed;
+            return {removed, found_at_start};
 
         /// A `Mismatch` is a VALUE, so it never reaches the fault check inside the two loops above: this
         /// verb has to honour `once` itself, and its contract is that it never hands a `Mismatch` back.
@@ -1157,7 +1155,6 @@ SentinelProbeResult CasOperation::probeSentinel(const String & key, const Retry 
             giveUpReadDeadline("probeSentinel", key, sourceFor(bound), attempt - 1);
         }
 
-        detail::recordAttempt();
         SentinelProbeResult result{ProbeOutcome::Indeterminate, std::nullopt};
         std::exception_ptr cause;
         try
@@ -1363,7 +1360,7 @@ std::optional<WriteResult> CasOperation::pauseAfterConflict(uint32_t decisions, 
         return pauseBetweenDecisions(reissuePause(state, Retry::backoff(++state.reissues)), state, policy, PauseAfter::Conflict);
     }
     return pauseBetweenDecisions(reissuePause(state, Retry::conflictBackoff(++state.clean_conflicts)), state, policy,
-                                 PauseAfter::Conflict, detail::recordConflictPause, /*zero_is_no_pause=*/true);
+                                 PauseAfter::Conflict, /*record=*/nullptr, /*zero_is_no_pause=*/true);
 }
 
 WriteResult CasOperation::postCommit(Etag inc, bool resolved_by_read, WriteState & state, const Retry::Bound & bound)
@@ -1373,7 +1370,6 @@ WriteResult CasOperation::postCommit(Etag inc, bool resolved_by_read, WriteState
     switch (gate(0))
     {
         case Gate::FenceLost:
-            ProfileEvents::increment(ProfileEvents::CASRequestFenceLostPostWrite);
             return gaveUp(GaveUp::Why::FenceLost, sourceFor(bound), state);
         case Gate::NoBudget:
             /// The fence's budget IS the mount lease, so its refusal names the lease as the bound that
@@ -1439,7 +1435,6 @@ CasOperation::PauseOutcome CasOperation::reissueAtOnce(WriteState & state, const
 CasOperation::Resolved CasOperation::settlingRead(const String & key, const Retry & policy, const WriteState & state,
                                                   ResolveWith resolve_refusal_with)
 {
-    ProfileEvents::increment(ProfileEvents::CASRequestResolveRead);
     /// Owed to the write: a stopped owner must not lose the proof of what its attempt did.
     const auto owed = OwnerScope::owed();
     return observe(key, policy, state.any_ambiguous ? ResolveWith::Body : resolve_refusal_with);
@@ -1585,9 +1580,10 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
     if (expected)
         expected_value = owner.valueFor(key, *expected);
 
-    /// This inner write's own bytes are what an ambiguity of it could have landed. A previous inner
-    /// write of the same call sent DIFFERENT bytes and ended in a conflict, which proved its attempts
-    /// dead -- carrying its ambiguity forward is how a competitor's identical object gets claimed.
+    /// Reset ambiguity for this inner write. If an earlier inner write returned `Conflict` after an ambiguous
+    /// attempt, its settling read found the original precondition no longer held and found no matching bytes.
+    /// Carrying that ambiguity into a different inner write could make the engine claim a competitor's
+    /// identical bytes.
     state.any_ambiguous = false;
     /// False while an ambiguous attempt awaits its settling read: a connect hint resends before reading.
     bool latest_attempt_settled = true;
@@ -1649,7 +1645,6 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
 
         if (policy.attempt_spacing_ms)
             state.spacing = WriteState::Spacing{*policy.attempt_spacing_ms, owner.now_ms()};
-        detail::recordAttempt();
         ++state.attempts_sent;
         state.sent_any = true;
         if (observer.on_write_attempt)
@@ -1715,8 +1710,6 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
         const bool connect_hint = attempt.connect_hint && (attempt.kind == AttemptKind::Ambiguous || refreshed);
         if (connect_hint)
             ProfileEvents::increment(ProfileEvents::CASRequestConnectFailureHint);
-        if (attempt.fuse)
-            ProfileEvents::increment(ProfileEvents::CASRequestFirstAttemptFuse);
         /// A read now would meet the same broken connection, so the resend is the cheaper probe; a refused
         /// precondition it meets is settled by the read below.
         if (connect_hint && !policy.single_attempt && policy.resend_unresolved)

@@ -898,7 +898,7 @@ void DiskObjectStorage::prepareRead(
     /// blob-backed part file translates to its physical blob object + a payload window, which
     /// rides the STANDARD pipeline below (gather/caches/async prefetch — same chain as plain
     /// object-storage disks, so right-mark bounds reach the object reader and its range requests
-    /// stay drainable, B116) and is bounded by the FileView stage at the end.
+    /// stay drainable) and is bounded by the FileView stage at the end.
     std::optional<IContentAddressedExchange::BlobViewPlan> ca_blob_view;
     if (metadata_storage->isContentAddressed())
     {
@@ -1012,7 +1012,7 @@ void DiskObjectStorage::prepareRead(
     /// A content-addressed blob-backed file is a payload window inside its blob: bound the
     /// chain to it (and skip the CHCA envelope header in front).
     if (ca_blob_view)
-        pipeline.needFileView(path, ca_blob_view->payload_offset, ca_blob_view->payload_end);
+        pipeline.needFileView(path, ca_blob_view->payload_offset, ca_blob_view->payload_end, std::move(ca_blob_view->make_view));
 }
 
 std::unique_ptr<ReadBufferFromFileBase> DiskObjectStorage::readFileIfExists(

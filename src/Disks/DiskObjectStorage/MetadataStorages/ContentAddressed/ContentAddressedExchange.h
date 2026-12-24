@@ -2,6 +2,7 @@
 
 #include <base/types.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -13,6 +14,8 @@ class IDisk;
 using DiskPtr = std::shared_ptr<IDisk>;
 
 class ReadPipeline;
+class ReadBufferFromFileBase;
+class ReadBufferFromFileView;
 struct ReadSettings;
 
 /// The answer of the relink confirm as it crosses the exchange seam (spec §confirm-primitive). Declared
@@ -50,7 +53,7 @@ struct CasRelinkSourceToken
     String pool_uuid;
     String server_root_id;
     String root_namespace;
-    String ref_name;          /// the ref the sender published the part under (`detached/<name>` for B66b)
+    String ref_name;          /// the ref the sender published the part under (`detached/<name>` for a detached part)
     String part_name;         /// the MergeTree part name
     String manifest_ref_text; /// canonical `writer_epoch:build_sequence:manifest_ordinal`
 };
@@ -210,7 +213,7 @@ public:
     /// `part_path` is the RECEIVER's disk-relative path of the part directory being built, addressed the
     /// same way `getRelinkOffer` addresses the sender's: the namespace and the ref name come from
     /// routing it, so the caller never composes a ref name and a relink into `TABLE/detached/DIR`
-    /// (B66b) lands on the `detached/<dir>` ref for free, through the one router every other read and
+    /// lands on the `detached/<dir>` ref for free, through the one router every other read and
     /// write of that part uses. A path that does not route to a part DIRECTORY of a live table -- a
     /// table dir, a file inside a part, a FREEZE shadow path -- is a caller error and throws.
     ///
@@ -244,6 +247,10 @@ public:
     /// verbatim namespace files) from memory. Returns false when the path is not in-manifest.
     virtual bool prepareInManifestRead(const std::string & path, const ReadSettings & settings, ReadPipeline & pipeline) const = 0;
 
+    /// Builds the file-view buffer of a blob read; same shape as `ReadPipeline::FileViewFactory`.
+    using BlobViewFactory = std::function<std::unique_ptr<ReadBufferFromFileView>(
+        std::unique_ptr<ReadBufferFromFileBase>, const String &, size_t, size_t)>;
+
     /// Translates a blob-backed part file to the physical blob
     /// object plus the payload WINDOW inside it (the CHCA envelope header occupies
     /// [0, payload_offset)). DiskObjectStorage::prepareRead composes the STANDARD object-storage
@@ -257,6 +264,7 @@ public:
         StoredObject object;        /// physical blob key; logical path; readable extent (envelope + payload)
         size_t payload_offset = 0;  /// view left bound inside the blob
         size_t payload_end = 0;     /// view right bound (payload_offset + payload length)
+        BlobViewFactory make_view;  /// builds the view buffer; empty when the implementation does not report
     };
     /// Resolves a blob-backed path to its physical object and payload window. Returns nullopt for
     /// in-manifest, loose, directory, or otherwise unresolved paths.

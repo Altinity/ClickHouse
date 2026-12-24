@@ -86,9 +86,9 @@ struct RefRename
 /// resolves fresh and bypasses the retained view.
 enum class Freshness
 {
-    CachedForLoad,   /// repeated load-window reads; stale-tolerant resolve (allow_stale=true)
+    CachedForLoad,   /// repeated load-window reads
     ForceFresh,      /// mutable per-part reads and write-path source reads; resolve fresh
-    StrictValidate,  /// fsck/debug: bypass retained views entirely; fresh resolve + validated read
+    StrictValidate,  /// fsck/debug: fresh resolve that bypasses the retained view cache entirely, populating nothing; otherwise identical to `ForceFresh`
 };
 
 
@@ -267,10 +267,10 @@ public:
     std::shared_ptr<const PartFolderView> getView(const PartRefKey & key, Freshness freshness) const;
 
     /// Ref-only resolution (per-part reads, part-dir existence, publish stamps): no
-    /// manifest is read. `CachedForLoad` = stale-tolerant; other modes force-fresh. `audit` defaults to
-    /// `Emit` so every caller other than `getView` keeps emitting `RefResolve` unchanged; `getView`
-    /// passes `Deferred` and re-emits the event itself once it knows whether a warm view-cache hit
-    /// served the call without doing any real resolve work.
+    /// manifest is read. `freshness` does not change this call: the ledger answers from its authoritative table. `audit` defaults to
+    /// `Emit` so every caller other than `getView` reports the resolve unchanged; `getView` passes
+    /// `Deferred` and reports it itself once it knows whether a warm view-cache hit served the call
+    /// without doing any real resolve work.
     std::optional<Cas::Resolved> resolve(const PartRefKey & key, Freshness freshness,
                                          Cas::ResolveAudit audit = Cas::ResolveAudit::Emit) const;
     bool existsRef(const PartRefKey & key, Freshness freshness) const;
@@ -278,9 +278,8 @@ public:
     /// ==== committed part-ref writes ====
     /// Each primitive performs the protocol operation and owns the cache side effect:
     /// erase the affected view on success; on exception cache state is untouched — except
-    /// dropRefBestEffort, which erases even on a swallowed failure: in its destructor/rollback
-    /// context the ref's durable state is unknown, so dropping the view is the conservative
-    /// direction). Committed-ref mutations anywhere else in wiring are style-check failures.
+    /// `dropRefExact` and `dropRefIfMatches`, which erase on every exit: after a failed append the
+    /// ref's durable state is unknown. Committed-ref mutations anywhere else in wiring are style-check failures.
 
     /// Completes a staged transaction with the atomic owner move and invalidates the affected view.
     /// `policy` says how a committed ref under the same name is treated (see `PublishPolicy`). The returned
@@ -289,11 +288,9 @@ public:
     /// afterward.
     ///
     /// `commit_recorded`, when supplied, is set to `true` inside the allocation-free region that
-    /// immediately follows the durable append -- before the `CommitOutcome` is finished and before the
-    /// cache invalidation, both of which allocate and may therefore throw. It exists so a caller
-    /// holding a terminal duty (`PreparedPartWrite`) can record "committed" with nothing throwable in
-    /// between; without it an allocation failure in the post-commit work lands in the caller's
-    /// failed-promote handler with the ref already published.
+    /// immediately follows the durable append, so a caller holding a terminal duty (`PreparedPartWrite`)
+    /// never treats a published ref as a failed promote. A failed cache invalidation is logged, not thrown,
+    /// so it cannot lose the returned outcome either.
     CommitOutcome promoteBuild(Cas::PartWriteTxn & build, const PartRefKey & key, UInt128 build_id,
                       const Cas::ManifestId & manifest_id, PublishPolicy policy = {},
                       bool * commit_recorded = nullptr);
@@ -360,21 +357,21 @@ public:
     /// emits the repoint audit signals and invalidates the cached view. Returns the exact `CommitOutcome`;
     /// `created` is false on both paths, and on the no-op path `manifest_ref` names the manifest already
     /// committed, unchanged.
+    /// `protecting_precommit` must be passed whenever `entries` name blobs this call did not upload itself
+    /// (they are kept alive only by that precommit). If it is no longer live at promote time, the repoint is
+    /// refused with write-retry-later and the rewrite must restart.
     CommitOutcome repointRef(const PartRefKey & key, std::vector<Cas::ManifestEntry> entries, Cas::ProvenanceOp op,
-                             const Cas::ManifestRef & expected);
+                             const Cas::ManifestRef & expected, std::optional<Cas::ManifestRef> protecting_precommit = std::nullopt);
     /// Drops a committed ref and invalidates its retained view after the drop succeeds.
     void dropRef(const PartRefKey & key);
     /// Idempotent removal: absent ref is success; a drop racing between resolve and the shard
     /// re-read (FILE_DOESNT_EXIST) is success too — the removal unit is replay-safe.
     void dropRefIfPresent(const PartRefKey & key);
-    /// Best-effort destructor/rollback cleanup: never throws, logs failure, and relies on GC to reclaim
-    /// lingering debris. The view is invalidated even when the durable ref state becomes unknown.
-    void dropRefBestEffort(const PartRefKey & key) noexcept;
     /// Conditional rollback drop: `dropRefExact` for a best-effort context. Removes `key`'s committed ref
     /// ONLY if it still names `expected` (typically the `manifest_ref` of a `CommitOutcome` this caller
     /// itself just produced); a ref repointed by someone else since then -- or already absent -- is left
-    /// untouched, the stale rollback must never clobber a newer commit. `noexcept` like `dropRefBestEffort`:
-    /// a failure is logged and counted, not propagated. Returns whether it actually removed the ref.
+    /// untouched, the stale rollback must never clobber a newer commit. Never throws:
+    /// a failure is logged and counted, and the ref can stay live. Returns whether it actually removed the ref.
     bool dropRefIfMatches(const PartRefKey & key, const ManifestRef & expected) noexcept;
     /// Foreground exact removal: removes `key` only while it still names `expected` and reports what it
     /// found (`Removed`, `Gone`, `Mismatch`) instead of folding every outcome into a bool. Backend failures
@@ -403,9 +400,8 @@ public:
     ExplainResult explain(const PartRefKey & key) const;
 
     /// Test-only seam (nothing installs it in production): fires in `promoteBuild` immediately after
-    /// the commit has been recorded and before the throwable post-commit work (`CommitOutcome`
-    /// assembly's copies, `eraseView`). A test uses it to model an allocation failure in exactly that
-    /// window and assert that the caller's terminal duty is already discharged.
+    /// the commit has been recorded and before the outcome is returned. A test throws from it to assert that
+    /// the caller's terminal duty is already discharged, or sets a memory limit for the rest of the commit.
     void setPostCommitProbeForTest(std::function<void()> fn) { post_commit_probe_for_test = std::move(fn); }
     /// Test-only: number of entries in the decision journal (0 whenever explain is disabled).
     size_t explainJournalSizeForTest() const;
@@ -460,11 +456,6 @@ private:
             tryLogCurrentException(getLogger("CachedPartFolderAccess"), failure_message);
         }
     }
-    /// Emits the same `RefResolve` `CasEvent` `CasRefLedger::resolveRef` would have emitted for
-    /// `resolved`, a no-op when no sink is installed. Used by `getView`, which defers the emit from its
-    /// own `resolve(..., ResolveAudit::Deferred)` call so it can skip it on a warm view-cache hit that
-    /// served without any real resolve work.
-    void emitResolveEvent(const PartRefKey & key, const Cas::Resolved & resolved) const;
 
     /// Decision journal for `explain` (test/log-only). Bounded by wholesale
     /// clear — debug state, never consulted by the read/write paths.

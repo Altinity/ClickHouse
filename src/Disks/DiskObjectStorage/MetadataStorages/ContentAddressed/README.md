@@ -96,7 +96,8 @@ Primitives → Formats → Backend → Pool → Gc → Tools ≈ Parts → facad
 - **`Backend/`** — the request-contract seam: `CasBackend` (the transport
   primitives, dealing only in the store's own raw incarnation strings:
   `read`/`head`/`list`/`remove`/`write`/`stream`/`publish`),
-  `CasObjectStorageBackend`, `CasInMemoryBackend`, `CasInstrumentedBackend`,
+  `CasObjectStorageBackend`, `CasInMemoryBackend` (header here; the `.cpp` lives in
+  `src/Disks/tests` and is linked into `unit_tests_dbms` only), `CasInstrumentedBackend`,
   `CasRequests` (the retrying, `Etag`-typed layer above it — `create`/
   `replace`/`readModifyWrite`/`read`/`remove`/`probeSentinel`/`stream`/
   `publish`, admitted and budgeted by `Retry` and `CasRequestBudget`),
@@ -171,8 +172,9 @@ not to multipart-capable blob publication.
 - `clickhouse-disks` verbs (all require the disk opened read-only): `fsck`
   (independent reachability audit of refs → manifests → blobs), `cas-inspect`
   (decode one pool object by its raw key to JSON), `cas-gc-dryrun` (preview the
-  next GC round's deletes), `cas-gc-rebuild` (disaster-recovery rebuild of the
-  `gc/state` baseline), `cas-drop-member` (decommission a dead pool member).
+  next GC round's deletes), `cas-drop-member` (decommission a dead pool member).
+- `SYSTEM CAS GC REBUILD [FORCE] <disk>` queues a rebuild of the `gc/state` baseline,
+  which the GC lease holder runs as its next round.
 - `system.cas_log` — one row per CAS protocol event
   (uploads, adopts, promotes, condemns, deletes, mount-slot writes, ...);
   the primary audit trail when investigating pool state.

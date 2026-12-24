@@ -33,6 +33,7 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergWrites.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/MetadataGenerator.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/StatelessMetadataFileGetter.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
@@ -202,66 +203,11 @@ std::unordered_set<Int64> collectRequiredFieldIds(Poco::JSON::Array::Ptr schema_
     return result;
 }
 
-/// Iceberg name mapping (`schema.name-mapping.default`) of a type: lets readers that resolve columns by
-/// field id (Spark, Trino, iceberg-java) map the columns of files written without field ids by name.
-/// Mirrors `MappingUtil.create` of iceberg-java: structs map their fields, lists map `element`, maps map
-/// `key` and `value`.
-Poco::JSON::Array::Ptr buildNameMappingOfType(const Poco::Dynamic::Var & type_var)
-{
-    if (type_var.isString())
-        return nullptr;
-
-    const auto & type_obj = type_var.extract<Poco::JSON::Object::Ptr>();
-    const String kind = type_obj->getValue<String>(Iceberg::f_type);
-
-    auto make_entry = [](Int64 id, const String & name, const Poco::JSON::Array::Ptr & nested)
-    {
-        Poco::JSON::Object::Ptr entry = new Poco::JSON::Object;
-        entry->set("field-id", id);
-        Poco::JSON::Array::Ptr names = new Poco::JSON::Array;
-        names->add(name);
-        entry->set("names", names);
-        if (nested)
-            entry->set("fields", nested);
-        return entry;
-    };
-
-    Poco::JSON::Array::Ptr result = new Poco::JSON::Array;
-    if (kind == "struct")
-    {
-        for (const auto & nested_var : *type_obj->getArray(Iceberg::f_fields))
-        {
-            const auto & nested = nested_var.extract<Poco::JSON::Object::Ptr>();
-            result->add(make_entry(
-                nested->getValue<Int64>(Iceberg::f_id), nested->getValue<String>(Iceberg::f_name),
-                buildNameMappingOfType(nested->get(Iceberg::f_type))));
-        }
-    }
-    else if (kind == "list")
-    {
-        result->add(make_entry(
-            type_obj->getValue<Int64>(Iceberg::f_element_id), "element", buildNameMappingOfType(type_obj->get(Iceberg::f_element))));
-    }
-    else if (kind == "map")
-    {
-        result->add(make_entry(type_obj->getValue<Int64>(Iceberg::f_key_id), "key", buildNameMappingOfType(type_obj->get(Iceberg::f_key))));
-        result->add(make_entry(
-            type_obj->getValue<Int64>(Iceberg::f_value_id), "value", buildNameMappingOfType(type_obj->get(Iceberg::f_value))));
-    }
-    else
-    {
-        return nullptr;
-    }
-    return result;
-}
-
-constexpr auto name_mapping_property = "schema.name-mapping.default";
-
 /// Registered files are written by other tools and usually carry no Iceberg field ids. Without a name
 /// mapping, readers that resolve columns by id read them as NULLs or by position. Like `add_files` of
 /// iceberg-java, set the default name mapping from the current schema unless the table already has one.
 /// An existing mapping is kept as is: keeping it current with schema changes is the job of the schema
-/// update (as `UpdateSchema` does in iceberg-java), not of `add_files`.
+/// update (as `UpdateSchema` does in iceberg-java; see `updateNameMappingProperty`), not of `add_files`.
 /// Returns the value of the property if it was set; `metadata` is updated too.
 std::optional<String> updateDefaultNameMapping(Poco::JSON::Object::Ptr metadata, const Poco::JSON::Object::Ptr & current_schema)
 {
@@ -276,10 +222,7 @@ std::optional<String> updateDefaultNameMapping(Poco::JSON::Object::Ptr metadata,
     if (properties->has(name_mapping_property))
         return std::nullopt;
 
-    Poco::JSON::Object::Ptr schema_as_struct = new Poco::JSON::Object;
-    schema_as_struct->set(Iceberg::f_type, "struct");
-    schema_as_struct->set(Iceberg::f_fields, current_schema->getArray(Iceberg::f_fields));
-    String value = stringifyJSON(buildNameMappingOfType(Poco::Dynamic::Var(schema_as_struct)), /* indent */ 0);
+    String value = buildNameMapping(current_schema->getArray(Iceberg::f_fields));
     properties->set(name_mapping_property, value);
     return value;
 }

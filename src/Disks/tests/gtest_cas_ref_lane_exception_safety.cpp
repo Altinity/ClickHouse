@@ -14,6 +14,10 @@
 #include <thread>
 #include <vector>
 
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
+
 /// Task 1: ref-lane exception-safety. A queue leader that throws BEFORE carving its compatible batch
 /// must not leave its own enqueued item stranded in `rt->pending`. If it does, a later leader (a woken
 /// follower) carves the stranded item and runs its `build_ops` closure long after the original caller's
@@ -219,10 +223,23 @@ TEST(CASRefWriterLaneExceptionSafety, PreTenureAllocFailureReleasesBaton)
         << "a pre-tenure allocation failure left the append-lane baton held with no live leader";
 }
 
-/// A removal waits, untimed, until the lane drains. When the last queued writer withdraws at the pre-tenure point,
-/// that withdrawal is the drain, so it must wake the removal: no other writer is admitted to do it.
-TEST(CASRefWriterLaneExceptionSafety, PreTenureFailureOfTheLastQueuedWriterWakesAWaitingRemoval)
+namespace
 {
+
+/// Ends the child without unwinding: a worker may still be blocked, and its hooks borrow the caller's locals.
+void requireInChild(bool condition, const char * what)
+{
+    if (condition)
+        return;
+    std::fprintf(stderr, "%s\n", what);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
+[[noreturn]] void removalWaitsForAWithdrawingWriter()
+{
+    /// Bounds every wait and join below: a blocked step ends the child with `SIGALRM`.
+    ::alarm(60);
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolForRefLane(backend);
     const RootNamespace ns{"srv1/reflane_pretenure_removal"};
@@ -271,7 +288,16 @@ TEST(CASRefWriterLaneExceptionSafety, PreTenureFailureOfTheLastQueuedWriterWakes
             cv.notify_all();
             cv.wait(lock, [&] { return release_follower; });
         });
-        EXPECT_THROW(append(), DB::Exception) << "the follower must see its own pre-tenure failure";
+        bool failed = false;
+        try
+        {
+            append();
+        }
+        catch (const DB::Exception &)
+        {
+            failed = true;
+        }
+        requireInChild(failed, "the follower must see its own pre-tenure failure");
     });
     while (store->refQueuePendingForTest(ns) < 2)
         std::this_thread::yield();
@@ -283,8 +309,8 @@ TEST(CASRefWriterLaneExceptionSafety, PreTenureFailureOfTheLastQueuedWriterWakes
     }
     cv.notify_all();
     leader.join();
-    ASSERT_EQ(store->refQueuePendingForTest(ns), 1u) << "the follower's item must still be queued";
-    ASSERT_FALSE(store->refLeaderActiveForTest(ns));
+    requireInChild(store->refQueuePendingForTest(ns) == 1, "the follower's item must still be queued");
+    requireInChild(!store->refLeaderActiveForTest(ns), "the released leader still holds the lane");
 
     std::atomic<int> tenure_fault{1};
     store->setRefPreTenureHookForTest([&]
@@ -316,18 +342,23 @@ TEST(CASRefWriterLaneExceptionSafety, PreTenureFailureOfTheLastQueuedWriterWakes
     cv.notify_all();
     follower.join();
 
-    const bool woke = removal_done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
-    EXPECT_TRUE(woke) << "the removal still waits for a lane that is already drained";
-    if (!woke)
-    {
-        /// Nothing can wake it now; leave it parked rather than hang the binary.
-        remover.detach();
-        return;
-    }
+    requireInChild(
+        removal_done.wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+        "the removal still waits for a lane that is already drained");
     remover.join();
-    store->setRefPreTenureHookForTest(nullptr);
-    store->setRefPreCarveHookForTest(nullptr);
-    const std::exception_ptr error = removal_done.get();
-    EXPECT_FALSE(error) << "the removal must complete";
-    EXPECT_FALSE(store->namespaceStillLogicallyPresent(ns));
+    requireInChild(!removal_done.get(), "the removal must complete");
+    requireInChild(!store->namespaceStillLogicallyPresent(ns), "the removed namespace is still present");
+    /// `_Exit`: the pool and the locals the hooks borrow need no teardown.
+    std::_Exit(0);
+}
+
+}
+
+/// A removal waits, untimed, until the lane drains. When the last queued writer withdraws at the pre-tenure point,
+/// that withdrawal is the drain, so it must wake the removal: no other writer is admitted to do it.
+/// It runs in a child process, because a removal that was not woken cannot be released.
+TEST(CASRefWriterLaneExitTest, PreTenureFailureOfTheLastQueuedWriterWakesAWaitingRemoval)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(removalWaitsForAWithdrawingWriter(), ::testing::ExitedWithCode(0), "");
 }

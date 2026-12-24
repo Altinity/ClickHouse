@@ -2951,7 +2951,7 @@ void StorageMergeTree::dropPart(const String & part_name, bool detach, ContextPt
 
         /// Only the base part is detached; the pending patch is left behind, so re-attaching would
         /// silently revert the update. Reject instead (same guard as the Replicated engine).
-        if (detach && supportsLightweightUpdate())
+        if (detach && supportsPatchParts())
         {
             if (auto part = getPartIfExists(part_name, {MergeTreeDataPartState::Active}))
             {
@@ -3025,7 +3025,7 @@ void StorageMergeTree::dropPartition(const ASTPtr & partition, bool detach, Cont
 
         /// Only base parts are detached; pending patches are left behind, so re-attaching would
         /// silently revert the update. Reject instead (same guard as the Replicated engine).
-        if (detach && supportsLightweightUpdate())
+        if (detach && supportsPatchParts())
         {
             auto data_parts_lock = lockParts();
             DataPartsVector parts_to_detach;
@@ -4178,6 +4178,13 @@ void StorageMergeTree::exportPartitionToTable(const PartitionCommand & command, 
             parts,
             partition_id,
             query_context);
+
+        /// The commit may happen after the exported parts were merged and removed (for instance across a restart),
+        /// so the partition source values are taken from them now and stored with the task.
+        descriptor.iceberg_partition_source = ExportPartitionUtils::serializePartitionSourceBlock(
+            src_snapshot->hasPartitionKey()
+                ? ExportPartitionUtils::getPartitionSourceBlock(*this, parts, partition_id)
+                : Block{});
 
         descriptor.max_bytes_per_file = query_context->getSettingsRef()[Setting::iceberg_insert_max_bytes_in_data_file];
         descriptor.max_rows_per_file = query_context->getSettingsRef()[Setting::iceberg_insert_max_rows_in_data_file];

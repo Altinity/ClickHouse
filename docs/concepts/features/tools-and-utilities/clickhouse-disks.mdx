@@ -74,3 +74,31 @@ In these documentation file all mandatory positional arguments are referred as `
   Apply the `sed` `expression` to the file at `path` on the current disk, in place. Requires `sed` to be installed on the host. Only a single `sed` expression with no options is supported (e.g. `'s/foo/bar/g'`, `'/foo/d'`), not multiple expressions (`-e ... -e ...`) or options combined with an address (e.g. `-n` with `4,10p`).
 * `read-checksums <path>`
   Read a `checksums.txt` file of a `MergeTree` data part on a current disk and print it to `stdout` as a tab-separated, human-readable table with the columns `name`, `file_size`, `file_hash`, `uncompressed_size`, and `uncompressed_hash`. The last two columns are present only for compressed files.
+
+## CAS commands {#cas-commands}
+
+In Altinity Antalya builds, these commands work on a `CAS` (content-addressed) disk. Flags, output, exit codes and the configuration file: [CAS offline tools](/antalya/cas/reference/tools).
+
+* `cas-fsck`
+  Check the pool. `--fix legacy-markers` deletes legacy `.meta` markers; it needs a whole-pool scan and is refused on local object storage.
+* `cas-inspect`
+  Print one raw object of the pool as JSON; for a blob, only its header.
+* `cas-gc-dryrun`
+  Preview what the next `GC` round may delete, without a lease and without writes.
+* `cas-drop-member`
+  Remove a stopped pool member and its tables. It exits `0` also when `status=RetirementUnverified`: require `status=Ok` and read every `warnings=` line.
+* `cas-migrate-pool`
+  Convert a pool during the [upgrade from 26.6](/antalya/cas/operations/upgrade). Stop every server of the pool first. Run it alone through `--query`.
+
+`cas-migrate-pool` needs no read-only disk: it defers the pool open. The other four need the disk opened with `<readonly>true</readonly>`: they claim no mount lease. `cas-drop-member` still writes: it makes its own claim on the member.
+
+## Exit status {#exit-status}
+
+After startup, `--query` runs commands in order and continues after a command error. A command error prints `Error: <message>` to stderr. In Altinity Antalya builds:
+
+* If any `cas-*` command throws, the batch exits with `1`. A later success does not clear it.
+* Errors of other commands, and an unknown command, leave the batch status unchanged. An unknown command also prints the available commands.
+* A normal interactive exit returns `0`.
+* A `--query` batch that combines `cas-migrate-pool` with another command is rejected before any command runs.
+
+Exit `0` does not prove a clean pool: see [exit status of the CAS tools](/antalya/cas/reference/tools#exit-codes).

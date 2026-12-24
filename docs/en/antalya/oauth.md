@@ -260,7 +260,7 @@ Both clauses are optional:
 
 ## IdP as an external user directory {#idp-external-user-directory}
 
-With a `token` section in `user_directories`, a user that is not defined in ClickHouse can log in with a valid token. The user is created on first login with the name taken from `username_claim`, and its roles are updated on every login. Roles and settings profiles must exist in ClickHouse, created with SQL-driven [access control](/concepts/features/security/access-rights).
+With a `token` section in `user_directories`, a user that is not defined in ClickHouse can log in with a valid token. The user is created on first login with the name taken from `username_claim`. Roles and settings profiles must exist in ClickHouse, created with SQL-driven [access control](/concepts/features/security/access-rights).
 
 ```xml
 <clickhouse>
@@ -298,7 +298,15 @@ The user's groups (from `groups_claim`) are turned into role names by three opti
 2. `roles_filter` — Regular expression; groups that do not match it are dropped.
 3. `roles_transform` — Sed-style substitution `s/pattern/replacement/flags`; the `g` flag replaces all occurrences. For example, `s/-/_/g` turns `clickhouse-grp-dba` into `clickhouse_grp_dba`.
 
-The user is granted every resulting role that exists in ClickHouse.
+The session is granted every resulting role that exists in ClickHouse at login.
+
+### Roles and profiles of sessions {#idp-sessions}
+
+Roles and settings profiles that come from the token's groups belong to the session that logged in with that token, not to the user. Sessions of the same user whose tokens have different groups have different roles and profiles, and a new login does not change the existing sessions. HTTP requests authenticate separately, so a new token takes effect on the next request; native TCP sessions must reconnect. A named HTTP session (`session_id`) can be reused only with a token that gives the same roles and profiles.
+
+- The user itself has only `common_roles` and `default_profile`: `SHOW GRANTS FOR`, `SHOW CREATE USER` and `system.role_grants` show only them.
+- `SHOW GRANTS` without `FOR`, `currentRoles`, `enabledRoles` and `defaultProfiles` show the roles and profiles of the current session. `system.session_log` records them for every login.
+- `SET ROLE` can enable only roles of the current session or roles granted to the user.
 
 ### Settings profiles {#idp-settings-profiles}
 
@@ -321,18 +329,16 @@ CREATE SETTINGS PROFILE grafana_profile SETTINGS max_execution_time = 60, readon
 </token>
 ```
 
-Users with the `grafana-viewers` group get `grafana_profile` in addition to `default_profile`. `from` is the group exactly as it comes in the token: `roles_mapping`, `roles_filter` and `roles_transform` do not apply. Profiles are reassigned on every login, so a user who leaves a group loses its profile.
+Sessions whose token has the `grafana-viewers` group get `grafana_profile` in addition to `default_profile`. `from` is the group exactly as it comes in the token: `roles_mapping`, `roles_filter` and `roles_transform` do not apply.
 
 If a setting is defined in several places, the first source in this list wins:
 
-1. Profiles from `profiles_mapping`. When the user is in several mapped groups, the entry that comes later in `profiles_mapping` wins.
+1. Profiles from `profiles_mapping`. When the token has several mapped groups, the entry that comes later in `profiles_mapping` wins.
 2. `default_profile`.
 3. Profiles of the user's roles. A profile can be attached to a role with `CREATE ROLE ... SETTINGS PROFILE '...'`; when several roles set the same setting, which one wins is undefined.
 4. The server's [default profile](/reference/settings/server-settings/settings/default#default_profile).
 
 In distributed queries, the resulting settings that differ from their defaults are sent to the other nodes with the query, so the profiles only need to exist on the node the user connects to.
-
-Limitation: if the user has logged in directly to another node, that node keeps the profiles and roles from that login until the user's next direct login there. Its part of a distributed query uses those profiles' settings and constraints, even if the user's groups have changed.
 
 ## Forwarding the token to external services {#token-forwarding}
 

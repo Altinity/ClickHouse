@@ -4,22 +4,23 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartPathParser.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Disks/tests/cas_test_helpers.h>
-#include <Common/ProfileEvents.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadSettings.h>
+#include <Poco/ConsoleChannel.h>
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <mutex>
+#include <set>
+#include <utility>
 
-namespace ProfileEvents
-{
-extern const Event CASRefRepoint;
-}
 
 namespace DB::ContentAddressedSetting
 {
@@ -29,18 +30,19 @@ extern const ContentAddressedSettingsUInt64 manifest_decode_cache_bytes;
 
 namespace DB::ErrorCodes
 {
+extern const int ABORTED;
+extern const int NETWORK_ERROR;
 extern const int NOT_IMPLEMENTED;
 extern const int INVALID_STATE;
 extern const int CAS_OWNERSHIP_CONFLICT;
 extern const int NO_REPLICA_HAS_PART;
 extern const int LOGICAL_ERROR;
 extern const int CORRUPTED_DATA;
+extern const int FILE_DOESNT_EXIST;
 }
 
-/// [TXN-ONE-PIPELINE] CA publish-at-commit lock-scope tests.
-/// Proves that a freshly-written part's FINAL manifest ref is published only by commit(); the
-/// tmp->final rename (moveDirectory) is a pure re-key of the transaction-private overlay and
-/// publishes nothing. This inverts the former B151 publish-at-rename behavior.
+/// A new part's files become visible at commit. Renaming a committed base can move its ref
+/// immediately, before the edits staged against that base are published.
 
 namespace
 {
@@ -60,6 +62,19 @@ std::shared_ptr<DB::ContentAddressedMetadataStorage> openTxStorage()
     auto storage = makeUnstartedTxStorage();
     storage->startup();
     return storage;
+}
+
+/// The events the storage's pool emits from now on.
+std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(DB::ContentAddressedMetadataStorage & storage)
+{
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    storage.store()->setEventSink([events](DB::Cas::CasEvent e) { events->push(std::move(e)); });
+    return events;
+}
+
+size_t repointRows(const DB::Cas::tests::SharedEventLog & events)
+{
+    return events.typed(DB::Cas::CasLogEventType::RefRepoint).size();
 }
 
 void writeFileTx(DB::IMetadataTransaction & tx, const std::string & path, const std::string & bytes)
@@ -178,7 +193,7 @@ TEST(CASTransactionLockScope, RefPublishedByCommit)
     EXPECT_TRUE(storage->existsDirectory("a11/a11a11a1-1111-4111-8111-111111111111/all_4_4_0"));
 }
 
-/// A committed-ref rename (no staged source) must NOT spuriously publish — it goes via republishRef.
+/// Renaming an already committed part must not publish a new manifest.
 TEST(CASTransactionLockScope, CommittedRefMoveDoesNotSpuriouslyPublish)
 {
     auto storage = openTxStorage();
@@ -265,8 +280,7 @@ TEST(CASTransactionLockScope, ScratchCommittedWhilePartIsStagedIsDropped)
     expectAuthoritativeManifestOnly(*storage);
 }
 
-/// The scratch rule covers only a manifest with no top-level file: a part another writer publishes at
-/// the staged name still conflicts.
+/// Only temporary text-index segments may appear at the staged name before publication.
 TEST(CASTransactionLockScope, PartPublishedWhileStagedStillConflicts)
 {
     auto storage = openTxStorage();
@@ -281,8 +295,7 @@ TEST(CASTransactionLockScope, PartPublishedWhileStagedStillConflicts)
     EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/checksums.txt"));
 }
 
-/// The staged-source rename applies the same rule as the commit: a scratch at the staged name is dropped,
-/// a part another writer published there after staging began is a conflict, never a silent drop.
+/// A complete staged part can replace temporary segments, but not another writer's complete part.
 TEST(CASTransactionLockScope, RenameOfStagedPartOverACommittedPartConflicts)
 {
     auto storage = openTxStorage();
@@ -297,6 +310,38 @@ TEST(CASTransactionLockScope, RenameOfStagedPartOverACommittedPartConflicts)
         [&] { tx->moveDirectory(scratch_tmp_part, scratch_table + "all_1_1_0"); });
     EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/checksums.txt"));
     EXPECT_FALSE(storage->existsDirectory(scratch_table + "all_1_1_0"));
+}
+
+TEST(CASTransactionLockScope, RenameWithOnlyNestedWritesConflictsWithScratchPublishedAfterStaging)
+{
+    auto storage = openTxStorage();
+    const std::string dst = scratch_table + "all_1_1_0";
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, scratch_tmp_part + "/text_index_tmp/scratch2.bin", "scratch2");
+    commitNestedScratch(*storage);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+        [&] { tx->moveDirectory(scratch_tmp_part, dst); });
+    EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/text_index_tmp/scratch.bin"));
+    EXPECT_FALSE(storage->existsDirectory(dst));
+}
+
+TEST(CASTransactionLockScope, RenameWithOnlyNestedWritesPreservesScratchBase)
+{
+    auto storage = openTxStorage();
+    const std::string dst = scratch_table + "all_1_1_0";
+    commitNestedScratch(*storage);
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, scratch_tmp_part + "/text_index_tmp/scratch2.bin", "scratch2");
+
+    tx->moveDirectory(scratch_tmp_part, dst);
+    EXPECT_FALSE(storage->existsDirectory(scratch_tmp_part));
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch.bin"));
+    EXPECT_FALSE(storage->existsFile(dst + "/text_index_tmp/scratch2.bin"));
+
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch.bin"));
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch2.bin"));
 }
 
 /// A second scratch commit onto a scratch ref stages no top-level file, so it merges as an ordinary
@@ -522,7 +567,7 @@ TEST(CASTransactionRepoint, StandaloneWriteOnCommittedPartRepoints)
     ASSERT_TRUE(storage->existsFile("b02/b02b02b0-0202-4202-8202-020202020202/all_1_1_0/checksums.txt"));
     ASSERT_TRUE(storage->existsFile("b02/b02b02b0-0202-4202-8202-020202020202/all_1_1_0/data.bin"));
 
-    const uint64_t repoints_before = ProfileEvents::global_counters[ProfileEvents::CASRefRepoint];
+    const auto events = captureEvents(*storage);
 
     /// 2. New transaction: standalone write of checksums.txt onto the ALREADY-COMMITTED part.
     {
@@ -536,10 +581,10 @@ TEST(CASTransactionRepoint, StandaloneWriteOnCommittedPartRepoints)
     EXPECT_EQ(storage->getFileSize("b02/b02b02b0-0202-4202-8202-020202020202/all_1_1_0/checksums.txt"), 20u);
     EXPECT_EQ(storage->getFileSize("b02/b02b02b0-0202-4202-8202-020202020202/all_1_1_0/data.bin"), 14u)
         << "carry-forward: the untouched file must survive a standalone write on the same part";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRepoint], repoints_before + 1);
+    EXPECT_EQ(repointRows(*events), 1u);
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// Task 9 coverage gap (closed here, folded in from the T8 review): ONE uncommitted transaction that
@@ -565,7 +610,7 @@ TEST(CASTransactionRepoint, CombinedWriteAndUnlinkSameTxnRepointsOnce)
     }
     ASSERT_TRUE(storage->existsFile("b03/b03b03b0-0303-4303-8303-030303030303/all_1_1_0/txn_version.txt"));
 
-    const uint64_t repoints_before = ProfileEvents::global_counters[ProfileEvents::CASRefRepoint];
+    const auto events = captureEvents(*storage);
 
     /// 2. ONE transaction: write checksums.txt (new bytes) AND unlink txn_version.txt (a DIFFERENT
     /// file of the same part) -- must resolve to exactly one repoint carrying both changes plus the
@@ -583,11 +628,11 @@ TEST(CASTransactionRepoint, CombinedWriteAndUnlinkSameTxnRepointsOnce)
     EXPECT_FALSE(storage->existsFile("b03/b03b03b0-0303-4303-8303-030303030303/all_1_1_0/txn_version.txt"));
     EXPECT_EQ(storage->getFileSize("b03/b03b03b0-0303-4303-8303-030303030303/all_1_1_0/data.bin"), 14u)
         << "carry-forward: the untouched file must survive a combined write+unlink on the same part";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRepoint], repoints_before + 1)
+    EXPECT_EQ(repointRows(*events), 1u)
         << "one uncommitted transaction combining a write and an unlink must resolve to exactly one repoint";
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// all-tree-part-files Task 6: the mutable-
@@ -643,7 +688,7 @@ TEST(CASTransactionAllTree, CommittedTxnVersionStoreRepoints)
     }
     ASSERT_FALSE(storage->existsFile("b05/b05b05b0-0505-4505-8505-050505050505/all_1_1_0/txn_version.txt"));
 
-    const uint64_t repoints_before = ProfileEvents::global_counters[ProfileEvents::CASRefRepoint];
+    const auto events = captureEvents(*storage);
 
     /// 2. A single-op transaction writes ONLY txn_version.txt onto the already-committed part (mirrors
     /// the MVCC one-shot autocommit shape: no other file touched in this transaction).
@@ -654,21 +699,19 @@ TEST(CASTransactionAllTree, CommittedTxnVersionStoreRepoints)
     }
 
     /// 3. Exactly one repoint; the new file is served; the original files are intact (carry-forward).
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRepoint], repoints_before + 1);
+    EXPECT_EQ(repointRows(*events), 1u);
     EXPECT_TRUE(storage->existsFile("b05/b05b05b0-0505-4505-8505-050505050505/all_1_1_0/txn_version.txt"));
     EXPECT_EQ(storage->getFileSize("b05/b05b05b0-0505-4505-8505-050505050505/all_1_1_0/txn_version.txt"), 56u);
     EXPECT_EQ(storage->getFileSize("b05/b05b05b0-0505-4505-8505-050505050505/all_1_1_0/checksums.txt"), 8u);
     EXPECT_EQ(storage->getFileSize("b05/b05b05b0-0505-4505-8505-050505050505/all_1_1_0/data.bin"), 14u);
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// all-tree-part-files Task 8 (B123 evolution):
-/// a lone surgical unlink of ONE committed content file (not followed by a whole-part removal in the
-/// same transaction — the ATTACH `removeVersionMetadata` shape) must actually delete the file via a
-/// repoint-remove, closing the pre-Task-8 fail-open (unlinkFile of a committed content file used to be
-/// an unconditional no-op).
+/// Surgical unlink: a lone unlink of ONE committed content file (not followed by a whole-part removal in the
+/// same transaction — the ATTACH `removeVersionMetadata` shape) must delete the file via a repoint-remove.
+/// Treating it as a no-op would be fail-open.
 TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
 {
     auto storage = openTxStorage();
@@ -685,7 +728,7 @@ TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
     }
     ASSERT_TRUE(storage->existsFile("b06/b06b06b0-0606-4606-8606-060606060606/all_1_1_0/txn_version.txt"));
 
-    const uint64_t repoints_before = ProfileEvents::global_counters[ProfileEvents::CASRefRepoint];
+    const auto events = captureEvents(*storage);
 
     /// 2. A single-op transaction unlinks ONLY txn_version.txt on the already-committed part (mirrors
     /// ATTACH's removeVersionMetadata: no dir-drop in the same transaction).
@@ -700,16 +743,14 @@ TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
     EXPECT_FALSE(storage->existsFile("b06/b06b06b0-0606-4606-8606-060606060606/all_1_1_0/txn_version.txt"));
     EXPECT_EQ(storage->getFileSize("b06/b06b06b0-0606-4606-8606-060606060606/all_1_1_0/checksums.txt"), 8u);
     EXPECT_EQ(storage->getFileSize("b06/b06b06b0-0606-4606-8606-060606060606/all_1_1_0/data.bin"), 14u);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRepoint], repoints_before + 1);
+    EXPECT_EQ(repointRows(*events), 1u);
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// all-tree-part-files Task 8 (B123 evolution, spec §6): the DOMINANT CA removal path — the MergeTree
-/// fast-removal shape that unlinks every part file one by one and THEN calls removeDirectory — must
-/// stay exactly one ref-drop and pay ZERO repoints. The per-file removal marks staged by the unlink
-/// storm are superseded by the ref-drop, not individually repointed.
+/// The batched unlink contract: a transaction that unlinks every file of a part and then calls `removeDirectory`
+/// drops the ref once and makes no repoint. The drop supersedes the removal marks of the files.
 TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 {
     auto storage = openTxStorage();
@@ -726,10 +767,9 @@ TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
     }
     ASSERT_TRUE(storage->existsDirectory("b07/b07b07b0-0707-4707-8707-070707070707/all_1_1_0"));
 
-    const uint64_t repoints_before = ProfileEvents::global_counters[ProfileEvents::CASRefRepoint];
+    const auto events = captureEvents(*storage);
 
-    /// 2. The MergeTree fast-removal shape (IMergeTreeDataPart::remove, B123): unlink every file
-    /// one-by-one, THEN removeDirectory the part — all in one transaction.
+    /// 2. Unlink every file, then remove the directory, all in one transaction.
     {
         auto tx = storage->createTransaction();
         tx->unlinkFile("b07/b07b07b0-0707-4707-8707-070707070707/all_1_1_0/checksums.txt", /*if_exists=*/false, /*should_remove_objects=*/true);
@@ -741,11 +781,11 @@ TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 
     /// 3. The whole part is gone via the single ref-drop; the storm of marks never repointed anything.
     EXPECT_FALSE(storage->existsDirectory("b07/b07b07b0-0707-4707-8707-070707070707/all_1_1_0"));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRepoint], repoints_before)
+    EXPECT_EQ(repointRows(*events), 0u)
         << "unlink-storm-then-dir-drop must supersede the marks, not repoint per file";
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// Memoizing the per-file `ForceFresh` read per (transaction, ref) saves a ref resolve and a view
@@ -766,12 +806,12 @@ TEST(CASTransactionRemove, UnlinkStormMemoizesOneForceFreshResolve)
     }
     ASSERT_TRUE(storage->existsDirectory("b09/b09b09b0-0909-4909-8909-090909090909/all_1_1_0"));
 
-    /// A warm view-cache hit deliberately emits no `RefResolve`, so this counts exactly the calls that
+    /// A warm view-cache hit deliberately reports no resolve, so this counts exactly the calls that
     /// did real resolve work on the part.
     size_t resolves = 0;
-    storage->store()->setEventSink([&](DB::Cas::CasEvent e)
+    storage->store()->setRefResolveHookForTest([&](const DB::Cas::RootNamespace &, const String & ref)
     {
-        if (e.type == DB::Cas::CasEventType::RefResolve && e.ref_name == "all_1_1_0")
+        if (ref == "all_1_1_0")
             ++resolves;
     });
 
@@ -1034,7 +1074,154 @@ TEST(CASTransactionSourceLiveness, HardLinkWhoseSourceBodyWasReclaimedIsNotPromo
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { copy_tx->commit(DB::NoCommitOptions{}); });
     EXPECT_FALSE(storage->existsDirectory(table + "tmp_clone_all_74_74_0"));
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
+}
+
+TEST(CASTransactionRepoint, RemountAfterSpillUploadDoesNotPublishAReclaimedBlob)
+{
+    auto storage = openTxStorage();
+    const auto store = storage->store();
+    const auto backend = store->poolBackendPtr();
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const auto & layout = store->layout();
+    const std::string part = "all_1_1_0";
+    const std::string dir = kLivenessTable + "/" + part + "/";
+    const std::string source = dir + "0.idx";
+    const std::string spill = dir + "spill.idx";
+    const std::string bytes(DB::Cas::kMaxManifestInlineEntryBytes, 'x');
+    const auto hash = DB::Cas::tests::u128Of(bytes);
+
+    auto tx = storage->createTransaction();
+    for (size_t total = 0, i = 0; total < DB::Cas::kMaxManifestInlineBytesTotal; total += bytes.size(), ++i)
+        writeFileTx(*tx, dir + std::to_string(i) + ".idx", bytes);
+    tx->commit(DB::NoCommitOptions{});
+    const auto base = store->resolveRef(ns, part);
+    ASSERT_TRUE(base);
+    ASSERT_TRUE(storage->tryGetInManifestBytes(source) == bytes);
+    ASSERT_TRUE(DB::Cas::tests::blobAbsent(*backend, layout, hash));
+
+    /// The unchanged files fill the inline budget. The hardlink carries inline bytes from
+    /// the committed manifest, so its new path needs a blob uploaded by the scratch build.
+    tx = storage->createTransaction();
+    tx->createHardLink(source, spill);
+    const auto epoch = store->liveWriterEpoch();
+    bool interposed = false;
+    bool reclaimed = false;
+    /// The first resolve that sees the new blob is repointRef's base check. The upload has
+    /// joined, but the replacement build has not yet precommitted the merged manifest.
+    store->setReadBeforeStateLockHookForTest([&]
+    {
+        if (interposed || DB::Cas::tests::blobAbsent(*backend, layout, hash))
+            return;
+        interposed = true;
+        const auto precommits = store->livePrecommitsForTest(ns);
+        ASSERT_EQ(precommits.size(), 1u);
+        ASSERT_EQ(precommits.begin()->first, part);
+        ASSERT_EQ(precommits.begin()->second.writer_epoch, epoch);
+
+        DB::Cas::tests::fenceOutMountForTest(*backend, layout.mountKey(storage->serverRootId()));
+        ASSERT_TRUE(store->tryRemountOnce());
+        ASSERT_GT(store->liveWriterEpoch(), epoch);
+        /// Recover the ref table on the new mount and sweep the scratch precommit.
+        const auto recovered = store->resolveRef(ns, part);
+        ASSERT_TRUE(recovered);
+        ASSERT_EQ(recovered->manifest_id, base->manifest_id);
+        ASSERT_TRUE(store->livePrecommitsForTest(ns).empty());
+
+        DB::Cas::Gc gc(store, DB::UInt128{193});
+        reclaimed = DB::Cas::tests::runRoundsUntilAbsent(store, gc, *backend, layout, hash, /*max_rounds=*/60);
+    });
+    SCOPE_EXIT({ store->setReadBeforeStateLockHookForTest(nullptr); });
+
+    bool committed = false;
+    try
+    {
+        tx->commit(DB::NoCommitOptions{});
+        committed = true;
+    }
+    catch (const DB::Exception & e)
+    {
+        SCOPED_TRACE(e.message());
+        const auto after = store->resolveRef(ns, part);
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->manifest_id, base->manifest_id) << "a failed rewrite changed the committed ref";
+    }
+    ASSERT_TRUE(interposed);
+    ASSERT_TRUE(reclaimed) << "GC must delete the uploaded blob before the writer resumes";
+
+    const auto view = storage->partAccess()->getView({ns, part}, DB::Cas::Freshness::ForceFresh);
+    ASSERT_NE(view, nullptr);
+    EXPECT_TRUE(storage->tryGetInManifestBytes(source) == bytes);
+    const auto * entry = view->findFile("spill.idx");
+    EXPECT_EQ(entry != nullptr, committed);
+    if (entry)
+    {
+        ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob);
+        std::string actual;
+        auto reader = storage->readBlobPayload(store->locate(*entry), spill, DB::ReadSettings{});
+        DB::readStringUntilEOF(actual, *reader);
+        EXPECT_TRUE(actual == bytes);
+    }
+}
+
+TEST(CASTransactionRepoint, RemountAfterRepointPublishDoesNotFailTheCommit)
+{
+    auto storage = openTxStorage();
+    const auto store = storage->store();
+    const auto backend = store->poolBackendPtr();
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const auto & layout = store->layout();
+    const std::string part = "all_2_2_0";
+    const std::string dir = kLivenessTable + "/" + part + "/";
+    const std::string source = dir + "0.idx";
+    const std::string spill = dir + "spill.idx";
+    const std::string bytes(DB::Cas::kMaxManifestInlineEntryBytes, 'y');
+
+    auto tx = storage->createTransaction();
+    for (size_t total = 0, i = 0; total < DB::Cas::kMaxManifestInlineBytesTotal; total += bytes.size(), ++i)
+        writeFileTx(*tx, dir + std::to_string(i) + ".idx", bytes);
+    tx->commit(DB::NoCommitOptions{});
+    const auto base = store->resolveRef(ns, part);
+    ASSERT_TRUE(base);
+
+    tx = storage->createTransaction();
+    tx->createHardLink(source, spill);
+    const auto epoch = store->liveWriterEpoch();
+    bool remounted = false;
+    storage->setAfterPromoteHookForTest({ns, part}, [&]
+    {
+        DB::Cas::tests::fenceOutMountForTest(*backend, layout.mountKey(storage->serverRootId()));
+        remounted = store->tryRemountOnce();
+    });
+
+    {
+        DB::Cas::tests::ScopedLogCapture log("ContentAddressedTransaction", "error");
+        ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+        EXPECT_EQ(log.count("abandoning the scratch build of"), 1u) << log.captured();
+    }
+    ASSERT_TRUE(remounted);
+    ASSERT_GT(store->liveWriterEpoch(), epoch);
+
+    const auto published = store->resolveRef(ns, part);
+    ASSERT_TRUE(published);
+    EXPECT_FALSE(published->manifest_id.ref == base->manifest_id.ref);
+    const auto view = storage->partAccess()->getView({ns, part}, DB::Cas::Freshness::ForceFresh);
+    ASSERT_NE(view, nullptr);
+    const auto * entry = view->findFile("spill.idx");
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob);
+    std::string actual;
+    auto reader = storage->readBlobPayload(store->locate(*entry), spill, DB::ReadSettings{});
+    DB::readStringUntilEOF(actual, *reader);
+    EXPECT_TRUE(actual == bytes);
+    const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
+
+    /// The next ref mutation settles the duty left by the failed scratch `abandon`.
+    store->dropRef(ns, part);
+    EXPECT_FALSE(store->writerCleanupDutiesPendingForTest());
+    EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+    EXPECT_EQ(store->minActive(), store->peekNextBuildSeq());
 }
 
 /// A mutation-style copy of many entries from one source confirms that source once, after the destination's
@@ -1143,7 +1330,7 @@ TEST(CASTransactionSourceLiveness, ASelfHardLinkSurvivesTheRenameOfItsCommittedP
     EXPECT_TRUE(storage->existsFile(table + "all_90_90_1/data.bin"));
     EXPECT_TRUE(storage->existsFile(table + "all_90_90_1/copy.bin"));
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// Other parts borrowing a committed part keep a valid source through the transaction's own rename of it, within
@@ -1171,7 +1358,7 @@ TEST(CASTransactionSourceLiveness, EveryBorrowerOfARenamedSourceConfirmsTheRenam
         EXPECT_TRUE(storage->existsFile(table + "tmp_clone_all_93_93_0/data.bin"));
         EXPECT_TRUE(storage->existsFile(renamed + "/data.bin"));
         const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
     }
 }
 
@@ -1400,7 +1587,7 @@ TEST(CASTransactionSourceLiveness, EntriesTheDestinationUploadsCarryNoSource)
     EXPECT_TRUE(storage->existsFile(table + "tmp_clone_all_81_81_0/data.bin"));
     EXPECT_TRUE(storage->existsFile(table + "tmp_clone_all_81_81_0/other.bin"));
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// ---- A file staged in one part, hardlinked inside it, and moved to another part ----
@@ -1525,7 +1712,7 @@ TEST(CASTransactionStagedCopies, ACommittedPartUploadsWhatItKeepsWhenTheOtherPar
         EXPECT_FALSE(storage->existsDirectory(table + "tmp_q1_all_101_101_0"));
         ASSERT_NO_FATAL_FAILURE(expectKeptFilesHaveBodies(*storage, ns, "all_100_100_0", shape.kept));
         const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
     }
 }
 
@@ -1548,7 +1735,7 @@ TEST(CASTransactionStagedCopies, ANewPartPublishesWhatItKeeps)
 
         ASSERT_NO_FATAL_FAILURE(expectKeptFilesHaveBodies(*storage, ns, "tmp_p_all_104_104_0", shape.kept));
         const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
     }
 }
 
@@ -1582,7 +1769,29 @@ public:
         bool use_external_buffer, bool restrict_seek) const override
     {
         record(Verb::Read, object.remote_path);
+        {
+            std::lock_guard lock(mutex);
+            if (!fail_read_of.empty() && object.remote_path.find(fail_read_of) != std::string::npos)
+            {
+                fail_read_of.clear();
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "test: a read failed with a transient error");
+            }
+        }
         return DB::LocalObjectStorage::readObject(object, read_settings, read_hint, use_external_buffer, restrict_seek);
+    }
+
+    /// The next read of a path containing `needle` fails as a transient store error would.
+    void failTheNextReadOf(const std::string & needle)
+    {
+        std::lock_guard lock(mutex);
+        fail_read_of = needle;
+    }
+
+    /// Whether the read armed by `failTheNextReadOf` has failed.
+    bool armedReadFailed() const
+    {
+        std::lock_guard lock(mutex);
+        return fail_read_of.empty();
     }
 
     DB::ObjectMetadata getObjectMetadata(const std::string & path, bool with_tags) const override
@@ -1601,6 +1810,19 @@ public:
     {
         record(Verb::Remove, object.remote_path);
         DB::LocalObjectStorage::removeObjectIfExists(object);
+        std::lock_guard lock(mutex);
+        if (!lose_remove_answer_of.empty() && object.remote_path.find(lose_remove_answer_of) != std::string::npos)
+        {
+            lose_remove_answer_of.clear();
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "test: the answer of a delete that landed was lost");
+        }
+    }
+
+    /// The next removal of a path containing `needle` is applied and then fails as a lost answer would.
+    void loseTheAnswerOfTheNextRemove(const std::string & needle)
+    {
+        std::lock_guard lock(mutex);
+        lose_remove_answer_of = needle;
     }
 
     void removeObjectsIfExist(const DB::StoredObjects & objects) override
@@ -1679,6 +1901,8 @@ private:
 
     mutable std::mutex mutex;
     mutable std::vector<std::pair<Verb, std::string>> journal;
+    std::string lose_remove_answer_of;
+    mutable std::string fail_read_of;
 };
 
 /// A started storage with GC off over a journaled local object storage in a fresh directory, removed at destruction.
@@ -1778,6 +2002,406 @@ bool sameContent(DB::Cas::ManifestEntry a, const DB::Cas::ManifestEntry & b)
     return a == b;
 }
 
+void expectCommittedBlob(DB::ContentAddressedMetadataStorage & storage, const std::string & part,
+                         const std::string & file, const std::string & expected)
+{
+    const auto path = kLivenessTable + "/" + part + "/" + file;
+    const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), part, file);
+    ASSERT_TRUE(entry) << path;
+    ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob) << path;
+    auto buf = storage.readBlobPayload(storage.store()->locate(*entry), path, {});
+    std::string bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, expected) << path;
+}
+
+const std::string kCollisionSource = kLivenessTable + "/tmp_merge_all_1_2_1";
+const std::string kCollisionDestination = kLivenessTable + "/all_1_2_1";
+
+#ifdef DEBUG_OR_SANITIZER_BUILD
+void prepareTransferDeathTest()
+{
+    /// A re-executed child has no inherited log channel and skips the upload pool listener.
+    Poco::AutoPtr<Poco::ConsoleChannel> channel(new Poco::ConsoleChannel(std::cerr));
+    auto & logger = Poco::Logger::root();
+    logger.setChannel(channel);
+    logger.setLevel(Poco::Message::PRIO_FATAL);
+    DB::Cas::tests::ensureBlobUploadPoolForTest();
+}
+#endif
+
+DB::MetadataTransactionPtr stageMixedCollisions(DB::ContentAddressedMetadataStorage & storage, const std::string & checksums)
+{
+    const std::string donor = kLivenessTable + "/all_1_1_0/";
+    commitPartTx(storage, kLivenessTable + "/", "all_1_1_0", {{"columns.txt", "columns"}, {"checksums.txt", "abcd"}});
+    for (const auto * file : {"columns.txt", "checksums.txt"})
+    {
+        const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), "all_1_1_0", file);
+        EXPECT_TRUE(entry && entry->placement == DB::Cas::EntryPlacement::Inline) << file;
+    }
+
+    auto tx = storage.createTransaction();
+    /// Stage a non-conflicting file first to detect a partial move if a later comparison fails.
+    writeFileTx(*tx, kCollisionSource + "/data.bin", "data");
+
+    /// A hardlink keeps the committed Inline entry. A fresh write is still a Blob until commit.
+    /// Exercise both directions in the same rename.
+    tx->createHardLink(donor + "columns.txt", kCollisionSource + "/columns.txt");
+    writeFileTx(*tx, kCollisionDestination + "/columns.txt", "columns");
+    writeFileTx(*tx, kCollisionSource + "/checksums.txt", checksums);
+    tx->createHardLink(donor + "checksums.txt", kCollisionDestination + "/checksums.txt");
+    return tx;
+}
+
+void expectInFlightBytes(const DB::IMetadataTransaction & tx, const std::string & path, const std::string & expected)
+{
+    auto buf = tx.tryReadFileInFlight(path, {}, std::nullopt);
+    ASSERT_NE(buf, nullptr) << path;
+    std::string bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, expected) << path;
+}
+
+}
+
+TEST(CASTransactionLockScope, RootWritePreservesNonScratchBase)
+{
+    enum class RootWrite
+    {
+        AtDestination,
+        AfterRename,
+        AtSource,
+        InPlace,
+    };
+    using Files = std::vector<std::pair<std::string, std::string>>;
+    const auto check = [](const char * scenario, RootWrite order, const Files & base)
+    {
+        SCOPED_TRACE(scenario);
+        auto storage = openTxStorage();
+        const auto ns = storage->liveNamespace(kLivenessUuid);
+        const std::string src = "tmp_merge_all_1_2_1";
+        const std::string dst = order == RootWrite::InPlace ? src : "all_1_2_1";
+        const auto from = kLivenessTable + "/" + src;
+        const auto to = kLivenessTable + "/" + dst;
+        if (base.empty())
+            storage->partAccess()->publishEntries({ns, src}, {}, DB::Cas::ProvenanceOp::Other);
+        else
+            commitPartTx(*storage, kLivenessTable + "/", src, base);
+        const auto before = storage->partAccess()->getView({ns, src}, DB::Cas::Freshness::ForceFresh);
+        ASSERT_TRUE(before);
+        ASSERT_EQ(before->manifest()->entries.size(), base.size());
+
+        auto tx = storage->createTransaction();
+        writeFileTx(*tx, from + "/p.proj/extra.bin", "extra");
+        if (order != RootWrite::AfterRename)
+            writeFileTx(*tx, (order == RootWrite::AtDestination ? to : from) + "/data.bin", "root");
+        if (order != RootWrite::InPlace)
+        {
+            tx->moveDirectory(from, to);
+            EXPECT_FALSE(storage->existsDirectory(from));
+            const auto renamed = storage->partAccess()->getView({ns, dst}, DB::Cas::Freshness::ForceFresh);
+            ASSERT_TRUE(renamed);
+            EXPECT_EQ(renamed->manifestId(), before->manifestId());
+        }
+        if (order == RootWrite::AfterRename)
+            writeFileTx(*tx, to + "/data.bin", "root");
+
+        /// Even for an empty base, replacing the ref instead of repointing it is observable.
+        const auto events = captureEvents(*storage);
+        tx->commit(DB::NoCommitOptions{});
+        EXPECT_EQ(repointRows(*events), 1u);
+        for (const auto & [path, bytes] : base)
+            expectCommittedBlob(*storage, dst, path, bytes);
+        expectCommittedBlob(*storage, dst, "p.proj/extra.bin", "extra");
+        expectCommittedBlob(*storage, dst, "data.bin", "root");
+    };
+
+    const Files projection{{"p.proj/data.bin", "original"}};
+    check("root already staged at destination", RootWrite::AtDestination, projection);
+    check("root added after rename", RootWrite::AfterRename, projection);
+    check("root staged at source", RootWrite::AtSource, projection);
+    check("direct commit", RootWrite::InPlace, projection);
+    check("mixed", RootWrite::AtSource, {{"text_index_tmp/segment.bin", "scratch"}, {"p.proj/data.bin", "original"}});
+    check("similar prefix", RootWrite::AtSource, {{"text_index_tmp_old/data.bin", "original"}});
+    check("nested prefix", RootWrite::AtSource, {{"p.proj/text_index_tmp/data.bin", "original"}});
+    check("empty", RootWrite::AtSource, {});
+}
+
+TEST(CASTransactionLockScope, RenameBeforeCommitDropsOnlyScratchSegments)
+{
+    for (bool scratch_first : {true, false})
+    {
+        SCOPED_TRACE(scratch_first ? "scratch committed before staging" : "scratch committed after staging");
+        auto storage = openTxStorage();
+        auto tx = storage->createTransaction();
+        if (scratch_first)
+            commitNestedScratch(*storage);
+        writeFileTx(*tx, scratch_tmp_part + "/data.bin", "final");
+        if (!scratch_first)
+            commitNestedScratch(*storage);
+
+        const auto dst = scratch_table + "all_1_1_0";
+        tx->moveDirectory(scratch_tmp_part, dst);
+        EXPECT_FALSE(storage->existsDirectory(scratch_tmp_part));
+        EXPECT_FALSE(storage->existsDirectory(dst));
+        tx->commit(DB::NoCommitOptions{});
+        expectAuthoritativeManifestOnly(*storage);
+    }
+}
+
+TEST(CASTransactionLockScope, CommitRejectsRepointedScratchBase)
+{
+    auto storage = openTxStorage();
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const std::string src = "tmp_merge_all_1_2_1";
+    const auto from = kLivenessTable + "/" + src;
+    const auto read_source = [&] { return storage->partAccess()->getView({ns, src}, DB::Cas::Freshness::ForceFresh); };
+    commitPartTx(*storage, kLivenessTable + "/", src, {{"text_index_tmp/a.bin", "first"}});
+    const auto before = read_source();
+    ASSERT_TRUE(before);
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, from + "/data.bin", "final");
+    auto other = storage->createTransaction();
+    writeFileTx(*other, from + "/text_index_tmp/b.bin", "second");
+    other->commit(DB::NoCommitOptions{});
+    const auto changed = read_source();
+    ASSERT_TRUE(changed);
+    ASSERT_NE(changed->manifestId(), before->manifestId());
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { tx->commit(DB::NoCommitOptions{}); });
+    const auto after = read_source();
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->manifestId(), changed->manifestId());
+    expectCommittedBlob(*storage, src, "text_index_tmp/a.bin", "first");
+    expectCommittedBlob(*storage, src, "text_index_tmp/b.bin", "second");
+}
+
+TEST(CASTransactionLockScope, RenameCannotRebaseDestinationEditsOntoSource)
+{
+    enum class Scenario
+    {
+        UnlinkThenDrop,
+        WriteThenDrop,
+        WriteThenRepoint,
+        EqualContents,
+    };
+    for (const auto scenario : {Scenario::UnlinkThenDrop, Scenario::WriteThenDrop, Scenario::WriteThenRepoint, Scenario::EqualContents})
+    {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        auto storage = openTxStorage();
+        const auto ns = storage->liveNamespace(kLivenessUuid);
+        const auto table = kLivenessTable + "/";
+        const std::string src = "tmp_merge_all_1_2_1";
+        const std::string dst = "all_1_2_1";
+        const auto view = [&](const std::string & part)
+        {
+            return storage->partAccess()->getView({ns, part}, DB::Cas::Freshness::ForceFresh);
+        };
+        commitPartTx(*storage, table, src, {{"p.proj/k.bin", "A"}});
+        commitPartTx(*storage, table, dst, {{"p.proj/k.bin", scenario == Scenario::EqualContents ? "A" : "B"}});
+
+        auto tx = storage->createTransaction();
+        if (scenario == Scenario::UnlinkThenDrop)
+            tx->unlinkFile(table + dst + "/p.proj/k.bin", /*if_exists=*/false, /*should_remove_objects=*/false);
+        else
+            writeFileTx(*tx, table + dst + "/own.bin", "own");
+        writeFileTx(*tx, table + src + "/data.bin", "new");
+
+        if (scenario == Scenario::WriteThenRepoint)
+        {
+            auto other = storage->createTransaction();
+            writeFileTx(*other, table + dst + "/p.proj/k.bin", "C");
+            other->commit(DB::NoCommitOptions{});
+        }
+        else if (scenario != Scenario::EqualContents)
+            dropPartTx(*storage, table + dst);
+
+        /// Even a vacant destination must not let an unlink of B remove A under the same relative path.
+        const auto source = view(src);
+        const auto destination = view(dst);
+        ASSERT_TRUE(source);
+        ASSERT_EQ(bool(destination), scenario == Scenario::WriteThenRepoint || scenario == Scenario::EqualContents);
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, "destination has staged edits against its own base",
+            [&] { tx->moveDirectory(table + src, table + dst); });
+        ASSERT_FALSE(::testing::Test::HasFailure());
+#ifndef DEBUG_OR_SANITIZER_BUILD
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "cannot commit after moveDirectory failed",
+            [&] { tx->commit(DB::NoCommitOptions{}); });
+#endif
+        const auto current_src = view(src);
+        ASSERT_TRUE(current_src);
+        EXPECT_EQ(current_src->manifestId(), source->manifestId());
+        expectCommittedBlob(*storage, src, "p.proj/k.bin", "A");
+        const auto current_dst = view(dst);
+        ASSERT_EQ(bool(current_dst), bool(destination));
+        if (destination)
+        {
+            EXPECT_EQ(current_dst->manifestId(), destination->manifestId());
+            expectCommittedBlob(*storage, dst, "p.proj/k.bin", scenario == Scenario::EqualContents ? "A" : "C");
+        }
+    }
+}
+
+TEST(CASTransactionLockScope, RenameAcceptsDestinationWithoutEdits)
+{
+    for (const bool vacated : {false, true})
+    {
+        SCOPED_TRACE(vacated ? "empty destination staging" : "equal committed destination");
+        auto storage = openTxStorage();
+        const auto ns = storage->liveNamespace(kLivenessUuid);
+        const auto table = kLivenessTable + "/";
+        const std::string src = "tmp_merge_all_1_2_1";
+        const std::string dst = "all_1_2_1";
+        commitPartTx(*storage, table, src, {{"keep.bin", "same"}});
+        commitPartTx(*storage, table, dst, {{"keep.bin", "same"}});
+        auto tx = storage->createTransaction();
+        if (vacated)
+        {
+            tx->unlinkFile(table + dst + "/missing.bin", /*if_exists=*/true, /*should_remove_objects=*/false);
+            dropPartTx(*storage, table + dst);
+        }
+        const auto expected = storage->partAccess()->getView({ns, vacated ? src : dst}, DB::Cas::Freshness::ForceFresh);
+        ASSERT_TRUE(expected);
+        writeFileTx(*tx, table + src + "/data.bin", "new");
+        tx->moveDirectory(table + src, table + dst);
+        const auto renamed = storage->partAccess()->getView({ns, dst}, DB::Cas::Freshness::ForceFresh);
+        ASSERT_TRUE(renamed);
+        EXPECT_EQ(renamed->manifestId(), expected->manifestId());
+        tx->commit(DB::NoCommitOptions{});
+        EXPECT_FALSE(storage->existsDirectory(table + src));
+        expectCommittedBlob(*storage, dst, "keep.bin", "same");
+        expectCommittedBlob(*storage, dst, "data.bin", "new");
+    }
+}
+
+TEST(CASTransactionLockScope, RenameWithoutKeepingSourceBaseRetainsDestinationVersionCheck)
+{
+    const std::pair<bool, bool> cases[] = {{false, false}, {false, true}, {true, false}, {true, true}};
+    for (const auto & [scratch, repoint] : cases)
+    {
+        SCOPED_TRACE(scratch ? "scratch source" : "new source");
+        SCOPED_TRACE(repoint ? "repointed destination" : "unchanged destination");
+        auto storage = openTxStorage();
+        const auto table = kLivenessTable + "/";
+        const std::string dst = "all_1_2_1";
+        if (scratch)
+            commitPartTx(*storage, table, "tmp_merge_all_1_2_1", {{"text_index_tmp/segment.bin", "scratch"}});
+        commitPartTx(*storage, table, dst, {{"keep.bin", "before"}});
+        auto tx = storage->createTransaction();
+        writeFileTx(*tx, kCollisionDestination + "/own.bin", "own");
+        writeFileTx(*tx, kCollisionSource + "/data.bin", "new");
+        if (repoint)
+        {
+            auto other = storage->createTransaction();
+            writeFileTx(*other, kCollisionDestination + "/keep.bin", "after");
+            other->commit(DB::NoCommitOptions{});
+        }
+        tx->moveDirectory(kCollisionSource, kCollisionDestination);
+        EXPECT_FALSE(storage->existsDirectory(kCollisionSource));
+        if (repoint)
+        {
+            DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { tx->commit(DB::NoCommitOptions{}); });
+            EXPECT_FALSE(storage->existsFile(kCollisionDestination + "/own.bin"));
+            EXPECT_FALSE(storage->existsFile(kCollisionDestination + "/data.bin"));
+            expectCommittedBlob(*storage, dst, "keep.bin", "after");
+        }
+        else
+        {
+            tx->commit(DB::NoCommitOptions{});
+            expectCommittedBlob(*storage, dst, "keep.bin", "before");
+            expectCommittedBlob(*storage, dst, "own.bin", "own");
+            expectCommittedBlob(*storage, dst, "data.bin", "new");
+        }
+    }
+}
+
+TEST(CASTransactionStagedCopies, MoveDirectoryAcceptsMatchingBlobAndInline)
+{
+    auto storage = openTxStorage();
+    auto tx = stageMixedCollisions(*storage, "abcd");
+    tx->moveDirectory(kCollisionSource, kCollisionDestination);
+    EXPECT_FALSE(tx->tryGetInFlightFileSize(kCollisionSource + "/checksums.txt"));
+    expectInFlightBytes(*tx, kCollisionDestination + "/data.bin", "data");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_FALSE(storage->existsDirectory(kCollisionSource));
+    expectCommittedBlob(*storage, "all_1_2_1", "data.bin", "data");
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const auto columns = committedEntry(*storage, ns, "all_1_2_1", "columns.txt");
+    const auto checksums = committedEntry(*storage, ns, "all_1_2_1", "checksums.txt");
+    ASSERT_TRUE(columns);
+    ASSERT_TRUE(checksums);
+    EXPECT_EQ(columns->inline_bytes, "columns");
+    EXPECT_EQ(checksums->inline_bytes, "abcd");
+}
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+TEST(CASTransactionStagedCopies, MoveDirectoryRejectsDifferentBlobAndInline)
+{
+    auto storage = openTxStorage();
+    auto tx = stageMixedCollisions(*storage, "abce");
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "moveDirectory file collision on 'checksums.txt'",
+        [&] { tx->moveDirectory(kCollisionSource, kCollisionDestination); });
+
+    expectInFlightBytes(*tx, kCollisionSource + "/data.bin", "data");
+    expectInFlightBytes(*tx, kCollisionSource + "/columns.txt", "columns");
+    expectInFlightBytes(*tx, kCollisionSource + "/checksums.txt", "abce");
+    EXPECT_FALSE(tx->tryGetInFlightFileSize(kCollisionDestination + "/data.bin"));
+    expectInFlightBytes(*tx, kCollisionDestination + "/columns.txt", "columns");
+    expectInFlightBytes(*tx, kCollisionDestination + "/checksums.txt", "abcd");
+
+    /// Rejecting the collision before moving anything must leave both parts publishable.
+    tx->commit(DB::NoCommitOptions{});
+    expectCommittedBlob(*storage, "tmp_merge_all_1_2_1", "data.bin", "data");
+    EXPECT_EQ(storage->tryGetInManifestBytes(kCollisionSource + "/checksums.txt"), "abce");
+    EXPECT_EQ(storage->tryGetInManifestBytes(kCollisionDestination + "/checksums.txt"), "abcd");
+    EXPECT_FALSE(storage->existsFile(kCollisionDestination + "/data.bin"));
+}
+#else
+TEST(CASTransactionStagedCopiesDeathTest, MoveDirectoryRejectsDifferentBlobAndInline)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        auto storage = openTxStorage();
+        auto tx = stageMixedCollisions(*storage, "abce");
+        tx->moveDirectory(kCollisionSource, kCollisionDestination);
+    }, "moveDirectory file collision on 'checksums.txt'");
+}
+#endif
+
+TEST(CASTransactionStagedCopies, MoveFilePreservesNestedDestinationFiles)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_2_2_0", {{"p.proj/data.bin", "projection"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_1_1_0/keep.bin", "keep");
+    writeFileTx(*tx, table + "all_1_1_0/data.bin", "moved");
+    tx->moveFile(table + "all_1_1_0/data.bin", table + "all_2_2_0/data.bin");
+    tx->commit(DB::NoCommitOptions{});
+
+    expectCommittedBlob(*storage, "all_2_2_0", "p.proj/data.bin", "projection");
+    expectCommittedBlob(*storage, "all_2_2_0", "data.bin", "moved");
+    EXPECT_FALSE(storage->existsFile(table + "all_1_1_0/data.bin"));
+    expectCommittedBlob(*storage, "all_1_1_0", "keep.bin", "keep");
+}
+
+TEST(CASTransactionStagedCopies, CreateHardLinkPreservesNestedDestinationFiles)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_2_2_0", {{"p.proj/data.bin", "projection"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_1_1_0/data.bin", "linked");
+    tx->createHardLink(table + "all_1_1_0/data.bin", table + "all_2_2_0/data.bin");
+    tx->commit(DB::NoCommitOptions{});
+
+    expectCommittedBlob(*storage, "all_2_2_0", "p.proj/data.bin", "projection");
+    expectCommittedBlob(*storage, "all_2_2_0", "data.bin", "linked");
+    expectCommittedBlob(*storage, "all_1_1_0", "data.bin", "linked");
 }
 
 /// A rewrite of a committed file that is then removed removes the committed file too.
@@ -1950,7 +2574,7 @@ TEST(CASTransactionStagedCopies, ACommittedPartEmptiedOfItsStagedWritesKeepsItsM
     EXPECT_EQ(after->manifestId(), before->manifestId());
     EXPECT_EQ(*after->manifest(), *before->manifest());
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// A borrow follows its source through the transaction's rename of it. Inside one table the move keeps the manifest, so
@@ -1997,6 +2621,218 @@ TEST(CASTransactionSourceLiveness, ABorrowFollowsTheRenameOfItsSourceWithItsMani
     }
 }
 
+namespace
+{
+
+void expectUnlinkReportsAbsence(DB::ContentAddressedMetadataStorage & storage, const std::string & path)
+{
+    auto tx = storage.createTransaction();
+    try
+    {
+        tx->unlinkFile(path, /*if_exists=*/false, /*should_remove_objects=*/true);
+        ADD_FAILURE() << "removing missing " << path << " without `if_exists` must fail";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+    }
+    EXPECT_NO_THROW(tx->unlinkFile(path, /*if_exists=*/true, /*should_remove_objects=*/true)) << path;
+}
+
+}
+
+/// Removing a verbatim table file reads no body, and a missing one is still reported.
+TEST(CASTransactionRemove, UnlinkingATableFileReadsNoBody)
+{
+    using Verb = WriteJournalObjectStorage::Verb;
+    JournaledTxStorage env("ca_tx_unlink_table_file");
+    auto & storage = *env.storage;
+    const std::string file = kLivenessTable + "/format_version.txt";
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, file, "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    ASSERT_TRUE(storage.existsFile(file));
+
+    env.object_storage->mark();
+    storage.resetEmptyProofProbeCountForTest();
+    {
+        auto tx = storage.createTransaction();
+        tx->unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true);
+        tx->commit(DB::NoCommitOptions{});
+    }
+    EXPECT_EQ(env.object_storage->count(Verb::Read, "format_version.txt").second, 0u) << joinPaths(env.object_storage->pathsAfterMark());
+    EXPECT_EQ(env.object_storage->count(Verb::Remove, "format_version.txt").second, 1u) << "positive control: the file was deleted";
+    EXPECT_EQ(storage.emptyProofProbeCountForTest(), 0u) << "a file that was there needs no pool identity probe";
+    EXPECT_FALSE(storage.existsFile(file));
+
+    expectUnlinkReportsAbsence(storage, file);
+    EXPECT_EQ(env.object_storage->count(Verb::Read, "format_version.txt").second, 0u) << joinPaths(env.object_storage->pathsAfterMark());
+}
+
+/// A loose mountpoint file is removed the same way: no body read, and a missing one is reported.
+TEST(CASTransactionRemove, UnlinkingALooseFileReadsNoBody)
+{
+    using Verb = WriteJournalObjectStorage::Verb;
+    JournaledTxStorage env("ca_tx_unlink_loose_file");
+    auto & storage = *env.storage;
+    const std::string file = "loose_unlink_probe.txt";
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, file, "ok");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    ASSERT_TRUE(storage.existsFile(file));
+
+    env.object_storage->mark();
+    {
+        auto tx = storage.createTransaction();
+        tx->unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true);
+        tx->commit(DB::NoCommitOptions{});
+    }
+    EXPECT_EQ(env.object_storage->count(Verb::Read, file).second, 0u) << joinPaths(env.object_storage->pathsAfterMark());
+    EXPECT_EQ(env.object_storage->count(Verb::Remove, file).second, 1u) << "positive control: the file was deleted";
+    EXPECT_FALSE(storage.existsFile(file));
+
+    expectUnlinkReportsAbsence(storage, file);
+}
+
+/// A table whose namespace was never created has no files: unlinking one reports it missing and creates nothing.
+TEST(CASTransactionRemove, UnlinkingAFileOfATableWithoutANamespaceReportsItMissing)
+{
+    JournaledTxStorage env("ca_tx_unlink_no_namespace");
+    auto & storage = *env.storage;
+    const std::string table_uuid = "b13b13b1-1313-4131-8131-131313131313";
+    expectUnlinkReportsAbsence(storage, "b13/" + table_uuid + "/format_version.txt");
+    EXPECT_FALSE(storage.store()->namespaceFilesLifeIfReadable(storage.liveNamespace(table_uuid)).has_value());
+}
+
+/// The delete landed but its answer was lost, so the reissued delete finds the file gone. The file was there when the
+/// unlink started, so the unlink succeeds.
+TEST(CASTransactionRemove, AnUnlinkWhoseDeleteAnswerWasLostSucceeds)
+{
+    JournaledTxStorage env("ca_tx_unlink_lost_answer");
+    auto & storage = *env.storage;
+    const std::string table_file = kLivenessTable + "/format_version.txt";
+    const std::string loose_file = "loose_unlink_lost_answer.txt";
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, table_file, "1\n");
+        writeFileTx(*tx, loose_file, "ok");
+        tx->commit(DB::NoCommitOptions{});
+    }
+
+    for (const auto & file : {table_file, loose_file})
+    {
+        ASSERT_TRUE(storage.existsFile(file)) << file;
+        env.object_storage->loseTheAnswerOfTheNextRemove(file.substr(file.rfind('/') + 1));
+        auto tx = storage.createTransaction();
+        EXPECT_NO_THROW(tx->unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true)) << file;
+        EXPECT_FALSE(storage.existsFile(file)) << file;
+    }
+}
+
+/// A bodyless `HEAD` 404 does not tell a missing file from a missing container, so a delete that found no table-level or
+/// loose file reports it missing only after the pool identity is confirmed.
+TEST(CASTransactionRemove, AnUnlinkDoesNotTakeAMissingContainerForAMissingFile)
+{
+    JournaledTxStorage env("ca_tx_unlink_missing_container");
+    auto & storage = *env.storage;
+    {
+        /// The table's namespace exists, so the unlink reaches the delete.
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, kLivenessTable + "/format_version.txt", "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    storage.setEmptyProofProbeOverrideForTest(
+        [] { return DB::Cas::SentinelProbeResult{DB::Cas::ProbeOutcome::ContainerAbsent, std::nullopt}; });
+
+    for (const auto & file : {kLivenessTable + "/mutation_7.txt", std::string("loose_unlink_no_container.txt")})
+    {
+        for (const bool if_exists : {false, true})
+        {
+            auto tx = storage.createTransaction();
+            try
+            {
+                tx->unlinkFile(file, if_exists, /*should_remove_objects=*/true);
+                ADD_FAILURE() << file << " (if_exists=" << if_exists << "): a missing container must fail the unlink";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_NE(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+                EXPECT_NE(e.message().find("pool identity object absent"), std::string::npos) << e.message();
+            }
+        }
+    }
+}
+
+/// The identity probe before a missing file is reported retries as an ordinary read does: one failed read of
+/// `_pool_meta` does not fail the unlink.
+TEST(CASTransactionRemove, AnUnlinkRetriesAFailedIdentityProbe)
+{
+    JournaledTxStorage env("ca_tx_unlink_probe_retry");
+    auto & storage = *env.storage;
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, kLivenessTable + "/format_version.txt", "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+
+    for (const auto & file : {kLivenessTable + "/mutation_7.txt", std::string("loose_unlink_probe_retry.txt")})
+    {
+        for (const bool if_exists : {false, true})
+        {
+            SCOPED_TRACE(file + (if_exists ? " (if_exists)" : ""));
+            env.object_storage->failTheNextReadOf("_pool_meta");
+            auto tx = storage.createTransaction();
+            try
+            {
+                tx->unlinkFile(file, if_exists, /*should_remove_objects=*/true);
+                EXPECT_TRUE(if_exists) << "a strict unlink of a missing file must report it missing";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_FALSE(if_exists) << e.message();
+                EXPECT_EQ(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+            }
+            EXPECT_TRUE(env.object_storage->armedReadFailed()) << "positive control: a read of `_pool_meta` failed";
+        }
+    }
+}
+
+/// A probe that never answers keeps the unlink fail-closed, a tolerant one included: the file is not reported missing.
+TEST(CASTransactionRemove, AnUnlinkFailsWhileThePoolIdentityCannotBeConfirmed)
+{
+    JournaledTxStorage env("ca_tx_unlink_probe_inconclusive");
+    auto & storage = *env.storage;
+    {
+        auto tx = storage.createTransaction();
+        writeFileTx(*tx, kLivenessTable + "/format_version.txt", "1\n");
+        tx->commit(DB::NoCommitOptions{});
+    }
+    storage.setEmptyProofProbeOverrideForTest(
+        [] { return DB::Cas::SentinelProbeResult{DB::Cas::ProbeOutcome::Indeterminate, std::nullopt}; });
+
+    for (const auto & file : {kLivenessTable + "/mutation_7.txt", std::string("loose_unlink_probe_inconclusive.txt")})
+    {
+        for (const bool if_exists : {false, true})
+        {
+            auto tx = storage.createTransaction();
+            try
+            {
+                tx->unlinkFile(file, if_exists, /*should_remove_objects=*/true);
+                ADD_FAILURE() << file << " (if_exists=" << if_exists << "): an unconfirmed pool identity must fail the unlink";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_NE(e.code(), DB::ErrorCodes::FILE_DOESNT_EXIST) << e.message();
+                EXPECT_NE(e.message().find("could not be confirmed"), std::string::npos) << e.message();
+            }
+        }
+    }
+}
+
 /// Both parts that name the staged bytes publish them: the first uploads the body once, the second only reads that it
 /// is present.
 TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoesNotUploadIt)
@@ -2027,7 +2863,9 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
     ASSERT_NE(view, nullptr);
     ASSERT_NE(view->findFile("kept.bin"), nullptr);
     const std::string body_key = storage->store()->layout().blobKey(view->findFile("kept.bin")->ref);
-    const auto [writes_by_p, writes_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Write, body_key);
+    /// A local publication writes the body under `_tmp/` and renames it to `body_key`.
+    const std::string body_upload = "/_tmp/" + body_key.substr(body_key.rfind('/') + 1) + ".publish-";
+    const auto [writes_by_p, writes_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Write, body_upload);
     const auto [checks_by_p, checks_by_q] = object_storage->count(WriteJournalObjectStorage::Verb::Exists, body_key);
     EXPECT_EQ(writes_by_p, 1u) << "the first part did not upload the body once";
     EXPECT_GE(checks_by_p, 1u) << "the first part uploaded without checking the body first";
@@ -2038,6 +2876,703 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
 
 namespace
 {
+
+enum class TransferScenario
+{
+    Committed,
+    Failed,
+    FailedRename,
+    VanishedAfterCommit,
+    TryCommit,
+};
+
+const std::string kTransferPart = kLivenessTable + "/all_1_1_0";
+const std::string kTransferPayload = "payload";
+const std::string kTransferChecksums = "checks";
+
+/// Each call gets a new transaction. In a death test the child must reach the second call
+/// with the expected first error, rather than die during setup.
+void expectCommitBlockedAfterRename(
+    const std::function<void(DB::ContentAddressedMetadataStorage &, DB::IMetadataTransaction &)> & fail_rename,
+    bool try_commit = false,
+    [[maybe_unused]] const std::string & source_path = kCollisionSource)
+{
+    const auto run = [&]
+    {
+#ifdef DEBUG_OR_SANITIZER_BUILD
+        auto owner = openTxStorage();
+        auto & storage = *owner;
+#else
+        JournaledTxStorage env("ca_tx_rename_failure");
+        auto & storage = *env.storage;
+#endif
+        auto tx = storage.createTransaction();
+        /// This part sorts before both ends of the move. Even a compensated publish would be a bug.
+        writeFileTx(*tx, kTransferPart + "/data.bin", "independent");
+        fail_rename(storage, *tx);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+        const auto commit = [&]
+        {
+            if (try_commit)
+                (void)tx->tryCommit(DB::NoCommitOptions{});
+            else
+                tx->commit(DB::NoCommitOptions{});
+        };
+#ifdef DEBUG_OR_SANITIZER_BUILD
+        commit();
+#else
+        const auto version = [&](const std::string & path) -> std::optional<DB::Cas::ManifestId>
+        {
+            const auto key = storage.route(DB::Cas::parsePartFilePath(path).value()).value().refKey();
+            const auto view = storage.partAccess()->getView(key, DB::Cas::Freshness::ForceFresh);
+            if (view)
+                return view->manifestId();
+            return std::nullopt;
+        };
+        const auto src = version(source_path);
+        const auto dst = version(kCollisionDestination);
+        env.object_storage->clear();
+        env.object_storage->mark();
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "cannot commit after moveDirectory failed", commit);
+        const auto requests = env.object_storage->pathsAfterMark();
+        EXPECT_TRUE(requests.empty()) << joinPaths(requests);
+        EXPECT_EQ(version(source_path), src);
+        EXPECT_EQ(version(kCollisionDestination), dst);
+        EXPECT_FALSE(storage.existsDirectory(kTransferPart));
+#endif
+    };
+#ifdef DEBUG_OR_SANITIZER_BUILD
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        run();
+    }, "cannot commit after moveDirectory failed");
+#else
+    run();
+#endif
+}
+
+void failRenameAfterLateScratch(DB::ContentAddressedMetadataStorage & storage, DB::IMetadataTransaction & tx)
+{
+    writeFileTx(tx, kCollisionSource + "/text_index_tmp/extra.bin", "extra");
+    commitPartTx(storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"text_index_tmp/segment.bin", "late"}});
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+        [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+    expectCommittedBlob(storage, "tmp_merge_all_1_2_1", "text_index_tmp/segment.bin", "late");
+    EXPECT_FALSE(storage.existsDirectory(kCollisionDestination));
+}
+
+TEST(CASTransactionRename, LateScratchBlocksCommitAndTryCommit)
+{
+    expectCommitBlockedAfterRename(failRenameAfterLateScratch);
+    expectCommitBlockedAfterRename(failRenameAfterLateScratch, /*try_commit=*/true);
+}
+
+TEST(CASTransactionRename, ChangedScratchIsNotOursToDrop)
+{
+    expectCommitBlockedAfterRename([](auto & storage, auto & tx)
+    {
+        commitPartTx(storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"text_index_tmp/a.bin", "first"}});
+        writeFileTx(tx, kCollisionSource + "/data.bin", "final");
+        auto other = storage.createTransaction();
+        writeFileTx(*other, kCollisionSource + "/text_index_tmp/b.bin", "second");
+        other->commit(DB::NoCommitOptions{});
+
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+            [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+        expectCommittedBlob(storage, "tmp_merge_all_1_2_1", "text_index_tmp/b.bin", "second");
+        EXPECT_FALSE(storage.existsDirectory(kCollisionDestination));
+    });
+}
+
+TEST(CASTransactionRename, MissingSourceBlocksCommitEvenWithoutStagedFiles)
+{
+    enum class Edit
+    {
+        Write,
+        Unlink,
+        MissingUnlink,
+    };
+    for (auto edit : {Edit::Write, Edit::Unlink, Edit::MissingUnlink})
+    {
+        SCOPED_TRACE(edit == Edit::Write ? "write" : edit == Edit::Unlink ? "unlink" : "missing unlink");
+        expectCommitBlockedAfterRename([&](auto & storage, auto & tx)
+        {
+            commitPartTx(storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"a.bin", "source"}});
+            if (edit == Edit::Write)
+                writeFileTx(tx, kCollisionSource + "/p.proj/extra.bin", "extra");
+            else if (edit == Edit::Unlink)
+            {
+                /// The entry loop is empty, but its following loop transfers the removal to the destination.
+                commitPartTx(storage, kLivenessTable + "/", "all_1_2_1", {{"a.bin", "destination"}, {"keep.bin", "keep"}});
+                tx.unlinkFile(kCollisionSource + "/a.bin", /*if_exists=*/false, /*should_remove_objects=*/false);
+                writeFileTx(tx, kCollisionDestination + "/b.bin", "pending");
+            }
+            else
+                tx.unlinkFile(kCollisionSource + "/missing.bin", /*if_exists=*/true, /*should_remove_objects=*/false);
+
+            dropPartTx(storage, kCollisionSource);
+            DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+                [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+            if (edit == Edit::Unlink)
+            {
+                expectCommittedBlob(storage, "all_1_2_1", "a.bin", "destination");
+                expectCommittedBlob(storage, "all_1_2_1", "keep.bin", "keep");
+                EXPECT_FALSE(storage.existsFile(kCollisionDestination + "/b.bin"));
+            }
+        });
+    }
+}
+
+TEST(CASTransactionRename, DestinationConflictBlocksCommitEvenIfVacatedLater)
+{
+    enum class Destination
+    {
+        Occupied,
+        VacatedAfterConflict,
+        StagedEdit,
+    };
+    for (const auto destination : {Destination::Occupied, Destination::VacatedAfterConflict, Destination::StagedEdit})
+    {
+        SCOPED_TRACE(destination == Destination::Occupied ? "occupied" : destination == Destination::StagedEdit ? "staged" : "vacated");
+        expectCommitBlockedAfterRename([&](auto & storage, auto & tx)
+        {
+            commitPartTx(storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"base.bin", "source"}});
+            commitPartTx(storage, kLivenessTable + "/", "all_1_2_1", {{"existing.bin", "destination"}});
+            writeFileTx(tx, kCollisionSource + "/p.proj/extra.bin", "extra");
+            if (destination == Destination::StagedEdit)
+                writeFileTx(tx, kCollisionDestination + "/own.bin", "own");
+            const auto reason = destination == Destination::StagedEdit ? "destination has staged edits against its own base" : "different content";
+            DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, reason,
+                [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+            expectCommittedBlob(storage, "all_1_2_1", "existing.bin", "destination");
+            if (destination == Destination::VacatedAfterConflict)
+                dropPartTx(storage, kCollisionDestination);
+        });
+    }
+}
+
+TEST(CASTransactionRename, FailureDuringEntryTransfer)
+{
+    const auto partial_move = [](auto & storage, auto & tx)
+    {
+        writeFileTx(tx, kCollisionSource + "/good.bin", "first");
+        dynamic_cast<DB::ContentAddressedTransaction &>(tx).stageUnprovenBlobEntryForTest(
+            kCollisionSource + "/bad.bin", DB::Cas::tests::blobRefOf(1), 16);
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "/all_1_2_1/bad.bin' with no staged payload or borrowed source",
+            [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+        expectInFlightBytes(tx, kCollisionDestination + "/good.bin", "first");
+        EXPECT_FALSE(storage.existsDirectory(kCollisionDestination));
+    };
+#ifdef DEBUG_OR_SANITIZER_BUILD
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        auto storage = openTxStorage();
+        auto tx = storage->createTransaction();
+        partial_move(*storage, *tx);
+    }, "/all_1_2_1/bad.bin' with no staged payload or borrowed source");
+#else
+    expectCommitBlockedAfterRename(partial_move);
+#endif
+}
+
+using RenameHook = DB::Cas::CachedPartFolderAccess::TestHook;
+
+TEST(CASTransactionRename, BeforeMoveAppendFailureAfterTransferBlocksCommit)
+{
+    expectCommitBlockedAfterRename([](auto & storage, auto & tx)
+    {
+        commitPartTx(storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"a.bin", "base"}});
+        writeFileTx(tx, kCollisionSource + "/b.bin", "edit");
+        auto access = storage.partAccess();
+        access->setHookForTest(RenameHook::BeforeMoveAppend, [] { throw DB::Exception(DB::ErrorCodes::ABORTED, "before move"); });
+        SCOPE_EXIT({ access->setHookForTest(RenameHook::BeforeMoveAppend, nullptr); });
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "before move",
+            [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+        EXPECT_TRUE(storage.existsFile(kCollisionSource + "/a.bin"));
+        EXPECT_FALSE(storage.existsDirectory(kCollisionDestination));
+    });
+}
+
+TEST(CASTransactionRename, BeforeMoveAppendFailureWithoutStagedSourceAllowsRetry)
+{
+    auto storage = openTxStorage();
+    commitPartTx(*storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"a.bin", "base"}});
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, kTransferPart + "/data.bin", "independent");
+    auto access = storage->partAccess();
+    access->setHookForTest(RenameHook::BeforeMoveAppend, [] { throw DB::Exception(DB::ErrorCodes::ABORTED, "before move"); });
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "before move",
+        [&] { tx->moveDirectory(kCollisionSource, kCollisionDestination); });
+    access->setHookForTest(RenameHook::BeforeMoveAppend, nullptr);
+    tx->moveDirectory(kCollisionSource, kCollisionDestination);
+    tx->commit(DB::NoCommitOptions{});
+    expectCommittedBlob(*storage, "all_1_2_1", "a.bin", "base");
+    expectCommittedBlob(*storage, "all_1_1_0", "data.bin", "independent");
+}
+
+TEST(CASTransactionRename, RepointDuringMoveBlocksCommit)
+{
+    expectCommitBlockedAfterRename([](auto & storage, auto & tx)
+    {
+        commitPartTx(storage, kLivenessTable + "/", "tmp_merge_all_1_2_1", {{"a.bin", "base"}});
+        writeFileTx(tx, kCollisionSource + "/b.bin", "edit");
+        auto access = storage.partAccess();
+        access->setHookForTest(RenameHook::BeforeMoveAppend, [&]
+        {
+            auto other = storage.createTransaction();
+            writeFileTx(*other, kCollisionSource + "/a.bin", "new base");
+            other->commit(DB::NoCommitOptions{});
+        });
+        SCOPE_EXIT({ access->setHookForTest(RenameHook::BeforeMoveAppend, nullptr); });
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+            [&] { tx.moveDirectory(kCollisionSource, kCollisionDestination); });
+        expectCommittedBlob(storage, "tmp_merge_all_1_2_1", "a.bin", "new base");
+        EXPECT_FALSE(storage.existsDirectory(kCollisionDestination));
+    });
+}
+
+TEST(CASTransactionRename, FailedSourceDropDoesNotUndoPublishedDestination)
+{
+    const auto src = scratch_table + "all_3_3_0";
+    expectCommitBlockedAfterRename([&](auto & storage, auto & tx)
+    {
+        commitPartTx(storage, scratch_table, "all_3_3_0", {{"a.bin", "base"}});
+        writeFileTx(tx, src + "/b.bin", "edit");
+        auto access = storage.partAccess();
+        access->setHookForTest(RenameHook::BeforeSourceDrop, [] { throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "before drop"); });
+        SCOPE_EXIT({ access->setHookForTest(RenameHook::BeforeSourceDrop, nullptr); });
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "before drop",
+            [&] { tx.moveDirectory(src, kCollisionDestination); });
+        EXPECT_TRUE(storage.existsFile(src + "/a.bin"));
+        expectCommittedBlob(storage, "all_1_2_1", "a.bin", "base");
+        EXPECT_FALSE(storage.existsFile(kCollisionDestination + "/b.bin"));
+    }, /*try_commit=*/false, src);
+}
+
+TEST(CASTransactionRename, EarlyMoveRefusalKeepsTransactionOpen)
+{
+    auto storage = openTxStorage();
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, kCollisionSource + "/data.bin", "payload");
+    auto pool = storage->store();
+    pool->setLifecycleForTest(DB::Cas::PoolLifecycle::TransientNotLive);
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { tx->moveDirectory(kCollisionSource, kCollisionDestination); });
+    pool->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    tx->moveDirectory(kCollisionSource, kCollisionDestination);
+    tx->commit(DB::NoCommitOptions{});
+    expectCommittedBlob(*storage, "all_1_2_1", "data.bin", "payload");
+}
+
+TEST(CASTransactionRename, ScratchChangesBetweenReadAndConditionalDrop)
+{
+    for (bool rename : {false, true})
+    {
+        for (bool gone : {false, true})
+        {
+            SCOPED_TRACE(rename ? "moveDirectory" : "publishStaging");
+            SCOPED_TRACE(gone ? "Gone" : "Mismatch");
+            auto storage = openTxStorage();
+            commitNestedScratch(*storage);
+            auto tx = storage->createTransaction();
+            writeFileTx(*tx, scratch_tmp_part + "/data.bin", "final");
+
+            /// The first append is the conditional drop. The nested transaction also appends.
+            bool fired = false;
+            auto pool = storage->store();
+            pool->setAppendAfterRuntimeCaptureHookForTest([&]
+            {
+                if (std::exchange(fired, true))
+                    return;
+                if (gone)
+                    dropPartTx(*storage, scratch_tmp_part);
+                else
+                {
+                    auto other = storage->createTransaction();
+                    writeFileTx(*other, scratch_tmp_part + "/text_index_tmp/new.bin", "new");
+                    other->commit(DB::NoCommitOptions{});
+                }
+            });
+            SCOPE_EXIT({ pool->setAppendAfterRuntimeCaptureHookForTest(nullptr); });
+            const auto dst = scratch_table + "all_1_1_0";
+            const auto publish = [&]
+            {
+                if (rename)
+                    tx->moveDirectory(scratch_tmp_part, dst);
+                else
+                    tx->commit(DB::NoCommitOptions{});
+            };
+            if (gone)
+            {
+                publish();
+                if (rename)
+                    tx->commit(DB::NoCommitOptions{});
+                const auto & result = rename ? dst : scratch_tmp_part;
+                EXPECT_TRUE(storage->existsFile(result + "/data.bin"));
+                EXPECT_FALSE(storage->existsFile(result + "/text_index_tmp/scratch.bin"));
+            }
+            else
+            {
+                DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, publish);
+                EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/text_index_tmp/new.bin"));
+                EXPECT_FALSE(storage->existsFile(scratch_tmp_part + "/data.bin"));
+                EXPECT_FALSE(storage->existsDirectory(dst));
+            }
+            EXPECT_TRUE(fired);
+        }
+    }
+}
+
+/// Check the same staging and published state on both sides of the rejected call.
+/// Only the child of a death test can observe the transaction that it prepares.
+void expectFinishedTransfer(
+    const std::string & operation, TransferScenario scenario, auto prepare, auto check, auto transfer)
+{
+    const bool failed = scenario == TransferScenario::Failed || scenario == TransferScenario::FailedRename;
+    const std::string reason = failed
+        ? "cannot " + operation + " after " + (scenario == TransferScenario::FailedRename ? "moveDirectory" : "publishStaging") + " failed"
+        : operation + " on a finished transaction";
+    const std::string flags = failed ? "committed=false, failed=true" : "committed=true, failed=false";
+    auto finish = [&](DB::ContentAddressedMetadataStorage & storage, DB::IMetadataTransaction & tx)
+    {
+        prepare(storage, tx);
+        if (failed)
+        {
+            writeFileTx(tx, kTransferPart + "/data.bin", kTransferPayload);
+            if (scenario == TransferScenario::FailedRename)
+                return failRenameAfterLateScratch(storage, tx);
+            /// Fail a fresh publication, so its entries have not been moved into a repoint.
+            storage.armPromoteFailureForTest({storage.liveNamespace(kLivenessUuid), "all_1_1_0"});
+            DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "test-injected promote failure",
+                [&] { tx.commit(DB::NoCommitOptions{}); });
+        }
+        else if (scenario == TransferScenario::TryCommit)
+            (void)tx.tryCommit(DB::NoCommitOptions{});
+        else
+            tx.commit(DB::NoCommitOptions{});
+    };
+
+#ifdef DEBUG_OR_SANITIZER_BUILD
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        auto storage = openTxStorage();
+        auto tx = storage->createTransaction();
+        finish(*storage, *tx);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+        check(*storage, *tx);
+        ASSERT_FALSE(::testing::Test::HasFailure());
+        if (scenario == TransferScenario::VanishedAfterCommit || scenario == TransferScenario::FailedRename)
+            storage->store()->setLifecycleForTest(DB::Cas::PoolLifecycle::VanishedReplaced);
+        transfer(*tx);
+    }, reason + ".*" + flags);
+#else
+    JournaledTxStorage env("ca_tx_finished_transfer");
+    auto & storage = *env.storage;
+    auto tx = storage.createTransaction();
+    finish(storage, *tx);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    check(storage, *tx);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+
+    auto events = captureEvents(storage);
+    auto pool = storage.store();
+    const bool vanish = scenario == TransferScenario::VanishedAfterCommit || scenario == TransferScenario::FailedRename;
+    if (vanish)
+        pool->setLifecycleForTest(DB::Cas::PoolLifecycle::VanishedReplaced);
+    env.object_storage->clear();
+    env.object_storage->mark();
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, reason + " (" + flags + ")",
+        [&] { transfer(*tx); });
+    const auto requests = env.object_storage->pathsAfterMark();
+    EXPECT_TRUE(requests.empty()) << joinPaths(requests);
+    if (vanish)
+        pool->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    EXPECT_TRUE(events->typed(DB::Cas::CasLogEventType::BuildStart).empty());
+    check(storage, *tx);
+#endif
+}
+
+class CASTransactionFinished : public ::testing::TestWithParam<TransferScenario>
+{
+};
+
+/// The prefix starts the full test name, so it needs `CAS` for the `CAS*` filter.
+INSTANTIATE_TEST_SUITE_P(CASTransfers, CASTransactionFinished,
+    ::testing::Values(TransferScenario::Committed, TransferScenario::Failed, TransferScenario::FailedRename, TransferScenario::VanishedAfterCommit),
+    [](const auto & param_info)
+    {
+        if (param_info.param == TransferScenario::Failed)
+            return "Failed";
+        if (param_info.param == TransferScenario::FailedRename)
+            return "FailedRename";
+        return param_info.param == TransferScenario::Committed ? "Committed" : "VanishedAfterCommit";
+    });
+
+void checkPartFileTransfer(TransferScenario scenario, bool link, bool released_blob = false)
+{
+    const bool failed = scenario == TransferScenario::Failed || scenario == TransferScenario::FailedRename;
+    const bool blob = failed || released_blob;
+    const std::string file = blob ? "data.bin" : "checksums.txt";
+    const auto src = kTransferPart + "/" + file;
+    const auto dst = kTransferPart + (link ? "/copy" : "/new") + (blob ? ".bin" : ".txt");
+    expectFinishedTransfer(link ? "createHardLink" : "moveFile", scenario,
+        [&](auto &, auto & tx)
+        {
+            if (!failed)
+                writeFileTx(tx, src, kTransferPayload);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(src), kTransferPayload.size());
+            EXPECT_FALSE(tx.tryGetInFlightFileSize(dst));
+            EXPECT_FALSE(storage.existsFile(dst));
+            if (failed)
+                EXPECT_FALSE(storage.existsFile(src));
+            else if (blob)
+                expectCommittedBlob(storage, "all_1_1_0", file, kTransferPayload);
+            else
+            {
+                const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), "all_1_1_0", file);
+                ASSERT_TRUE(entry);
+                EXPECT_EQ(entry->placement, DB::Cas::EntryPlacement::Inline);
+                EXPECT_EQ(storage.tryGetInManifestBytes(src), kTransferPayload);
+            }
+        },
+        [&](auto & tx)
+        {
+            if (link)
+                tx.createHardLink(src, dst);
+            else
+                tx.moveFile(src, dst);
+        });
+}
+
+TEST_P(CASTransactionFinished, MoveFile)
+{
+    checkPartFileTransfer(GetParam(), /*link=*/false);
+}
+
+TEST_P(CASTransactionFinished, CreateHardLink)
+{
+    checkPartFileTransfer(GetParam(), /*link=*/true);
+}
+
+TEST_P(CASTransactionFinished, MoveDirectory)
+{
+    std::optional<DB::Cas::ManifestId> original;
+    expectFinishedTransfer("moveDirectory", GetParam(),
+        [&](auto & storage, auto &)
+        {
+            commitPartTx(storage, kLivenessTable + "/", "all_2_2_0", {{"data.bin", "bytes"}});
+            const auto ns = storage.liveNamespace(kLivenessUuid);
+            const auto view = storage.partAccess()->getView({ns, "all_2_2_0"}, DB::Cas::Freshness::ForceFresh);
+            ASSERT_TRUE(view);
+            original = view->manifestId();
+        },
+        [&](auto & storage, auto &)
+        {
+            const auto ns = storage.liveNamespace(kLivenessUuid);
+            const auto view = storage.partAccess()->getView({ns, "all_2_2_0"}, DB::Cas::Freshness::ForceFresh);
+            ASSERT_TRUE(view);
+            EXPECT_EQ(view->manifestId(), *original);
+            EXPECT_FALSE(storage.partAccess()->getView({ns, "delete_tmp_all_2_2_0"}, DB::Cas::Freshness::ForceFresh));
+        },
+        [&](auto & tx) { tx.moveDirectory(kLivenessTable + "/all_2_2_0", kLivenessTable + "/delete_tmp_all_2_2_0"); });
+}
+
+void checkVerbatimTransfer(TransferScenario scenario, bool replace)
+{
+    const auto src = kLivenessTable + (replace ? "/partition_exports/0123.json.tmp" : "/tmp_mutation_123.txt");
+    const auto dst = kLivenessTable + (replace ? "/partition_exports/0123.json" : "/mutation_456.txt");
+    expectFinishedTransfer(replace ? "replaceFile" : "moveFile", scenario,
+        [&](auto &, auto & tx) { writeFileTx(tx, src, "original"); },
+        [&](auto & storage, auto &)
+        {
+            EXPECT_EQ(storage.tryGetInManifestBytes(src), "original");
+            EXPECT_FALSE(storage.existsFile(dst));
+        },
+        [&](auto & tx)
+        {
+            if (replace)
+                tx.replaceFile(src, dst);
+            else
+                tx.moveFile(src, dst);
+        });
+}
+
+TEST_P(CASTransactionFinished, ReplaceFile)
+{
+    checkVerbatimTransfer(GetParam(), /*replace=*/true);
+}
+
+TEST(CASTransactionStagedCopies, CommitAfterPublicationFailure)
+{
+    expectFinishedTransfer("commit", TransferScenario::Failed,
+        [](auto &, auto &) {},
+        [](auto & storage, auto & tx)
+        {
+            EXPECT_FALSE(storage.existsFile(kTransferPart + "/data.bin"));
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
+        },
+        [](auto & tx) { tx.commit(DB::NoCommitOptions{}); });
+}
+
+void checkPartFileUseAfterCommit(const std::string & operation, TransferScenario scenario, auto prepare, auto use)
+{
+    const bool failed = scenario == TransferScenario::Failed;
+    const auto file = kTransferPart + "/data.bin";
+    const auto late = kTransferPart + "/late.bin";
+    expectFinishedTransfer(operation, scenario,
+        [&](auto &, auto & tx)
+        {
+            if (!failed)
+                writeFileTx(tx, file, kTransferPayload);
+            prepare(tx, late);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(file), kTransferPayload.size());
+            EXPECT_FALSE(tx.tryGetInFlightFileSize(late));
+            EXPECT_FALSE(storage.existsFile(late));
+            if (failed)
+                EXPECT_FALSE(storage.existsFile(file));
+            else
+                expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+        },
+        [&](auto & tx) { use(tx, file, late); });
+}
+
+TEST(CASTransactionStagedCopies, WritePartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+        checkPartFileUseAfterCommit("writeFile", scenario,
+            [](auto &, const auto &) {},
+            [](auto & tx, const auto &, const auto & late) { writeFileTx(tx, late, "late"); });
+}
+
+/// The buffer is opened while the transaction is open, so only its finalization can refuse.
+TEST(CASTransactionStagedCopies, FinalizePartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+    {
+        std::unique_ptr<DB::WriteBufferFromFileBase> buffer;
+        checkPartFileUseAfterCommit("registerFinalizedPartFile", scenario,
+            [&](auto & tx, const auto & late)
+            {
+                buffer = dynamic_cast<DB::ContentAddressedTransaction &>(tx).writeFile(late, 65536, DB::WriteMode::Rewrite, {});
+                buffer->write("late", 4);
+            },
+            [&](auto &, const auto &, const auto &)
+            {
+                SCOPE_EXIT({ buffer.reset(); });
+                buffer->finalize();
+            });
+    }
+}
+
+TEST(CASTransactionStagedCopies, UnlinkPartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+        checkPartFileUseAfterCommit("unlinkFile", scenario,
+            [](auto &, const auto &) {},
+            [](auto & tx, const auto & file, const auto &) { tx.unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true); });
+}
+
+TEST(CASTransactionStagedCopies, CommitAfterCommit)
+{
+    checkPartFileUseAfterCommit("commit", TransferScenario::Committed,
+        [](auto &, const auto &) {},
+        [](auto & tx, const auto &, const auto &) { tx.commit(DB::NoCommitOptions{}); });
+}
+
+TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)
+{
+    checkPartFileTransfer(TransferScenario::Committed, /*link=*/false, /*released_blob=*/true);
+}
+
+TEST(CASTransactionStagedCopies, MoveMutationFileAfterCommit)
+{
+    checkVerbatimTransfer(TransferScenario::Committed, /*replace=*/false);
+}
+
+TEST(CASTransactionStagedCopies, MoveMixedDirectoryAfterCommit)
+{
+    const auto dst = kLivenessTable + "/all_2_2_0";
+    expectFinishedTransfer("moveDirectory", TransferScenario::Committed,
+        [&](auto &, auto & tx)
+        {
+            writeFileTx(tx, kTransferPart + "/checksums.txt", kTransferChecksums);
+            writeFileTx(tx, kTransferPart + "/data.bin", kTransferPayload);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), "all_1_1_0", "checksums.txt");
+            ASSERT_TRUE(entry);
+            EXPECT_EQ(entry->placement, DB::Cas::EntryPlacement::Inline);
+            EXPECT_EQ(storage.tryGetInManifestBytes(kTransferPart + "/checksums.txt"), kTransferChecksums);
+            expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/checksums.txt"), kTransferChecksums.size());
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
+            for (const auto * file : {"/checksums.txt", "/data.bin"})
+            {
+                EXPECT_FALSE(tx.tryGetInFlightFileSize(dst + file));
+                EXPECT_FALSE(storage.existsFile(dst + file));
+            }
+        },
+        [&](auto & tx) { tx.moveDirectory(kTransferPart, dst); });
+}
+
+TEST(CASTransactionStagedCopies, MoveSameDirectoryAfterTryCommit)
+{
+    expectFinishedTransfer("moveDirectory", TransferScenario::TryCommit,
+        [&](auto &, auto & tx) { writeFileTx(tx, kTransferPart + "/data.bin", kTransferPayload); },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
+            expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+        },
+        [&](auto & tx) { tx.moveDirectory(kTransferPart, kTransferPart); });
+}
+
+TEST(CASTransactionStagedCopies, EarlyCommitRefusalKeepsTransactionOpen)
+{
+    auto storage = openTxStorage();
+    auto pool = storage->store();
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, kTransferPart + "/data.bin", kTransferPayload);
+    pool->setLifecycleForTest(DB::Cas::PoolLifecycle::TransientNotLive);
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { tx->commit(DB::NoCommitOptions{}); });
+    pool->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    tx->moveFile(kTransferPart + "/data.bin", kTransferPart + "/new.bin");
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_FALSE(storage->existsFile(kTransferPart + "/data.bin"));
+    expectCommittedBlob(*storage, "all_1_1_0", "new.bin", kTransferPayload);
+}
+
+TEST(CASTransactionStagedCopies, MoveUnprovenBlobInOpenTransaction)
+{
+    auto move_unproven = []
+    {
+        auto storage = openTxStorage();
+        auto tx = storage->createTransaction();
+        dynamic_cast<DB::ContentAddressedTransaction &>(*tx).stageUnprovenBlobEntryForTest(
+            kTransferPart + "/data.bin", DB::Cas::tests::blobRefOf(1), 16);
+        tx->moveFile(kTransferPart + "/data.bin", kTransferPart + "/new.bin");
+    };
+#ifdef DEBUG_OR_SANITIZER_BUILD
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH({
+        prepareTransferDeathTest();
+        move_unproven();
+    }, "/all_1_1_0/new.bin' with no staged payload or borrowed source");
+#else
+    DB::Cas::tests::expectThrowsCodeWithMessage(
+        DB::ErrorCodes::LOGICAL_ERROR, "/all_1_1_0/new.bin' with no staged payload or borrowed source", move_unproven);
+#endif
+}
 
 /// Commits a part holding a blob entry with no pending upload and no copy source.
 void commitUnprovenBlobEntry(DB::ContentAddressedMetadataStorage & storage)
@@ -2077,3 +3612,196 @@ TEST(CASTransactionStagedCopiesDeathTest, ABlobEntryWithNoUploadAndNoSourceAbort
     }, "has neither a pending upload nor a copy source");
 }
 #endif
+
+/// ---- Removing a temporary projection directory of a part drops what this transaction staged under it ----
+
+namespace
+{
+
+/// The paths the committed part `ref` of the liveness table lists; empty when the part is absent.
+std::set<std::string> committedPaths(DB::ContentAddressedMetadataStorage & storage, const std::string & ref)
+{
+    std::set<std::string> paths;
+    const auto view = storage.partAccess()->getView({storage.liveNamespace(kLivenessUuid), ref}, DB::Cas::Freshness::ForceFresh);
+    if (view)
+        for (const auto & entry : view->manifest()->entries)
+            paths.insert(entry.path);
+    return paths;
+}
+
+}
+
+/// Merged temporary projection parts are discarded inside the parent part's transaction, with or without a trailing slash.
+TEST(CASTransactionNestedRemove, DropsStagedEntriesOfTemporaryProjections)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_120_120_0_2/";
+
+    auto tx = storage->createTransaction();
+    for (const std::string name : {"a.bin", "p_1.tmp_proj/x.bin", "p_2.tmp_proj/x.bin", "p.proj/x.bin"})
+        writeFileTx(*tx, part + name, "bytes of " + name);
+    tx->removeRecursive(part + "p_1.tmp_proj/", {});
+    tx->removeRecursive(part + "p_2.tmp_proj", {});
+    tx->moveDirectory(table + "tmp_mut_all_120_120_0_2", table + "all_120_120_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_120_120_0_2"), (std::set<std::string>{"a.bin", "p.proj/x.bin"}));
+}
+
+/// A discarded entry borrowed from another part no longer needs that part: the commit confirms nothing and succeeds
+/// after the source is dropped.
+TEST(CASTransactionNestedRemove, DropsBorrowedEntry)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_122_122_0_2/";
+    commitPartTx(*storage, table, "all_121_121_0", {{"p.proj/x.bin", "a projection column of the source"}});
+    ConfirmCounter counter(storage->store());
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "the part's own file");
+    tx->createHardLink(table + "all_121_121_0/p.proj/x.bin", part + "p_1.tmp_proj/x.bin");
+    tx->removeRecursive(part + "p_1.tmp_proj", {});
+    dropPartTx(*storage, table + "all_121_121_0");
+    tx->moveDirectory(table + "tmp_mut_all_122_122_0_2", table + "all_122_122_0_2");
+    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+
+    EXPECT_EQ(counter.calls, 0u);
+    EXPECT_EQ(committedPaths(*storage, "all_122_122_0_2"), (std::set<std::string>{"a.bin"}));
+}
+
+/// A temporary projection directory that exists only in the committed base is left alone: the discard touches staged entries only.
+TEST(CASTransactionNestedRemove, KeepsCommittedBaseEntries)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_123_123_0", {{"a.bin", "a"}, {"p_1.tmp_proj/x.bin", "x"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_123_123_0/b.bin", "b");
+    tx->removeRecursive(table + "all_123_123_0/p_1.tmp_proj/", {});
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_123_123_0"), (std::set<std::string>{"a.bin", "b.bin", "p_1.tmp_proj/x.bin"}));
+}
+
+/// A temporary projection directory holding both base and staged entries loses only the staged ones.
+TEST(CASTransactionNestedRemove, StagedOverBase)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_124_124_0", {{"a.bin", "a"}, {"p_1.tmp_proj/x.bin", "x"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_124_124_0/p_1.tmp_proj/y.bin", "y");
+    writeFileTx(*tx, table + "all_124_124_0/b.bin", "b");
+    tx->removeRecursive(table + "all_124_124_0/p_1.tmp_proj/", {});
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_124_124_0"), (std::set<std::string>{"a.bin", "b.bin", "p_1.tmp_proj/x.bin"}));
+}
+
+/// Only temporary projection directories are discarded: any other nested directory keeps its staged entries.
+TEST(CASTransactionNestedRemove, LeavesOtherNestedDirectories)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_130_130_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "d/y.bin", "y");
+    writeFileTx(*tx, part + "p.proj/x.bin", "x");
+    tx->removeRecursive(part + "d/", {});
+    tx->removeRecursive(part + "p.proj/", {});
+    tx->moveDirectory(table + "tmp_mut_all_130_130_0_2", table + "all_130_130_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_130_130_0_2"), (std::set<std::string>{"a.bin", "d/y.bin", "p.proj/x.bin"}));
+}
+
+/// The discard is not gated by admission: it proceeds while the mount refuses every gated operation. The staged payloads here
+/// are local files; removing a staging object in the store is best effort.
+TEST(CASTransactionNestedRemove, WorksWhileAdmissionRefuses)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_125_125_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "p_1.tmp_proj/x.bin", "x");
+    storage->store()->setLifecycleForTest(DB::Cas::PoolLifecycle::TransientNotLive);
+    EXPECT_NO_THROW(tx->removeRecursive(part + "p_1.tmp_proj", {}));
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR,
+        [&] { tx->removeRecursive(table + "all_999_999_0", {}); });
+    storage->store()->setLifecycleForTest(DB::Cas::PoolLifecycle::Live);
+    tx->moveDirectory(table + "tmp_mut_all_125_125_0_2", table + "all_125_125_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_125_125_0_2"), (std::set<std::string>{"a.bin"}));
+}
+
+/// On a committed and on a failed transaction the call does not change what was or will be published.
+TEST(CASTransactionNestedRemove, NoOpOnFinishedTransaction)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    {
+        auto tx = storage->createTransaction();
+        writeFileTx(*tx, table + "tmp_insert_all_126_126_0/a.bin", "a");
+        writeFileTx(*tx, table + "tmp_insert_all_126_126_0/p_1.tmp_proj/x.bin", "x");
+        tx->moveDirectory(table + "tmp_insert_all_126_126_0", table + "all_126_126_0");
+        tx->commit(DB::NoCommitOptions{});
+        EXPECT_NO_THROW(tx->removeRecursive(table + "all_126_126_0/p_1.tmp_proj", {}));
+        EXPECT_EQ(committedPaths(*storage, "all_126_126_0"), (std::set<std::string>{"a.bin", "p_1.tmp_proj/x.bin"}));
+    }
+    {
+        commitPartTx(*storage, table, "all_127_127_0", {{"data.bin", "a source dropped before the commit"}});
+        auto tx = storage->createTransaction();
+        tx->createHardLink(table + "all_127_127_0/data.bin", table + "tmp_clone_all_128_128_0/data.bin");
+        writeFileTx(*tx, table + "tmp_clone_all_128_128_0/p_1.tmp_proj/x.bin", "x");
+        dropPartTx(*storage, table + "all_127_127_0");
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { tx->commit(DB::NoCommitOptions{}); });
+        EXPECT_NO_THROW(tx->removeRecursive(table + "tmp_clone_all_128_128_0/p_1.tmp_proj", {}));
+        EXPECT_FALSE(storage->existsDirectory(table + "tmp_clone_all_128_128_0"));
+    }
+}
+
+/// Only a directory whose own name ends in the suffix is discarded: a temporary projection directory nested in another
+/// directory keeps its staged entries.
+TEST(CASTransactionNestedRemove, LeavesTemporaryProjectionNestedInAnotherDirectory)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_131_131_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "p.proj/other.tmp_proj/x.bin", "x");
+    tx->removeRecursive(part + "p.proj/other.tmp_proj", {});
+    tx->moveDirectory(table + "tmp_mut_all_131_131_0_2", table + "all_131_131_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_131_131_0_2"), (std::set<std::string>{"a.bin", "p.proj/other.tmp_proj/x.bin"}));
+}
+
+/// Staging is private to its transaction: removing the same directory through another transaction leaves it published.
+TEST(CASTransactionNestedRemove, OtherTransactionDoesNotSeeStaging)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_129_129_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "p_1.tmp_proj/x.bin", "x");
+    auto other = storage->createTransaction();
+    other->removeRecursive(part + "p_1.tmp_proj", {});
+    other->commit(DB::NoCommitOptions{});
+    tx->moveDirectory(table + "tmp_mut_all_129_129_0_2", table + "all_129_129_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_129_129_0_2"), (std::set<std::string>{"a.bin", "p_1.tmp_proj/x.bin"}));
+}

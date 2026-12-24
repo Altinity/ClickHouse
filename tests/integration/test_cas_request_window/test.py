@@ -46,8 +46,8 @@ from xml.etree import ElementTree
 import pytest
 
 from helpers.cas_paced_body import (
-    DEFAULT_RATE_BYTES_PER_S, arm_paced_body, control_call, now_mono_ms, paced_requests, record_of, release_pace, wait_body_gate,
-    wait_complete, wait_cut)
+    DEFAULT_RATE_BYTES_PER_S, arm_paced_body, control_call, now_mono_ms, paced_requests, record_of, release_pace,
+    resume_paced_on_exit, wait_body_gate, wait_body_paused, wait_complete, wait_cut, wait_upstream_ok)
 from helpers.cluster import ClickHouseCluster
 
 cluster = ClickHouseCluster(__file__)
@@ -81,23 +81,29 @@ def _wait_until(probe, timeout, describe=None):
         timeout, "" if describe is None else ": " + str(describe())))
 
 
+# `clickhouse disks --save-logs` creates `$HOME/.disks-file-history`; the home of the container's user may not exist.
+HOME_ENV = {"HOME": "/tmp"}
+
+
 @pytest.fixture(scope="module")
 def node():
     cluster.add_instance(
         "node",
         main_configs=["configs/storage_conf.xml", "configs/drop_cooldown.xml"],
         with_rustfs=True,
+        env_variables=HOME_ENV,
     )
     # `stay_alive` lets a test restart the server, which drops its cached ref tables.
     cluster.add_instance("node_stop", main_configs=["configs/storage_conf_stop.xml", "configs/drop_delay.xml",
                                                     "configs/transactions.xml", "configs/blob_upload_serial.xml"],
-                         with_rustfs=True, with_zookeeper=True, stay_alive=True)
-    cluster.add_instance("node_gc", main_configs=["configs/storage_conf_gc.xml"], with_rustfs=True)
-    cluster.add_instance("node_guard", main_configs=["configs/guard.xml"], with_rustfs=True, stay_alive=True)
+                         with_rustfs=True, with_zookeeper=True, stay_alive=True, env_variables=HOME_ENV)
+    cluster.add_instance("node_gc", main_configs=["configs/storage_conf_gc.xml"], with_rustfs=True, env_variables=HOME_ENV)
+    cluster.add_instance("node_guard", main_configs=["configs/guard.xml"], with_rustfs=True, stay_alive=True,
+                         env_variables=HOME_ENV)
     # The source of the fetches into `node_cut`: its tables are on the local disk, so a part is sent as bytes.
     cluster.add_instance("node_src", macros={"shard": "01", "replica": "node_src"}, with_zookeeper=True)
     cluster.add_instance("node_cut", main_configs=["configs/storage_conf_cut.xml", "configs/drop_delay.xml"],
-                         with_rustfs=True, with_zookeeper=True, stay_alive=True)
+                         with_rustfs=True, with_zookeeper=True, stay_alive=True, env_variables=HOME_ENV)
     cluster.base_cmd.extend(["--file", os.path.join(os.path.dirname(__file__), "docker_compose_proxy.yml")])
     try:
         cluster.start()
@@ -196,7 +202,18 @@ def test_long_body_with_a_lost_response_commits(node):
 
 
 def _remount_attempts(node):
-    return int(node.query("SELECT sum(value) FROM system.events WHERE event = 'CASRemountAttempts'").strip())
+    node.query("SYSTEM FLUSH LOGS cas_log")
+    return int(node.query("SELECT count() FROM system.cas_log WHERE event_type = 'MountRemount'").strip())
+
+
+def _window_disk_mount(node):
+    """Writer epoch and renewal state of the disk of `POLICY`. A `MountRemount` row is written when an attempt
+    ends, so a remount still in flight shows only here, as `RemountCall`."""
+    epoch, state = node.query(
+        "SELECT writer_epoch, lease_renewal_state FROM system.cas_disks WHERE disk_name IN "
+        "(SELECT arrayJoin(disks) FROM system.storage_policies WHERE policy_name = '{}') FORMAT TSV".format(POLICY)
+    ).strip().split("\t")
+    return epoch, state
 
 
 def test_slow_catalog_read_then_drop(node):
@@ -204,6 +221,7 @@ def test_slow_catalog_read_then_drop(node):
     _create(node, "slow_catalog")
     node.query("INSERT INTO slow_catalog VALUES (1, 'x')")
     remounts_before = _remount_attempts(node)
+    mount_before = _window_disk_mount(node)
     retries_before = node.count_in_log("Will retry later").strip()
     _arm(
         modes=["trickle"], methods=["GET"], path_substring=CATALOG, remaining_faults=1,
@@ -222,6 +240,8 @@ def test_slow_catalog_read_then_drop(node):
                          or node.count_in_log("Will retry later").strip() != retries_before) and settled(), timeout=60)
     trace = sorted(_stats()["trace"], key=lambda r: r["t_mono_ms"])
     assert _remount_attempts(node) == remounts_before
+    mount_after = _window_disk_mount(node)
+    assert mount_after[0] == mount_before[0] and mount_after[1] != "RemountCall", (mount_before, mount_after)
 
     slowed = trace[0]
     assert slowed["fault"] == "trickle" and slowed["method"] == "GET" and slowed["status"] == 200, trace
@@ -749,29 +769,54 @@ def test_kill_during_first_blob_upload_publishes_no_later_blob(node_stop):
 LIFE_LOG = re.compile(r"cas/ns/stream/([0-9a-f]+)/_log/")
 
 
-def _landed_log_puts(trace):
-    """The lives of the ref-log `PUT`s in `trace` that landed."""
-    return [m.group(1) for r in trace if r["method"] == "PUT" and r["status"] == 200
-            for m in [LIFE_LOG.search(r["path"])] if m]
+def _written_manifests(node, trace):
+    """The text lines of each part manifest that landed in `trace`, by namespace and manifest identity."""
+    manifests = {}
+    for r in trace:
+        if r["method"] == "PUT" and r["status"] == 200 and "/cas/manifests/" in r["path"]:
+            lines = _stored_lines(node, r["path"])
+            header = json.loads(lines[1])
+            manifests[(header["namespace"], header["epoch"], header["build"], header["ord"])] = lines
+    return manifests
 
 
-def _killed_after_first_ref_append(node, query_id, sql, settings):
-    """Runs `sql`, which creates a table and writes one part per second into it, and kills it once a ref-log append
-    has landed, so the query owns committed CAS work when it stops. Merges are stopped meanwhile. Returns the request
-    after the query ended, the life of the first append, which the caller attributes, and the length of the proxy
-    trace when the kill was sent."""
+def _committed_installs(node, trace, life):
+    """`(part, manifest identity, record)` for each committed binding that a landed ref-log record of `life` in
+    `trace` installs. A precommit binding is not one."""
+    return [(op["new_ref"], (op["new_epoch"], op["new_build"], op["new_ord"]), r)
+            for r in _landed_log_records(trace, life) for op in _log_ops(node, r)
+            if op.get("new_kind") == "committed"]
+
+
+def _lives_with_a_committed_part(node, seen):
+    """The namespace lives for which the proxy trace after `seen` has both a part manifest and the ref-log record
+    that commits it."""
+    trace = _stats()["trace"]
+    window = trace[seen:]
+    manifests = _written_manifests(node, window)
+    lives = {m.group(1) for r in window for m in [LIFE_LOG.search(r["path"])] if m}
+    return [life for life in lives
+            if any((_namespace_of(trace, life),) + identity in manifests
+                   for _, identity, _ in _committed_installs(node, window, life))]
+
+
+def _killed_after_first_committed_part(node, query_id, sql, settings):
+    """Runs `sql`, which creates a table and writes one part per second into it, and kills it once a part is
+    committed, so the query owns committed CAS work when it stops. Merges are stopped meanwhile. Returns the request
+    after the query ended, the life of that part's namespace, which the caller attributes, and the length of the
+    proxy trace when the kill was sent."""
     node.query("SYSTEM STOP MERGES")
     try:
         _arm_rules([])
         seen = len(_stats()["trace"])
         request = node.get_query_request(sql, query_id=query_id, settings=settings, timeout=120)
-        appended = _wait_until(lambda: _landed_log_puts(_stats()["trace"][seen:]), timeout=60)
+        lives = _wait_until(lambda: _lives_with_a_committed_part(node, seen), timeout=60)
         killed_at = len(_stats()["trace"])
         node.query("KILL QUERY WHERE query_id = '{}' SYNC".format(query_id))
         _wait_until(lambda: request.process.poll() is not None, timeout=60)
     finally:
         node.query("SYSTEM START MERGES")
-    return request, appended[0], killed_at
+    return request, lives[0], killed_at
 
 
 ONE_PART_PER_SECOND = {"max_block_size": 1, "max_insert_block_size": 1, "min_insert_block_size_rows": 0,
@@ -782,24 +827,18 @@ ROLLED_BACK_CSN = 2**64 - 1
 
 
 def _rolled_back_installs(node, trace, life, part):
-    """The landed ref-log records of `life` in `trace` that install `part` with a manifest, also written in
-    `trace`, whose `txn_version.txt` carries the rolled-back creation CSN."""
+    """The landed ref-log records of `life` in `trace` that commit `part` to a manifest, also written in `trace`,
+    whose `txn_version.txt` carries the rolled-back creation CSN."""
     namespace = _namespace_of(_stats()["trace"], life)
-    rolled_back = set()
-    for r in trace:
-        if r["method"] == "PUT" and r["status"] == 200 and "/cas/manifests/" in r["path"]:
-            lines = _stored_lines(node, r["path"])
-            header = json.loads(lines[1])
-            if header["namespace"] == namespace and "creation_csn: {}".format(ROLLED_BACK_CSN) in lines:
-                rolled_back.add((header["epoch"], header["build"]))
-    return [r for r in _landed_log_records(trace, life) for op in _log_ops(node, r)
-            if op.get("new_ref") == part and (op["new_epoch"], op["new_build"]) in rolled_back]
+    manifests = _written_manifests(node, trace)
+    return [record for ref, identity, record in _committed_installs(node, trace, life)
+            if ref == part and "creation_csn: {}".format(ROLLED_BACK_CSN) in manifests.get((namespace,) + identity, [])]
 
 
 def test_killed_implicit_transaction_insert_rolls_back(node_stop):
     """An `INSERT` in an implicit transaction killed after the transaction registered a part it created: the
     transaction rolls back and persists that part's rolled-back version. A ref-log record that lands after the kill
-    and before the query ends installs the registered part with a manifest whose `txn_version.txt` carries the
+    and before the query ends commits the registered part to a manifest whose `txn_version.txt` carries the
     rolled-back creation CSN. Only the row inserted before remains, the server keeps running, and the next
     transactional insert succeeds."""
     name = "txn_kill"
@@ -861,7 +900,7 @@ def test_killed_temporary_table_query_is_dropped_at_disconnect(node_stop):
     server keeps running."""
     fatal_before = int(node_stop.count_in_log("<Fatal>").strip())
     holder_errors_before = _holder_errors(node_stop)
-    request, life, killed_at = _killed_after_first_ref_append(
+    request, life, killed_at = _killed_after_first_committed_part(
         node_stop, "temporary_kill",
         "CREATE TEMPORARY TABLE temporary_kill (id UInt64, payload String) ENGINE = MergeTree ORDER BY id "
         "SETTINGS storage_policy = '{}' AS SELECT number, 'x' FROM numbers(30) WHERE sleepEachRow(1) = 0".format(STOP_POLICY),
@@ -918,8 +957,9 @@ def test_killed_replace_of_a_temporary_table_drops_the_replaced_table(node_stop)
         thread.start()
         try:
             # The fill starts after the session swapped in the new table, so a part of another life is the fill's.
-            _wait_until(lambda: [life for life in _landed_log_puts(_stats()["trace"][seen:]) if life != replaced_life],
-                        timeout=60)
+            _wait_until(
+                lambda: [life for life in _lives_with_a_committed_part(node_stop, seen) if life != replaced_life],
+                timeout=60)
             killed_at = len(_stats()["trace"])
             node_stop.query("KILL QUERY WHERE query_id = '{}' SYNC".format(query_id))
         finally:
@@ -948,7 +988,7 @@ def test_manual_gc_kill_preserves_owner_code(node_gc):
     # The first round adopts a generation; only then does a round's drain read the catalog.
     first = json.loads(node_gc.http_query("SYSTEM CAS GC RUN {}".format(GC_DISK),
                                           params={"default_format": "JSONEachRow"}, method="POST"))
-    assert first["acquired_lease"] in (1, True), first
+    assert first["status"] in ("Ok", "TooFewChanges"), first
     catalog = GC_POOL + "/cas/ref_catalog"
     control_call(cluster.proxy_url, "/config",
              {"rules": [_rule("GET", catalog, "hold")], "trace": True, "trace_path_substring": GC_POOL})
@@ -1127,7 +1167,7 @@ def _server_throttled_bytes(node):
 
 
 def _guard_mount(node):
-    rows = node.query("SELECT writer_epoch, renewal_sequence FROM system.cas_mounts WHERE disk = '{}' "
+    rows = node.query("SELECT writer_epoch, lease_renewal_number FROM system.cas_pool_members WHERE disk_name = '{}' "
                       "AND server_root_id = 'itest-cas-guard'".format(GUARD_DISK)).strip().splitlines()
     assert len(rows) == 1, rows
     return tuple(int(v) for v in rows[0].split("\t"))
@@ -1185,7 +1225,7 @@ def test_limit_applies_and_the_mount_stays_live(node_guard):
 def test_killed_transaction_rolls_back_during_a_paced_upload(node_stop):
     """An `INSERT` in an implicit transaction writes a tiny first part and a large second one, and is killed while the
     second part's body goes out paced: it ends within `STOP_BOUND_S`, and the transaction rolls back the first part.
-    A ref-log record that lands after the kill installs that part with the rolled-back creation CSN."""
+    A ref-log record that lands after the kill commits that part with the rolled-back creation CSN."""
     name = "txn_paced_kill"
     life = _create_with_life(node_stop, name)
     try:
@@ -1319,7 +1359,7 @@ SEED_PART = CUT_BODY // SEED_PARTS
 CONTROL_BODY = 2 << 20
 CONTROL_SEED_PART = CONTROL_BODY // SEED_PARTS
 CONTROL_RATE = 512 << 10
-CONTROL_MIN_LEFT_S = 1
+CONTROL_PAUSE = 256 << 10
 NO_SIGNAL_TIMEOUT_S = 60
 # The multipart cases use the `*_mp` disks, whose part size is the smallest the object store accepts: a body over two
 # parts is multipart and the claim bound is a full part (parts go out in parallel and the last one is shorter).
@@ -1384,14 +1424,15 @@ def test_proxy_paces_one_body(node_cut):
     control_call(cluster.proxy_url, "/config", {"trace": True, "trace_path_substring": "/test/selftest_paced/bystander"})
     request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_paced/", 512 << 10, rate_bytes_per_s=rate)
     request = node_cut.get_query_request(
-        "INSERT INTO FUNCTION {} SELECT randomString({})".format(_s3_function("selftest_paced", "claimed.bin"), claimed_size),
+        "INSERT INTO FUNCTION {} SELECT randomString({}) SETTINGS s3_truncate_on_insert = 1".format(
+            _s3_function("selftest_paced", "claimed.bin"), claimed_size),
         timeout=120)
     record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES, min_left_s=20)
     assert record["method"] == "PUT" and record["key"] == "/test/selftest_paced/claimed.bin", record
     assert record["content_length"] == claimed_size and record["upload_id"] is None, record
 
     # The bystander matches the armed prefix and size: it passes only if the mode disarmed after the claim.
-    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({})".format(
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({}) SETTINGS s3_truncate_on_insert = 1".format(
         _s3_function("selftest_paced", "bystander.bin"), size))
 
     def bystander_done():
@@ -1418,7 +1459,8 @@ def test_proxy_paces_one_body(node_cut):
 def test_proxy_holds_a_get_after_its_headers(node_cut):
     """`hold_get` sends the headers of the first `GET`, waits for the release and then sends half of the body."""
     size = 1 << 20
-    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({})".format(_s3_function("selftest_get", "o.bin"), size))
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({}) SETTINGS s3_truncate_on_insert = 1".format(
+        _s3_function("selftest_get", "o.bin"), size))
     control_call(cluster.proxy_url, "/config", {"hold_get": {"prefix": "/test/selftest_get/"}})
     request = node_cut.get_query_request(
         "SELECT length(x) FROM {} SETTINGS s3_max_get_rps = 0, s3_retry_attempts = 1".format(
@@ -1573,7 +1615,8 @@ def test_paced_body_claims_only_the_bodies_it_is_armed_for(node_cut):
     with pytest.raises(urllib.error.HTTPError):
         control_call(cluster.proxy_url, "/config", {"paced_body": {"prefix": "/test/selftest_claim/", "min_content_length": 0}})
     arm_paced_body(cluster.proxy_url, "/test/selftest_claim/", 1 << 20, rate_bytes_per_s=1 << 20)
-    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString(1000)".format(_s3_function("selftest_claim", "small.bin")))
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString(1000) SETTINGS s3_truncate_on_insert = 1".format(
+        _s3_function("selftest_claim", "small.bin")))
     node_cut.exec_in_container(["bash", "-c", "head -c 2000000 /dev/zero > /tmp/claim_body.bin"])
 
     def put(path, *headers):
@@ -1597,8 +1640,11 @@ def test_merge_without_a_stop_completes_paced(node_cut, staging):
     name = "ctl_merge_" + staging
     create_large_body_table(node_cut, name, staging)
     merge, record, sources, digest = start_paced_merge(
-        node_cut, name, staging, part_size=CONTROL_SEED_PART, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+        node_cut, name, staging, part_size=CONTROL_SEED_PART, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert merges_of(node_cut, name) == 1
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     _wait_until(lambda: part_names(node_cut, name, active_only=True) == [merge], timeout=NO_SIGNAL_TIMEOUT_S)
     assert payload_digest(node_cut, name) == digest
 
@@ -1609,8 +1655,11 @@ def test_mutation_without_a_stop_completes_paced(node_cut):
     name = "ctl_mutation"
     create_large_body_table(node_cut, name, "local")
     source, result_part, record, original, mutated = start_paced_mutation(
-        node_cut, name, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+        node_cut, name, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert merges_of(node_cut, name) == 1
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     _wait_until(lambda: node_cut.query("SELECT is_done FROM system.mutations WHERE table = '{}'".format(name)).strip() == "1",
                 timeout=NO_SIGNAL_TIMEOUT_S)
     assert payload_digest(node_cut, name) == mutated
@@ -1651,8 +1700,13 @@ def fsck(instance, disk):
         ["bash", "-c", "clickhouse client --format TSVWithNames --query {}".format(shlex.quote("SYSTEM CAS FSCK '{}'".format(disk)))]
     ).splitlines()
     summary = dict(zip(out[0].split("\t"), out[1].split("\t")))
-    assert "dangling" in summary, out
+    assert "blobs_missing" in summary, out
     return summary
+
+
+def missing_objects(summary):
+    """Blobs and manifest bodies a committed ref names and the pool does not hold."""
+    return int(summary["blobs_missing"]) + int(summary["manifests_missing_or_mismatched"])
 
 
 def table_namespace(instance, name):
@@ -1678,7 +1732,7 @@ def assert_namespace_holds_only_parts(instance, name, staging, namespace):
     for sub in ("detached", "moving"):
         assert list_disk_dir(instance, disk, namespace + sub) == [], sub
     assert instance.query("SELECT count() FROM system.detached_parts WHERE database = 'default' AND table = '{}'".format(name)).strip() == "0"
-    assert fsck(instance, disk)["dangling"] == "0"
+    assert missing_objects(fsck(instance, disk)) == 0
 
 
 def merges_of(instance, name):
@@ -1715,18 +1769,23 @@ def part_blocks(part):
 
 
 def start_paced_merge(instance, name, staging, part_size=SEED_PART, min_body=CUT_MIN_BODY,
-                      rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
-    """Seeds mergeable parts, arms the proxy, starts the merge and waits at the gate. Returns the result part name,
+                      rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5, *, pause_after_bytes=None):
+    """Seeds mergeable parts, arms the proxy, starts the merge and waits at the gate, or at the pause when
+    `pause_after_bytes` is set (the caller must resume it). Returns the result part name,
     the gate record, the source part names and the data digest. The selector may leave the newest part out of the
     range (a replicated table does), so the range is read from `system.merges` and checked against the sources."""
     seed_mergeable_parts(instance, name, size=part_size)
     sources = part_names(instance, name, active_only=True)
     digest = payload_digest(instance, name)
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], min_body, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], min_body, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     instance.query("SYSTEM START MERGES {}".format(name))
     merge = _wait_until(lambda: instance.query("SELECT result_part_name FROM system.merges WHERE table = '{}'".format(name)).strip(),
                         timeout=60)
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    if pause_after_bytes is None:
+        record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    else:
+        record = wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes)
     assert merges_of(instance, name) == 1
     first, last = part_blocks(merge)
     lowest = min(part_blocks(source)[0] for source in sources)
@@ -1787,20 +1846,25 @@ STATEMENT_RETURN_S = 60
 
 
 def start_paced_mutation(instance, name, staging="local", size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S,
-                         min_left_s=5):
-    """One part with one large body, a mutation that rewrites it, the proxy armed, the mutation at the gate. Returns
+                         min_left_s=5, *, pause_after_bytes=None):
+    """One part with one large body, a mutation that rewrites it, the proxy armed, the mutation at the gate, or at
+    the pause when `pause_after_bytes` is set (the caller must resume it). Returns
     the part name, the gate record, the digest of the original data and the digest the mutation produces."""
     insert_large_body(instance, name, 1, size=size)
     source = part_names(instance, name, active_only=True)
     assert len(source) == 1, source
     original = payload_digest(instance, name)
     mutated = instance.query(MUTATED_DIGEST_SQL.format(name)).strip()
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     instance.query(MUTATION_SQL.format(name), settings={"mutations_sync": 0})
     probe = "SELECT result_part_name FROM system.merges WHERE database = 'default' AND table = '{}' AND is_mutation".format(name)
     result_part = _wait_until(lambda: instance.query(probe).strip(), timeout=60)
     assert result_part.startswith(source[0] + "_"), (source, result_part)
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    if pause_after_bytes is None:
+        record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    else:
+        record = wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes)
     assert merges_of(instance, name) == 1
     return source[0], result_part, record, original, mutated
 
@@ -2117,25 +2181,28 @@ def assert_cas_namespace(instance, staging, namespace, parts):
     assert listed == sorted(parts), ("the table namespace lists other entries than the parts", listed, entries)
     for sub in ("detached", "moving"):
         assert list_disk_dir(instance, disk, namespace + sub) == [], sub
-    assert fsck(instance, disk)["dangling"] == "0"
+    assert missing_objects(fsck(instance, disk)) == 0
 
 
-def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
+def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S,
+                      *, pause_after_bytes=None):
     """A replica on the `staging` pool of `receiver` with fetches stopped, one large part inserted on `source`, the
-    proxy armed, fetches started and the fetch waited for at the gate. Returns the part name, the gate record and the
-    data digest."""
+    proxy armed and fetches started. The caller must resume a paused PUT even if the visibility check fails."""
     ddl = ("CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{}', "
            "'{{replica}}') ORDER BY id SETTINGS {}")
     source.query(ddl.format(name, name, WIDE_SETTINGS))
     receiver.query(ddl.format(name, name, WIDE_SETTINGS + ", storage_policy = '{}'".format(CUT_POLICY[staging])))
     receiver.query("SYSTEM STOP FETCHES {}".format(name))
     insert_large_body(source, name, 1, size=size)
-    part = part_names(source, name, active_only=True)[0]
+    (part,) = part_names(source, name, active_only=True)
     digest = payload_digest(source, name)
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     receiver.query("SYSTEM START FETCHES {}".format(name))
+    if pause_after_bytes is not None:
+        return part, wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes), digest
     _wait_until(lambda: fetches_of(receiver, name) == 1, timeout=60, describe=lambda: part_names(receiver, name))
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    record = wait_body_gate(cluster.proxy_url, request_id)
     assert fetches_of(receiver, name) == 1
     return part, record, digest
 
@@ -2153,12 +2220,16 @@ def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     """No-signal control of a fetch: the paced body is neither cut nor timed out and the part arrives whole."""
     name = "ctl_fetch_" + staging
     part, record, digest = start_paced_fetch(
-        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
-    # The part directory exists on the pool only as a ref after the publish, so at the gate the listing is non-empty
-    # but holds no part: the absence assertions of `assert_cas_namespace` prove "no published temporary part" only.
-    in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
-    assert in_flight == ["format_version.txt"], in_flight
+        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    # Keep the PUT incomplete throughout the listing, including the time to start clickhouse disks.
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert fetches_of(node_cut, name) == 1
+        in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
+        # Even an empty table has `format_version.txt`, so a missing directory must fail this check.
+        # A part appears only once its ref is published. Neither `tmp-fetch_*` nor the final name should appear yet.
+        assert in_flight == ["format_version.txt"], in_flight
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
 
 
@@ -2188,8 +2259,8 @@ def timed_byte_fetch(source, receiver, name, staging, source_settings="", receiv
     assert_cas_namespace(receiver, staging, table_namespace(receiver, name), [part])
     receiver.query("SYSTEM FLUSH LOGS part_log")
     durations = receiver.query(
-        "SELECT duration_ms FROM system.part_log WHERE database = 'default' AND table = '{}' "
-        "AND event_type = 'DownloadPart' AND part_name = '{}' AND error = 0".format(name, part)).split()
+        "SELECT duration_ms FROM system.part_log WHERE table_uuid = '{}' "
+        "AND event_type = 'DownloadPart' AND part_name = '{}' AND error = 0".format(_table_uuid(receiver, name), part)).split()
     assert len(durations) == 1, durations
     return int(durations[0]) / 1000.0
 
@@ -2241,7 +2312,7 @@ def test_drop_table_cuts_the_fetch_upload(node_cut, node_src, staging):
 def assert_dropped_and_clean(instance, name, staging, namespace):
     """The table is gone, the pool has no dangling blob and the table's namespace on it is absent or empty."""
     assert instance.query("SELECT count() FROM system.tables WHERE database = 'default' AND name = '{}'".format(name)).strip() == "0"
-    assert fsck(instance, CUT_DISK[staging])["dangling"] == "0"
+    assert missing_objects(fsck(instance, CUT_DISK[staging])) == 0
     entries = list_disk_dir_or_absent(instance, CUT_DISK[staging], namespace)
     record_measurement("drop_" + name + "_namespace_after", entries=entries)
     assert entries in (None, []), "the dropped table's namespace still lists {}".format(entries)
@@ -2264,15 +2335,21 @@ def part_disks(instance, name):
     return instance.query("SELECT disk_name FROM system.parts WHERE database = 'default' AND table = '{}' AND active".format(name)).split()
 
 
-def start_paced_move(instance, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
-    """Returns the part name, the gate record and the data digest of a move that is going out at the gate."""
+def start_paced_move(instance, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5,
+                     *, pause_after_bytes=None):
+    """Returns the part name, the gate record and the data digest of a move that is going out at the gate, or paused
+    at `pause_after_bytes` (the caller must resume it)."""
     seed_ttl_move(instance, name, staging, size=size)
     part = part_names(instance, name, active_only=True)[0]
     digest = payload_digest(instance, name)
-    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s,
+                                pause_after_bytes=pause_after_bytes)
     instance.query("SYSTEM START MOVES {}".format(name))
     _wait_until(lambda: moves_of(instance, name) == 1, timeout=60, describe=lambda: part_disks(instance, name))
-    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    if pause_after_bytes is None:
+        record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    else:
+        record = wait_body_paused(cluster.proxy_url, request_id, pause_after_bytes)
     assert moves_of(instance, name) == 1
     return part, record, digest
 
@@ -2289,8 +2366,11 @@ def test_move_without_a_stop_completes_paced(node_cut, staging):
     """No-signal control of a policy move: the paced body is neither cut nor timed out and the part is on the pool."""
     name = "ctl_move_" + staging
     part, record, digest = start_paced_move(
-        node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+        node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, pause_after_bytes=CONTROL_PAUSE)
+    with resume_paced_on_exit(cluster.proxy_url, record):
+        assert moves_of(node_cut, name) == 1
     wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    wait_upstream_ok(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
     assert_move_completes(node_cut, name, staging, part, digest)
 
 

@@ -9,30 +9,33 @@ doc_type: 'reference'
 
 # CAS architecture — blob protocol {#blob-protocol}
 
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
+
 A blob is the unit of content-addressed storage: one part file's bytes, keyed by a hash of its
-own content. This page covers how a blob is published or reused, what a deletion intent is, and
-how a writer and a `GC` round racing over the same blob are kept safe without ever comparing
-multi-gigabyte bodies. Object layout and the durable object kinds are covered on the
-[overview page](/antalya/cas/architecture/); `GC`'s fold and round structure is covered on the
+own content. This page covers how a writer publishes or reuses a blob, what a deletion intent is, and
+how a writer and a `GC` round that race over the same blob stay safe without comparing blob bodies.
+The user pages call a blob that `GC` has marked "condemned". Object layout and the object kinds are
+on the [overview page](/antalya/cas/architecture/). `GC`'s fold and round structure is on the
 [GC page](/antalya/cas/architecture/garbage-collection).
 
-The protocol is generation 4 of the pool format. A pool below generation 4 is refused at every open
-and is converted once, offline, by `clickhouse-disks cas-migrate-pool`
-(see [migrating a pool to generation 4](/antalya/cas/operations/migration)). Servers of different
-protocol versions never share a pool.
+The protocol needs pool format generation 4. Every open refuses a pool below it. Servers with
+different protocol versions never share a pool. [Converting an existing pool](#convert-pool) is
+covered below.
 
 ## Publishing and reusing a blob {#conditional-write-sequence}
 
-Every blob body lives at a key derived purely from its content hash
-(`blobs/<algo>/<hex[0:2]>/<hex>`, `Layout::blobKey`). Because the key already encodes the digest,
-concurrent writers may safely replace one physical incarnation with another carrying the same
-logical payload. Blob publication therefore needs no create-if-absent condition and returns no
-incarnation token. A writer writes **one** object per new blob, the body, and never writes
-metadata next to it.
+Every blob body lives at a key derived from its content hash
+(`blobs/<algo>/<hex[0:2]>/<hex>`, `Layout::blobKey`). `<algo>` is `ch128`, `xxh3` or `sha256`. The
+key already encodes the digest, so concurrent writers may replace one physical incarnation with
+another that carries the same logical payload. Blob publication therefore needs no create-if-absent
+condition and returns no incarnation token. A writer writes **one** object per new blob, the body,
+and nothing next to it.
 
-`GC` warns about a blob it is about to delete by creating a [deletion intent](#deletion-intent):
-a tiny object keyed by the exact incarnation of the body. A writer reads the intent to learn
-whether the body in front of it may be reused.
+`GC` marks a blob it is about to delete with a [deletion intent](#deletion-intent): a small object
+keyed by the exact incarnation of the body. A writer reads the intent to learn whether the body in
+front of it may be reused.
 
 ```mermaid
 sequenceDiagram
@@ -63,8 +66,9 @@ sequenceDiagram
 
 Ordered steps in `PartWriteTxn::ensureBlobPresent`:
 
-1. `requireAlive()` — the build is not abandoned, the namespace not dropped, the writer epoch
-   still live. The precommit edge of the part is durable before the first blob request.
+1. `requireAlive` checks that the build is not abandoned, the namespace not dropped and the writer
+   epoch still live. The code also refuses to start unless the precommit of the part is durable
+   (`PrecommitState::Durable`), so the precommit edge precedes the first blob request.
 2. **Mandatory observation.** Every physical materialization begins with one blob `HEAD`, regardless
    of size, provider, staging backend, or whether another writer probably uploaded the same hash.
 3. **Absent body:** publish. No other request.
@@ -75,10 +79,10 @@ Ordered steps in `PartWriteTxn::ensureBlobPresent`:
      transition deletes the old intent after condemning the new body. The writer adopts the body, because its
      precommit edge was durable before the `HEAD`, so the next destructive cut counts it (see
      [the writer-versus-GC race](#writer-gc-race)). It records a `Materialized` dependency proof without retaining
-     the token (event `blob_reuse_adopt`, counter `CASBlobBodyPutAvoided`).
+     the token (`system.cas_log` event `BlobReuse`).
    - **The intent exists:** the body may be about to be deleted. The writer publishes its own
-     source bytes under a fresh `incarnation_tag` (event `blob_reuse_resurrect`, counter
-     `CASBlobReuseIntentPresent`). It never reads or revives the condemned body.
+     source bytes under a fresh `incarnation_tag` (events `BlobIntentObserve`, then `BlobWrite` with
+     `reason` `IntentPresent`). It never reads or revives the condemned body.
    - **The token has no canonical form** (a well-formed token that names no incarnation, such as a
      weak `W/` ETag): no intent can be keyed by it, so the body is never adopted. The writer publishes
      (counter `CASBlobReuseTokenRejected`, one `ERROR` line per mount).
@@ -95,13 +99,14 @@ Ordered steps in `PartWriteTxn::ensureBlobPresent`:
    client's retries.
 7. `BlobSource::beginPublication` consumes the shared, monotonic `publication_attempted` state
    before backend I/O. A lost response cannot re-enable verbatim copy on a later attempt.
-8. Retryable or ambiguous failures restart at `HEAD`: up to 8 attempts, each with a fresh envelope.
-   Each `HEAD` and intent `GET` has its own request window (`cas_request_window_ms`, default 120 s);
-   the loop has no time limit of its own; 8 attempts are its count. An attempt already started can run longer: each creating
-   request waits up to the disk's `request_timeout_ms`, and multipart part uploads keep their own
-   retries. A write can therefore take longer than one request window before it fails with a
-   retryable error. No
-   dependency proof is recorded until the body was adopted or the publication completed.
+8. Retryable or ambiguous failures restart at `HEAD`, up to 8 attempts, each with a fresh envelope.
+   The restart waits a backoff first (`Retry::backoff`). A deterministic failure, or a build that
+   the mount does not admit any more, ends the loop at once. Each `HEAD` and intent `GET` has its own request
+   window (`cas_request_window_ms`). The loop has no time limit of its own; its limit
+   is the 8 attempts. A started attempt can run longer: each creating request waits up to the disk's
+   `request_timeout_ms`, and multipart part uploads keep their own retries. A write can therefore
+   outlast one request window before it fails with a retryable error. The writer records no
+   dependency proof until the body was adopted or the publication completed.
 
 **Reads go to the store.** The `HEAD` is sent after the precommit edge is durable, and the intent
 `GET` after the `HEAD` answered. No cache answers either, and no step reuses the answer of a request
@@ -138,12 +143,11 @@ is allowed to stand in for that check. This follows the same rule everywhere in 
 is *proven* by hash equality, never *inferred* by a cheap signal, and re-hashing on read is the
 identity primitive wherever the correctness of a decision depends on it.
 
-The blob content hash is pluggable per pool, fixed at pool creation: `cas_blob_hash` selects
-`cityhash128` (default), `xxh3-128`, or `sha256` (`parseBlobHashAlgo`,
+The blob content hash is pluggable per pool, fixed at pool creation for new writes: `cas_blob_hash` selects
+`cityhash128`, `xxh3-128`, or `sha256` (`parseBlobHashAlgo`,
 `Primitives/CasBlobDigest.h`). A blob is identified by the pair `BlobRef = (BlobHashAlgo, digest)`,
 never by a bare digest — a bare digest is ambiguous once more than one algorithm can appear in a
-pool. `cas_blob_hash_allow_new` gates admitting a second algorithm into an already-populated pool's
-`algos_used` set; it defaults to off.
+pool. `cas_blob_hash_allow_new` permits adding another algorithm to the `algos_used` set of an already-populated pool. A writer picks one of the admitted algorithms. Equal payloads under two algorithms are two blobs.
 
 `cityhash128` is not cryptographically collision-resistant. A pool whose users are mutually
 untrusted, and insert only through trusted servers, should run `sha256` — CAS enforces no policy choice here; the operator picks
@@ -171,7 +175,7 @@ intent: the replacement has another token and therefore another intent key.
 gone from the key: once the body is gone and a later round's reference cut still shows no reference,
 or, for a blob referenced again, once a `HEAD` sent after the round's cut shows another token. A
 writer that observed the body before it was deleted, and reads the intent afterwards, would otherwise
-find nothing and adopt a body that no longer exists. An intent can also outlive a *live* body: a blob
+find nothing and adopt a body that is gone. An intent can also outlive a *live* body: a blob
 that is referenced again while its body still has the condemned token keeps its intent, and the next
 writer that finds the body uploads it once more instead of adopting it. Such an intent with no `GC`
 state is an [orphan](/antalya/cas/architecture/garbage-collection#orphan-intents) that a later round
@@ -179,8 +183,7 @@ adopts and removes once the blob is unreferenced again.
 
 ## The writer-versus-GC race {#writer-gc-race}
 
-This is the interleaving that gets the most reviewer attention, because a writer and a `GC` round
-can legitimately disagree about whether a blob is still needed. `GC` reclaims a blob over three
+A writer and a `GC` round can disagree about whether a blob is still needed. `GC` reclaims a blob over three
 rounds, each deciding from a reference cut taken in that round:
 
 ```mermaid
@@ -201,25 +204,25 @@ sequenceDiagram
     W->>S3: HEAD blob (present, token t1)
     W->>S3: GET intent for t1
     alt intent absent
-        W->>W: adopt the body; next cut sees in-degree >= 1
+        W->>W: adopt the body, next cut sees in-degree >= 1
     else intent present
         W->>S3: PUT blob unconditional re-upload, fresh incarnation tag, token t2
     end
+    Note over GC: round n+1 -- the writer's precommit is counted, in-degree >= 1
     end
 
-    Note over GC: round n+1 -- the cut still shows 0
+    Note over GC: round n+1 without a writer -- the cut still shows 0
     GC->>S3: HEAD blob
     alt still t1
         GC->>S3: DELETE blob If-Match t1
         Note over GC: commit records standing(t1)
+        Note over GC: round n+2 -- a cut taken after the standing commit still shows 0
+        GC->>S3: DELETE blob-intents/.../t1
+        Note over GC: the row is dropped
     else replaced by t2
         GC->>S3: PUT intent for t2, DELETE intent for t1
         Note over GC: commit records pending(t2)
     end
-
-    Note over GC: round n+2 -- a cut taken after the standing commit still shows 0
-    GC->>S3: DELETE blob-intents/.../t1
-    Note over GC: the row is dropped
 ```
 
 `GC` keeps one row per blob: `candidate(t)` while the intent for `t` is not confirmed, `pending(t)` once it
@@ -229,8 +232,8 @@ are in [condemnation and deletion](/antalya/cas/architecture/garbage-collection#
 The invariant that makes every interleaving safe: **revival is re-publication only — never `GET` a
 condemned object to revive it.** A writer that finds an intent does not reuse the existing body;
 it re-uploads its own source bytes under a fresh `incarnation_tag`, producing a new token that no
-prior exact-token delete can name. `GC` never streams a body it might delete, and a writer never
-trusts a body it did not itself just write.
+prior exact-token delete can name. A writer that finds the body without an intent reuses it, and its
+precommit edge protects it from the next cut on. `GC` never streams a body it might delete.
 
 Why this closes the race in both directions:
 
@@ -249,23 +252,25 @@ Why this closes the race in both directions:
   is gone. Another token proves `t` was replaced; an absent body does not.
 - A writer that **replaces a condemned incarnation** changes the token. A stale exact-token delete
   of `t1` then answers `Mismatch` and reclaims nothing — the delete names an exact incarnation,
-  never "the object at this key". The next round sees the new token `t2` at zero in-degree and
-  condemns it, with its own intent.
+  never "the object at this key". If a later cut still shows no reference, `GC` condemns
+  `t2` with its own intent.
 - The intent outlives the body until a cut taken after `standing` was committed still shows no
   reference. Any writer that read the old body has its edge in that cut, so the blob is spared.
 - `GC` never removes an intent because a body is absent, and never in the job that deletes the
-  body. A request that is refused or unanswered fails the round before its commit and the row keeps
-  its state; a missing answer is never read as absence.
-- A round whose destruction is suppressed (an anomaly, a hold, an incomplete frontier, or a `gc/state` that no
-  longer shows the leased version) deletes no body and no intent. Fresh condemnations and transitions still create
+  body. A refused request, or a `HEAD` or delete without an answer, fails the round before its commit and
+  the row keeps its state. An intent create without an answer leaves a `candidate` for a later round. A missing
+  answer is never read as absence.
+- A round whose destruction is suppressed (an anomaly, a hold, an incomplete frontier, a stop request, or a
+  `gc/state` that does not show the leased version: another version, absent, or no answer with `NETWORK_ERROR`) deletes no body and no intent. Fresh condemnations and transitions still create
   intents and write rows; a carried `candidate` row waits for an unsuppressed round to create its intent.
 
 Both directions degrade to a spurious re-upload or a no-op delete. Neither can lose data or leave
 a dangling manifest entry.
 
-**One asymmetry worth flagging:** on a local emulated disk `publishBlob` materializes the full
-`[header][payload]` in memory. These publications are serialized, so at most one body is held whole
-in RAM at a time. Native object storage streams and can use multipart.
+A local emulated disk publishes without holding the body in memory. It streams the envelope and a
+bounded copy of the payload into a temporary file outside `blobs/`, checks the byte count, and
+renames the file into place (`ObjectStorageBackend::emuPublishBlobAtomically`). A listing of `blobs/`
+never shows a half-written body. Native object storage streams to the store and can use multipart.
 
 ### Copies that do not read the body {#copies-without-reading}
 
@@ -297,21 +302,15 @@ The raw token, as the store returned it, is used only as the `If-Match` value of
 - Correctness rests on a body token never recurring at a key. A store whose tokens can recur must
   not host a pool.
 
-## Deterministic artifacts and the adoption pin {#deterministic-artifacts}
+## Deterministic artifacts {#deterministic-artifacts}
 
 Some CAS objects are a pure function of their inputs: the `GC` source-edge run files (`cas_run`)
 and fold seals (`cas_fold_seal`). For these, `putDeterministicArtifact`
 (`Gc/CasBlobInDegree.cpp`) is the write-once helper:
 
-```cpp
-if (backend.putIfAbsent(key, bytes).outcome == PutOutcome::PreconditionFailed)
-{
-    const auto existing = backend.get(key);
-    if (!existing || existing->bytes != bytes)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, ...);
-    /// byte-equal => our own deterministic replay; adopt (no-op).
-}
-```
+On a conflict it looks at the occupant the conflict observed. Equal bytes are our own replay and are adopted.
+Different bytes, or an occupant that reads as absent, raise `CORRUPTED_DATA`. When nothing was observed, the
+conflict propagates as a write failure. Nothing is re-encoded.
 
 The idempotency argument: identical inputs produce byte-identical output, so a replayed round —
 leader deposed mid-round, round `CAS` aborted, crash-restart — re-derives exactly the same bytes.
@@ -319,30 +318,38 @@ A 412 therefore means "already occupied by our own replay", verified by comparin
 bytes, not inferred from occupancy alone as blob uploads do. Divergent bytes are impossible under
 correct operation and fail closed as `CORRUPTED_DATA`.
 
-This is the format-evolution **adoption pin**, documented in the persisted-format registry
-(`Formats/README.md`): on a `putDeterministicArtifact` conflict, the writer re-encodes at the `v`
-of the *existing* object rather than at its own current build's version, so two writers on
-different builds replaying the same deterministic round still land on byte-identical output.
-
 The helper is explicitly **not** for observation-bearing artifacts — `GC` outcome logs carry
 `HEAD`-observed tokens on which two observers may legitimately disagree, so those use
 first-durable-write-wins byte-adopt semantics instead. And a blob body can never use this path:
 the fresh-tag rule means two attempts at the same logical create are allowed to legitimately
 differ, which is exactly what `putDeterministicArtifact`'s divergence check would reject.
 
+## Converting an existing pool {#convert-pool}
+
+`cas-migrate-pool` (`Tools/CasMigratePool.cpp`) converts a pool that has no deletion intents. Such a
+pool can hold bodies that a legacy marker or a `GC` row condemns. The tool creates their intents
+before it raises the format floor, so the [writer-versus-GC rule](#writer-gc-race) holds from the first
+start of a server of this build. Operator steps are on the [upgrade page](/antalya/cas/operations/upgrade#convert).
+The output lines are in the [tool reference](/antalya/cas/reference/tools#output-migrate-pool).
+
+Three orderings make the conversion safe. The step names are those of the tool's output:
+
+1. **Intents before the floor.** Every body that a legacy marker or a `GC` row condemns gets a confirmed intent (M5)
+   before the reader floor goes up (M6 and M8). A `pending` row also gets one for its own token, when its body is gone
+   or replaced. The first failure stops the run before M6.
+2. **Members are checked before and after the floor goes up.** The tool waits until no member is live and nothing moves
+   (M2). Then it rewrites `gc/state` at generation 4, which an older `GC` refuses to read (M6). If `gc/state` changed
+   before this write, the run starts again at M2. The tool then checks the mount slots, the `GC` lease and the
+   heartbeat again (M7). It raises `_pool_meta` to generation 4 and checks them once more (M8). A member that moved is
+   an error.
+3. **Markers go last.** No server of generation 4 reads them, so servers may start after M8, before M9 ends. On
+   local object storage they wait until the tool exits. M9 removes each legacy marker after a `HEAD`,
+   conditional on the token that `HEAD` returned. A marker that changed in between stays.
+   `cas-fsck --fix legacy-markers` does the same.
+
+By default a body that nothing condemns gets an intent too, also before the floor goes up (M4). `--trust-clean-markers`
+skips those bodies, and is honoured only from reader format 3. It is not safe on a pool where a 26.6 `GC` ran.
+
 ## Settings {#settings}
 
-The disk configuration element is shared by several consumers. The `CAS` settings below carry the
-`cas_` prefix; the deliberately bare `gcs_max_conditional_put_bytes` is an S3 client setting.
-
-| Setting | Controls | Default |
-|---|---|---|
-| `cas_blob_hash` | Pool blob content-hash function (`cityhash128` \| `xxh3-128` \| `sha256`); fixed at pool creation | `cityhash128` |
-| `cas_blob_hash_allow_new` | Explicit opt-in to admit a new hash algorithm into an existing pool's `algos_used` | `false` |
-| `cas_staging_backend` | Blob staging backend (`local` \| `s3`); `s3` is opt-in | `local` |
-| `cas_scratch_path` | Server-local scratch directory for the local-staging write-buffer spill; a relative value is anchored to the server data path | `<clickhouse-path>/disks/<disk_name>/cas_scratch/` |
-| `gcs_max_conditional_put_bytes` | Largest conditional non-blob `PUT` on a generation-token store, covering create-if-absent artifacts and conditional replacements; unconditional blob publication is not subject to this cap | 1 GiB |
-
-`GC`-round budgets that gate condemnation and reclaim of these same blobs (intent creates, body
-deletes, intent sweep) live on the GC architecture page, not here — they govern the `GC` side of the
-race in [Writer-versus-GC race](#writer-gc-race), not the write path.
+For disk settings and defaults (`cas_blob_hash`, `cas_staging_backend`, `cas_scratch_path`, `gcs_max_conditional_put_bytes`), see [configuration](/antalya/cas/configuration). For staging and inline placement, see the [part lifecycle](/antalya/cas/architecture/part-lifecycle#protocol).

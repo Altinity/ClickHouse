@@ -1,480 +1,408 @@
 ---
-description: 'SQL-first CAS debugging: live investigation queries against cas_log/cas_gc_log/cas_mounts/blob_storage_log, SYSTEM CAS FSCK/GC RUN/GC STOP-START/FORGET, and the offline clickhouse-disks tools for when the server cannot answer.'
-sidebar_label: 'Debugging'
-sidebar_position: 4
+description: 'Investigate a CAS incident with SQL: recipes over system.cas_log, system.cas_gc_log, system.cas_gc, system.cas_pool_members and system.blob_storage_log, how to see what a GC stop or a rebuild did, and what to collect for a bug report.'
+sidebar_label: 'Investigation'
+sidebar_position: 9
 slug: /antalya/cas/operations/debugging
-title: 'CAS Operations — Debugging'
+title: 'CAS investigation'
 doc_type: 'guide'
 ---
 
-# Operations — debugging {#debugging}
+# Investigation {#debugging}
 
-Debugging a content-addressed (`CAS`) incident starts on a **live server**, with SQL: the three
-system tables plus `SYSTEM CAS` commands cover reachability checks, forced GC rounds, and
-per-object/per-round forensics without ever touching the bucket directly. The offline
-`clickhouse-disks` tools at the [end of this page](#offline-tools) are the fallback for when SQL
-cannot reach the pool at all — the server is down, or the access is deliberately read-only forensic.
+This page answers questions about a [`CAS`](/antalya/cas/how-it-works#glossary) incident with SQL on a running server. Use it when the [troubleshooting index](/antalya/cas/operations/troubleshooting) did not solve a symptom, or when you collect evidence for a bug report.
 
-## Investigating on a live server {#live-investigation}
+- Statement syntax, output columns and refusals: [`SYSTEM CAS` statements](/antalya/cas/reference/statements).
+- Tools that work without a server: [offline tools](/antalya/cas/reference/tools).
+- The queries use the disk name `cas`. Replace it, and every `<...>` value, with yours.
+- `system.cas_log` and `system.cas_gc_log` exist only if the server config has the `cas_log` and `cas_gc_log` sections: [enable the log tables](/antalya/cas/operations/monitoring#enable-logs).
+- Each server writes its own log rows. Run a query on the server that did the work. Run `SYSTEM FLUSH LOGS` first to see the newest rows.
 
-See [monitoring](/antalya/cas/operations/monitoring#system-tables) for the three system tables'
-grain and general health queries; this section is investigation queries for a specific incident,
-not a health dashboard.
+## What are you investigating {#what-are-you-investigating}
 
-### What happened to this part or blob {#part-blob-history}
+| Question | Recipe |
+|---|---|
+| Keep `GC` from deleting an object while you look | [Hold `GC`](#hold-gc) |
+| What happened to this part or blob? | [Part or blob history](#part-blob-history) |
+| A query failed with `CAS_OWNERSHIP_CONFLICT` | [Ownership conflict](#ownership-conflict) |
+| Space does not come back. Why does `GC` not delete? | [Why `GC` does not reclaim](#why-not-reclaiming) |
+| How much does deduplication save? | [Size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup) |
+| Does `GC` keep up? | [`GC` progress](#gc-progress) |
+| What did one `GC` round do? | [One `GC` round](#gc-round-detail) |
+| Dropped tables pile up | [The backlog grows](/antalya/cas/operations/troubleshooting#dropped-tables-growing) |
+| Departed members slow `GC` | [Departed members](/antalya/cas/operations/troubleshooting#many-departed-members) |
+| What did `GC STOP` or `GC REBUILD` do? | [After a stop or a rebuild](#gc-stop-rebuild-outcome) |
+| A round fails with `GC bookkeeping is corrupt` | [`GC` refuses its bookkeeping](#gc-bookkeeping-corrupt) |
+| `GC` logs `destructive work SUPPRESSED`; `Creating` rows | [`Creating` rows in the catalog](#creating-catalog-rows) |
+| Which servers use the pool? Who holds a mount lease? | [Pool members](#who-holds-mount) |
+| What did the mount lease do at 03:12? | [Renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow) |
+| Why is an insert slow? What did it cost? | [Slow inserts](#slow-inserts-latency) |
+| Is the pool consistent? | [Check the pool](#sql-fsck) |
+| The server cannot answer | [When the server is down](#offline-tools) |
+| What to send with a bug report | [What to collect](#filing-a-bug) |
 
-`system.cas_log` carries one row per writer/GC decision, keyed by `ref_name` (a part name) or
-`object_hash` (a blob's content hash):
+## Hold `GC` {#hold-gc}
+
+**Do this first when a finding says data may be lost.** Stop `GC` while you look at an object that must not be condemned or deleted. A stop on one server does not protect the object: another server can take over `GC`, and a manual `SYSTEM CAS GC RUN` still runs on a stopped scheduler.
+
+1. Run this on every server that can lead the pool. Make sure nobody runs `SYSTEM CAS GC RUN`.
+
+    ```sql
+    SYSTEM CAS GC STOP cas;
+    ```
+
+2. Wait until each `STOP` returns. It waits for the round in flight.
+3. Check that `system.cas_gc` shows `state = 'Stopped'` on each of them. Write down which servers you stopped.
+4. Investigate. Do not restart these servers meanwhile: a restart starts `GC` again.
+5. Start `GC` again only when you have clearance to let deletion go on, and only on the servers you stopped:
+
+    ```sql
+    SYSTEM CAS GC START cas;
+    ```
+
+What a stop interrupts and what it does not: [`GC STOP` and `START`](/antalya/cas/reference/statements#sql-gc-stop-start).
+
+## Part or blob history {#part-blob-history}
+
+`system.cas_log` has one row per decision of a writer or of `GC`. Search by part name or by [blob](/antalya/cas/how-it-works#glossary) hash.
+
+By part name:
 
 ```sql
-SELECT event_time_microseconds, event_type, outcome, reason, object_kind, object_hash, token, round, detail
+SELECT event_time_microseconds, event_type, status, reason, manifest_id, blob_hash, object_version, gc_round_number, error
 FROM system.cas_log
-WHERE disk_name = 'cas' AND ref_name = '<part_name>'
+WHERE disk_name = 'cas' AND (ref_name = '<part_name>' OR old_ref_name = '<part_name>')
 ORDER BY event_time_microseconds;
 ```
 
+By blob hash:
+
 ```sql
-SELECT event_time_microseconds, event_type, outcome, reason, ref_name, round, detail
+SELECT event_time_microseconds, event_type, status, reason, ref_name, gc_round_number, gc_condemn_round_number, error
 FROM system.cas_log
-WHERE disk_name = 'cas' AND object_kind = 'blob' AND object_hash = '<hex_digest>'
+WHERE disk_name = 'cas' AND blob_hash = '<algorithm>:<hex_digest>'
 ORDER BY event_time_microseconds;
 ```
 
-`outcome` (`ok`, `adopt`, `resurrect`, `deleted`, `replaced`, `spared`, `absent`, `zeroed`,
-`skipped`) and `reason` are the two columns to read first; `detail` is a
-`Map(LowCardinality(String), String)` of decision-specific facts (`condemn_round`,
-`superseded_token`, `code`, `site`) worth `arrayJoin(detail)` when the summary columns alone do not
-explain the decision. A `ref_move` row (a committed part renamed in place) is keyed by the old part name
-and carries the new one in `detail['dst_ref']`, so a search by the final name must also match `dst_ref`. See [`system.cas_log`](/operations/system-tables/cas_log) for the full column
-reference.
+How to read the result:
 
-### A query failed with CAS_OWNERSHIP_CONFLICT {#ownership-conflict}
+- Read `event_type`, `status` and `reason` first. `error` has the detail.
+- A `RefMove` row is a part renamed in place. It has the new name in `ref_name` and the old name in `old_ref_name`, so a search by the old name must match both columns.
+- All columns, event types and reasons: [`system.cas_log`](/operations/system-tables/cas_log).
 
-Error code 1039. The committed reference a writer had read was moved, dropped or repointed by another
-writer before the writer's own change landed: a rename found the destination name already committed
-with other content, the source renamed away, or a live precommit under the destination; a standalone
-write into a committed part found the part renamed or dropped meanwhile. The source part is untouched;
-a destination reference the failed cross-table rename itself created is taken back.
+## Ownership conflict {#ownership-conflict}
 
-The writer must re-resolve the part before trying again. Background work (replication queue entries,
-merges, mutations) retries on its own and records the message in `system.replication_queue.last_exception`;
-a user command (`ATTACH PART`, `MOVE PARTITION TO TABLE`, `ALTER ... MATERIALIZE`) reports the error
-and is rerun by the user. A conflict that repeats on every retry names two parts that really collide
-under one name — look at both sides:
+`CAS_OWNERSHIP_CONFLICT` (code 1039) means another writer moved, dropped or repointed a part between the read and the write of this writer. Examples: a rename finds the destination name taken by other content, or the part was renamed or dropped meanwhile.
+
+Who retries:
+
+- Background work of a replicated table retries by itself. The message is in `system.replication_queue.last_exception`.
+- A plain `MergeTree` table has no queue: read the server log for its merges and mutations.
+- A user command (`ATTACH PART`, `MOVE PARTITION TO TABLE`, `ALTER ... MATERIALIZE`) is not retried. Do the check below before you run it again.
+
+A failed rename across tables can leave the destination committed. Before you retry, check both names, their tables and their manifests. Do not assume the source still names the same part.
+
+A conflict that repeats on every retry means two parts really collide under one name. Look at both:
 
 ```sql
-SELECT event_time_microseconds, event_type, ref_name, detail['dst_ref'] AS dst_ref, reason
+SELECT event_time_microseconds, event_type, status, reason, ref_name, old_ref_name, error
 FROM system.cas_log
-WHERE disk_name = 'cas' AND (ref_name IN ('<src_part>', '<dst_part>') OR detail['dst_ref'] IN ('<src_part>', '<dst_part>'))
+WHERE disk_name = 'cas' AND (ref_name IN ('<src_part>', '<dst_part>') OR old_ref_name IN ('<src_part>', '<dst_part>'))
 ORDER BY event_time_microseconds;
 ```
 
-`ProfileEvents.CASOwnershipConflict` counts every refusal.
+`system.errors` counts every such refusal under `CAS_OWNERSHIP_CONFLICT`.
 
-### Why GC is not reclaiming {#why-not-reclaiming}
+## Why `GC` does not reclaim {#why-not-reclaiming}
 
-Two questions, in order: is this node's scheduler leading, and did its recent rounds actually fold?
+Answer two questions in order: does this server lead `GC`, and did the recent rounds finish?
 
 ```sql
-SELECT server_root_id, is_leader, state, last_success_age_seconds, pending_reclaim
-FROM system.cas_mounts WHERE disk = 'cas';
+SELECT server_root_id, is_leader, state, leader_server_root_id, last_success_time,
+       dateDiff('second', last_success_time, now()) AS last_success_age_seconds
+FROM system.cas_gc WHERE disk_name = 'cas';
 
-SELECT event_time, outcome, candidates_marked, entries_condemned, entries_intent_confirmed,
-       entries_bodies_deleted, entries_body_delete_failed, anomalies
+SELECT event_time, status, error, blobs_newly_condemned, blobs_scheduled_for_deletion,
+       blob_deletes_answered, blob_delete_failures, is_deletion_suppressed, anomalies
 FROM system.cas_gc_log
-WHERE event_type = 'Finish' AND disk_name = 'cas'
+WHERE event_type = 'RoundFinish' AND disk_name = 'cas'
 ORDER BY event_time DESC LIMIT 10;
 ```
 
-A `NULL` `last_success_age_seconds` means this server's GC has not completed a round as leader since it
-started. A `0`/`false` `is_leader` means this node never reclaims for this disk — check the peer that holds
-leadership instead. A steady `entries_condemned` with `entries_intent_confirmed` stuck at `0` means objects
-are being found but their deletion intents are never confirmed: check `CASGCIntentUnconfirmedCarry` and
-the bucket's rights on `blob-intents/` (see [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete)).
-A store that refuses an intent create or an intent delete outright fails the round instead: the `Finish` row carries
-the store's error in `error`, and the fix is the credential's rights on `blob-intents/` (see
-[rights on `blob-intents/`](/antalya/cas/operations/migration#migrate-generation-4-rights)).
-A body that `GC` cannot decode is neither condemned nor deleted: `CASGCUndecodableBlobBody` counts it, and the key is in
-the log and in a `corrupt_decode` event of `system.cas_log` (see
-[a body `GC` cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body)).
-A specific blob's own story — was it ever condemned, spared, or is it not being seen at all — is the
-per-object query in the previous section, filtered to `object_kind = 'blob'`.
-
-A round that logs `destructive work SUPPRESSED this pass ... frontier INCOMPLETE (0 of 0 namespace(s) proven;
-catalog holds N row(s), none walkable/provable: N `Creating`, ...)` found only `Creating` rows in `cas/ref_catalog`:
-see [`Creating` rows in the catalog](#creating-catalog-rows).
-
-### `Creating` rows in the catalog {#creating-catalog-rows}
-
-The first mutating access to a namespace (`CREATE TABLE`, an `INSERT`, a `FREEZE`, a part move) adds its row
-to `cas/ref_catalog` as `Creating` and flips it to `Live` once the namespace is created. A row left `Creating`
-owns no data, but it stays in the catalog. Once every table of a pool is dropped, such rows alone keep `GC`
-from deleting anything: an emptied pool is proven empty only by a catalog with no rows.
-
-`cas-fsck` prints one line per `Creating` row: the namespace, the creator's `server_root_id` and writer epoch,
-and what the creator's mount slot says; a slot it cannot read is listed as `unreadable` with the error, and the
-scan goes on. `stalled_creating` counts the `terminal` rows, `creating_unproven` the others. The `GC` leader
-cancels a row in the catalog cleanup each round runs before its fold. For each cancel it observes as successful
-it writes one INFO line and counts it in `CASGCStalledCreatingCancelled`; this is not an exact audit of which
-actor removed each row. The table says what the leader does; the creating server also cancels its own idle rows,
-whatever its slot says (see below).
-
-| Mount slot | What the `GC` leader does | Operator action |
+| You see | It means | Do |
 |---|---|---|
-| `terminal`: a slot at a later writer epoch than the row's, or at the row's own epoch a `GC` fence or a clean farewell | The next round cancels the row. | None. |
-| `live`: a slot at the row's own epoch with no fence or farewell, or at an older epoch, fenced or not (an older slot says nothing about this creator) | Nothing yet. The row turns `terminal` when the creator's server mounts again, which takes a new writer epoch, or when the leader fences its slot at the row's own epoch after watching it unrenewed for longer than the mount lease. | None for a server that comes back or is gone; for a server that keeps running, see below. To clear the rows of a server retired for good at once, drop the member with [`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/operations/migration#decommission), or offline with `clickhouse-disks cas-drop-member <server_root_id>`: it takes a later writer epoch, which makes those rows `terminal`, and cancels the rows under that server's namespaces itself. |
-| `absent` on this read | Does not cancel the row while the slot is absent. | None. |
-| `undecodable` | Never cancels the row while the slot does not decode, and warns once per creator per round. | Decode the slot with `cas-inspect '<pool prefix>/gc/server-roots/<server_root_id>/mount'`. |
+| `last_success_time` is `NULL` | This server has not finished a round as [`GC` leader](/antalya/cas/how-it-works#glossary) since it started | Run the queries on the leader. `leader_server_root_id` names it when known |
+| `is_leader = 0` | This server does not lead `GC`. If no server of the pool shows `1`, the pool has no leader | Run the queries on the leader. A manual run can still take a free lease here |
+| `state = 'Stopped'` | `SYSTEM CAS GC STOP` ran here, or the scheduler stopped by itself: look for `entered IdentityLost` or `Vanished` in the server log | See [`GC STOP` and `START`](/antalya/cas/reference/statements#sql-gc-stop-start) |
+| `blobs_newly_condemned` grows, `blobs_scheduled_for_deletion` stays `0` | Blobs are [condemned](/antalya/cas/how-it-works#glossary), but their [deletion intents](/antalya/cas/how-it-works#glossary) are never confirmed | Check `CASGCIntentCreatesUnconfirmed` and the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
+| `status = 'Failed'`, `error` has a store error about `blob-intents/` | The store refuses an intent create or delete | Fix the rights on [`blob-intents/`](/antalya/cas/bucket-requirements#deletion-intents) |
+| `CASGCUndecodableBlobBody` grows | A blob body `GC` cannot decode is neither condemned nor deleted. The key is in the server log and in a `BlobHeaderValidate` row of `system.cas_log` | Keep the key and [file a bug](#filing-a-bug) |
+| Server log: `destructive work SUPPRESSED ... frontier INCOMPLETE ... none walkable/provable: N Creating` | The catalog holds only `Creating` rows | See [`Creating` rows](#creating-catalog-rows) |
+| Server log: `CAS GC ref intake: namespace ... past what planning observed` | `GC` met a ref record that its planning had not seen. The round deletes nothing | Nothing for an occasional line. If every round logs it, for any table, keep the lines and [file a bug](#filing-a-bug) |
 
-A store error reading one creator's slot keeps that creator's rows for the round, with one warning, and the
-cleanup goes on with the other rows.
+For one blob (condemned, spared, or never seen), use the [blob history](#part-blob-history).
 
-A cold admission that fails after it wrote the row, on a server that keeps running, leaves the row `live`.
-That server cancels the row itself on a later tick of its `GC` scheduler, leader or not, once no statement on
-that server is creating the same namespace. Each such cancel writes one INFO line and counts in
-`CASOwnCreatingCancelled`. Until then `cas-fsck` lists the row with its slot `live`, and when no other row is
-walkable, the `GC` warning `destructive work SUPPRESSED` counts it among the `Creating` rows. What to do
-depends on whether the namespace is still wanted:
+For developers: [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete), [a body `GC` cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body).
 
-- **Still wanted.** Run the statement again on the same server. If the row is still there, the retry finds it
-  under its own writer epoch and finishes the creation; if the server already cancelled it, the retry creates
-  the namespace afresh. This holds for an `INSERT` into the same table and for a `FREEZE` with the same
-  `WITH NAME`: each resolves the same namespace again.
-- **Abandoned.** A retried `CREATE TABLE` without a `UUID` clause gets a new table UUID, and a `FREEZE` without
-  `WITH NAME` takes the next backup number, so each retry writes a new namespace and leaves the old row. The
-  server cancels that row on a later `GC` tick. A server that is read-only for the disk, has `GC` disabled or
-  has it stopped with `SYSTEM CAS GC STOP` does not, and the row stays until the server restarts or `GC` fences
-  its slot. To clear it then, restart that server; when the server is gone for good, drop the member as in the
-  table above.
+## `GC` progress {#gc-progress}
 
-### GC refuses its bookkeeping {#gc-bookkeeping-corrupt}
-
-The refusals below fail a round with `CORRUPTED_DATA`, and each message ends with
-`GC bookkeeping is corrupt: GC stops reclaiming on this pool; stored data is not affected. See /antalya/cas/operations/debugging#gc-bookkeeping-corrupt in the CAS documentation`.
-
-| Message starts with | What GC found |
-|---|---|
-| `CAS GC: the adopted fold seal (generation <g>, attempt <a>) is missing under a live gc/state` | `gc/state` names a fold seal that is absent. `cas-gc-dryrun` fails with `CORRUPTED_DATA` and the same text after its `cas-gc-dryrun:` prefix when `gc/state` did not change during the read. `cas-fsck` counts it in `intent_unread` when two reads of `gc/state` name the same absent seal |
-| `CAS GC baseline guard: table <ns> has snapshot <id> but no surviving log` | A table has no sealed fold cursor, and its logs at or below its snapshot are gone |
-| `CAS GC fold: namespace <ns> sealed a cursor at <id> that does not close the run it walked` | A sealed cursor disagrees with the logs the round walked |
-| `CAS GC fold: <n> ref transaction(s) folded and merged into the round buffers but NONE of their blob deltas reached a shard reducer` | A folded transaction reached no reducer |
-| `CAS GC fold: the round sealed coverage over <n> ref log(s) but only <m> fully folded` | The coverage a round would seal exceeds what it folded |
-| ``CAS source-edge run `<key>` of GC shard <n>: the row of blob <b> source <s>`` | A run the adopted fold seal inherits breaks a row rule (a blob of another shard, rows out of order, a sentinel row or an active edge at the wrong key, a condemned row stamped after the parent round); the key, shard and row name what to inspect with `cas-inspect` |
-| ``CAS GC shard <n> (source-edge run `<key>`): its rows hold``, ``CAS GC shard <n> (no source-edge run): its rows hold`` | The condemned rows the adopted fold seal inherits for a shard differ from the seal's summary of that shard; the message gives both counts. A shard with several runs lists them as `` `<key>`, `<key>` `` |
-
-No repair for these refusals is available in this build. `gc/state` is present and its lease was held, and
-`cas-gc-rebuild` refuses that with `another GC leader holds the lease`.
-
-Collect what [What to collect before filing a bug](#filing-a-bug) lists before you change anything on the pool.
-
-### What one GC round did {#gc-round-detail}
-
-Every round writes a `Start` and a `Finish` row to
-[`system.cas_gc_log`](/operations/system-tables/cas_gc_log), correlated by `round_id` (not `round`,
-which is `0` on `Start` and absent on a round that never led). One `Phase` row per phase reached
-carries that phase's own `phase_duration_microseconds`, `ProfileEvents` delta, and `phase_metrics` —
-group by `round_id` to reconstruct one round in order:
+The last rounds with their outcome, duration and deletions. Look first at a run of `Failed` rounds, or at `blob_delete_failures` above `0`.
 
 ```sql
-SELECT event_type, outcome, phase, phase_duration_microseconds, duration_ms
+SELECT event_time, trigger, status, duration_microseconds / 1000000 AS duration_seconds,
+       blobs_deleted, manifests_deleted, blob_delete_failures
 FROM system.cas_gc_log
-WHERE round_id = '<round_id>'
+WHERE event_type = 'RoundFinish' AND disk_name = 'cas'
+ORDER BY event_time DESC LIMIT 20;
+```
+
+The deletion backlog: `blobs_pending_delete` of the latest committed rounds. Run it on the server that led them, and compare several rounds:
+
+```sql
+SELECT disk_name, event_time, blobs_pending_delete
+FROM system.cas_gc_log
+WHERE event_type = 'RoundFinish' AND gc_generation IS NOT NULL
+ORDER BY event_time_microseconds DESC
+LIMIT 5 BY disk_name;
+```
+
+## One `GC` round {#gc-round-detail}
+
+Every round attempt writes to `system.cas_gc_log` a `RoundStart` row, one `PhaseFinish` row per phase it reached, and a `RoundFinish` row. `gc_round_attempt_id` links them. A phase row has the phase's `duration_microseconds`, `ProfileEvents` and `phase_metrics`.
+
+One attempt, in order:
+
+```sql
+SELECT event_type, phase_number, phase, status, duration_microseconds
+FROM system.cas_gc_log
+WHERE gc_round_attempt_id = '<gc_round_attempt_id>'
 ORDER BY event_time_microseconds;
 ```
 
-### Who holds the mount {#who-holds-mount}
+Take the `gc_round_attempt_id` from a `RoundFinish` row, from the row of [`SYSTEM CAS GC RUN`](/antalya/cas/reference/statements#sql-gc-run), or from `system.cas_gc` while a round runs. The slowest phase names where the time went. Phase names and their metrics: [`system.cas_gc_log`](/operations/system-tables/cas_gc_log).
+
+## After a stop or a rebuild {#gc-stop-rebuild-outcome}
+
+`SYSTEM CAS GC STOP` and `SYSTEM CAS GC REBUILD` act on the `GC` scheduler of one server. What they promise is in the [statements reference](/antalya/cas/reference/statements#sql-gc-stop-start). Here is how to see what happened.
+
+The state now, on each server of the pool:
 
 ```sql
-SELECT server_root_id, hostname, process_id, state, writer_epoch, renewal_sequence,
-       expires_at, is_leader
-FROM system.cas_mounts
-WHERE disk = 'cas'
-ORDER BY is_leader DESC;
+SELECT server_root_id, gc_id, state, gc_stopped_since, is_leader, leader_gc_id, trigger, phase
+FROM system.cas_gc WHERE disk_name = 'cas';
 ```
 
-Every `server_root_id` sharing the pool shows up here, not just this node's own — a `state` other
-than `live` (`expired`, `terminated`, `fenced`, `corrupt`) on a member that should be up is the first
-thing to check before assuming a lease problem is this node's own. `is_leader` and the other
-process-local columns are `NULL` on every peer's row; run the query on that peer to see its own view.
+- `state = 'Stopped'` with a `gc_stopped_since` time: the stop is done.
+- `state = 'Running'` and `gc_stopped_since` `NULL` right after a `STOP`: the round in flight has the stop signal and is ending. `is_leader` can read `0` or `1` until it ends.
+- `trigger = 'Rebuild'` and a `phase`: a rebuild runs now.
 
-### Trace a renewal through remount {#trace-renewal-remount}
-
-Nontrivial mount recovery is represented by aggregate `watermark_renew` and `mount_remount` rows,
-not by one warning per physical request. Query both event types in one timeline:
+The outcome of a rebuild:
 
 ```sql
-SELECT event_time_microseconds, event_type, outcome, reason,
-       detail['server_root_id'] AS server_root_id,
-       detail['writer_epoch'] AS writer_epoch,
-       detail['seq'] AS renewal_sequence,
-       detail['write_attempt_id'] AS write_attempt_id,
-       detail['attempts_sent'] AS attempts_sent,
-       detail['classification'] AS classification,
-       detail['attempt_no'] AS remount_attempt,
-       detail['step'] AS remount_step,
-       detail['error'] AS error
-FROM system.cas_log
-WHERE disk_name = 'cas'
-  AND event_type IN ('watermark_renew', 'mount_remount')
-ORDER BY event_time_microseconds;
+SELECT event_time, status, error, gc_round_attempt_id
+FROM system.cas_gc_log
+WHERE event_type = 'RoundFinish' AND trigger = 'Rebuild' AND disk_name = 'cas'
+ORDER BY event_time DESC LIMIT 5;
 ```
 
-A `watermark_renew` row now carries only two detail keys beyond the identifying ones:
-`attempts_sent` (the number of physical HTTP attempts the whole logical renewal made) and
-`classification`. There is no per-attempt `retrying` row any more — a renewal that recovers after
-one or more physical attempts produces exactly one `recovered` row when it settles, not a `retrying`
-row followed by a `recovered` one — and the older `unresolved_reason`, `deadline_source`, and
-`stop_cause` keys are gone; everything they used to distinguish is now named directly by
-`classification`. Interpret the sequence as follows:
+- `Ok`: the rebuild wrote a new baseline. Its figures are in `phase_metrics` of the `ReplayOwners` row of that attempt (keys: [phase metrics](/operations/system-tables/cas_gc_log#phase-metrics)).
+- `Failed`: `error` has the cause, or the refusal of a rebuild the scheduler took and then refused (server log: `the rebuild did not run: <refusal>`). Look it up in [rebuild errors](/antalya/cas/reference/statements#rebuild-errors).
+- `NotLeader`: another server holds the `GC` lease now. The server log says `the rebuild did not run, this server no longer holds the GC lease`. Run the command on the lease holder.
+- `Cancelled`: a stop ended the round. If the round had already sent its commit, the new baseline may be in use anyway. Neither this row nor `last_success_time` shows that.
 
-- `outcome = 'recovered'` means a renewal landed after a retry or a settling read, in the same epoch.
-  Writes are re-admitted only if it left more than `2 × envelope + safety_margin` of lease. `classification`
-  says how: `committed_by_read` means an exact `GET` proved a landed request; `committed_after_retry`
-  means a later identical physical `PUT` completed and the response itself proved it.
-- `outcome = 'failed'` carries the decisive `classification`: `external_lease_deadline` (a
-  bounded renewal only: the confirmed lease's own safety margin, not the request policy, ran out first — check object-store
-  latency or `BOOTTIME` advancement before anything else), `request_deadline` (a bounded
-  renewal only: the configured request window (`cas_request_window_ms`, default 120 s) exhausted first), `unresolved` (every attempt was ambiguous and never settled by
-  the time the operation gave up), `conflict` (an exact resolve read found another body — a
-  same-pair twin, a GC-fenced body, a successor epoch, or a foreign holder), `cancelled` (a
-  renewal in flight was cancelled by shutdown or a remount park request; expected during graceful
-  shutdown), `fence_or_lifecycle_lost` (another local fence loss or a terminal lifecycle transition
-  closed admission while the operation was active), `deterministic_failure` (a local
-  failure, or, for a bounded renewal, a store answer proving the write never applied;
-  the background renewal sends a refused write again), and `vanished` (an exact resolve read proved the mount
-  slot absent — the pool directory was removed or renamed out of band, or a 26.6.4 decommission deleted the slot; a decommission of this version keeps it). `terminal_unclassified` means the renewal terminated through a path that assigned no
-  classification; that is a defect to report together with the surrounding rows, not an operator
-  condition. Do not collapse these into a generic timeout — the action
-  differs by classification, and only `external_lease_deadline` and `request_deadline` are about a
-  deadline at all.
-- A following `mount_remount` row names the whole-chain `attempt_no` and final `step`. An `ok` row
-  restored `Live` under the reported fresh `writer_epoch`; a `failed` row's `step` and optional
-  `error` identify where that whole-chain attempt stopped.
+A queued rebuild that never ran leaves no row in `system.cas_gc_log`. Search the server log for `CAS GC rebuild on disk` with `is dropped:`. The text after it is the reason. Run the command again.
 
-Use deltas of the mount counters from
-[monitoring](/antalya/cas/operations/monitoring#mount-renewal-remount-counters) to check completeness:
-a recovered blip increments renewal work/recovery but not `CASMountLeaseLost` or remount counters;
-a terminal operational loss increments `CASMountLeaseLost` once, then each whole-chain attempt
-increments exactly one of `CASRemountSucceeded` or `CASRemountFailed`.
+## `GC` refuses its bookkeeping {#gc-bookkeeping-corrupt}
 
-## SQL commands for live diagnosis {#sql-commands}
+**What you see:** `GC` rounds fail with `CORRUPTED_DATA` and `GC bookkeeping is corrupt`, or with `CAS GC pre-fold drain: adopted parent seal ... is missing`. `GC` found an error in its own records and frees no space. Stored data is not affected.
 
-### SYSTEM CAS FSCK {#sql-fsck}
+1. If the code is `ABORTED` and the message says `gc/state moved during the round`, stop here: another leader took over. The next round retries.
+2. Collect what [the bug report list](#filing-a-bug) names, with the full message. Change nothing on the pool before that. What each message means: [bookkeeping refusals](/antalya/cas/architecture/garbage-collection#bookkeeping-refusals).
+3. If the message says that a fold seal is missing (`the adopted fold seal ... is missing`, `adopted parent seal ... is missing`), a rebuild fails too, with `this pool must be recreated`. The same holds for a seal that does not decode. [Stop `GC` on every server](#hold-gc) and file a bug.
+4. If `gc/state` is absent or does not decode, first [list the fold seals](/antalya/cas/reference/statements#sql-gc-rebuild). **If there are none, do not rebuild:** live blobs can be lost.
+5. Run [`SYSTEM CAS GC REBUILD FORCE`](/antalya/cas/reference/statements#sql-gc-rebuild) on the server that holds the `GC` lease, or on any one server if `gc/state` is absent or does not decode. It writes new records.
 
-The online consistency check — unlike the offline tools below, this runs against a disk the server
-already has **mounted and serving traffic**; the scan re-validates every finding against a fresh
-authoritative read, so it needs no quiesce:
+## `Creating` rows in the catalog {#creating-catalog-rows}
 
-```sql
-SYSTEM CAS FSCK cas;
-```
+The first write to a new table, or a `FREEZE`, adds a `Creating` row to the catalog `cas/ref_catalog`. The row turns `Live` once its namespace exists. A row left `Creating` owns no data, and `GC` normally cancels it. But when every table of a pool is dropped, such rows alone keep `GC` from deleting anything.
 
-Returns one row: `disk`, `reachable`, `dangling`, `unreachable`, `pending_gc`, `awaiting_gc`,
-`unaccounted`, `stale_edge`, `corrupted_runs`, `chain_broken`, `unchecked`, `lifeless_keys`,
-`namespace_janitor_pending` (+`_bytes`/`_lives`), `ref_records_walked`, `physical_bytes`,
-`referenced_logical_bytes`, `distinct_blobs`, `total_blob_refs`, and the deletion-intent columns `intents_listed`,
-`intent_malformed`, `intent_unread`, `pending_without_intent`, `pending_intent_absent`, `pending_token_rejected`,
-`standing_present` and `legacy_marker` (see [reading the intent classes](#fsck-intent-classes)). `dangling` is the
-one column that means data loss — `unreachable`, `pending_gc`, and `awaiting_gc` are objects still
-moving through the normal intent, body-delete and intent-delete rounds, not a problem on their own.
-`chain_broken`, `corrupted_runs`, `lifeless_keys`, `intent_malformed`, `intent_unread` and `pending_without_intent` are the other hard findings. `chain_broken` is a ref-log stream
-whose chain ends below a log listed above that end, or whose snapshot base, records or links are corrupt
-while `_ckpt` is unchanged. `corrupted_runs` is a GC source-edge run or fold seal that a `GC` round refuses as corrupt; under `--detail` its row names the finding and the reason. A refused shard that has no run is named `<seal key>#shard-N`: only the part before `#` is an object key for `cas-inspect`. `unchecked` means the scan could not prove or
-refute a finding, for example because the checkpoint changed during the scan; rerun `fsck` and treat only
-a repeat as a finding. This summary-only form has
-no per-object `--detail` equivalent yet — for that, the offline `cas-fsck --detail` below is still
-needed.
+`cas-fsck` prints one line per `Creating` row: the namespace, the creator's server id and writer epoch, and the state of the creator's mount lease.
 
-### Reading the intent classes {#fsck-intent-classes}
-
-A scan of the whole pool lists `blob-intents/` and classifies each intent from its key alone: it counts the
-keys that parse (`intents_listed`) and flags the ones that do not (`intent_malformed`). It sends no request per
-intent. It deletes no intent and no body, and it decides nothing from an absent body: a deletion intent outlives its
-body until a later `GC` round. A scan with `--namespace` lists no intents.
-
-The one place a default scan reads an intent is a `pending` row of `GC`, the only state from which `GC` deletes a
-body without reading the intent again. For each `pending` row whose body is present with the row's token, referenced
-by a ref or not, the scan sends one `GET` of the intent. When the intent is absent it sends a `HEAD` of the body and,
-if the body is still there, reads `gc/state` once more before it reports. Only a complete second read clears the
-row: when the seal it names is missing or a run fails its checksum, the scan reports `intent_unread` with the reason
-`inconclusive`. The first read of the `GC` snapshot is taken again, a bounded number of times, when the fold seal
-`gc/state` names is absent, or when a seal or run is refused and `gc/state` moved since: a newer round may have pruned
-it. Under a `gc/state` that did not move, an absent seal is counted in `intent_unread` and a refused seal or run in
-`corrupted_runs`. A `gc/state` that moved at every read is counted in `intent_unread`. An unreferenced blob whose
-shard's rows were not read is not examined: under `--detail` its row is `unchecked`. A referenced body is not counted in the backlog classes. A default scan does not see an intent whose bytes are not the
-intent record, nor an intent over a replaced or absent body: those need `cas-fsck --verify-intents`, which sends a
-`GET` and a `HEAD` for every intent (two requests per intent; raise `--timeout` for a large pool). `GC` does not
-accept an intent with other bytes as a confirmation.
-`SYSTEM CAS FSCK` and the soak poll never verify intents.
-
-| Class | State | Finding? | Action |
-|---|---|---|---|
-| `intents_listed` | A key under `blob-intents/` that parses | No | None. A count, not a verdict |
-| `intent_current` | `--verify-intents` only. The body now at the blob's key is the incarnation the intent names | No | None. The intent of a `pending` row, or of a blob that is referenced again |
-| `intent_replaced` | `--verify-intents` only. The body now at the key is another incarnation | No | None. `GC` removes the intent once no part references the blob; until then it stays |
-| `intent_body_gone` | `--verify-intents` only. No body at the key | No | None. This is the normal state of a deleted blob until `GC` removes the intent |
-| `intent_malformed` | The key is not an intent key; with `--verify-intents` also: the bytes are not the intent record | **Yes**: the report is unclean and `cas-fsck` exits 1 | No build writes such an object. Keep the key from the `--detail` output and file a bug; do not delete it by hand while `GC` runs |
-| `intent_unread` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A refused `blob-intents/` prefix (a 403) lands here. Fix the store or the credential's rights and run again |
-| `pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on this pool and report it with the `--detail` output. The scan repairs nothing |
-| `pending_intent_absent` | A `pending` row, its intent absent, and its body gone or replaced (or the row moved on while the scan ran) | No | None. The row is about to become `standing` or to move; nothing is at risk |
-| `pending_token_rejected` | A `pending` row whose token has no canonical identity, so no intent key exists for it | No | None. `GC` never deletes such a body |
-| `standing_present` | A `standing` row, with the body present again under the row's token | No | `GC` records it and deletes nothing, and the intent is present, so a writer publishes fresh. Investigate only if it persists |
-| `legacy_marker` | A `.meta` object beside a body, left from the marker protocol | No | None needed: nothing reads it. `cas-migrate-pool` removes them; `cas-fsck --fix legacy-markers` removes any that remain |
-
-On a local object storage, which `cas-fsck` opens read-only and which then refuses every delete, `--fix
-legacy-markers` is refused before the scan; run `cas-migrate-pool` instead, which removes the markers of a migrated
-pool. `--fix legacy-markers` deletes each marker with a `HEAD` followed by a delete conditional on what the `HEAD` saw;
-`cas-migrate-pool` removes markers the same way. Only a key spelled exactly as a marker's is deleted. A marker
-replaced between the two requests is left and counted in `legacy_markers_changed`; run the fix again. It
-sends through the scan's own read-only operation: no mount, no lease, no write. A refused or unanswered delete
-stops the run with an error that carries the count deleted so far, and a rerun continues. `SYSTEM CAS FSCK` never
-fixes.
-
-### SYSTEM CAS GC RUN {#sql-gc-run}
-
-Runs one round synchronously and returns exactly the shape of a `cas_gc_log` `Finish` row — driving
-a round on demand while watching its outcome interactively is one of the most direct diagnostics
-available:
-
-```sql
-SYSTEM CAS GC RUN cas;
-```
-
-Run it on the GC leader (`is_leader = 1` in `system.cas_mounts`). On any other node it does nothing and
-returns no error. On a pool that `cas-migrate-pool` migrated before any GC ran, `gc/state` holds a lease that was
-never held, and a manual run takes it at once; a lease that was ever held is never taken by a manual run.
-
-One row per disk it ran on: `disk`, `acquired_lease`, `deferred`, `round`, `candidates_marked`,
-`objects_deleted`, `objects_absent`, `objects_replaced`, `objects_spared`, `manifests_deleted`,
-`entries_condemned`, `entries_intent_confirmed`, `entries_bodies_deleted`, `entries_body_delete_failed`, `fence_outs`,
-`anomalies`, `pending_candidates`, `pending_condemned`, `pending_retired`, then the compatibility names `entries_graduated`, `entries_redeleted`,
-`entries_redelete_failed` (same values as the three `entries_*` columns renamed from them). Omitting
-the disk name runs one round on every content-addressed disk on the node. A manual run executes
-regardless of `SYSTEM CAS GC STOP` — `STOP` pauses only the background scheduler. The run is synchronous, and on a large backlog its ref intake
-can exceed 30 minutes: the 30-minute slice bounds only its second pass. If the client's `receive_timeout` (300 s by default) expires first, the client
-disconnects but the round continues and may delete: run it with a larger `receive_timeout`.
-
-### SYSTEM CAS GC STOP / START {#sql-gc-stop-start}
-
-Pause the background scheduler on one disk while investigating a suspect object, so it cannot be
-condemned or deleted mid-investigation, then resume it:
-
-```sql
-SYSTEM CAS GC STOP cas;
--- investigate, e.g. cas-inspect a specific blob's raw key
-SYSTEM CAS GC START cas;
-```
-
-`STOP` is idempotent and stops-in-place (the same scheduler instance resumes on `START`, keeping its
-`gc_id` and lease-observation history); it works even on a not-live disk. A background
-round whose final intake poll sees the request ends its ref intake at the next step. After the intake that round deletes no blob bodies, deletion intents, ref logs, manifests or snapshot generations. Catalog rows cleaned up before the fold may already be erased. A round already past its final intake
-poll finishes normally, deletes included. `STOP` waits for the request in flight and for the rest of that round. The next round continues from the cursors the
-stopped one reached. `STOP` does not interrupt a manual `SYSTEM CAS GC RUN`; it waits until that round ends.
-See [a stop request](/antalya/cas/architecture/garbage-collection#phase-8-fold-ref-intake) for what a stop does not interrupt. See the [operational surface](/antalya/cas/architecture/garbage-collection#operational-surface)
-table for the full command list.
-
-### SYSTEM CAS FORGET {#sql-forget}
-
-Node-local operator assertion that a disk is permanently gone — the "fire marshal" verb for a stuck
-disk (a transient/`IdentityLost` pool, an operator-asserted decommission):
-
-```sql
-SYSTEM CAS FORGET cas;
-```
-
-It is an assertion, not a proof of erasure: the disk stays registered and answers further store-class
-access with a typed error, and a server restart re-registers the name. This is different from
-[`SYSTEM CAS DROP POOL MEMBER`](/antalya/cas/operations/migration#decommission), which decommissions
-one pool *member* across the whole shared pool — `FORGET` only affects this node's
-own local view of one disk.
-
-## Offline tools {#offline-tools}
-
-When the server cannot answer — it is down, or the access needs to be read-only forensic against the
-bucket directly, disaster recovery of `gc/state`, or a raw object decode — `clickhouse-disks` runs
-these against the pool's backend without a live server. All of them require the disk to be opened with
-`<readonly>true</readonly>` in the `clickhouse-disks` config; they must never claim a live server's
-mount. `cas-fsck` and the other tools of this build refuse a pool below generation 4: inspect such a pool with the
-build that writes it, or [migrate it](/antalya/cas/operations/migration#migrate-generation-4) first. Two instances of
-the local object-storage backend on one path are not supported, so an offline tool must not run against the
-data directory of a server that is running on the local backend.
-
-| Command | Use it for |
+| Creator's mount lease | Do |
 |---|---|
-| `cas-fsck [--detail] [--timeout N] [--namespace PREFIX] [--partial] [--fix legacy-markers] [--concurrency N] [--verify-intents]` | The same reachability scan as `SYSTEM CAS FSCK`, offline. `--verify-intents` also reads every deletion intent and sends a `HEAD` for its body (two requests per intent; see [reading the intent classes](#fsck-intent-classes)); it needs a scan of the whole pool, so it cannot be combined with `--namespace`. `--detail` adds a per-object `<class>\t<key>\t<size>` listing (`reachable`, `dangling`, `unreachable`, `pending-gc`, `awaiting-gc`, `unaccounted`, `stale-edge`, `corrupted-run`, `chain-broken`, `unchecked`, `lifeless-key`, `janitor-pending`, `intent-current`, `intent-replaced`, `intent-body-gone`, `intent-malformed`, `intent-unread`, `pending-without-intent`, `pending-intent-absent`, `pending-token-rejected`, `standing-present`, `legacy-marker`) — the only way to get per-object, not just per-pool, findings. `--timeout`/`--partial` bound a scan on a large pool, the intent loop and the `--fix` loop included; progress goes to stderr: each phase prints a `started` line, periodic count lines and a `done` line, each count with its unit, such as `refs`, `rows` or `keys`; a scan that stops early leaves the interrupted phase as the last line. `--fix legacy-markers` deletes the legacy markers and nothing else, `--concurrency` at a time (default 1); it needs a scan of the whole pool, so it cannot be combined with `--namespace`, and it is refused on a local object storage, where `cas-migrate-pool` removes them |
-| `cas-gc-dryrun` | Previews the next round's deletes, read-only, no lease. Over-reports away from quiescence (does not fold new owner events) — a diagnostic only, never a delete source. A `standing` row's line names its deletion intent, with the intent's size; a row whose token names no intent has no line. The preview sends no `HEAD`: the next round keeps the intent when the body is back under the row's token. A GC shard whose runs a round refuses as corrupt adds no row: it is printed as `refused_shards=N` and one `refused` line each, and the command exits non-zero. A refusal under a `gc/state` that moved meanwhile is not printed: the newer snapshot is read instead. When `gc/state` moves at every read, or vanishes while a read is confirmed, the command prints nothing and fails with `ABORTED`. When `gc/state` names a fold seal that is absent and `gc/state` did not move, the command prints nothing and fails with `CORRUPTED_DATA`. Output: `preview_deletes=N`, then `snapshot=none` (no baseline yet) or `snapshot=adopted`, then the rows. A drained pool is status 0 with `snapshot=adopted` and `preview_deletes=0`; a failure sets status 1 |
-| `cas-inspect '<raw-object-key>'` | Decodes one raw object-storage key (as printed by `cas-fsck`/`cas-gc-dryrun`) straight to JSON. A deletion intent key under `blob-intents/` prints the blob and the incarnation it names |
-| `cas-gc-rebuild [--force]` | Rebuilds a `gc/state` baseline from raw owner state. It runs when `gc/state` is absent or its lease was never held. A present `gc/state` whose lease was held is refused with `another GC leader holds the lease`; one that names a missing fold seal is refused before the lease is tried, with a message that says the pool must be recreated (see [GC refuses its bookkeeping](#gc-bookkeeping-corrupt)). `--force` bypasses only the healthy-state refusal, never a competing leader or a failed `CAS`. Before rebuilding a lost `gc/state`, stop or restart every server of the pool; a request sent before a server stopped can still reach the object store afterwards, and this rule does not cover it. |
+| `terminal` | Nothing. The next round of the `GC` leader cancels the row |
+| `live` | Usually nothing. The creator cancels the row, or `GC` fences a creator that is gone and then cancels it. If you stopped `GC` on the creator: run `SYSTEM CAS GC START` there when the investigation is over. If its `GC` is disabled in the config: restart the creator |
+| `absent` | Nothing. The row stays |
+| `undecodable` | Decode the object: `cas-inspect '<pool prefix>/gc/server-roots/<server id>/mount'` |
+
+## Pool members {#who-holds-mount}
+
+```sql
+SELECT pool_id, server_root_id, is_local, hostname, process_id, state, writer_epoch,
+       lease_renewal_number, lease_expiration_time
+FROM system.cas_pool_members
+WHERE disk_name = 'cas'
+ORDER BY is_local DESC, server_root_id;
+```
+
+- Every [pool member](/antalya/cas/how-it-works#glossary) is listed, not only this server.
+- Check first for a member that should be up and is not `Live`: `Expired`, `Terminated`, `Fenced`, `Retired` or `Corrupt`. Do this before you blame this server's own lease.
+- The table lists mount lease objects only. This server's own disk state, renewals and wedged tables are in `system.cas_disks`. `GC` leadership is in `system.cas_gc`. Read each on the server it describes.
+
+## Lease renewals and remounts {#trace-renewal-remount}
+
+The query, the meaning of each row and what to do: [renewal and remount](/antalya/cas/operations/troubleshooting#mount-renewal-remount-flow).
+
+## Slow inserts {#slow-inserts-latency}
+
+Start from the slowest `INSERT` queries and the `CAS` counters of each. `S3WriteMicroseconds` sums the time of all writer threads, so it can exceed `query_duration_ms`.
+
+```sql
+SELECT event_time, query_id, query_duration_ms,
+       ProfileEvents['CASBlobsWritten'] AS blobs_written,
+       ProfileEvents['CASBlobsReused'] AS blobs_reused,
+       ProfileEvents['CASRequestReissue'] AS request_reissues,
+       round(ProfileEvents['S3WriteMicroseconds'] / 1000) AS s3_write_ms
+FROM system.query_log
+WHERE type = 'QueryFinish' AND query_kind = 'Insert' AND event_time > now() - INTERVAL 1 HOUR
+ORDER BY query_duration_ms DESC
+LIMIT 10;
+```
+
+Where one query spent its time, by event. A `BlobProbe` row exists only for a blob `HEAD` that needed retries or gave up. A `ManifestRead` row exists only for a read that failed. See [event types](/operations/system-tables/cas_log#event-types).
+
+```sql
+SELECT event_type, status, count() AS events,
+       round(sum(duration_microseconds) / 1000) AS total_ms,
+       round(max(duration_microseconds) / 1000) AS max_ms,
+       max(attempts) AS max_attempts
+FROM system.cas_log
+WHERE query_id = '<query_id>'
+GROUP BY event_type, status
+ORDER BY total_ms DESC;
+```
+
+Blobs written and reused by one query:
+
+```sql
+SELECT event_type, count() AS blobs, sum(payload_bytes) AS payload_bytes
+FROM system.cas_log
+WHERE query_id = '<query_id>' AND event_type IN ('BlobWrite', 'BlobReuse')
+GROUP BY event_type;
+```
+
+Store latency as this server sees it: the mean time of an S3 call since the server started. The counters cover all S3 disks, not only `CAS`, and a mean hides a slow tail.
+
+```sql
+SELECT round(sumIf(value, event = 'S3ReadMicroseconds') / nullIf(sumIf(value, event = 'S3ReadRequestsCount'), 0) / 1000, 1) AS mean_read_ms,
+       round(sumIf(value, event = 'S3WriteMicroseconds') / nullIf(sumIf(value, event = 'S3WriteRequestsCount'), 0) / 1000, 1) AS mean_write_ms,
+       round(sumIf(value, event = 'S3HeadObjectMicroseconds') / nullIf(sumIf(value, event = 'S3HeadObject'), 0) / 1000, 1) AS mean_head_ms
+FROM system.events
+WHERE event IN ('S3ReadMicroseconds', 'S3ReadRequestsCount', 'S3WriteMicroseconds', 'S3WriteRequestsCount',
+                'S3HeadObjectMicroseconds', 'S3HeadObject');
+```
+
+The tail per operation, from `system.blob_storage_log`. The query needs that log enabled in the server configuration; without it the query fails with `UNKNOWN_TABLE`. A batch delete writes one row per key with the call time divided by the number of keys, so its quantiles are not the time of one call.
+
+```sql
+SELECT event_type, count() AS calls,
+       round(quantile(0.5)(elapsed_microseconds) / 1000, 1) AS p50_ms,
+       round(quantile(0.99)(elapsed_microseconds) / 1000, 1) AS p99_ms
+FROM system.blob_storage_log
+WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 1 HOUR
+GROUP BY event_type
+ORDER BY p99_ms DESC;
+```
+
+Retries since server start. `CASRequestReissue` counts every retry, also one that then succeeded. `CASRequestGaveUp` and `CASBlobPublishGaveUp` count writes that ended without success.
+
+```sql
+SELECT event, value
+FROM system.events
+WHERE event IN ('CASRequestReissue', 'CASRequestGaveUp', 'CASBlobPublishAttemptFailed', 'CASBlobPublishGaveUp')
+ORDER BY event
+SETTINGS system_events_show_zero_values = 1;
+```
+
+Which call fails. `cas_requests_total` counts attempts, so `error` includes attempts that a retry then completed. See [reading `cas_requests_total`](/antalya/cas/operations/monitoring#reading-cas-requests-total).
+
+```sql
+SELECT labels['object'] AS object, labels['request'] AS request, labels['outcome'] AS outcome, value
+FROM system.dimensional_metrics
+WHERE metric = 'cas_requests_total' AND labels['outcome'] IN ('error', 'conflict')
+ORDER BY value DESC;
+```
+
+Reuse. `CASBlobsReused` counts each use of a blob that was already in the store: the write uploaded nothing for it. A publication whose answer was lost, and whose body the next attempt finds, also counts here. A share near zero on data you write again and again is a finding.
+
+```sql
+SELECT sumIf(value, event = 'CASBlobsReused') AS blobs_reused,
+       sumIf(value, event = 'CASBlobsWritten') AS blobs_written,
+       sumIf(value, event = 'CASBlobsReusedBytes') / nullIf(sumIf(value, event IN ('CASBlobsReusedBytes', 'CASBlobsWrittenBytes')), 0) AS reused_byte_share
+FROM system.events
+WHERE event IN ('CASBlobsReused', 'CASBlobsWritten', 'CASBlobsReusedBytes', 'CASBlobsWrittenBytes');
+```
+
+## Check the pool {#sql-fsck}
+
+`SYSTEM CAS FSCK` checks that every part's blobs and manifests exist, on a running server, without a pause in traffic. It returns one row. Use it when an alert or a symptom points at lost data.
 
 ```bash
-clickhouse-disks -C config.xml --disk cas cas-fsck --detail
-clickhouse-disks -C config.xml --disk cas cas-gc-dryrun
-clickhouse-disks -C config.xml --disk cas cas-inspect '<raw-object-key>'
-clickhouse-disks -C config.xml --disk cas cas-gc-rebuild --force
+clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"
 ```
 
-A rebuild refuses when a live precommit's manifest cannot be read: the refusal names
-`live precommit '<ns>/<ref>'` and the manifest key. A writer still uploading that manifest causes it, and so does a
-writer that stopped before uploading it. Run the rebuild again after the writer finishes, or after its server mounts
-the table again and its stale-precommit sweep removes the precommit. A refused rebuild gives back the
-GC lease it claimed, so the command can run again. When that write fails, a warning `could not give back its GC lease` names the lease left behind. If the refused attempt
-created `gc/state`, the next attempt can read that state as healthy and then needs `--force`.
-A rebuild cannot start while another GC leader holds the lease. This includes a lease left by a stopped GC leader,
-and the lease of a pool migrated from an older generation whose GC ever ran, because the migration keeps the lease.
+- The scan makes one `GET` per committed part, in one thread. It can run for a long time on a big pool. While it runs, `SYSTEM CAS GC STOP` on this server waits for it: see [how long it runs](/antalya/cas/reference/statements#fsck-duration).
+- If the statement fails with an exception, there is no new result: the stored one is older. Read the exception and run it again. A memory limit shows as a retryable `NETWORK_ERROR`: raise `max_memory_usage` for the query.
+- Syntax, privileges, every column: [`SYSTEM CAS FSCK`](/antalya/cas/reference/statements#sql-fsck).
 
-Exit code of a non-interactive `--query`: 1 when any `cas-*` command in it threw (`cas-fsck` throws on
-`dangling`, `chain_broken`, `corrupted_runs`, `lifeless_keys`, `intent_malformed`, `intent_unread` and `pending_without_intent`; `unreachable` is a soft count that
-includes the GC pipeline and in-flight builds; a `--partial` scan cut short by its deadline also exits 1 with `TIMEOUT_EXCEEDED` unless a finding already failed it; the status is the same as a finding's, so a script tells them apart by the error name on stderr), and so does a `cas-*` command given bad arguments,
-whatever ran after it; the upstream commands keep `clickhouse-disks`'s "always 0" contract, as does an
-unknown command name.
+### Read the result {#output-fsck}
 
-`cas-drop-member` — the offline twin of `SYSTEM CAS DROP POOL MEMBER` — is covered on the
-[migration page](/antalya/cas/operations/migration#decommission) alongside the SQL form, since
-decommissioning a pool member is a migration/scale-down operation, not an incident-time tool.
+The server that ran the last scan shows its numbers without a new scan:
 
-## Upgrading a pool with GC enabled {#upgrade-gc}
+```sql
+SELECT metric, value FROM system.asynchronous_metrics WHERE metric LIKE 'CASFsck%' ORDER BY metric;
+```
 
-A build that uses blob deletion intents refuses to mount a pool of an older generation. The pool is converted once,
-offline, with `clickhouse-disks cas-migrate-pool`, after every server and every tool of the pool has stopped. There
-is no in-place upgrade, and `cas_gc_enabled = false` on the older servers does not replace stopping them.
+| Column | Value | Do |
+|---|---|---|
+| `status` | `Ok` | Nothing. The scan covered the pool and found no hard finding |
+| `status` | `Failed` | Read `first_failure_reason` and the columns below |
+| `first_failure_reason` | `ScanPartial` | The scan did not cover every table (`namespaces_unchecked` above `0`). Run it again. Treat only a repeat as a finding |
+| `blobs_missing`, `manifests_missing_or_mismatched` | above `0` | Data loss. [Stop `GC` on every server](#hold-gc) first, then change nothing on the pool. [Collect the evidence](#filing-a-bug) and get the per-object list with [`cas-fsck --detail`](/antalya/cas/reference/tools#cas-fsck). Then restore from a [backup](/antalya/cas/operations/backup) |
+| `blobs_pending_without_intent` | above `0` | `GC` would delete bodies without warning writers. [Stop `GC` on every server of the pool](#hold-gc) at once, then file a bug. Do not recreate an intent by hand |
+| `namespaces_chain_broken` | above `0` | A table's ref log lost a record: data loss. [Stop `GC` on every server](#hold-gc) first. Stop writes to the table, do not drop it, and [file a bug](#filing-a-bug) |
+| `gc_runs_corrupted` | above `0` | See [`GC` refuses its bookkeeping](#gc-bookkeeping-corrupt) |
+| `keys_unparsable`, `intents_malformed` | above `0` | Keys that no server writes, or an unreadable catalog entry. Do not delete them by hand. File a bug with the `--detail --verify-intents` output. A `<hash>.publish-<uuid>.tmp` key under `blobs/` is not a bug: see [upgrade](/antalya/cas/operations/upgrade) |
+| `checks_failed` | above `0` | A read failed, often a missing right. Fix the store or the rights and run again |
+| `blobs_unreferenced` | any | Not a finding: garbage on its way out, and writes in flight. See [the unreferenced counters](/antalya/cas/reference/statements#fsck-unreferenced) |
 
-Before the conversion, a server of an older build that is still running can send delete requests that reach the object
-store after the tool finished. The tool waits for a grace interval for this; the residual cases it does not cover are
-listed under
-[What the migration does not cover](/antalya/cas/operations/migration#migrate-generation-4-residuals). The steps are on
-the [migration page](/antalya/cas/operations/migration#migrate-generation-4).
+All columns: [`SYSTEM CAS FSCK` output](/antalya/cas/reference/statements#output-fsck). The last result also feeds the `CASFsck*` metrics: see [the last `fsck`](/antalya/cas/operations/monitoring#pool-statistics-fsck).
 
-An older GC leader that is still mounted when a server of this build stamps a namespace cannot read that
-namespace's `_ckpt`. It records the namespace as undecodable (the `checkpoint_undecodable` hold), folds
-nothing for it and suppresses every destructive step for the pool until it is stopped or upgraded.
+## When the server is down {#offline-tools}
 
-The decommission tool opens the pool with the server's CAS disk configuration and never admits a new
-`cas_blob_hash` into the pool: run it with the algorithm the pool already records.
+When no server can answer, `clickhouse-disks` reads the pool directly. First write its read-only configuration file `inspect.xml`: [how](/antalya/cas/reference/tools#before-you-run). Do not point it at the data directory of a running server on a local disk.
 
-## The CLICKHOUSE_USER_FILES gotcha when reproducing a test manually {#user-files-gotcha}
+```bash
+clickhouse-disks -C inspect.xml --disk cas --query 'cas-fsck --detail'
+clickhouse-disks -C inspect.xml --disk cas --query 'cas-gc-dryrun'
+clickhouse-disks -C inspect.xml --disk cas --query "cas-inspect '<raw-object-key>'"
+```
 
-Running a `CAS` stateless test directly with `tests/clickhouse-test` against a manually started
-`clickhouse-server` (outside a configured praktika lane) requires exporting `CLICKHOUSE_USER_FILES`
-to match the server's actual data path. The harness's default,
-`/var/lib/clickhouse/user_files`, will not match a custom data path, which makes the pool directory
-invisible to the server — the symptom is an `Unknown disk` error together with a diagnostic that
-reads like an empty pool (e.g. `baseline=0 after_insert=0`) even though the server is otherwise
-healthy.
+Flags, output and exit codes: [offline tools](/antalya/cas/reference/tools).
 
 ## What to collect before filing a bug {#filing-a-bug}
 
-- `SYSTEM CAS FSCK '<disk>'` output (or `clickhouse-disks cas-fsck --detail`, if the server cannot
-  answer or a per-object listing is needed) — the authoritative reachability snapshot at the time of
-  the incident.
-- The `system.cas_gc_log` rows for the relevant `round_id`(s): `Start`, every `Phase`, and `Finish`.
-- The `system.cas_log` rows for the specific ref name, blob hash, or object key involved, filtered by
-  `event_time` around the incident.
-- `system.cas_mounts` output from every node sharing the pool, to capture lease/epoch state at
-  incident time — it is a live view and will not reflect a state that has since changed.
-- For a suspected object-store issue, `system.blob_storage_log` rows for the affected `disk_name`
-  with a nonzero `error_code`, and the relevant `CAS*` `ProfileEvents` (`system.query_log`'s
-  `ProfileEvents` map for one query, or `system.metric_log`'s `ProfileEvent_*` columns for a window —
-  see [monitoring](/antalya/cas/operations/monitoring#key-metrics) for which counters matter and the
-  restart-resets-`system.events` caveat).
-- The server version and, if the incident is reproducible, the exact `CREATE TABLE` / `INSERT` /
-  `ALTER` sequence that triggers it.
+Collect these before you change anything on the pool. The live views show only the present state. Send them to your support channel.
+
+1. The server version: `clickhouse-client --query "SELECT version()"`.
+2. The server log (`clickhouse-server.log` and `clickhouse-server.err.log`) of every server of the pool, for the incident window.
+3. The `CAS` disk and storage policy configuration, with the keys and secrets removed.
+4. The `system.cas_gc_log` rows of the `gc_round_attempt_id` values involved: `RoundStart`, every `PhaseFinish`, `RoundFinish`.
+5. The `system.cas_log` rows of the part name, blob hash or object key involved, around the time of the incident.
+6. `system.cas_disks` and `system.cas_gc` from every server of the pool, and `system.cas_pool_members` (one disk per query) from one of them.
+7. For a store problem: the `system.blob_storage_log` rows of the disk with a nonzero `error_code`. Also the `CAS*` `ProfileEvents`: from `system.query_log` for one query, or from the `ProfileEvent_*` columns of `system.metric_log` for a time window. Which counters matter: [key metrics](/antalya/cas/operations/monitoring#key-metrics).
+8. A pool check. The `CASFsck*` metrics hold the last result. Run a new `SYSTEM CAS FSCK cas` once the first actions of the incident are done: it lists the whole pool, and a `SYSTEM CAS GC STOP` on this server waits for it. When the server cannot answer, or you need the list of objects: `cas-fsck --detail` ([offline tools](/antalya/cas/reference/tools#cas-fsck)).
+9. If you can repeat it: the exact `CREATE TABLE`, `INSERT` and `ALTER` statements that trigger it.
+
+Save a table to a file with `clickhouse-client --format TSVWithNames --query "SELECT * FROM system.cas_disks" > cas_disks.tsv`.
+
+All pages: [overview](/antalya/cas).

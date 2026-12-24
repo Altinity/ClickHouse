@@ -66,6 +66,8 @@
                     </main>
                     <plain>
                         <disk>backup_disk_s3</disk>
+                        <!-- A part with an expired TTL is written to the CAS disk and moved later. -->
+                        <perform_ttl_move_on_insert>false</perform_ttl_move_on_insert>
                     </plain>
                 </volumes>
             </cas_then_plain>

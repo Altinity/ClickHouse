@@ -3,6 +3,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Common/IThrottler.h>
+#include <Common/Logger.h>
+#include <Core/LogsLevel.h>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -15,6 +17,9 @@ namespace DB { class WriteBuffer; }
 
 namespace DB::Cas
 {
+
+/// Level at which a failed blob publication is logged: only a repeated failure (`attempt` counts from 0) is a warning.
+LogsLevel publicationFailureLogLevel(int attempt);
 
 inline constexpr uint64_t kMaxManifestInlineEntryBytes = 1ULL << 20;  /// 1 MiB
 inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20; /// 16 MiB
@@ -101,6 +106,12 @@ enum class BlobPublicationTransport : uint8_t
     Streaming,
     ServerSideCopy,
 };
+
+/// Counts a failed blob publication attempt and logs it to `log` at `publicationFailureLogLevel`. The log is
+/// rate-limited per logger name.
+void recordFailedPublicationAttempt(
+    const LoggerPtr & log, const String & key, BlobPublicationTransport transport, int attempt, int max_attempts,
+    const String & error);
 
 /// Independent decision and transport dimensions for one completed materialization.
 struct BlobUploadDiagnostics
@@ -199,6 +210,9 @@ public:
     /// Test-only: runs in `promote` after its liveness checks and before its append. Set before `promote`.
     void setPromoteBeforeAppendHookForTest(std::function<void()> hook) { promote_before_append_hook_for_test = std::move(hook); }
 
+    /// Test-only: the ordinal the next `stageManifest` takes. Only move it forward: a reused ordinal reuses a manifest key.
+    void setNextManifestOrdinalForTest(uint32_t ordinal) { next_manifest_ordinal = ordinal; }
+
     /// Test-only DEEP snapshot of this build's recorded deps, keyed by `BlobRef`. A plain copy of the
     /// private `deps` map -- lets a test assert the whole build is byte-for-byte untouched after a
     /// rejected or aborted merge, rather than probing one ref at a time via `dependencyProof`.
@@ -275,7 +289,7 @@ public:
     /// `policy` (see `PublishPolicy`) says how a committed ref that already names a DIFFERENT manifest is
     /// treated. `create()` keeps the unique-ref guard: the promote is refused. `replaceIfCurrent(m)` retires
     /// the old committed binding in the SAME ref-log record as the ordinary precommit->committed promotion,
-    /// plus a `CasEventType::RefRepoint` audit event -- every effective repoint is loud by construction.
+    /// plus a `RefRepoint` row of `system.cas_log` -- every effective repoint is loud by construction.
     ///
     /// Returns `created`: whether `final_ref_name` had NO committed row before this call. Derived
     /// INSIDE the `appendRefOps` builder (the same in-closure-output pattern the builder already uses
@@ -395,6 +409,11 @@ private:
     std::atomic<bool> cancelled{false};
     PrecommitState precommit_state = PrecommitState::NotAttempted;
     CommitState commit_state = CommitState::NotAttempted;
+    /// Set before `abandon` appends the precommit removal; a retry may find the binding already consumed.
+    /// Restored when the removal fails as a strict absence or the admission refuses it.
+    bool precommit_removal_attempted = false;
+    /// `precommitAdd` found the manifest already committed at the ref and appended no binding, so there is none to remove.
+    bool precommit_binding_not_appended = false;
     bool destination_occupied = false;
 
     /// The precommit's target, recorded by `precommitAdd` BEFORE its append and never cleared

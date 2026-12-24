@@ -260,6 +260,9 @@ public:
     UInt128 readHex128();
     /// Reads a quoted decimal u64 string and rejects empty, trailing, or non-decimal text.
     uint64_t readU64String();
+    /// Reads a decimal u64 string. Any other JSON value, or bad digits, is consumed and gives `nullopt`.
+    /// Broken JSON is `CORRUPTED_DATA`.
+    std::optional<uint64_t> readU64StringOrUnknown();
     /// Reads an unquoted JSON number into a u64; low-level parse failures become `CORRUPTED_DATA`.
     uint64_t readU64Number();
     /// Reads an unquoted JSON number into a u32; rejects a value that would silently narrow.
@@ -329,5 +332,9 @@ String sealObject(FormatId id, String text);
 /// (repair path — e.g. an operator-restored uncompressed copy) subject to the SAME `object_cap` --
 /// skipping compression must never also skip the size cap.
 String openObject(FormatId id, std::string_view stored);
+
+/// The exception code for a `ZSTD_decompress` result that `openObject` rejects. A failed allocation says nothing
+/// about the stored bytes, so it is not `CORRUPTED_DATA`.
+int zstdDecompressErrorCode(size_t zstd_result);
 
 }

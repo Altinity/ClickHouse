@@ -34,7 +34,7 @@ def _wait(pred, timeout=120, desc=""):
         except Exception:
             pass
         time.sleep(1)
-    raise AssertionError("timeout: " + desc)
+    raise AssertionError("timeout: " + (desc() if callable(desc) else desc))
 
 
 def _cli_rows(node, query):
@@ -47,24 +47,19 @@ def _cli_rows(node, query):
 
 
 def _assert_fsck_clean(node):
-    # Same shape as tests/queries/0_stateless/04290_cas_no_leftovers.sh: drain the GC pipeline first (the
-    # dropped temporary ref leaves unreachable blobs that GC has not retired yet), then audit.
-    def drained():
-        rows = _cli_rows(node, f"SYSTEM CAS GC RUN '{DISK}'")
-        # A row without the GC lease (or a deferred one) reports zero pending counters by construction.
-        # While a killed incarnation still holds the lease, only an authoritative row proves anything.
-        return (
-            rows
-            and rows[0]["acquired_lease"] == "1"
-            and rows[0]["deferred"] == "0"
-            and rows[0]["pending_condemned"] == "0"
-        )
+    # Same shape as tests/queries/0_stateless/04290_cas_no_leftovers.sh: the dropped temporary ref leaves unreachable
+    # blobs that GC retires over later rounds, so run rounds until FSCK finds nothing left. The wait reads FSCK, not
+    # the row of a manual round: rounds share one deferral counter, so the scheduled round may do every fold while
+    # each manual one is deferred.
+    last = []
 
-    _wait(drained, timeout=60, desc="GC retire pipeline drained")
-    rows = _cli_rows(node, f"SYSTEM CAS FSCK '{DISK}'")
-    assert rows, rows
-    for column in ("dangling", "unreachable", "unaccounted", "stale_edge", "corrupted_runs", "chain_broken", "lifeless_keys"):
-        assert rows[0][column] == "0", rows
+    def clean():
+        _cli_rows(node, f"SYSTEM CAS GC RUN '{DISK}'")
+        last[:] = _cli_rows(node, f"SYSTEM CAS FSCK '{DISK}'")
+        return bool(last) and last[0]["status"] == "Ok" and all(
+            last[0][column] == "0" for column in ("blobs_unreferenced", "manifests_unreferenced", "blobs_unaccounted", "intents_listed"))
+
+    _wait(clean, timeout=120, desc=lambda: "FSCK clean after GC: {}".format(last))
 
 
 def test_crash_between_early_commit_and_rename_leaves_no_part(start_cluster):
@@ -106,7 +101,7 @@ def test_crash_between_early_commit_and_rename_leaves_no_part(start_cluster):
     _wait(
         lambda: node.query(
             "SYSTEM FLUSH LOGS cas_log; SELECT count() FROM system.cas_log "
-            "WHERE event_type = 'ref_drop' AND ref_name LIKE 'tmp_insert_%'"
+            "WHERE event_type = 'RefDrop' AND ref_name LIKE 'tmp_insert_%'"
         ).strip()
         == "1",
         desc="temporary ref removed by clearOldTemporaryDirectories",

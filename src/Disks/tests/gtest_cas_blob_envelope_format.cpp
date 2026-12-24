@@ -105,7 +105,7 @@ TEST(CASBlobEnvelopeFormat, FixedLengthAndPadZone)
     EXPECT_EQ(head.substr(0, json.size()), json);                        /// '/' UNescaped (local escaper)
     EXPECT_EQ(head.substr(json.size(), (L - 1) - json.size()), String((L - 1) - json.size(), ' ')); /// pad = spaces
     /// round-trip
-    const EnvelopeHeader back = decodeEnvelopeHeader(head, head.size(), ObjectKind::Blob);
+    const EnvelopeHeader back = decodeEnvelopeHeader(head, ObjectKind::Blob);
     EXPECT_EQ(back.incarnation_tag, h.incarnation_tag);
     EXPECT_EQ(back.build_id, h.build_id);
     ASSERT_TRUE(back.provenance.has_value());
@@ -125,7 +125,7 @@ TEST(CASBlobEnvelopeFormat, RefTruncatedToExactBudget)
     const String head = encodeEnvelopeHeader(h, L);
     ASSERT_EQ(head.size(), L);
     EXPECT_EQ(head[L - 1], '\n');
-    const EnvelopeHeader back = decodeEnvelopeHeader(head, head.size(), ObjectKind::Blob);
+    const EnvelopeHeader back = decodeEnvelopeHeader(head, ObjectKind::Blob);
     ASSERT_TRUE(back.intended_ref.has_value());
     /// Budget is deterministic. Compute json_len for the SAME header with an empty ref; each extra 'a'
     /// is one escaped byte, so the truncated 'a' count is exactly (L-1) - json_len(empty ref).
@@ -154,7 +154,7 @@ TEST(CASBlobEnvelopeFormat, MandatoryWorstCaseBoundary)
     const String head_floor = encodeEnvelopeHeader(h_floor, static_cast<uint32_t>(kMinBlobHeaderLen));
     ASSERT_EQ(head_floor.size(), kMinBlobHeaderLen);
     EXPECT_EQ(head_floor[kMinBlobHeaderLen - 1], '\n');
-    EXPECT_EQ(payloadOffset(decodeEnvelopeHeader(head_floor, head_floor.size(), ObjectKind::Blob)), kMinBlobHeaderLen);
+    EXPECT_EQ(payloadOffset(decodeEnvelopeHeader(head_floor, ObjectKind::Blob)), kMinBlobHeaderLen);
     const size_t json_len_floor = head_floor.find_last_not_of(' ', kMinBlobHeaderLen - 2) + 1;
     const size_t budget_floor = (kMinBlobHeaderLen - 1) - json_len_floor;
     EXPECT_EQ(budget_floor, 10u) << "ref budget reachable through the real encoder at the floor";
@@ -165,7 +165,7 @@ TEST(CASBlobEnvelopeFormat, MandatoryWorstCaseBoundary)
     const String head_default = encodeEnvelopeHeader(h_default, L);
     ASSERT_EQ(head_default.size(), L);
     EXPECT_EQ(head_default[L - 1], '\n');
-    EXPECT_EQ(payloadOffset(decodeEnvelopeHeader(head_default, head_default.size(), ObjectKind::Blob)), L);
+    EXPECT_EQ(payloadOffset(decodeEnvelopeHeader(head_default, ObjectKind::Blob)), L);
     const size_t json_len_default = head_default.find_last_not_of(' ', L - 2) + 1;
     const size_t budget_default = (L - 1) - json_len_default;
     EXPECT_EQ(budget_default, budget_floor + (L - kMinBlobHeaderLen))
@@ -231,7 +231,7 @@ TEST(CASBlobEnvelopeFormat, CriticalKeyDescriptorStillFitsAtDefaultLength)
     const String head = encodeEnvelopeHeader(h, L);
     ASSERT_EQ(head.size(), L);
     cas_battery_detail::expectCode(DB::ErrorCodes::UNKNOWN_FORMAT_VERSION,
-        [&] { decodeEnvelopeHeader(head, head.size(), ObjectKind::Blob); },
+        [&] { decodeEnvelopeHeader(head, ObjectKind::Blob); },
         "critical-key blob envelope at max-reachable field values");
 }
 
@@ -260,7 +260,7 @@ TEST(CASBlobEnvelopeFormat, UnknownOpWordFailsClosed)
     ASSERT_NE(op_at, String::npos);
     head.replace(op_at, String("\"op\":\"merge\"").size(), "\"op\":\"bogus\"");
     cas_battery_detail::expectCode(DB::ErrorCodes::CORRUPTED_DATA,
-        [&] { decodeEnvelopeHeader(head, head.size(), ObjectKind::Blob); }, "unknown op word");
+        [&] { decodeEnvelopeHeader(head, ObjectKind::Blob); }, "unknown op word");
 }
 
 TEST(CASBlobEnvelopeFormat, PadZoneSmugglingFailsClosed)
@@ -272,11 +272,11 @@ TEST(CASBlobEnvelopeFormat, PadZoneSmugglingFailsClosed)
     /// A non-space byte smuggled into the pad zone -> CORRUPTED_DATA.
     String smuggled = head;
     smuggled[json_len + 1] = 'x';
-    EXPECT_THROW(decodeEnvelopeHeader(smuggled, smuggled.size(), ObjectKind::Blob), DB::Exception);
+    EXPECT_THROW(decodeEnvelopeHeader(smuggled, ObjectKind::Blob), DB::Exception);
     /// Byte 255 not '\n' -> CORRUPTED_DATA.
     String no_nl = head;
     no_nl[L - 1] = ' ';
-    EXPECT_THROW(decodeEnvelopeHeader(no_nl, no_nl.size(), ObjectKind::Blob), DB::Exception);
+    EXPECT_THROW(decodeEnvelopeHeader(no_nl, ObjectKind::Blob), DB::Exception);
 }
 
 TEST(CASBlobEnvelopeFormat, GatesAndCriticalKey)
@@ -286,11 +286,11 @@ TEST(CASBlobEnvelopeFormat, GatesAndCriticalKey)
     const String head = encodeEnvelopeHeader(h, L);
     String wrong_type = head;
     wrong_type.replace(wrong_type.find("cas_blob"), 8, "cas_xxxx");
-    EXPECT_THROW(decodeEnvelopeHeader(wrong_type, wrong_type.size(), ObjectKind::Blob), DB::Exception);
+    EXPECT_THROW(decodeEnvelopeHeader(wrong_type, ObjectKind::Blob), DB::Exception);
     const String current_version = fmt::format("\"v\":{}", currentCompatibilityVersion());
     String future = blobEnvelopeWithFutureVersion(head);
     cas_battery_detail::expectCode(DB::ErrorCodes::UNKNOWN_FORMAT_VERSION,
-        [&] { decodeEnvelopeHeader(future, future.size(), ObjectKind::Blob); }, "future blob-envelope version");
+        [&] { decodeEnvelopeHeader(future, ObjectKind::Blob); }, "future blob-envelope version");
 
     String out_of_range = head;
     const size_t out_of_range_version_at = out_of_range.find(current_version);
@@ -298,7 +298,7 @@ TEST(CASBlobEnvelopeFormat, GatesAndCriticalKey)
     out_of_range.replace(out_of_range_version_at, current_version.size(), "\"v\":4294967299");
     try
     {
-        decodeEnvelopeHeader(out_of_range, out_of_range.size(), ObjectKind::Blob);
+        decodeEnvelopeHeader(out_of_range, ObjectKind::Blob);
         FAIL() << "expected CORRUPTED_DATA";
     }
     catch (const DB::Exception & e)
@@ -309,7 +309,7 @@ TEST(CASBlobEnvelopeFormat, GatesAndCriticalKey)
     EnvelopeHeader hc = sampleHeader("r");
     hc.emit_unknown_critical_key = true;
     const String crit = encodeEnvelopeHeader(hc, L);
-    EXPECT_THROW(decodeEnvelopeHeader(crit, crit.size(), ObjectKind::Blob), DB::Exception);
+    EXPECT_THROW(decodeEnvelopeHeader(crit, ObjectKind::Blob), DB::Exception);
 }
 
 TEST(CASBlobEnvelopeFormat, RefEscaperAlphabetPinned)
@@ -340,7 +340,7 @@ TEST(CASFormatBattery, BlobEnvelope)
     runFormatBattery(FormatBatteryCase{
         .id = FormatId::Blob,
         .encode = [&] { EnvelopeHeader e = sampleHeader("t-abc/all_1_2_0"); return sealObject(FormatId::Blob, encodeEnvelopeHeader(e, L)); },
-        .decode = [](std::string_view s) { decodeEnvelopeHeader(String(openObject(FormatId::Blob, s)), s.size(), ObjectKind::Blob); },
+        .decode = [](std::string_view s) { decodeEnvelopeHeader(String(openObject(FormatId::Blob, s)), ObjectKind::Blob); },
         .golden = golden,
         .make_future_version = blobEnvelopeWithFutureVersion});
 }
