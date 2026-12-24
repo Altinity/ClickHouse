@@ -871,7 +871,6 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                     row_subgroup.columns.at(task.column_idx), row_subgroup, row_group, diff);
                 reader.determinePagesToPrefetch(
                     column, row_subgroup.columns.at(task.column_idx), row_subgroup, row_group, prefetches, diff);
-
                 /// Side note: would be nice to avoid reading the dictionary if all dictionary-encoded
                 /// pages were filtered out (e.g. if it's a 100 MB column chunk with unique long strings,
                 /// typically only the first ~1 MB would be dictionary-encoded; if we only need a few
@@ -882,7 +881,7 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                     prefetches.push_back(&column.dictionary_page_prefetch);
                 }
 
-                if (column.data_pages.empty())
+                if (column.data_pages.empty() && !column.split_data_pages_incrementally)
                 {
                     prefetches.push_back(&column.data_pages_prefetch);
                 }
@@ -1071,6 +1070,8 @@ void ReadManager::runTask(Task task, bool last_in_batch, MemoryUsageDiff & diff)
 
                 for (size_t i = prev_page_idx; i < column.data_pages_idx; ++i)
                     column.data_pages.at(i).prefetch.reset(&diff);
+                reader.releaseConsumedDataPages(
+                    column, row_subgroup.start_row_idx + row_subgroup.filter.rows_total, diff);
                 break;
             }
             case ReadStage::NotStarted:
@@ -1121,6 +1122,7 @@ void ReadManager::clearColumnChunk(ColumnChunk & column, MemoryUsageDiff & diff)
     column.dictionary_reserved_bytes = 0;
     for (auto & page : column.data_pages)
         page.prefetch.reset(&diff);
+    reader.prefetcher.releaseFinishedRequests();
     column.bloom_filter_header_prefetch.reset(&diff);
     column.bloom_filter_data_prefetch.reset(&diff);
     column.dictionary_page_prefetch.reset(&diff);

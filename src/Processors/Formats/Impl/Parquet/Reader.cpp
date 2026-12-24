@@ -1,4 +1,5 @@
 #include <Common/logger_useful.h>
+#include <Common/CurrentThread.h>
 #include <Common/ProfileEvents.h>
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
@@ -1278,6 +1279,8 @@ void Reader::initializePrefetches()
                 size_t(column.meta->meta_data.data_page_offset),
                 column.data_pages_bytes + data_pages_extra_bytes,
                 data_pages_likely_to_be_used);
+            column.data_pages_range_end = size_t(column.meta->meta_data.data_page_offset)
+                + column.data_pages_bytes + data_pages_extra_bytes;
         }
     }
 
@@ -2593,6 +2596,162 @@ void Reader::splitDataPagesPrefetch(
         column.data_pages[i].prefetch = std::move(handles[i + size_t(has_undeclared_dictionary_page)]);
 }
 
+void Reader::ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, size_t end_row_idx)
+{
+    const auto & locations = column.offset_index.page_locations;
+    if (locations.empty() || column.next_data_page_to_split >= locations.size() || !column.data_pages_prefetch)
+        return;
+
+    const auto & row_ranges = row_group.intersected_row_ranges_after_column_index;
+    chassert(!row_ranges.empty());
+
+    /// Keep one read task of later pages in the same split so neighbouring small pages still
+    /// coalesce. Splitting one page at a time would turn the scan into one read per page.
+    const size_t coalesce_bytes = std::max(options.bytes_per_read_task, size_t{1});
+    /// Pages already split past `end_row_idx` count toward the coalescing window. Header check,
+    /// prefetch, and decode each ask for the same subgroup. Without this count, every call splits
+    /// another read task of later pages and the live page set grows across the scan.
+    size_t ahead_bytes = 0;
+    const auto ahead_begin = std::lower_bound(
+        locations.begin(), locations.begin() + static_cast<std::ptrdiff_t>(column.next_data_page_to_split), end_row_idx,
+        [](const auto & loc, size_t row) { return size_t(loc.first_row_index) < row; });
+    for (auto it = ahead_begin; it != locations.begin() + static_cast<std::ptrdiff_t>(column.next_data_page_to_split); ++it)
+        ahead_bytes += size_t(it->compressed_page_size);
+    if (column.next_data_page_to_split >= locations.size()
+        || (size_t(locations[column.next_data_page_to_split].first_row_index) >= end_row_idx && ahead_bytes >= coalesce_bytes))
+        return;
+
+    /// A later split starts only after the already-split look-ahead has dropped below one read
+    /// task. Topping that remainder up to the task size would add one page per split, and each
+    /// split is its own range set, so the scan would become one read per page. Add a full read
+    /// task of pages that are not split yet.
+    size_t new_ahead_bytes = 0;
+    size_t covered_end_row = end_row_idx;
+    for (size_t page_idx = column.next_data_page_to_split; page_idx < locations.size(); ++page_idx)
+    {
+        const size_t page_start = size_t(locations[page_idx].first_row_index);
+        const size_t page_end = size_t(page_idx + 1 < locations.size() ? locations[page_idx + 1].first_row_index : row_group.meta->num_rows);
+        if (page_start >= end_row_idx && new_ahead_bytes >= coalesce_bytes)
+            break;
+        covered_end_row = std::max(covered_end_row, page_end);
+        if (page_start >= end_row_idx)
+            new_ahead_bytes += size_t(locations[page_idx].compressed_page_size);
+    }
+
+    std::vector<std::pair<size_t, size_t>> page_byte_ranges;
+    const size_t first_new_page = column.data_pages.size();
+    bool split_dictionary = false;
+    if (column.next_data_page_to_split == 0 && !column.meta->meta_data.__isset.dictionary_page_offset
+        && locations.at(0).offset > column.meta->meta_data.data_page_offset)
+    {
+        page_byte_ranges.emplace_back(
+            size_t(column.meta->meta_data.data_page_offset),
+            size_t(locations[0].offset - column.meta->meta_data.data_page_offset));
+        split_dictionary = true;
+    }
+
+    size_t subgroup_idx = 0;
+    size_t ranges_idx = 0;
+    size_t page_idx = column.next_data_page_to_split;
+    for (; page_idx < locations.size(); ++page_idx)
+    {
+        const auto & loc = locations[page_idx];
+        const size_t page_start = size_t(loc.first_row_index);
+        if (page_start >= covered_end_row)
+            break;
+        while (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].second <= page_start)
+            ++ranges_idx;
+        const size_t page_end = size_t(page_idx + 1 < locations.size() ? locations[page_idx + 1].first_row_index : row_group.meta->num_rows);
+        while (subgroup_idx < row_group.subgroups.size()
+               && row_group.subgroups[subgroup_idx].start_row_idx + row_group.subgroups[subgroup_idx].filter.rows_total <= page_start)
+            ++subgroup_idx;
+        if (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].first < page_end)
+        {
+            bool needs_header = false;
+            bool needs_body = false;
+            for (size_t j = subgroup_idx; j < row_group.subgroups.size(); ++j)
+            {
+                const RowSubgroup & subgroup = row_group.subgroups[j];
+                const size_t sg_start = subgroup.start_row_idx;
+                if (sg_start >= page_end)
+                    break;
+                const size_t sg_end = sg_start + subgroup.filter.rows_total;
+                if (page_start >= sg_end || page_end <= sg_start)
+                    continue;
+                if (subgroup.columns[column_idx].is_constant)
+                    needs_header = true;
+                else if (subgroup.filter.rows_pass > 0)
+                    needs_body = true;
+            }
+            column.data_pages.push_back(DataPage{
+                .meta = &loc, .end_row_idx = page_end, .needs_header = needs_header, .needs_body = needs_body});
+            column.data_pages_include_decoded |= needs_body;
+            page_byte_ranges.emplace_back(size_t(loc.offset), size_t(loc.compressed_page_size));
+        }
+    }
+
+    const bool has_tail = page_idx < locations.size();
+    if (has_tail)
+    {
+        const size_t tail_start = size_t(locations[page_idx].offset);
+        if (tail_start < column.data_pages_range_end)
+            page_byte_ranges.emplace_back(tail_start, column.data_pages_range_end - tail_start);
+    }
+    if (page_byte_ranges.empty())
+    {
+        column.next_data_page_to_split = page_idx;
+        return;
+    }
+
+    auto handles = prefetcher.splitRange(std::move(column.data_pages_prefetch), page_byte_ranges, /*likely_to_be_used=*/ false);
+    size_t handle_idx = 0;
+    if (split_dictionary)
+        column.dictionary_page_prefetch = std::move(handles.at(handle_idx++));
+    for (size_t i = first_new_page; i < column.data_pages.size(); ++i)
+        column.data_pages[i].prefetch = std::move(handles.at(handle_idx++));
+    if (has_tail && handle_idx < handles.size())
+        column.data_pages_prefetch = std::move(handles.at(handle_idx));
+    column.next_data_page_to_split = page_idx;
+}
+
+void Reader::releaseConsumedDataPages(ColumnChunk & column, size_t rows_before, MemoryUsageDiff & diff)
+{
+    if (!column.split_data_pages_incrementally || column.data_pages.empty())
+        return;
+
+    size_t drop = 0;
+    while (drop < column.data_pages.size())
+    {
+        DataPage & page = column.data_pages[drop];
+        if (page.end_row_idx > rows_before)
+            break;
+        if (page.needs_header && !page.header_checked)
+            break;
+        if (column.data_pages_prefetch_idx <= drop)
+            break;
+        /// The decoder may still be on this page. A page that already ended at `rows_before` is
+        /// finished even if `data_pages_idx` still points at it.
+        if (column.page.initialized && column.data_pages_idx == drop && page.end_row_idx > rows_before)
+            break;
+        if (column.page.initialized && column.data_pages_idx == drop)
+            column.page.initialized = false;
+        page.prefetch.reset(&diff);
+        ++drop;
+    }
+    if (drop == 0)
+        return;
+
+    column.data_pages.erase(column.data_pages.begin(), column.data_pages.begin() + static_cast<std::ptrdiff_t>(drop));
+    column.data_pages_idx = column.data_pages_idx > drop ? column.data_pages_idx - drop : 0;
+    column.data_pages_prefetch_idx = column.data_pages_prefetch_idx > drop ? column.data_pages_prefetch_idx - drop : 0;
+    prefetcher.releaseFinishedRequests();
+    /// Constant-only scans free page buffers on this thread after the IO thread allocated them.
+    /// Publish those frees so the next allocation is checked against memory that is still live.
+    /// A scan that also decodes pages stays within the decode-path cap without that publication.
+    if (!column.data_pages_include_decoded)
+        CurrentThread::flushUntrackedMemory();
+}
+
 void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out, MemoryUsageDiff & diff)
 {
     chassert(row_subgroup.filter.rows_pass > 0);
@@ -2601,10 +2760,15 @@ void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk
     if (column.offset_index.page_locations.empty())
         return; // no offset index, can't prefetch individual pages
 
-    if (column.data_pages.empty())
+    size_t subgroup_end = row_subgroup.start_row_idx + row_subgroup.filter.rows_total;
+    if (column.split_data_pages_incrementally)
+    {
+        const size_t column_idx = static_cast<size_t>(&column - row_group.columns.data());
+        ensureDataPagesSplitThrough(column, row_group, column_idx, subgroup_end);
+    }
+    else if (column.data_pages.empty())
         splitDataPagesPrefetch(column, row_group, /*column_idx=*/ 0, /*header_check_columns=*/ nullptr);
 
-    size_t subgroup_end = row_subgroup.start_row_idx + row_subgroup.filter.rows_total;
     while (column.data_pages_prefetch_idx < column.data_pages.size())
     {
         auto & page = column.data_pages[column.data_pages_prefetch_idx];
@@ -2948,8 +3112,9 @@ void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsa
         ColumnChunk & column = row_group.columns[i];
         if (column.offset_index.page_locations.empty())
             throw Exception(ErrorCodes::INCORRECT_DATA, "Constant subgroup requires an offset index");
-        if (column.data_pages.empty())
-            splitDataPagesPrefetch(column, row_group, i, &header_check_columns);
+        /// Leave the pages unsplit here. Each subgroup splits the next read window, and finished
+        /// pages are released, so a scan with many small pages does not keep one handle per page.
+        column.split_data_pages_incrementally = true;
     }
 }
 
@@ -2958,7 +3123,15 @@ void Reader::checkConstantOnlyPagesForSubgroup(
     const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group,
     MemoryUsageDiff & diff)
 {
-    if (!subchunk.is_constant || column.is_constant || column.data_pages.empty() || column.offset_index.page_locations.empty())
+    if (!subchunk.is_constant || column.is_constant || column.offset_index.page_locations.empty())
+        return;
+    if (column.split_data_pages_incrementally)
+    {
+        const size_t column_idx = static_cast<size_t>(&column - row_group.columns.data());
+        ensureDataPagesSplitThrough(
+            column, row_group, column_idx, row_subgroup.start_row_idx + row_subgroup.filter.rows_total);
+    }
+    if (column.data_pages.empty())
         return;
 
     /// Issued in ColumnDataPrefetch. A coalesced neighbour keeps its handle, so decode reuses
@@ -3121,7 +3294,14 @@ void Reader::checkConstantSubchunkPageHeaders(
     ColumnChunk & column, const PrimitiveColumnInfo & column_info,
     const RowSubgroup & row_subgroup, const RowGroup & row_group)
 {
-    if (column.data_pages.empty() || column.offset_index.page_locations.empty())
+    if (column.offset_index.page_locations.empty())
+        return;
+    if (column.split_data_pages_incrementally)
+    {
+        const size_t column_idx = static_cast<size_t>(&column - row_group.columns.data());
+        ensureDataPagesSplitThrough(column, row_group, column_idx, row_subgroup.start_row_idx + row_subgroup.filter.rows_total);
+    }
+    if (column.data_pages.empty())
         return;
 
     const auto & locations = column.offset_index.page_locations;

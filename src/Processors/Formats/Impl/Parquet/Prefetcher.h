@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -72,6 +73,11 @@ public:
     /// `subranges` must be sorted.
     std::vector<PrefetchHandle> splitRange(
         PrefetchHandle request, const std::vector<std::pair</*global_offset*/ size_t, /*length*/ size_t>> & subranges, bool likely_to_be_used);
+
+    /// Drop cancelled page requests whose reads have finished. The reader calls this after it
+    /// releases handles for pages that no later subgroup needs, so a long scan does not keep one
+    /// request per page until the file is closed.
+    void releaseFinishedRequests();
 
     /// Kicks off background tasks to prefetch these range, if needed (if not already started, and
     /// prefetching is enabled, and handle is valid).
@@ -163,6 +169,8 @@ private:
         Task * task = nullptr; // if HasTask
         size_t range_set_idx = 0;
         size_t range_idx = UINT64_MAX;
+        size_t request_slot = 0;
+        Prefetcher * owner = nullptr;
         size_t length = 0;
         size_t task_offset = 0;
         /// Non-zero: merge with other ranges of this group. See configureCoalescing.
@@ -173,6 +181,8 @@ private:
     /// handled optimally and should be avoided when possible.
     struct RangeState
     {
+        /// Null after `releaseFinishedRequests` drops a cancelled request. Scans stop at that range
+        /// and still use `start` and `end` for the gap checks.
         RequestState * request;
 
         size_t start;
@@ -280,7 +290,15 @@ private:
     std::mutex mutex;
 
     /// Arenas.
-    std::deque<RequestState> requests;
+    std::deque<std::unique_ptr<RequestState>> requests;
+    RequestState & allocateRequest();
+    /// Slots cancelled since the last release. Scanning every historical request on each page
+    /// release made a long constant-page scan quadratic.
+    /// `splitRange` resets the parent handle while `mutex` is held, so the cancelled-slot list
+    /// uses its own mutex. Lock order is `mutex` then `cancelled_mutex`.
+    std::mutex cancelled_mutex;
+    std::vector<size_t> cancelled_request_slots;
+    void noteCancelledRequest(size_t slot);
     std::deque<Task> tasks;
     std::deque<RangeSet> range_sets;
 

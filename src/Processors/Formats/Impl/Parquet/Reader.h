@@ -398,6 +398,15 @@ struct Reader
         /// index), Prefetcher may read it incidentally; then the `pages` prefetch ranges won't
         /// do any additional reading and will just point into the already-read bigger range.
         std::vector<DataPage> data_pages;
+        /// Constant subgroups split pages a window at a time and release finished pages. The decode
+        /// path still splits the whole chunk once. `data_pages_prefetch` holds the unread tail.
+        bool split_data_pages_incrementally = false;
+        /// Set when a split page is needed by a subgroup that decodes the column. Those scans stay
+        /// within a memory cap without publishing every page-buffer free, and publishing them raises
+        /// the recorded peak above a cap the decode path still passes.
+        bool data_pages_include_decoded = false;
+        size_t next_data_page_to_split = 0;
+        size_t data_pages_range_end = 0;
 
         parq::BloomFilterHeader bloom_filter_header;
         parq::OffsetIndex offset_index;
@@ -658,6 +667,11 @@ struct Reader
     /// constant subgroups need page-header bytes, and the split records on each page whether a later
     /// header check or a later decode needs it. Page bodies stay on this handle.
     void splitDataPagesPrefetch(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, const std::vector<uint8_t> * header_check_columns);
+    /// Split enough upcoming pages for this row range and one read task, leaving the rest of the
+    /// chunk unsplit. Used when constant subgroups may skip page bodies.
+    void ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, size_t end_row_idx);
+    /// Drop pages that ended before `rows_before` and whose handles are already released.
+    void releaseConsumedDataPages(ColumnChunk & column, size_t rows_before, MemoryUsageDiff & diff);
 
     /// Guess how much memory ColumnSubchunk::{column, arrays_offsets} will use, per row.
     double estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const;
