@@ -113,8 +113,8 @@ void deleteCatalogLife(
     parent.ref_lives.emplace(life1.incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 1}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}}});
-    if (deleteCompletedRemovingForTest(op, layout, parent, noAuthorityRefresh)
-        != CasRefCatalog::CompletedRemovingBatchOutcome::Committed)
+    if (deleteConfirmedRemovingForTest(op, layout, parent, noAuthorityRefresh)
+        != CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed)
         throw DB::Exception(
             DB::ErrorCodes::LOGICAL_ERROR, "Failed to delete fixture catalog life '{}'", life1.ns.string());
 

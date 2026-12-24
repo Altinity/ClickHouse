@@ -36,7 +36,7 @@ void logErasedRows(uint64_t erased, std::span<const NamespaceLifeId> retired, ui
     if (retired.size() > max_names)
         names += fmt::format(" and {} more", retired.size() - max_names);
     LOG_INFO(getLogger("CatalogLifecycleReconciler"),
-        "CAS GC catalog drain: erased {} `Removing` rows whose removal the fold seal of generation {} proved complete; "
+        "CAS GC catalog drain: erased {} `Removing` rows whose removal the fold seal of generation {} confirmed; "
         "namespaces of the retired lives: {}", erased, parent_generation, names);
 }
 
@@ -121,7 +121,7 @@ std::optional<CatalogEntry> CatalogLifecycleReconciler::selectEligible(
                 return entry;
             continue;
         }
-        if (CasRefCatalog::isCompletedRemoving(entry, adopted_parent))
+        if (CasRefCatalog::isConfirmedRemoving(entry, adopted_parent))
             return entry;
     }
     return std::nullopt;
@@ -153,7 +153,7 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
 
     catalog.life_index.throwIfAmbiguous("CAS catalog lifecycle reconciliation");
     /// The loop is bounded: a `Creating` row is tried once, and a batch that does not end the drain either retires
-    /// a life the adopted parent proved complete or leaves a cut with no such life.
+    /// a life whose removal the adopted parent confirms or leaves a cut with no such life.
     for (;;)
     {
         throwIfQueryStopped();
@@ -194,10 +194,10 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
             logErasedRows(progress.completed_erases - erased_before,
                 std::span(progress.retired_lives).subspan(retired_before), adopted_parent.generation);
         });
-        const auto outcome = CasRefCatalog::deleteCompletedRemovingBatch(
+        const auto outcome = CasRefCatalog::deleteConfirmedRemovingRows(
             op, layout, catalog, adopted_parent, refresh_authority, before_erase, progress);
         result.catalog_resolution = resolveExactRow(catalog, *eligible);
-        if (outcome == CasRefCatalog::CompletedRemovingBatchOutcome::FencedOut)
+        if (outcome == CasRefCatalog::ConfirmedRemovingDeleteOutcome::FencedOut)
         {
             result.authority_status = AuthorityStatus::FencedOut;
             return result;

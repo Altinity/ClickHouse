@@ -3317,7 +3317,7 @@ TEST(CASCatalogLifecycleReconciler, ErasesAllEligibleRowsInOneWrite)
 
 /// Settlement on different bytes proves disappearance of A and replacement of B, including when
 /// leadership moves before the operation can make another request.
-TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplacementAfterAnUnknownWrite)
+TEST(CASCatalogLifecycleReconciler, CountsAcknowledgedBatchSeparatelyFromAReplacementAfterAnUnknownWrite)
 {
     enum class Reply { Confirmed, LostAndMatched, LostAndReplaced, FencedAfterMatch, FencedAfterReplacement };
     for (const auto reply : {Reply::Confirmed, Reply::LostAndMatched, Reply::LostAndReplaced,
@@ -3383,12 +3383,12 @@ TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplaceme
         auto cut = CasRefCatalog::read(op, layout);
         backend->clearJournal();
         CasRefCatalog::CatalogDrainProgress progress;
-        const auto outcome = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
-        using Outcome = CasRefCatalog::CompletedRemovingBatchOutcome;
+        const auto outcome = CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, parent, {}, {}, progress);
+        using Outcome = CasRefCatalog::ConfirmedRemovingDeleteOutcome;
         if (fence)
             EXPECT_EQ(outcome, Outcome::FencedOut);
         else if (reply == Reply::LostAndReplaced)
-            EXPECT_EQ(outcome, Outcome::RowsGone);
+            EXPECT_EQ(outcome, Outcome::NoRowsLeft);
         else
             EXPECT_EQ(outcome, Outcome::Committed);
         EXPECT_EQ(admitted, !fence);
@@ -3956,7 +3956,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
         std::atomic<bool> stopped = false;
         CasRefCatalog::CatalogDrainProgress progress;
-        std::optional<CasRefCatalog::CompletedRemovingBatchOutcome> outcome;
+        std::optional<CasRefCatalog::ConfirmedRemovingDeleteOutcome> outcome;
         int code = 0;
         std::promise<void> holding;
         std::latch release(1);
@@ -3997,7 +3997,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
             });
             try
             {
-                outcome = CasRefCatalog::deleteCompletedRemovingBatch(waiter, layout, cut, parent, {}, {}, progress);
+                outcome = CasRefCatalog::deleteConfirmedRemovingRows(waiter, layout, cut, parent, {}, {}, progress);
             }
             catch (const DB::Exception & e)
             {
@@ -4013,7 +4013,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         if (end == End::FenceLoss)
         {
             ASSERT_TRUE(outcome);
-            EXPECT_EQ(*outcome, CasRefCatalog::CompletedRemovingBatchOutcome::FencedOut);
+            EXPECT_EQ(*outcome, CasRefCatalog::ConfirmedRemovingDeleteOutcome::FencedOut);
         }
         else
             EXPECT_FALSE(outcome);
@@ -4968,7 +4968,7 @@ INSTANTIATE_TEST_SUITE_P(
         return parameter.param == CompetingCatalogOutcome::Absent ? "Absent" : "Replacement";
     });
 
-TEST(CASGCFrontierGate, CompletedRowsProvedOnlyByAnUnadoptedAttemptStayCataloged)
+TEST(CASGCFrontierGate, RowsConfirmedOnlyByAnUnadoptedAttemptStayCataloged)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, 0);
@@ -5033,7 +5033,7 @@ TEST(CASGCFrontierGate, ConflictingCatalogWritesBoundTheDrainBeforeListing)
     EXPECT_EQ(remaining.front().incarnation, other.incarnation + UInt128{2 * kCasMaxDecisions - 1});
 }
 
-TEST(CASGCFrontierGate, CompletedRemovalBatchReadsTheCatalogThreeTimesBeforeListing)
+TEST(CASGCFrontierGate, ConfirmedRemovalBatchReadsTheCatalogThreeTimesBeforeListing)
 {
     auto backend = std::make_shared<DrainRaceBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);

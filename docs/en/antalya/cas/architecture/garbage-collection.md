@@ -807,7 +807,7 @@ A **folding** round without conflicts:
 | `LIST cas/ns/stream/` | 1 full enumeration |
 | `LIST gc/server-roots/` | 1, plus 1 `GET` per mount and 1 `PUT` per fence |
 | `GET` of the adopted seal | 6: 1 in `ReconcileNamespaceCatalog`, 2 in `PlanFold`, 1 in `LoadParentRuns`, 2 in `LoadFoldState`. The planning of the orphan sweep adds 1 |
-| `cas/ref_catalog` | With an adopted seal, `ReconcileNamespaceCatalog` uses 1 initial `GET`. Each batch of completed removals adds 1 fresh `GET` in the queue, 1 `CAS` and 1 verification `GET` (3 `GET`s and 1 `CAS` in total for a single batch). `PlanFold` reads the catalog once. The sweep planning, the janitor and `DeleteFoldedRefObjects` read it too |
+| `cas/ref_catalog` | With an adopted seal, `ReconcileNamespaceCatalog` uses 1 initial `GET`. Each batch of confirmed removals adds 1 fresh `GET` in the queue, 1 `CAS` and 1 verification `GET` (3 `GET`s and 1 `CAS` in total for a single batch). `PlanFold` reads the catalog once. The sweep planning, the janitor and `DeleteFoldedRefObjects` read it too |
 | `GET` of ref logs | 1 per new record and 1 absent probe per namespace, plus 1 `_ckpt` per namespace |
 | `GET` for the check of a checkpoint snapshot | 2 or 3 per namespace that has one, in `DeleteFoldedRefObjects`: the snapshot, its log and, when that log names one, the seal of the previous epoch |
 | `GET` of manifests | 1 per folded owner edge. No cache within a round |

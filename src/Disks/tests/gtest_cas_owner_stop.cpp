@@ -2908,7 +2908,7 @@ TEST(CASOwnerStop, KilledQuerysCatalogUpdateStopsAfterAFailedSettlement)
 /// resolution read, and sends no second erase.
 TEST(CASOwnerStop, KilledQuerysCatalogEraseSendsNoSecondErase)
 {
-    std::optional<CasRefCatalog::CompletedRemovingBatchOutcome> outcome;
+    std::optional<CasRefCatalog::ConfirmedRemovingDeleteOutcome> outcome;
     int code = 0;
     int writes = 0;
     int reads = 0;
@@ -2948,7 +2948,7 @@ TEST(CASOwnerStop, KilledQuerysCatalogEraseSendsNoSecondErase)
         CasRefCatalog::CatalogDrainProgress progress;
         try
         {
-            outcome = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, ready_parent, {}, before_erase, progress);
+            outcome = CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, ready_parent, {}, before_erase, progress);
         }
         catch (...)
         {
@@ -3008,7 +3008,7 @@ TEST(CASOwnerStop, StoppedCatalogEraseKeepsALocalFaultOfItsResolutionRead)
         CasRefCatalog::CatalogDrainProgress progress;
         try
         {
-            (void)CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, ready_parent, {}, {}, progress);
+            (void)CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, ready_parent, {}, {}, progress);
         }
         catch (...)
         {

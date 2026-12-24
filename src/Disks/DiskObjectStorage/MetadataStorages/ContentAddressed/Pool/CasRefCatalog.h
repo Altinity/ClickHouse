@@ -124,14 +124,14 @@ public:
         uint64_t removal_started_round, const Retry & policy = Retry::standard());
 
     /// Outcome of the only fold-authorized catalog deletion.
-    enum class CompletedRemovingBatchOutcome : uint8_t
+    enum class ConfirmedRemovingDeleteOutcome : uint8_t
     {
         Committed,
-        RowsGone,
+        NoRowsLeft,
         FencedOut,
     };
 
-    /// What a drain did so far. It grows while `deleteCompletedRemovingBatch` runs and stays valid after it throws.
+    /// What a drain did so far. It grows while `deleteConfirmedRemovingRows` runs and stays valid after it throws.
     struct CatalogDrainProgress
     {
         /// Lives already passed to `before_erase`, by namespace and incarnation, so no retry announces one twice.
@@ -145,9 +145,11 @@ public:
         uint64_t completed_erases = 0;
     };
 
-    static bool isCompletedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent);
+    /// A `Removing` row whose removal `adopted_parent` confirms: the seal has `cleanup_evidence` for the same life and no
+    /// hold. The objects of that life may still be in the store.
+    static bool isConfirmedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent);
 
-    /// Erases every row `adopted_parent` proves complete in one conditional write. Each attempt runs in the hot-key
+    /// Erases every row that `isConfirmedRemoving` accepts in one conditional write. Each attempt runs in the hot-key
     /// lane of `cas/ref_catalog`, where it reads the catalog and selects the batch again.
     ///
     /// Both callbacks run inside that lane: local DDL on the catalog waits for them, and neither may write the
@@ -160,13 +162,13 @@ public:
     ///
     /// `catalog` is replaced by the last complete catalog this call read, also when the call throws.
     ///
-    /// Returns `Committed` when the store acknowledged the write, `RowsGone` when nothing was eligible or every
+    /// Returns `Committed` when the store acknowledged the write, `NoRowsLeft` when nothing was eligible or every
     /// selected life was gone without an acknowledgement, and `FencedOut` when `op` lost its admission. A batch sent
     /// before the loss can still commit. Throws `NETWORK_ERROR` when the outcome of a write stays unknown, when the
     /// batch still conflicts after `kCasMaxDecisions` attempts, or when the read after an acknowledged write still
     /// finds an erased life. A store refusal keeps the store's own code, and an exception of a callback propagates
     /// unchanged.
-    static CompletedRemovingBatchOutcome deleteCompletedRemovingBatch(
+    static ConfirmedRemovingDeleteOutcome deleteConfirmedRemovingRows(
         CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
         const std::function<void(const Retry &)> & refresh_authority,
         const std::function<void(const NamespaceLifeId &)> & before_erase, CatalogDrainProgress & progress);
