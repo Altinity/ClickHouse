@@ -236,10 +236,9 @@ TEST(CASDecommissionCatalogDuties, RemovingWithCheckpointResumesTerminalAndIsVer
     const auto decodeAt = [&](size_t index)
     {
         const auto parsed = Layout("p").parseRefObjectKey(stream.keys[index].key);
-        EXPECT_TRUE(parsed);
         const auto body = catalog_op.read(stream.keys[index].key, Retry::standard());
-        EXPECT_TRUE(body);
-        return decodeRefLogTxn(openObject(FormatId::RefLog, body->bytes), ns.string(), parsed->txn_id);
+        return decodeRefLogTxn(openObject(FormatId::RefLog, requireValue(body, "the stream record").bytes), ns.string(),
+                               requireValue(parsed, "the key of the stream record").txn_id);
     };
     const RefLogTxn genesis = decodeAt(0);
     EXPECT_TRUE(refLogTxnIsEpochSeal(genesis));

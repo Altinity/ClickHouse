@@ -2,6 +2,7 @@
 #include <Common/logger_useful.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasCodecUtil.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
@@ -1213,8 +1214,8 @@ void recheckOwnerAfterClaim(
     }
     catch (...)
     {
-        tryLogCurrentException(getLogger("CasMountLease"),
-            fmt::format("CAS server-root '{}': the refused claim's mount body could not be fenced", srid));
+        logCurrentExceptionNoThrow("CasMountLease",
+            "CAS server-root '{}': the refused claim's mount body could not be fenced", srid);
     }
     throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", *refusal);
 }

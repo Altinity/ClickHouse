@@ -4,14 +4,22 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/CurrentMemoryTracker.h>
+#include <Common/MemoryTracker.h>
 #include <Common/ThreadStatus.h>
 #include <Common/tests/gtest_global_context.h>
+#include <base/scope_guard.h>
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 #include <atomic>
 #include <filesystem>
 #include <optional>
 #include <thread>
+
+namespace DB::ErrorCodes
+{
+    extern const int MEMORY_LIMIT_EXCEEDED;
+}
 
 /// Task 2 of the CAS parallel-write-path plan (docs/superpowers/sdd): `promoteBuild`/`repointRef`
 /// return an exact, in-lane-derived `Cas::CommitOutcome` instead of `void`/`bool`, and
@@ -310,6 +318,61 @@ TEST(CASCommitRollback, RepointByOtherWriterSurvivesRollback)
     // T1's rollback used dropRefIfMatches(M1); M2 != M1 so it must survive.
     EXPECT_TRUE(fx.partAccess().existsRef(key, Cas::Freshness::ForceFresh));
     EXPECT_EQ(fx.currentManifest(key), fx.lastRepointManifest());
+}
+
+/// The memory limit is reached right after the ref of the first part became durable. The commit must fail with the
+/// memory error, and its rollback must still know about that ref and be able to drop it.
+TEST(CASCommitRollback, AMemoryLimitAfterThePublicationStillRollsBackTheRef)
+{
+#if defined(SANITIZER)
+    GTEST_SKIP() << "a sanitizer build does not charge operator new to the memory tracker";
+#else
+    auto fx = makeCaWiringFixture();
+    /// Too long for the inline storage of a string, so every copy of the name allocates.
+    const Cas::PartRefKey created{fx.ns(), "a_created_" + String(64, '1') + "_1_1_0"};
+    const Cas::PartRefKey other{fx.ns(), "z_other_1_1_0"};
+
+    const UInt64 saved_threshold = CurrentMemoryTracker::getMinAllocationSizeBytesToThrow();
+    /// By default `operator new` never enforces the limit.
+    CurrentMemoryTracker::setMinAllocationSizeBytesToThrow(1);
+    SCOPE_EXIT({ CurrentMemoryTracker::setMinAllocationSizeBytesToThrow(saved_threshold); });
+
+    size_t limits_set = 0;
+    int commit_code = 0;
+    std::thread limited([&]
+    {
+        MemoryTracker limit_tracker(&total_memory_tracker, VariableContext::Process, /*log_peak_memory_usage_in_destructor_=*/false);
+        ThreadStatus thread_status;
+        thread_status.memory_tracker.setParent(&limit_tracker);
+        thread_status.untracked_memory_limit = 0;
+
+        /// Staged on this thread, so the tracker is charged for the memory that the commit frees.
+        auto txn = fx.beginTxn();
+        fx.stageInto(txn, created, 1);
+        fx.stageInto(txn, other, 1);
+        fx.partAccess().setPostCommitProbeForTest([&]
+        {
+            ++limits_set;
+            limit_tracker.setHardLimit(1);
+        });
+        try
+        {
+            txn->commit(DB::NoCommitOptions{});
+        }
+        catch (const Exception & e)
+        {
+            commit_code = e.code();
+        }
+        limit_tracker.setHardLimit(0);
+        fx.partAccess().setPostCommitProbeForTest(nullptr);
+    });
+    limited.join();
+
+    ASSERT_EQ(limits_set, 1u) << "premise: only the first part was published";
+    EXPECT_EQ(commit_code, ErrorCodes::MEMORY_LIMIT_EXCEEDED) << "the rollback must not replace the original exception";
+    EXPECT_FALSE(fx.partAccess().existsRef(created, Cas::Freshness::ForceFresh)) << "the created ref is rolled back";
+    EXPECT_FALSE(fx.partAccess().existsRef(other, Cas::Freshness::ForceFresh));
+#endif
 }
 
 /// A commit whose query is killed between two part publications still rolls back the ref it created:

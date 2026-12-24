@@ -1,6 +1,7 @@
 """
-A dropped table's ref stream drains in one deleting round of the namespace janitor on RustFS: on a store with a
-batch delete, on one with a small `objects_chunk_size_to_delete`, and on one without a batch delete.
+A dropped table's ref stream drains in the namespace janitor on RustFS: in one deleting round on a store with a
+batch delete and on one with a small `objects_chunk_size_to_delete`, and with one request per key on one without a
+batch delete.
 """
 import pytest
 
@@ -11,6 +12,8 @@ cluster = ClickHouseCluster(__file__)
 # Enough for more than one janitor page; small enough for the INSERT to finish under MSan.
 INSERTS = 1100
 MAX_ROUNDS = 3
+# One request per key can outlast the time budget of a janitor pass on a slow host; the next round continues.
+MAX_ROUNDS_NO_BATCH = 30
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -76,28 +79,34 @@ def janitor_rows(node, disk, since):
 
 
 @pytest.mark.parametrize("disk", ["cas_batch", "cas_small_chunk", "cas_no_batch"])
-def test_dropped_table_drains_in_one_round(disk):
+def test_dropped_table_drains(disk):
     node = cluster.instances["node"]
     since = node.query("SELECT now64(6)").strip()
     dead_keys = seed_and_drop(node, disk)
-    for _ in range(MAX_ROUNDS):
+    max_rounds = MAX_ROUNDS_NO_BATCH if disk == "cas_no_batch" else MAX_ROUNDS
+    for _ in range(max_rounds):
         node.query(f"SYSTEM CAS GC RUN {disk}")
         if not stream_keys(disk):
             break
-    assert not stream_keys(disk), f"{disk}: dead ref stream keys left after {MAX_ROUNDS} rounds"
+    assert not stream_keys(disk), f"{disk}: dead ref stream keys left after {max_rounds} rounds"
     rows = janitor_rows(node, disk, since)
     deleting = [r for r in rows if r["removed_namespace_objects_deleted"] > 0]
-    assert len(deleting) == 1, f"{disk}: expected one deleting round, got {rows}"
-    row = deleting[0]
-    assert row["removed_namespace_objects_deleted"] >= dead_keys, f"{disk}: the round did not drain all {dead_keys} dead keys: {rows}"
-    assert row["removed_namespace_objects_listed"] >= dead_keys
-    assert row["removed_namespace_pages"] >= 3, f"{disk}: the janitor listed the dead keys in fewer than three pages: {rows}"
-    assert row["removed_namespace_objects_leaked"] == 0
-    assert row["is_time_budget_exhausted"] == 0
+    assert deleting, f"{disk}: no round deleted anything: {rows}"
+    if disk == "cas_no_batch":
+        # The last deleting round can also end on its budget: it can delete the last keys on the page that uses it up.
+        assert all(r["is_time_budget_exhausted"] == 1 for r in deleting[:-1]), f"{disk}: a round stopped early: {rows}"
+    else:
+        assert len(deleting) == 1, f"{disk}: expected one deleting round, got {rows}"
+        assert deleting[-1]["is_time_budget_exhausted"] == 0, f"{disk}: {rows}"
+    total = {column: sum(r[column] for r in deleting) for column in deleting[0]}
+    assert total["removed_namespace_objects_deleted"] >= dead_keys, f"{disk}: not all {dead_keys} dead keys were deleted: {rows}"
+    assert total["removed_namespace_objects_listed"] >= dead_keys
+    assert total["removed_namespace_pages"] >= 3, f"{disk}: the janitor listed the dead keys in fewer than three pages: {rows}"
+    assert total["removed_namespace_objects_leaked"] == 0
     if disk == "cas_batch":
-        assert row["delete_requests"] * 10 < dead_keys, f"{disk}: the dead keys did not go in batches: {rows}"
+        assert total["delete_requests"] * 10 < dead_keys, f"{disk}: the dead keys did not go in batches: {rows}"
     elif disk == "cas_small_chunk":
         # One request per 100 keys, plus a short request at the end of each listing page.
-        assert dead_keys // 100 <= row["delete_requests"] < dead_keys // 50, f"{disk}: {rows}"
+        assert dead_keys // 100 <= total["delete_requests"] < dead_keys // 50, f"{disk}: {rows}"
     else:
-        assert row["delete_requests"] >= dead_keys, f"{disk}: expected one request per key: {rows}"
+        assert total["delete_requests"] >= dead_keys, f"{disk}: expected one request per key: {rows}"

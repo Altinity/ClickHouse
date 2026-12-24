@@ -244,9 +244,8 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     const auto puts = requestsTo(store, Verb::PutObject, path);
     ASSERT_EQ(puts.size(), 2u);
     EXPECT_TRUE(observedBetweenCreations(store, path)) << "the second publication must follow a new observation";
-    const uint64_t object_size = pool->poolMeta().blob_header_len + payload.size();
-    const auto first = DB::Cas::decodeEnvelopeHeader(puts[0].body, object_size, DB::Cas::ObjectKind::Blob);
-    const auto second = DB::Cas::decodeEnvelopeHeader(puts[1].body, object_size, DB::Cas::ObjectKind::Blob);
+    const auto first = DB::Cas::decodeEnvelopeHeader(puts[0].body, DB::Cas::ObjectKind::Blob);
+    const auto second = DB::Cas::decodeEnvelopeHeader(puts[1].body, DB::Cas::ObjectKind::Blob);
     EXPECT_TRUE(first.incarnation_tag != second.incarnation_tag) << "the second publication resent the first envelope";
     EXPECT_EQ(store.get(path), puts[1].body);
     EXPECT_EQ(failedPublicationAttempts() - failed_before, 1u);

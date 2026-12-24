@@ -299,8 +299,8 @@ String rebuildWithFault(uint64_t concurrency, Fault fault, const String & faulty
         {
             OperationForTest op(*backend);
             const auto current = (*op).read(faulty, Retry::once());
-            EXPECT_TRUE(current.has_value()) << faulty;
-            EXPECT_TRUE(std::holds_alternative<Committed>((*op).replace(faulty, "not a manifest", current->etag, Retry::once())));
+            const Etag & etag = requireValue(current, faulty).etag;
+            EXPECT_TRUE(std::holds_alternative<Committed>((*op).replace(faulty, "not a manifest", etag, Retry::once())));
             break;
         }
         case Fault::StoreError:

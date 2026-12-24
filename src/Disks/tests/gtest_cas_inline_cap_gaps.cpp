@@ -1192,6 +1192,29 @@ TEST(CASInlineCandidateMemory, FailedRegistrationReturnsTheMemoryReservation)
     EXPECT_EQ(readPartFile(*storage, path), "retry");
 }
 
+/// A failed finalize removes the local file of its writer. A later write of the same content must upload its
+/// own file, and the failed path must not reach the manifest.
+TEST(CASInlineCandidateMemory, SpilledFileAfterAFailedRegistrationUploadsFromItsOwnSource)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const std::string ref = "all_1_1_0";
+    const auto bytes = payload(2 * mib, 52);
+
+    ca_tx.failNextFileRegistrationForTest();
+    EXPECT_THROW(writeFileTx(*tx, table_dir + ref + "/failed.idx", bytes), DB::Exception);
+    EXPECT_FALSE(ca_tx.tryGetInFlightFileSize(table_dir + ref + "/failed.idx").has_value());
+    ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
+    EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath())) << "the failed write left its file";
+
+    writeFileTx(*tx, table_dir + ref + "/written.idx", bytes);
+    EXPECT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), 1);
+    EXPECT_EQ(commitErrorOf(*tx), "");
+    expectBlob(*storage, ref, "written.idx", bytes);
+    EXPECT_EQ(DB::Cas::findEntry(manifestOf(*storage, uuid, ref).entries, "failed.idx"), nullptr);
+}
+
 TEST(CASInlineCandidateMemory, FailedLocalSpillReleasesAnOpenWritersReservation)
 {
     using namespace DB;

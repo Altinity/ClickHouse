@@ -68,9 +68,8 @@ using RuntimeWorkerFactory = std::function<ThreadFromGlobalPool(std::function<vo
 /// lower-layer header to describe its own dependencies.
 struct MountConfig
 {
-    /// The values of a pool opened without disk settings (unit tests); a disk defaults to 40000/10000.
-    std::chrono::milliseconds mount_lease_ttl_ms{30000};
-    std::chrono::milliseconds mount_renew_period{10000};
+    std::chrono::milliseconds mount_lease_ttl_ms{kDirectPoolMountLeaseTtlMs};
+    std::chrono::milliseconds mount_renew_period{kDefaultMountRenewPeriodMs};
     /// When false, tests drive `renewWatermarkOnce` explicitly. In production this flag enables both
     /// the merged mount-lease/build-watermark heartbeat and self-remount recovery.
     bool background_watermark = false;
@@ -124,8 +123,8 @@ struct MountConfig
 /// `deadline_boot_ms` from its own confirmed request's pre-I/O `CLOCK_BOOTTIME` anchor plus the lease
 /// TTL, never from the durable `expires_at_ms` stamp, which is a writer-stamped diagnostic only; a
 /// foreign owner, newer `writer_epoch`, or failed renewal latches `lost`. Mutable operations are
-/// allowed only while the latch is clear and the local deadline has not passed. The `writer_epoch` is
-/// the durable fencing token.
+/// allowed only while the latch is clear and the local deadline has not passed. The durable fencing token
+/// is the `writer_epoch` of the mount lease, which this struct does not hold.
 ///
 /// The fence uses `CLOCK_BOOTTIME`, not `CLOCK_MONOTONIC`: monotonic time does not advance while a VM is
 /// suspended, so a resumed sleeper would compute the same "not yet expired" verdict it had before the nap
@@ -135,8 +134,6 @@ struct MountConfig
 /// Container pause is already safe under either clock (the process is frozen, so no local check runs).
 struct MountFence
 {
-    UInt128 server_uuid{};
-    uint64_t writer_epoch = 0;
     /// Until something arms a real lease deadline, the permissive default allows mutations. UINT64_MAX =
     /// unarmed (never expires); otherwise a CLOCK_BOOTTIME-milliseconds instant.
     std::atomic<uint64_t> deadline_boot_ms{std::numeric_limits<uint64_t>::max()};
@@ -210,7 +207,7 @@ public:
     /// Publish the BOOTTIME deadline from a successful lease renewal.
     void setMountDeadline(uint64_t deadline_boot_ms);
     /// Arm a new lease incarnation and clear any loss latched for the prior incarnation.
-    void armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t deadline_boot_ms);
+    void armMountFence(uint64_t deadline_boot_ms);
     /// Test-only interposition at the publication boundary between the re-armed generation and the
     /// live fence. A caller admitted from this hook must be refused: the old generation is already
     /// dead, while the new generation is not live until `lost` is cleared.

@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/Exception.h>
@@ -11,7 +12,9 @@
 #include <IO/S3Common.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -1816,4 +1819,88 @@ TEST(CASHeartbeat, RenewalStopsBeforeTheCutoffWhenEveryAttemptConsumesTheEnvelop
     const MountRenewResult result = renewer.renew(renewalEnvironment(boot_ms));
     EXPECT_EQ(result.outcome, MountRenewOutcome::Terminal);
     EXPECT_LE(boot_ms, cutoff) << "the last attempt started inside the cutoff and the engine did not start one that could not finish";
+}
+
+namespace
+{
+/// Runs `during_renewal` once, inside the next write of the mount slot and before that write lands.
+struct StalledRenewalBackend : DefaultEnvelopeBackend
+{
+    String mount_key;
+    std::function<void()> during_renewal;
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value, TransportAccess & access) override
+    {
+        if (key == mount_key && during_renewal)
+            std::exchange(during_renewal, nullptr)();
+        return DefaultEnvelopeBackend::write(key, bytes, expected_value, access);
+    }
+};
+}
+
+/// A renewal starts on time and its `PUT` takes one millisecond less than the renewal period. With the
+/// default lease, period and request budget of a disk, every write sent meanwhile is admitted. The first
+/// refused write is `ttl - 2 * envelope - margin` after the start of the last confirmed renewal.
+TEST(CASHeartbeat, ARenewalStallShorterThanThePeriodRefusesNoWrite)
+{
+    constexpr uint64_t ttl_ms = 40000;
+    constexpr uint64_t period_ms = 10000;
+    constexpr uint64_t first_refused_ms = 24000;
+
+    auto backend = std::make_shared<StalledRenewalBackend>();
+    auto boot_ms = std::make_shared<std::atomic<uint64_t>>(1000000);
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+    config.mount_lease_ttl_ms = std::chrono::milliseconds(ttl_ms);
+    config.mount_renew_period = std::chrono::milliseconds(period_ms);
+    config.boot_ms_fn = [boot_ms] { return boot_ms->load(); };
+    config.wait_sleep_fn = [boot_ms](uint64_t ms) { *boot_ms += ms; };
+    config.retry_sleep_fn = [boot_ms](uint64_t ms) { *boot_ms += ms; };
+    ASSERT_EQ(config.cas_request_budget.attemptEnvelopeMs(), backend->attemptEnvelopeMs());
+    auto store = Pool::open(backend, config);
+    backend->mount_key = store->layout().mountKey("test");
+    const NamespaceLifeId life = store->namespaceLife(RootNamespace{"srv1/stalled_renewal"});
+
+    store->renewWatermarkOnce();
+    uint64_t anchor_ms = boot_ms->load();
+    /// The error of one write sent `since_anchor_ms` after the start of the last confirmed renewal, empty
+    /// when it committed.
+    const auto write_at = [&](uint64_t since_anchor_ms) -> String
+    {
+        *boot_ms = anchor_ms + since_anchor_ms;
+        try
+        {
+            store->putNamespaceFile(life, "file", std::to_string(boot_ms->load()));
+            return {};
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR);
+            return e.message();
+        }
+    };
+
+    for (int renewal = 0; renewal < 3; ++renewal)
+    {
+        SCOPED_TRACE(renewal);
+        bool stalled = false;
+        backend->during_renewal = [&]
+        {
+            stalled = true;
+            /// On another thread, as a query writes while the renewer waits for its answer.
+            std::thread writer([&]
+            {
+                for (const uint64_t stall_ms : {uint64_t{0}, period_ms / 2, period_ms - 1})
+                    EXPECT_EQ(write_at(period_ms + stall_ms), "") << "stalled for " << stall_ms << " ms";
+            });
+            writer.join();
+        };
+        *boot_ms = anchor_ms + period_ms;
+        store->renewWatermarkOnce();
+        ASSERT_TRUE(stalled);
+        anchor_ms += period_ms;
+    }
+
+    EXPECT_EQ(write_at(first_refused_ms - 1), "");
+    EXPECT_NE(write_at(first_refused_ms), "");
 }

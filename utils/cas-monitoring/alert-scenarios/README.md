@@ -1,6 +1,6 @@
 # CAS alert scenarios
 
-This manual Docker Compose test checks the [Prometheus rules](../alerts/cas-alerts-prometheus.yml) on a local CAS pool. Each rule has one scenario, except the rules named in `PROMTOOL_ONLY` in [the runner](harness/run_scenarios.py), which only have promtool tests: `CasWritesPausedRepeatedly`, `CasInsertsRejected` and the seven pool-statistics rules. The runner injects a fault, observes the target firing, repairs the fault and checks that the target clears. It runs outside CI. The stand has no operator exporter, so the [operator rules](../alerts/cas-alerts-operator.yml) have separate [promtool tests](../alerts/tests).
+This manual Docker Compose test checks the [Prometheus rules](../alerts/cas-alerts-prometheus.yml) on a local CAS pool. Each rule has one scenario, except the rules named in `PROMTOOL_ONLY` in [the runner](harness/run_scenarios.py), which only have promtool tests: `CasWritesPausedRepeatedly`, `CasInsertsRejected`, `CasIntegrityEvent` and the seven pool-statistics rules. The runner injects a fault, observes the target firing, repairs the fault and checks that the target clears. It runs outside CI. The stand has no operator exporter, so the [operator rules](../alerts/cas-alerts-operator.yml) have separate [promtool tests](../alerts/tests).
 
 ## Run
 
@@ -31,7 +31,7 @@ The health wait is limited to 240 seconds by default (`CASALERT_HEALTHY_BOUND`).
 
 ## Timing and scenarios
 
-The default runs with ten pools took 16 min 54 s and 17 min 20 s. Allow about 2 hours 40 minutes for the default serial run, estimated by adding the individual times. With cached images, setup and reset usually take about 2½ minutes per case, including two minutes of scrape history. The first-round case needs no history.
+The default runs with ten pools took 16 min 54 s and 17 min 20 s. Allow about 2 hours 55 minutes for the default serial run, estimated by adding the individual times. With cached images, setup and reset usually take about 2½ minutes per case, including two minutes of scrape history. The first-round case needs no history.
 
 Times below are observed seconds. The limits are the maximum seconds to fire and to clear, respectively. Timing depends on the next scrape, GC round and retry. A dash means no measurement or no allowed companion. Stop and start GC with `SYSTEM CAS GC STOP cas` and `SYSTEM CAS GC START cas`.
 
@@ -62,6 +62,7 @@ Times below are observed seconds. The limits are the maximum seconds to fire and
 | [`CasFsckRunFailed`](scenarios/23_fsck_run_failed.py) | Return 503 on the blob listing so `SYSTEM CAS FSCK` throws. Allow the listing and scan again. | 15–19 | 595–596 | 90 / 690 | — |
 | [`CasBlobPublishGaveUp`](scenarios/24_blob_publish_gave_up.py) | Return 503 on blob `PUT` during an insert until the upload gives up and the insert fails, then allow requests and insert again. | 73–77 | 235 | 180 / 390 | — |
 | [`CasStoreErrorRatioHigh`](scenarios/25_store_error_ratio_high.py) | Return 503 on blob GET while a query loop reads the test table, so over 5% of store requests fail. Allow requests. | 78–80 | 44–48 | 180 / 150 | — |
+| [`CasBlobMissing`](scenarios/26_blob_missing.py) | Remove a blob and read the part. Restore it. | 7 | 600 | 90 / 690 | — |
 
 The long scenario ran alone on one pool: 22 min 42 s in total. Its fire time counts from the start of injection and includes about 2 minutes to create the tables. The round that triggered the alert ended `Ok` after 1076 s in `system.cas_gc_log`, once the delay was removed. The `CasGcStopped` companions are allowed because the scenario stops GC while it builds the backlog; they did not fire in that run.
 

@@ -191,9 +191,10 @@ SYSTEM CAS GC RUN [ON CLUSTER cluster_name] [cas]
 What it does:
 
 - It runs also while `GC` is stopped with `SYSTEM CAS GC STOP`. `STOP` pauses only the background scheduler. Avoid manual runs while `GC` is held for an investigation.
-- It never takes a `GC` lease that another server holds.
+- It never takes a `GC` lease that another server holds. A restarted server does not keep its lease: there `GC RUN` returns `NotLeader` until a background round takes the lease over, after about two `cas_gc_interval_sec`.
 - It creates an absent `gc/state` only on a pool with no `GC` history (`gc/gen/` empty) and only if this server's scheduler has not seen one before; otherwise it fails with `CORRUPTED_DATA`. Avoid manual runs after `gc/state` was lost: use [`GC REBUILD`](#sql-gc-rebuild).
 - On a large backlog a round can take over 30 minutes. If the client's `receive_timeout` (300 s by default) expires first, the client disconnects, but the round goes on and may delete. Raise `receive_timeout`.
+- The query's memory limit covers the whole round, its worker threads included. If the round fails on that limit, raise `max_memory_usage`.
 - To see a deletion backlog drain, wait for an `Ok` round after which `blobs_condemned` in `system.cas_gc` is `0`.
 
 ### Output {#output-gc-run}
@@ -295,9 +296,8 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] cas
 
 - It deletes no blob and no manifest, and condemns nothing. It erases the catalog rows of finished table removals only when `gc/state` is readable and names a fold seal.
 - It drops every condemned row. Pending deletions of the pool start over. Deletion intents stay.
-- It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`. They stay until a part uses them again and drops them.
+- It does not reclaim a blob that no reference names after it, unless the blob still has a deletion intent: a later intent sweep picks that one up. `cas-fsck` counts the others in `blobs_unaccounted`. They stay until a part uses them again and drops them. A blob that `blobs_with_stale_references` counted before the rebuild is treated the same way.
 - Parts removed after a table's last regular round can stay as `manifests_unreferenced` and `blobs_unaccounted` for tables it counts at the end of their ref log. The server log names each such table: ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the reason.
-- It does not free a blob counted in `blobs_with_stale_references`. The bytes stay.
 - After it commits, rounds work again, on any server that opens the pool.
 
 While `gc/state` does not parse, every regular round fails with `CORRUPTED_DATA`, `CANNOT_PARSE_ESCAPE_SEQUENCE` or `TOO_DEEP_RECURSION`, and the removal of a `Live` table fails too. In an `Atomic` database `DROP TABLE` returns, and the server retries the removal in the background. The rebuild replaces such a state. Do not use `DROP TABLE` to test for this damage: a drop that resumes a `Removing` table reads no `gc/state`.

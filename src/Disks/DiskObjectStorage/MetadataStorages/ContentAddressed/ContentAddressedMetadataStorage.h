@@ -286,6 +286,7 @@ public:
     /// Metrics of the disk's own lifecycle and GC scheduler, not behind the pool-identity gate of `statisticsMetrics`:
     /// `CASDiskIsLive` exists in every state, the others where they have a value. The disk state is the one of `snapshot`;
     /// without one the metrics read from it are left out. Same locking as `statisticsMetrics`; no store I/O.
+    /// The asynchronous metrics thread calls it periodically, so it also logs the warning about GC that is off.
     std::vector<Cas::DiskMetric> stateMetrics(const std::optional<CasDiskSnapshot> & snapshot) const;
 
     /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). Statistics of the
@@ -437,7 +438,7 @@ public:
     std::optional<RelinkOffer> getRelinkOffer(const String & part_path) const override;
     /// Stages a peer-supplied manifest into this server's namespace without transferring blob bodies and
     /// hands back the durable-but-unpromoted handle. The receiver's `part_path` is routed exactly as any
-    /// other part path, so a live target and a `detached/` one (B66b) differ only in the ref the router
+    /// other part path, so a live target and a `detached/` one differ only in the ref the router
     /// derives. Answers `MechanismFallbackAllowed` for a decode failure or a retryable staging failure so
     /// the caller can byte-fetch instead; read-only disks throw `READONLY`.
     CaRelinkPrepare prepareAdoptFromManifest(
@@ -529,7 +530,7 @@ public:
     /// construction rather than by remembering to check something.
     std::optional<Cas::NamespaceLifeId> readableNamespaceFilesLife(const Cas::RootNamespace & ns) const;
 
-    /// EMPTY-PROOF RULE (rev.7 spec §1 [B3]): called by `listDirectory` when a `TableDir`/
+    /// EMPTY-PROOF RULE: called by `listDirectory` when a `TableDir`/
     /// `DetachedContainer` enumeration on a NON-terminal (Live or read-only) pool is about to answer
     /// empty. "Empty at a table root" is exactly what a silently-erased backing looks like, and a
     /// read-only pool has no lease/observer to detect that erasure any other way (MergeTree skips both
@@ -635,7 +636,7 @@ public:
     /// dispatch order directly.
     DirRoute classifyDirectoryForTest(const std::string & path) const { return classifyDirectory(path); }
 
-    /// Test seams for the EMPTY-PROOF RULE (Task 9, spec §1 [B3]). The counter is bumped on every
+    /// Test seams for the EMPTY-PROOF RULE. The counter is bumped on every
     /// authoritative pool-identity probe the empty-proof issues, so a test can assert it fires EXACTLY
     /// once per EMPTY `TableDir`/`DetachedContainer` enumeration and NEVER on the non-empty hot path,
     /// a deeper part-dir, or a terminal (`Vanished`) pool; an unlink that reports a missing verbatim file issues it
@@ -754,10 +755,10 @@ private:
     /// See `PoolConfig::unsafe_remount_no_delay` -- the operator's explicit acceptance of an
     /// unobserved same-uuid reclaim.
     const bool cas_unsafe_remount_no_delay;
-    /// Part-folder view cache settings. `cas_part_folder_cache_bytes == 0` disables retention.
-    const uint64_t cas_part_folder_cache_bytes;
-    const uint64_t cas_part_folder_cache_max_entries;
-    const uint64_t cas_part_folder_cache_max_entry_bytes;
+    /// Part-folder view cache settings. `part_folder_cache_bytes == 0` disables retention.
+    const uint64_t part_folder_cache_bytes;
+    const uint64_t part_folder_cache_max_entries;
+    const uint64_t part_folder_cache_max_entry_bytes;
     const bool allow_packed_parts;
     /// Byte bound for the manifest decode cache in `Cas::Pool`. Zero disables decode caching.
     const uint64_t manifest_decode_cache_bytes;
@@ -822,6 +823,11 @@ private:
     /// The numbers of the last `fsck` this server ran on the disk, for the `CASFsck*` metrics. In memory only.
     mutable std::mutex last_fsck_mutex;
     mutable std::optional<Cas::FsckMetricsSample> last_fsck TSA_GUARDED_BY(last_fsck_mutex);
+
+    /// Warns, at most once per 10 minutes and disk, that this server reclaims no space on a live writable disk,
+    /// because GC is disabled in the configuration or stopped. `live` is nullopt when the disk has no scheduler.
+    void warnIfGcIsOff(const std::optional<Cas::GcLiveState> & live) const;
+
     /// Derived from object_storage->isReadOnly() at startup (the disk's <readonly> config). When set:
     /// the probe is skipped, no watermark, no GC scheduler, and the mutating surface fails closed.
     bool read_only = false;

@@ -709,11 +709,9 @@ TEST(CASTransactionAllTree, CommittedTxnVersionStoreRepoints)
     EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// all-tree-part-files Task 8 (B123 evolution):
-/// a lone surgical unlink of ONE committed content file (not followed by a whole-part removal in the
-/// same transaction — the ATTACH `removeVersionMetadata` shape) must actually delete the file via a
-/// repoint-remove, closing the pre-Task-8 fail-open (unlinkFile of a committed content file used to be
-/// an unconditional no-op).
+/// Surgical unlink: a lone unlink of ONE committed content file (not followed by a whole-part removal in the
+/// same transaction — the ATTACH `removeVersionMetadata` shape) must delete the file via a repoint-remove.
+/// Treating it as a no-op would be fail-open.
 TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
 {
     auto storage = openTxStorage();
@@ -751,10 +749,8 @@ TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
     EXPECT_EQ(rep.dangling(), 0u);
 }
 
-/// all-tree-part-files Task 8 (B123 evolution, spec §6): the DOMINANT CA removal path — the MergeTree
-/// fast-removal shape that unlinks every part file one by one and THEN calls removeDirectory — must
-/// stay exactly one ref-drop and pay ZERO repoints. The per-file removal marks staged by the unlink
-/// storm are superseded by the ref-drop, not individually repointed.
+/// The batched unlink contract: a transaction that unlinks every file of a part and then calls `removeDirectory`
+/// drops the ref once and makes no repoint. The drop supersedes the removal marks of the files.
 TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 {
     auto storage = openTxStorage();
@@ -773,8 +769,7 @@ TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
 
     const auto events = captureEvents(*storage);
 
-    /// 2. The MergeTree fast-removal shape (IMergeTreeDataPart::remove, B123): unlink every file
-    /// one-by-one, THEN removeDirectory the part — all in one transaction.
+    /// 2. Unlink every file, then remove the directory, all in one transaction.
     {
         auto tx = storage->createTransaction();
         tx->unlinkFile("b07/b07b07b0-0707-4707-8707-070707070707/all_1_1_0/checksums.txt", /*if_exists=*/false, /*should_remove_objects=*/true);
@@ -1199,7 +1194,11 @@ TEST(CASTransactionRepoint, RemountAfterRepointPublishDoesNotFailTheCommit)
         remounted = store->tryRemountOnce();
     });
 
-    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+    {
+        DB::Cas::tests::ScopedLogCapture log("ContentAddressedTransaction", "error");
+        ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+        EXPECT_EQ(log.count("abandoning the scratch build of"), 1u) << log.captured();
+    }
     ASSERT_TRUE(remounted);
     ASSERT_GT(store->liveWriterEpoch(), epoch);
 
@@ -3299,7 +3298,8 @@ class CASTransactionFinished : public ::testing::TestWithParam<TransferScenario>
 {
 };
 
-INSTANTIATE_TEST_SUITE_P(Transfers, CASTransactionFinished,
+/// The prefix starts the full test name, so it needs `CAS` for the `CAS*` filter.
+INSTANTIATE_TEST_SUITE_P(CASTransfers, CASTransactionFinished,
     ::testing::Values(TransferScenario::Committed, TransferScenario::Failed, TransferScenario::FailedRename, TransferScenario::VanishedAfterCommit),
     [](const auto & param_info)
     {
@@ -3417,6 +3417,74 @@ TEST(CASTransactionStagedCopies, CommitAfterPublicationFailure)
             EXPECT_EQ(tx.tryGetInFlightFileSize(kTransferPart + "/data.bin"), kTransferPayload.size());
         },
         [](auto & tx) { tx.commit(DB::NoCommitOptions{}); });
+}
+
+void checkPartFileUseAfterCommit(const std::string & operation, TransferScenario scenario, auto prepare, auto use)
+{
+    const bool failed = scenario == TransferScenario::Failed;
+    const auto file = kTransferPart + "/data.bin";
+    const auto late = kTransferPart + "/late.bin";
+    expectFinishedTransfer(operation, scenario,
+        [&](auto &, auto & tx)
+        {
+            if (!failed)
+                writeFileTx(tx, file, kTransferPayload);
+            prepare(tx, late);
+        },
+        [&](auto & storage, auto & tx)
+        {
+            EXPECT_EQ(tx.tryGetInFlightFileSize(file), kTransferPayload.size());
+            EXPECT_FALSE(tx.tryGetInFlightFileSize(late));
+            EXPECT_FALSE(storage.existsFile(late));
+            if (failed)
+                EXPECT_FALSE(storage.existsFile(file));
+            else
+                expectCommittedBlob(storage, "all_1_1_0", "data.bin", kTransferPayload);
+        },
+        [&](auto & tx) { use(tx, file, late); });
+}
+
+TEST(CASTransactionStagedCopies, WritePartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+        checkPartFileUseAfterCommit("writeFile", scenario,
+            [](auto &, const auto &) {},
+            [](auto & tx, const auto &, const auto & late) { writeFileTx(tx, late, "late"); });
+}
+
+/// The buffer is opened while the transaction is open, so only its finalization can refuse.
+TEST(CASTransactionStagedCopies, FinalizePartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+    {
+        std::unique_ptr<DB::WriteBufferFromFileBase> buffer;
+        checkPartFileUseAfterCommit("registerFinalizedPartFile", scenario,
+            [&](auto & tx, const auto & late)
+            {
+                buffer = dynamic_cast<DB::ContentAddressedTransaction &>(tx).writeFile(late, 65536, DB::WriteMode::Rewrite, {});
+                buffer->write("late", 4);
+            },
+            [&](auto &, const auto &, const auto &)
+            {
+                SCOPE_EXIT({ buffer.reset(); });
+                buffer->finalize();
+            });
+    }
+}
+
+TEST(CASTransactionStagedCopies, UnlinkPartFileAfterCommit)
+{
+    for (const auto scenario : {TransferScenario::Committed, TransferScenario::Failed})
+        checkPartFileUseAfterCommit("unlinkFile", scenario,
+            [](auto &, const auto &) {},
+            [](auto & tx, const auto & file, const auto &) { tx.unlinkFile(file, /*if_exists=*/false, /*should_remove_objects=*/true); });
+}
+
+TEST(CASTransactionStagedCopies, CommitAfterCommit)
+{
+    checkPartFileUseAfterCommit("commit", TransferScenario::Committed,
+        [](auto &, const auto &) {},
+        [](auto & tx, const auto &, const auto &) { tx.commit(DB::NoCommitOptions{}); });
 }
 
 TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)

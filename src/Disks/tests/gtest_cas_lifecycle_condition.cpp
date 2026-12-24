@@ -251,7 +251,7 @@ TEST(CASLifecycleCondition, ForeignPoolIdDuringAForgetIsSkippedAsForgetInProgres
     EXPECT_EQ(remounts[0].error_code, 0);
 }
 
-/// (c) [B6] trap: `_pool_meta` present, pool_id + blob_header_len match, but `algos_used` differs → NOT a
+/// (c) trap: `_pool_meta` present, pool_id + blob_header_len match, but `algos_used` differs → NOT a
 /// replacement (`algos_used` is legally mutable); the existing recovery proceeds and the pool returns to
 /// `Live`.
 TEST(CASLifecycleCondition, PoolMetaAlgosUsedDifferIsNotReplacementRecoveryProceeds)
@@ -264,7 +264,7 @@ TEST(CASLifecycleCondition, PoolMetaAlgosUsedDifferIsNotReplacementRecoveryProce
     const auto got = (*op).read(meta_key, Retry::once());
     ASSERT_TRUE(got.has_value());
     PoolMeta mutated = decodePoolMeta(got->bytes);
-    /// pool_id + blob_header_len UNCHANGED; only `algos_used` gains a member (a mutable field, [B6]).
+    /// pool_id + blob_header_len UNCHANGED; only `algos_used` gains a member (a mutable field).
     const auto extra = static_cast<uint8_t>(BlobHashAlgo::XXH3_128);
     ASSERT_FALSE(std::binary_search(mutated.algos_used.begin(), mutated.algos_used.end(), extra));
     mutated.algos_used.push_back(extra);

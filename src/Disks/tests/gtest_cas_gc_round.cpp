@@ -267,7 +267,7 @@ TEST(CASGCLease, StealAfterObservedNonRenewalAdvancesLease)
 
 TEST(CASGCLease, HeartbeatBlocksFalseStealOfAliveLeader)
 {
-    /// B160: a slow-but-alive incumbent whose lease.seq is frozen for its (long) round must NOT be
+    /// A slow-but-alive incumbent whose lease.seq is frozen for its (long) round must NOT be
     /// stolen from, because its advisory heartbeat keeps advancing.
     std::shared_ptr<InMemoryBackend> b;
     auto s = openTestPool(b);
@@ -304,10 +304,9 @@ TEST(CASGCLease, ManualObservationNeverArmsTheLoopsStealDecision)
     /// Manual observation "at t": allow_steal=false. Would normally be obs #1, but must NOT record it.
     EXPECT_FALSE(gc2.runRegularRound({}, /*allow_steal=*/false).acquired_lease);
 
-    /// Loop-path call "immediately after" (allow_steal=true, the default): with the fix, gc2's
-    /// last_seen_* is UNTOUCHED by the manual call above, so this is still effectively obs #1 (first
-    /// sight) => must NOT steal. Pre-fix (manual observations armed the state), this would see the same
-    /// frozen tuple as "twice observed" and steal gc1's still-live lease.
+    /// Loop-path call "immediately after" (allow_steal=true, the default): the manual call above does not
+    /// change last_seen_* of gc2, so this is obs #1 (first sight) => must NOT steal. If a manual call recorded
+    /// its observation, this one would see the same tuple twice and steal the live lease of gc1.
     EXPECT_FALSE(gc2.runRegularRound().acquired_lease);
     EXPECT_EQ(readState(*b, *s).lease.owner, kGcA);               /// gc1 keeps the lease
 
@@ -318,28 +317,20 @@ TEST(CASGCLease, ManualObservationNeverArmsTheLoopsStealDecision)
     EXPECT_EQ(readState(*b, *s).lease.owner, kGcB);
 }
 
-/// P3-B1 (2026-07-11 mid-switch soak wedge): CasGcScheduler used to flip its `i_am_leader` flag (which
-/// gates the heartbeat thread's pulses) only AFTER `runRegularRound` RETURNS, while the lease is
-/// acquired INSIDE the round, before the (potentially long) fold. A brand-new leader's FIRST round
-/// therefore ran the whole fold with no heartbeat cover: a follower observing the frozen (owner, seq)
-/// across two of its own ticks steals deterministically once that first round outlasts ~2 ticks -
-/// mutual-steal livelock under a slow fold. The fix moves the "start heartbeating" action to the
-/// INSTANT the lease is acquired (`Gc::runRegularRound`'s new `on_lease_acquired` hook), fired before
-/// the fold begins. These two tests pin the protocol both ways at the `Gc` level (the scheduler itself
-/// only wires `i_am_leader.store(true, ...)` + one `pulseHeartbeat` call into that hook - a thread-pacing
-/// wire-up not practically unit-testable without sleeps; verified by code review + the full gtest run).
+/// A leader must send heartbeats from the moment it acquires the lease, not from the end of the round. The lease is
+/// acquired before the fold, and a follower that sees the same (owner, seq, hb) on two of its ticks steals it.
+/// `Gc::runRegularRound` calls `on_lease_acquired` before the fold for this. The two tests below check the protocol at
+/// the `Gc` level; they do not cover how the scheduler uses the hook.
 
 TEST(CASGCLease, WithoutAcquireTimePulseFirstRoundStealsDeterministically)
 {
-    /// RED-before-the-fix scenario: gc1 acquires the lease and (simulating a long first round) never
-    /// pulses `gc/hb` and never renews - exactly what happened before `on_lease_acquired` existed.
-    /// gc2's SECOND observation of the same frozen (owner, seq, hb) steals, per the documented protocol.
+    /// gc1 acquires the lease and sends no heartbeat, so the second observation of gc2 steals it.
     std::shared_ptr<InMemoryBackend> b;
     auto s = openTestPool(b);
     Gc gc1(s, kGcA);
     Gc gc2(s, kGcB);
 
-    ASSERT_TRUE(gc1.runRegularRound().acquired_lease);    /// gc1 becomes leader; NO pulse follows (the bug)
+    ASSERT_TRUE(gc1.runRegularRound().acquired_lease);    /// gc1 becomes leader; NO pulse follows
     EXPECT_FALSE(gc2.runRegularRound().acquired_lease);   /// obs #1: records (owner=A, seq, hb=absent)
     EXPECT_TRUE(gc2.runRegularRound().acquired_lease);    /// obs #2: unchanged => steal-eligible => STEALS
     EXPECT_EQ(readState(*b, *s).lease.owner, kGcB);
@@ -347,14 +338,7 @@ TEST(CASGCLease, WithoutAcquireTimePulseFirstRoundStealsDeterministically)
 
 TEST(CASGCLease, AcquireTimePulseProtectsNewLeadersFirstRound)
 {
-    /// GREEN-after-the-fix scenario: with the fix, `i_am_leader` flips true and the FIRST pulse fires
-    /// the instant gc1 acquires the lease - before B's first observation even happens - and the
-    /// (separately-threaded, out of scope here) `heartbeatLoop` keeps landing further pulses on its own
-    /// cadence for as long as `i_am_leader` stays true, i.e. for the whole duration of gc1's first round.
-    /// The net effect proven here is the one that matters: SOME pulse lands between B's two
-    /// observations (not just before both, and not only after both), so B's second observation sees hb
-    /// advanced relative to its first and backs off instead of stealing - exactly what never happened
-    /// pre-fix, when `i_am_leader` (and hence every pulse) was gated on the round having already returned.
+    /// A heartbeat lands between the two observations of gc2, so the second one sees a live leader and does not steal.
     std::shared_ptr<InMemoryBackend> b;
     auto s = openTestPool(b);
     Gc gc1(s, kGcA);
@@ -410,7 +394,7 @@ TEST(CASGCLease, StaleOwnerHeartbeatDoesNotEnableFalseSteal)
 
 TEST(CASGCLease, FailoverStealOnceHeartbeatStops)
 {
-    /// B160: once the incumbent stops heartbeating (it died), a follower observing the now-frozen
+    /// Once the incumbent stops heartbeating (it died), a follower observing the now-frozen
     /// heartbeat steals — automatic failover is preserved.
     std::shared_ptr<InMemoryBackend> b;
     auto s = openTestPool(b);
@@ -863,7 +847,7 @@ TEST(CASGCRound, PureCarryRoundPreservesAuthoritativeShardRowsVerbatim)
     }
 }
 
-/// Attempt-scoping (B2): a fold seal planted under a NON-adopted attempt at the adopted generation
+/// Attempt-scoping: a fold seal planted under a NON-adopted attempt at the adopted generation
 /// must be INVISIBLE to every reader. A deposed leader writes its fold seal under its own (unadopted)
 /// `lease.seq`; that artifact lives at `foldSealKey(snap_generation, snap_attempt + k)` and no decision
 /// path may resolve it. `previewDeletes` reads the in-degree generation strictly at the adopted
@@ -902,7 +886,7 @@ TEST(CASGCRound, NonAdoptedAttemptSealIgnored)
     EXPECT_NO_THROW(gc.runRegularRound());
 }
 
-/// B11: the round summary must count manifest-body (tree) deletes separately from blob deletes. A drop
+/// The round summary must count manifest-body (tree) deletes separately from blob deletes. A drop
 /// that reclaims one manifest body must report manifests_deleted >= 1 in the RoundReport of the
 /// reclaiming round, while blobs and manifests remain separately countable.
 TEST(CASGCRound, RoundSummaryCountsManifestBodyDeletes)
@@ -940,7 +924,7 @@ TEST(CASGCRound, RoundSummaryCountsManifestBodyDeletes)
             break;
     }
 
-    /// B11: the manifest-body delete must be counted separately from the blob delete.
+    /// The manifest-body delete must be counted separately from the blob delete.
     EXPECT_GE(total_manifests_deleted, 1u)
         << "round summary must count the owner-removed manifest body delete (B11 — manifests_deleted)";
     /// Blobs and manifests are separately countable: the blob delete (deleted >= 1) is independent.
@@ -1493,7 +1477,7 @@ TEST(CASGCRound, SplitBrainLeadersOnlyDuplicateWork)
     EXPECT_EQ(inDegreeOf(*backend, store->layout(), DB::UInt128(1)), 0);
 }
 
-/// (`CASGCRound.TrimOnlyBelowSealedCoverage` and the B12 lazy/batched-trim tests
+/// (`CASGCRound.TrimOnlyBelowSealedCoverage` and the lazy/batched-trim tests
 /// `LazyTrimSkipsSmallJournalAndKeepsTokenStable`, `LazyTrimCompactsAtThresholdOrSoftLimit`,
 /// `MaintenanceTrimCompactsEverythingOnce` were removed with the snapshot+log ref model. They asserted
 /// GC compacts a MUTABLE shard journal in place (INV-JOURNAL-COVERAGE / `gc_trim_min_events` gates).
@@ -1538,7 +1522,7 @@ TEST(CASGCRound, SplitBrainLeadersOnlyDuplicateWork)
 ///     (an exact `owner_transition` on abandon, or a fenced successor's stale-precommit sweep); GC no
 ///     longer reclaims abandoned precommits. Exercised by the orphan-manifest-sweep / build-root suites.
 
-/// B9 snap-generation retention, reimplemented over the run/generation model: after a generation is
+/// Snap-generation retention, reimplemented over the run/generation model: after a generation is
 /// adopted the GC prunes the per-generation seal/run/cleanup objects of generations at or below the
 /// retention floor (snap_generation - gc_snapshot_generations_to_keep), advancing snap_pruned_through. This
 /// test drives enough rounds to accumulate several generations, then asserts that everything at or below

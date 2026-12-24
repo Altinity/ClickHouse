@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasCodecUtil.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefLogFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
@@ -344,9 +345,9 @@ void Pool::setMountDeadline(uint64_t deadline_boot_ms)
     mount_runtime.setMountDeadline(deadline_boot_ms);
 }
 
-void Pool::armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t deadline_boot_ms)
+void Pool::armMountFence(uint64_t deadline_boot_ms)
 {
-    mount_runtime.armMountFence(server_uuid, writer_epoch, deadline_boot_ms);
+    mount_runtime.armMountFence(deadline_boot_ms);
 }
 
 namespace
@@ -1124,8 +1125,6 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
     }
     store->mount_runtime.setLiveWriterEpoch(writer_epoch, claimed_last_unclean_epoch);
     store->armMountFence(
-        our_uuid,
-        writer_epoch,
         claim_anchor_boot_ms > std::numeric_limits<uint64_t>::max() - ttl_ms_u
             ? std::numeric_limits<uint64_t>::max()
             : claim_anchor_boot_ms + ttl_ms_u);
@@ -1885,8 +1884,6 @@ bool Pool::tryRemountOnce()
         /// cancellation, and ref-runtime quiescence are complete.
         step = "arm_fence";
         mount_runtime.armMountFence(
-            our_uuid,
-            writer_epoch,
             remount_anchor_boot_ms > std::numeric_limits<uint64_t>::max() - ttl_ms
                 ? std::numeric_limits<uint64_t>::max()
                 : remount_anchor_boot_ms + ttl_ms);
@@ -2164,8 +2161,7 @@ void Pool::reportImpossibleInterference(const String & key, const String & reaso
             }
             catch (...)
             {
-                tryLogCurrentException(getLogger("CasPool"),
-                    "CAS anomaly diagnostics: background GET failed for '" + key + "'");
+                logCurrentExceptionNoThrow("CasPool", "CAS anomaly diagnostics: background GET failed for '{}'", key);
             }
         });
         (void)dispatched;   /// best-effort: a refused diagnostic is not an error for the caller

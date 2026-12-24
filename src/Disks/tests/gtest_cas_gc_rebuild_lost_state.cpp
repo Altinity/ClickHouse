@@ -345,8 +345,16 @@ TEST(CASGCRebuildLostState, GarbageStateIsReplacedOnItsToken)
 
     Gc rebuilder(store, kRebuilder);
     backend->clearJournal();
+    std::optional<ScopedLogCapture> capture;
+    capture.emplace("CasGc", "warning");
     const RebuildReport rep = rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {});
+    const size_t decode_errors_logged = capture->count(thrownBy([] { (void)decodeGcState(kGarbage); }).message);
+    const size_t state_keys_logged = capture->count("'" + layout.gcStateKey() + "' does not decode");
+    capture.reset();
     ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(rep.state_decode_error, thrownBy([] { (void)decodeGcState(kGarbage); }).message);
+    EXPECT_EQ(decode_errors_logged, 1u) << "a rebuild that succeeds logs why the state it replaced did not decode";
+    EXPECT_EQ(state_keys_logged, 1u);
     std::vector<std::pair<JournalVerb, String>> state_requests;
     for (const JournalEntry & entry : backend->journal())
         if (entry.verb != JournalVerb::Mark && entry.keys == std::vector<String>{layout.gcStateKey()})
@@ -399,6 +407,48 @@ TEST(CASGCRebuildLostState, GarbageReplacedDuringTheRunInstallsNothing)
     EXPECT_FALSE(rep->performed);
     EXPECT_NE(rep->refusal.find("competing writer"), String::npos) << rep->refusal;
     EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), other_garbage);
+}
+
+/// Two rebuilds in a row over garbage whose commit is refused. Without a lease both count attempts from 1, so the second
+/// must take a generation above the objects the first one left. A part published between them makes their runs differ.
+TEST(CASGCRebuildLostState, TwoRefusedRunsInARowUseDifferentGenerations)
+{
+    auto backend = std::make_shared<WriteHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishPart(store, "a", {"the blob of part a"});
+    Gc first(store, kFirst);
+    ASSERT_TRUE(first.runRegularRound().acquired_lease);
+    overwrite(*backend, layout.gcStateKey(), kGarbage);
+
+    /// The round writes a lost `gc/state` only at its commit; the same garbage under a new token refuses it.
+    backend->before_write = [&](const String & key)
+    {
+        if (key == layout.gcStateKey())
+            overwrite(*backend, key, kGarbage);
+    };
+    Gc rebuilder(store, kRebuilder);
+    uint64_t highest = highestListedGeneration(*backend, layout);
+    for (const size_t run : {1UL, 2UL})
+    {
+        SCOPED_TRACE(run);
+        std::optional<RebuildReport> rep;
+        const Thrown thrown = thrownBy([&] { rep = rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
+        ASSERT_EQ(thrown.code, 0) << thrown.message;
+        EXPECT_FALSE(rep->performed);
+        EXPECT_NE(rep->refusal.find("changed under the rebuild"), String::npos) << rep->refusal;
+        const uint64_t left = highestListedGeneration(*backend, layout);
+        EXPECT_GT(left, highest) << "the refused rebuild left no object of its own generation";
+        EXPECT_TRUE(anySealIn(*backend, layout, left));
+        highest = left;
+        publishPart(store, "after_" + std::to_string(run), {"the blob after run " + std::to_string(run)});
+    }
+
+    backend->before_write = {};
+    const RebuildReport rep = rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_GT(rep.generation, highest);
+    EXPECT_EQ(stateOf(*backend, layout).snap_generation, rep.generation);
 }
 
 /// Two rebuilds over the same garbage install at most one baseline. Both list `gc/gen/` before either

@@ -410,7 +410,7 @@ TEST(CASPartWriteTxn, PutBlobWritesEnvelopeWithFixedHeader)
     OperationForTest op(*b);
     auto raw = (*op).read(s->layout().blobKey(ref.ref), Retry::once());
     ASSERT_TRUE(raw.has_value());
-    auto h = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    auto h = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(h.header_len, s->poolMeta().blob_header_len);   /// 256
     /// `logical_size`/`logical_hash` were dropped 2026-07-11, and `domain_id` in codecs-v3 phase 7
     /// (the pool id no longer travels in the envelope) — identity is the content key and the payload
@@ -448,11 +448,37 @@ TEST(CASPartWriteTxn, StageManifestUsesPerBuildOrdinals)
     EXPECT_EQ(next.ref.manifest_ordinal, 1u);
 }
 
-/// B171: the `cas_owner` owner-triple stamping (`PartWriteTxn::ownerMeta`) was DELETED — protection is now
-/// the build-root precommit edge (reachability), not revocable object metadata GC reads per-candidate.
-/// The old `CASPartWriteTxn.BlobCarriesOwnerTripleInMetadata` asserted that stamping; its coverage is replaced
-/// by the build-root precommit/reclaim tests (`CASPartWriteTxnRoot*`, `CASPartWriteTxnRootDangle*`), which prove a
-/// written-but-unreferenced object is protected by a live precommit and collectable once it is abandoned.
+/// The last ordinal of a build stages and promotes. The next one is refused before a body write, and a new
+/// build starts at 1.
+TEST(CASPartWriteTxn, StageManifestOrdinalCap)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPool(backend);
+    const RootNamespace ns{"srv1/manifest-ordinal-cap"};
+    const auto manifest_keys = [&]
+    {
+        OperationForTest op(*backend);
+        return (*op).list(store->layout().manifestNamespacePrefix(ns), "", 10, Retry::once()).keys.size();
+    };
+
+    auto build = startBuildFor(store, ns, "part");
+    build->setNextManifestOrdinalForTest(kMaxManifestOrdinal);
+    const ManifestId last = build->stageManifest({});
+    EXPECT_EQ(last.ref.manifest_ordinal, kMaxManifestOrdinal);
+    ASSERT_EQ(manifest_keys(), 1u);
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "manifest ordinal cap", [&] { build->stageManifest({}); });
+    EXPECT_EQ(manifest_keys(), 1u);
+
+    build->precommitAdd(ns, "part", last);
+    build->promote(ns, "part", build->buildId(), last);
+    const auto resolved = store->resolveRef(ns, "part");
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(resolved->manifest_id, last);
+
+    auto next_build = startBuildFor(store, ns, "next_part");
+    EXPECT_EQ(next_build->stageManifest({}).ref.manifest_ordinal, 1u);
+}
 
 TEST(CASPartWriteTxn, PutBlobDedupSecondWriterAdopts)
 {
@@ -612,6 +638,40 @@ TEST(CASPartWriteTxn, PutBlobWrongSizeFailsClosed)
     EXPECT_FALSE((*op).head(s->layout().blobKey(id), Retry::once()).has_value());
 }
 
+/// A writer refuses an existing body shorter than its envelope and does not publish over it. It cannot tell
+/// who wrote that body, and an overwrite would destroy the evidence.
+TEST(CASPartWriteTxn, PutBlobRefusesAnExistingBodyShorterThanItsEnvelope)
+{
+    const String payload = "payload over a truncated body";
+    const BlobRef id = idOf(payload);
+    for (const bool empty : {true, false})
+    {
+        SCOPED_TRACE(empty ? "empty body" : "body one byte below the envelope length");
+        auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+        auto store = openPool(backend);
+        const String blob_key = store->layout().blobKey(id);
+        const String truncated(empty ? 0 : store->poolMeta().blob_header_len - 1, 'x');
+        writeRawBlobBody(*backend, store->layout(), u128Of(payload), truncated);
+        OperationForTest op(*backend);
+        const auto before = (*op).read(blob_key, Retry::once());
+        ASSERT_TRUE(before);
+        ASSERT_EQ(before->bytes, truncated);
+
+        auto build = precommittedBuildForPayload(store, RootNamespace{"srv1/truncated-body"}, "part", payload);
+        expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, "is below envelope length", [&]
+        {
+            build->putBlob(id, BlobSource::fromString(payload));
+        });
+
+        EXPECT_EQ(backend->publishCount(blob_key), 0u);
+        EXPECT_EQ(build->dependencyProof(id), std::nullopt);
+        const auto after = (*op).read(blob_key, Retry::once());
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->bytes, truncated);
+        EXPECT_EQ(tokenText(after->etag), tokenText(before->etag));
+    }
+}
+
 /// The happy-path upload STREAMS the source directly into the put sink — it does NOT pre-materialize the
 /// whole blob into an in-memory String before the I/O. We assert this by counting `open`
 /// invocations: a single fresh upload must invoke it EXACTLY ONCE (streamed straight into the sink). The
@@ -642,18 +702,9 @@ TEST(CASPartWriteTxn, PutBlobStreamsSourceOnceNoFullMaterialization)
     OperationForTest op(*b);
     auto raw = (*op).read(s->layout().blobKey(ref.ref), Retry::once());
     ASSERT_TRUE(raw.has_value());
-    auto h = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    auto h = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(raw->bytes.substr(h.header_len), payload);
 }
-
-/// B190: reuseBlob is removed (it had no production callers post-B188). Its behaviors are now covered by:
-///   - trusted adopted leaf at gate: PromoteTrustsAdoptedLeafNoProbeManifestTrust (CasPartWriteTxn) — §4
-///     manifest-trust: a committed-source adopted leaf publishes with NO per-file probe; a materialized leaf
-///     is edge-protected (Phase A) and never re-observed at the gate.
-///   - absent adopted leaf trusted:  PromoteTrustsAdoptedLeafEvenIfBackendRaced (CasPartWriteTxn) — the D4
-///     trade-off (a genuinely-absent adopted blob is caught by fsck, not the promote gate).
-///   - explicit evidence: DependencyProofDistinguishesMaterializedAndTrustedManifest.
-///   - no-dependency staging bug: MissingDependencyProofFailsClosed.
 
 TEST(CASPartWriteTxnReuseBlob, DependencyProofDistinguishesMaterializedAndTrustedManifest)
 {
@@ -685,10 +736,6 @@ TEST(CASPartWriteTxnReuseBlob, DependencyProofDistinguishesMaterializedAndTruste
     /// An unknown hash has no proof; absence is distinct from both accepted states.
     EXPECT_EQ(build->dependencyProof(idOf("unknown")), std::nullopt);
 }
-
-/// B190: ReuseBlobCondemnedThrowsAbortedRetryable is removed (reuseBlob is gone). §4 manifest-trust: a
-/// committed-source adopted leaf is TRUSTED at the promote gate (no HEAD/loadMeta probe), so a condemned
-/// pool blob no longer surfaces at promote — covered by PromoteTrustsAdoptedLeafNoProbeManifestTrust.
 
 TEST(CASPartWriteTxn, PutBlobRepublishesVanishedBodyFromHeldSource)
 {
@@ -744,7 +791,7 @@ TEST(CASPartWriteTxn, PutBlobRepublishesVanishedBodyFromHeldSource)
 
     auto raw = (*op).read(blob_key, Retry::once());
     ASSERT_TRUE(raw.has_value());
-    auto h = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    auto h = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(h.header_len, s->poolMeta().blob_header_len);
     EXPECT_EQ(raw->bytes.substr(h.header_len), "payload-X");
 
@@ -892,7 +939,7 @@ TEST(CASPartWriteTxn, PutBlobCondemnedDedupNeverGetsTheDyingObject)
     EXPECT_FALSE(t0.matches(after->etag)) << "a fresh publication must have a fresh incarnation";
     const auto raw = probe_op.read(blob_key, Retry::standard());
     ASSERT_TRUE(raw.has_value());
-    const auto hdr = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    const auto hdr = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(raw->bytes.substr(hdr.header_len), "payload-Y");
 }
 
@@ -944,7 +991,7 @@ TEST(CASPartWriteTxn, PutBlobCondemnedDedupPresentNeverGetsTheDyingObject)
     EXPECT_NE(tokenText(hr->etag), tokenText(*t0)) << "condemned incarnation must be displaced by a fresh token";
     const auto raw = (*raw_op).read(blob_key, Retry::once());
     ASSERT_TRUE(raw.has_value());
-    const auto hdr = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+    const auto hdr = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
     EXPECT_EQ(raw->bytes.substr(hdr.header_len), "payload-Z");
 }
 
@@ -1391,12 +1438,6 @@ TEST(CASPartWriteTxn, PromoteCrossNamespaceManifestFailsClosed)
         "promote: manifest namespace");
 }
 
-/// (CASPartWriteTxn.PublishOwnThreadConflictRetries was removed with the legacy mutable ref-shard lane: it
-/// injected a Conflict on the promote's shard `casPut` and asserted the shard re-read/retry. The ref model
-/// has no shard CAS -- promote appends a write-once ref-log object via `putIfAbsentControlled`, and an
-/// uncertain create is resolved by exact-key observation, covered by the ref-writer uncertain-result tests
-/// (`gtest_cas_ref_writer.cpp`), not a CAS retry.)
-
 TEST(CASPartWriteTxn, PublishIntoSecondNamespaceSameBlob)
 {
     /// Port of PublishIntoSecondNamespaceSameTree. A part manifest is single-owner and namespace-qualified
@@ -1496,7 +1537,7 @@ TEST(CASPartWriteTxn, FirstPublishMakesNamespaceDiscoverable)
 
 TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutIO)
 {
-    /// B188: `adoptEvidence` records `TrustedManifest` from an already resolved `ManifestEntry`
+    /// `adoptEvidence` records `TrustedManifest` from an already resolved `ManifestEntry`
     /// WITHOUT any backend call (no HEAD, no GET, no PUT).
     ///
     /// Two behavioural assertions:
@@ -1507,7 +1548,7 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
     auto s = Pool::open(counting, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
     auto build = s->beginPartWrite({});
 
-    /// A Blob ManifestEntry. adoptEvidence is called on a hand-crafted entry — that IS the B188 interface.
+    /// A Blob ManifestEntry. adoptEvidence is called on a hand-crafted entry — that IS the `adoptEvidence` interface.
     const ManifestEntry entry = blobManifestEntry("b188.bin", "b188-content");
 
     /// Reset the counters after Pool::open (which may HEAD/GET gc/server-roots etc. during startup).
@@ -1519,7 +1560,7 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
     EXPECT_EQ(counting->writeTotal() + counting->publishTotal(), 0u) << "adoptEvidence must not PUT to the backend";
     EXPECT_EQ(counting->getTotal(), 0u) << "adoptEvidence must not GET from the backend";
 
-    /// The dep is recorded as trusted manifest evidence; the no-backend-op counts above are the B188
+    /// The dep is recorded as trusted manifest evidence; the no-backend-op counts above are the
     /// contract's primary guard.
     EXPECT_EQ(build->dependencyProof(entry.ref), BlobDependencyProof::TrustedManifest);
 
@@ -1537,17 +1578,10 @@ TEST(CASPartWriteTxn, AdoptEvidenceRecordsTrustedManifestDependencyProofWithoutI
 
 TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
 {
-    /// B167/B171 LIVENESS — the re-upload/condemn livelock, now closed by the build-root precommit edge.
-    ///
-    /// THE BUG (before the fix): a blob H was referenced, dropped, and GC-condemned (everEdged ∧ InDeg=0,
-    /// condemned in the retire view). A NEW build dedup-HITS H by content and must re-upload it from
-    /// source — it re-streams a FRESH incarnation of H. But the productive GC, re-deriving H as a
-    /// zero-in-degree candidate every round, kept RE-CONDEMNING and exact-token-DELETING that fresh
-    /// incarnation in the build's upload→commit window. The build never converged → livelock.
-    ///
-    /// THE FIX (B171): protection is the build-root PRECOMMIT EDGE. PartWriteTxn B precommits its manifest (naming
-    /// H) BEFORE the adversarial loop, so the GC fold lifts H to in-degree ≥ 1 — H is never even a
-    /// zero-in-degree candidate and is SPARED every round until B promotes (the committed ref then pins H).
+    /// GC must not delete a blob that a live build has uploaded again. H was referenced, dropped and condemned; build B
+    /// uploads it again and precommits a manifest that names it. The precommit edge keeps the in-degree of H at 1 or
+    /// more, so no round condemns H until B promotes, and the committed ref holds H after that. Without the edge every
+    /// round could delete the new incarnation before the commit, and B would never finish.
     ///
     /// FORM: full adversarial loop. A real Gc drives complete runRegularRound rounds against the same
     /// pool while build B holds an active watermark covering H's incarnation. We assert H is SPARED
@@ -1600,7 +1634,7 @@ TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
     const ManifestId mid_b = build_b->stageManifest({blobManifestEntry("f", content)});
     build_b->precommitAdd(ns, "part_2", mid_b);
 
-    /// B190: use `putBlob` (holds source bytes). It detects the condemned observation and publishes
+    /// Use `putBlob` (holds source bytes). It detects the condemned observation and publishes
     /// unconditionally — no GET of the dying object.
     const auto ref_b = build_b->putBlob(h, BlobSource::fromString(content));
     ASSERT_EQ(ref_b.ref, h);
@@ -1631,7 +1665,7 @@ TEST(CASPartWriteTxn, ConvergesUnderProductiveGc)
                                << " despite being pinned by the live build B's precommit (B167 livelock would do this)";
         const auto raw = (*op).read(blob_key, Retry::once());
         ASSERT_TRUE(raw.has_value());
-        const auto hdr = decodeEnvelopeHeader(raw->bytes, raw->bytes.size(), ObjectKind::Blob);
+        const auto hdr = decodeEnvelopeHeader(raw->bytes, ObjectKind::Blob);
         EXPECT_EQ(raw->bytes.substr(hdr.header_len), content)
             << "H's content was lost/corrupted at round " << round_no;
     };
@@ -2794,9 +2828,8 @@ TEST(CASPartWrite, EveryPhysicalPublicationMintsAFreshIncarnationTag)
     EXPECT_NE(b->published_envelopes[0], b->published_envelopes[1])
         << "the second physical publication re-sent the first one's envelope";
 
-    const uint64_t object_size = s->poolMeta().blob_header_len + payload.size();
-    const auto first = decodeEnvelopeHeader(b->published_envelopes[0], object_size, ObjectKind::Blob);
-    const auto second = decodeEnvelopeHeader(b->published_envelopes[1], object_size, ObjectKind::Blob);
+    const auto first = decodeEnvelopeHeader(b->published_envelopes[0], ObjectKind::Blob);
+    const auto second = decodeEnvelopeHeader(b->published_envelopes[1], ObjectKind::Blob);
     EXPECT_TRUE(first.incarnation_tag != second.incarnation_tag)
         << "a repeated incarnation_tag is a repeated incarnation: GC's condemn would name the live body";
 }
@@ -4282,7 +4315,7 @@ TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)
     EXPECT_EQ(precommits[0].ref_name, "all_1_1_0");
     EXPECT_EQ(precommits[0].manifest_id, manifestRefDebugString(id.ref));
     EXPECT_EQ(precommits[0].build_id, build_hex);
-    EXPECT_TRUE(parseRefTxnId(precommits[0].ref_log_id).has_value()) << precommits[0].ref_log_id;
+    ASSERT_TRUE(parseRefTxnId(precommits[0].ref_log_id).has_value()) << precommits[0].ref_log_id;
 
     const auto publishes = events->typed(CasLogEventType::RefPublish);
     ASSERT_EQ(publishes.size(), 1u);

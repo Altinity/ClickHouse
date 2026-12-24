@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasNamespaceJanitor.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
@@ -110,7 +111,7 @@ void expectIncompleteCoverage(const FsckReport & report)
     EXPECT_EQ(std::get<uint64_t>(is_partial), 1u);
 }
 
-/// B207 race-simulation harness: `InMemoryBackend` is documented "not final: tests subclass it to
+/// Race-simulation harness: `InMemoryBackend` is documented "not final: tests subclass it to
 /// distort single behaviors". `runFsck`'s ref-walk and its physical blob listing (`listAll` over
 /// `layout.blobsPrefix()`) are two separate calls to `Backend::list` minutes apart in production; here
 /// we fire an injected mutation the FIRST time `list` is called against the armed prefix — i.e.
@@ -1892,6 +1893,63 @@ TEST(CASFsck, CheckpointDeletedWhileTheRowStaysIsReportedUnchecked)
     EXPECT_EQ(report.namespace_janitor_pending_lives, 0u);
     EXPECT_EQ(report.unchecked, 1u);
     EXPECT_EQ(countVerdictsAtKey(report, layout.namespaceStreamPrefix(life), FsckClass::Unchecked), 1u);
+}
+
+namespace
+{
+
+/// Fails every delete of `undeletable` with an error the engine does not retry.
+class UndeletableKeyBackend : public MutateOnFirstGetBackend
+{
+public:
+    RawRemoval remove(const String & key, const String & expected_value, TransportAccess & access) override
+    {
+        if (key == undeletable)
+            throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "injected delete refusal");
+        return MutateOnFirstGetBackend::remove(key, expected_value, access);
+    }
+
+    String undeletable;
+};
+
+}
+
+/// The janitor deletes the ref logs of an erased life while its `_ckpt` stays with the same token, after the walk
+/// read that `_ckpt`. The walk then sees what a real hole looks like; only the later catalog read tells them apart.
+TEST(CASFsckAuthority, JanitorThatCannotDeleteTheCheckpointLeavesNoChainBroken)
+{
+    auto backend = std::make_shared<UndeletableKeyBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/janitor_keeps_ckpt@cas@"};
+    const NamespaceLifeId life = writeFsckFixtureWithTail(*backend, layout, ns);
+    const String ckpt_key = layout.refCkptKey(life);
+    const String tail_key = layout.refLogKey(life, RefTxnId{1, 2});
+    backend->undeletable = ckpt_key;
+
+    const auto present = [&](const String & key)
+    {
+        OperationForTest op(*backend);
+        return (*op).head(key, Retry::once()).has_value();
+    };
+    NamespaceJanitorResult janitor;
+    bool logs_deleted_under_the_checkpoint = false;
+    backend->armOnFirstGet(tail_key, [&]
+    {
+        eraseCatalogRow(*backend, layout, ns);
+        CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+        janitor = NamespaceJanitor(requests, layout, /*page_budget_=*/100)
+            .runOnePage(/*suppress_deletes=*/false, [] { return true; });
+        logs_deleted_under_the_checkpoint = present(ckpt_key) && !present(tail_key);
+    });
+
+    const FsckReport report = runFsck(*store, /*detail=*/true);
+
+    EXPECT_EQ(janitor.leaked, 1u) << "only the checkpoint delete was refused";
+    ASSERT_TRUE(logs_deleted_under_the_checkpoint);
+    EXPECT_EQ(report.chain_broken, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.namespace_janitor_pending_lives, 1u) << "the life was walked and then found erased";
 }
 
 /// A rebirth during the scan replaces the walked life's catalog row. The catalog read after the per-life
@@ -5661,7 +5719,7 @@ TEST(CASFsckScoped, AMemoryLimitOnACommittedManifestReadStillRecordsTheDangle)
     EXPECT_EQ(scoped.unchecked, 0u);
 }
 
-/// B207: the ref-walk and the HEAD-confirm run minutes apart with no snapshot. A ref that gets
+/// The ref-walk and the HEAD-confirm run minutes apart with no snapshot. A ref that gets
 /// RE-PUBLISHED to a different manifest in that window, combined with a legitimate GC delete of the
 /// blob it used to name, must NOT surface as a phantom `dangling` — only a CURRENT ref over an absent
 /// object is a real dangle.
@@ -5682,7 +5740,7 @@ TEST(CASFsck, PhantomDanglingFromRepublishedRefIsReresolvedAway)
     writeFsckCheckpoint(*backend, store->layout(), ns, RefTxnId{1, initial_sequence});
 
     /// Fires strictly between the ref-walk (which captures ref "tbl" -> r1, blob h1, as reachable) and
-    /// the HEAD-confirm's physical listing — exactly the window B207 is about.
+    /// the HEAD-confirm's physical listing — exactly the window of this race.
     backend->armOnFirstList(store->layout().blobsPrefix(), [&]
     {
         writeBlobBody(*backend, store->layout(), h2);

@@ -52,18 +52,23 @@ namespace DB::Cas
 /// a failed attempt and before a removal. It needs that channel because the query channel reads cancellation only,
 /// not the time limit.
 ///
-/// What a stop ends with:
+/// What a stop ends with. These are the engine's exits; a caller may report one as another error, as
+/// `PartWriteTxn::stageManifest` does with a refusal:
 /// - A stopped owner's exception is not a store answer: neither absence, nor a refusal, nor a local fault. A local
 ///   fault is surfaced unchanged.
-/// - A vetoed retry of a read or a blob publication ends with the failed attempt's exception, whatever its code: a
-///   timed-out attempt's `TIMEOUT_EXCEEDED` is that attempt's own. A vetoed retry after a credential refusal ends as
-///   a retry-later `NETWORK_ERROR` carrying the refusal, unless the read already refreshed after an earlier failure.
-/// - A vetoed resend of a conditional write ends as the retry-later `NETWORK_ERROR` "unresolved", naming what its
-///   settling read saw, not the store's error. With no earlier attempt unanswered, a refusal keeps the store's error,
-///   except that a vetoed resend with refreshed credentials ends as a retry-later `NETWORK_ERROR` carrying the
-///   refusal. A scan head throws the query's verdict.
-/// - A killed query's conditional write that loses a race can end as `ABORTED` "conflict": the S3 client replaces the
-///   412 with the query's exception, and the settling read shows the other writer's object. Where the thread's
+/// - A retry of a read, a removal or a blob publication that the query vetoed ends with the failed attempt's
+///   exception, whatever its code: a timed-out attempt's `TIMEOUT_EXCEEDED` is that attempt's own. After a credential
+///   refusal it ends as a retry-later `NETWORK_ERROR` carrying the refusal, unless the read already refreshed after an earlier failure.
+///   A stopped background owner's verdict replaces the failed attempt's exception.
+/// - A vetoed resend of a conditional write first settles the last attempt with a read, if none has. It can end
+///   `Committed`, `Conflict` when the key holds another writer's object or nothing, or `GaveUp`, which does not carry
+///   the store's error. With no earlier attempt unanswered, a refusal keeps the store's error, except that a vetoed
+///   resend with refreshed credentials ends as a retry-later `NETWORK_ERROR` carrying the refusal.
+/// - A scan head throws the query's verdict.
+/// - A sentinel probe that the query stopped can return `Indeterminate`, when the backend reports the failure as that
+///   outcome instead of throwing. A stopped background owner's verdict is thrown instead.
+/// - A killed query's conditional write that loses a race can end as `Conflict`, which `orThrow` reports as `ABORTED`:
+///   the S3 client replaces the 412 with the query's exception, and the settling read shows the other writer's object. Where the thread's
 ///   cancellation is masked (`shared` held with a `ThreadStatus::QueryCancellationBlocker`), the 412 stays a conflict.
 /// - An unresolved sent write keeps its "outcome unknown" exit; a later owner verdict does not overwrite it.
 /// - `OwnerScope::owed` removes the checks before work and the query's cut of a pause: the pause runs to its end, and

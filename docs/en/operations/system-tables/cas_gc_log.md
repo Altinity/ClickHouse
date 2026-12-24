@@ -88,7 +88,7 @@ The round in flight is in [`system.cas_gc`](/operations/system-tables/cas_gc).
 | `RoundFinish` | `NotLeader` | Another server holds the GC lease. Normal on followers. |
 | `RoundFinish` | `TooFewChanges` | The round led but did not fold: too few tables changed and no row decision was due. |
 | `RoundFinish` | `Failed` | An exception ended the round, or a rebuild refused. `error` says why. A refusal that throws has its code in `error_code`. Any other refusal has `0`. |
-| `RoundFinish` | `Cancelled` | A stop ended the round: `SYSTEM CAS GC STOP`, a killed or timed-out manual query, or the disk's shutdown. |
+| `RoundFinish` | `Cancelled` | A stop ended the round: `SYSTEM CAS GC STOP`, a killed or timed-out manual query, or the disk's shutdown. A stopped round that ends with a non-transient error, such as `READONLY`, is `Failed`. |
 
 - A round that folds with deletion suppressed ends `Ok`. A deferred round also deletes nothing, and ends `TooFewChanges`. Read `status` and `is_deletion_suppressed` together.
 - The next scheduled round retries a failed fold. A refused rebuild is not retried: its request is consumed.

@@ -1,5 +1,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasMountRuntime.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Common/Exception.h>
 #include <Common/LockMemoryExceptionInThread.h>
 #include <Common/ProfileEvents.h>
@@ -264,10 +265,8 @@ void CasMountRuntime::setMountDeadline(uint64_t deadline_boot_ms)
     mount_fence.deadline_boot_ms.store(deadline_boot_ms, std::memory_order_release);
 }
 
-void CasMountRuntime::armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t deadline_boot_ms)
+void CasMountRuntime::armMountFence(uint64_t deadline_boot_ms)
 {
-    mount_fence.server_uuid = server_uuid;
-    mount_fence.writer_epoch = writer_epoch;
     mount_fence.deadline_boot_ms.store(deadline_boot_ms, std::memory_order_release);
     writes_paused_warned.store(false, std::memory_order_relaxed);
     /// A fresh lease incarnation is a fresh generation too: a durable-effect caller admitted under the
@@ -891,7 +890,7 @@ void CasMountRuntime::renewalLoop()
             /// which terminal state means "this runtime's own driver broke" is a user-visible choice that
             /// does not belong in a rescue path.
             tripMountLost();
-            tryLogCurrentException(getLogger("CasPool"), "CAS mount-lease renewal loop");
+            logCurrentExceptionNoThrow("CasPool", "CAS mount-lease renewal loop");
             chassert(false);
             return;
         }
@@ -947,7 +946,7 @@ void CasMountRuntime::remountLoop()
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPool"), "CAS self-remount attempt failed");
+            logCurrentExceptionNoThrow("CasPool", "CAS self-remount attempt failed");
         }
 
         if (!recovered)
@@ -1303,7 +1302,7 @@ void CasMountRuntime::finishTeardown(bool drained)
         }
         catch (...)
         {
-            tryLogCurrentException(getLogger("CasPool"), "CAS mount-lease: release during Pool teardown failed");
+            logCurrentExceptionNoThrow("CasPool", "CAS mount-lease: release during Pool teardown failed");
         }
     }
     else if (!drained)

@@ -1,6 +1,8 @@
 # CAS alert rules for the server's built-in Prometheus endpoint.
 # Metric names: ClickHouseAsyncMetrics_<metric>_<disk>, ClickHouseProfileEvents_<event>,
 # ClickHouseDimensionalMetrics_<metric>. Labels: `instance` (and `job`) from your scrape config.
+# `CasBlobMissing` and `CasIntegrityEvent` also match a positive count on a server that started less than 10 minutes ago:
+# `increase` misses an event that was counted before the first scrape.
 #
 # Placeholders to change before use:
 #   * Disk name: every per-disk metric ends in `_cas`. Replace `_cas` with your CAS disk name; characters outside
@@ -292,6 +294,25 @@ groups:
           summary: "A CAS FSCK run failed on {{ $labels.instance }}"
           description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#sql-fsck"
+      - alert: CasBlobMissing
+        expr: sum by (instance) (increase(ClickHouseProfileEvents_CASBlobReadAbsent[10m])) > 0 or (sum by (instance) (ClickHouseProfileEvents_CASBlobReadAbsent) > 0 and on (instance) (ClickHouseAsyncMetrics_Uptime < 600))
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "A CAS blob is missing from the store on {{ $labels.instance }}"
+          description: "A read of a data blob that a part names was answered as absent by the object store, so the query or background task that read it failed. The server logs `blob body is absent from the object store` at Error level and writes a BlobRead row with reason ObjectAbsent to system.cas_log, at most 16 rows per minute for each pool. The alert clears about 10 minutes after the last failed read, or sooner on a server that has just started. First check: stop GC on every server of the pool, then SELECT event_time, namespace, ref_name, object_key FROM system.cas_log WHERE event_type = 'BlobRead' AND reason = 'ObjectAbsent' ORDER BY event_time, and follow the runbook."
+          runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#missing-blob"
+      # `increase` drops the metric name, so each event is first copied to the `event` label.
+      - alert: CasIntegrityEvent
+        expr: sum by (instance, event) (increase(label_replace({__name__=~"ClickHouseProfileEvents_CAS(BlobPublishDigestMismatch|GCIntentTokenRejected|BlobReuseTokenRejected|GCIntentStandingAnomaly|GCUndecodableBlobBody)"}, "event", "$1", "__name__", "ClickHouseProfileEvents_(.*)")[10m:15s])) > 0 or (sum by (instance, event) (label_replace({__name__=~"ClickHouseProfileEvents_CAS(BlobPublishDigestMismatch|GCIntentTokenRejected|BlobReuseTokenRejected|GCIntentStandingAnomaly|GCUndecodableBlobBody)"}, "event", "$1", "__name__", "ClickHouseProfileEvents_(.*)")) > 0 and on (instance) (ClickHouseAsyncMetrics_Uptime < 600))
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CAS integrity event {{ $labels.event }} on {{ $labels.instance }}"
+          description: "{{ $labels.event }} grew in the last 10 minutes. CASBlobPublishDigestMismatch: the bytes of a blob upload did not hash to its key, so the upload was aborted and nothing was published. CASGCIntentTokenRejected: GC saw a blob whose version marker (ETag) CAS cannot use; it never deletes such a blob. CASBlobReuseTokenRejected: a write found such a blob and uploaded it again instead of reusing it. CASGCIntentStandingAnomaly: the store showed a deleted object version again; GC deleted nothing. CASGCUndecodableBlobBody: an object at a blob key is shorter than the blob header; GC deletes nothing for it. First check: the action for this event in the runbook, then the Error lines of the server log. A failed upload of a merge, mutation or fetch is in system.part_log and the server log, not in system.query_log. CASBlobReuseTokenRejected logs its line once per mount, so a later alert has no new line. The alert clears about 10 minutes after the last event, or sooner on a server that has just started. The CASGC... events can repeat every round while the object is there."
+          runbook_url: "docs/en/antalya/cas/operations/monitoring.md#integrity-alerts"
   - name: cas-pool-statistics
     interval: 15s
     rules:

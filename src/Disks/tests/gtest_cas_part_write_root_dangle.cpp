@@ -15,7 +15,7 @@ using DB::Cas::tests::u128Of;
 namespace
 {
 
-/// Mirrors the B140 repro.
+/// Mirrors the soak's dangle repro.
 PoolPtr openTestPool(std::shared_ptr<InMemoryBackend> & out_backend)
 {
     out_backend = std::make_shared<InMemoryBackend>();
@@ -58,7 +58,7 @@ ManifestEntry blobEntry(const String & name, const String & payload)
 
 }
 
-/// B171 build-root / precommit, RED repro of the B140-dangle at unit level driven entirely through the
+/// Build-root precommit: repro of the soak's dangle at unit level driven entirely through the
 /// public PartWriteTxn/Pool/Gc API (no snap injection):
 ///
 ///   PartWriteTxn A uploads blob P and publishes refA -> t1 -> { data.bin: P }. A is then RELEASED (dtor),
@@ -73,7 +73,7 @@ ManifestEntry blobEntry(const String & name, const String & payload)
 ///   so GC must NOT delete it. PartWriteTxn B then publishes refB -> t2 successfully.
 ///
 /// THE POSITIVE INVARIANT: the whole flow must succeed AND P must survive, because B's precommit pins
-/// P's closure across A's retire + GC (B171 two-phase commit; `checkAndResolveDeps` proves closure
+/// P's closure across A's retire + GC (two-phase commit; `checkAndResolveDeps` proves closure
 /// present at publish time).
 TEST(CASPartWriteTxnRootDangle, SharedBlobSurvivesSourceDropDuringBuild)
 {
@@ -110,7 +110,7 @@ TEST(CASPartWriteTxnRootDangle, SharedBlobSurvivesSourceDropDuringBuild)
     s->renewWatermarkOnce();
 
     /// GC to fixpoint. P must survive: the live precommit binding for refB activates a +1 blob edge on
-    /// P during the fold, so P never reaches in-degree 0 (B171 two-phase commit).
+    /// P during the fold, so P never reaches in-degree 0 (two-phase commit).
     Gc gc(s, u128Of("gc-b171"));
     runGcToFixpoint(gc);
 
@@ -129,7 +129,7 @@ TEST(CASPartWriteTxnRootDangle, SharedBlobSurvivesSourceDropDuringBuild)
         << "B171: refB must resolve to its committed manifest";
 }
 
-/// B171 INV-COMMIT-FAILCLOSED: even if the build-root precommit is PREMATURELY RECLAIMED mid-build
+/// Commit fails closed: even if the build-root precommit is PREMATURELY RECLAIMED mid-build
 /// (e.g. a live build whose watermark renewer froze and was falsely judged dead), the real commit must
 /// NEVER publish a table ref over a missing dependency. It must fail closed — abort — never dangle.
 ///
@@ -189,8 +189,8 @@ TEST(CASPartWriteTxnRootDangle, PrematureReclaimCommitFailsClosed)
     ASSERT_FALSE((*reclaim_op).head(s->layout().blobKey(idOf(P)), Retry::once()).has_value())
         << "premature-reclaim setup invalid: P should have been collected after losing its precommit";
 
-    /// §4 manifest-trust (test name is legacy — B171 INV-COMMIT-FAILCLOSED for an ADOPTED leaf now moves to
-    /// fsck): P is a committed-source adopted leaf, so PartWriteTxn B's promote TRUSTS it (no HEAD/loadMeta probe)
+    /// Manifest trust (test name is legacy — a missing ADOPTED leaf does not fail the commit; fsck
+    /// detects it): P is a committed-source adopted leaf, so PartWriteTxn B's promote TRUSTS it (no HEAD/loadMeta probe)
     /// and COMMITS refB. On the real reuse/relink path this dangle is UNREACHABLE: precommitAdd durably
     /// appended refB's Precommit OwnerTransition (CasPartWriteTxn.cpp precommitAdd) BEFORE promote, and promote
     /// re-proves that edge is the LIVE owner (WPromote owner==bld) BEFORE trusting P — so P has in-degree
@@ -206,8 +206,8 @@ TEST(CASPartWriteTxnRootDangle, PrematureReclaimCommitFailsClosed)
     ASSERT_TRUE(s->resolveRef(ns, "refB").has_value())
         << "§4: refB commits under trust (the D4 trade-off); the dangle is caught by fsck, below";
 
-    /// THE BACKSTOP (INV-NO-DANGLE-via-fsck): fsck's reachable-but-absent scan reports refB's absent P as
-    /// dangling — this is where the B171 guarantee lives under §4. Detection moved, it did not disappear.
+    /// THE BACKSTOP: fsck's reachable-but-absent scan reports refB's absent P as
+    /// dangling — under manifest trust, this is where the missing blob is detected.
     const FsckReport rep = runFsck(*s, /*detail=*/true);
     EXPECT_GE(rep.dangling(), 1u)
         << "§4 D4 backstop: refB committed over the deleted P; fsck must report it dangling (dangling="
@@ -222,7 +222,7 @@ TEST(CASPartWriteTxnRootDangle, PrematureReclaimCommitFailsClosed)
 /// into. The `precommitRemovalAppended` shard-journal probe it shared with `LivePrecommitNotReclaimed`
 /// went with it.)
 
-/// B8 CONSERVATISM (liveness-correctness guard): a live in-flight build's precommit binding (and its
+/// CONSERVATISM (liveness-correctness guard): a live in-flight build's precommit binding (and its
 /// pinned blobs) must survive a full GC run, and the build must still be able to promote it. In the
 /// snapshot+log model GC never reclaims a precommit at all, so this is purely a liveness pin: the live
 /// precommit's `+1` fold edge keeps its exclusively-owned blob alive across GC.

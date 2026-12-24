@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasExceptionLog.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -342,7 +343,7 @@ void CasGcScheduler::onLeaseAcquired()
     {
         /// Advisory, same as heartbeatLoop's own pulse: a lost pulse is harmless, the next
         /// one (from heartbeatLoop, hb_interval later) retries. Must never fail the round.
-        tryLogCurrentException(log, "CA GC acquire-time heartbeat pulse failed (advisory; will retry)");
+        logCurrentExceptionNoThrow(log, "CA GC acquire-time heartbeat pulse failed (advisory; will retry)");
     }
 }
 
@@ -580,7 +581,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         }
         catch (...)
         {
-            tryLogCurrentException(log, "CA GC round counters dropped");
+            logCurrentExceptionNoThrow(log, "CA GC round counters dropped");
         }
         publishAttemptEnd(fin, is_refused_before_lease);
         attempt_end_published = true;
@@ -958,7 +959,7 @@ void CasGcScheduler::loop()
                 /// the command again.
                 if (!isTransientGcRoundError(getCurrentExceptionCode()))
                     i_am_leader.store(false, std::memory_order_relaxed);
-                tryLogCurrentException(log, "CA GC rebuild round failed; the request is dropped");
+                logCurrentExceptionNoThrow(log, "CA GC rebuild round failed; the request is dropped");
                 continue;
             }
             /// Idempotent round - the next tick retries; failures must never kill the pacing thread.
@@ -979,7 +980,7 @@ void CasGcScheduler::loop()
             /// and pulses until a later round finds the other lease. Its commit is still fenced by the `gc/state` token.
             if (!isTransientGcRoundError(getCurrentExceptionCode()))
                 i_am_leader.store(false, std::memory_order_relaxed);
-            tryLogCurrentException(log, "CA GC round failed (will retry next tick)");
+            logCurrentExceptionNoThrow(log, "CA GC round failed (will retry next tick)");
         }
         /// Outside `gc_round_mutex`, so a slow read delays neither a manual round nor the heartbeat. The next lease
         /// observation and a `stop` wait for at most one attempt of each of its two reads.
@@ -1037,7 +1038,7 @@ void CasGcScheduler::heartbeatLoop()
             /// incident, and swallowing it would be the one place this teardown path hides a defect.
             const bool tearing_down = store->teardownBegun();
             if (!tearing_down || !isTransientGcRoundError(getCurrentExceptionCode()))
-                tryLogCurrentException(log, "CA GC heartbeat pulse failed (advisory; will retry)");
+                logCurrentExceptionNoThrow(log, "CA GC heartbeat pulse failed (advisory; will retry)");
             if (tearing_down)
                 return;
         }

@@ -210,6 +210,9 @@ public:
     /// Test-only: runs in `promote` after its liveness checks and before its append. Set before `promote`.
     void setPromoteBeforeAppendHookForTest(std::function<void()> hook) { promote_before_append_hook_for_test = std::move(hook); }
 
+    /// Test-only: the ordinal the next `stageManifest` takes. Only move it forward: a reused ordinal reuses a manifest key.
+    void setNextManifestOrdinalForTest(uint32_t ordinal) { next_manifest_ordinal = ordinal; }
+
     /// Test-only DEEP snapshot of this build's recorded deps, keyed by `BlobRef`. A plain copy of the
     /// private `deps` map -- lets a test assert the whole build is byte-for-byte untouched after a
     /// rejected or aborted merge, rather than probing one ref at a time via `dependencyProof`.

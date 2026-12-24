@@ -8,6 +8,13 @@ namespace DB::Cas
 /// The request window of a plane whose budget does not name one.
 inline constexpr uint64_t kDefaultRequestWindowMs = 120000;
 
+/// The mount renewal period of a disk and of a pool opened without disk settings.
+inline constexpr uint64_t kDefaultMountRenewPeriodMs = 10000;
+
+/// The mount lease TTL of a pool opened without disk settings, which is how unit tests open one. The disk
+/// setting `cas_mount_lease_ttl_ms` has its own, longer default.
+inline constexpr uint64_t kDirectPoolMountLeaseTtlMs = 30000;
+
 /// The limits a writable mount is configured with. `CasMountRuntime::admit` measures a request against
 /// `lease_safety_margin_ms` plus a caller-supplied need expressed in attempt envelopes (one for an
 /// ordinary attempt, TWO for a ref-log append's write-plus-settlement-read -- see

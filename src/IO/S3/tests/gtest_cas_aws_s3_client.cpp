@@ -103,6 +103,11 @@ static std::shared_ptr<DB::S3::Client> makeTestClient(const DB::S3::URI & uri)
     /// Fresh connection per request: this file's servers live on ephemeral ports and die with the test,
     /// and a pooled keep-alive connection can outlive its server (`Connection reset by peer` under `--gtest_repeat`).
     client_configuration.http_keep_alive_timeout = 0;
+    /// The adaptive caps on a first attempt are a few hundred milliseconds, which a loopback server on a loaded host
+    /// can miss.
+    client_configuration.s3_use_adaptive_timeouts = false;
+    client_configuration.connectTimeoutMs = 5000;
+    client_configuration.requestTimeoutMs = 5000;
     client_configuration.endpointOverride = uri.endpoint;
     /// `ClientFactory::create` installs the SDK's actual retry strategy itself from
     /// `client_configuration.retry_strategy`/`s3_slow_all_threads_after_retryable_error` (any
