@@ -211,8 +211,8 @@ positive **cleanup evidence** onto that `life_id`'s row in the new fold seal. Th
 and no handshake: the evidence is a fact about which ref-log transaction folded.
 
 The **next** round's `ReconcileNamespaceCatalog` phase is what actually removes the catalog row: it reads
-the just-adopted parent fold seal, and for every `Removing` row whose life carries durable cleanup
-evidence, it deletes the catalog entry with an exact conditional write before the round does anything else.
+the just-adopted parent fold seal and erases all `Removing` rows whose lives carry durable cleanup
+evidence in one conditional write, before the round does anything else.
 Evidence is sealed in round *n* and the row is deleted in round *n+1*. So removal needs no separate proof of
 physical emptiness: by the time the row is deleted, a fold has already proven its ref history drained.
 
