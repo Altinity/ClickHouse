@@ -1128,7 +1128,181 @@ namespace
                 destination_output, minmax_column_names, minmax_column_types, minmax, partition_id, context);
         }
     }
+
+    int getSortDirection(const KeyDescription & key, size_t position)
+    {
+        /// An empty `reverse_flags` means that no element of the key is descending.
+        return !key.reverse_flags.empty() && key.reverse_flags.at(position) ? -1 : 1;
+    }
+
+    /// An export writes the rows of a part in the order they are stored, and splits them into files only by row and byte
+    /// limits, so every destination file is a contiguous run of a part that is sorted by the source sorting key. A destination
+    /// sort order is therefore honoured by the files exactly when the source sorting key guarantees it.
+    ///
+    /// The source sorting key `(s_0, ..., s_{n-1})` guarantees the destination sort order `(d_0, ..., d_{k-1})` when `k <= n`
+    /// and, for every `i`, `d_i` is `s_i` or a monotonic function of `s_i` in the same effective direction:
+    ///  - a strictly monotonic function keeps ties between rows tied on `s_i`, so what follows it is still ordered;
+    ///  - a non-strict one (`toRelativeDayNum`, ...) merges distinct values of `s_i` into ties that the rows are not ordered
+    ///    within, so it is only allowed on the last element, the same rule `applyActionsToSortDescription` applies.
+    /// A destination without a sort order (`k == 0`) holds any order.
+    ///
+    /// `destination_nulls_first`, when not empty, has the `null-order` of each destination element. The rows with NULL
+    /// in a `Nullable` source element are stored last for an ascending element and first for a descending one.
+    void verifySortKeyCompatibility(
+        const StorageInMemoryMetadata & source_metadata,
+        const KeyDescription & destination_key,
+        const std::vector<bool> & destination_nulls_first,
+        const ContextPtr & context)
+    {
+        const auto & source_key = source_metadata.getSortingKey();
+        const size_t source_size = source_key.column_names.size();
+        const size_t destination_size = destination_key.column_names.size();
+
+        if (destination_size == 0)
+            return;
+
+        if (destination_size > source_size)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Cannot export: the destination sort order has {} elements ({}), which is more than the {} elements "
+                "of the source sorting key ({}), so the exported data is not sorted by it.",
+                destination_size, fmt::join(destination_key.column_names, ", "),
+                source_size, fmt::join(source_key.column_names, ", "));
+
+        const auto & destination_dag = destination_key.expression->getActionsDAG();
+        const auto source_dag = ActionsDAG::cloneSubDAG(
+            source_key.expression->getActionsDAG().findInOutputs(source_key.column_names), /*remove_aliases=*/ true);
+
+        if (source_dag.hasArrayJoin() || destination_dag.hasArrayJoin())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Cannot export: a sort order containing ARRAY JOIN is not supported.");
+
+        const auto & source_outputs = source_dag.getOutputs();
+        const auto matches = matchTrees(source_outputs, destination_dag);
+        const auto destination_outputs = destination_dag.findInOutputs(destination_key.column_names);
+
+        const auto & source_columns = source_metadata.getColumns();
+
+        for (size_t i = 0; i < destination_size; ++i)
+        {
+            const auto * destination_output = destination_outputs[i];
+            const auto & destination_name = destination_key.column_names[i];
+            const auto & source_name = source_key.column_names[i];
+
+            const auto match_it = matches.find(destination_output);
+            if (match_it == matches.end() || !match_it->second.node)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') is neither the source sorting key element "
+                    "{} ('{}') nor a monotonic function of it, so the exported data is not sorted by it. "
+                    "The destination sort order has to be a prefix of the source sorting key ({}).",
+                    i, destination_name, i, source_name, fmt::join(source_key.column_names, ", "));
+
+            const auto & match = match_it->second;
+
+            if (match.node != source_outputs[i])
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') does not correspond to the source sorting key "
+                    "element {} ('{}'), so the exported data is not sorted by it. "
+                    "The destination sort order has to be a prefix of the source sorting key ({}).",
+                    i, destination_name, i, source_name, fmt::join(source_key.column_names, ", "));
+
+            /// The destination expression is evaluated over the destination types, so a column of another type than the
+            /// source one is cast first, and a cast can reorder the values (a String column cast to an integer, for instance).
+            /// It is accepted only when it is a monotonic function of a source column that is the sorting key element itself,
+            /// so that it composes with the monotonicity of the destination expression, which `matchTrees` found over the
+            /// destination column.
+            int cast_direction = 1;
+            bool cast_is_strict = true;
+            const auto required_columns = ActionsDAG::cloneSubDAG({destination_output}, /*remove_aliases=*/ true).getRequiredColumns();
+            for (const auto & required : required_columns)
+            {
+                const auto source_column = source_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, required.name);
+                if (!source_column)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') uses the column '{}', which is not a column "
+                        "of the source table.", i, destination_name, required.name);
+
+                if (isSameTypeForPartitioning(source_column->type, required.type))
+                    continue;
+
+                if (required_columns.size() != 1 || source_outputs[i]->type != ActionsDAG::ActionType::INPUT)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') uses the column '{}' with the type {}, which "
+                        "is not the type {} of the source column, so the exported data may not be sorted by it. "
+                        "A different type is only supported for a source sorting key element that is a column.",
+                        i, destination_name, required.name, required.type->getName(), source_column->type->getName());
+
+                const auto cast_function = createInternalCast(
+                    {source_column->type, required.name}, required.type, CastType::nonAccurate, {}, context);
+                if (!cast_function->hasInformationAboutMonotonicity())
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') casts the column '{}' from {} to {}, and the "
+                        "cast is not known to keep the order of the values, so the exported data may not be sorted by it.",
+                        i, destination_name, required.name, source_column->type->getName(), required.type->getName());
+
+                const auto cast_monotonicity = cast_function->getMonotonicityForRange(*source_column->type, {}, {});
+                if (!cast_monotonicity.is_monotonic)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') casts the column '{}' from {} to {}, and the "
+                        "cast does not keep the order of the values, so the exported data may not be sorted by it.",
+                        i, destination_name, required.name, source_column->type->getName(), required.type->getName());
+
+                cast_direction = cast_monotonicity.is_positive ? 1 : -1;
+                cast_is_strict = cast_monotonicity.is_strict;
+            }
+
+            const int monotonicity_direction = (match.monotonicity ? match.monotonicity->direction : 1) * cast_direction;
+            const bool is_strict = (match.monotonicity ? match.monotonicity->strict : true) && cast_is_strict;
+            const int source_direction = getSortDirection(source_key, i);
+            const int destination_direction = getSortDirection(destination_key, i);
+
+            if (source_direction * monotonicity_direction != destination_direction)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') is {}, but the source sorting key element {} "
+                    "('{}') makes the exported data sorted in the {} direction.",
+                    i, destination_name, destination_direction > 0 ? "ascending" : "descending", i, source_name,
+                    source_direction * monotonicity_direction > 0 ? "ascending" : "descending");
+
+            if (!is_strict && i + 1 < destination_size)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') is a non-strictly monotonic function of the "
+                    "source sorting key element {} ('{}'), so the rows tied on it are not ordered by the elements that follow it "
+                    "in the destination sort order. It can only be the last element.",
+                    i, destination_name, i, source_name);
+
+            if (!destination_nulls_first.empty() && isNullableOrLowCardinalityNullable(source_key.data_types.at(i)))
+            {
+                const bool source_nulls_first = source_direction < 0;
+                if (destination_nulls_first.at(i) != source_nulls_first)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the source sorting key element {} ('{}') is Nullable and stores NULLs {}, but the "
+                        "destination sort order element {} ('{}') declares `{}`.",
+                        i, source_name, source_nulls_first ? "first" : "last", i, destination_name,
+                        destination_nulls_first.at(i) ? "nulls-first" : "nulls-last");
+            }
+        }
+    }
 }
+
+#if USE_AVRO
+    void verifyDestinationIcebergSortOrderCompatibility(
+        const std::string & iceberg_metadata_json,
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const ContextPtr & context)
+    {
+        Poco::JSON::Parser parser; /// For some reason base/base/JSON.h can not parse this json file
+        const auto metadata_object = parser.parse(iceberg_metadata_json).extract<Poco::JSON::Object::Ptr>();
+
+        /// The destination key is built over the destination types that the metadata defines, the same ones the
+        /// export is validated and run against, not over the in-memory columns of the destination table.
+        std::vector<bool> nulls_first;
+        const auto destination_key = Iceberg::getStrictSortingKeyDescriptionFromMetadata(
+            metadata_object, destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypesList(), context, nulls_first);
+
+        verifySortKeyCompatibility(*source_metadata, destination_key, nulls_first, context);
+    }
+
+#endif
 
 #if USE_AVRO
     void verifyIcebergPartitionCompatibility(

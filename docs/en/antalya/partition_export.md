@@ -38,6 +38,18 @@ The source partition must not be split in the destination. This is validated at 
 1. Structural match: in case the source and destination are identical, the destination expression is a subset of the source expression or the destination expression can be entirely computed using only constants and the exact values guaranteed (pinned) by the source.
 2. Dynamic proof: the destination expression is monotonic over the source partition min/max range.
 
+#### Destination sort order compatibility {#destination-sort-order-compatibility}
+
+An Apache Iceberg destination can declare a sort order. The export writes the rows of each part in the order the source stores them, without sorting, so every exported data file is sorted by the destination sort order only if the source `ORDER BY` guarantees it. This is validated at schedule time, and an export that cannot be proven to satisfy the sort order is rejected with `BAD_ARGUMENTS`:
+
+1. A destination without a sort order is always accepted.
+2. The destination sort order must be a prefix of the source sorting key. Every element must be the source element at the same position, or a monotonic function of it, in the same direction. For example, a source `ORDER BY (ts, id)` satisfies a destination sort order of `(ts)`, `(ts, id)` and `day(ts)`, but not `(id)`, `(id, ts)` or `(day(ts), id)`.
+3. A function that is monotonic but not strictly (such as `day`, which maps many values to one) can only be the last element, because the rows tied on its result are not ordered by the elements that follow it.
+4. For a `Nullable` source element, the `null-order` of the destination field must match where `MergeTree` stores the NULLs: last for an ascending key element and first for a descending one. A table created by ClickHouse declares `nulls-first` for every field, so it matches only descending elements.
+5. A sort order that cannot be represented as a ClickHouse key (a multi-argument transform, for example) is rejected, not ignored.
+
+A destination plain object storage table has no sort order, so nothing is checked for it.
+
 ### On plain object storage exports:
 
 Each MergeTree part will become a separate file with the following name convention: `<table_directory>/<partitioning>/<data_part_name>_<merge_tree_part_checksum>.<format>`. To ensure atomicity, a commit file containing the relative paths of all exported parts is also shipped. A data file should only be considered part of the dataset if a commit file references it. The commit file will be named using the following convention: `<table_directory>/commit_<partition_id>_<transaction_id>`.
@@ -72,6 +84,7 @@ TO TABLE [destination_database.]destination_table
 1. **Column count** - by default, every source column must have a corresponding destination column, and vice versa; a mismatch throws `NUMBER_OF_COLUMNS_DOESNT_MATCH`. Which source column corresponds to which destination column is determined by `export_merge_tree_part_schema_match_mode`. Set `export_merge_tree_part_ignore_extra_source_columns = 1` to relax this in one direction: a source column without a corresponding destination column is dropped and not exported, instead of throwing. The destination having a column absent from the source is always rejected, regardless of this setting.
 2. **`PARTITION BY` expressions** - the whole source partition must land in a single destination partition. Identical expressions always satisfy this; otherwise the destination expression has to be computable from the values the source partition key pins, or be proven single-valued over the partition's min/max range. The same requirement applies to the partition fields and transforms of an Apache Iceberg destination. See [Source partition key compatibility](#source-partition-key-compatibility).
 3. **Partition key column positions and layouts** - every top-level column that provides a column or subcolumn used by the source table's partition key must have the same name at the same position in the destination table's schema. Named `Tuple` elements within such a column must also be declared in the same order, including tuples nested inside `Array` or `Map`. This applies even if both tables' `PARTITION BY` expressions are textually identical. See [`EXPORT PART` requirements](/docs/en/antalya/part_export.md#requirements) for a worked example and the corresponding exception message.
+4. **Destination sort order** - for an Apache Iceberg destination, the sort order of the destination table has to be guaranteed by the source `ORDER BY`. See [Destination sort order compatibility](#destination-sort-order-compatibility).
 
 ## Settings
 

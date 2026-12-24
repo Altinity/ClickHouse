@@ -4179,6 +4179,12 @@ void StorageMergeTree::exportPartitionToTable(const PartitionCommand & command, 
             partition_id,
             query_context);
 
+        ExportPartitionUtils::verifyDestinationIcebergSortOrderCompatibility(
+            descriptor.iceberg_metadata_json,
+            src_snapshot,
+            destination_snapshot,
+            query_context);
+
         /// The commit may happen after the exported parts were merged and removed (for instance across a restart),
         /// so the partition source values are taken from them now and stored with the task.
         descriptor.iceberg_partition_source = ExportPartitionUtils::serializePartitionSourceBlock(

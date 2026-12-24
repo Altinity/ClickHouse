@@ -93,6 +93,18 @@ namespace ExportPartitionUtils
         const MergeTreeData::DataPartsVector & parts,
         const String & partition_id,
         const ContextPtr & context);
+
+    /// Checks that the default sort order of the destination Iceberg table in `iceberg_metadata_json` is guaranteed by the
+    /// source sorting key, so that every exported data file is sorted the way the table declares. An export writes the rows of
+    /// a part in the order they are stored, so the destination sort order has to be a prefix of the source sorting key, each
+    /// element being the source one or a monotonic function of it in the same direction. A non-strictly monotonic function
+    /// (`day(ts)`) can only be the last element. An empty destination sort order is always accepted. Throws BAD_ARGUMENTS
+    /// when the sort order cannot be proven, including when it cannot be represented as a ClickHouse key.
+    void verifyDestinationIcebergSortOrderCompatibility(
+        const std::string & iceberg_metadata_json,
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const ContextPtr & context);
 #endif
 
     /// `getDestinationIcebergMetadataJson` for a data lake destination, `std::nullopt` for any other storage.

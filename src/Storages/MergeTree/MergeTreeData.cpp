@@ -8880,6 +8880,12 @@ void MergeTreeData::exportPartToTable(
                 {part},
                 part->info.getPartitionId(),
                 query_context);
+
+            ExportPartitionUtils::verifyDestinationIcebergSortOrderCompatibility(
+                iceberg_metadata_json,
+                source_metadata_ptr,
+                destination_metadata_ptr,
+                query_context);
         }
 #endif
     }
