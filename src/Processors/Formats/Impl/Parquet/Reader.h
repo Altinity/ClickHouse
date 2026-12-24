@@ -693,6 +693,8 @@ struct Reader
 
     /// Check Offset Index spans of mixed pages that a constant subgroup skipped. The page bodies
     /// are already prefetched for the later decode, so this does not issue a separate header read.
+    /// The overlapping pages are found from `first_row_index`, so a later subgroup does not rescan
+    /// the pages before it.
     void checkConstantSubchunkPageHeaders(
         ColumnChunk & column, const PrimitiveColumnInfo & column_info,
         const RowSubgroup & row_subgroup, const RowGroup & row_group);

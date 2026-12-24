@@ -3067,8 +3067,18 @@ void Reader::checkConstantSubchunkPageHeaders(
     const auto & locations = column.offset_index.page_locations;
     const size_t subgroup_start = row_subgroup.start_row_idx;
     const size_t subgroup_end = subgroup_start + row_subgroup.filter.rows_total;
-    for (DataPage & page : column.data_pages)
+    /// Subgroups are visited in row order, but each call used to rescan from the first data page.
+    /// `first_row_index` is strictly increasing, so the first candidate page is found by binary search.
+    auto page_it = std::upper_bound(
+        column.data_pages.begin(), column.data_pages.end(), subgroup_start,
+        [](size_t row, const DataPage & page) { return row < static_cast<size_t>(page.meta->first_row_index); });
+    size_t first_page = static_cast<size_t>(page_it - column.data_pages.begin());
+    if (first_page > 0)
+        --first_page;
+
+    for (size_t page_idx_in_data = first_page; page_idx_in_data < column.data_pages.size(); ++page_idx_in_data)
     {
+        DataPage & page = column.data_pages[page_idx_in_data];
         const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
         if (page_start >= subgroup_end)
             break;
