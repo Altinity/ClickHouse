@@ -225,6 +225,9 @@ rounds: a fold writes `cleanup_evidence` into its seal, and a **later** round er
   catalog read, the `gc/state` read and the catalog write of the leader each have a window of their own. With a slow store
   a waiting writer can therefore fail first, with `NETWORK_ERROR` and the message
   `gave up at the policy deadline after zero attempt(s)`. The write that waited was not sent.
+- The leader waits in the same queue and has the same limit. If its turn does not come within one
+  `cas_request_window_ms`, the round fails with the same error before `CheckMountLeases` and the fold. This attempt sent
+  nothing. The rows stay in the catalog, and the next round tries again.
 - If the lease check fails, the leader stops issuing catalog writes. A batch already sent can still commit against the
   catalog version it read. The leader checks its lease again before reporting the drain complete.
 - On a retryable conflict the leader releases its place in the queue before any backoff, then rejoins and selects the
