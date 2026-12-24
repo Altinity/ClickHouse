@@ -5,6 +5,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/UniqueLock.h>
 #include <Common/logger_useful.h>
 #include <base/defines.h>
 
@@ -126,7 +127,7 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
         /// Read outside the mutex, as `leave` already does: the mutex is a leaf that calls nothing,
         /// and `now_ms` is a closure the pool injects, not a fixed clock.
         const uint64_t now = op.owner.now_ms();
-        std::unique_lock lock(mutex);
+        UniqueLock lock(mutex);
         if (leaving)
             return std::move(*leaving);   /// the lock is released before the guard erases the item
         Lane & lane = lanes.at(key);
@@ -137,7 +138,7 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
             break;
         }
         /// The slice also bounds how late the waiter notices its own fence or deadline; a handover wakes it at once.
-        lane.cv.wait_for(lock, kOwnerStopSlice);
+        lane.cv.wait_for(lock.getUnderlyingLock(), kOwnerStopSlice);
     }
     ProfileEvents::increment(ProfileEvents::CASHotKeyQueueWaitMicroseconds, (op.owner.now_ms() - entered_ms) * 1000);
     return hold(key, op, policy, decide, start, on_loss);

@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasWriteResult.h>
 #include <Common/CacheBase.h>
+#include <base/defines.h>
 #include <base/types.h>
 
 #include <condition_variable>
@@ -124,8 +125,8 @@ private:
     void forget(const String & key) noexcept;
 
     mutable std::mutex mutex;                        /// `mutable` for the const test seams
-    uint64_t next_ticket = 0;                        /// guarded by `mutex`; the holder's identity in the log line
-    std::unordered_map<String, Lane> lanes;          /// guarded by `mutex`
+    uint64_t next_ticket TSA_GUARDED_BY(mutex) = 0;  /// the holder's identity in the log line
+    std::unordered_map<String, Lane> lanes TSA_GUARDED_BY(mutex);
     const uint64_t cache_budget_bytes;
     /// The last known object per key. Its synchronization is its own; it is read and written with
     /// `mutex` released. Null when the budget is 0.
