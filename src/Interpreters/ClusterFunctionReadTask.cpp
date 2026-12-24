@@ -21,6 +21,7 @@ namespace ErrorCodes
 {
     extern const int UNKNOWN_PROTOCOL;
     extern const int LOGICAL_ERROR;
+    extern const int PROTOCOL_VERSION_MISMATCH;
 }
 namespace Setting
 {
@@ -102,6 +103,30 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
 {
     auto protocol_version
         = std::min(static_cast<UInt64>(worker_protocol_version), static_cast<UInt64>(DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION));
+<<<<<<< HEAD
+=======
+
+    /// An older worker keeps the row count and the query condition cache per file, so it must not read a part of one.
+    if (file_bucket_info && protocol_version < DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_FILE_BUCKET_BYTE_RANGE)
+        throw Exception(
+            ErrorCodes::UNKNOWN_PROTOCOL,
+            "Worker protocol version {} cannot read a part of a file (minimum protocol version: {}). "
+            "Set `cluster_table_function_split_granularity = 'file'` until all servers of the cluster are upgraded",
+            protocol_version,
+            DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_FILE_BUCKET_BYTE_RANGE);
+
+    /// Older protocols carry only the key, which the worker would open in the table's base storage.
+    if (iceberg_info && iceberg_info->requires_external_storage
+        && protocol_version < DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
+        throw Exception(
+            ErrorCodes::PROTOCOL_VERSION_MISMATCH,
+            "Iceberg data file '{}' is outside of the table location, "
+            "worker needs to have protocol version >= {}, but has {}",
+            iceberg_info->data_object_file_path_key,
+            DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH,
+            protocol_version);
+
+>>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
     writeVarUInt(protocol_version, out);
     writeStringBinary(path, out);
 

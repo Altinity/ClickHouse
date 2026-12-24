@@ -10,6 +10,7 @@
 #include <Interpreters/Context.h>
 #include <Processors/Formats/Impl/Puffin/PuffinThetaSketch.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/ExternalPathResolver.h>
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
@@ -142,11 +143,13 @@ public:
         const Poco::JSON::Object::Ptr & snapshot_,
         const Iceberg::IcebergPathResolver & resolver_,
         ObjectStoragePtr object_storage_,
+        ExternalStorageCache & external_storages_,
         ContextPtr context_)
         : metadata(metadata_)
         , snapshot(snapshot_)
         , resolver(resolver_)
         , object_storage(std::move(object_storage_))
+        , external_storages(external_storages_)
         , context(std::move(context_))
     {
     }
@@ -166,10 +169,11 @@ public:
         const auto parent_entry = findStatisticsEntry(parent_snapshot_id);
         if (!parent_entry)
             return {};
-        const auto parent_path
-            = resolver.resolve(Iceberg::IcebergPathFromMetadata::deserialize(parent_entry->getValue<String>(Iceberg::f_statistics_path)));
+        const auto [parent_storage, parent_path] = resolveObjectStorageForPath(
+            resolver.getTableLocation(), parent_entry->getValue<String>(Iceberg::f_statistics_path), object_storage, external_storages,
+            context, resolver);
         RelativePathWithMetadata object_info(parent_path);
-        auto buf = createReadBuffer(object_info, object_storage, context, getLogger("IcebergTableStatisticsNdv"));
+        auto buf = createReadBuffer(object_info, parent_storage, context, getLogger("IcebergTableStatisticsNdv"));
         PuffinReader reader(*buf);
         auto changes = schemaChanges(parent_snapshot);
         const auto listed_fields = listedSketchFields(parent_entry, parent_snapshot_id);
@@ -324,6 +328,7 @@ private:
     Poco::JSON::Object::Ptr snapshot;
     const Iceberg::IcebergPathResolver & resolver;
     ObjectStoragePtr object_storage;
+    ExternalStorageCache & external_storages;
     ContextPtr context;
 };
 
@@ -341,12 +346,18 @@ std::optional<String> writeStatisticsNdv(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathResolver & resolver,
     const ObjectStoragePtr & object_storage,
+<<<<<<< HEAD
     const ContextPtr & context)
+=======
+    ExternalStorageCache & external_storages,
+    const ContextPtr & context,
+    IcebergStatisticsNdvPendingWrite * pending_write)
+>>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 {
     chassert(finish_new_sketches || union_with_parent);
     const auto log = getLogger("IcebergTableStatisticsNdv");
     const Int64 snapshot_id = snapshot->getValue<Int64>(Iceberg::f_metadata_snapshot_id);
-    SnapshotStatisticsNdv snapshot_statistics(metadata, snapshot, resolver, object_storage, context);
+    SnapshotStatisticsNdv snapshot_statistics(metadata, snapshot, resolver, object_storage, external_storages, context);
     String statistics_file_path;
     try
     {
@@ -423,12 +434,19 @@ std::optional<String> writeIcebergTableStatisticsNdv(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathResolver & resolver,
     const ObjectStoragePtr & object_storage,
+    ExternalStorageCache & external_storages,
     const ContextPtr & context)
 {
     std::function<IcebergColumnSketches::Finished()> finish_new_sketches;
     if (column_sketches)
         finish_new_sketches = [&] { return column_sketches->finish(); };
+<<<<<<< HEAD
     return writeStatisticsNdv(finish_new_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, context);
+=======
+    return writeStatisticsNdv(
+        finish_new_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, external_storages,
+        context, nullptr);
+>>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 }
 
 std::optional<String> writeIcebergTableStatisticsNdv(
@@ -439,7 +457,13 @@ std::optional<String> writeIcebergTableStatisticsNdv(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathResolver & resolver,
     const ObjectStoragePtr & object_storage,
+<<<<<<< HEAD
     const ContextPtr & context)
+=======
+    ExternalStorageCache & external_storages,
+    const ContextPtr & context,
+    IcebergStatisticsNdvPendingWrite * pending_write)
+>>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 {
     const auto union_sketches = [&]() -> IcebergColumnSketches::Finished
     {
@@ -457,7 +481,49 @@ std::optional<String> writeIcebergTableStatisticsNdv(
             result.emplace(field_id, unionThetaSketches(sketches).bytes);
         return result;
     };
+<<<<<<< HEAD
     return writeStatisticsNdv(union_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, context);
+=======
+    return writeStatisticsNdv(
+        union_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, external_storages,
+        context, pending_write);
+}
+
+void IcebergStatisticsNdvPendingWrite::wait()
+{
+    if (!future.valid())
+        return;
+    try
+    {
+        future.get();
+    }
+    catch (...)
+    {
+        tryLogCurrentException(getLogger("IcebergTableStatisticsNdv"), fmt::format("Cannot write the statistics file {}", path_in_storage));
+        if (statistics_before)
+            metadata->set(Iceberg::f_statistics, statistics_before);
+        else
+            metadata->remove(Iceberg::f_statistics);
+        tryRemoveStatisticsFile(object_storage, path_in_storage);
+    }
+}
+
+bool canWriteIcebergTableStatisticsNdvOnCurrentSnapshot(const Poco::JSON::Object::Ptr & metadata)
+{
+    if (!metadata->has(Iceberg::f_current_snapshot_id) || metadata->isNull(Iceberg::f_current_snapshot_id))
+        return true;
+    /// Malformed metadata fails the statistics write, not the commit, as in `writeStatisticsNdv`.
+    try
+    {
+        return SnapshotStatisticsNdv::canReadParentSketches(metadata, metadata->getValue<Int64>(Iceberg::f_current_snapshot_id));
+    }
+    catch (...)
+    {
+        tryLogCurrentException(
+            getLogger("IcebergTableStatisticsNdv"), "Cannot read the statistics of the current snapshot, no statistics will be written");
+        return false;
+    }
+>>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 }
 
 bool shouldWriteIcebergTableStatisticsNdv(const ContextPtr & context, const std::shared_ptr<DataLake::ICatalog> & catalog)

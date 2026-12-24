@@ -453,6 +453,209 @@ void ReadFromObjectStorageStep::addJoinRuntimeFilterIndexAnalysisOnDataRead(cons
     join_runtime_filters_for_file_pruning.push_back(descriptor);
 }
 
+<<<<<<< HEAD
+=======
+std::shared_ptr<DeferredObjectSplit> ReadFromObjectStorageStep::tryDeferSplitSingleObject(
+    const FormatFilterInfoPtr & format_filter_info, size_t num_sources)
+{
+    const auto context = getContext();
+    const auto & settings = context->getSettingsRef();
+
+    /// The conditions of `ReadFromFile::trySplitSingleFile` that are known without reading the object.
+    if (num_sources < 2 || need_only_count || format_filter_info->min_max_from_statistics || top_k_filter
+        || lazy_row_index_registry || distributed_processing
+        || !settings[Setting::parallelize_output_from_storages]
+        || configuration->isDataLakeConfiguration() || configuration->isArchive()
+        || !FormatFactory::instance().checkIfFormatHasSplitter(configuration->format)
+        || !FormatFactory::instance().checkParallelizeOutputAfterReading(configuration->format, context))
+        return nullptr;
+#if CLICKHOUSE_CLOUD
+    if (distributed_read_bucket_count)
+        return nullptr;
+#endif
+
+    /// The bucket readers reuse the footer read at the split, so they must read the generation of the object it describes,
+    /// which only a read pinned to the listed `ETag` guarantees (see `isReadPinnedToListedGeneration`).
+    /// Native GCS authorizes each read with a request of its own (see `authorizeObjectRead`), which every bucket would repeat.
+    if (!isReadPinnedToListedGeneration() || object_storage->getType() == ObjectStorageType::GCS)
+        return nullptr;
+
+    /// The buckets deliver rows in no particular order and are read by seeking.
+    const auto object_format_settings = format_settings ? *format_settings : getFormatSettings(context);
+    if (object_format_settings.parquet.preserve_order || !object_format_settings.seekable_read)
+        return nullptr;
+
+    auto split = std::make_shared<DeferredObjectSplit>();
+    split->iterator = iterator_wrapper;
+    split->object_storage = object_storage;
+    split->configuration = configuration;
+    split->storage_snapshot = storage_snapshot;
+    split->format_settings = format_settings;
+    split->format_filter_info = format_filter_info;
+    split->storage_id = storage_id;
+    split->context = context;
+    split->num_sources = num_sources;
+    return split;
+}
+
+void DeferredObjectSplit::split()
+{
+    ObjectInfoPtr object_info;
+    ObjectInfoPtr another_object_info;
+    try
+    {
+        object_info = iterator->next(0);
+        /// The number of objects could be underestimated.
+        if (object_info)
+            another_object_info = iterator->next(0);
+    }
+    catch (...)
+    {
+        exception = std::current_exception();
+        return;
+    }
+
+    if (!object_info)
+    {
+        fallback = iterator;
+        return;
+    }
+
+    if (another_object_info)
+    {
+        fallback = std::make_shared<ObjectIteratorWithPeekedObjects>(ObjectInfos{object_info, another_object_info}, iterator);
+        return;
+    }
+
+    try
+    {
+        buckets = splitObject(object_info);
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("while splitting object {}", object_info->getPath());
+        exception = std::current_exception();
+        return;
+    }
+    catch (...)
+    {
+        exception = std::current_exception();
+        return;
+    }
+
+    if (buckets.empty())
+        fallback = std::make_shared<SingleObjectIterator>(object_info, iterator);
+    /// With at most one parsing thread per source, parse in the pipeline threads, as for a split local file.
+    else if (std::min(buckets.size(), num_sources) >= parser_shared_resources->max_parsing_threads)
+        parser_shared_resources->parseInReadingThreads();
+}
+
+ObjectInfos DeferredObjectSplit::splitObject(const ObjectInfoPtr & object_info)
+{
+    if (object_info->getPath().empty() || object_info->isArchive() || object_info->file_bucket_info || object_info->rows_to_read
+        || object_info->data_lake_metadata || object_info->getFileFormat().has_value())
+        return {};
+
+    /// The buckets are read by seeking, which is not possible in a compressed object.
+    if (chooseCompressionMethod(object_info->getFileName(), configuration->compression_method) != CompressionMethod::None)
+        return {};
+
+    /// Splitting costs a separate footer request, which one reader of a small object does not need.
+    static constexpr size_t min_object_size_to_split = 8 << 20;
+    if (const auto & metadata = object_info->getObjectMetadata(); metadata && metadata->size_bytes < min_object_size_to_split)
+        return {};
+
+    ReadSettings read_settings = context->getReadSettings();
+    /// Only the footer at the tail is read here.
+    read_settings.remote_fs_settings.random_access = true;
+    auto & object = object_info->relative_path_with_metadata;
+    auto read_buf = createReadBuffer(object, object_storage, context, getLogger("ReadFromObjectStorageStep"), read_settings, /*allow_page_cache=*/ true);
+    /// The size of an object that was not listed is known only now.
+    if (!object.metadata || object.metadata->size_bytes < min_object_size_to_split)
+        return {};
+
+    /// A read is pinned only to a non-empty `ETag` (see `createReadBuffer`).
+    if (object.metadata->etag.empty())
+        return {};
+
+    /// The Parquet metadata cache key that `StorageObjectStorageSource::createReader` uses, if the object has a version token.
+    std::optional<RelativePathWithMetadata> object_with_metadata;
+    if (object.metadata->getContentCacheToken().has_value())
+        object_with_metadata.emplace(object);
+
+    /// Several buckets per source, so that a source that finishes early takes more: the buckets can take very different
+    /// times to read. The readers of the next buckets are created ahead and shared by the sources (see
+    /// `StorageObjectStorageSource::createReaderAhead`), so a bucket taken ahead goes to the source that is free first.
+    static constexpr size_t buckets_per_source = 4;
+    auto object_buckets = FormatFactory::instance().getSplitter(configuration->format)->splitForParallelReading(
+        num_sources * buckets_per_source, *read_buf, format_settings ? *format_settings : getFormatSettings(context),
+        object_with_metadata, context);
+    if (object_buckets.size() < 2)
+        return {};
+
+    /// Consult the query condition cache once for the whole object and drop the row groups it rules out.
+    if (format_filter_info->condition_hash)
+    {
+        const auto query_condition_cache = Context::getGlobalContextInstance()->getQueryConditionCache();
+        const auto query_condition_cache_key = StorageObjectStorageSource::makeQueryConditionCacheKey(
+            *configuration, object_info, object_storage, storage_id.uuid);
+        if (query_condition_cache && query_condition_cache_key)
+        {
+            const auto query_condition_cache_table_id = StorageObjectStorageSource::getQueryConditionCacheTableId(
+                storage_id, *configuration, storage_snapshot, *format_filter_info, format_settings);
+            auto matching_marks = query_condition_cache->read(
+                query_condition_cache_table_id, *query_condition_cache_key, *format_filter_info->condition_hash, /*increment_profile_events=*/ false);
+            RowGroupIndices matching_row_groups;
+            VectorWithMemoryTracking<FileBucketInfoPtr> matching_buckets;
+            if (matching_marks)
+            {
+                for (size_t i = 0; i < matching_marks->size(); ++i)
+                    if ((*matching_marks)[i])
+                        matching_row_groups.push_back(i);
+
+                for (const auto & bucket : object_buckets)
+                    if (auto matching_bucket = bucket->filterByMatchingRowGroups(matching_row_groups))
+                        matching_buckets.push_back(std::move(matching_bucket));
+
+                /// No row group of the object can match: do not split it, its only source skips it by the same entry.
+                if (matching_buckets.empty())
+                    return {};
+            }
+
+            ProfileEvents::increment(matching_marks ? ProfileEvents::QueryConditionCacheHits : ProfileEvents::QueryConditionCacheMisses);
+
+            if (matching_marks)
+            {
+                ProfileEvents::increment(
+                    ProfileEvents::ObjectStorageQueryConditionCacheSkippedRowGroups, matching_marks->size() - matching_row_groups.size());
+                /// Bucket readers count as pruned only the row groups of their own buckets. Only Parquet has a splitter.
+                ProfileEvents::increment(ProfileEvents::ParquetPrunedRowGroups, matching_marks->size() - matching_row_groups.size());
+                LOG_DEBUG(getLogger("ReadFromObjectStorageStep"), "Query condition cache has dropped {}/{} row groups for condition {} in object {}.",
+                    matching_marks->size() - matching_row_groups.size(), matching_marks->size(),
+                    format_filter_info->filter_actions_dag->dumpNames(), object_info->getPath());
+
+                object_buckets = std::move(matching_buckets);
+            }
+        }
+    }
+
+    LOG_DEBUG(getLogger("ReadFromObjectStorageStep"), "Object {} is split into {} parts read by {} sources",
+        object_info->getPath(), object_buckets.size(), num_sources);
+
+    auto split_object_read_state = std::make_shared<SplitObjectReadState>(object_buckets.size());
+    ObjectInfos objects;
+    objects.reserve(object_buckets.size());
+    for (auto & bucket : object_buckets)
+    {
+        auto bucket_object_info = object_info->clone();
+        bucket_object_info->file_bucket_info = std::move(bucket);
+        bucket_object_info->split_object_read_state = split_object_read_state;
+        objects.push_back(std::move(bucket_object_info));
+    }
+    return objects;
+}
+
+>>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 void ReadFromObjectStorageStep::createIterator()
 {
     if (iterator_wrapper)
