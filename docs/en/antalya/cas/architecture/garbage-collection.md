@@ -219,6 +219,12 @@ rounds: a fold writes `cleanup_evidence` into its seal, and a **later** round er
 - When the leader finds an eligible row, it joins the same local queue for `cas/ref_catalog` as DDL writers. At its turn
   it reads the catalog again, checks its lease in `gc/state`, and removes all eligible rows from that version in one
   conditional write. After the write succeeds, it reads the catalog once to check the whole batch and select any further work.
+- The lease check holds the queue. While the leader reads `gc/state`, the catalog writes of `CREATE` and `DROP` on the
+  same server wait. A check made before the wait could be out of date when the write is sent, so the leader accepts this
+  cost. A waiting writer has one `cas_request_window_ms` for its place in the queue, counted from the moment it joins. The
+  catalog read, the `gc/state` read and the catalog write of the leader each have a window of their own. With a slow store
+  a waiting writer can therefore fail first, with `NETWORK_ERROR` and the message
+  `gave up at the policy deadline after zero attempt(s)`. The write that waited was not sent.
 - If the lease check fails, the leader stops issuing catalog writes. A batch already sent can still commit against the
   catalog version it read. The leader checks its lease again before reporting the drain complete.
 - On a retryable conflict the leader releases its place in the queue before any backoff, then rejoins and selects the
