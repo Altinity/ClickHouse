@@ -123,25 +123,12 @@ public:
         CasOperation & op, const Layout & layout, const CatalogEntry & observed,
         uint64_t removal_started_round, const Retry & policy = Retry::standard());
 
-    /// Outcome of the only fold-authorized catalog deletion. A refusal never writes the catalog.
+    /// Outcome of the only fold-authorized catalog deletion.
     enum class CompletedRemovingDeleteOutcome : uint8_t
     {
         Deleted,
-        ProofRefused,
         EntryChanged,
         FencedOut,
-    };
-
-    struct CompletedRemovingDeleteResult
-    {
-        CompletedRemovingDeleteOutcome outcome;
-        /// Present only when a mandatory fresh catalog read proves that the exact observed life is no
-        /// longer cataloged, whether this actor's erase committed or another actor removed/replaced it.
-        std::optional<NamespaceLifeId> invalidated_life;
-        /// Latest complete catalog snapshot available to the exact-row check. Absent on `ProofRefused`.
-        std::optional<Snapshot> catalog_snapshot;
-
-        bool operator==(CompletedRemovingDeleteOutcome expected) const { return outcome == expected; }
     };
 
     struct CompletedRemovingProgress
@@ -153,27 +140,12 @@ public:
 
     static bool isCompletedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent);
 
-    struct CompletedRemovingBatchResult
-    {
-        CompletedRemovingDeleteOutcome outcome;
-        /// Used by tests only. True if any attempt sent a write, even if admission was lost waiting for a retry.
-        bool sent_any;
-    };
-
     /// Recompute the batch on the lane's fresh catalog. Replace the caller's cut with the last
     /// authoritative observation and retain progress even if the post-write read fails.
-    static CompletedRemovingBatchResult deleteCompletedRemovingBatch(
+    static CompletedRemovingDeleteOutcome deleteCompletedRemovingBatch(
         CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
         const std::function<void(const Retry &)> & refresh_authority,
         const std::function<void(const NamespaceLifeId &)> & before_erase, CompletedRemovingProgress & progress);
-
-    /// Used by tests only. Single-row form with an exact entry precondition and the batch's resolution and admission rules.
-    static CompletedRemovingDeleteResult deleteCompletedRemovingAtSnapshot(
-        CasOperation & op, const Layout & layout, Snapshot catalog_snapshot,
-        const CatalogEntry & observed, const CasFoldSeal & authoritative_parent,
-        const std::function<void()> & refresh_authority,
-        const std::function<void(const NamespaceLifeId &)> & before_erase,
-        const std::function<void(const NamespaceLifeId &)> & erase_acknowledged);
 
     /// Outcome of exact stalled-creation cancellation, the only other exported deletion shape.
     enum class StalledCreatingCancelOutcome : uint8_t

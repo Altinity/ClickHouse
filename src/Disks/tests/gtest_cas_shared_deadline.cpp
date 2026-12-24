@@ -624,8 +624,8 @@ TEST(CASSharedDeadline, DeleteCompletedRemovingSendsItsResolutionReadAfterASlowE
     const auto failure = failureOf([&]
     {
         /// The helper reads the catalog first; the erase loop starts at the first authority refresh.
-        outcome = DB::Cas::tests::deleteCompletedRemovingForTest(plane.op, layout, removing, ready_parent,
-            [&] { started_ms = started_ms ? started_ms : plane.clock->now(); }).outcome;
+        outcome = DB::Cas::tests::deleteCompletedRemovingForTest(plane.op, layout, ready_parent,
+            [&] { started_ms = started_ms ? started_ms : plane.clock->now(); });
     });
     const uint64_t first_ended_ms = started_ms + kFirstStepMs;
 

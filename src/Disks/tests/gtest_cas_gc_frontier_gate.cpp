@@ -3352,15 +3352,14 @@ TEST(CASCatalogLifecycleReconciler, CountsConfirmedBatchSeparatelyFromAReplaceme
         auto cut = CasRefCatalog::read(op, layout);
         backend->clearJournal();
         CasRefCatalog::CompletedRemovingProgress progress;
-        const auto result = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
-        EXPECT_TRUE(result.sent_any);
+        const auto outcome = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, parent, {}, {}, progress);
         using Outcome = CasRefCatalog::CompletedRemovingDeleteOutcome;
         if (fence)
-            EXPECT_EQ(result.outcome, Outcome::FencedOut);
+            EXPECT_EQ(outcome, Outcome::FencedOut);
         else if (reply == Reply::LostAndReplaced)
-            EXPECT_EQ(result.outcome, Outcome::EntryChanged);
+            EXPECT_EQ(outcome, Outcome::EntryChanged);
         else
-            EXPECT_EQ(result.outcome, Outcome::Deleted);
+            EXPECT_EQ(outcome, Outcome::Deleted);
         EXPECT_EQ(admitted, !fence);
         if (reply == Reply::FencedAfterMatch)
             EXPECT_TRUE(cut.catalog.entries.empty());
@@ -3820,7 +3819,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
         std::atomic<bool> stopped = false;
         CasRefCatalog::CompletedRemovingProgress progress;
-        std::optional<CasRefCatalog::CompletedRemovingBatchResult> outcome;
+        std::optional<CasRefCatalog::CompletedRemovingDeleteOutcome> outcome;
         int code = 0;
         std::promise<void> holding;
         std::latch release(1);
@@ -3877,8 +3876,7 @@ TEST(CASCatalogLifecycleReconciler, WaitingBatchChecksFenceAndDeadlineBeforeBack
         if (end == End::FenceLoss)
         {
             ASSERT_TRUE(outcome);
-            EXPECT_EQ(outcome->outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
-            EXPECT_FALSE(outcome->sent_any);
+            EXPECT_EQ(*outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
         }
         else
             EXPECT_FALSE(outcome);

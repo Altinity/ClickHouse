@@ -2945,10 +2945,10 @@ TEST(CASOwnerStop, KilledQuerysCatalogEraseSendsNoSecondErase)
             inner->reads = 0;
             inner->on_write = [&] { query.kill(); };
         };
+        CasRefCatalog::CompletedRemovingProgress progress;
         try
         {
-            outcome = CasRefCatalog::deleteCompletedRemovingAtSnapshot(op, layout, std::move(cut), removing, ready_parent, {}, before_erase, {})
-                          .outcome;
+            outcome = CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, ready_parent, {}, before_erase, progress);
         }
         catch (...)
         {
@@ -3005,9 +3005,10 @@ TEST(CASOwnerStop, StoppedCatalogEraseKeepsALocalFaultOfItsResolutionRead)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "the resolution read decoded a malformed catalog");
         };
         auto background = backgroundStoppedBy(stopped);
+        CasRefCatalog::CompletedRemovingProgress progress;
         try
         {
-            (void)CasRefCatalog::deleteCompletedRemovingAtSnapshot(op, layout, std::move(cut), removing, ready_parent, {}, {}, {});
+            (void)CasRefCatalog::deleteCompletedRemovingBatch(op, layout, cut, ready_parent, {}, {}, progress);
         }
         catch (...)
         {
