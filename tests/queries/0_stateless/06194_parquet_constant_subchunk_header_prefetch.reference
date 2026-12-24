@@ -1,0 +1,6 @@
+-- mixed constant and decoded pages match a full decode
+1800340000	80000
+1800340000	80000
+-- constant subgroups read the same sum
+1900000	200000
+OK

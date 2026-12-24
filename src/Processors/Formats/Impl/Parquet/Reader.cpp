@@ -32,6 +32,7 @@
 #include <Storages/MergeTree/MergeTreeRangeReader.h>
 #include <Storages/MergeTree/MergeTreeSplitPrewhereIntoReadSteps.h>
 
+#include <algorithm>
 #include <mutex>
 #include <lz4.h>
 #include <arrow/util/crc32.h>
@@ -2292,7 +2293,7 @@ void Reader::adjustRangeFromIndexIfNeeded(Range & range, const PrimitiveColumnIn
     }
 }
 
-void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
+void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group, MemoryUsageDiff & diff)
 {
     const auto & rows_to_read = format_filter_info->rows_to_read;
 
@@ -2447,9 +2448,10 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
                             column, primitive_columns[i], substart, subend,
                             size_t(row_group.meta->num_rows), all_null, value))
                     {
-                        /// Header row counts are the only place a hole inside an Offset Index span shows up.
-                        checkConstantSubchunkPageSpans(
-                            column, primitive_columns[i], substart, subend, size_t(row_group.meta->num_rows));
+                        /// Coverage is checked now. Header row counts are checked once for the row group,
+                        /// after every subgroup is classified, so the header reads can be prefetched together.
+                        checkConstantSubchunkPageCoverage(
+                            column, substart, subend, size_t(row_group.meta->num_rows));
                         ColumnSubchunk & subchunk = row_subgroup.columns[i];
                         subchunk.is_constant = true;
                         subchunk.is_all_null = all_null;
@@ -2460,6 +2462,7 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
         }
     }
     row_group.intersected_row_ranges_after_column_index = std::move(row_ranges);
+    prefetchAndCheckConstantPageHeaders(row_group, diff);
 }
 
 void Reader::decodeOffsetIndex(ColumnChunk & column, const RowGroup & row_group)
@@ -2495,7 +2498,114 @@ void Reader::decodeOffsetIndex(ColumnChunk & column, const RowGroup & row_group)
     }
 }
 
-void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out)
+void Reader::splitDataPagesPrefetch(
+    ColumnChunk & column, const RowGroup & row_group, size_t column_idx, const std::vector<uint8_t> * header_check_columns)
+{
+    const auto & locations = column.offset_index.page_locations;
+    const auto & row_ranges = row_group.intersected_row_ranges_after_column_index;
+    chassert(!row_ranges.empty());
+    std::vector<std::pair</*global_offset*/ size_t, /*length*/ size_t>> page_byte_ranges;
+
+    /// Some writers don't assign dictionary_page_offset and instead set data_page_offset to
+    /// point to the dictionary page. Such undeclared dictionary page is not listed in offset
+    /// index. So, if the offset index starts at an offset higher than data_page_offset, we make
+    /// a guess that there's a dictionary page at data_page_offset.
+    bool has_undeclared_dictionary_page = false;
+    if (!column.meta->meta_data.__isset.dictionary_page_offset)
+    {
+        chassert(!column.dictionary_page_prefetch);
+        if (locations.at(0).offset > column.meta->meta_data.data_page_offset)
+        {
+            page_byte_ranges.emplace_back(
+                size_t(column.meta->meta_data.data_page_offset),
+                size_t(locations[0].offset - column.meta->meta_data.data_page_offset));
+            has_undeclared_dictionary_page = true;
+        }
+    }
+
+    /// Header prefixes share this split with the page bodies. A later split of one page would put
+    /// that page's ranges in their own set, and those ranges could not coalesce with other pages.
+    constexpr size_t header_prefix_cap = 16 << 10;
+    const bool check_headers = header_check_columns && (*header_check_columns)[column_idx];
+    std::vector<uint8_t> page_needs_header;
+    std::vector<uint8_t> page_needs_body;
+    if (check_headers)
+    {
+        page_needs_header.assign(locations.size(), 0);
+        page_needs_body.assign(locations.size(), 0);
+        for (const RowSubgroup & subgroup : row_group.subgroups)
+        {
+            const size_t sg_start = subgroup.start_row_idx;
+            const size_t sg_end = sg_start + subgroup.filter.rows_total;
+            const bool subgroup_constant = subgroup.columns[column_idx].is_constant;
+            for (size_t page_idx = 0; page_idx < locations.size(); ++page_idx)
+            {
+                const size_t page_start = static_cast<size_t>(locations[page_idx].first_row_index);
+                const size_t page_end = page_idx + 1 < locations.size()
+                    ? static_cast<size_t>(locations[page_idx + 1].first_row_index)
+                    : static_cast<size_t>(row_group.meta->num_rows);
+                if (page_start >= sg_end || page_end <= sg_start)
+                    continue;
+                if (subgroup_constant)
+                    page_needs_header[page_idx] = 1;
+                else if (subgroup.filter.rows_pass > 0)
+                    page_needs_body[page_idx] = 1;
+            }
+        }
+    }
+
+    size_t ranges_idx = 0;
+    for (size_t page_idx = 0; page_idx < locations.size(); ++page_idx)
+    {
+        const auto & loc = locations[page_idx];
+        while (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].second <= size_t(loc.first_row_index))
+            ++ranges_idx;
+        size_t page_end = size_t(page_idx + 1 < locations.size() ? locations[page_idx + 1].first_row_index : row_group.meta->num_rows);
+        if (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].first < page_end)
+        {
+            column.data_pages.push_back(DataPage {.meta = &loc, .end_row_idx = page_end});
+            const size_t page_offset = size_t(loc.offset);
+            const size_t page_size = size_t(loc.compressed_page_size);
+            const bool needs_header = check_headers && page_needs_header[page_idx];
+            const bool needs_body = !check_headers || page_needs_body[page_idx];
+            if (needs_header && needs_body && page_size > header_prefix_cap)
+            {
+                /// Prefix for the header check, tail kept for the later decode.
+                page_byte_ranges.emplace_back(page_offset, header_prefix_cap);
+                page_byte_ranges.emplace_back(page_offset + header_prefix_cap, page_size - header_prefix_cap);
+            }
+            else if (needs_header && !needs_body
+                     && page_size >= options.min_bytes_for_seek + header_prefix_cap)
+            {
+                /// Large page that no subgroup will decode. Read only the header prefix. The tail stays
+                /// out of the range set so a header prefetch cannot pull the body in as an incidental read.
+                page_byte_ranges.emplace_back(page_offset, header_prefix_cap);
+            }
+            else
+            {
+                page_byte_ranges.emplace_back(page_offset, page_size);
+            }
+        }
+    }
+    chassert(!page_byte_ranges.empty());
+
+    auto handles = prefetcher.splitRange(std::move(column.data_pages_prefetch), page_byte_ranges, /*likely_to_be_used*/ false);
+
+    if (has_undeclared_dictionary_page)
+        column.dictionary_page_prefetch = std::move(handles.at(0));
+    size_t handle_idx = size_t(has_undeclared_dictionary_page);
+    for (size_t i = 0; i < column.data_pages.size(); ++i)
+    {
+        column.data_pages[i].prefetch = std::move(handles[handle_idx++]);
+        const size_t page_size = size_t(column.data_pages[i].meta->compressed_page_size);
+        const size_t page_idx = static_cast<size_t>(column.data_pages[i].meta - locations.data());
+        if (check_headers && page_needs_header[page_idx] && page_needs_body[page_idx] && page_size > header_prefix_cap)
+            column.data_pages[i].body_tail = std::move(handles[handle_idx++]);
+    }
+    chassert(handle_idx == handles.size());
+}
+
+void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out, MemoryUsageDiff & diff)
 {
     chassert(row_subgroup.filter.rows_pass > 0);
     if (column.is_constant)
@@ -2504,51 +2614,7 @@ void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk
         return; // no offset index, can't prefetch individual pages
 
     if (column.data_pages.empty())
-    {
-        const auto & locations = column.offset_index.page_locations;
-        const auto & row_ranges = row_group.intersected_row_ranges_after_column_index;
-        chassert(!row_ranges.empty());
-        std::vector<std::pair</*global_offset*/ size_t, /*length*/ size_t>> page_byte_ranges;
-
-        /// Some writers don't assign dictionary_page_offset and instead set data_page_offset to
-        /// point to the dictionary page. Such undeclared dictionary page is not listed in offset
-        /// index. So, if the offset index starts at an offset higher than data_page_offset, we make
-        /// a guess that there's a dictionary page at data_page_offset.
-        bool has_undeclared_dictionary_page = false;
-        if (!column.meta->meta_data.__isset.dictionary_page_offset)
-        {
-            chassert(!column.dictionary_page_prefetch);
-            if (locations.at(0).offset > column.meta->meta_data.data_page_offset)
-            {
-                page_byte_ranges.emplace_back(
-                    size_t(column.meta->meta_data.data_page_offset),
-                    size_t(locations[0].offset - column.meta->meta_data.data_page_offset));
-                has_undeclared_dictionary_page = true;
-            }
-        }
-
-        size_t ranges_idx = 0;
-        for (size_t page_idx = 0; page_idx < locations.size(); ++page_idx)
-        {
-            const auto & loc = locations[page_idx];
-            while (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].second <= size_t(loc.first_row_index))
-                ++ranges_idx;
-            size_t page_end = size_t(page_idx + 1 < locations.size() ? locations[page_idx + 1].first_row_index : row_group.meta->num_rows);
-            if (ranges_idx < row_ranges.size() && row_ranges[ranges_idx].first < page_end)
-            {
-                column.data_pages.push_back(DataPage {.meta = &loc, .end_row_idx = page_end});
-                page_byte_ranges.emplace_back(size_t(loc.offset), size_t(loc.compressed_page_size));
-            }
-        }
-        chassert(!page_byte_ranges.empty());
-
-        auto handles = prefetcher.splitRange(std::move(column.data_pages_prefetch), page_byte_ranges, /*likely_to_be_used*/ false);
-
-        if (has_undeclared_dictionary_page)
-            column.dictionary_page_prefetch = std::move(handles.at(0));
-        for (size_t i = 0; i < column.data_pages.size(); ++i)
-            column.data_pages[i].prefetch = std::move(handles[i + size_t(has_undeclared_dictionary_page)]);
-    }
+        splitDataPagesPrefetch(column, row_group, /*column_idx=*/ 0, /*header_check_columns=*/ nullptr);
 
     size_t subgroup_end = row_subgroup.start_row_idx + row_subgroup.filter.rows_total;
     while (column.data_pages_prefetch_idx < column.data_pages.size())
@@ -2570,11 +2636,19 @@ void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk
             passes_filter = false;
 
         if (passes_filter)
+        {
             out.push_back(&page.prefetch); // this subgroup needs this page
+            if (page.body_tail)
+                out.push_back(&page.body_tail);
+        }
         else if (page.end_row_idx > subgroup_end)
             break; // page continues in next row subgroup
         else
-            page.prefetch = {}; // no subgroup needs this page
+        {
+            /// The header check may already have charged these handles.
+            page.prefetch.reset(&diff);
+            page.body_tail.reset(&diff);
+        }
         ++column.data_pages_prefetch_idx;
     }
 }
@@ -2739,7 +2813,17 @@ bool Reader::detectConstantSubchunk(
     Field value;
     bool value_set = false;
 
-    for (size_t p = 0; p < num_pages; ++p)
+    /// Subgroups are visited in row order, but each call used to rescan from page 0.
+    /// `first_row_index` is strictly increasing, so the first candidate page is found by binary search.
+    const auto & locations = column.offset_index.page_locations;
+    auto page_it = std::upper_bound(
+        locations.begin(), locations.end(), start_row,
+        [](size_t row, const parq::PageLocation & loc) { return row < static_cast<size_t>(loc.first_row_index); });
+    size_t first_page = static_cast<size_t>(page_it - locations.begin());
+    if (first_page > 0)
+        --first_page;
+
+    for (size_t p = first_page; p < num_pages; ++p)
     {
         const size_t p_start = static_cast<size_t>(column.offset_index.page_locations[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages)
@@ -2803,17 +2887,21 @@ bool Reader::detectConstantSubchunk(
     return false;
 }
 
-void Reader::checkConstantSubchunkPageSpans(
-    ColumnChunk & column, const PrimitiveColumnInfo & column_info,
-    size_t start_row, size_t end_row, size_t row_group_num_rows)
+void Reader::checkConstantSubchunkPageCoverage(
+    const ColumnChunk & column, size_t start_row, size_t end_row, size_t row_group_num_rows) const
 {
     const auto & locations = column.offset_index.page_locations;
     const size_t num_pages = locations.size();
-    if (column.page_row_span_checked.size() != num_pages)
-        column.page_row_span_checked.assign(num_pages, 0);
 
     size_t covered_until = start_row;
-    for (size_t p = 0; p < num_pages; ++p)
+    auto page_it = std::upper_bound(
+        locations.begin(), locations.end(), start_row,
+        [](size_t row, const parq::PageLocation & loc) { return row < static_cast<size_t>(loc.first_row_index); });
+    size_t first_page = static_cast<size_t>(page_it - locations.begin());
+    if (first_page > 0)
+        --first_page;
+
+    for (size_t p = first_page; p < num_pages; ++p)
     {
         const size_t p_start = static_cast<size_t>(locations[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages)
@@ -2828,71 +2916,191 @@ void Reader::checkConstantSubchunkPageSpans(
             throw Exception(ErrorCodes::INCORRECT_DATA,
                 "Offset index does not cover rows [{}, {})", covered_until, p_start);
         covered_until = std::max(covered_until, p_end);
-
-        if (column.page_row_span_checked[p])
-            continue;
-
-        const size_t page_offset = static_cast<size_t>(locations[p].offset);
-        const size_t page_size = static_cast<size_t>(locations[p].compressed_page_size);
-        if (page_size == 0 || page_offset > prefetcher.getFileSize() || page_size > prefetcher.getFileSize() - page_offset)
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Offset index page is outside the file");
-
-        /// Page headers are small, but string statistics can exceed the first prefix. Grow the read
-        /// until the header parses or the whole page has been read.
-        size_t prefix = std::min(page_size, size_t(256));
-        parq::PageHeader header;
-        while (true)
-        {
-            std::vector<char> buf(prefix);
-            prefetcher.readSync(buf.data(), prefix, page_offset);
-            try
-            {
-                deserializeThriftStruct(header, buf.data(), buf.size());
-                break;
-            }
-            catch (const Exception &)
-            {
-                if (prefix == page_size)
-                    throw;
-                prefix = std::min(page_size, prefix * 2);
-            }
-        }
-
-        checkThriftEnum(header.type, parq::_PageType_VALUES_TO_NAMES, "page type");
-
-        std::optional<size_t> num_rows_in_page;
-        if (header.type == parq::PageType::DATA_PAGE_V2)
-        {
-            if (!header.__isset.data_page_header_v2)
-                throw Exception(ErrorCodes::INCORRECT_DATA, "Data page v2 is missing its header");
-            if (header.data_page_header_v2.num_rows < 0)
-                throw Exception(ErrorCodes::INCORRECT_DATA, "Negative number of rows in DataPageV2");
-            num_rows_in_page = static_cast<size_t>(header.data_page_header_v2.num_rows);
-        }
-        else if (header.type == parq::PageType::DATA_PAGE && column_info.levels.back().rep == 0)
-        {
-            if (!header.__isset.data_page_header)
-                throw Exception(ErrorCodes::INCORRECT_DATA, "Data page is missing its header");
-            if (header.data_page_header.num_values < 0)
-                throw Exception(ErrorCodes::INCORRECT_DATA, "Negative number of values in data page");
-            num_rows_in_page = static_cast<size_t>(header.data_page_header.num_values);
-        }
-        else
-        {
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected page type in offset index: {}", thriftToString(header.type));
-        }
-
-        const size_t claimed_rows = p_end - p_start;
-        if (*num_rows_in_page != claimed_rows)
-            throw Exception(ErrorCodes::INCORRECT_DATA,
-                "Number of rows in page header doesn't match offset index: {} != {}", *num_rows_in_page, claimed_rows);
-
-        column.page_row_span_checked[p] = 1;
     }
 
     if (covered_until < end_row)
         throw Exception(ErrorCodes::INCORRECT_DATA,
             "Offset index does not cover rows [{}, {})", covered_until, end_row);
+}
+
+void Reader::checkConstantPageHeader(
+    const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    size_t page_idx, size_t row_group_num_rows, std::span<const char> header_bytes) const
+{
+    const auto & locations = column.offset_index.page_locations;
+    const size_t p_start = static_cast<size_t>(locations[page_idx].first_row_index);
+    const size_t p_end = (page_idx + 1 < locations.size())
+        ? static_cast<size_t>(locations[page_idx + 1].first_row_index)
+        : row_group_num_rows;
+
+    parq::PageHeader header;
+    deserializeThriftStruct(header, header_bytes.data(), header_bytes.size());
+    checkThriftEnum(header.type, parq::_PageType_VALUES_TO_NAMES, "page type");
+
+    std::optional<size_t> num_rows_in_page;
+    if (header.type == parq::PageType::DATA_PAGE_V2)
+    {
+        if (!header.__isset.data_page_header_v2)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Data page v2 is missing its header");
+        if (header.data_page_header_v2.num_rows < 0)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Negative number of rows in DataPageV2");
+        num_rows_in_page = static_cast<size_t>(header.data_page_header_v2.num_rows);
+    }
+    else if (header.type == parq::PageType::DATA_PAGE && column_info.levels.back().rep == 0)
+    {
+        if (!header.__isset.data_page_header)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Data page is missing its header");
+        if (header.data_page_header.num_values < 0)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Negative number of values in data page");
+        num_rows_in_page = static_cast<size_t>(header.data_page_header.num_values);
+    }
+    else
+    {
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected page type in offset index: {}", thriftToString(header.type));
+    }
+
+    const size_t claimed_rows = p_end - p_start;
+    if (*num_rows_in_page != claimed_rows)
+        throw Exception(ErrorCodes::INCORRECT_DATA,
+            "Number of rows in page header doesn't match offset index: {} != {}", *num_rows_in_page, claimed_rows);
+}
+
+void Reader::prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff)
+{
+    if (!row_group.need_to_process || row_group.subgroups.empty())
+        return;
+
+    std::vector<uint8_t> header_check_columns(primitive_columns.size(), 0);
+    bool any = false;
+    for (const RowSubgroup & subgroup : row_group.subgroups)
+    {
+        for (size_t i = 0; i < primitive_columns.size(); ++i)
+        {
+            if (subgroup.columns[i].is_constant && !row_group.columns[i].is_constant)
+            {
+                header_check_columns[i] = 1;
+                any = true;
+            }
+        }
+    }
+    if (!any)
+        return;
+
+    /// `startPrefetch` charges the stage diff. Constant subgroups are only classified after the
+    /// Column Index stage, whose diff is the one passed in here.
+    chassert(diff.cur_stage > ReadStage::NotStarted && diff.cur_stage < ReadStage::Deliver);
+
+    std::vector<PrefetchHandle *> header_handles;
+    for (size_t i = 0; i < primitive_columns.size(); ++i)
+    {
+        if (!header_check_columns[i])
+            continue;
+        ColumnChunk & column = row_group.columns[i];
+        if (column.offset_index.page_locations.empty())
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Constant subgroup requires an offset index");
+        if (column.data_pages.empty())
+            splitDataPagesPrefetch(column, row_group, i, &header_check_columns);
+
+        for (DataPage & page : column.data_pages)
+        {
+            bool overlaps_constant = false;
+            const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
+            for (const RowSubgroup & subgroup : row_group.subgroups)
+            {
+                if (!subgroup.columns[i].is_constant)
+                    continue;
+                const size_t sg_start = subgroup.start_row_idx;
+                const size_t sg_end = sg_start + subgroup.filter.rows_total;
+                if (page_start < sg_end && page.end_row_idx > sg_start)
+                {
+                    overlaps_constant = true;
+                    break;
+                }
+            }
+            if (!overlaps_constant)
+                continue;
+
+            const size_t page_offset = static_cast<size_t>(page.meta->offset);
+            const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
+            if (page_size == 0 || page_offset > prefetcher.getFileSize() || page_size > prefetcher.getFileSize() - page_offset)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Offset index page is outside the file");
+            header_handles.push_back(&page.prefetch);
+        }
+    }
+
+    prefetcher.startPrefetch(header_handles, &diff);
+
+    for (size_t i = 0; i < primitive_columns.size(); ++i)
+    {
+        if (!header_check_columns[i])
+            continue;
+        ColumnChunk & column = row_group.columns[i];
+        const auto & locations = column.offset_index.page_locations;
+        for (DataPage & page : column.data_pages)
+        {
+            const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
+            bool overlaps_constant = false;
+            bool needs_body = false;
+            const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
+            for (const RowSubgroup & subgroup : row_group.subgroups)
+            {
+                const size_t sg_start = subgroup.start_row_idx;
+                const size_t sg_end = sg_start + subgroup.filter.rows_total;
+                if (page_start >= sg_end || page.end_row_idx <= sg_start)
+                    continue;
+                if (subgroup.columns[i].is_constant)
+                    overlaps_constant = true;
+                else if (subgroup.filter.rows_pass > 0)
+                    needs_body = true;
+            }
+            if (!overlaps_constant)
+                continue;
+
+            const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
+            std::span<const char> header_bytes = prefetcher.getRangeData(page.prefetch);
+            std::vector<char> grown;
+            bool parsed = false;
+            try
+            {
+                parq::PageHeader probe;
+                deserializeThriftStruct(probe, header_bytes.data(), header_bytes.size());
+                parsed = true;
+            }
+            catch (const Exception &)
+            {
+                if (header_bytes.size() >= page_size)
+                    throw;
+            }
+
+            if (!parsed)
+            {
+                /// The first prefix did not contain the whole header. Read the rest of this page.
+                /// This is the uncommon case: ordinary headers fit in the prefix prefetched above.
+                if (page.body_tail)
+                {
+                    prefetcher.startPrefetch({&page.body_tail}, &diff);
+                    std::span<const char> tail = prefetcher.getRangeData(page.body_tail);
+                    grown.resize(header_bytes.size() + tail.size());
+                    memcpy(grown.data(), header_bytes.data(), header_bytes.size());
+                    memcpy(grown.data() + header_bytes.size(), tail.data(), tail.size());
+                }
+                else
+                {
+                    grown.resize(page_size);
+                    prefetcher.readSync(grown.data(), page_size, static_cast<size_t>(page.meta->offset));
+                }
+                header_bytes = grown;
+            }
+
+            checkConstantPageHeader(column, primitive_columns[i], page_idx, size_t(row_group.meta->num_rows), header_bytes);
+
+            if (!needs_body)
+            {
+                page.prefetch.reset(&diff);
+                page.body_tail.reset(&diff);
+            }
+        }
+    }
 }
 
 void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
@@ -3161,7 +3369,20 @@ void Reader::skipToRowOrNextPage(std::optional<size_t> row_idx, ColumnChunk & co
         if (first_row_idx > *row_idx)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Row passes filters but its page was not selected for reading. This is a bug.");
 
-        auto data = prefetcher.getRangeData(page_info.prefetch);
+        std::span<const char> data;
+        if (page_info.body_tail)
+        {
+            auto head = prefetcher.getRangeData(page_info.prefetch);
+            auto tail = prefetcher.getRangeData(page_info.body_tail);
+            column.page_bytes_buf.resize(head.size() + tail.size());
+            memcpy(column.page_bytes_buf.data(), head.data(), head.size());
+            memcpy(column.page_bytes_buf.data() + head.size(), tail.data(), tail.size());
+            data = std::span<const char>(column.page_bytes_buf.data(), column.page_bytes_buf.size());
+        }
+        else
+        {
+            data = prefetcher.getRangeData(page_info.prefetch);
+        }
         const char * ptr = data.data();
         if (!initializeDataPage(ptr, ptr + data.size(), first_row_idx, page_info.end_row_idx, *row_idx, column, column_info))
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Page doesn't contain requested row");

@@ -216,7 +216,7 @@ void ReadManager::finishRowGroupStage(size_t row_group_idx, ReadStage stage, Mem
                             .row_group_idx = row_group_idx, .column_idx = i});
                 break;
             case ReadStage::OffsetIndex: // (first of the per-row-subgroup stages)
-                reader.intersectColumnIndexResultsAndInitSubgroups(row_group);
+                reader.intersectColumnIndexResultsAndInitSubgroups(row_group, diff);
                 if (!row_group.subgroups.empty())
                 {
                     row_group.stage.store(ReadStage::ColumnData);
@@ -867,7 +867,7 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                 /// compressed bytes to the ColumnDataPrefetch budget, separate from the decode budget,
                 /// so many row groups prefetch ahead while only a few decode at once.
                 reader.determinePagesToPrefetch(
-                    column, row_subgroup.columns.at(task.column_idx), row_subgroup, row_group, prefetches);
+                    column, row_subgroup.columns.at(task.column_idx), row_subgroup, row_group, prefetches, diff);
 
                 /// Side note: would be nice to avoid reading the dictionary if all dictionary-encoded
                 /// pages were filtered out (e.g. if it's a 100 MB column chunk with unique long strings,
@@ -1069,6 +1069,7 @@ void ReadManager::runTask(Task task, bool last_in_batch, MemoryUsageDiff & diff)
                 for (size_t i = prev_page_idx; i < column.data_pages_idx; ++i)
                 {
                     column.data_pages.at(i).prefetch.reset(&diff);
+                    column.data_pages.at(i).body_tail.reset(&diff);
                 }
                 break;
             }
@@ -1119,7 +1120,10 @@ void ReadManager::clearColumnChunk(ColumnChunk & column, MemoryUsageDiff & diff)
     column.dictionary_reservation.release(column.dictionary_reserved_bytes);
     column.dictionary_reserved_bytes = 0;
     for (auto & page : column.data_pages)
+    {
         page.prefetch.reset(&diff);
+        page.body_tail.reset(&diff);
+    }
     column.bloom_filter_header_prefetch.reset(&diff);
     column.bloom_filter_data_prefetch.reset(&diff);
     column.dictionary_page_prefetch.reset(&diff);
