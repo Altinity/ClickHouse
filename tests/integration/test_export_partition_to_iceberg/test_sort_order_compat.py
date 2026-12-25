@@ -65,9 +65,9 @@ REJECTED_CASES = [
     pytest.param(SortOrderCase("(x, y)", "(x, z)", error_substring="destination sort order"), id="column_not_in_source_key"),
     pytest.param(SortOrderCase("(x)", "(x, y)", error_substring="more than"), id="longer_than_source_key"),
     pytest.param(SortOrderCase("tuple()", "(x)", error_substring="more than"), id="unsorted_source"),
-    pytest.param(SortOrderCase("(x)", "(x DESC)", error_substring="descending"), id="descending_over_ascending"),
+    pytest.param(SortOrderCase("(x)", "(x DESC)", error_substring="is DESCENDING"), id="descending_over_ascending"),
     pytest.param(
-        SortOrderCase("(x DESC)", "(x)", source_settings=REVERSE_KEY, error_substring="ascending"),
+        SortOrderCase("(x DESC)", "(x)", source_settings=REVERSE_KEY, error_substring="is ASCENDING"),
         id="ascending_over_descending",
     ),
     # A hash is not monotonic, so nothing relates the order of its values to the order of the source key.
