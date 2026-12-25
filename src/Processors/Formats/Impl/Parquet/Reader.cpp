@@ -3185,116 +3185,145 @@ void Reader::checkConstantOnlyPagesForSubgroup(
     };
     std::vector<PendingHeaderRead> pending_header_reads;
 
-    /// Check this subgroup and the following constant-only pages, up to one read window. Later
-    /// subgroups then find those headers already checked, so a run of constant pages does not
-    /// start one prefetch per subgroup. Stop at a page that a later subgroup decodes. Checking
-    /// past that page leaves extra memory live until decode reaches it, and that read-ahead is
-    /// what exceeds a memory cap the decode path still passes.
-    size_t collected_bytes = 0;
-    for (size_t page_idx = first_page; page_idx < column.data_pages.size(); ++page_idx)
+    /// Check every constant-only page of this subgroup, one read window at a time. A subgroup can
+    /// span more pages than one window, and stopping after the first window leaves later Offset
+    /// Index holes unchecked. After the subgroup is fully checked, the same window may also cover
+    /// the following constant-only pages, so a later subgroup does not start one prefetch per page.
+    /// Stop look-ahead at a page that a later subgroup decodes. Checking past that page leaves extra
+    /// memory live until decode reaches it, and that read-ahead is what exceeds a memory cap the
+    /// decode path still passes.
+    while (true)
     {
-        DataPage & page = column.data_pages[page_idx];
-        const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
-        if (page_start >= subgroup_end && page.needs_body)
-            break;
-        if (!page.needs_header || page.needs_body || page.header_checked)
-            continue;
-
-        const size_t page_offset = static_cast<size_t>(page.meta->offset);
-        const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
-        if (page_size == 0 || page_offset > prefetcher.getFileSize() || page_size > prefetcher.getFileSize() - page_offset)
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Offset index page is outside the file");
-        if (!page.prefetch)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Constant subgroup header check has no page range");
-
-        const bool prefix_only = page_size >= options.min_bytes_for_seek + header_prefix_cap;
-        const size_t read_bytes = prefix_only ? header_prefix_cap : page_size;
-        if (!pending_header_reads.empty() && collected_bytes + read_bytes > header_read_batch_bytes)
-            break;
-        PendingHeaderRead pending{
-            .data_page_idx = page_idx, .read_bytes = read_bytes, .prefix_only = prefix_only, .prefix = {}};
-        if (prefix_only)
+        pending_header_reads.clear();
+        size_t collected_bytes = 0;
+        for (size_t page_idx = first_page; page_idx < column.data_pages.size(); ++page_idx)
         {
-            /// Large page that no subgroup will decode. Split off a prefix so the body stays
-            /// unread. The gap to the next page is at least the seek size, so the prefix read
-            /// does not pull that body back in.
-            auto parts = prefetcher.splitRange(
-                std::move(page.prefetch),
-                {{page_offset, header_prefix_cap}, {page_offset + header_prefix_cap, page_size - header_prefix_cap}},
-                /*likely_to_be_used=*/ false);
-            pending.prefix = std::move(parts.at(0));
-            page.prefetch = std::move(parts.at(1));
-        }
-        pending_header_reads.push_back(std::move(pending));
-        collected_bytes += read_bytes;
-    }
-
-    /// Starting every constant-only read before any header is checked keeps all of those buffers
-    /// live together. Pages below the prefix threshold are read in full, so that retains bodies
-    /// the later decode never needs. Start, check, and release one window at a time.
-    size_t pending_idx = 0;
-    while (pending_idx < pending_header_reads.size())
-    {
-        std::vector<PrefetchHandle *> batch_handles;
-        size_t batch_bytes = 0;
-        size_t batch_end = pending_idx;
-        while (batch_end < pending_header_reads.size())
-        {
-            const size_t read_bytes = pending_header_reads[batch_end].read_bytes;
-            if (!batch_handles.empty() && batch_bytes + read_bytes > header_read_batch_bytes)
+            DataPage & page = column.data_pages[page_idx];
+            const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
+            if (page_start >= subgroup_end && page.needs_body)
                 break;
-            PendingHeaderRead & pending = pending_header_reads[batch_end];
-            if (pending.prefix_only)
-                batch_handles.push_back(&pending.prefix);
-            else
-                batch_handles.push_back(&column.data_pages[pending.data_page_idx].prefetch);
-            batch_bytes += read_bytes;
-            ++batch_end;
-        }
+            if (!page.needs_header || page.needs_body || page.header_checked)
+                continue;
 
-        prefetcher.startPrefetch(batch_handles, &diff);
-
-        for (size_t idx = pending_idx; idx < batch_end; ++idx)
-        {
-            PendingHeaderRead & pending = pending_header_reads[idx];
-            DataPage & page = column.data_pages[pending.data_page_idx];
-            const auto & locations = column.offset_index.page_locations;
-            const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
+            const size_t page_offset = static_cast<size_t>(page.meta->offset);
             const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
-            PrefetchHandle & read = pending.prefix_only ? pending.prefix : page.prefetch;
-            std::span<const char> header_bytes = prefetcher.getRangeData(read);
-            std::vector<char> grown;
-            bool parsed = false;
-            try
-            {
-                parq::PageHeader probe;
-                deserializeThriftStruct(probe, header_bytes.data(), header_bytes.size());
-                parsed = true;
-            }
-            catch (const Exception &)
-            {
-                if (header_bytes.size() >= page_size)
-                    throw;
-            }
+            if (page_size == 0 || page_offset > prefetcher.getFileSize() || page_size > prefetcher.getFileSize() - page_offset)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Offset index page is outside the file");
+            if (!page.prefetch)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Constant subgroup header check has no page range");
 
-            if (!parsed)
+            const bool prefix_only = page_size >= options.min_bytes_for_seek + header_prefix_cap;
+            const size_t read_bytes = prefix_only ? header_prefix_cap : page_size;
+            if (!pending_header_reads.empty() && collected_bytes + read_bytes > header_read_batch_bytes)
+                break;
+            PendingHeaderRead pending{
+                .data_page_idx = page_idx, .read_bytes = read_bytes, .prefix_only = prefix_only, .prefix = {}};
+            if (prefix_only)
             {
-                /// The first prefix did not contain the whole header. Read the rest of this page.
-                /// This is the uncommon case: ordinary headers fit in the prefix prefetched above.
-                grown.resize(page_size);
-                prefetcher.readSync(grown.data(), page_size, static_cast<size_t>(page.meta->offset));
-                header_bytes = grown;
+                /// Large page that no subgroup will decode. Split off a prefix so the body stays
+                /// unread. The gap to the next page is at least the seek size, so the prefix read
+                /// does not pull that body back in.
+                auto parts = prefetcher.splitRange(
+                    std::move(page.prefetch),
+                    {{page_offset, header_prefix_cap}, {page_offset + header_prefix_cap, page_size - header_prefix_cap}},
+                    /*likely_to_be_used=*/ false);
+                pending.prefix = std::move(parts.at(0));
+                page.prefetch = std::move(parts.at(1));
             }
-
-            checkConstantPageHeader(
-                column, column_info, page_idx, size_t(row_group.meta->num_rows), header_bytes);
-
-            page.header_checked = true;
-            read.reset(&diff);
-            page.prefetch.reset(&diff);
+            pending_header_reads.push_back(std::move(pending));
+            collected_bytes += read_bytes;
         }
 
-        pending_idx = batch_end;
+        if (pending_header_reads.empty())
+        {
+            if (subgroup_needs_check)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Constant subgroup header check found no page range");
+            break;
+        }
+
+        /// Starting every constant-only read before any header is checked keeps all of those buffers
+        /// live together. Pages below the prefix threshold are read in full, so that retains bodies
+        /// the later decode never needs. Start, check, and release one window at a time.
+        size_t pending_idx = 0;
+        while (pending_idx < pending_header_reads.size())
+        {
+            std::vector<PrefetchHandle *> batch_handles;
+            size_t batch_bytes = 0;
+            size_t batch_end = pending_idx;
+            while (batch_end < pending_header_reads.size())
+            {
+                const size_t read_bytes = pending_header_reads[batch_end].read_bytes;
+                if (!batch_handles.empty() && batch_bytes + read_bytes > header_read_batch_bytes)
+                    break;
+                PendingHeaderRead & pending = pending_header_reads[batch_end];
+                if (pending.prefix_only)
+                    batch_handles.push_back(&pending.prefix);
+                else
+                    batch_handles.push_back(&column.data_pages[pending.data_page_idx].prefetch);
+                batch_bytes += read_bytes;
+                ++batch_end;
+            }
+
+            prefetcher.startPrefetch(batch_handles, &diff);
+
+            for (size_t idx = pending_idx; idx < batch_end; ++idx)
+            {
+                PendingHeaderRead & pending = pending_header_reads[idx];
+                DataPage & page = column.data_pages[pending.data_page_idx];
+                const auto & locations = column.offset_index.page_locations;
+                const size_t page_idx = static_cast<size_t>(page.meta - locations.data());
+                const size_t page_size = static_cast<size_t>(page.meta->compressed_page_size);
+                PrefetchHandle & read = pending.prefix_only ? pending.prefix : page.prefetch;
+                std::span<const char> header_bytes = prefetcher.getRangeData(read);
+                std::vector<char> grown;
+                bool parsed = false;
+                try
+                {
+                    parq::PageHeader probe;
+                    deserializeThriftStruct(probe, header_bytes.data(), header_bytes.size());
+                    parsed = true;
+                }
+                catch (const Exception &)
+                {
+                    if (header_bytes.size() >= page_size)
+                        throw;
+                }
+
+                if (!parsed)
+                {
+                    /// The first prefix did not contain the whole header. Read the rest of this page.
+                    /// This is the uncommon case: ordinary headers fit in the prefix prefetched above.
+                    grown.resize(page_size);
+                    prefetcher.readSync(grown.data(), page_size, static_cast<size_t>(page.meta->offset));
+                    header_bytes = grown;
+                }
+
+                checkConstantPageHeader(
+                    column, column_info, page_idx, size_t(row_group.meta->num_rows), header_bytes);
+
+                page.header_checked = true;
+                read.reset(&diff);
+                page.prefetch.reset(&diff);
+            }
+
+            pending_idx = batch_end;
+        }
+
+        subgroup_needs_check = false;
+        for (size_t page_idx = first_page; page_idx < column.data_pages.size(); ++page_idx)
+        {
+            const DataPage & page = column.data_pages[page_idx];
+            const size_t page_start = static_cast<size_t>(page.meta->first_row_index);
+            if (page_start >= subgroup_end)
+                break;
+            if (page.end_row_idx > subgroup_start && page.needs_header && !page.needs_body && !page.header_checked)
+            {
+                subgroup_needs_check = true;
+                break;
+            }
+        }
+        if (!subgroup_needs_check)
+            break;
     }
 }
 

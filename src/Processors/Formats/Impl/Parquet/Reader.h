@@ -703,11 +703,12 @@ struct Reader
     /// so a coalesced read does not pin every decoded page of the row group before decode starts.
     void prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff);
 
-    /// Read the headers of constant-only pages that overlap this subgroup, and of the following
-    /// constant-only pages that fit in one read window. The read uses the same page handle decode
-    /// uses, so nearby headers share reads and a coalesced neighbour keeps its bytes for the later
-    /// decode. A page that a later subgroup still decodes is not started here: its header is
-    /// checked from the full page when that page is prefetched.
+    /// Read the headers of every constant-only page that overlaps this subgroup, one read window
+    /// at a time, then of the following constant-only pages that still fit in the last window.
+    /// The read uses the same page handle decode uses, so nearby headers share reads and a
+    /// coalesced neighbour keeps its bytes for the later decode. A page that a later subgroup
+    /// still decodes is not started here: its header is checked from the full page when that
+    /// page is prefetched.
     void checkConstantOnlyPagesForSubgroup(
         ColumnChunk & column, const PrimitiveColumnInfo & column_info,
         const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group,

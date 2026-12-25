@@ -1,0 +1,10 @@
+-- valid file, the constant-subchunk path returns the same sum
+880000	80000	40000
+-- hole past the first header window, decode path
+doesn't match offset index
+-- hole past the first header window, constant-subchunk path
+doesn't match offset index
+-- shifted hole that would return the wrong constant, decode path
+doesn't match offset index
+-- shifted hole that would return the wrong constant, constant-subchunk path
+doesn't match offset index
