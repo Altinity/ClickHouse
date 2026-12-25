@@ -63,18 +63,19 @@ struct IntentDeleteDependencies
 class IntentDeleteWave final : public DeleteWave
 {
 public:
-    IntentDeleteWave(const std::vector<WriteOnceKey> & keys_, const IntentDeleteDependencies & dependencies_);
+    IntentDeleteWave(
+        const std::vector<WriteOnceKey> & keys_, const std::function<uint64_t()> & mono_us_fn_, const LoggerPtr & logger_);
 
     DeleteRequestResult sendRequest(
         CasOperation & op, const std::vector<size_t> & key_positions, const std::function<size_t()> & shorten_request) override;
-    IntentDeleteResult takeResult(DeleteCoordinator && coordinator);
+    IntentDeleteResult buildResult(const DeleteWaveResult & wave_result);
 
 private:
-    std::optional<size_t> tryGetMaxKeysPerRequest() const;
     void logFailuresAfterFirst(const std::vector<DeleteFailure> & failures) const;
 
     const std::vector<WriteOnceKey> & keys;
-    const IntentDeleteDependencies & dependencies;
+    const std::function<uint64_t()> & mono_us_fn;
+    const LoggerPtr & logger;
     const Stopwatch elapsed;
     std::vector<uint8_t> confirmed_by_position;
     std::atomic<uint64_t> attempts{0};

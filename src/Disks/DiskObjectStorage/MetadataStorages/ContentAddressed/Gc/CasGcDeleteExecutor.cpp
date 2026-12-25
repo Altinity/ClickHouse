@@ -11,7 +11,7 @@ namespace DB::Cas
 DeleteJobsResult runDeleteJobs(ThreadPool & pool, ThreadName thread_name, size_t count_workers, const DeleteJobCallbacks & callbacks)
 {
     chassert(count_workers);
-    DeleteJobsResult result;
+    DeleteJobsResult result{.requested_workers = count_workers};
     ThreadPoolCallbackRunnerLocal<void> runner(pool, thread_name);
     std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
     handles.reserve(count_workers);

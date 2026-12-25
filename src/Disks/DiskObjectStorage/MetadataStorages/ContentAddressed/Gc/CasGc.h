@@ -1,6 +1,5 @@
 #pragma once
 
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcIntentDeleteWave.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
@@ -377,9 +376,8 @@ struct RefScanSummary
 class RefPlan;
 class RoundInput;
 struct NamespaceJanitorResult;
-struct BlobDeleteResult;
-struct DeleteJobsResult;
-struct DeleteWaveTotals;
+struct BlobDeleteStats;
+struct IntentDeleteResult;
 RefPlan buildRefWalkPlan(RoundInput && round_input);
 
 namespace tests
@@ -1157,38 +1155,15 @@ private:
         const GcEventRound & event_round;
         uint64_t shard;
         GcRoundWorkBudget & round_work_budget;
-        RoundReport & report;
         std::map<uint64_t, OutcomeLog> & outcomes;
         std::map<uint64_t, OutcomeTally> & outcome_tallies;
-        uint64_t & delete_jobs_scheduled;
-        uint64_t & delete_chunk_jobs_failed;
-        uint64_t & delete_chunk_job_schedule_failures;
-        uint64_t & delete_chunks;
-        ConditionalDeleteAttemptStats & delete_attempt_stats;
-        size_t & delete_blob_keys_per_chunk;
-        uint64_t & delete_blob_wave_microseconds;
+        BlobDeleteStats & blob_delete_stats;
     };
-
-    void addWaveStatsToRound(
-        RedeleteRoundContext & ctx, uint64_t elapsed_us, const DeleteJobsResult & jobs, const DeleteWaveTotals & totals) const;
 
     [[nodiscard]] IntentDeleteResult deleteIntentsOfRound(
         CasOperation & op, const FoldResult & folded, const Layout & layout, const GcEventRound & event_round);
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
-
-    /// Up to `concurrency` workers share one queue of conditional blob deletes, each with its own operation under
-    /// `op`'s generation. After a transient failure of a multi-key request, only unanswered entries go back to the
-    /// queue. A delete marker, `LOGICAL_ERROR`, a stop request or lost admission stops new attempts.
-    /// When building the result, count only blob entries without a delete outcome as failed. `Mismatch` is an
-    /// outcome even though the replacement survives. Returns after every enqueued job finished.
-    [[nodiscard]] BlobDeleteResult runBlobDeleteJobs(
-        RedeleteRoundContext & ctx,
-        const std::vector<BodyDelete> & entries,
-        ThreadPool & pool,
-        size_t concurrency,
-        const Layout & layout,
-        const CasOperation & op);
 
     /// Apply known outcomes in `entries` order before rethrowing the selected error. Report `CAS_DELETE_MARKER`
     /// first, then `LOGICAL_ERROR`, then other errors.

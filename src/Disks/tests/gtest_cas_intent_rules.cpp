@@ -5,14 +5,13 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobIntentFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcIntentDeleteWave.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasIntentRules.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
-#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
-#include <Common/ThreadPool.h>
 #include <Poco/Exception.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
@@ -54,13 +53,6 @@ namespace DB::ErrorCodes
 namespace DB::FailPoints
 {
     extern const char thread_group_switcher_post_attach_failure[];
-}
-
-namespace CurrentMetrics
-{
-    extern const Metric LocalThread;
-    extern const Metric LocalThreadActive;
-    extern const Metric LocalThreadScheduled;
 }
 
 namespace
@@ -1397,21 +1389,10 @@ IntentDeleteResult deleteIntentsLosingTheLastAnswer()
     constexpr size_t key_count = 3;
     IntentDeleteFixture f(key_count, /*create=*/true, /*limit=*/key_count);
     OperationForTest op(*f.backend);
-    ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled, 1};
     AdaptiveDeleteChunkSize controller(key_count);
     const LoggerPtr logger = getLogger("CasGc");
     const std::function<uint64_t()> mono_us_fn = [] { return uint64_t{0}; };
-    std::optional<size_t> refuse_enqueue_at;
-    const IntentDeleteDependencies dependencies{
-        .pool = pool,
-        .concurrency = 1,
-        .controller = controller,
-        .get_max_keys_per_request = [] { return key_count; },
-        .mono_us_fn = mono_us_fn,
-        .attempt_timeout_ms = 1000,
-        .logger = logger,
-        .refuse_enqueue_at_for_test = refuse_enqueue_at};
-    IntentDeleteWave wave(f.keys, dependencies);
+    IntentDeleteWave wave(f.keys, mono_us_fn, logger);
     LostAnswerWave lost_answer_wave(wave);
     std::mutex mutex;
     const DeleteTestHooks hooks;
@@ -1421,7 +1402,7 @@ IntentDeleteResult deleteIntentsLosingTheLastAnswer()
         {.chunk_size = controller, .mutex = mutex},
         hooks);
     coordinator.runWorkerLoop(*op);
-    return wave.takeResult(std::move(coordinator));
+    return wave.buildResult(std::move(coordinator).takeResult());
 }
 
 }

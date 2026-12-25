@@ -24,6 +24,7 @@ namespace ProfileEvents
 namespace DB::ErrorCodes
 {
     extern const int ABORTED;
+    extern const int CANNOT_SCHEDULE_TASK;
     extern const int CAS_DELETE_MARKER;
     extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
@@ -105,10 +106,40 @@ ReportRank reportRank(const std::exception_ptr & error)
     }
 }
 
+/// Both errors must be present. An equal priority keeps the previously selected error.
+bool hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous)
+{
+    return reportRank(candidate) < reportRank(previous);
+}
+
+std::exception_ptr selectWaveError(const std::vector<std::exception_ptr> & errors, const std::exception_ptr & ranked_error)
+{
+    std::exception_ptr first_error;
+    for (const auto & error : errors)
+        if (!first_error || hasHigherErrorPriority(error, first_error))
+            first_error = error;
+    /// Missing from `errors` when recording its request failed.
+    if (ranked_error && (!first_error || hasHigherErrorPriority(ranked_error, first_error)))
+        first_error = ranked_error;
+    return first_error;
+}
+
+size_t nextKeysPerChunk(const BlobDeleteDependencies & dependencies)
+{
+    const size_t max_keys_per_request = dependencies.get_max_keys_per_request();
+    std::lock_guard lock(dependencies.controller.mutex);
+    return dependencies.controller.chunk_size.next(max_keys_per_request);
+}
+
+}
+
+bool BlobDeleteResult::errorTakesPrecedenceOver(const std::exception_ptr & later_error) const
+{
+    return error && !hasHigherErrorPriority(later_error, error);
 }
 
 ShardBlobDeleteWave::ShardBlobDeleteWave(
-    const BlobDeleteDependencies & dependencies, const std::vector<BodyDelete> & entries_, BlobDeleteStats & stats_)
+    const BlobDeleteWaveDependencies & dependencies, const std::vector<BodyDelete> & entries_, BlobDeleteStats & stats_)
     : entries(entries_)
     , stats(stats_)
     , layout(dependencies.layout)
@@ -195,11 +226,6 @@ std::exception_ptr ShardBlobDeleteWave::rankedRequestError() const noexcept
     return ranked_error;
 }
 
-bool ShardBlobDeleteWave::hasHigherErrorPriority(const std::exception_ptr & candidate, const std::exception_ptr & previous)
-{
-    return reportRank(candidate) < reportRank(previous);
-}
-
 void ShardBlobDeleteWave::logRequestWarnings(const DeleteWaveResult & wave_result) const
 {
     if (const auto & lowering = wave_result.first_ceiling_lowering)
@@ -245,13 +271,14 @@ void ShardBlobDeleteWave::collectWorkerErrors(const DeleteJobsResult & jobs, std
 }
 
 void ShardBlobDeleteWave::recordSchedulingFailure(
-    const DeleteJobsResult & jobs, size_t workers, uint64_t pending_blob_entries, std::vector<std::exception_ptr> & errors)
+    const DeleteJobsResult & jobs, uint64_t pending_blob_entries, std::vector<std::exception_ptr> & errors)
 {
     ++stats.scheduling_failures;
     const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
     if (jobs.ran_inline)
         LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
-            "delete the shard: {}", round_number, shard, jobs.job_schedule_error->worker_index, jobs.scheduled + 1, workers, reason);
+            "delete the shard: {}", round_number, shard, jobs.job_schedule_error->worker_index, jobs.scheduled + 1,
+            jobs.requested_workers, reason);
     else
         LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
             "{} re-delete entries were not submitted: {}", round_number, shard, jobs.job_schedule_error->worker_index,
@@ -266,27 +293,21 @@ void ShardBlobDeleteWave::logPendingBlobEntries(const std::vector<DeleteKeyState
         pending_blob_entries, round_number, shard, layout.blobKey(entries[first_pending_state - entry_states.begin()].entry.ref));
 }
 
-std::exception_ptr ShardBlobDeleteWave::selectWaveError(
-    const std::vector<std::exception_ptr> & errors, const std::exception_ptr & ranked_error)
+void ShardBlobDeleteWave::addWaveStats(const DeleteWaveResult & wave_result, const DeleteJobsResult & jobs)
 {
-    std::exception_ptr first_error;
-    for (const auto & error : errors)
-        if (!first_error || hasHigherErrorPriority(error, first_error))
-            first_error = error;
-    /// Missing from `errors` when recording its request failed.
-    if (ranked_error && (!first_error || hasHigherErrorPriority(ranked_error, first_error)))
-        first_error = ranked_error;
-    return first_error;
+    stats.chunks += wave_result.chunks_assigned;
+    stats.jobs_scheduled += jobs.scheduled;
+    stats.chunk_jobs_failed += wave_result.failures.size();
+    stats.attempts.attempts_no_response += wave_result.attempt_stats.attempts_no_response;
+    stats.attempts.keys_resent += wave_result.attempt_stats.keys_resent;
+    stats.attempts.throttle_answers += wave_result.attempt_stats.throttle_answers;
 }
 
-BlobDeleteResult ShardBlobDeleteWave::takeResult(DeleteCoordinator && coordinator, const DeleteJobsResult & jobs)
+BlobDeleteResult ShardBlobDeleteWave::buildResult(DeleteWaveResult && wave_result, const DeleteJobsResult & jobs)
 {
+    addWaveStats(wave_result, jobs);
     if (test_hooks.wave_fault_hook)
         test_hooks.wave_fault_hook(DeleteWaveFaultPoint::FinishWave);
-    const size_t workers = coordinator.workerCount();
-    DeleteWaveResult wave_result = std::move(coordinator).takeResult();
-    if (test_hooks.wave_fault_hook)
-        test_hooks.wave_fault_hook(DeleteWaveFaultPoint::AfterResultStateTransfer);
 
     logRequestWarnings(wave_result);
     /// The rank decides which failure the round reports, then whether the request failed before the wave stopped, then
@@ -310,7 +331,7 @@ BlobDeleteResult ShardBlobDeleteWave::takeResult(DeleteCoordinator && coordinato
 
     const uint64_t pending_blob_entries = static_cast<uint64_t>(std::ranges::count(wave_result.key_states, DeleteKeyState::Pending));
     if (jobs.job_schedule_error)
-        recordSchedulingFailure(jobs, workers, pending_blob_entries, errors);
+        recordSchedulingFailure(jobs, pending_blob_entries, errors);
     errors.insert(errors.end(), errors_after_stop.begin(), errors_after_stop.end());
     if (pending_blob_entries && jobs.ran_inline)
         logPendingBlobEntries(wave_result.key_states, pending_blob_entries);
@@ -331,6 +352,65 @@ BlobDeleteResult ShardBlobDeleteWave::takeResult(DeleteCoordinator && coordinato
             entries_without_delete_outcome);
 
     return result;
+}
+
+BlobDeleteResult runBlobDeleteJobs(
+    const std::vector<BodyDelete> & entries, const CasOperation & op, const BlobDeleteDependencies & dependencies,
+    BlobDeleteStats & stats)
+{
+    const DeleteTestHooks & test_hooks = dependencies.wave.test_hooks;
+    ShardBlobDeleteWave wave(dependencies.wave, entries, stats);
+    /// Shards run sequentially. The previous coordinator must release its trial state before the next one configures it.
+    DeleteCoordinator coordinator(
+        wave,
+        DeleteWaveSettings{
+            .key_count = entries.size(),
+            .workers = std::min(std::max<size_t>(dependencies.concurrency, 1), entries.size()),
+            .max_keys_per_request = dependencies.get_max_keys_per_request(),
+            .attempt_timeout_ms = dependencies.attempt_timeout_ms,
+            .spread_keys_over_workers = true},
+        dependencies.controller,
+        test_hooks);
+    try
+    {
+        const uint64_t wave_started_us = dependencies.wave.mono_us_fn();
+        const DeleteJobsResult jobs = runDeleteJobs(dependencies.pool, ThreadName::CAS_GC_REDELETE, coordinator.workerCount(), {
+            .run_worker = [&](size_t)
+            {
+                /// Refuse new attempts, including a retry already taken by a worker, as soon as the wave stops.
+                CasOperation worker_op = op.forConcurrentWorker([&] { return !coordinator.isStopped(); });
+                coordinator.runWorkerLoop(worker_op);
+            },
+            .before_enqueue = [&](size_t index)
+            {
+                if (dependencies.refuse_enqueue_at_for_test == index)
+                {
+                    dependencies.refuse_enqueue_at_for_test.reset();
+                    throw Exception(ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", index);
+                }
+            },
+            .run_inline_after_partial_schedule = true,
+            .after_join = [&]
+            {
+                if (test_hooks.wave_fault_hook)
+                    test_hooks.wave_fault_hook(DeleteWaveFaultPoint::CollectJobResults);
+            },
+            .worker_name = "CAS GC re-delete worker",
+        });
+        const uint64_t wave_ended_us = dependencies.wave.mono_us_fn();
+        stats.wave_microseconds += wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
+        stats.keys_per_chunk = nextKeysPerChunk(dependencies);
+        return wave.buildResult(std::move(coordinator).takeResult(), jobs);
+    }
+    catch (...)
+    {
+        /// A failure of the wave's own bookkeeping replaces a recorded delete marker or `LOGICAL_ERROR` only when it ranks
+        /// before it.
+        const auto ranked_error = wave.rankedRequestError();
+        if (!ranked_error || hasHigherErrorPriority(std::current_exception(), ranked_error))
+            throw;
+        std::rethrow_exception(ranked_error);
+    }
 }
 
 }

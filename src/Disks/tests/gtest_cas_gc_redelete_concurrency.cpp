@@ -538,6 +538,12 @@ struct DirectBlobDeleteFixture
     uint64_t deleted = 0;
     uint64_t absent = 0;
     uint64_t replaced = 0;
+    uint64_t wave_microseconds = 0;
+    size_t keys_per_chunk = 0;
+    uint64_t chunks = 0;
+    uint64_t jobs_scheduled = 0;
+    uint64_t chunk_jobs_failed = 0;
+    ConditionalDeleteAttemptStats attempts;
     uint64_t scheduling_failures = 0;
     size_t failed_blob_entries = 0;
 
@@ -548,6 +554,12 @@ struct DirectBlobDeleteFixture
             .deleted = deleted,
             .absent = absent,
             .replaced = replaced,
+            .wave_microseconds = wave_microseconds,
+            .keys_per_chunk = keys_per_chunk,
+            .chunks = chunks,
+            .jobs_scheduled = jobs_scheduled,
+            .chunk_jobs_failed = chunk_jobs_failed,
+            .attempts = attempts,
             .scheduling_failures = scheduling_failures,
             .failed_blob_entries = failed_blob_entries};
     }
@@ -585,11 +597,11 @@ TEST(CASGCDeleteCoordinator, SingleDeleteWithoutGc)
         EXPECT_EQ(fixture.absent, 0u);
         EXPECT_EQ(fixture.replaced, 0u);
 
-        const auto totals = coordinator.totals();
-        EXPECT_EQ(totals.chunks_assigned, 1u);
-        EXPECT_EQ(totals.failures, 0u);
-        EXPECT_EQ(totals.attempt_stats.keys_resent, 0u);
-        const auto result = wave.takeResult(std::move(coordinator), {.ran_inline = true});
+        auto wave_result = std::move(coordinator).takeResult();
+        EXPECT_EQ(wave_result.chunks_assigned, 1u);
+        EXPECT_EQ(wave_result.failures.size(), 0u);
+        EXPECT_EQ(wave_result.attempt_stats.keys_resent, 0u);
+        const auto result = wave.buildResult(std::move(wave_result), {.ran_inline = true});
         EXPECT_FALSE(result.error);
         ASSERT_EQ(result.outcomes_by_blob_entry.size(), 1u);
         EXPECT_EQ(result.outcomes_by_blob_entry.front(), Removal::Removed);
@@ -693,11 +705,11 @@ TEST(CASGCDeleteCoordinator, ReusesControllerAfterUnwind)
             EXPECT_TRUE(fixture.controller.trialRunning());
             EXPECT_EQ(fixture.controller.trialLargerSlotsForTest(), 0u);
         }
-        const auto totals = coordinator.totals();
-        EXPECT_EQ(totals.chunks_assigned, 1u);
-        EXPECT_EQ(totals.failures, 1u);
+        auto wave_result = std::move(coordinator).takeResult();
+        EXPECT_EQ(wave_result.chunks_assigned, 1u);
+        EXPECT_EQ(wave_result.failures.size(), 1u);
         EXPECT_EQ(fixture.failed_blob_entries, 0u);
-        const auto result = wave.takeResult(std::move(coordinator), {.ran_inline = true});
+        const auto result = wave.buildResult(std::move(wave_result), {.ran_inline = true});
         EXPECT_EQ(fixture.failed_blob_entries, fixture.entries.size());
         EXPECT_EQ(fixture.deleted, 0u);
         result.rethrowIfFailed();
@@ -721,10 +733,10 @@ TEST(CASGCDeleteCoordinator, ReusesControllerAfterUnwind)
         EXPECT_EQ(assignments, 2u);
         EXPECT_EQ(first_chunk.kind, AdaptiveDeleteChunkSize::Kind::Regular);
         EXPECT_EQ(first_chunk.keys, 4u);
-        const auto totals = coordinator.totals();
-        EXPECT_EQ(totals.chunks_assigned, 2u);
-        EXPECT_EQ(totals.failures, 0u);
-        const auto result = wave.takeResult(std::move(coordinator), {.ran_inline = true});
+        auto wave_result = std::move(coordinator).takeResult();
+        EXPECT_EQ(wave_result.chunks_assigned, 2u);
+        EXPECT_EQ(wave_result.failures.size(), 0u);
+        const auto result = wave.buildResult(std::move(wave_result), {.ran_inline = true});
         EXPECT_FALSE(result.error);
         EXPECT_EQ(fixture.failed_blob_entries, failed_entries_before_next_wave);
         EXPECT_EQ(fixture.deleted, 8u);
@@ -5192,9 +5204,9 @@ void checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint fault_point)
         EXPECT_EQ(progress.deleted, chunk_size);
         EXPECT_EQ(apply_calls, 0u);
         ASSERT_EQ(rows->rows.size(), 1u);
-        /// Both requests reached the backend. Only `CollectJobResults` fails before `addWaveStatsToRound` counts the two chunks.
+        /// Both requests reached the backend. Only `CollectJobResults` fails before `buildResult` counts the two chunks.
         EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == DeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
-        /// All three faults precede the count of entries without a delete outcome.
+        /// Both faults precede the count of entries without a delete outcome.
         EXPECT_EQ(progress.body_delete_failed, 0u);
         const auto after = read_state();
         EXPECT_EQ(after.round, before.round);
@@ -5210,15 +5222,10 @@ TEST(CASGCRedeleteConcurrency, RunnerResultFailurePreservesErrorPrecedence)
     checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint::CollectJobResults);
 }
 
+/// The detached failure list is destroyed during unwinding. The wave must still have the ranked request error.
 TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
 {
     checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint::FinishWave);
-}
-
-/// The detached failure list is destroyed during unwinding. The wave must still have the ranked request error.
-TEST(CASGCRedeleteConcurrency, ResultTransferFailurePreservesErrorPrecedence)
-{
-    checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint::AfterResultStateTransfer);
 }
 
 TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)

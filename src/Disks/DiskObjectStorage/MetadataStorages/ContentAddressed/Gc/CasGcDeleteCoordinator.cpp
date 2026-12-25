@@ -129,14 +129,6 @@ void DeleteCoordinator::failWave(std::exception_ptr error)
     queue_changed.notify_all();
 }
 
-DeleteWaveTotals DeleteCoordinator::totals() const
-{
-    std::lock_guard lock(mutex);
-    DeleteWaveTotals joined_totals = wave_totals;
-    joined_totals.failures = result.failures.size();
-    return joined_totals;
-}
-
 DeleteWaveResult DeleteCoordinator::takeResult() &&
 {
     std::lock_guard lock(mutex);
@@ -173,7 +165,7 @@ std::optional<DeleteCoordinator::InFlightDeleteChunk> DeleteCoordinator::waitAnd
                 observeQueue(DeleteWorkerPoint::ExitWorker);
                 return std::nullopt;
             }
-            if (!settings.reread_max_keys_per_request || !wave_totals.chunks_assigned)
+            if (!settings.reread_max_keys_per_request || !result.chunks_assigned)
                 return takeNextChunk();
         }
         const size_t max_keys_per_request = settings.reread_max_keys_per_request();
@@ -188,7 +180,7 @@ size_t DeleteCoordinator::maxKeysPerAssignment() const
 {
     /// A pass spans one assignment per worker. Split the remaining keys evenly across
     /// the rest of the pass so a small wave can keep all workers busy.
-    const size_t assignments_left_in_pass = settings.workers - wave_totals.chunks_assigned % settings.workers;
+    const size_t assignments_left_in_pass = settings.workers - result.chunks_assigned % settings.workers;
     return (queued_keys + assignments_left_in_pass - 1) / assignments_left_in_pass;
 }
 
@@ -205,14 +197,14 @@ DeleteCoordinator::InFlightDeleteChunk DeleteCoordinator::takeNextChunk()
     chunk.key_positions.reserve(allowed);
     chunk.takeParams(chunk_size, allowed, settings.spread_keys_over_workers ? maxKeysPerAssignment() : allowed, queued_keys);
     queued_keys -= chunk.chunk_params.keys;
-    ++wave_totals.chunks_assigned;
+    ++result.chunks_assigned;
     ++in_flight;
 
     const auto first = work_item.key_positions.begin() + static_cast<std::ptrdiff_t>(work_item.next_unassigned_index);
     chunk.key_positions.assign(first, first + static_cast<std::ptrdiff_t>(chunk.chunk_params.keys));
     work_item.next_unassigned_index += chunk.chunk_params.keys;
     if (work_item.is_retry)
-        wave_totals.attempt_stats.keys_resent += chunk.chunk_params.keys;
+        result.attempt_stats.keys_resent += chunk.chunk_params.keys;
     if (work_item.next_unassigned_index == work_item.key_positions.size())
         pending_work.pop_front();
     if (test_hooks.chunk_hook)
@@ -225,7 +217,7 @@ size_t DeleteCoordinator::shortenRequest(InFlightDeleteChunk & chunk)
     std::lock_guard lock(mutex);
     const size_t size_before = chunk_size.next(chunk.max_keys_per_request);
     const size_t max_keys = std::min(chunk.onFailed(chunk_size), result.max_keys_per_request);
-    wave_totals.size_reductions += chunk_size.next(chunk.max_keys_per_request) < size_before;
+    result.size_reductions += chunk_size.next(chunk.max_keys_per_request) < size_before;
     chunk.takeParams(chunk_size, max_keys, max_keys, chunk.key_positions.size());
     return chunk.chunk_params.keys;
 }
@@ -359,12 +351,12 @@ void DeleteCoordinator::completeChunk(InFlightDeleteChunk & chunk, const DeleteR
         else
             stopped_wave = failChunk(chunk, request_result, unanswered);
 
-        wave_totals.attempt_stats.attempts_no_response += request_result.attempt_stats.attempts_no_response;
-        wave_totals.attempt_stats.keys_resent += request_result.attempt_stats.keys_resent;
-        wave_totals.attempt_stats.throttle_answers += request_result.attempt_stats.throttle_answers;
+        result.attempt_stats.attempts_no_response += request_result.attempt_stats.attempts_no_response;
+        result.attempt_stats.keys_resent += request_result.attempt_stats.keys_resent;
+        result.attempt_stats.throttle_answers += request_result.attempt_stats.throttle_answers;
         size_change.size_after = chunk_size.next(chunk.max_keys_per_request);
         size_change.ceiling_after = chunk_size.ceiling();
-        wave_totals.size_reductions += size_change.size_after < size_change.size_before;
+        result.size_reductions += size_change.size_after < size_change.size_before;
         if (chunk_size.lowerings() != lowerings_before && ++result.ceiling_lowerings == 1)
             result.first_ceiling_lowering = DeleteCeilingLowering{
                 .chunk_params = chunk.chunk_params,

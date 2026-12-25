@@ -21,6 +21,7 @@ struct DeleteJobsResult
         std::exception_ptr exception;
     };
 
+    size_t requested_workers = 0;
     size_t scheduled = 0;
     bool ran_inline = false;
     /// Pool errors in submission order followed by the inline worker's error, if any.

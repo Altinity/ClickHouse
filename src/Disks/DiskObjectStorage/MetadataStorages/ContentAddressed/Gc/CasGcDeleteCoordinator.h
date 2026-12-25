@@ -108,20 +108,15 @@ struct DeleteCeilingLowering
     size_t ceiling_hold_requests;
 };
 
-struct DeleteWaveTotals
-{
-    uint64_t chunks_assigned = 0;
-    size_t failures = 0;
-    uint64_t size_reductions = 0;
-    ConditionalDeleteAttemptStats attempt_stats;
-};
-
 struct DeleteWaveResult
 {
     std::vector<std::optional<Removal>> outcomes_by_position;
     std::vector<DeleteKeyState> key_states;
     std::vector<DeleteFailure> failures;
     size_t max_keys_per_request = 0;
+    uint64_t chunks_assigned = 0;
+    uint64_t size_reductions = 0;
+    ConditionalDeleteAttemptStats attempt_stats;
     uint64_t chunks_requeued = 0;
     std::exception_ptr first_requeue_error;
     uint64_t ceiling_lowerings = 0;
@@ -145,8 +140,6 @@ public:
     void runWorkerLoop(CasOperation & op);
     void failWave(std::exception_ptr error);
 
-    /// Call after the runner returns, before `takeResult` moves the failures.
-    DeleteWaveTotals totals() const;
     DeleteWaveResult takeResult() &&;
 
 private:
@@ -194,7 +187,6 @@ private:
     size_t queued_keys TSA_GUARDED_BY(mutex);
     size_t in_flight TSA_GUARDED_BY(mutex) = 0;
     bool delete_one_by_one TSA_GUARDED_BY(mutex) = false;
-    DeleteWaveTotals wave_totals TSA_GUARDED_BY(mutex);
     DeleteWaveResult result TSA_GUARDED_BY(mutex);
 };
 

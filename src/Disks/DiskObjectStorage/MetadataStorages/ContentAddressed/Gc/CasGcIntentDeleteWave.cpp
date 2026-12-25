@@ -18,9 +18,11 @@ namespace DB::ErrorCodes
 namespace DB::Cas
 {
 
-IntentDeleteWave::IntentDeleteWave(const std::vector<WriteOnceKey> & keys_, const IntentDeleteDependencies & dependencies_)
+IntentDeleteWave::IntentDeleteWave(
+    const std::vector<WriteOnceKey> & keys_, const std::function<uint64_t()> & mono_us_fn_, const LoggerPtr & logger_)
     : keys(keys_)
-    , dependencies(dependencies_)
+    , mono_us_fn(mono_us_fn_)
+    , logger(logger_)
     , confirmed_by_position(keys_.size())
 {
 }
@@ -40,7 +42,7 @@ DeleteRequestResult IntentDeleteWave::sendRequest(
             request.push_back(keys[key_position]);
         result.outcomes.resize(key_positions.size());
         const size_t confirmed_keys
-            = op.removeLeadingWriteOnceKeys(request, Retry::standard(), report, shorten_request, dependencies.mono_us_fn);
+            = op.removeLeadingWriteOnceKeys(request, Retry::standard(), report, shorten_request, mono_us_fn);
         std::fill_n(result.outcomes.begin(), confirmed_keys, Removal::Gone);
     }
     catch (...)
@@ -56,11 +58,8 @@ DeleteRequestResult IntentDeleteWave::sendRequest(
     return result;
 }
 
-IntentDeleteResult IntentDeleteWave::takeResult(DeleteCoordinator && coordinator)
+IntentDeleteResult IntentDeleteWave::buildResult(const DeleteWaveResult & wave_result)
 {
-    const DeleteWaveTotals totals = coordinator.totals();
-    const DeleteWaveResult wave_result = std::move(coordinator).takeResult();
-
     IntentDeleteResult result;
     result.confirmed_by_position = std::move(confirmed_by_position);
     std::ranges::transform(wave_result.outcomes_by_position, result.confirmed_by_position.begin(),
@@ -79,19 +78,33 @@ IntentDeleteResult IntentDeleteWave::takeResult(DeleteCoordinator && coordinator
         result.error = std::make_exception_ptr(Exception(ErrorCodes::LOGICAL_ERROR,
             "CAS gc: {} blob intents were not confirmed deleted and no failure was recorded", keys.size() - keys_confirmed));
     }
-    const size_t last_max_keys_per_request = tryGetMaxKeysPerRequest().value_or(wave_result.max_keys_per_request);
     result.stats = {
-        .requests = totals.chunks_assigned,
+        .requests = wave_result.chunks_assigned,
         .attempts = attempts,
         .keys_confirmed = keys_confirmed,
-        .keys_per_chunk = dependencies.controller.next(last_max_keys_per_request),
-        .keys_ceiling = dependencies.controller.ceiling(),
-        .size_reductions = totals.size_reductions,
+        .size_reductions = wave_result.size_reductions,
         .microseconds = elapsed.elapsedMicroseconds()};
     return result;
 }
 
-std::optional<size_t> IntentDeleteWave::tryGetMaxKeysPerRequest() const
+void IntentDeleteWave::logFailuresAfterFirst(const std::vector<DeleteFailure> & failures) const
+{
+    for (const auto & failure : failures | std::views::drop(1))
+        LOG_WARNING(logger, "CAS gc: another error while deleting blob intents{}: {}",
+            failure.first_key_position ? fmt::format(" starting at '{}'", keys[*failure.first_key_position].str()) : String{},
+            getExceptionMessage(failure.error, false));
+}
+
+namespace
+{
+
+size_t countIntentDeleteWorkers(size_t key_count, size_t keys_per_request, size_t concurrency)
+{
+    const size_t request_count = 1 + (key_count - 1) / keys_per_request;
+    return std::min({std::max<size_t>(1, concurrency), kMaxIntentDeleteWorkers, request_count});
+}
+
+std::optional<size_t> tryGetMaxKeysPerRequest(const IntentDeleteDependencies & dependencies)
 {
     /// Even the final request may have disabled batch deletion. If reading the current
     /// limit fails, preserve the original error and use the last limit we submitted under.
@@ -106,23 +119,6 @@ std::optional<size_t> IntentDeleteWave::tryGetMaxKeysPerRequest() const
     }
 }
 
-void IntentDeleteWave::logFailuresAfterFirst(const std::vector<DeleteFailure> & failures) const
-{
-    for (const auto & failure : failures | std::views::drop(1))
-        LOG_WARNING(dependencies.logger, "CAS gc: another error while deleting blob intents{}: {}",
-            failure.first_key_position ? fmt::format(" starting at '{}'", keys[*failure.first_key_position].str()) : String{},
-            getExceptionMessage(failure.error, false));
-}
-
-namespace
-{
-
-size_t countIntentDeleteWorkers(size_t key_count, size_t keys_per_request, size_t concurrency)
-{
-    const size_t request_count = 1 + (key_count - 1) / keys_per_request;
-    return std::min({std::max<size_t>(1, concurrency), kMaxIntentDeleteWorkers, request_count});
-}
-
 }
 
 IntentDeleteResult runIntentDeleteJobs(
@@ -131,7 +127,7 @@ IntentDeleteResult runIntentDeleteJobs(
     if (keys.empty())
         return {};
 
-    IntentDeleteWave wave(keys, dependencies);
+    IntentDeleteWave wave(keys, dependencies.mono_us_fn, dependencies.logger);
     const size_t max_keys_per_request = dependencies.get_max_keys_per_request();
     std::mutex mutex;
     const DeleteTestHooks test_hooks;
@@ -175,7 +171,13 @@ IntentDeleteResult runIntentDeleteJobs(
         coordinator.failWave(std::current_exception());
     }
 
-    return wave.takeResult(std::move(coordinator));
+    const DeleteWaveResult wave_result = std::move(coordinator).takeResult();
+    IntentDeleteResult result = wave.buildResult(wave_result);
+    const size_t last_max_keys_per_request
+        = tryGetMaxKeysPerRequest(dependencies).value_or(wave_result.max_keys_per_request);
+    result.stats.keys_per_chunk = dependencies.controller.next(last_max_keys_per_request);
+    result.stats.keys_ceiling = dependencies.controller.ceiling();
+    return result;
 }
 
 }

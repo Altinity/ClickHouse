@@ -28,7 +28,6 @@ enum class DeleteWaveFaultPoint : uint8_t
 {
     CollectJobResults,
     FinishWave,
-    AfterResultStateTransfer,
 };
 
 /// Install or clear the whole bundle between rounds, after all workers have joined.
