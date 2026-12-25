@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <tuple>
 #include <utility>
 
 namespace ProfileEvents
@@ -288,19 +289,21 @@ BlobDeleteResult ShardBlobDeleteWave::takeResult(DeleteCoordinator && coordinato
         test_hooks.wave_fault_hook(DeleteWaveFaultPoint::AfterResultStateTransfer);
 
     logRequestWarnings(wave_result);
-    /// The rank decides which failure the round reports, then fold order.
+    /// The rank decides which failure the round reports, then whether the request failed before the wave stopped, then
+    /// fold order.
     auto & failures = wave_result.failures;
     std::ranges::sort(failures, {}, [](const DeleteFailure & failure)
     {
-        return std::pair{reportRank(failure.error), failure.first_key_position};
+        return std::tuple{reportRank(failure.error), failure.request_failed_after_stop, failure.first_key_position};
     });
     std::vector<std::exception_ptr> errors;
+    std::vector<std::exception_ptr> errors_after_stop;
     uint64_t failed_entries = 0;
     for (const DeleteFailure & failure : failures)
     {
         /// The store may already have removed some blobs. The next round rechecks every pending entry.
         failed_entries += failure.keys;
-        errors.push_back(failure.error);
+        (failure.request_failed_after_stop ? errors_after_stop : errors).push_back(failure.error);
     }
     logFailedRequests(failures, failed_entries);
     collectWorkerErrors(jobs, errors);
@@ -308,6 +311,7 @@ BlobDeleteResult ShardBlobDeleteWave::takeResult(DeleteCoordinator && coordinato
     const uint64_t pending_blob_entries = static_cast<uint64_t>(std::ranges::count(wave_result.key_states, DeleteKeyState::Pending));
     if (jobs.job_schedule_error)
         recordSchedulingFailure(jobs, workers, pending_blob_entries, errors);
+    errors.insert(errors.end(), errors_after_stop.begin(), errors_after_stop.end());
     if (pending_blob_entries && jobs.ran_inline)
         logPendingBlobEntries(wave_result.key_states, pending_blob_entries);
 

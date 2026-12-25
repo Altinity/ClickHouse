@@ -9,8 +9,10 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadPool.h>
 #include <Poco/Exception.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
@@ -52,6 +54,13 @@ namespace DB::ErrorCodes
 namespace DB::FailPoints
 {
     extern const char thread_group_switcher_post_attach_failure[];
+}
+
+namespace CurrentMetrics
+{
+    extern const Metric LocalThread;
+    extern const Metric LocalThreadActive;
+    extern const Metric LocalThreadScheduled;
 }
 
 namespace
@@ -1359,6 +1368,78 @@ TEST(CASGcIntentDeletes, WorkerThatCannotJoinTheQueryFailsTheSendAndKeepsConfirm
     ASSERT_NO_THROW(retry.rethrowIfFailed());
     EXPECT_EQ(retry.stats.keys_confirmed, keys.size());
 }
+
+namespace
+{
+
+class LostAnswerWave final : public DeleteWave
+{
+public:
+    explicit LostAnswerWave(DeleteWave & wave_)
+        : wave(wave_)
+    {
+    }
+
+    DeleteRequestResult sendRequest(
+        CasOperation & op, const std::vector<size_t> & key_positions, const std::function<size_t()> & shorten_request) override
+    {
+        DeleteRequestResult result = wave.sendRequest(op, key_positions, shorten_request);
+        result.outcomes.back().reset();
+        return result;
+    }
+
+private:
+    DeleteWave & wave;
+};
+
+IntentDeleteResult deleteIntentsLosingTheLastAnswer()
+{
+    constexpr size_t key_count = 3;
+    IntentDeleteFixture f(key_count, /*create=*/true, /*limit=*/key_count);
+    OperationForTest op(*f.backend);
+    ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled, 1};
+    AdaptiveDeleteChunkSize controller(key_count);
+    const LoggerPtr logger = getLogger("CasGc");
+    const std::function<uint64_t()> mono_us_fn = [] { return uint64_t{0}; };
+    std::optional<size_t> refuse_enqueue_at;
+    const IntentDeleteDependencies dependencies{
+        .pool = pool,
+        .concurrency = 1,
+        .controller = controller,
+        .get_max_keys_per_request = [] { return key_count; },
+        .mono_us_fn = mono_us_fn,
+        .attempt_timeout_ms = 1000,
+        .logger = logger,
+        .refuse_enqueue_at_for_test = refuse_enqueue_at};
+    IntentDeleteWave wave(f.keys, dependencies);
+    LostAnswerWave lost_answer_wave(wave);
+    std::mutex mutex;
+    const DeleteTestHooks hooks;
+    DeleteCoordinator coordinator(
+        lost_answer_wave,
+        {.key_count = key_count, .workers = 1, .max_keys_per_request = key_count, .attempt_timeout_ms = 1000},
+        {.chunk_size = controller, .mutex = mutex},
+        hooks);
+    coordinator.runWorkerLoop(*op);
+    return wave.takeResult(std::move(coordinator));
+}
+
+}
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+TEST(CASGcIntentDeletes, KeyWithoutAnswerAndWithoutFailureFailsTheSend)
+{
+    const IntentDeleteResult result = deleteIntentsLosingTheLastAnswer();
+    EXPECT_EQ(result.confirmed_by_position, (std::vector<uint8_t>{1, 1, 0}));
+    EXPECT_EQ(result.failed_position, std::optional<size_t>{2});
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::LOGICAL_ERROR, [&] { result.rethrowIfFailed(); });
+}
+#else
+TEST(CASGcIntentDeletesDeathTest, KeyWithoutAnswerAndWithoutFailureFailsTheSend)
+{
+    CAS_EXPECT_DEATH((void)deleteIntentsLosingTheLastAnswer(), "no failure was recorded");
+}
+#endif
 
 TEST(CASGcIntentDeletes, FailedFirstLimitReadSendsNothing)
 {

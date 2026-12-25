@@ -310,7 +310,10 @@ bool DeleteCoordinator::failChunk(
     const size_t first_key_position
         = unanswered.key_positions.empty() ? chunk.key_positions.front() : unanswered.key_positions.front();
     result.failures.push_back(DeleteFailure{
-        .first_key_position = first_key_position, .keys = unanswered.key_positions.size(), .error = request_result.error});
+        .first_key_position = first_key_position,
+        .keys = unanswered.key_positions.size(),
+        .error = request_result.error,
+        .request_failed_after_stop = isStopped()});
     for (const size_t key_position : unanswered.key_positions)
         result.key_states[key_position] = DeleteKeyState::Failed;
 

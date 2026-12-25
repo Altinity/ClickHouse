@@ -86,6 +86,7 @@ struct DeleteFailure
     std::optional<size_t> first_key_position = {};
     size_t keys = 0;
     std::exception_ptr error;
+    bool request_failed_after_stop = false;
 };
 
 enum class DeleteKeyState : uint8_t

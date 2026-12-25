@@ -5415,10 +5415,19 @@ TEST(CASGCRedeleteConcurrency, OneKeyRequestIsNotResentAfterADeleteMarkerStopsTh
 namespace
 {
 
-/// Two one-key requests are in flight. The one for the greater or the lesser key fails with `LOGICAL_ERROR` and stops
-/// the wave; the other fails transiently after the stop, so its retry is refused. Returns the code the round fails with
-/// and the number of requests sent.
-std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_greater_key)
+struct StoppedWaveReport
+{
+    int code = 0;
+    String message;
+    size_t requests = 0;
+};
+
+/// Two requests are in flight. The one for the greater or the lesser keys fails and stops the wave; the other fails
+/// transiently after the stop, so the retry of a one-key request is refused. Returns the error the round fails with and
+/// the number of requests sent.
+StoppedWaveReport runWaveStoppedByOneRequest(
+    const int request_error, const bool fails_on_greater_key, const bool worker_runs_out_of_memory = false,
+    const size_t keys_per_request = 1)
 {
     std::mutex mutex;
     std::condition_variable changed;
@@ -5430,16 +5439,34 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
     config.gc_io_concurrency = 2;
     config.gc_shards = 1;
-    config.gc_bulk_delete_chunk_keys = 1;
+    config.gc_bulk_delete_chunk_keys = keys_per_request;
     config.skip_access_check = true;
     auto store = Pool::open(backend, std::move(config));
     Gc gc(store, kGc);
-    gc.setBlobDeleteTestHooks({.wave_stopped_hook = [&]
+    const auto report_wave_stopped = [&]
     {
         std::lock_guard lock(mutex);
         wave_stopped = true;
         changed.notify_all();
-    }});
+    };
+    DeleteTestHooks hooks;
+    std::atomic<bool> out_of_memory_injected{false};
+    if (worker_runs_out_of_memory)
+    {
+        hooks.worker_hook = [&](DeleteWorkerPoint point, std::optional<DeleteQueueSnapshot>)
+        {
+            if (point == DeleteWorkerPoint::BeforeUnansweredReserve && !out_of_memory_injected.exchange(true))
+                throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected memory limit in a worker");
+        };
+        hooks.chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams &, bool ended)
+        {
+            if (ended)
+                report_wave_stopped();
+        };
+    }
+    else
+        hooks.wave_stopped_hook = report_wave_stopped;
+    gc.setBlobDeleteTestHooks(std::move(hooks));
     untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     driveUntilAllGraduated(*backend, gc, store, kFaultedBlob);
@@ -5453,19 +5480,20 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
         changed.notify_all();
         if (arrival_timed_out || !changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived_keys.size() >= 2; }))
         {
-            /// A late second request must not inject the expected LOGICAL_ERROR after the first one timed out.
+            /// A late second request must not inject the expected error after the first one timed out.
             arrival_timed_out = true;
-            throw DB::Exception(DB::ErrorCodes::ABORTED, "timed out waiting for the second one-key request");
+            ADD_FAILURE() << "timed out waiting for the second request";
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "timed out waiting for the second request");
         }
         const String & other = arrived_keys[0] == key ? arrived_keys[1] : arrived_keys[0];
-        if ((key > other) == logical_error_on_greater_key)
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "injected internal failure of a one-key request");
+        if ((key > other) == fails_on_greater_key)
+            throw DB::Exception(request_error, "injected failure that stops the wave");
         if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return wave_stopped; }))
-            ADD_FAILURE() << "the internal failure did not stop the wave";
-        throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected failure of a one-key request");
+            ADD_FAILURE() << "the first failure did not stop the wave";
+        throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected failure after the stop");
     };
 
-    int code = 0;
+    StoppedWaveReport report;
     try
     {
         gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative);
@@ -5473,10 +5501,13 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     }
     catch (const DB::Exception & e)
     {
-        code = e.code();
+        report.code = e.code();
+        report.message = e.message();
     }
     backend->reply = {};
-    return {code, backend->takeRequests().size()};
+    report.requests = backend->takeRequests().size();
+    gc.setBlobDeleteTestHooks({});
+    return report;
 }
 
 }
@@ -5489,12 +5520,35 @@ TEST(CASGCRedeleteConcurrency, RefusedRetryAfterTheStopDoesNotHideTheLogicalErro
     for (const bool logical_error_on_greater_key : {true, false})
     {
         SCOPED_TRACE(logical_error_on_greater_key);
-        const auto [code, requests] = runWaveStoppedByLogicalError(logical_error_on_greater_key);
-        EXPECT_EQ(code, DB::ErrorCodes::LOGICAL_ERROR);
-        EXPECT_EQ(requests, 2u) << "no request is sent after the stop";
+        const auto report = runWaveStoppedByOneRequest(DB::ErrorCodes::LOGICAL_ERROR, logical_error_on_greater_key);
+        EXPECT_EQ(report.code, DB::ErrorCodes::LOGICAL_ERROR);
+        EXPECT_EQ(report.requests, 2u) << "no request is sent after the stop";
     }
 }
 #endif
+
+TEST(CASGCRedeleteConcurrency, RefusedRetryAfterTheStopDoesNotHideAWorkerOutOfMemory)
+{
+    for (const bool fails_on_greater_key : {true, false})
+    {
+        SCOPED_TRACE(fails_on_greater_key);
+        const auto report = runWaveStoppedByOneRequest(
+            DB::ErrorCodes::CORRUPTED_DATA, fails_on_greater_key, /*worker_runs_out_of_memory=*/true);
+        EXPECT_EQ(report.code, DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << report.message;
+    }
+}
+
+TEST(CASGCRedeleteConcurrency, RequestFailedAfterTheStopDoesNotHideTheOneThatStoppedTheWave)
+{
+    for (const bool fails_on_greater_key : {true, false})
+    {
+        SCOPED_TRACE(fails_on_greater_key);
+        const auto report = runWaveStoppedByOneRequest(
+            DB::ErrorCodes::ABORTED, fails_on_greater_key, /*worker_runs_out_of_memory=*/false, /*keys_per_request=*/2);
+        EXPECT_NE(report.message.find("injected failure that stops the wave"), String::npos) << report.message;
+        EXPECT_EQ(report.requests, 2u) << "no request is sent after the stop";
+    }
+}
 
 TEST(CASGCRedeleteConcurrencyDeathTest, LogicalErrorOfAOneKeyRequestAborts)
 {
@@ -5507,9 +5561,9 @@ TEST(CASGCRedeleteConcurrencyDeathTest, LogicalErrorOfAOneKeyRequestAborts)
             logger.setChannel(channel);
             logger.setLevel(Poco::Message::PRIO_FATAL);
             DB::abort_on_logical_error.store(true, std::memory_order_relaxed);
-            (void)runWaveStoppedByLogicalError(true);
+            (void)runWaveStoppedByOneRequest(DB::ErrorCodes::LOGICAL_ERROR, true);
         },
-        "injected internal failure of a one-key request");
+        "injected failure that stops the wave");
 }
 
 #if USE_AWS_S3

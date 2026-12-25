@@ -1,8 +1,11 @@
 #pragma once
 
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcDeleteCoordinator.h>
 #include <Common/Logger.h>
+#include <Common/Stopwatch.h>
 #include <Common/ThreadPool_fwd.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -13,8 +16,6 @@
 namespace DB::Cas
 {
 
-class AdaptiveDeleteChunkSize;
-class CasOperation;
 class WriteOnceKey;
 
 inline constexpr size_t kMaxIntentDeleteWorkers = 4;
@@ -57,6 +58,26 @@ struct IntentDeleteDependencies
     uint64_t attempt_timeout_ms;
     const LoggerPtr & logger;
     std::optional<size_t> & refuse_enqueue_at_for_test;
+};
+
+class IntentDeleteWave final : public DeleteWave
+{
+public:
+    IntentDeleteWave(const std::vector<WriteOnceKey> & keys_, const IntentDeleteDependencies & dependencies_);
+
+    DeleteRequestResult sendRequest(
+        CasOperation & op, const std::vector<size_t> & key_positions, const std::function<size_t()> & shorten_request) override;
+    IntentDeleteResult takeResult(DeleteCoordinator && coordinator);
+
+private:
+    std::optional<size_t> tryGetMaxKeysPerRequest() const;
+    void logFailuresAfterFirst(const std::vector<DeleteFailure> & failures) const;
+
+    const std::vector<WriteOnceKey> & keys;
+    const IntentDeleteDependencies & dependencies;
+    const Stopwatch elapsed;
+    std::vector<uint8_t> confirmed_by_position;
+    std::atomic<uint64_t> attempts{0};
 };
 
 /// Join all workers before returning. Throws only before the first request is sent.
