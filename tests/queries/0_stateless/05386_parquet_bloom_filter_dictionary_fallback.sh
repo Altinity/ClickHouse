@@ -3,7 +3,10 @@
 
 # A dictionary-encoded chunk keeps its bloom filter as a fallback. Coalescing the header must
 # not swallow that body. Min/max cannot skip: every row group contains 0 and 1000000.
-# `file` reads go through mmap here, so the check is the random-read count, not bytes.
+# The check is the number of read tasks that the prefetcher created: a task is one planned request to
+# the file. Do not count the executed reads (`ParquetPrefetcherRead*`): the fallback bodies are
+# prefetched but not needed when the dictionary filter answers, so their reads are skipped if the row
+# group is finished before an IO thread gets to them.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -24,12 +27,12 @@ ${CLICKHOUSE_LOCAL} -q "
         output_format_parquet_write_bloom_filter = 1
 "
 
-# Prints "<random reads> <bytes read>". Value 42 is in the first row group only.
-read_stats()
+# Prints the number of read tasks. Value 42 is in the first row group only.
+task_count()
 {
     local coalesce_max=$1
     local dict_limit=$2
-    ${CLICKHOUSE_LOCAL} --print-profile-events --profile-events-delay-ms=-1 -q "
+    ${CLICKHOUSE_LOCAL} --send_logs_level=test -q "
         SELECT count()
         FROM file('${FILE_PATH}', Parquet)
         WHERE k = 42
@@ -44,34 +47,32 @@ read_stats()
             input_format_parquet_dictionary_filter_push_down = ${dict_limit},
             input_format_parquet_bloom_filter_coalesce_max_bytes = ${coalesce_max}
     " 2>&1 | awk '
-        $0 ~ /ParquetPrefetcherReadRandomRead:/ { reads += $(NF-1) }
-        $0 ~ /ReadBufferFromFileDescriptorReadBytes:/ { bytes += $(NF-1) }
-        $1 == "1" { rows = 1 }
+        /Read task: offset=/ { tasks += 1 }
+        $0 == "1" { rows = 1 }
         END {
             if (rows != 1) exit 2
-            print reads, bytes + 0
+            print tasks + 0
         }
     '
 }
 
 # Dictionary filter on. Coalescing must not pull the fallback bloom bodies into the header read.
-DICT_SEPARATE=$(read_stats 0 1048576) || { echo "dictionary separate read failed"; exit 1; }
-DICT_CLUSTER=$(read_stats 67108864 1048576) || { echo "dictionary cluster read failed"; exit 1; }
+DICT_SEPARATE=$(task_count 0 1048576) || { echo "dictionary separate read failed"; exit 1; }
+DICT_CLUSTER=$(task_count 67108864 1048576) || { echo "dictionary cluster read failed"; exit 1; }
 # Dictionary filter off. The same bodies are the bloom read and must still coalesce.
-BLOOM_SEPARATE=$(read_stats 0 0) || { echo "bloom separate read failed"; exit 1; }
-BLOOM_CLUSTER=$(read_stats 67108864 0) || { echo "bloom cluster read failed"; exit 1; }
+BLOOM_SEPARATE=$(task_count 0 0) || { echo "bloom separate read failed"; exit 1; }
+BLOOM_CLUSTER=$(task_count 67108864 0) || { echo "bloom cluster read failed"; exit 1; }
 
-DICT_SEPARATE_READS=${DICT_SEPARATE%% *}
-DICT_CLUSTER_READS=${DICT_CLUSTER%% *}
-BLOOM_SEPARATE_READS=${BLOOM_SEPARATE%% *}
-BLOOM_CLUSTER_READS=${BLOOM_CLUSTER%% *}
-
+if [ "$DICT_SEPARATE" -eq 0 ]; then
+    echo "no prefetcher read tasks were counted"
+    exit 1
+fi
 # The fallback bodies sit between the headers. Absorbing them turns those headers into one read.
-if [ "$DICT_CLUSTER_READS" -lt "$DICT_SEPARATE_READS" ]; then
+if [ "$DICT_CLUSTER" -lt "$DICT_SEPARATE" ]; then
     echo "dictionary fallback bloom bodies were read with the header: dict_cluster=$DICT_CLUSTER dict_separate=$DICT_SEPARATE bloom_cluster=$BLOOM_CLUSTER bloom_separate=$BLOOM_SEPARATE"
     exit 1
 fi
-if [ "$BLOOM_CLUSTER_READS" -ge "$BLOOM_SEPARATE_READS" ]; then
+if [ "$BLOOM_CLUSTER" -ge "$BLOOM_SEPARATE" ]; then
     echo "bloom coalesce did not reduce reads: bloom_cluster=$BLOOM_CLUSTER bloom_separate=$BLOOM_SEPARATE dict_cluster=$DICT_CLUSTER dict_separate=$DICT_SEPARATE"
     exit 1
 fi
