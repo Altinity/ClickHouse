@@ -667,8 +667,13 @@ struct Reader
     /// constant subgroups need page-header bytes, and the split records on each page whether a later
     /// header check or a later decode needs it. Page bodies stay on this handle.
     void splitDataPagesPrefetch(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, const std::vector<uint8_t> * header_check_columns);
-    /// Split enough upcoming pages for this row range and one read task, leaving the rest of the
-    /// chunk unsplit. Used when constant subgroups may skip page bodies.
+    /// Byte window kept live by a constant-subgroup scan. A remote read task is four times
+    /// `remote_read_min_bytes_for_seek`, 16 MiB by default. Keeping that whole task live together
+    /// with the Column Index and Offset Index exceeds a memory cap the decode path still passes.
+    /// Local read tasks are already smaller than this cap, so local scans keep their current window.
+    size_t constantSubgroupReadWindowBytes() const;
+    /// Split enough upcoming pages for this row range and one constant-subgroup read window,
+    /// leaving the rest of the chunk unsplit. Used when constant subgroups may skip page bodies.
     void ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, size_t end_row_idx);
     /// Drop pages that ended before `rows_before` and whose handles are already released.
     void releaseConsumedDataPages(ColumnChunk & column, size_t rows_before, MemoryUsageDiff & diff);

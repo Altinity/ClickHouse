@@ -2596,6 +2596,12 @@ void Reader::splitDataPagesPrefetch(
         column.data_pages[i].prefetch = std::move(handles[i + size_t(has_undeclared_dictionary_page)]);
 }
 
+size_t Reader::constantSubgroupReadWindowBytes() const
+{
+    constexpr size_t max_window = 4 << 20;
+    return std::min(std::max(options.bytes_per_read_task, size_t{1}), max_window);
+}
+
 void Reader::ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, size_t end_row_idx)
 {
     const auto & locations = column.offset_index.page_locations;
@@ -2605,12 +2611,14 @@ void Reader::ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & 
     const auto & row_ranges = row_group.intersected_row_ranges_after_column_index;
     chassert(!row_ranges.empty());
 
-    /// Keep one read task of later pages in the same split so neighbouring small pages still
-    /// coalesce. Splitting one page at a time would turn the scan into one read per page.
-    const size_t coalesce_bytes = std::max(options.bytes_per_read_task, size_t{1});
+    /// Keep one constant-subgroup read window of later pages in the same split so neighbouring
+    /// small pages still coalesce. Splitting one page at a time would turn the scan into one read
+    /// per page. The window stays within `constantSubgroupReadWindowBytes`, so a remote read task
+    /// does not pin 16 MiB of page buffers beside the Column Index and Offset Index.
+    const size_t coalesce_bytes = constantSubgroupReadWindowBytes();
     /// Pages already split past `end_row_idx` count toward the coalescing window. Header check,
     /// prefetch, and decode each ask for the same subgroup. Without this count, every call splits
-    /// another read task of later pages and the live page set grows across the scan.
+    /// another read window of later pages and the live page set grows across the scan.
     size_t ahead_bytes = 0;
     const auto ahead_begin = std::lower_bound(
         locations.begin(), locations.begin() + static_cast<std::ptrdiff_t>(column.next_data_page_to_split), end_row_idx,
@@ -2622,9 +2630,9 @@ void Reader::ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & 
         return;
 
     /// A later split starts only after the already-split look-ahead has dropped below one read
-    /// task. Topping that remainder up to the task size would add one page per split, and each
+    /// window. Topping that remainder up to the window size would add one page per split, and each
     /// split is its own range set, so the scan would become one read per page. Add a full read
-    /// task of pages that are not split yet.
+    /// window of pages that are not split yet.
     size_t new_ahead_bytes = 0;
     size_t covered_end_row = end_row_idx;
     for (size_t page_idx = column.next_data_page_to_split; page_idx < locations.size(); ++page_idx)
@@ -3164,10 +3172,10 @@ void Reader::checkConstantOnlyPagesForSubgroup(
         return;
 
     constexpr size_t header_prefix_cap = 16 << 10;
-    /// Keep the header window to one read task. A larger floor pins coalesced page buffers until
-    /// decode reaches the neighbouring pages, and that read-ahead is what exceeds a memory cap the
-    /// decode path still passes.
-    const size_t header_read_batch_bytes = std::max(options.bytes_per_read_task, size_t{1});
+    /// Keep the header window to one constant-subgroup read window. A larger window pins coalesced
+    /// page buffers beside the Column Index and Offset Index, and that combination exceeds a memory
+    /// cap the decode path still passes.
+    const size_t header_read_batch_bytes = constantSubgroupReadWindowBytes();
     struct PendingHeaderRead
     {
         size_t data_page_idx = 0;
