@@ -31,11 +31,14 @@ ${CLICKHOUSE_LOCAL} -q "
         output_format_parquet_bloom_filter_bits_per_value = 10.5
 "
 
-# Prints the number of Parquet prefetcher reads. Each read is one request to the file.
-read_count()
+# Prints the number of read tasks that the Parquet prefetcher created. A task is one planned request
+# to the file. Do not count the executed reads (`ParquetPrefetcherRead*`): the `d` body is prefetched
+# but not needed when the dictionary filter answers, so its read is skipped if the row group is
+# finished before an IO thread gets to it.
+task_count()
 {
     local seek=$1
-    ${CLICKHOUSE_LOCAL} --print-profile-events --profile-events-delay-ms=-1 -q "
+    ${CLICKHOUSE_LOCAL} --send_logs_level=test -q "
         SELECT count()
         FROM file('${FILE_PATH}', Parquet)
         WHERE d = 42 AND p = 3
@@ -51,20 +54,20 @@ read_count()
             input_format_parquet_dictionary_filter_push_down = 1048576,
             input_format_parquet_bloom_filter_coalesce_max_bytes = 67108864
     " 2>&1 | awk '
-        $0 ~ /ParquetPrefetcherRead[A-Za-z]*:/ { reads += $(NF-1) }
+        /Read task: offset=/ { tasks += 1 }
         $0 == "0" { rows = 1 }
         END {
             if (rows != 1) exit 2
-            print reads + 0
+            print tasks + 0
         }
     '
 }
 
-SHORT_SEEK=$(read_count 1) || { echo "short seek read failed"; exit 1; }
-LONG_SEEK=$(read_count 65536) || { echo "long seek read failed"; exit 1; }
+SHORT_SEEK=$(task_count 1) || { echo "short seek read failed"; exit 1; }
+LONG_SEEK=$(task_count 65536) || { echo "long seek read failed"; exit 1; }
 
 if [ "$SHORT_SEEK" -eq 0 ]; then
-    echo "no prefetcher reads were counted"
+    echo "no prefetcher read tasks were counted"
     exit 1
 fi
 # A longer seek may only merge the reads of one column's own header and body. Merging `p`
