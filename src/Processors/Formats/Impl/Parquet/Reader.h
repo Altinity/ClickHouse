@@ -280,6 +280,13 @@ struct Reader
         const parq::PageLocation * meta;
         size_t end_row_idx = 0;
         PrefetchHandle prefetch {};
+        /// Set when the page split classifies constant subgroups. `needs_header` means some
+        /// constant subgroup overlaps the page. `needs_body` means some subgroup that decodes
+        /// the column overlaps it. The later header check reuses these flags.
+        bool needs_header = false;
+        bool needs_body = true;
+        /// Set after the Offset Index span of this page has been checked against the page header.
+        bool header_checked = false;
     };
 
     struct PageState
@@ -349,6 +356,22 @@ struct Reader
         /// Whether ParquetConstantColumnChunks was already incremented for this chunk.
         bool constant_event_reported = false;
 
+        /// Per-page constant info from the Column Index (see applyColumnIndex and
+        /// detectConstantSubchunk). Populated only when the column index is loaded, indexed by data
+        /// page. `value` is in the decoded domain, which is also the output domain because columns
+        /// that need a cast are not eligible. Empty when unavailable.
+        /// `is_const` is set only when the page has no nulls and min_value == max_value. Bounds are
+        /// always valid and truncation only widens them, so that equality proves one exact value
+        /// even though the Column Index has no per-page exactness flag. Never set for floating-point
+        /// types: NaN is excluded from statistics and +0.0 == -0.0.
+        struct PageConstInfo
+        {
+            bool is_const = false;
+            bool all_null = false;
+            Field value;
+        };
+        std::vector<PageConstInfo> page_const_info;
+
         /// Prefetches.
         /// TODO [parquet]: Check that all handles and tokens are reset after correct stages.
         PrefetchHandle bloom_filter_header_prefetch;
@@ -375,6 +398,15 @@ struct Reader
         /// index), Prefetcher may read it incidentally; then the `pages` prefetch ranges won't
         /// do any additional reading and will just point into the already-read bigger range.
         std::vector<DataPage> data_pages;
+        /// Constant subgroups split pages a window at a time and release finished pages. The decode
+        /// path still splits the whole chunk once. `data_pages_prefetch` holds the unread tail.
+        bool split_data_pages_incrementally = false;
+        /// Set when a split page is needed by a subgroup that decodes the column. Those scans stay
+        /// within a memory cap without publishing every page-buffer free, and publishing them raises
+        /// the recorded peak above a cap the decode path still passes.
+        bool data_pages_include_decoded = false;
+        size_t next_data_page_to_split = 0;
+        size_t data_pages_range_end = 0;
 
         parq::BloomFilterHeader bloom_filter_header;
         parq::OffsetIndex offset_index;
@@ -623,13 +655,27 @@ struct Reader
     bool applyBloomAndDictionaryFilters(RowGroup & row_group, PruningMemoryReservation reservation);
 
     void applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group);
-    void intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group);
+    void intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group, MemoryUsageDiff & diff);
 
     void decodeOffsetIndex(ColumnChunk & column, const RowGroup & row_group);
     /// Call after prewhere is done on row subgroup. Un-requests prefetch for fully filtered out pages,
     /// adds pages that need prefetch to `out`. Must be called in order.
     /// May assign dictionary_page_prefetch.
-    void determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out);
+    void determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out, MemoryUsageDiff & diff);
+    /// Split `data_pages_prefetch` into the pages that intersect the row group's surviving ranges.
+    /// Used when every kept page is decoded. Constant-subgroup scans split through
+    /// `ensureDataPagesSplitThrough` instead, which also records whether a page needs a header check.
+    void splitDataPagesPrefetch(ColumnChunk & column, const RowGroup & row_group);
+    /// Byte window kept live by a constant-subgroup scan. A remote read task is four times
+    /// `remote_read_min_bytes_for_seek`, 16 MiB by default. Keeping that whole task live together
+    /// with the Column Index and Offset Index exceeds a memory cap the decode path still passes.
+    /// Local read tasks are already smaller than this cap, so local scans keep their current window.
+    size_t constantSubgroupReadWindowBytes() const;
+    /// Split enough upcoming pages for this row range and one constant-subgroup read window,
+    /// leaving the rest of the chunk unsplit. Used when constant subgroups may skip page bodies.
+    void ensureDataPagesSplitThrough(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, size_t end_row_idx);
+    /// Drop pages that ended before `rows_before` and whose handles are already released.
+    void releaseConsumedDataPages(ColumnChunk & column, size_t rows_before, MemoryUsageDiff & diff);
 
     /// Guess how much memory ColumnSubchunk::{column, arrays_offsets} will use, per row.
     double estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const;
@@ -641,6 +687,65 @@ struct Reader
     /// column.constant_value.
     void detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group) const;
     bool constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const;
+
+    /// Using the per-page Column Index info, decide whether `column` is constant over the row range
+    /// [start_row, end_row). Returns true and sets out_all_null / out_value when every overlapping
+    /// page is all-null, or every overlapping page holds the same single value. The overlapping pages
+    /// are found from `first_row_index`, so a later subgroup does not rescan the pages before it.
+    bool detectConstantSubchunk(
+        const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        size_t start_row, size_t end_row, size_t row_group_num_rows,
+        bool & out_all_null, Field & out_value) const;
+
+    /// After every subgroup of the row group is classified, split the data pages of columns that
+    /// have a constant subgroup. The header reads themselves wait until that subgroup is prefetched,
+    /// so a coalesced read does not pin every decoded page of the row group before decode starts.
+    void prefetchAndCheckConstantPageHeaders(RowGroup & row_group, MemoryUsageDiff & diff);
+
+    /// Read the headers of every constant-only page that overlaps this subgroup, one read window
+    /// at a time, then of the following constant-only pages that still fit in the last window.
+    /// The read uses the same page handle decode uses, so nearby headers share reads and a
+    /// coalesced neighbour keeps its bytes for the later decode. A page that a later subgroup
+    /// still decodes is not started here: its header is checked from the full page when that
+    /// page is prefetched.
+    void checkConstantOnlyPagesForSubgroup(
+        ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group,
+        MemoryUsageDiff & diff);
+
+    /// Check Offset Index spans of mixed pages that a constant subgroup skipped. The page bodies
+    /// are already prefetched for the later decode, so this does not issue a separate header read.
+    /// The overlapping pages are found from `first_row_index`, so a later subgroup does not rescan
+    /// the pages before it.
+    void checkConstantSubchunkPageHeaders(
+        ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        const RowSubgroup & row_subgroup, const RowGroup & row_group);
+
+    /// First `data_pages` index that can overlap a subgroup starting at `subgroup_start`.
+    /// `first_row_index` is strictly increasing, so the page before the first later start may
+    /// still cover the subgroup start.
+    size_t firstDataPageOverlappingSubgroup(const ColumnChunk & column, size_t subgroup_start) const;
+
+    /// Row count stored in a data page header, or empty when the page type does not give one.
+    /// Shared by `initializeDataPage` and the constant-subchunk header check.
+    std::optional<size_t> pageRowCountFromHeader(const parq::PageHeader & header, const PrimitiveColumnInfo & column_info) const;
+
+    /// Deserialize a page header and check its type, encodings, and compressed size sign.
+    /// Does not require the compressed body to be present, so a header prefix can call this.
+    parq::PageHeader parseAndCheckPageHeader(const char * data, size_t size, size_t & header_size) const;
+
+    /// Validate fields of an already deserialized page header.
+    void checkPageHeaderFields(const parq::PageHeader & header) const;
+
+    /// Require a parsed page header's row count to equal the Offset Index span.
+    void checkConstantPageRowCount(
+        const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        size_t page_idx, size_t row_group_num_rows, const parq::PageHeader & header) const;
+
+    /// Parse one page header and require its row count to equal the Offset Index span.
+    void checkConstantPageHeader(
+        const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        size_t page_idx, size_t row_group_num_rows, std::span<const char> header_bytes) const;
 
     /// Returns mutable column because some of the recursive calls require it,
     /// e.g. ColumnArray::create does assumeMutable() on the nested columns.

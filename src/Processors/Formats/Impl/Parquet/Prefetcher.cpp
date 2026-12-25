@@ -67,10 +67,88 @@ Prefetcher::~Prefetcher()
     shutdownTasks();
 
     /// Assert that all PrefetchHandle-s were destroyed.
-    chassert(std::all_of(requests.begin(), requests.end(), [](const RequestState & req)
+    chassert(std::all_of(requests.begin(), requests.end(), [](const std::unique_ptr<RequestState> & req)
     {
-        return req.state.load(std::memory_order_relaxed) == RequestState::State::Cancelled;
+        return !req || req->state.load(std::memory_order_relaxed) == RequestState::State::Cancelled;
     }));
+}
+
+Prefetcher::RequestState & Prefetcher::allocateRequest()
+{
+    requests.push_back(std::make_unique<RequestState>());
+    RequestState & req = *requests.back();
+    req.request_slot = requests.size() - 1;
+    req.owner = this;
+    return req;
+}
+
+void Prefetcher::noteCancelledRequest(size_t slot)
+{
+    std::lock_guard lock(cancelled_mutex);
+    cancelled_request_slots.push_back(slot);
+}
+
+void Prefetcher::releaseFinishedRequests()
+{
+    std::lock_guard lock(mutex);
+    std::vector<size_t> cancelled;
+    {
+        std::lock_guard cancelled_lock(cancelled_mutex);
+        cancelled.swap(cancelled_request_slots);
+    }
+
+    std::vector<size_t> still_running;
+    for (size_t slot_idx : cancelled)
+    {
+        if (slot_idx >= requests.size() || !requests[slot_idx])
+            continue;
+        RequestState & req = *requests[slot_idx];
+        if (req.state.load(std::memory_order_relaxed) != RequestState::State::Cancelled)
+            continue;
+        if (req.task)
+        {
+            const auto task_state = req.task->state.load(std::memory_order_acquire);
+            if (task_state == Task::State::Scheduled || task_state == Task::State::Running)
+            {
+                still_running.push_back(slot_idx);
+                continue;
+            }
+        }
+        const size_t range_set_idx = req.range_set_idx;
+        if (range_set_idx < range_sets.size() && req.range_idx < range_sets[range_set_idx].ranges.size())
+        {
+            RangeState & range = range_sets[range_set_idx].ranges[req.range_idx];
+            if (range.request == requests[slot_idx].get())
+                range.request = nullptr;
+        }
+        requests[slot_idx].reset();
+
+        /// Each incremental split adds a range set. Once every request in a set has been released,
+        /// the ranges are unused. Clear them so a long scan does not keep one set per page.
+        if (range_set_idx < range_sets.size() && !range_sets[range_set_idx].ranges.empty())
+        {
+            bool live = false;
+            for (const RangeState & range : range_sets[range_set_idx].ranges)
+            {
+                if (range.request)
+                {
+                    live = true;
+                    break;
+                }
+            }
+            if (!live)
+            {
+                range_sets[range_set_idx].ranges.clear();
+                range_sets[range_set_idx].ranges.shrink_to_fit();
+            }
+        }
+    }
+
+    if (!still_running.empty())
+    {
+        std::lock_guard cancelled_lock(cancelled_mutex);
+        cancelled_request_slots.insert(cancelled_request_slots.end(), still_running.begin(), still_running.end());
+    }
 }
 
 void Prefetcher::determineReadModeAndFileSize(ReadBuffer * reader_, const ReadOptions & options)
@@ -193,7 +271,7 @@ PrefetchHandle Prefetcher::registerRange(size_t offset, size_t length, bool like
     chassert(!ranges_finalized.load(std::memory_order_relaxed));
     if (offset > file_size || length > file_size - offset)
         throw Exception(ErrorCodes::INCORRECT_DATA, "Range out of bounds: offset {}, length {}, file size {}", offset, length, file_size);
-    RequestState & req = requests.emplace_back();
+    RequestState & req = allocateRequest();
     req.length = length;
     req.coalesce_group = coalesce_group_for_all_ranges ? coalesce_group_for_all_ranges : coalesce_group;
     req.allow_incidental_read.store(likely_to_be_used || length < min_bytes_for_seek, std::memory_order_relaxed);
@@ -217,6 +295,8 @@ void Prefetcher::finalizeRanges()
     for (size_t i = 0; i < ranges.size(); ++i)
     {
         RequestState * req = ranges[i].request;
+        if (!req)
+            continue;
         const auto s = req->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
             req->range_idx = i;
@@ -300,7 +380,7 @@ std::vector<PrefetchHandle> Prefetcher::splitRange(
         /// Allocate RequestState-s.
         out_handles.reserve(subranges.size());
         for (size_t i = 0; i < subranges.size(); ++i)
-            out_handles.push_back(PrefetchHandle(&requests.emplace_back()));
+            out_handles.push_back(PrefetchHandle(&allocateRequest()));
 
         if (parent_req->state.load(std::memory_order_relaxed) == RequestState::State::HasRange)
         {
@@ -512,12 +592,16 @@ size_t Prefetcher::alignmentPieceStart(
             /// as well when it does not allow incidental reads or is too far. The walk checks them in the same order: if it
             /// skipped a cancelled range first, it would go past a range that the scan stops at, and count bytes that the
             /// task does not read.
-            if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
+            /// A released range is a finished page. Stop here so a later read does not walk back
+            /// across it and download those bytes again.
+            const bool earlier_allows_incidental = earlier.request
+                && earlier.request->allow_incidental_read.load(std::memory_order_relaxed);
+            if (!earlier_allows_incidental
                 || earlier_end + min_bytes_for_seek <= piece_start
                 || earlier_start + bytes_per_read_task <= start)
                 return piece_start;
 
-            s = earlier.request->state.load(std::memory_order_relaxed);
+            s = earlier.request ? earlier.request->state.load(std::memory_order_relaxed) : RequestState::State::Cancelled;
         } while (s == RequestState::State::Cancelled);
         if (s != RequestState::State::HasRange)
             return piece_start;
@@ -699,6 +783,8 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             return 0;
         const RangeState & body = ranges[header_idx - 1];
         const RangeState & header = ranges[header_idx];
+        if (!body.request || !header.request)
+            return 0;
         const bool other_group = initial_req->coalesce_group != body.request->coalesce_group
             && (initial_req->coalesce_group != 0 || body.request->coalesce_group != 0);
         if (other_group && body.start == header.start && body.end > header.end)
@@ -713,7 +799,10 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     for (size_t idx = range_idx; idx > 0; --idx)
     {
         const RangeState & r = ranges[idx - 1];
-        const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
+        const uint8_t range_group = r.request ? r.request->coalesce_group : 0;
+        /// A released range stops the scan. Walking past it would pull an already finished page into this read.
+        const bool range_allows_incidental = r.request && r.request->allow_incidental_read.load(std::memory_order_relaxed);
+        const bool same_group = initial_req->coalesce_group != 0 && range_group == initial_req->coalesce_group;
         /// A bloom-filter group stays inside itself. Column data must not merge with a filter, whichever range starts the read.
         /// `across_gaps` is the small-file path: one read covers the whole object.
         /// The same-group span is the configured cap, even when that cap is below `bytes_per_read_task`.
@@ -723,8 +812,8 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         const size_t prospective_start = std::min(start_offset, r.start);
         const size_t prospective_end = std::max(end_offset, r.end);
         const bool end_past_cap = same_group && prospective_end - prospective_start > span_limit;
-        const bool group_boundary = initial_req->coalesce_group != r.request->coalesce_group
-            && (initial_req->coalesce_group != 0 || r.request->coalesce_group != 0);
+        const bool group_boundary = initial_req->coalesce_group != range_group
+            && (initial_req->coalesce_group != 0 || range_group != 0);
         /// A zero-byte gap is contiguous. `min_bytes_for_seek` of 0 must not split filters written back-to-back.
         const bool positive_gap = same_group ? r.end < start_offset : true;
         if (group_boundary ||
@@ -733,10 +822,10 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             /// `end_past_cap` is the same-group cap. This addition wraps when the cap is `UInt64` max.
             (!same_group && r.start + span_limit <= initial_offset) || // task not too big
             end_past_cap ||
-            (!same_group && !r.request->allow_incidental_read.load(std::memory_order_relaxed))) // range wants to be coalesced
+            (!same_group && !range_allows_incidental)) // range wants to be coalesced
             break;
 
-        const auto s = r.request->state.load(std::memory_order_relaxed);
+        const auto s = r.request ? r.request->state.load(std::memory_order_relaxed) : RequestState::State::Cancelled;
         if (s == RequestState::State::HasRange)
         {
             /// The alignment is checked only for a range that would actually be included: a cancelled
@@ -773,14 +862,17 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     for (size_t idx = range_idx + 1; idx < ranges.size(); ++idx)
     {
         const RangeState & r = ranges[idx];
-        const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
+        const uint8_t range_group = r.request ? r.request->coalesce_group : 0;
+        /// Same released-range barrier as the scan to the left.
+        const bool range_allows_incidental = r.request && r.request->allow_incidental_read.load(std::memory_order_relaxed);
+        const bool same_group = initial_req->coalesce_group != 0 && range_group == initial_req->coalesce_group;
         const size_t gap_limit = (same_group && coalesce_group_across_gaps) ? coalesce_group_span_limit : min_bytes_for_seek;
         const size_t span_limit = same_group ? coalesce_group_span_limit : bytes_per_read_task;
         const size_t prospective_start = std::min(start_offset, r.start);
         const size_t prospective_end = std::max(end_offset, r.end);
         const bool end_past_cap = same_group && prospective_end - prospective_start > span_limit;
-        const bool group_boundary = initial_req->coalesce_group != r.request->coalesce_group
-            && (initial_req->coalesce_group != 0 || r.request->coalesce_group != 0);
+        const bool group_boundary = initial_req->coalesce_group != range_group
+            && (initial_req->coalesce_group != 0 || range_group != 0);
         /// Same zero-gap rule as the left scan.
         const bool positive_gap = same_group ? end_offset < r.start : true;
         if (group_boundary ||
@@ -788,10 +880,10 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             (positive_gap && end_offset + gap_limit <= r.start) ||
             (!same_group && initial_offset + span_limit <= r.end) ||
             end_past_cap ||
-            (!same_group && !r.request->allow_incidental_read.load(std::memory_order_relaxed)))
+            (!same_group && !range_allows_incidental))
             break;
 
-        const auto s = r.request->state.load(std::memory_order_relaxed);
+        const auto s = r.request ? r.request->state.load(std::memory_order_relaxed) : RequestState::State::Cancelled;
         if (s == RequestState::State::HasRange)
         {
             if (shouldCutBetween(right_edge_idx, right_edge_start, right_edge_end, r.start, r.end))
@@ -834,6 +926,8 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     {
         const RangeState & range = ranges[idx];
         RequestState * req = range.request;
+        if (!req)
+            continue;
         req->task = &task;
         req->task_offset = range.start - task.offset;
 
@@ -1039,11 +1133,14 @@ PrefetchHandle::PrefetchHandle(PrefetchHandle && rhs) noexcept
 
 PrefetchHandle & PrefetchHandle::operator=(PrefetchHandle && rhs) noexcept
 {
-    // Shouldn't assign to nonempty handles because deallocation wouldn't be recorded in MemoryUsageDiff.
+    /// `data_pages` moves live handles when the vector grows and when finished pages are erased.
+    /// The memory charge has to move with the request. Leaving it on the moved-from handle drops
+    /// the charge without recording the deallocation, and the stage counter stays above zero.
+    chassert(!request);
     chassert(!memory);
 
-    reset(nullptr);
     request = std::exchange(rhs.request, nullptr);
+    memory = std::move(rhs.memory);
     return *this;
 }
 
@@ -1062,6 +1159,9 @@ void PrefetchHandle::reset(MemoryUsageDiff * diff)
 
     if (request->state.exchange(RequestState::State::Cancelled) == RequestState::State::HasTask)
         Prefetcher::decreaseTaskRefcount(request->task, 1, diff);
+
+    if (request->owner)
+        request->owner->noteCancelledRequest(request->request_slot);
 
     request = nullptr;
 }
