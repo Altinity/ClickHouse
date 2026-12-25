@@ -129,6 +129,7 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(
     const ASTPtr & query_,
     const std::optional<UUID> & user_id_,
     const std::vector<UUID> & current_roles_,
+    const std::shared_ptr<const SessionRolesAndProfiles> & session_roles_and_profiles_,
     const String & current_user_,
     const String & initial_user_,
     const String & authenticated_user_,
@@ -140,6 +141,7 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(
     , query_str_with_secrets(query->formatWithSecretsOneLine())
     , user_id(user_id_)
     , current_roles(current_roles_)
+    , session_roles_and_profiles(session_roles_and_profiles_ ? *session_roles_and_profiles_ : SessionRolesAndProfiles{})
     , current_user(current_user_)
     , initial_user(initial_user_)
     , authenticated_user(authenticated_user_)
@@ -160,6 +162,16 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(
         for (const auto & current_role : current_roles)
         {
             siphash.update(current_role);
+        }
+
+        if (!session_roles_and_profiles.empty())
+        {
+            for (const auto * ids : {&session_roles_and_profiles.roles, &session_roles_and_profiles.profiles})
+            {
+                siphash.update(ids->size());
+                for (const auto & id : *ids)
+                    siphash.update(id);
+            }
         }
     }
 
@@ -204,6 +216,7 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(const InsertQuery & other)
     query_str_with_secrets = other.query_str_with_secrets;
     user_id = other.user_id;
     current_roles = other.current_roles;
+    session_roles_and_profiles = other.session_roles_and_profiles;
     current_user = other.current_user;
     initial_user = other.initial_user;
     authenticated_user = other.authenticated_user;
@@ -225,6 +238,7 @@ AsynchronousInsertQueue::InsertQuery::operator=(const InsertQuery & other)
         query_str_with_secrets = other.query_str_with_secrets;
         user_id = other.user_id;
         current_roles = other.current_roles;
+        session_roles_and_profiles = other.session_roles_and_profiles;
         current_user = other.current_user;
         initial_user = other.initial_user;
         authenticated_user = other.authenticated_user;
@@ -628,6 +642,7 @@ AsynchronousInsertQueue::PushResult AsynchronousInsertQueue::pushDataChunk(ASTPt
         query,
         query_context->getUserID(),
         query_context->getCurrentRoles(),
+        query_context->getSessionRolesAndProfiles(),
         client_info.current_user,
         client_info.initial_user,
         client_info.authenticated_user,
@@ -1141,7 +1156,11 @@ try
     /// Access rights must be checked for the user who executed the initial INSERT query.
     if (key.user_id)
     {
-        insert_context->setUser(*key.user_id);
+        std::shared_ptr<const SessionRolesAndProfiles> session_roles_and_profiles;
+        if (!key.session_roles_and_profiles.empty())
+            session_roles_and_profiles = std::make_shared<const SessionRolesAndProfiles>(key.session_roles_and_profiles);
+
+        insert_context->setUser(*key.user_id, /* external_roles_= */ {}, session_roles_and_profiles);
         insert_context->setCurrentRoles(key.current_roles);
     }
 
