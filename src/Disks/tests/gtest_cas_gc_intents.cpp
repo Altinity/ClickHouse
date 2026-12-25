@@ -472,11 +472,16 @@ private:
     uint64_t total = 0;
 };
 
-uint64_t committedRound(Backend & backend, const Layout & layout)
+GcState committedState(Backend & backend, const Layout & layout)
 {
     OperationForTest op(backend);
     const auto state = (*op).read(layout.gcStateKey(), Retry::standard());
-    return state ? decodeGcState(state->bytes).round : 0;
+    return state ? decodeGcState(state->bytes) : GcState{};
+}
+
+uint64_t committedRound(Backend & backend, const Layout & layout)
+{
+    return committedState(backend, layout).round;
 }
 
 DB::UInt128 storedLeaseOwner(Backend & backend, const Layout & layout)
@@ -2055,26 +2060,38 @@ TEST(CASGcIntents, ThrowingRoundDrainsItsDeleteJobsBeforeReturning)
 namespace
 {
 
-/// Holds the first batch delete that names `parked_key` before it reaches the store, until released.
+/// Holds the first delete of the old intent, either in flight or in backoff after an unapplied timeout.
 class IntentDeleteParkingBackend : public HeadHookBackend
 {
 public:
-    void park(const String & key)
+    void park(const String & key, bool during_backoff)
     {
         std::lock_guard lock(park_mutex);
         parked_key = key;
+        if (during_backoff)
+            retry_key = key;
     }
 
     ManualBarrier parked;
+    std::atomic<bool> park_next_backoff{false};
+    std::atomic<bool> old_intent_retried{false};
 
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
     {
         bool hold = false;
         {
             std::lock_guard lock(park_mutex);
+            /// The successor deletes the same key on its own first attempt while A is asleep.
+            if (retry_key && access.attemptNo() == 2 && keys.size() == 1 && keys.front().str() == *retry_key)
+                old_intent_retried = true;
             if (parked_key && std::any_of(keys.begin(), keys.end(), [&](const WriteOnceKey & k) { return k.str() == *parked_key; }))
             {
                 parked_key.reset();
+                if (retry_key)
+                {
+                    park_next_backoff = true;
+                    throw Poco::TimeoutException("the old leader's intent delete did not land");
+                }
                 hold = true;
             }
         }
@@ -2086,6 +2103,7 @@ public:
 private:
     std::mutex park_mutex;
     std::optional<String> parked_key;
+    std::optional<String> retry_key;
 };
 
 const UInt128 kGateLeaderA = hexToU128("000000000000000000000000000000a1");
@@ -2185,7 +2203,7 @@ enum class OldDeleteLands
 /// Leader A removes the intent of `standing(t)` and its delete is held. A successor takes the lease, removes the
 /// same intent, a writer publishes the next incarnation `u` and the successor condemns it. A's delete then lands:
 /// it must not remove `I(B,u)`, so a writer arriving at the successor's body delete publishes instead of adopting.
-void lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands when)
+void lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands when, bool during_backoff = false)
 {
     auto backend = std::make_shared<IntentDeleteParkingBackend>();
     auto store = openGatePool(backend);
@@ -2204,16 +2222,26 @@ void lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands when)
     const String old_intent = layout.blobIntentKey(x, *row()->token.canonical());
     ASSERT_TRUE(objectPresent(*backend, old_intent));
 
-    backend->park(old_intent);
+    backend->park(old_intent, during_backoff);
+    if (during_backoff)
+    {
+        store->openRequests().setNowFnForTest([] { return uint64_t{0}; });
+        store->openRequests().setSleepFnForTest([backend](uint64_t)
+        {
+            if (backend->park_next_backoff.exchange(false))
+                backend->parked.arriveAndWait();
+        });
+    }
+    std::exception_ptr old_leader_failure;
     std::thread leader_a([&]
     {
         try
         {
             runGateRound(store, gc_a);
         }
-        catch (...) // NOLINT(bugprone-empty-catch)
+        catch (...)
         {
-            /// Ok: A's commit loses to the successor; only the store's state is asserted.
+            old_leader_failure = std::current_exception();
         }
     });
     SCOPE_EXIT({
@@ -2224,8 +2252,14 @@ void lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands when)
     backend->parked.waitUntilArrived();
     const auto releaseLeaderA = [&]
     {
+        const auto before = committedState(*backend, layout);
         backend->parked.release();
         leader_a.join();
+        const auto after = committedState(*backend, layout);
+        EXPECT_EQ(after.round, before.round);
+        EXPECT_EQ(after.snap_generation, before.snap_generation);
+        EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+        EXPECT_EQ(backend->old_intent_retried.load(), during_backoff);
     };
 
     /// A's lease stays unchanged while it is held, so the successor's first round observes it and the second
@@ -2264,6 +2298,9 @@ void lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands when)
         ASSERT_TRUE(released_before_the_commit) << "A's delete was not released between the create and the commit";
     else
         releaseLeaderA();
+    ASSERT_FALSE(leader_a.joinable()) << "the phase sink must have joined the old leader before inspecting its result";
+    ASSERT_TRUE(old_leader_failure);
+    expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { std::rethrow_exception(old_leader_failure); });
     ASSERT_FALSE(row()->standing);
     ASSERT_EQ(storedLeaseOwner(*backend, layout), kGateLeaderB) << "A's attempt committed after losing its lease";
     EXPECT_TRUE(objectPresent(*backend, new_intent)) << "A's late delete removed the successor's intent";
@@ -2289,6 +2326,15 @@ TEST(CASGcIntents, LateIntentDeleteBeforeTheSuccessorsPendingCommit)
 TEST(CASGcIntents, LateIntentDeleteAfterTheSuccessorsPendingCommit)
 {
     lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands::AfterTheSuccessorCommitsPending);
+}
+
+TEST(CASGcIntents, OldLeaderRetriesOnlyItsIntentAcrossTheSuccessorsPendingCommit)
+{
+    for (const auto when : {OldDeleteLands::BeforeTheSuccessorCommitsPending, OldDeleteLands::AfterTheSuccessorCommitsPending})
+    {
+        SCOPED_TRACE(when == OldDeleteLands::BeforeTheSuccessorCommitsPending ? "before commit" : "after commit");
+        ASSERT_NO_FATAL_FAILURE(lateIntentDeleteSparesTheSuccessorsIntent(when, /*during_backoff=*/true));
+    }
 }
 
 TEST(CASGcIntents, UndecodableIntentBytesCarryTheRow)
@@ -3630,6 +3676,458 @@ TEST(CASGcIntents, StandingAndIntentDeleteReachTheEventLog)
     EXPECT_EQ(intent_deletes.front().reason, CasReasonCode::None);
     EXPECT_EQ(intent_deletes.front().object_version, versionOf(pending.token));
     EXPECT_TRUE(intent_deletes.front().object_key.empty()) << "a parsed key is named by its blob and version";
+}
+
+namespace
+{
+
+/// The ordered input and attempt number must survive even if the store never applies the request.
+/// Only the serial intent sender uses this script. All other pool traffic goes through the usual backend.
+class ScriptedIntentDeleteBackend : public IntentBackend
+{
+public:
+    enum class Fault { TimeoutBeforeDelete, LoseReply, Unsupported, Deny, None };
+    using Attempt = std::pair<size_t, std::vector<String>>;
+    std::vector<Attempt> attempts;
+    std::vector<Fault> faults;
+    std::vector<String> present_at_timeout;
+
+    void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
+    {
+        if (keys.empty() || keys.front().str().find("/blob-intents/") == String::npos)
+            return IntentBackend::removeManyWriteOnce(keys, access);
+
+        const size_t index = attempts.size();
+        auto & attempt = attempts.emplace_back(access.attemptNo(), std::vector<String>{});
+        for (const auto & key : keys)
+            attempt.second.push_back(key.str());
+
+        const Fault fault = index < faults.size() ? faults[index] : Fault::None;
+        if (fault == Fault::TimeoutBeforeDelete || fault == Fault::LoseReply)
+        {
+            if (fault == Fault::LoseReply)
+                IntentBackend::removeManyWriteOnce(keys, access);
+            /// Observe before the retry can change the evidence for the first two keys.
+            for (const auto & key : keys)
+                if (InMemoryBackend::read(key.str(), access))
+                    present_at_timeout.push_back(key.str());
+            throw Poco::TimeoutException("intent delete was not acknowledged");
+        }
+        if (fault == Fault::Deny)
+            throw DB::Exception(DB::ErrorCodes::READONLY, "intent delete denied");
+        if (fault == Fault::Unsupported)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "batch delete unsupported");
+        IntentBackend::removeManyWriteOnce(keys, access);
+    }
+};
+
+/// Deny one range after the other has reached the store. The barrier proves that distinct requests
+/// were in flight together. Only the round thread arms the fault, between sends.
+class OutOfOrderIntentDeleteBackend : public ScriptedIntentDeleteBackend
+{
+public:
+    String denied_first_key;
+    String allowed_first_key;
+    std::vector<String> denied_suffix_keys;
+    std::atomic<size_t> lost_replies{0};
+    std::atomic<size_t> denials{0};
+    std::atomic<size_t> applied_ranges{0};
+
+    void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
+    {
+        if (denied_first_key.empty() || keys.empty())
+            return IntentBackend::removeManyWriteOnce(keys, access);
+        if (std::ranges::contains(denied_suffix_keys, keys.front().str()))
+        {
+            ++denials;
+            throw DB::Exception(DB::ErrorCodes::READONLY, "intent suffix denied");
+        }
+        if (keys.front().str() == denied_first_key)
+        {
+            if (!denied_suffix_keys.empty() && access.attemptNo() > 1)
+                return IntentBackend::removeManyWriteOnce(keys, access);
+            denied_request.arriveAndWait();
+            if (!denied_suffix_keys.empty())
+            {
+                IntentBackend::removeManyWriteOnce(keys, access);
+                ++lost_replies;
+                throw Poco::TimeoutException("parallel intent reply lost after apply");
+            }
+            ++denials;
+            throw DB::Exception(DB::ErrorCodes::READONLY, "parallel intent range denied");
+        }
+        if (keys.front().str() == allowed_first_key)
+        {
+            denied_request.waitUntilArrived();
+            SCOPE_EXIT({ denied_request.release(); });
+            IntentBackend::removeManyWriteOnce(keys, access);
+            ++applied_ranges;
+            return;
+        }
+        throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "unexpected intent range in overlap test");
+    }
+
+private:
+    ManualBarrier denied_request;
+};
+
+/// Observe the send at the phase boundary, including failed sends and successful sends whose round later fails.
+struct IntentDeleteRun
+{
+    using Fault = ScriptedIntentDeleteBackend::Fault;
+    using Attempts = std::vector<ScriptedIntentDeleteBackend::Attempt>;
+
+    explicit IntentDeleteRun(
+        std::shared_ptr<ScriptedIntentDeleteBackend> backend_ = std::make_shared<ScriptedIntentDeleteBackend>(),
+        uint64_t concurrency = 1, uint64_t max_keys_per_request = 8)
+        : backend(std::move(backend_)), pool(backend, {.io_concurrency = concurrency, .delete_chunk_keys = max_keys_per_request, .max_defer_rounds = 0})
+    {
+    }
+
+    std::shared_ptr<ScriptedIntentDeleteBackend> backend;
+    std::optional<GcPhaseRecord> delete_phase;
+    IntentPool<> pool;
+    std::shared_ptr<RecordedEvents> events = recordEvents(pool);
+    std::vector<uint64_t> blobs = inRunOrder({1, 2, 3, 4, 5, 6, 7, 8});
+    std::vector<String> keys;
+    std::vector<String> versions;
+    GcState before;
+    bool spare_after_first = false;
+
+    void prepare(bool spare_after_first_ = false, size_t ordinary_count = 1)
+    {
+        spare_after_first = spare_after_first_;
+        ASSERT_NO_FATAL_FAILURE(pool.makeStanding(blobs));
+        before = committedState(pool);
+        for (uint64_t blob : blobs)
+        {
+            const auto row = pool.row(blob);
+            ASSERT_TRUE(row && row->standing);
+            keys.push_back(pool.intentKey(blob, row->token));
+            versions.push_back(versionOf(row->token));
+        }
+        if (spare_after_first)
+        {
+            const std::vector<uint64_t> spared(blobs.begin() + ordinary_count, blobs.end());
+            pool.writeBodies(spared);
+            pool.commit("again", spared);
+        }
+        pool.gc->setPhaseSink([this](const GcPhaseRecord & phase)
+        {
+            if (phase.kind == GcPhase::DeleteScheduledBlobs)
+                delete_phase = phase;
+        });
+    }
+
+    void startSend(std::vector<Fault> faults)
+    {
+        backend->attempts.clear();
+        backend->present_at_timeout.clear();
+        backend->faults = std::move(faults);
+        events->clear();
+        delete_phase.reset();
+    }
+
+    void expectPreviousFold()
+    {
+        const GcState after = committedState(pool);
+        EXPECT_EQ(after.round, before.round);
+        EXPECT_EQ(after.snap_generation, before.snap_generation);
+        EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+    }
+
+    struct Progress
+    {
+        bool failed;
+        size_t requests;
+        size_t confirmed;
+        size_t reductions;
+        size_t regular_size;
+        size_t ceiling;
+    };
+
+    void expectProgress(const Progress & expected) const
+    {
+        ASSERT_TRUE(delete_phase);
+        EXPECT_EQ(delete_phase->failed, expected.failed);
+        const auto & metrics = delete_phase->metrics;
+        EXPECT_EQ(metrics.at(GcKey::delete_intent_requests), expected.requests);
+        EXPECT_EQ(metrics.at(GcKey::delete_intent_attempts), backend->attempts.size());
+        EXPECT_EQ(metrics.at(GcKey::delete_intent_keys_confirmed), expected.confirmed);
+        EXPECT_EQ(metrics.at(GcKey::delete_intent_size_reductions), expected.reductions);
+        EXPECT_EQ(metrics.at(GcKey::delete_intent_keys_per_chunk), expected.regular_size);
+        EXPECT_EQ(metrics.at(GcKey::delete_intent_keys_ceiling), expected.ceiling);
+        EXPECT_TRUE(metrics.contains(GcKey::delete_intent_microseconds));
+        EXPECT_EQ(metrics.at(GcKey::delete_blob_keys_ceiling), 0u);
+        EXPECT_EQ(metrics.at(GcKey::delete_chunks), 0u);
+
+        size_t seen = 0;
+        for (const CasEvent & event : events->snapshot())
+        {
+            if (event.event_type != CasLogEventType::BlobIntentDelete)
+                continue;
+            ASSERT_LT(seen, expected.confirmed);
+            EXPECT_EQ(event.status, CasEventStatus::Ok);
+            EXPECT_EQ(event.blob_hash, blobIdOf(blobRefOf(blobs[seen])));
+            EXPECT_EQ(event.object_version, versions[seen]);
+            EXPECT_EQ(event.reason, spare_after_first && seen > 0 ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
+            ++seen;
+        }
+        EXPECT_EQ(seen, expected.confirmed);
+    }
+};
+
+}
+
+TEST(CASGcIntents, FailedBlobShardSuppressesDeletesOfEligibleIntentsFromEarlierShard)
+{
+    auto pool = makePool({.gc_shards = 2, .io_concurrency = 4, .max_defer_rounds = 0});
+    const auto older = blobsInShard(0, 2, 1).front();
+    const auto younger = blobsInShard(1, 2, 1).front();
+    pool.writeBodies({older, younger});
+    pool.commit("older", {older});
+    pool.commit("younger", {younger});
+    pool.round();
+    pool.drop("older");
+    pool.round();
+    pool.drop("younger");
+    pool.round();
+    const auto standing = pool.row(older);
+    const auto pending = pool.row(younger);
+    ASSERT_TRUE(standing && standing->standing);
+    ASSERT_TRUE(pending && pending->delete_pending && !pending->standing);
+    const auto old_intent = pool.intentKey(older, standing->token);
+    ASSERT_TRUE(pool.exists(old_intent));
+    const auto before = committedState(pool);
+    const auto events = recordEvents(pool);
+    std::optional<GcPhaseRecord> delete_phase;
+    pool.gc->setPhaseSink([&](const GcPhaseRecord & phase)
+    {
+        if (phase.kind == GcPhase::DeleteScheduledBlobs)
+            delete_phase = phase;
+    });
+    std::atomic<size_t> refusals{0};
+    pool.backend->on_body_delete = [&](const String & key)
+    {
+        if (key == pool.bodyKey(younger))
+        {
+            ++refusals;
+            throw DB::Exception(DB::ErrorCodes::READONLY, "deny body in the last shard");
+        }
+    };
+    SCOPE_EXIT({ pool.gc->setPhaseSink({}); pool.backend->on_body_delete = {}; });
+    pool.backend->clearJournal();
+    expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, "deny body in the last shard", [&] { pool.round(); });
+    EXPECT_EQ(refusals.load(), 1u);
+    for (const auto & entry : pool.backend->journal())
+        if (entry.verb == JournalVerb::RemoveMany)
+            for (const auto & key : entry.keys)
+                EXPECT_EQ(key.find("/blob-intents/"), String::npos);
+    for (const CasEvent & event : events->snapshot())
+        EXPECT_NE(event.event_type, CasLogEventType::BlobIntentDelete);
+    ASSERT_TRUE(delete_phase);
+    EXPECT_TRUE(delete_phase->failed);
+    for (const auto & [name, count] : delete_phase->metrics)
+        if (name.starts_with("delete_intent_"))
+            EXPECT_EQ(count, 0u) << name;
+    const auto after = committedState(pool);
+    EXPECT_EQ(after.round, before.round);
+    EXPECT_EQ(after.snap_attempt, before.snap_attempt);
+    EXPECT_EQ(after.snap_generation, before.snap_generation);
+    EXPECT_TRUE(pool.exists(old_intent));
+    EXPECT_TRUE(pool.bodyMeta(younger));
+
+    pool.backend->on_body_delete = {};
+    pool.round();
+    EXPECT_FALSE(pool.exists(old_intent));
+    EXPECT_FALSE(pool.bodyMeta(younger));
+}
+
+TEST(CASGcIntents, ParallelIntentDeletesPreserveConfirmedPositionsOnRefusal)
+{
+    for (size_t denied_position : {0u, 4u})
+    {
+        SCOPED_TRACE(denied_position);
+        auto backend = std::make_shared<OutOfOrderIntentDeleteBackend>();
+        IntentDeleteRun run(backend, /*concurrency=*/2, /*max_keys_per_request=*/4);
+        ASSERT_NO_FATAL_FAILURE(run.prepare(/*spare_after_first_=*/true, /*ordinary_count=*/6));
+        run.startSend({});
+        const size_t allowed_position = 4 - denied_position;
+        backend->denied_first_key = run.keys[denied_position];
+        backend->allowed_first_key = run.keys[allowed_position];
+
+        expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, run.keys[denied_position], [&] { run.pool.round(); });
+        EXPECT_EQ(backend->denials.load(), 1u);
+        EXPECT_EQ(backend->applied_ranges.load(), 1u);
+        run.expectPreviousFold();
+        ASSERT_TRUE(run.delete_phase);
+        EXPECT_TRUE(run.delete_phase->failed);
+        EXPECT_EQ(run.delete_phase->metrics.at(GcKey::delete_intent_keys_confirmed), 4u);
+        EXPECT_EQ(run.delete_phase->metrics.at(GcKey::delete_intent_requests), 2u);
+
+        size_t confirmed = 0;
+        for (const CasEvent & event : run.events->snapshot())
+        {
+            if (event.event_type != CasLogEventType::BlobIntentDelete)
+                continue;
+            ASSERT_LT(confirmed, 4u);
+            const size_t position = allowed_position + confirmed++;
+            EXPECT_EQ(event.status, CasEventStatus::Ok);
+            EXPECT_EQ(event.blob_hash, blobIdOf(blobRefOf(run.blobs[position])));
+            EXPECT_EQ(event.object_version, run.versions[position]);
+            EXPECT_EQ(event.reason, position < 6 ? CasReasonCode::None : CasReasonCode::BlobReferencedAgain);
+        }
+        EXPECT_EQ(confirmed, 4u);
+        for (size_t i = 0; i < run.keys.size(); ++i)
+            EXPECT_EQ(run.pool.exists(run.keys[i]), i / 4 == denied_position / 4);
+
+        backend->denied_first_key.clear();
+        run.pool.round();
+        EXPECT_EQ(committedState(run.pool).round, run.before.round + 1);
+        for (const String & key : run.keys)
+            EXPECT_FALSE(run.pool.exists(key));
+    }
+}
+
+TEST(CASGcIntents, LostParallelReplyAndDeniedSuffixCreditOnlyConfirmedPositions)
+{
+    auto backend = std::make_shared<OutOfOrderIntentDeleteBackend>();
+    IntentDeleteRun run(backend, /*concurrency=*/2, /*max_keys_per_request=*/4);
+    ASSERT_NO_FATAL_FAILURE(run.prepare());
+    run.startSend({});
+    backend->denied_first_key = run.keys[0];
+    backend->allowed_first_key = run.keys[4];
+    backend->denied_suffix_keys = {run.keys[1], run.keys[2], run.keys[3]};
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, "intent suffix denied", [&] { run.pool.round(); });
+    EXPECT_EQ(backend->lost_replies.load(), 1u);
+    EXPECT_GE(backend->denials.load(), 1u);
+    EXPECT_LE(backend->denials.load(), 2u);
+    EXPECT_EQ(backend->applied_ranges.load(), 1u);
+    run.expectPreviousFold();
+    ASSERT_TRUE(run.delete_phase);
+    EXPECT_TRUE(run.delete_phase->failed);
+    EXPECT_EQ(run.delete_phase->metrics.at(GcKey::delete_intent_keys_confirmed), 5u);
+    std::vector<String> confirmed_blobs;
+    for (const CasEvent & event : run.events->snapshot())
+        if (event.event_type == CasLogEventType::BlobIntentDelete)
+            confirmed_blobs.push_back(event.blob_hash);
+    std::vector<String> expected;
+    for (size_t position : {0u, 4u, 5u, 6u, 7u})
+        expected.push_back(blobIdOf(blobRefOf(run.blobs[position])));
+    EXPECT_EQ(confirmed_blobs, expected);
+    /// The unanswered suffix was already removed by the four-key request whose reply was lost.
+    for (const String & key : run.keys)
+        EXPECT_FALSE(run.pool.exists(key));
+
+    backend->denied_first_key.clear();
+    run.pool.round();
+    EXPECT_EQ(committedState(run.pool).round, run.before.round + 1);
+}
+
+TEST(CASGcIntents, AdaptiveRetryCreditsOnlyTheConfirmedLeadingKeysAcrossSparedRows)
+{
+    using Fault = IntentDeleteRun::Fault;
+    for (const Fault first : {Fault::TimeoutBeforeDelete, Fault::LoseReply})
+    {
+        SCOPED_TRACE(first == Fault::LoseReply ? "lost reply" : "not applied");
+        IntentDeleteRun run;
+        ASSERT_NO_FATAL_FAILURE(run.prepare(/*spare_after_first_=*/true));
+        const auto & keys = run.keys;
+        run.startSend({first, Fault::None, Fault::Deny});
+
+        expectThrowsCode(DB::ErrorCodes::READONLY, [&] { run.pool.round(); });
+        EXPECT_EQ(run.backend->attempts, (IntentDeleteRun::Attempts{{1, keys}, {2, {keys[0], keys[1]}}, {1, {keys[2], keys[3]}}}));
+        EXPECT_EQ(run.backend->present_at_timeout, first == Fault::TimeoutBeforeDelete ? keys : std::vector<String>{});
+        run.expectPreviousFold();
+        run.expectProgress({.failed = true, .requests = 2, .confirmed = 2, .reductions = 1, .regular_size = 2, .ceiling = 2});
+
+        for (size_t i = 0; i < keys.size(); ++i)
+            EXPECT_EQ(run.pool.exists(keys[i]), first == Fault::TimeoutBeforeDelete && i >= 2) << keys[i];
+
+        /// GC reselects the whole list from the old fold. Missing intents are successful deletes.
+        run.startSend({});
+        run.pool.round();
+        IntentDeleteRun::Attempts pairs;
+        for (size_t i = 0; i < keys.size(); i += 2)
+            pairs.emplace_back(1, std::vector<String>{keys[i], keys[i + 1]});
+        EXPECT_EQ(run.backend->attempts, pairs);
+        run.expectProgress({.failed = false, .requests = 4, .confirmed = 8, .reductions = 0, .regular_size = 2, .ceiling = 2});
+
+        EXPECT_EQ(committedState(run.pool).round, run.before.round + 1);
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            EXPECT_FALSE(run.pool.exists(keys[i]));
+            EXPECT_FALSE(run.pool.row(run.blobs[i]));
+            EXPECT_EQ(run.pool.bodyMeta(run.blobs[i]).has_value(), i != 0);
+        }
+    }
+}
+
+TEST(CASGcIntents, IntentSizeSurvivesASuccessfulSendAndFailedRoundPublication)
+{
+    using Fault = IntentDeleteRun::Fault;
+    IntentDeleteRun run;
+    ASSERT_NO_FATAL_FAILURE(run.prepare());
+    run.startSend({Fault::TimeoutBeforeDelete});
+    run.pool.gc->setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
+    {
+        if (site.point == Gc::RoundPointForTest::AfterRequestsBeforeCommit)
+            run.backend->refuseNextWrite(run.pool.layout().gcStateKey());
+    });
+    expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { run.pool.round(); });
+    run.pool.gc->setRoundPointHookForTest({});
+    run.expectPreviousFold();
+    ASSERT_EQ(run.backend->attempts.size(), 5u);
+    run.expectProgress({.failed = false, .requests = 4, .confirmed = 8, .reductions = 1, .regular_size = 2, .ceiling = 2});
+
+    for (const auto & key : run.keys)
+        EXPECT_FALSE(run.pool.exists(key));
+
+    run.startSend({});
+    run.pool.round();
+    IntentDeleteRun::Attempts pairs;
+    for (size_t i = 0; i < run.keys.size(); i += 2)
+        pairs.emplace_back(1, std::vector<String>{run.keys[i], run.keys[i + 1]});
+    EXPECT_EQ(run.backend->attempts, pairs);
+    run.expectProgress({.failed = false, .requests = 4, .confirmed = 8, .reductions = 0, .regular_size = 2, .ceiling = 2});
+    EXPECT_EQ(committedState(run.pool).round, run.before.round + 1);
+}
+
+TEST(CASGcIntents, ShortenedFallbackReportsOnlyAnsweredSingletons)
+{
+    using Fault = IntentDeleteRun::Fault;
+    IntentDeleteRun run;
+    ASSERT_NO_FATAL_FAILURE(run.prepare());
+    const auto & keys = run.keys;
+    run.startSend({Fault::TimeoutBeforeDelete, Fault::Unsupported, Fault::None, Fault::Deny});
+    expectThrowsCode(DB::ErrorCodes::READONLY, [&] { run.pool.round(); });
+    EXPECT_EQ(run.backend->attempts, (IntentDeleteRun::Attempts{{1, keys}, {2, {keys[0], keys[1]}}, {1, {keys[0]}}, {1, {keys[1]}}}));
+    run.expectPreviousFold();
+    run.expectProgress({.failed = true, .requests = 3, .confirmed = 1, .reductions = 1, .regular_size = 2, .ceiling = 2});
+
+    for (size_t i = 0; i < keys.size(); ++i)
+        EXPECT_EQ(run.pool.exists(keys[i]), i != 0);
+}
+
+TEST(CASGcIntents, IntentRetryLostToTeardownDoesNotPenalizeTheSize)
+{
+    IntentDeleteRun run;
+    ASSERT_NO_FATAL_FAILURE(run.prepare());
+    run.startSend({IntentDeleteRun::Fault::TimeoutBeforeDelete});
+    run.pool.store->openRequests().setSleepFnForTest([store = std::weak_ptr<Pool>(run.pool.store)](uint64_t)
+    {
+        if (const auto owner = store.lock())
+            owner->beginTeardown();
+    });
+
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { run.pool.round(); });
+    EXPECT_EQ(run.backend->attempts, (IntentDeleteRun::Attempts{{1, run.keys}}));
+    run.expectPreviousFold();
+    run.expectProgress({.failed = true, .requests = 1, .confirmed = 0, .reductions = 0, .regular_size = 8, .ceiling = 0});
+
+    for (const auto & key : run.keys)
+        EXPECT_TRUE(run.pool.exists(key));
 }
 
 /// A later chunk of the intent deletes fails: the chunks already deleted keep their rows.

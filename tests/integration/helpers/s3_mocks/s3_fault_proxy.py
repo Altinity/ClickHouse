@@ -35,7 +35,7 @@ also carries the request body as Latin-1 text when it is at most `TRACE_BODY_MAX
 `body_substring`. Only the first rule with `count > 0` is consulted: a request it matches consumes one
 count and gets its action, any other request gets the random decision above. `path_substring`,
 `trace_path_substring` and `body_substring` are each a string or a list of strings that must all occur.
-Actions: `forward`; `412`, an S3 `PreconditionFailed` without forwarding; `503`, a `SlowDown` without
+Actions: `forward`; `403`, an S3 `AccessDenied` without forwarding; `412`, an S3 `PreconditionFailed` without forwarding; `503`, a `SlowDown` without
 forwarding; `hold`, which parks the request until `POST /release {id, respond: forward|503}`. A traced
 parked request gets `t_release_mono_ms` when it is released. `GET /parked` lists the parked requests;
 `/stats` returns the rules with their remaining counts.
@@ -232,6 +232,9 @@ def _reset():
 _SLOWDOWN_BODY = (b'<?xml version="1.0" encoding="UTF-8"?>'
                   b'<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message>'
                   b'<Resource>/</Resource><RequestId>fault-proxy</RequestId></Error>')
+_ACCESS_DENIED_BODY = (b'<?xml version="1.0" encoding="UTF-8"?>'
+                       b'<Error><Code>AccessDenied</Code><Message>Access Denied</Message>'
+                       b'<Resource>/</Resource><RequestId>fault-proxy</RequestId></Error>')
 _PRECONDITION_FAILED_BODY = (b'<?xml version="1.0" encoding="UTF-8"?>'
                              b'<Error><Code>PreconditionFailed</Code>'
                              b'<Message>At least one of the pre-conditions you specified did not hold</Message>'
@@ -337,6 +340,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         _bump("by_mode", "rule_" + action)
         if action == "forward":
             self._forward()
+        elif action == "403":
+            self._send_error(403, _ACCESS_DENIED_BODY)
         elif action == "412":
             self._send_error(412, _PRECONDITION_FAILED_BODY)
         elif action == "503":

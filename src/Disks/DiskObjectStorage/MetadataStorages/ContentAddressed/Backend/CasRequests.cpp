@@ -9,6 +9,7 @@
 #include <Common/LoggingHelpers.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
+#include <Common/scope_guard_safe.h>
 #include <Common/logger_useful.h>
 #include <base/sleep.h>
 
@@ -399,6 +400,15 @@ CasOperation CasRequests::admit(Liveness liveness)
 CasOperation CasRequests::resume(uint64_t admitted_generation, Liveness liveness, std::function<void(uint64_t)> sleep_ms_)
 {
     return CasOperation(*this, admitted_generation, std::move(liveness), std::move(sleep_ms_));
+}
+
+CasOperation CasOperation::forConcurrentWorker(Liveness group_running) const
+{
+    return owner.resume(admitted_generation,
+        [parent_running = liveness, is_group_running = std::move(group_running)]
+        {
+            return is_group_running() && (!parent_running || parent_running());
+        }, own_sleep_ms);
 }
 
 Dialect CasOperation::backendDialect() const
@@ -874,6 +884,75 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
         owner.backend->removeManyWriteOnce(keys, access);
         return true;
     });
+}
+
+size_t CasOperation::removeLeadingWriteOnceKeys(
+    std::vector<WriteOnceKey> & keys, const Retry & policy, LeadingKeysDeleteReport & report,
+    const std::function<size_t()> & reduce_key_count, const std::function<uint64_t()> & mono_us_fn)
+{
+    using Stop = LeadingKeysDeleteReport::Stop;
+    report = {};
+    last_read_stop.reset();
+    report.stop = Stop::LocalFailure;
+    if (keys.empty() || keys.size() > kBulkDeleteMaxKeys)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS removeLeadingWriteOnceKeys: expected 1 to {} keys, got {}", kBulkDeleteMaxKeys, keys.size());
+
+    report.stop = Stop::Cancelled;
+    throwIfBackgroundStopped();
+    report.stop = Stop::LocalFailure;
+    const String subject = fmt::format("{} keys starting at '{}'", keys.size(), keys.front().str());
+    ReadRetryFeedback feedback;
+    try
+    {
+        return readLoop("removeLeadingWriteOnceKeys", subject, policy, [&](auto & access)
+        {
+            /// At this point the reissue has passed the owner, fence, lease and policy checks.
+            if (feedback.transient_failure && keys.size() > 1)
+            {
+                const size_t count = reduce_key_count();
+                if (!count || count >= keys.size())
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS cannot reduce a request of {} keys to {}", keys.size(), count);
+                keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(count), keys.end());
+                feedback.transient_failure = false;
+            }
+
+            const uint64_t started_us = mono_us_fn();
+            report.last_attempt_us = 0;
+            try
+            {
+                SCOPE_EXIT_SAFE({ report.last_attempt_us = mono_us_fn() - started_us; });
+                report.submitted_keys = keys.size();
+                ++report.attempts;
+                owner.backend->removeManyWriteOnce(keys, access);
+            }
+            catch (const Exception & e)
+            {
+                if (e.code() == ErrorCodes::NOT_IMPLEMENTED && !isQueryStoredCause(std::current_exception()))
+                    report.stop = Stop::Unsupported;
+                throw;
+            }
+            report.stop = Stop::None;
+            return keys.size();
+        }, OnMemoryLimit::Propagate, &feedback);
+    }
+    catch (...)
+    {
+        report.transient_failure = feedback.transient_failure;
+        if (last_read_stop)
+        {
+            switch (*last_read_stop)
+            {
+                case ReadStop::FenceLost:       report.stop = Stop::FenceLost; break;
+                case ReadStop::NoBudgetLease:   report.stop = Stop::NoBudgetLease; break;
+                case ReadStop::PolicyExhausted: report.stop = Stop::PolicyExhausted; break;
+            }
+        }
+        else if (feedback.cancelled)
+            report.stop = Stop::Cancelled;
+        else if (feedback.refused)
+            report.stop = Stop::Refused;
+        throw;
+    }
 }
 
 std::vector<Removal> CasOperation::removeManyByConditional(
