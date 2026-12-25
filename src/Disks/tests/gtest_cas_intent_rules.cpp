@@ -12,7 +12,10 @@
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Poco/AutoPtr.h>
+#include <Poco/ConsoleChannel.h>
 #include <Poco/Exception.h>
+#include <Poco/Logger.h>
 #include <base/defines.h>
 #include <base/scope_guard.h>
 
@@ -25,6 +28,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -1415,12 +1419,22 @@ TEST(CASGcIntentDeletes, KeyWithoutAnswerAndWithoutFailureFailsTheSend)
     EXPECT_EQ(result.failed_position, std::optional<size_t>{2});
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::LOGICAL_ERROR, [&] { result.rethrowIfFailed(); });
 }
-#else
-TEST(CASGcIntentDeletesDeathTest, KeyWithoutAnswerAndWithoutFailureFailsTheSend)
-{
-    CAS_EXPECT_DEATH((void)deleteIntentsLosingTheLastAnswer(), "no failure was recorded");
-}
 #endif
+
+TEST(CASGcIntentDeletesDeathTest, KeyWithoutAnswerAndWithoutFailureAborts)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    CAS_EXPECT_DEATH(
+        {
+            Poco::AutoPtr<Poco::ConsoleChannel> channel(new Poco::ConsoleChannel(std::cerr));
+            auto & logger = Poco::Logger::root();
+            logger.setChannel(channel);
+            logger.setLevel(Poco::Message::PRIO_FATAL);
+            DB::abort_on_logical_error.store(true, std::memory_order_relaxed);
+            (void)deleteIntentsLosingTheLastAnswer();
+        },
+        "no failure was recorded");
+}
 
 TEST(CASGcIntentDeletes, FailedFirstLimitReadSendsNothing)
 {
