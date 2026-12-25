@@ -613,217 +613,235 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
 {
     chassert(stage_idx < ReadStage::Deliver);
 
-    Stage & stage = stages.at(size_t(stage_idx));
-    MemoryUsageDiff diff(stage_idx);
-    std::vector<Task> tasks;
-
-    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction, stage.thread_target_fraction);
-    size_t memory_usage = stage.memory_usage.load(std::memory_order_relaxed);
-    size_t batches_in_progress = stage.batches_in_progress.load(std::memory_order_relaxed);
-
-    /// Read back-pressure: once the compressed data already buffered by this stage covers more than
-    /// `prefetch_bandwidth_hide_seconds` of the measured read throughput, the storage link is fed, so
-    /// stop prefetching further ahead - extra compressed buffering would only waste memory without
-    /// improving throughput. The buffered bytes are this stage's memory usage: it is charged when a
-    /// read is queued (not when it completes) and released only after decoding (dictionary pages: after
-    /// the whole row group is read), so it also covers downloaded data waiting to be decoded.
-    /// Until the throughput is known (the first completed reads), the limit is the fixed
-    /// `Prefetcher::bootstrap_prefetch_bytes` instead. Without it the very first scheduling pass, which
-    /// runs before any read completed, would admit row groups up to the stage's whole memory budget.
-    /// The estimate never becomes unknown again once it is known, and the admitted bootstrap reads are
-    /// what produces it. The limit is 0 (no back-pressure) only when the setting is 0 (disabled).
-    /// The privileged-task escape below still applies, so this can never deadlock.
-    double prefetch_ahead_bytes_limit = 0; // 0 = no back-pressure
-    if (stage_idx == ReadStage::ColumnDataPrefetch && reader.options.format.parquet.prefetch_bandwidth_hide_seconds > 0)
+    /// Scheduling can run the next stage's checks, including the constant-subgroup page-header
+    /// check in `ColumnDataPrefetch`. That work is kicked off from the previous batch's
+    /// `flushMemoryUsageDiff`, so an exception here must name the stage being scheduled.
+    size_t scheduling_column_idx = UINT64_MAX;
+    try
     {
-        double throughput = reader.prefetcher.averageThroughputBytesPerSec();
-        prefetch_ahead_bytes_limit = throughput > 0
-            ? throughput * reader.options.format.parquet.prefetch_bandwidth_hide_seconds
-            : static_cast<double>(Prefetcher::bootstrap_prefetch_bytes);
-    }
+        Stage & stage = stages.at(size_t(stage_idx));
+        MemoryUsageDiff diff(stage_idx);
+        std::vector<Task> tasks;
 
-    LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} memory_usage={} batches_in_progress={} limits: mem_low={} mem_high={} threads={}",
-              magic_enum::enum_name(stage_idx), memory_usage, batches_in_progress,
-              limits.memory_low_watermark, limits.memory_high_watermark, limits.parsing_threads);
-    /// Need to be careful to avoid getting deadlocked in a situation where tasks can't be scheduled
-    /// because memory usage is high, while memory usage can't decrease because tasks can't be scheduled.
-    /// The way we prevent it is by always allowing scheduling tasks for the lowest-numbered
-    /// <row group, row subgroup> pair that hasn't been completed (delivered or skipped) yet.
-    auto is_privileged_task = [&](size_t row_group_idx)
-    {
-        size_t i = first_incomplete_row_group.load();
-        if (row_group_idx != i)
-            return false;
-        const RowGroup & row_group = reader.row_groups[row_group_idx];
-        /// Before column data, read_ptr is not advanced yet. This row group still has to run: a coalesced
-        /// prefetch is charged until every handle that pins it has finished, including handles of later
-        /// row groups. Blocking this row group would leave that charge stuck.
-        /// Using acquire ordering to synchronize with the release (seq_cst) store in `finishRowGroupStage`.
-        if (row_group.stage.load(std::memory_order_acquire) < ReadStage::ColumnData)
-            return true;
-        return row_group.read_ptr.load() == row_group.delivery_ptr.load();
-    };
+        auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction, stage.thread_target_fraction);
+        size_t memory_usage = stage.memory_usage.load(std::memory_order_relaxed);
+        size_t batches_in_progress = stage.batches_in_progress.load(std::memory_order_relaxed);
 
-    while (true)
-    {
-        auto row_group_maybe = stage.schedulable_row_groups.findFirst();
-        if (!row_group_maybe.has_value())
+        /// Read back-pressure: once the compressed data already buffered by this stage covers more than
+        /// `prefetch_bandwidth_hide_seconds` of the measured read throughput, the storage link is fed, so
+        /// stop prefetching further ahead - extra compressed buffering would only waste memory without
+        /// improving throughput. The buffered bytes are this stage's memory usage: it is charged when a
+        /// read is queued (not when it completes) and released only after decoding (dictionary pages: after
+        /// the whole row group is read), so it also covers downloaded data waiting to be decoded.
+        /// Until the throughput is known (the first completed reads), the limit is the fixed
+        /// `Prefetcher::bootstrap_prefetch_bytes` instead. Without it the very first scheduling pass, which
+        /// runs before any read completed, would admit row groups up to the stage's whole memory budget.
+        /// The estimate never becomes unknown again once it is known, and the admitted bootstrap reads are
+        /// what produces it. The limit is 0 (no back-pressure) only when the setting is 0 (disabled).
+        /// The privileged-task escape below still applies, so this can never deadlock.
+        double prefetch_ahead_bytes_limit = 0; // 0 = no back-pressure
+        if (stage_idx == ReadStage::ColumnDataPrefetch && reader.options.format.parquet.prefetch_bandwidth_hide_seconds > 0)
         {
-            LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} no schedulable row groups",
-                      magic_enum::enum_name(stage_idx));
-            break;
+            double throughput = reader.prefetcher.averageThroughputBytesPerSec();
+            prefetch_ahead_bytes_limit = throughput > 0
+                ? throughput * reader.options.format.parquet.prefetch_bandwidth_hide_seconds
+                : static_cast<double>(Prefetcher::bootstrap_prefetch_bytes);
         }
-        size_t row_group_idx = *row_group_maybe;
-        bool can_schedule = checkTaskSchedulingLimits(
-                memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
-                batches_in_progress, tasks.size(), limits);
-        /// Bandwidth back-pressure: hold off further prefetch when the link is already fed.
-        bool held_by_back_pressure = false;
-        if (can_schedule && prefetch_ahead_bytes_limit > 0)
+
+        LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} memory_usage={} batches_in_progress={} limits: mem_low={} mem_high={} threads={}",
+                  magic_enum::enum_name(stage_idx), memory_usage, batches_in_progress,
+                  limits.memory_low_watermark, limits.memory_high_watermark, limits.parsing_threads);
+        /// Need to be careful to avoid getting deadlocked in a situation where tasks can't be scheduled
+        /// because memory usage is high, while memory usage can't decrease because tasks can't be scheduled.
+        /// The way we prevent it is by always allowing scheduling tasks for the lowest-numbered
+        /// <row group, row subgroup> pair that hasn't been completed (delivered or skipped) yet.
+        auto is_privileged_task = [&](size_t row_group_idx)
         {
-            double compressed_in_flight = static_cast<double>(memory_usage)
-                + static_cast<double>(std::max<ssize_t>(0, diff.by_stage[size_t(stage_idx)]));
-            if (compressed_in_flight >= prefetch_ahead_bytes_limit)
+            size_t i = first_incomplete_row_group.load();
+            if (row_group_idx != i)
+                return false;
+            const RowGroup & row_group = reader.row_groups[row_group_idx];
+            /// Before column data, read_ptr is not advanced yet. This row group still has to run: a coalesced
+            /// prefetch is charged until every handle that pins it has finished, including handles of later
+            /// row groups. Blocking this row group would leave that charge stuck.
+            /// Using acquire ordering to synchronize with the release (seq_cst) store in `finishRowGroupStage`.
+            if (row_group.stage.load(std::memory_order_acquire) < ReadStage::ColumnData)
+                return true;
+            return row_group.read_ptr.load() == row_group.delivery_ptr.load();
+        };
+
+        while (true)
+        {
+            auto row_group_maybe = stage.schedulable_row_groups.findFirst();
+            if (!row_group_maybe.has_value())
             {
-                can_schedule = false;
-                held_by_back_pressure = true;
+                LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} no schedulable row groups",
+                          magic_enum::enum_name(stage_idx));
+                break;
             }
-        }
-        bool is_privileged = is_privileged_task(row_group_idx);
-        /// A coalesced bloom read is charged once, on this stage, for as long as any row group still
-        /// pins the buffer. That charge can exceed the stage budget (it is 5% of the watermark, split
-        /// across files, while the read can be as large as `input_format_parquet_bloom_filter_coalesce_max_bytes`).
-        /// Row groups whose headers are already in that buffer add no memory. Scheduling only the
-        /// privileged row group would deliver the file one row group at a time until the charge drops.
-        bool charge_already_taken = false;
-        bool claimed = false;
-        const bool within_thread_limit = tasks.empty() ? (batches_in_progress < limits.parsing_threads) : (tasks.size() < limits.parsing_threads);
-        if (!can_schedule && !is_privileged && within_thread_limit && stage_idx == ReadStage::BloomFilterHeader)
-        {
-            if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
+            size_t row_group_idx = *row_group_maybe;
+            bool can_schedule = checkTaskSchedulingLimits(
+                    memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
+                    batches_in_progress, tasks.size(), limits);
+            /// Bandwidth back-pressure: hold off further prefetch when the link is already fed.
+            bool held_by_back_pressure = false;
+            if (can_schedule && prefetch_ahead_bytes_limit > 0)
+            {
+                double compressed_in_flight = static_cast<double>(memory_usage)
+                    + static_cast<double>(std::max<ssize_t>(0, diff.by_stage[size_t(stage_idx)]));
+                if (compressed_in_flight >= prefetch_ahead_bytes_limit)
+                {
+                    can_schedule = false;
+                    held_by_back_pressure = true;
+                }
+            }
+            bool is_privileged = is_privileged_task(row_group_idx);
+            /// A coalesced bloom read is charged once, on this stage, for as long as any row group still
+            /// pins the buffer. That charge can exceed the stage budget (it is 5% of the watermark, split
+            /// across files, while the read can be as large as `input_format_parquet_bloom_filter_coalesce_max_bytes`).
+            /// Row groups whose headers are already in that buffer add no memory. Scheduling only the
+            /// privileged row group would deliver the file one row group at a time until the charge drops.
+            bool charge_already_taken = false;
+            bool claimed = false;
+            const bool within_thread_limit = tasks.empty() ? (batches_in_progress < limits.parsing_threads) : (tasks.size() < limits.parsing_threads);
+            if (!can_schedule && !is_privileged && within_thread_limit && stage_idx == ReadStage::BloomFilterHeader)
+            {
+                if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
+                {
+                    LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
+                    continue; // another thread picked up this row group while we were checking limits
+                }
+                claimed = true;
+                const auto & queued = stage.row_group_tasks_to_schedule[row_group_idx];
+                charge_already_taken = !queued.empty();
+                const RowGroup & queued_group = reader.row_groups[row_group_idx];
+                for (const Task & queued_task : queued)
+                {
+                    if (queued_task.column_idx == UINT64_MAX)
+                        continue;
+                    const PrefetchHandle & handle = queued_group.columns.at(queued_task.column_idx).bloom_filter_header_prefetch;
+                    if (handle && !reader.prefetcher.prefetchChargeIsCovered(handle))
+                    {
+                        charge_already_taken = false;
+                        break;
+                    }
+                }
+                if (!charge_already_taken)
+                {
+                    bool restored = stage.schedulable_row_groups.set(row_group_idx, std::memory_order_seq_cst);
+                    chassert(restored);
+                    (void)restored;
+                    /// Another thread may have advanced `first_incomplete_row_group` or freed memory/batches
+                    /// while we temporarily held the bit and saw `findFirst()` return empty. Re-check so we
+                    /// do not lose that wakeup.
+                    memory_usage = stage.memory_usage.load(std::memory_order_seq_cst);
+                    batches_in_progress = stage.batches_in_progress.load(std::memory_order_seq_cst);
+                    if (is_privileged_task(row_group_idx)
+                        || checkTaskSchedulingLimits(
+                            memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
+                            batches_in_progress, tasks.size(), limits))
+                        continue;
+                }
+            }
+            LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={} charge_already_taken={}",
+                      magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged, charge_already_taken);
+
+            if (!can_schedule && !is_privileged && !charge_already_taken)
+            {
+                /// Count only the row groups the back-pressure actually held back, not the ones that the
+                /// privileged escape lets through anyway.
+                if (held_by_back_pressure)
+                    ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
+                break;
+            }
+
+            if (!claimed && !stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
             {
                 LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
                 continue; // another thread picked up this row group while we were checking limits
             }
-            claimed = true;
-            const auto & queued = stage.row_group_tasks_to_schedule[row_group_idx];
-            charge_already_taken = !queued.empty();
-            const RowGroup & queued_group = reader.row_groups[row_group_idx];
-            for (const Task & queued_task : queued)
+
+            /// Kicks off prefetches and adds their (and other) memory usage estimate to `diff`.
+            auto & stage_tasks = stage.row_group_tasks_to_schedule[row_group_idx];
+            LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: want to schedule tasks rg={}, stage_tasks.size()={}", row_group_idx, stage_tasks.size());
+            chassert(!stage_tasks.empty());
+            for (size_t i = 0; i < stage_tasks.size(); ++i)
             {
-                if (queued_task.column_idx == UINT64_MAX)
-                    continue;
-                const PrefetchHandle & handle = queued_group.columns.at(queued_task.column_idx).bloom_filter_header_prefetch;
-                if (handle && !reader.prefetcher.prefetchChargeIsCovered(handle))
+                scheduling_column_idx = stage_tasks[i].column_idx;
+                scheduleTask(stage_tasks[i], i == 0, diff, tasks);
+            }
+            stage_tasks.clear();
+        }
+
+        chassert(!diff.finalized);
+        diff.finalized = true;
+        for (size_t i = 0; i < diff.by_stage.size(); ++i)
+        {
+            chassert(diff.by_stage[i] >= 0); // scheduleTask doesn't do tracked deallocations
+            if (diff.by_stage[i] != 0)
+            {
+                chassert(i != size_t(ReadStage::Deliver));
+                stages[i].memory_usage.fetch_add(diff.by_stage[i], std::memory_order_relaxed);
+            }
+        }
+
+        if (!tasks.empty())
+        {
+            LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} scheduling {} tasks in {} batches",
+                      magic_enum::enum_name(stage_idx), tasks.size(), std::min(tasks.size(), limits.parsing_threads) + 1);
+
+            /// Group tiny tasks into batches to reduce scheduling overhead.
+            /// TODO [parquet]: Try removing this (along with cost_estimate_bytes field).
+            std::vector<std::function<void()>> funcs;
+            funcs.reserve(std::min(tasks.size(), limits.parsing_threads) + 1);
+            size_t bytes_per_batch = size_t(diff.by_stage[size_t(stage_idx)]) / limits.parsing_threads;
+            size_t tasks_per_batch = tasks.size() / limits.parsing_threads;
+            size_t i = 0;
+            while (i < tasks.size())
+            {
+                size_t bytes = 0;
+                size_t n = 0;
+                std::vector<Task> batch;
+                while (i < tasks.size() && bytes <= bytes_per_batch && n <= tasks_per_batch)
                 {
-                    charge_already_taken = false;
-                    break;
+                    batch.push_back(tasks[i]);
+                    bytes += tasks[i].cost_estimate_bytes;
+                    n += 1;
+                    ++i;
                 }
+                funcs.push_back([this, _batch = std::move(batch), _shutdown = shutdown]
+                {
+                    std::shared_lock shutdown_lock(*_shutdown, std::try_to_lock);
+                    if (!shutdown_lock.owns_lock())
+                        /// ReadManager may already be destroyed at this point — the destructor
+                        /// calls shutdown->shutdown() which only waits for in-flight tasks (shared
+                        /// lock holders), not for queued tasks. Accessing `this` here would be a
+                        /// use-after-free. The batches_in_progress decrement is unnecessary because:
+                        /// - In normal completion (read() calls shutdown), no tasks are queued
+                        ///   (all row groups reached Deallocated before shutdown was called).
+                        /// - In abnormal destruction (~ReadManager), nobody checks the counter.
+                        return;
+                    runBatchOfTasks(_batch);
+                });
             }
-            if (!charge_already_taken)
-            {
-                bool restored = stage.schedulable_row_groups.set(row_group_idx, std::memory_order_seq_cst);
-                chassert(restored);
-                (void)restored;
-                /// Another thread may have advanced `first_incomplete_row_group` or freed memory/batches
-                /// while we temporarily held the bit and saw `findFirst()` return empty. Re-check so we
-                /// do not lose that wakeup.
-                memory_usage = stage.memory_usage.load(std::memory_order_seq_cst);
-                batches_in_progress = stage.batches_in_progress.load(std::memory_order_seq_cst);
-                if (is_privileged_task(row_group_idx)
-                    || checkTaskSchedulingLimits(
-                        memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
-                        batches_in_progress, tasks.size(), limits))
-                    continue;
-            }
+            stage.batches_in_progress.fetch_add(funcs.size(), std::memory_order_relaxed);
+            ProfileEvents::increment(ProfileEvents::ParquetDecodingTasks, tasks.size());
+            ProfileEvents::increment(ProfileEvents::ParquetDecodingTaskBatches, funcs.size());
+            parser_shared_resources->parsing_runner.bulkSchedule(std::move(funcs));
         }
-        LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={} charge_already_taken={}",
-                  magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged, charge_already_taken);
-
-        if (!can_schedule && !is_privileged && !charge_already_taken)
+        else
         {
-            /// Count only the row groups the back-pressure actually held back, not the ones that the
-            /// privileged escape lets through anyway.
-            if (held_by_back_pressure)
-                ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
-            break;
+            LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} no tasks to schedule",
+                      magic_enum::enum_name(stage_idx));
         }
 
-        if (!claimed && !stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
-        {
-            LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
-            continue; // another thread picked up this row group while we were checking limits
-        }
-
-        /// Kicks off prefetches and adds their (and other) memory usage estimate to `diff`.
-        auto & stage_tasks = stage.row_group_tasks_to_schedule[row_group_idx];
-        LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: want to schedule tasks rg={}, stage_tasks.size()={}", row_group_idx, stage_tasks.size());
-        chassert(!stage_tasks.empty());
-        for (size_t i = 0; i < stage_tasks.size(); ++i)
-            scheduleTask(stage_tasks[i], i == 0, diff, tasks);
-        stage_tasks.clear();
     }
-
-    chassert(!diff.finalized);
-    diff.finalized = true;
-    for (size_t i = 0; i < diff.by_stage.size(); ++i)
+    catch (DB::Exception & e)
     {
-        chassert(diff.by_stage[i] >= 0); // scheduleTask doesn't do tracked deallocations
-        if (diff.by_stage[i] != 0)
-        {
-            chassert(i != size_t(ReadStage::Deliver));
-            stages[i].memory_usage.fetch_add(diff.by_stage[i], std::memory_order_relaxed);
-        }
-    }
-
-    if (!tasks.empty())
-    {
-        LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} scheduling {} tasks in {} batches",
-                  magic_enum::enum_name(stage_idx), tasks.size(), std::min(tasks.size(), limits.parsing_threads) + 1);
-
-        /// Group tiny tasks into batches to reduce scheduling overhead.
-        /// TODO [parquet]: Try removing this (along with cost_estimate_bytes field).
-        std::vector<std::function<void()>> funcs;
-        funcs.reserve(std::min(tasks.size(), limits.parsing_threads) + 1);
-        size_t bytes_per_batch = size_t(diff.by_stage[size_t(stage_idx)]) / limits.parsing_threads;
-        size_t tasks_per_batch = tasks.size() / limits.parsing_threads;
-        size_t i = 0;
-        while (i < tasks.size())
-        {
-            size_t bytes = 0;
-            size_t n = 0;
-            std::vector<Task> batch;
-            while (i < tasks.size() && bytes <= bytes_per_batch && n <= tasks_per_batch)
-            {
-                batch.push_back(tasks[i]);
-                bytes += tasks[i].cost_estimate_bytes;
-                n += 1;
-                ++i;
-            }
-            funcs.push_back([this, _batch = std::move(batch), _shutdown = shutdown]
-            {
-                std::shared_lock shutdown_lock(*_shutdown, std::try_to_lock);
-                if (!shutdown_lock.owns_lock())
-                    /// ReadManager may already be destroyed at this point — the destructor
-                    /// calls shutdown->shutdown() which only waits for in-flight tasks (shared
-                    /// lock holders), not for queued tasks. Accessing `this` here would be a
-                    /// use-after-free. The batches_in_progress decrement is unnecessary because:
-                    /// - In normal completion (read() calls shutdown), no tasks are queued
-                    ///   (all row groups reached Deallocated before shutdown was called).
-                    /// - In abnormal destruction (~ReadManager), nobody checks the counter.
-                    return;
-                runBatchOfTasks(_batch);
-            });
-        }
-        stage.batches_in_progress.fetch_add(funcs.size(), std::memory_order_relaxed);
-        ProfileEvents::increment(ProfileEvents::ParquetDecodingTasks, tasks.size());
-        ProfileEvents::increment(ProfileEvents::ParquetDecodingTaskBatches, funcs.size());
-        parser_shared_resources->parsing_runner.bulkSchedule(std::move(funcs));
-    }
-    else
-    {
-        LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} no tasks to schedule",
-                  magic_enum::enum_name(stage_idx));
+        e.addMessage("read stage: {}", magic_enum::enum_name(stage_idx));
+        if (scheduling_column_idx != UINT64_MAX)
+            e.addMessage("column: {}", reader.primitive_columns[scheduling_column_idx].name);
+        throw;
     }
 }
 
@@ -939,21 +957,26 @@ void ReadManager::runBatchOfTasks(const std::vector<Task> & tasks) noexcept
     try
     {
         MemoryUsageDiff diff(stage);
-        for (size_t i = 0; i < tasks.size(); ++i)
+        try
         {
-            chassert(tasks[i].stage == stage);
-            column_idx = tasks[i].column_idx;
+            for (size_t i = 0; i < tasks.size(); ++i)
+            {
+                chassert(tasks[i].stage == stage);
+                column_idx = tasks[i].column_idx;
 
-            runTask(tasks[i], i + 1 == tasks.size(), diff);
+                runTask(tasks[i], i + 1 == tasks.size(), diff);
+            }
         }
+        catch (DB::Exception & e)
+        {
+            e.addMessage("read stage: {}", magic_enum::enum_name(stage));
+            if (column_idx != UINT64_MAX)
+                e.addMessage("column: {}", reader.primitive_columns[column_idx].name);
+            throw;
+        }
+        /// `flushMemoryUsageDiff` may schedule the next stage. `scheduleTasksIfNeeded` labels
+        /// exceptions from that scheduling with the stage being scheduled, not this batch's stage.
         flushMemoryUsageDiff(std::move(diff));
-    }
-    catch (DB::Exception & e)
-    {
-        e.addMessage("read stage: {}", magic_enum::enum_name(stage));
-        if (column_idx != UINT64_MAX)
-            e.addMessage("column: {}", reader.primitive_columns[column_idx].name);
-        exc = std::current_exception();
     }
     catch (...)
     {
