@@ -1,4 +1,5 @@
 #include <Storages/IStorageCluster.h>
+#include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
 
 #include <pcg_random.hpp>
 #include <Common/randomSeed.h>
@@ -1042,9 +1043,8 @@ Pipe buildClusterFunctionRemotePipe(
     const bool add_agg_info = processed_stage == QueryProcessingStage::WithMergeableState;
     const auto & current_settings = new_context->getSettingsRef();
 
-    auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
-
     size_t replica_index = 0;
+    auto replica_endpoints = std::make_shared<ClusterReplicaEndpoints>();
     auto max_replicas_to_use = static_cast<UInt64>(cluster->getShardsInfo().size());
     if (current_settings[Setting::max_parallel_replicas] > 1)
         max_replicas_to_use = std::min(max_replicas_to_use, current_settings[Setting::max_parallel_replicas].value);
@@ -1066,20 +1066,14 @@ Pipe buildClusterFunctionRemotePipe(
         /// closing the socket otherwise stays in the pipeline and the query waits for
         /// `receive_timeout`. No `Pong` within `sync_request_timeout` drops that socket and opens
         /// one new connection. The handshake on that connection is capped by `sync_request_timeout`.
-        const bool ping_pooled_connection = !shard_info.isLocal();
-        auto try_results = shard_info.pool->getMany(
-            timeouts,
-            current_settings,
-            PoolMode::GET_ONE,
-            {},
-            /*skip_unavailable_endpoints=*/true,
-            /*priority_func=*/{},
-            ping_pooled_connection);
+        auto try_results = ClusterReplicaEndpoints::getOneConnection(shard_info.pool, *new_context, shard_info.isLocal());
 
         if (try_results.empty())
             continue;
 
-        IConnections::ReplicaInfo replica_info{.number_of_current_replica = replica_index++};
+        IConnections::ReplicaInfo replica_info{.number_of_current_replica = replica_index};
+        replica_endpoints->endpoints.push_back(ClusterReplicaEndpoints::Endpoint{.pool = shard_info.pool, .is_local = shard_info.isLocal()});
+        ++replica_index;
 
         auto remote_query_executor = std::make_shared<RemoteQueryExecutor>(
             std::vector<IConnectionPool::Entry>{try_results.front()},
@@ -1091,7 +1085,10 @@ Pipe buildClusterFunctionRemotePipe(
             external_tables.has_value() ? *external_tables : Tables(),
             processed_stage,
             nullptr,
-            RemoteQueryExecutor::Extension{.task_iterator = extension.task_iterator, .replica_info = std::move(replica_info)},
+            RemoteQueryExecutor::Extension{
+                .task_iterator = extension.task_iterator,
+                .replica_info = std::move(replica_info),
+                .replica_endpoints = replica_endpoints},
             shard_info.pool);
 
         remote_query_executor->setLogger(log);
@@ -1106,6 +1103,12 @@ Pipe buildClusterFunctionRemotePipe(
 
     if (pipes.empty())
         throw Exception(ErrorCodes::ALL_CONNECTION_TRIES_FAILED, "Cannot connect to any replica for query execution");
+
+    /// The task iterator sees only the replicas that connected. A replica that later finishes
+    /// without reading its files must not leave the query successful with those files unread.
+    /// A finished replica that is still active can take those files in a new secondary query.
+    if (extension.task_iterator)
+        extension.task_iterator->setExpectedReplicas(replica_index);
 
     return Pipe::unitePipes(std::move(pipes));
 }
@@ -1131,6 +1134,12 @@ void ReadFromCluster::initializePipeline(QueryPipelineBuilder & pipeline, const 
         processors.emplace_back(processor);
 
     pipeline.init(std::move(pipe));
+}
+
+bool ReadFromCluster::needsSwarmAggregationRetryMerge() const
+{
+    return processed_stage == QueryProcessingStage::WithMergeableState
+        && typeid_cast<const StorageObjectStorageCluster *>(storage.get());
 }
 
 ContextPtr ReadFromClusterQuery::createRemoteContext() const
@@ -1171,6 +1180,12 @@ void ReadFromClusterQuery::initializePipeline(QueryPipelineBuilder & pipeline, c
         processors.emplace_back(processor);
 
     pipeline.init(std::move(pipe));
+}
+
+bool ReadFromClusterQuery::needsSwarmAggregationRetryMerge() const
+{
+    return processed_stage == QueryProcessingStage::WithMergeableState
+        && typeid_cast<const StorageObjectStorageCluster *>(driver_storage.get());
 }
 
 void ReadFromClusterQuery::describeActions(FormatSettings & format_settings) const

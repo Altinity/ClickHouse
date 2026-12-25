@@ -8,6 +8,7 @@
 #include <Common/NetException.h>
 #include <Client/IConnections.h>
 #include <Common/AsyncTaskExecutor.h>
+#include <Common/FailPoint.h>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -23,6 +24,11 @@ namespace ErrorCodes
     extern const int SOCKET_TIMEOUT;
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
     extern const int NETWORK_ERROR;
+}
+
+namespace FailPoints
+{
+    extern const char remote_query_executor_receive_pause[];
 }
 
 RemoteQueryExecutorReadContext::RemoteQueryExecutorReadContext(
@@ -79,6 +85,12 @@ void RemoteQueryExecutorReadContext::Task::run(AsyncCallback async_callback, Sus
     {
         while (true)
         {
+            /// Same receive window as the synchronous path: pause before the packet is
+            /// read so a killed peer can leave unread bytes and reset the socket.
+            fiu_do_on(FailPoints::remote_query_executor_receive_pause, {
+                FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_receive_pause);
+            });
+
             read_context.has_read_packet_part = PacketPart::None;
 
             if (read_context.read_packet_type_separately)

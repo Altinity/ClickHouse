@@ -115,6 +115,9 @@ public:
     /// Take shared ownership of Arena, that holds memory for states of aggregate functions.
     void addArena(ConstArenaPtr arena_);
 
+    /// Arenas that hold states created elsewhere. `allocatedBytes` omits them.
+    const ConstArenas & getForeignArenas() const { return foreign_arenas; }
+
     /// Transform column with states of aggregate functions to column with final result values.
     /// It expects ColumnAggregateFunction as an argument, this column will be destroyed.
     /// This method is made static and receive MutableColumnPtr object to explicitly destroy it.

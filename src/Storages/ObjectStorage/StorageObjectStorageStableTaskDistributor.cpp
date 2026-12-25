@@ -116,13 +116,13 @@ DistributedReadTask StorageObjectStorageStableTaskDistributor::getNextTask(size_
         auto processed_file_list_ptr = replica_to_files_to_be_processed.find(number_of_current_replica);
         if (processed_file_list_ptr == replica_to_files_to_be_processed.end())
         { // It is possible that replica was lost after check in the begining of the method
-            auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
-            auto file_replica_idx = getReplicaForFile(file_identifier);
-            unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
-            connection_to_files[file_replica_idx].push_back(file);
+            queueUnreadFileLocked(file, number_of_current_replica);
         }
         else
+        {
             processed_file_list_ptr->second.push_back(file);
+            ++tasks_taken_since_claim[number_of_current_replica];
+        }
     }
 
     return DistributedReadTask{.object = std::move(file), .retry_after_us = std::nullopt};
@@ -243,6 +243,13 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getMatchingFileFromIter
 
         {
             std::lock_guard lock(mutex);
+            /// Last-replica loss can empty the map while this walk still holds a file.
+            /// Keep that file unread-visible instead of hashing with no replica left.
+            if (replica_to_files_to_be_processed.empty())
+            {
+                queueUnreadFileLocked(object_info, number_of_current_replica);
+                return {};
+            }
             file_replica_idx = getReplicaForFile(file_identifier);
         }
 
@@ -344,6 +351,179 @@ void StorageObjectStorageStableTaskDistributor::saveLastNodeActivity(size_t numb
     last_node_activity[number_of_current_replica] = now;
 }
 
+void StorageObjectStorageStableTaskDistributor::setExpectedReplicas(size_t replica_count)
+{
+    std::lock_guard lock(mutex);
+    expected_replicas = replica_count;
+    running_replicas.clear();
+    finished_replicas.clear();
+    retry_exhausted_replicas.clear();
+    retry_attempt_replicas.clear();
+    tasks_taken_since_claim.clear();
+    retry_requested = false;
+    retry_taken = false;
+    for (size_t replica = 0; replica < replica_count; ++replica)
+        running_replicas.insert(replica);
+}
+
+bool StorageObjectStorageStableTaskDistributor::replicaDone(size_t number_of_current_replica, bool lost)
+{
+    std::lock_guard lock(mutex);
+    replicaDoneLocked(number_of_current_replica, lost);
+    return takeRetryOwnershipLocked();
+}
+
+bool StorageObjectStorageStableTaskDistributor::takeRetryOwnershipLocked()
+{
+    if (!retry_requested || retry_taken)
+        return false;
+
+    retry_taken = true;
+    return true;
+}
+
+std::optional<size_t> StorageObjectStorageStableTaskDistributor::claimRetryReplica()
+{
+    std::lock_guard lock(mutex);
+    if (!retry_requested)
+        return std::nullopt;
+
+    for (const auto & [replica, _] : replica_to_files_to_be_processed)
+    {
+        if (!finished_replicas.contains(replica) || retry_exhausted_replicas.contains(replica))
+            continue;
+
+        finished_replicas.erase(replica);
+        running_replicas.insert(replica);
+        retry_attempt_replicas.insert(replica);
+        tasks_taken_since_claim[replica] = 0;
+        /// The previous subquery already returned these files. A later loss of the retry
+        /// subquery must reschedule only the files that subquery takes.
+        replica_to_files_to_be_processed[replica].clear();
+        retry_requested = false;
+        retry_taken = false;
+        LOG_INFO(log, "Retrying unread files on replica {}", replica);
+        return replica;
+    }
+
+    retry_requested = false;
+    retry_taken = false;
+    throwIfUnreadFilesRemainLocked();
+    return std::nullopt;
+}
+
+bool StorageObjectStorageStableTaskDistributor::abandonRetryReplica(size_t number_of_current_replica)
+{
+    std::lock_guard lock(mutex);
+    running_replicas.erase(number_of_current_replica);
+    finished_replicas.insert(number_of_current_replica);
+    retry_attempt_replicas.erase(number_of_current_replica);
+    retry_exhausted_replicas.insert(number_of_current_replica);
+    decideRetryLocked();
+    return retry_requested;
+}
+
+void StorageObjectStorageStableTaskDistributor::replicaDoneLocked(size_t number_of_current_replica, bool lost)
+{
+    running_replicas.erase(number_of_current_replica);
+    finished_replicas.erase(number_of_current_replica);
+    const bool retry_attempt = retry_attempt_replicas.erase(number_of_current_replica) > 0;
+    if (lost)
+        retry_exhausted_replicas.insert(number_of_current_replica);
+    else
+    {
+        finished_replicas.insert(number_of_current_replica);
+        /// Keep the replica in the map so it can be reused, but drop files it already returned.
+        /// `rescheduleTasksFromReplica` returns every file still stored for that replica.
+        if (auto files = replica_to_files_to_be_processed.find(number_of_current_replica);
+            files != replica_to_files_to_be_processed.end())
+            files->second.clear();
+    }
+
+    if (!lost && retry_attempt && running_replicas.empty())
+    {
+        queueRemainingIteratorFilesLocked();
+        /// A retry that took no file cannot make progress on the unread files.
+        /// An original subquery that received no file is still a retry candidate:
+        /// the unread files may have appeared only after another replica was lost.
+        if (tasks_taken_since_claim[number_of_current_replica] == 0 && !unprocessed_files.empty())
+            retry_exhausted_replicas.insert(number_of_current_replica);
+    }
+    decideRetryLocked();
+}
+
+void StorageObjectStorageStableTaskDistributor::decideRetryLocked()
+{
+    retry_requested = false;
+    if (expected_replicas == 0 || !running_replicas.empty())
+        return;
+
+    queueRemainingIteratorFilesLocked();
+    if (unprocessed_files.empty())
+        return;
+
+    if (hasRetryCandidateLocked())
+    {
+        retry_requested = true;
+        return;
+    }
+
+    throwIfUnreadFilesRemainLocked();
+}
+
+void StorageObjectStorageStableTaskDistributor::queueRemainingIteratorFilesLocked()
+{
+    if (iterator_exhausted)
+        return;
+
+    while (true)
+    {
+        ObjectInfoPtr object_info = iterator->next(0);
+        if (!object_info)
+        {
+            iterator_exhausted = true;
+            break;
+        }
+
+        /// After the last replica is lost the map is empty, so leftover iterator
+        /// files stay only in `unprocessed_files` for the unread-file check.
+        queueUnreadFileLocked(object_info, 0);
+    }
+}
+
+void StorageObjectStorageStableTaskDistributor::queueUnreadFileLocked(const ObjectInfoPtr & file, size_t fallback_replica)
+{
+    auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
+    /// Hashing needs a remaining replica. With none left, keep the file only in
+    /// `unprocessed_files` so `throwIfUnreadFilesRemainLocked` can fail the query.
+    size_t file_replica_idx = fallback_replica;
+    if (!replica_to_files_to_be_processed.empty())
+    {
+        file_replica_idx = getReplicaForFile(file_identifier);
+        connection_to_files[file_replica_idx].push_back(file);
+    }
+    unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
+}
+
+bool StorageObjectStorageStableTaskDistributor::hasRetryCandidateLocked() const
+{
+    for (const auto & [replica, _] : replica_to_files_to_be_processed)
+    {
+        if (finished_replicas.contains(replica) && !retry_exhausted_replicas.contains(replica))
+            return true;
+    }
+    return false;
+}
+
+void StorageObjectStorageStableTaskDistributor::throwIfUnreadFilesRemainLocked()
+{
+    queueRemainingIteratorFilesLocked();
+    if (!unprocessed_files.empty())
+        throw Exception(
+            ErrorCodes::CANNOT_READ_ALL_DATA,
+            "Cannot read all data: every connected replica finished while some files were still unread");
+}
+
 void StorageObjectStorageStableTaskDistributor::rescheduleTasksFromReplica(size_t number_of_current_replica)
 {
     LOG_INFO(log, "Replica {} is marked as lost, tasks are returned to queue", number_of_current_replica);
@@ -357,21 +537,13 @@ void StorageObjectStorageStableTaskDistributor::rescheduleTasksFromReplica(size_
             number_of_current_replica
         );
 
-    if (replica_to_files_to_be_processed.size() < 2)
-        throw Exception(
-            ErrorCodes::CANNOT_READ_ALL_DATA,
-            "All replicas were marked as lost"
-        );
-
+    /// Return the files even when this is the last remaining replica. A retry send
+    /// can fail after the other replica was already removed, and those files must
+    /// stay unread-visible so the query fails with the unread-file error.
     auto files = std::move(processed_file_list_ptr->second);
     replica_to_files_to_be_processed.erase(number_of_current_replica);
     for (const auto & file : files)
-    {
-        auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
-        auto file_replica_idx = getReplicaForFile(file_identifier);
-        unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
-        connection_to_files[file_replica_idx].push_back(file);
-    }
+        queueUnreadFileLocked(file, number_of_current_replica);
 }
 
 }
