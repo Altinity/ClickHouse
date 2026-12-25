@@ -126,7 +126,7 @@ These runs measured bytes at the network interface of the store. They report no 
 
 A move between two plain `S3` disks sends almost nothing through the server, and a move with `CAS` on either side sends the whole part. Blobs that the pool already holds are normally not uploaded again, but the source part is still read. With `cas_staging_backend = s3` the traffic doubled in this run.
 
-**Creating and dropping tables about 28 times a second, from 16 concurrent loops, made one `GC` round last 1013 s.** Do not run that rate on one pool. Conditions: one server, local object storage, plain `MergeTree`, `cas_gc_interval_sec = 20`, 4 other tables inserting every 0.5 s, 900 s of load:
+**Creating and dropping tables about 28 times a second, from 16 concurrent loops, made one `GC` round last 1013 s.** These runs used a version that erased one catalog row per write. Do not run that rate on one pool. Conditions: one server, local object storage, plain `MergeTree`, `cas_gc_interval_sec = 20`, 4 other tables inserting every 0.5 s, 900 s of load:
 
 | Churn | Create and drop cycles per second | Longest round | Dropped tables waiting in the catalog |
 |---|---|---|---|
@@ -140,7 +140,7 @@ No round failed in either run. With 16 loops one round absorbed the whole load, 
 **Prefer fewer, larger tables.** Two costs grow with the number of tables and not with their size:
 
 - **`GC` reads.** Each round that folds sends 2 to 5 `GET`s per live table of every server, also for tables that did not change. A longer `cas_gc_interval_sec` lowers the request rate, and space returns later.
-- **`CREATE` and `DROP`.** The whole pool has one catalog object, and each statement rewrites it. So the pool runs these writes one after another: about four per create and drop cycle of a table that writes to the `CAS` disk. The write latency of the store sets the limit, and more servers do not raise it. In the runs [above](#measured), one server with local object storage reached 28 to 30 cycles per second. A store with slower writes reaches less.
+- **`CREATE` and `DROP`.** All writers share one catalog object per pool. A normal create and drop cycle for one namespace takes three conditional catalog writes before cleanup. Creating the namespace writes a `Creating` row and then marks it `Live`. Dropping the table marks the row `Removing`. Later, `GC` removes all eligible rows together. Without retries, `N` such cycles cleaned up in one batch cost `3N + 1` catalog writes. Catalog write latency therefore limits throughput even with multiple servers. The runs [above](#measured) reached 28 to 30 cycles per second on one server with local object storage.
 
 A `CREATE` that waits for its turn is normal under such load. Do not create and drop tables in a loop on a `CAS` disk: keep temporary tables on a local disk.
 

@@ -2904,11 +2904,11 @@ TEST(CASOwnerStop, KilledQuerysCatalogUpdateStopsAfterAFailedSettlement)
     EXPECT_EQ(reads, reads_at_failed_settlement) << "no read after the failed settlement";
 }
 
-/// A catalog erase whose 412 is followed by a settling read that fails after the kill still runs its mandatory
+/// A catalog erase whose precondition fails after the kill still runs its mandatory
 /// resolution read, and sends no second erase.
 TEST(CASOwnerStop, KilledQuerysCatalogEraseSendsNoSecondErase)
 {
-    std::optional<CasRefCatalog::CompletedRemovingDeleteOutcome> outcome;
+    std::optional<CasRefCatalog::ConfirmedRemovingDeleteOutcome> outcome;
     int code = 0;
     int writes = 0;
     int reads = 0;
@@ -2937,22 +2937,18 @@ TEST(CASOwnerStop, KilledQuerysCatalogEraseSendsNoSecondErase)
         const CatalogEntry other{.ns = RootNamespace{"b"}, .state = NsState::Live, .incarnation = UInt128{8}};
         const auto seen_by_competitor = competitor.read(key, Retry::once());
         ASSERT_TRUE(seen_by_competitor.has_value());
-        ASSERT_TRUE(std::holds_alternative<Committed>(competitor.replace(
-            key, encodeRefCatalog(RefCatalog{.entries = {removing, other}}), seen_by_competitor->etag, Retry::once())));
-        inner->writes = 0;
-        inner->reads = 0;
-        bool settlement_failed = false;
-        inner->on_read = [&]
+        const auto before_erase = [&](const NamespaceLifeId &)
         {
-            if (inner->writes.load() == 0 || std::exchange(settlement_failed, true))
-                return;
-            query.kill();
-            throw Poco::TimeoutException("FirstWriteFailsBackend: the settling read timed out");
+            ASSERT_TRUE(std::holds_alternative<Committed>(competitor.replace(
+                key, encodeRefCatalog(RefCatalog{.entries = {removing, other}}), seen_by_competitor->etag, Retry::once())));
+            inner->writes = 0;
+            inner->reads = 0;
+            inner->on_write = [&] { query.kill(); };
         };
+        CasRefCatalog::CatalogDrainProgress progress;
         try
         {
-            outcome = CasRefCatalog::deleteCompletedRemovingAtSnapshot(op, layout, std::move(cut), removing, ready_parent, {}, {}, {})
-                          .outcome;
+            outcome = CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, ready_parent, {}, before_erase, progress);
         }
         catch (...)
         {
@@ -2964,7 +2960,7 @@ TEST(CASOwnerStop, KilledQuerysCatalogEraseSendsNoSecondErase)
     EXPECT_FALSE(outcome.has_value()) << "outcome " << static_cast<int>(*outcome);
     EXPECT_EQ(code, ErrorCodes::ABORTED) << "the conflict ends the erase";
     EXPECT_EQ(writes, 1) << "no second erase";
-    EXPECT_EQ(reads, 2) << "the failed settling read and the mandatory resolution read";
+    EXPECT_EQ(reads, 2) << "the settling read after the kill and the mandatory resolution read";
 }
 
 /// A stopped background owner's unresolved catalog erase is followed by a resolution read that fails locally. The
@@ -3009,9 +3005,10 @@ TEST(CASOwnerStop, StoppedCatalogEraseKeepsALocalFaultOfItsResolutionRead)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "the resolution read decoded a malformed catalog");
         };
         auto background = backgroundStoppedBy(stopped);
+        CasRefCatalog::CatalogDrainProgress progress;
         try
         {
-            (void)CasRefCatalog::deleteCompletedRemovingAtSnapshot(op, layout, std::move(cut), removing, ready_parent, {}, {}, {});
+            (void)CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, ready_parent, {}, {}, progress);
         }
         catch (...)
         {
