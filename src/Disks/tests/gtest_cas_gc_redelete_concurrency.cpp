@@ -32,12 +32,13 @@
 #include <base/scope_guard.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcOutcomesFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcBlobDeleteTypes.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteCoordinator.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcDeleteTestHooks.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteWave.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_killable_query.h"
@@ -59,8 +60,10 @@ namespace DB::ErrorCodes
 extern const int ABORTED;
 extern const int CANNOT_SCHEDULE_TASK;
 extern const int CAS_DELETE_MARKER;
+extern const int CORRUPTED_DATA;
 extern const int LIMIT_EXCEEDED;
 extern const int LOGICAL_ERROR;
+extern const int MEMORY_LIMIT_EXCEEDED;
 extern const int NETWORK_ERROR;
 extern const int NOT_IMPLEMENTED;
 }
@@ -502,19 +505,25 @@ struct DirectBlobDeleteFixture
         }
     }
 
-    BlobDeleteDependencies dependencies(size_t limit)
+    ShardBlobDeleteWave makeWave(BlobDeleteStats & stats)
     {
-        return {
-            .layout = layout,
-            .limit = limit,
-            .attempt_timeout_ms = backend.attemptTimeoutMs(),
-            .round_number = 1,
-            .shard = 0,
-            .logger = logger,
-            .mono_us_fn = mono_us_fn,
-            .blob_chunk_size = controller,
-            .blob_chunk_mutex = mutex,
-            .test_hooks = hooks};
+        return ShardBlobDeleteWave(
+            {.layout = layout, .round_number = 1, .shard = 0, .logger = logger, .mono_us_fn = mono_us_fn, .test_hooks = hooks},
+            entries,
+            stats);
+    }
+
+    DeleteCoordinator makeCoordinator(DeleteWave & wave, size_t limit, size_t workers)
+    {
+        return DeleteCoordinator(
+            wave,
+            {.key_count = entries.size(),
+             .workers = workers,
+             .max_keys_per_request = limit,
+             .attempt_timeout_ms = backend.attemptTimeoutMs(),
+             .spread_keys_over_workers = true},
+            {.chunk_size = controller, .mutex = mutex},
+            hooks);
     }
 
     RedeleteDiagnosticsBackend backend;
@@ -523,7 +532,7 @@ struct DirectBlobDeleteFixture
     std::function<uint64_t()> mono_us_fn = [] { return uint64_t{0}; };
     AdaptiveDeleteChunkSize controller{8};
     std::mutex mutex;
-    BlobDeleteTestHooks hooks;
+    DeleteTestHooks hooks;
     std::vector<BodyDelete> entries;
     size_t bodies_deleted = 0;
     uint64_t deleted = 0;
@@ -546,7 +555,7 @@ struct DirectBlobDeleteFixture
 
 }
 
-TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
+TEST(CASGCDeleteCoordinator, SingleDeleteWithoutGc)
 {
     for (const size_t limit : {size_t{1}, kBulkDeleteMaxKeys})
     {
@@ -565,7 +574,8 @@ TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
         };
 
         auto stats = fixture.makeStats();
-        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(limit), fixture.entries, 1, stats);
+        ShardBlobDeleteWave wave = fixture.makeWave(stats);
+        DeleteCoordinator coordinator = fixture.makeCoordinator(wave, limit, 1);
         ASSERT_EQ(coordinator.workerCount(), 1u);
         coordinator.runWorkerLoop(*op);
         EXPECT_EQ(requests, 1u);
@@ -575,11 +585,11 @@ TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
         EXPECT_EQ(fixture.absent, 0u);
         EXPECT_EQ(fixture.replaced, 0u);
 
-        coordinator.snapshotJoinedStats();
-        EXPECT_EQ(stats.chunks_assigned, 1u);
-        EXPECT_EQ(stats.failed_requests, 0u);
-        EXPECT_EQ(stats.attempt_stats.keys_resent, 0u);
-        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        const auto totals = coordinator.totals();
+        EXPECT_EQ(totals.chunks_assigned, 1u);
+        EXPECT_EQ(totals.failures, 0u);
+        EXPECT_EQ(totals.attempt_stats.keys_resent, 0u);
+        const auto result = wave.takeResult(std::move(coordinator), {.ran_inline = true});
         EXPECT_FALSE(result.error);
         ASSERT_EQ(result.outcomes_by_blob_entry.size(), 1u);
         EXPECT_EQ(result.outcomes_by_blob_entry.front(), Removal::Removed);
@@ -588,39 +598,69 @@ TEST(CASGCShardBlobDeleteCoordinator, SingleDeleteWithoutGc)
     }
 }
 
+TEST(CASGCDeleteCoordinator, FailedWaveGivesOutNoMoreKeys)
+{
+    DirectBlobDeleteFixture fixture(8);
+    OperationForTest op(fixture.backend);
+    size_t requests = 0;
+    auto stats = fixture.makeStats();
+    ShardBlobDeleteWave wave = fixture.makeWave(stats);
+    DeleteCoordinator coordinator = fixture.makeCoordinator(wave, 2, 1);
+    fixture.backend.delete_chunk_hook = [&](const auto &, TransportAccess &)
+    {
+        ++requests;
+        coordinator.failWave(std::make_exception_ptr(
+            DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "another worker failed")));
+    };
+    EXPECT_FALSE(coordinator.isStopped());
+    coordinator.runWorkerLoop(*op);
+    EXPECT_TRUE(coordinator.isStopped());
+    EXPECT_EQ(requests, 1u);
+    EXPECT_EQ(fixture.deleted, 2u);
+
+    const DeleteWaveResult result = std::move(coordinator).takeResult();
+    ASSERT_EQ(result.failures.size(), 1u);
+    EXPECT_FALSE(result.failures.front().first_key_position);
+    EXPECT_EQ(std::ranges::count(result.key_states, DeleteKeyState::Answered), 2);
+    EXPECT_EQ(std::ranges::count(result.key_states, DeleteKeyState::Pending), 6);
+}
+
 #ifdef DEBUG_OR_SANITIZER_BUILD
-TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsEmptyEntries)
+TEST(CASGCDeleteCoordinatorDeathTest, RejectsEmptyEntries)
 {
     DirectBlobDeleteFixture fixture(0);
     auto stats = fixture.makeStats();
-    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(1), fixture.entries, 1, stats), R"(!entries\.empty\(\))");
+    ShardBlobDeleteWave wave = fixture.makeWave(stats);
+    CAS_EXPECT_DEATH((void)fixture.makeCoordinator(wave, 1, 1), "settings.key_count > 0");
 }
 
-TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsZeroLimit)
+TEST(CASGCDeleteCoordinatorDeathTest, RejectsZeroLimit)
 {
     DirectBlobDeleteFixture fixture(1);
     auto stats = fixture.makeStats();
-    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(0), fixture.entries, 1, stats),
-        "limit > 0 && limit <= kBulkDeleteMaxKeys");
+    ShardBlobDeleteWave wave = fixture.makeWave(stats);
+    CAS_EXPECT_DEATH((void)fixture.makeCoordinator(wave, 0, 1),
+        "settings.max_keys_per_request > 0 && settings.max_keys_per_request <= kBulkDeleteMaxKeys");
 }
 
-TEST(CASGCShardBlobDeleteCoordinatorDeathTest, RejectsOversizedLimit)
+TEST(CASGCDeleteCoordinatorDeathTest, RejectsOversizedLimit)
 {
     DirectBlobDeleteFixture fixture(1);
     auto stats = fixture.makeStats();
-    CAS_EXPECT_DEATH((void)ShardBlobDeleteCoordinator(fixture.dependencies(kBulkDeleteMaxKeys + 1), fixture.entries, 1, stats),
-        "limit > 0 && limit <= kBulkDeleteMaxKeys");
+    ShardBlobDeleteWave wave = fixture.makeWave(stats);
+    CAS_EXPECT_DEATH((void)fixture.makeCoordinator(wave, kBulkDeleteMaxKeys + 1, 1),
+        "settings.max_keys_per_request > 0 && settings.max_keys_per_request <= kBulkDeleteMaxKeys");
 }
 #endif
 
-TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
+TEST(CASGCDeleteCoordinator, ReusesControllerAfterUnwind)
 {
     /// With eight workers and eight keys per regular request, 512 entries admit a 32-key trial.
     DirectBlobDeleteFixture fixture(512);
     OperationForTest op(fixture.backend);
     size_t assignments = 0;
     AdaptiveDeleteChunkSize::ChunkParams first_chunk;
-    fixture.hooks.blob_chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+    fixture.hooks.chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
     {
         if (ended)
             return;
@@ -639,7 +679,8 @@ TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
     expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "injected trial delete marker", [&]
     {
         auto stats = fixture.makeStats();
-        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(32), fixture.entries, kBlobTrialMinWorkers, stats);
+        ShardBlobDeleteWave wave = fixture.makeWave(stats);
+        DeleteCoordinator coordinator = fixture.makeCoordinator(wave, 32, kBlobTrialMinWorkers);
         ASSERT_EQ(coordinator.workerCount(), kBlobTrialMinWorkers);
         /// One inline loop exercises the first assignment without racing any pool workers.
         coordinator.runWorkerLoop(*op);
@@ -652,11 +693,11 @@ TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
             EXPECT_TRUE(fixture.controller.trialRunning());
             EXPECT_EQ(fixture.controller.trialLargerSlotsForTest(), 0u);
         }
-        coordinator.snapshotJoinedStats();
-        EXPECT_EQ(stats.chunks_assigned, 1u);
-        EXPECT_EQ(stats.failed_requests, 1u);
+        const auto totals = coordinator.totals();
+        EXPECT_EQ(totals.chunks_assigned, 1u);
+        EXPECT_EQ(totals.failures, 1u);
         EXPECT_EQ(fixture.failed_blob_entries, 0u);
-        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        const auto result = wave.takeResult(std::move(coordinator), {.ran_inline = true});
         EXPECT_EQ(fixture.failed_blob_entries, fixture.entries.size());
         EXPECT_EQ(fixture.deleted, 0u);
         result.rethrowIfFailed();
@@ -674,15 +715,16 @@ TEST(CASGCShardBlobDeleteCoordinator, ReusesControllerAfterUnwind)
     assignments = 0;
     {
         auto stats = fixture.makeStats();
-        ShardBlobDeleteCoordinator coordinator(fixture.dependencies(4), fixture.entries, 1, stats);
+        ShardBlobDeleteWave wave = fixture.makeWave(stats);
+        DeleteCoordinator coordinator = fixture.makeCoordinator(wave, 4, 1);
         coordinator.runWorkerLoop(*op);
         EXPECT_EQ(assignments, 2u);
         EXPECT_EQ(first_chunk.kind, AdaptiveDeleteChunkSize::Kind::Regular);
         EXPECT_EQ(first_chunk.keys, 4u);
-        coordinator.snapshotJoinedStats();
-        EXPECT_EQ(stats.chunks_assigned, 2u);
-        EXPECT_EQ(stats.failed_requests, 0u);
-        const auto result = std::move(coordinator).takeWaveResult({.ran_inline = true});
+        const auto totals = coordinator.totals();
+        EXPECT_EQ(totals.chunks_assigned, 2u);
+        EXPECT_EQ(totals.failures, 0u);
+        const auto result = wave.takeResult(std::move(coordinator), {.ran_inline = true});
         EXPECT_FALSE(result.error);
         EXPECT_EQ(fixture.failed_blob_entries, failed_entries_before_next_wave);
         EXPECT_EQ(fixture.deleted, 8u);
@@ -3691,7 +3733,7 @@ struct ChunkSizeFixture
         gc->setDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
         auto request_order_gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate);
         gc->setBlobDeleteTestHooks({
-            .blob_chunk_hook = [gate = std::move(request_order_gate)](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+            .chunk_hook = [gate = std::move(request_order_gate)](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
             {
                 gate->onChunk(chunk, ended);
             }});
@@ -4087,6 +4129,7 @@ TEST(CASGCRedeleteConcurrency, OnlyAStoreOrTransportFaultSendsAMultiKeyChunkBack
         {"local fault", [] { throw std::runtime_error("local fault"); }, false},
         {"not implemented", [] { throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "no batch delete"); }, false},
         {"limit", [] { throw DB::Exception(DB::ErrorCodes::LIMIT_EXCEEDED, "too many keys"); }, false},
+        {"memory limit", [] { throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit exceeded"); }, false},
         {"stop", [] { throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped"); }, false},
     };
     for (const Case & c : cases)
@@ -4568,6 +4611,166 @@ TEST(CASGCRedeleteConcurrency, EndOfAHoldSendsOneRequestOfTheConfiguredSize)
     EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
 }
 
+TEST(CASGCRedeleteConcurrency, KeysOfAStaleFailureComeBackWithinTheirOwnSizeLimit)
+{
+    constexpr size_t configured_keys = 16;
+    constexpr size_t lowered_keys = configured_keys / 4;
+    for (const bool partly_answered : {false, true})
+    {
+        SCOPED_TRACE(partly_answered ? "partly answered" : "not answered");
+        ChunkSizeFixture fixture(/*concurrency=*/2);
+        fixture.gc->setConditionalDeleteKeysPerChunkForTest(configured_keys);
+        uint64_t next_blob = 1;
+        const BlobSet lowering_set = publishNext(fixture, "x1", next_blob, 2 * configured_keys);
+        const BlobSet set = publishNext(fixture, "x2", next_blob, 1600);
+        ASSERT_NO_FATAL_FAILURE(fixture.settle());
+
+        std::atomic<bool> lowered{false};
+        fixture.backend->on_request = [&](size_t keys)
+        {
+            if (keys == configured_keys && !lowered.exchange(true))
+                throw Poco::TimeoutException("lost conditional delete response");
+        };
+        fixture.reclaim(lowering_set);
+        ASSERT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), lowered_keys);
+        fixture.backend->on_request = {};
+        fixture.backend->takeRequests();
+
+        ManualBarrier stale_request;
+        std::atomic<bool> recovery_sent{false};
+        std::atomic<bool> failed{false};
+        std::vector<String> failed_request;
+        fixture.gc->setBlobDeleteTestHooks({
+            .chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+            {
+                if (ended && chunk.kind == AdaptiveDeleteChunkSize::Kind::Recovery)
+                    stale_request.release();
+            }});
+        fixture.backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+        {
+            if (removals.size() == configured_keys)
+            {
+                recovery_sent = true;
+                stale_request.waitUntilArrived();
+            }
+            else if (recovery_sent && !failed.exchange(true))
+            {
+                stale_request.arriveAndWait();
+                for (const auto & removal : removals)
+                    failed_request.push_back(removal.key);
+                if (!partly_answered)
+                    throw Poco::TimeoutException("lost conditional delete response");
+                std::vector<Backend::RawBatchRemoveResult> answer;
+                answer.push_back(fixture.backend->remove(removals.front().key, removals.front().expected_token, access));
+                while (answer.size() < removals.size())
+                    answer.push_back(std::unexpected(std::make_exception_ptr(Poco::TimeoutException("no answer for this key"))));
+                return answer;
+            }
+            return fixture.backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        };
+        const auto answers = countDeleteAnswers(*fixture.store);
+
+        fixture.reclaim(set);
+        ASSERT_EQ(failed_request.size(), lowered_keys);
+        EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), configured_keys) << "the stale failure left the size alone";
+        std::vector<std::vector<String>> resent;
+        for (const auto & request : fixture.backend->takeRequests())
+            if (request != failed_request && std::ranges::find_first_of(request, failed_request) != request.end())
+                resent.push_back(request);
+        std::ranges::sort(resent, {}, [&](const auto & request) { return std::ranges::find(failed_request, request.front()); });
+        const auto & keys = failed_request;
+        const std::vector<std::vector<String>> expected = partly_answered
+            ? std::vector<std::vector<String>>{{keys[1], keys[2], keys[3]}}
+            : std::vector<std::vector<String>>{{keys[0], keys[1]}, {keys[2], keys[3]}};
+        EXPECT_EQ(resent, expected);
+        EXPECT_EQ(answers->deleted(), set.count);
+        EXPECT_EQ(answers->absent(), 0u);
+    }
+}
+
+TEST(CASGCRedeleteConcurrency, StoppedOwnerOfTheRoundStopsThePoolWorkers)
+{
+    constexpr size_t keys = 8;
+    ChunkSizeFixture fixture(/*concurrency=*/2);
+    const BlobSet set = fixture.publish("x3", 1, 8 * keys);
+    ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    std::atomic<bool> owner_stopped{false};
+    ManualBarrier pool_request;
+    fixture.gc->setBlobDeleteTestHooks({.wave_stopped_hook = [&] { pool_request.release(); }});
+    fixture.backend->on_request = [&, round_thread = std::this_thread::get_id()](size_t)
+    {
+        if (std::this_thread::get_id() != round_thread)
+            pool_request.arriveAndWait();
+        else
+        {
+            pool_request.waitUntilArrived();
+            owner_stopped = true;
+        }
+    };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
+
+    std::exception_ptr error;
+    {
+        auto owner = OwnerScope::background([&]
+        {
+            if (owner_stopped)
+                throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "the owner of the round stopped");
+        });
+        error = fixture.failingRound(set);
+    }
+    ASSERT_TRUE(error);
+    expectThrowsCodeWithMessage(
+        DB::ErrorCodes::CORRUPTED_DATA, "the owner of the round stopped", [&] { std::rethrow_exception(error); });
+    EXPECT_EQ(fixture.backend->takeSizes(), std::vector<size_t>(2, keys)) << "no request after the stop";
+    EXPECT_EQ(answers->deleted(), 2 * keys);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), set.count - 2 * keys);
+
+    fixture.backend->on_request = {};
+    for (int i = 0; i < 8 && !blobSetAbsent(*fixture.backend, *fixture.store, set); ++i)
+    {
+        fixture.store->renewWatermarkOnce();
+        runRegularRoundReclaiming(*fixture.gc);
+    }
+    EXPECT_TRUE(blobSetAbsent(*fixture.backend, *fixture.store, set));
+}
+
+TEST(CASGCRedeleteConcurrency, FinalFailureAfterAPartialAnswerNamesTheFirstUnansweredKey)
+{
+    constexpr size_t keys = 4;
+    constexpr size_t failed_key = 1;
+    ChunkSizeFixture fixture(/*concurrency=*/1);
+    const BlobSet set = fixture.publish("x4", 1, keys);
+    ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    String unanswered_key;
+    fixture.backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        std::vector<Backend::RawBatchRemoveResult> answer;
+        for (size_t i = 0; i < removals.size(); ++i)
+        {
+            if (i == failed_key)
+            {
+                unanswered_key = removals[i].key;
+                answer.push_back(std::unexpected(std::make_exception_ptr(std::runtime_error("local fault"))));
+            }
+            else
+                answer.push_back(fixture.backend->remove(removals[i].key, removals[i].expected_token, access));
+        }
+        return answer;
+    };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
+    ScopedLogCapture capture("CasGc", "warning");
+
+    EXPECT_TRUE(fixture.failingRound(set));
+    EXPECT_EQ(fixture.backend->takeSizes(), std::vector<size_t>{keys});
+    EXPECT_EQ(capture.count(fmt::format("row {}, 1 keys, first key '{}'", failed_key, unanswered_key)), 1u) << capture.captured();
+    EXPECT_EQ(answers->deleted(), keys - 1);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 1u);
+}
+
 /// A trial request of 32 keys that fails for good, or stops the wave, frees its slot: afterwards two trial requests of 32
 /// keys are in flight together. Requests cost the same per key, so no round moves the size to 32.
 TEST(CASGCRedeleteConcurrency, TrialRequestsThatFailForGoodOrStopTheWaveFreeTheirSlots)
@@ -4902,7 +5105,7 @@ TEST(CASGCRedeleteConcurrency, ForeignDeleteMarkerKeepsAllAnswersAndFailsTheRoun
 namespace
 {
 
-void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
+void checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint fault_point)
 {
     struct ErrorCase
     {
@@ -4953,13 +5156,13 @@ void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
         std::atomic<size_t> pooled_chunks_ended{0};
         std::atomic<size_t> inline_chunks_ended{0};
         size_t fault_hits = 0;
-        BlobDeleteTestHooks hooks;
-        hooks.blob_chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams &, bool ended)
+        DeleteTestHooks hooks;
+        hooks.chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams &, bool ended)
         {
             if (ended)
                 ++(std::this_thread::get_id() == round_thread ? inline_chunks_ended : pooled_chunks_ended);
         };
-        hooks.wave_fault_hook = [&](BlobDeleteWaveFaultPoint point)
+        hooks.wave_fault_hook = [&](DeleteWaveFaultPoint point)
         {
             if (point != fault_point)
                 return;
@@ -4990,7 +5193,7 @@ void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
         EXPECT_EQ(apply_calls, 0u);
         ASSERT_EQ(rows->rows.size(), 1u);
         /// Both requests reached the backend. Only `CollectJobResults` fails before `addWaveStatsToRound` counts the two chunks.
-        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == BlobDeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
+        EXPECT_EQ(rows->rows.front().at("delete_chunks"), fault_point == DeleteWaveFaultPoint::CollectJobResults ? 0u : 2u);
         /// All three faults precede the count of entries without a delete outcome.
         EXPECT_EQ(progress.body_delete_failed, 0u);
         const auto after = read_state();
@@ -5004,18 +5207,18 @@ void checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint fault_point)
 
 TEST(CASGCRedeleteConcurrency, RunnerResultFailurePreservesErrorPrecedence)
 {
-    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::CollectJobResults);
+    checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint::CollectJobResults);
 }
 
 TEST(CASGCRedeleteConcurrency, FinishFailurePreservesErrorPrecedence)
 {
-    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::FinishWave);
+    checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint::FinishWave);
 }
 
-/// The detached failure list is destroyed during unwinding. The coordinator must still have the ranked request error.
+/// The detached failure list is destroyed during unwinding. The wave must still have the ranked request error.
 TEST(CASGCRedeleteConcurrency, ResultTransferFailurePreservesErrorPrecedence)
 {
-    checkWaveBookkeepingErrorPrecedence(BlobDeleteWaveFaultPoint::AfterResultStateTransfer);
+    checkWaveBookkeepingErrorPrecedence(DeleteWaveFaultPoint::AfterResultStateTransfer);
 }
 
 TEST(CASGCRedeleteConcurrency, ApplyFailurePreservesErrorPrecedence)
@@ -5318,7 +5521,7 @@ std::exception_ptr slowDown()
     return std::make_exception_ptr(DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "Please reduce your request rate."));
 }
 
-using WorkerPoint = BlobDeleteWorkerPoint;
+using WorkerPoint = DeleteWorkerPoint;
 
 class ChunkCompletionFaultTest : public ::testing::TestWithParam<WorkerPoint> {};
 
@@ -5361,15 +5564,15 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
     size_t held_ends = 0;
     size_t fault_hits = 0;
     bool held_reply_ready = false;
-    std::optional<BlobDeleteQueueSnapshot> queue_before_fault;
-    std::optional<BlobDeleteQueueSnapshot> queue_after_fault;
-    std::optional<BlobDeleteQueueSnapshot> queue_at_held_exit;
+    std::optional<DeleteQueueSnapshot> queue_before_fault;
+    std::optional<DeleteQueueSnapshot> queue_after_fault;
+    std::optional<DeleteQueueSnapshot> queue_at_held_exit;
     std::vector<String> faulted_keys;
     const auto fault_point = GetParam();
 
     std::atomic<size_t> hook_calls{0};
-    BlobDeleteTestHooks hooks;
-    hooks.blob_chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
+    DeleteTestHooks hooks;
+    hooks.chunk_hook = [&](const AdaptiveDeleteChunkSize::ChunkParams & chunk, bool ended)
     {
         ++hook_calls;
         if (chunk.kind != AdaptiveDeleteChunkSize::Kind::TrialLarger)
@@ -5388,7 +5591,7 @@ TEST_P(ChunkCompletionFaultTest, ReleasesTrialSlotAndWakesWaiter)
         else if (worker == held_worker)
             ++held_ends;
     };
-    hooks.worker_hook = [&](WorkerPoint point, std::optional<BlobDeleteQueueSnapshot> queue_snapshot)
+    hooks.worker_hook = [&](WorkerPoint point, std::optional<DeleteQueueSnapshot> queue_snapshot)
     {
         ++hook_calls;
         std::lock_guard lock(mutex);

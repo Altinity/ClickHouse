@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/Logger.h>
 #include <Common/ThreadPool_fwd.h>
 
 #include <cstddef>
@@ -54,13 +55,12 @@ struct IntentDeleteDependencies
     std::function<size_t()> get_max_keys_per_request;
     const std::function<uint64_t()> & mono_us_fn;
     uint64_t attempt_timeout_ms;
+    const LoggerPtr & logger;
     std::optional<size_t> & refuse_enqueue_at_for_test;
 };
 
-/// Join all workers before returning. On entry `max_keys_per_request` contains the limit of the first request.
-/// On return it holds the wave limit for use if the final capability probe fails.
-void runIntentDeleteWave(
-    IntentDeleteResult & result, const std::vector<WriteOnceKey> & keys, CasOperation & op,
-    size_t & max_keys_per_request, const IntentDeleteDependencies & dependencies);
+/// Join all workers before returning. Throws only before the first request is sent.
+[[nodiscard]] IntentDeleteResult runIntentDeleteJobs(
+    const std::vector<WriteOnceKey> & keys, const CasOperation & op, const IntentDeleteDependencies & dependencies);
 
 }

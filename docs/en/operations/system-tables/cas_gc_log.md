@@ -117,7 +117,7 @@ A folding round runs these phases in this order. A round writes a row only for t
 | `ReduceBlobReferences` | Merges the reference changes per GC shard: condemns blobs, creates deletion intents, spares blobs, decides deletes. |
 | `WriteFoldSeal` | Writes the new fold seal. |
 | `WritePoolStatistics` | Writes the pool statistics next to the new fold seal. A failure leaves the statistics unknown and does not fail the round. |
-| `DeleteScheduledBlobs` | Deletes the bodies of blobs whose rows were `pending` in the parent state, removes eligible deletion intents in sequential batches, including intents of spared blobs, and writes the outcome log. |
+| `DeleteScheduledBlobs` | Deletes the bodies of blobs whose rows were `pending` in the parent state, removes eligible deletion intents in concurrent batches, including intents of spared blobs, and writes the outcome log. |
 | `CommitRound` | Prunes old generations and replaces `gc/state`: the commit of the round. |
 | `ReclaimUnusedGenerations` | Deletes generations a moved run left below the retention cursor. |
 | `DeleteRemovedPartManifests` | Deletes manifests of removed parts after the commit adopted their removal. |

@@ -3728,7 +3728,7 @@ class OutOfOrderIntentDeleteBackend : public ScriptedIntentDeleteBackend
 public:
     String denied_first_key;
     String allowed_first_key;
-    String denied_suffix_key;
+    std::vector<String> denied_suffix_keys;
     std::atomic<size_t> lost_replies{0};
     std::atomic<size_t> denials{0};
     std::atomic<size_t> applied_ranges{0};
@@ -3737,17 +3737,17 @@ public:
     {
         if (denied_first_key.empty() || keys.empty())
             return IntentBackend::removeManyWriteOnce(keys, access);
-        if (!denied_suffix_key.empty() && keys.front().str() == denied_suffix_key)
+        if (std::ranges::contains(denied_suffix_keys, keys.front().str()))
         {
             ++denials;
             throw DB::Exception(DB::ErrorCodes::READONLY, "intent suffix denied");
         }
         if (keys.front().str() == denied_first_key)
         {
-            if (!denied_suffix_key.empty() && access.attemptNo() > 1)
+            if (!denied_suffix_keys.empty() && access.attemptNo() > 1)
                 return IntentBackend::removeManyWriteOnce(keys, access);
             denied_request.arriveAndWait();
-            if (!denied_suffix_key.empty())
+            if (!denied_suffix_keys.empty())
             {
                 IntentBackend::removeManyWriteOnce(keys, access);
                 ++lost_replies;
@@ -3997,11 +3997,12 @@ TEST(CASGcIntents, LostParallelReplyAndDeniedSuffixCreditOnlyConfirmedPositions)
     run.startSend({});
     backend->denied_first_key = run.keys[0];
     backend->allowed_first_key = run.keys[4];
-    backend->denied_suffix_key = run.keys[1];
+    backend->denied_suffix_keys = {run.keys[1], run.keys[2], run.keys[3]};
 
-    expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, run.keys[1], [&] { run.pool.round(); });
+    expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, "intent suffix denied", [&] { run.pool.round(); });
     EXPECT_EQ(backend->lost_replies.load(), 1u);
-    EXPECT_EQ(backend->denials.load(), 1u);
+    EXPECT_GE(backend->denials.load(), 1u);
+    EXPECT_LE(backend->denials.load(), 2u);
     EXPECT_EQ(backend->applied_ranges.load(), 1u);
     run.expectPreviousFold();
     ASSERT_TRUE(run.delete_phase);
