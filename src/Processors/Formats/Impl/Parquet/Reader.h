@@ -663,10 +663,9 @@ struct Reader
     /// May assign dictionary_page_prefetch.
     void determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out, MemoryUsageDiff & diff);
     /// Split `data_pages_prefetch` into the pages that intersect the row group's surviving ranges.
-    /// `header_check_columns` is null for the normal decode split. Otherwise it marks columns whose
-    /// constant subgroups need page-header bytes, and the split records on each page whether a later
-    /// header check or a later decode needs it. Page bodies stay on this handle.
-    void splitDataPagesPrefetch(ColumnChunk & column, const RowGroup & row_group, size_t column_idx, const std::vector<uint8_t> * header_check_columns);
+    /// Used when every kept page is decoded. Constant-subgroup scans split through
+    /// `ensureDataPagesSplitThrough` instead, which also records whether a page needs a header check.
+    void splitDataPagesPrefetch(ColumnChunk & column, const RowGroup & row_group);
     /// Byte window kept live by a constant-subgroup scan. A remote read task is four times
     /// `remote_read_min_bytes_for_seek`, 16 MiB by default. Keeping that whole task live together
     /// with the Column Index and Offset Index exceeds a memory cap the decode path still passes.
@@ -722,9 +721,26 @@ struct Reader
         ColumnChunk & column, const PrimitiveColumnInfo & column_info,
         const RowSubgroup & row_subgroup, const RowGroup & row_group);
 
+    /// First `data_pages` index that can overlap a subgroup starting at `subgroup_start`.
+    /// `first_row_index` is strictly increasing, so the page before the first later start may
+    /// still cover the subgroup start.
+    size_t firstDataPageOverlappingSubgroup(const ColumnChunk & column, size_t subgroup_start) const;
+
     /// Row count stored in a data page header, or empty when the page type does not give one.
     /// Shared by `initializeDataPage` and the constant-subchunk header check.
     std::optional<size_t> pageRowCountFromHeader(const parq::PageHeader & header, const PrimitiveColumnInfo & column_info) const;
+
+    /// Deserialize a page header and check its type, encodings, and compressed size sign.
+    /// Does not require the compressed body to be present, so a header prefix can call this.
+    parq::PageHeader parseAndCheckPageHeader(const char * data, size_t size, size_t & header_size) const;
+
+    /// Validate fields of an already deserialized page header.
+    void checkPageHeaderFields(const parq::PageHeader & header) const;
+
+    /// Require a parsed page header's row count to equal the Offset Index span.
+    void checkConstantPageRowCount(
+        const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+        size_t page_idx, size_t row_group_num_rows, const parq::PageHeader & header) const;
 
     /// Parse one page header and require its row count to equal the Offset Index span.
     void checkConstantPageHeader(
