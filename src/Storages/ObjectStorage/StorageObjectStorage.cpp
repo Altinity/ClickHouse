@@ -157,7 +157,7 @@ StorageObjectStorage::StorageObjectStorage(
     bool is_datalake_query,
     bool distributed_processing_,
     ASTPtr partition_by_,
-    ASTPtr /*order_by_*/,
+    ASTPtr order_by_,
     bool is_table_function_,
     bool lazy_init,
     bool updated_configuration,
@@ -168,6 +168,7 @@ StorageObjectStorage::StorageObjectStorage(
     , format_settings(format_settings_)
     , distributed_processing(distributed_processing_)
     , is_table_function(is_table_function_)
+    , order_by(order_by_ ? order_by_->clone() : nullptr)
     , log(getLogger(fmt::format("Storage{}({})", configuration->getEngineName(), table_id_.getFullTableName())))
     , catalog(catalog_)
     , catalog_auth_token(catalog_ && context ? context->getForwardedAuthToken() : DB::ForwardedAuthTokenPtr{})
@@ -890,7 +891,19 @@ StorageMetadataHandle StorageObjectStorage::getExportDestinationMetadata(
 {
     auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
 
-    if (!isDataLake() || !iceberg_metadata_json || iceberg_metadata_json->empty())
+    /// A plain table does not keep its `ORDER BY` as a sorting key, as it is not used for anything else.
+    if (!isDataLake())
+    {
+        if (!order_by)
+            return metadata_snapshot;
+
+        auto export_metadata = std::make_shared<StorageInMemoryMetadata>(*metadata_snapshot);
+        export_metadata->sorting_key = KeyDescription::getKeyFromAST(
+            order_by, export_metadata->getColumns(), export_metadata->virtuals, local_context);
+        return export_metadata;
+    }
+
+    if (!iceberg_metadata_json || iceberg_metadata_json->empty())
         return metadata_snapshot;
 
     /// The columns of the table in memory are the ones it was declared with until a query reloads them from the Iceberg

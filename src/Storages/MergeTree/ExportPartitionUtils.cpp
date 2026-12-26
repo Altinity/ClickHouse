@@ -50,6 +50,8 @@
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTExpressionList.h>
+#include <Poco/String.h>
+#include <fmt/ranges.h>
 #include <Functions/CastOverloadResolver.h>
 #include <Functions/IFunction.h>
 #include <Interpreters/castColumn.h>
@@ -1128,7 +1130,251 @@ namespace
                 destination_output, minmax_column_names, minmax_column_types, minmax, partition_id, context);
         }
     }
+
+    enum class SortDirection
+    {
+        ASCENDING,
+        DESCENDING,
+    };
+
+    SortDirection getSortDirection(const KeyDescription & key, size_t position)
+    {
+        /// An empty `reverse_flags` means that no element of the key is descending.
+        return !key.reverse_flags.empty() && key.reverse_flags.at(position) ? SortDirection::DESCENDING : SortDirection::ASCENDING;
+    }
+
+    SortDirection reverseSortDirection(SortDirection direction)
+    {
+        return direction == SortDirection::ASCENDING ? SortDirection::DESCENDING : SortDirection::ASCENDING;
+    }
+
+    /// An export keeps the row order of a part, so the destination sort order `(d_0, ..., d_{k-1})` holds exactly when
+    /// the source sorting key `(s_0, ..., s_{n-1})` has `k <= n` and every `d_i` is `s_i` or a monotonic function of it,
+    /// in the same direction. A non-strict function (`day`) is only allowed as the last element. An empty destination
+    /// sort order is always accepted.
+    /// `destination_nulls_first`, if not empty, is the `null-order` of each destination element; `MergeTree` stores
+    /// NULLs last for an ascending element and first for a descending one.
+    void verifySortKeyCompatibility(
+        const StorageInMemoryMetadata & source_metadata,
+        const KeyDescription & destination_key,
+        const std::vector<bool> & destination_nulls_first,
+        const ContextPtr & context)
+    {
+        const auto & source_key = source_metadata.getSortingKey();
+        const size_t source_size = source_key.column_names.size();
+        const size_t destination_size = destination_key.column_names.size();
+
+        if (destination_size == 0)
+            return;
+
+        if (destination_size > source_size)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Cannot export: the destination sort order has {} elements ({}), which is more than the {} elements "
+                "of the source sorting key ({}), so the exported data is not sorted by it.",
+                destination_size, fmt::join(destination_key.column_names, ", "),
+                source_size, fmt::join(source_key.column_names, ", "));
+
+        const auto & destination_dag = destination_key.expression->getActionsDAG();
+        const auto source_dag = ActionsDAG::cloneSubDAG(
+            source_key.expression->getActionsDAG().findInOutputs(source_key.column_names), /*remove_aliases=*/ true);
+
+        const auto & source_outputs = source_dag.getOutputs();
+        const auto matches = matchTrees(source_outputs, destination_dag);
+        const auto destination_outputs = destination_dag.findInOutputs(destination_key.column_names);
+
+        const auto & source_columns = source_metadata.getColumns();
+
+        for (size_t i = 0; i < destination_size; ++i)
+        {
+            const auto * destination_output = destination_outputs[i];
+            const auto & destination_name = destination_key.column_names[i];
+            const auto & source_name = source_key.column_names[i];
+
+            const auto match_it = matches.find(destination_output);
+            if (match_it == matches.end() || !match_it->second.node)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') is neither the source sorting key element "
+                    "{} ('{}') nor a monotonic function of it, so the exported data is not sorted by it. "
+                    "The destination sort order has to be a prefix of the source sorting key ({}).",
+                    i, destination_name, i, source_name, fmt::join(source_key.column_names, ", "));
+
+            const auto & match = match_it->second;
+
+            if (match.node != source_outputs[i])
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') does not correspond to the source sorting key "
+                    "element {} ('{}'), so the exported data is not sorted by it. "
+                    "The destination sort order has to be a prefix of the source sorting key ({}).",
+                    i, destination_name, i, source_name, fmt::join(source_key.column_names, ", "));
+
+            /// The destination expression is evaluated over the destination types, so a column of another type than the
+            /// source one is cast first, and a cast can reorder the values (a String column cast to an integer, for instance).
+            /// It is accepted only when it is a monotonic function of a source column that is the sorting key element itself,
+            /// so that it composes with the monotonicity of the destination expression, which `matchTrees` found over the
+            /// destination column.
+            int cast_direction = 1;
+            bool cast_is_strict = true;
+            const auto required_columns = ActionsDAG::cloneSubDAG({destination_output}, /*remove_aliases=*/ true).getRequiredColumns();
+            for (const auto & required : required_columns)
+            {
+                const auto source_column = source_columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, required.name);
+                if (!source_column)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') uses the column '{}', which is not a column "
+                        "of the source table.", i, destination_name, required.name);
+
+                if (isSameTypeForPartitioning(source_column->type, required.type))
+                    continue;
+
+                if (required_columns.size() != 1 || source_outputs[i]->type != ActionsDAG::ActionType::INPUT)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') uses the column '{}' with the type {}, which "
+                        "is not the type {} of the source column, so the exported data may not be sorted by it. "
+                        "A different type is only supported for a source sorting key element that is a column.",
+                        i, destination_name, required.name, required.type->getName(), source_column->type->getName());
+
+                const auto cast_function = createInternalCast(
+                    {source_column->type, required.name}, required.type, CastType::nonAccurate, {}, context);
+                if (!cast_function->hasInformationAboutMonotonicity())
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') casts the column '{}' from {} to {}, and the "
+                        "cast is not known to keep the order of the values, so the exported data may not be sorted by it.",
+                        i, destination_name, required.name, source_column->type->getName(), required.type->getName());
+
+                const auto cast_monotonicity = cast_function->getMonotonicityForRange(*source_column->type, {}, {});
+                if (!cast_monotonicity.is_monotonic)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the destination sort order element {} ('{}') casts the column '{}' from {} to {}, and the "
+                        "cast does not keep the order of the values, so the exported data may not be sorted by it.",
+                        i, destination_name, required.name, source_column->type->getName(), required.type->getName());
+
+                cast_direction = cast_monotonicity.is_positive ? 1 : -1;
+                cast_is_strict = cast_monotonicity.is_strict;
+            }
+
+            const int monotonicity_direction = (match.monotonicity ? match.monotonicity->direction : 1) * cast_direction;
+            const bool is_strict = (match.monotonicity ? match.monotonicity->strict : true) && cast_is_strict;
+            const auto source_direction = getSortDirection(source_key, i);
+            const auto destination_direction = getSortDirection(destination_key, i);
+            const auto effective_source_direction = monotonicity_direction < 0 ? reverseSortDirection(source_direction) : source_direction;
+
+            if (effective_source_direction != destination_direction)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') is {}, but the source sorting key element {} "
+                    "('{}') makes the exported data sorted in the {} direction.",
+                    i, destination_name, magic_enum::enum_name(destination_direction), i, source_name,
+                    magic_enum::enum_name(effective_source_direction));
+
+            if (!is_strict && i + 1 < destination_size)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export: the destination sort order element {} ('{}') is a non-strictly monotonic function of the "
+                    "source sorting key element {} ('{}'), so the rows tied on it are not ordered by the elements that follow it "
+                    "in the destination sort order. It can only be the last element.",
+                    i, destination_name, i, source_name);
+
+            if (!destination_nulls_first.empty() && isNullableOrLowCardinalityNullable(source_key.data_types.at(i)))
+            {
+                const bool source_nulls_first = source_direction == SortDirection::DESCENDING;
+                if (destination_nulls_first.at(i) != source_nulls_first)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export: the source sorting key element {} ('{}') is Nullable and stores NULLs {}, but the "
+                        "destination sort order element {} ('{}') declares `{}`.",
+                        i, source_name, source_nulls_first ? "first" : "last", i, destination_name,
+                        destination_nulls_first.at(i) ? "nulls-first" : "nulls-last");
+            }
+        }
+    }
 }
+
+    void verifyPlainSortOrderCompatibility(
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const ContextPtr & context)
+    {
+        verifySortKeyCompatibility(*source_metadata, destination_metadata->getSortingKey(), /*destination_nulls_first=*/ {}, context);
+    }
+
+#if USE_AVRO
+    namespace
+    {
+        /// The default sort order of an Iceberg table as a ClickHouse key, and the `null-order` of each field.
+        /// The Iceberg read path drops the fields it cannot represent (a multi-argument or an unknown transform) and keeps
+        /// the prefix before them, which is a weaker order, so here a key with fewer elements than fields is an error.
+        KeyDescription getIcebergSortKey(
+            const Poco::JSON::Object::Ptr & metadata_object,
+            const NamesAndTypesList & destination_columns,
+            const ContextPtr & context,
+            std::vector<bool> & nulls_first)
+        {
+            if (!metadata_object->has(Iceberg::f_default_sort_order_id) || !metadata_object->has(Iceberg::f_sort_orders))
+                return {};
+
+            const auto sort_order_id = metadata_object->getValue<Int64>(Iceberg::f_default_sort_order_id);
+            const auto sort_orders = metadata_object->getArray(Iceberg::f_sort_orders);
+
+            Poco::JSON::Object::Ptr sort_order;
+            for (UInt32 i = 0; i < sort_orders->size(); ++i)
+            {
+                auto candidate = sort_orders->getObject(i);
+                if (candidate->getValue<Int64>(Iceberg::f_order_id) == sort_order_id)
+                {
+                    sort_order = candidate;
+                    break;
+                }
+            }
+
+            if (!sort_order)
+            {
+                /// The order 0 stands for an unsorted table and does not have to be listed.
+                if (sort_order_id == 0)
+                    return {};
+
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export to Iceberg table: the default sort order {} is not among its sort orders.", sort_order_id);
+            }
+
+            const auto fields = sort_order->getArray(Iceberg::f_fields);
+            if (!fields || fields->size() == 0)
+                return {};
+
+            for (UInt32 i = 0; i < fields->size(); ++i)
+            {
+                const auto field = fields->getObject(i);
+                if (!field->has("null-order"))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                        "Cannot export to Iceberg table: the destination sort order field {} has no `null-order`.", i);
+                nulls_first.push_back(Poco::toLower(field->getValue<String>("null-order")) == "nulls-first");
+            }
+
+            auto key = Iceberg::getSortingKeyDescriptionFromMetadata(metadata_object, destination_columns, context);
+            if (key.column_names.size() != fields->size())
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Cannot export to Iceberg table: only {} of the {} fields of the destination sort order can be represented "
+                    "as a ClickHouse key (a multi-argument transform or a transform with no ClickHouse equivalent).",
+                    key.column_names.size(), fields->size());
+
+            return key;
+        }
+    }
+
+    void verifyDestinationIcebergSortOrderCompatibility(
+        const std::string & iceberg_metadata_json,
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const ContextPtr & context)
+    {
+        Poco::JSON::Parser parser; /// For some reason base/base/JSON.h can not parse this json file
+        const auto metadata_object = parser.parse(iceberg_metadata_json).extract<Poco::JSON::Object::Ptr>();
+
+        /// Built over the destination types the metadata defines, not the in-memory columns of the destination table.
+        std::vector<bool> nulls_first;
+        const auto destination_key = getIcebergSortKey(
+            metadata_object, destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypesList(), context, nulls_first);
+
+        verifySortKeyCompatibility(*source_metadata, destination_key, nulls_first, context);
+    }
+
+#endif
 
 #if USE_AVRO
     void verifyIcebergPartitionCompatibility(

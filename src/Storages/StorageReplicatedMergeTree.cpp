@@ -8907,6 +8907,12 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
             partition_id,
             query_context);
 
+        ExportPartitionUtils::verifyDestinationIcebergSortOrderCompatibility(
+            manifest.iceberg_metadata_json,
+            src_snapshot,
+            destination_snapshot,
+            query_context);
+
         /// The commit may happen after the exported parts were merged and removed (for instance across a restart),
         /// so the partition source values are taken from them now and stored with the task.
         manifest.iceberg_partition_source = ExportPartitionUtils::serializePartitionSourceBlock(
@@ -8924,6 +8930,7 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
     {
         ExportPartitionUtils::verifyPlainPartitionCompatibility(
             src_snapshot, destination_snapshot, parts, partition_id, query_context);
+        ExportPartitionUtils::verifyPlainSortOrderCompatibility(src_snapshot, destination_snapshot, query_context);
     }
 
     ops.emplace_back(zkutil::makeCreateRequest(
