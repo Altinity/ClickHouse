@@ -412,7 +412,7 @@ void ReadManager::finishRowSubgroupStage(size_t row_group_idx, size_t row_subgro
                 break;
             if (step_idx > 0 && step_idx <= reader.steps.size())
             {
-                reader.applyPrewhere(row_subgroup, row_group, step_idx);
+                reader.applyPrewhere(row_subgroup, row_group, step_idx, diff);
 
                 size_t next_step = (step_idx < reader.steps.size()) ? step_idx + 1 : 0;
                 if (next_step > 0)
@@ -1332,9 +1332,12 @@ ReadManager::ReadResult ReadManager::read()
     RowGroup & row_group = reader.row_groups.at(task.row_group_idx);
     RowSubgroup & row_subgroup = row_group.subgroups.at(task.row_subgroup_idx);
     chassert(row_subgroup.stage == ReadStage::Deliver);
+    /// Delivery forms deferred constants here. The ColumnData charge stays at the scheduler
+    /// estimate until the subgroup is cleared below; prewhere is the caller that must reconcile.
+    MemoryUsageDiff diff(ReadStage::Deliver);
     Columns output_columns(reader.sample_block->columns());
     for (size_t i = 0; i < output_columns.size(); ++i)
-        output_columns[i] = std::move(reader.getOrFormOutputColumn(row_subgroup, i));
+        output_columns[i] = std::move(reader.getOrFormOutputColumn(row_subgroup, i, diff));
     Chunk chunk(std::move(output_columns), row_subgroup.filter.rows_pass);
     BlockMissingValues block_missing_values = std::move(row_subgroup.block_missing_values);
 
@@ -1382,7 +1385,6 @@ ReadManager::ReadResult ReadManager::read()
     size_t virtual_bytes_read = selected_columns_compressed_bytes * row_subgroup.filter.rows_total / std::max(size_t(1), size_t(row_group.meta->num_rows));
 
     /// This updates `memory_usage` of previous stages, which may allow more tasks to be scheduled.
-    MemoryUsageDiff diff(ReadStage::Deliver);
     finishRowSubgroupStage(task.row_group_idx, task.row_subgroup_idx, ReadStage::Deliver, /*step_idx=*/ 0, diff);
     flushMemoryUsageDiff(std::move(diff));
 

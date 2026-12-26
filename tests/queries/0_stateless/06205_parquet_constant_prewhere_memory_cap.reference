@@ -1,0 +1,5 @@
+-- decode and constant PREWHERE both pass the same memory cap
+400000	1638400000
+400000	1638400000
+-- constant PREWHERE used whole-chunk constants
+1

@@ -753,9 +753,9 @@ struct Reader
     /// The caller is responsible for caching the result (in RowSubGroup::output) to make sure this
     /// is not called again for the moved-out columns.
     MutableColumnPtr formOutputColumn(RowSubgroup & row_subgroup, size_t output_column_idx, size_t num_rows);
-    ColumnPtr & getOrFormOutputColumn(RowSubgroup & row_subgroup, size_t idx_in_output_block);
+    ColumnPtr & getOrFormOutputColumn(RowSubgroup & row_subgroup, size_t idx_in_output_block, MemoryUsageDiff & diff);
 
-    void applyPrewhere(RowSubgroup & row_subgroup, const RowGroup & row_group, size_t step_idx);
+    void applyPrewhere(RowSubgroup & row_subgroup, const RowGroup & row_group, size_t step_idx, MemoryUsageDiff & diff);
 
 private:
     struct BloomFilterLookup : public KeyCondition::BloomFilter

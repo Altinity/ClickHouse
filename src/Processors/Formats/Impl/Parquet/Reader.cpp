@@ -2827,6 +2827,14 @@ double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const
         /// Fixed-size values, e.g. numbers or FixedString.
         res = 1. * static_cast<double>(column_info.output_type->getMaximumSizeOfValueInMemory())
             * static_cast<double>(column.meta->meta_data.num_values) / static_cast<double>(row_group.meta->num_rows);
+    else if (column.is_constant && column.constant_value.getType() == Field::Types::String)
+    {
+        /// A whole-chunk constant is known before `ColumnData` is scheduled, and that path skips
+        /// the dictionary. Without `size_statistics`, `estimateAverageStringLengthPerRow` would
+        /// otherwise keep the 20-byte fallback for the whole scan, and `PREWHERE` would form the
+        /// real `String` while later subgroups were still admitted against that fallback.
+        res = static_cast<double>(column.constant_value.safeGet<String>().size());
+    }
     else
         res = estimateAverageStringLengthPerRow(column, row_group);
 
@@ -3417,7 +3425,8 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         chassert(prev_count > 0);
         /// Leave the full column unformed. The reader can finish constant subgroups before the
         /// consumer takes them, and `getOrFormOutputColumn` builds the column when prewhere or
-        /// delivery needs it. The scheduler estimate stays charged until the subgroup is cleared.
+        /// delivery needs it. The `ColumnData` charge already uses the constant string length, and
+        /// prewhere raises that charge if the formed column is larger.
         return;
     }
     /// Allocate columns for values, null map, and array offsets.
@@ -4374,7 +4383,7 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
     return res;
 }
 
-ColumnPtr & Reader::getOrFormOutputColumn(RowSubgroup & row_subgroup, size_t idx_in_output_block)
+ColumnPtr & Reader::getOrFormOutputColumn(RowSubgroup & row_subgroup, size_t idx_in_output_block, MemoryUsageDiff & diff)
 {
     chassert(row_subgroup.filter.rows_pass > 0);
     const auto & output_idx = sample_block_to_output_columns_idx.at(idx_in_output_block);
@@ -4388,14 +4397,32 @@ ColumnPtr & Reader::getOrFormOutputColumn(RowSubgroup & row_subgroup, size_t idx
         chassert(state.column || info.primitive_start == info.primitive_end
             || (info.is_primitive && row_subgroup.columns.at(info.primitive_start).is_constant));
         if (!state.column)
+        {
             state.column = formOutputColumn(row_subgroup, *output_idx, row_subgroup.filter.rows_pass);
+            /// Prewhere forms a deferred constant while the subgroup is still charged at the
+            /// scheduler estimate. A dictionary `String` without `size_statistics` falls back to
+            /// 20 bytes/row, and the whole-chunk constant path skips the dictionary that would
+            /// have supplied the real length. Raise the charge to the formed column before later
+            /// subgroups are admitted. Delivery forms the column after the consumer is ready to
+            /// take it, and that `MemoryUsageDiff` is on the Deliver stage, which cannot grow a
+            /// ColumnData charge.
+            if (diff.cur_stage == ReadStage::ColumnData && info.is_primitive
+                && row_subgroup.columns.at(info.primitive_start).is_constant)
+            {
+                ColumnSubchunk & subchunk = row_subgroup.columns.at(info.primitive_start);
+                size_t actual_bytes = state.column->allocatedBytes();
+                size_t already_charged = subchunk.column_and_offsets_memory.charged();
+                if (actual_bytes > already_charged)
+                    subchunk.column_and_offsets_memory.add(actual_bytes - already_charged, &diff);
+            }
+        }
     }
     chassert(state.column);
     chassert(state.column->size() == row_subgroup.filter.rows_pass);
     return state.column;
 }
 
-void Reader::applyPrewhere(RowSubgroup & row_subgroup, const RowGroup & row_group, size_t step_idx)
+void Reader::applyPrewhere(RowSubgroup & row_subgroup, const RowGroup & row_group, size_t step_idx, MemoryUsageDiff & diff)
 {
     {
         const Step & step = steps.at(step_idx - 1);
@@ -4404,7 +4431,7 @@ void Reader::applyPrewhere(RowSubgroup & row_subgroup, const RowGroup & row_grou
         for (size_t idx_in_output_block : step.input_idxs)
         {
             const ColumnWithTypeAndName & col = extended_sample_block.getByPosition(idx_in_output_block);
-            block.insert({getOrFormOutputColumn(row_subgroup, idx_in_output_block), col.type, col.name});
+            block.insert({getOrFormOutputColumn(row_subgroup, idx_in_output_block, diff), col.type, col.name});
         }
         addDummyColumnWithRowCount(block, row_subgroup.filter.rows_pass);
 
