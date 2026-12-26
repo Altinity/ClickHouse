@@ -325,6 +325,7 @@ namespace FailPoints
     extern const char replicated_table_remove_zk_before_final_multi[];
     extern const char rmt_restore_replica_pause_before_metadata_version_raise[];
     extern const char check_table_inject_retryable_zk_error[];
+    extern const char export_partition_throw_after_validation[];
 }
 
 namespace ErrorCodes
@@ -8784,7 +8785,8 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
     /// check if entry already exists
     ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
     ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperExists);
-    if (zookeeper->exists(partition_exports_path))
+    const bool export_entry_exists = zookeeper->exists(partition_exports_path);
+    if (export_entry_exists)
     {
         LOG_INFO(log, "Export with key {} is already exported or it is being exported", export_key);
 
@@ -8793,14 +8795,8 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
             throw Exception(ErrorCodes::EXPORT_PARTITION_ALREADY_EXPORTED, "Export with key {} already exported or it is being exported. Set `export_merge_tree_partition_force_export` to overwrite it.", export_key);
         }
 
-        LOG_INFO(log, "Overwriting export with key {}", export_key);
-
-        /// Not putting in ops (same transaction) because we can't construct a "tryRemoveRecursive" request.
-        /// It is possible that the zk being used does not support RemoveRecursive requests.
-        /// It is ok for this to be non transactional. Worst case scenario an on-going export is going to be killed and a new task won't be scheduled.
-        ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
-        ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRemoveRecursive);
-        zookeeper->tryRemoveRecursive(partition_exports_path);
+        /// The existing entry is purged only after the new request is fully validated (see below),
+        /// otherwise an invalid request would destroy a valid in-progress export and then fail.
     }
 
     Coordination::Requests ops;
@@ -8970,6 +8966,26 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
         fs::path(partition_exports_path) / "status", 
         "PENDING", 
         zkutil::CreateMode::Persistent));
+
+    /// All the validation is done at this point, nothing below can reject the request for reasons
+    /// other than ZooKeeper errors or a concurrent request.
+    fiu_do_on(FailPoints::export_partition_throw_after_validation,
+    {
+        throw Exception(ErrorCodes::FAULT_INJECTED,
+            "Failpoint: simulating exception after validating the export of key {}", export_key);
+    });
+
+    if (export_entry_exists)
+    {
+        LOG_INFO(log, "Overwriting export with key {}", export_key);
+
+        /// Not putting in ops (same transaction) because we can't construct a "tryRemoveRecursive" request.
+        /// It is possible that the zk being used does not support RemoveRecursive requests.
+        /// It is ok for this to be non transactional. Worst case scenario an on-going export is going to be killed and a new task won't be scheduled.
+        ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
+        ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRemoveRecursive);
+        zookeeper->tryRemoveRecursive(partition_exports_path);
+    }
 
     ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
     ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperMulti);

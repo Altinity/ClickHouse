@@ -2,11 +2,13 @@ import time
 import uuid
 
 from helpers.export_partition_helpers import (
+    export_transaction_id,
     setup_source_tables,
     skip_if_remote_database_disk_enabled,
     wait_for_exception_count,
     wait_for_export_status,
     wait_for_export_to_start,
+    wait_for_new_export_transaction,
 )
 from helpers.network import PartitionManager
 
@@ -875,3 +877,81 @@ def test_export_task_timeout_kills_stuck_pending_task(cluster, source_engine):
         f"SELECT count() FROM s3(s3_conn, filename='{s3_table}/commit_2020_*', format=LineAsString)"
     ) == "0\n", "Commit file exists despite the task timeout"
     assert node.query(f"SELECT count() FROM {s3_table} WHERE year = 2020") == "0\n"
+
+
+def test_force_export_failing_validation_keeps_existing_export(cluster):
+    """A forced `EXPORT PARTITION` must not purge the existing export before the new request is
+    fully validated. The failpoint makes the request fail after all the validation passed, which
+    is the latest point at which a request can still be rejected for a reason of its own."""
+    skip_if_remote_database_disk_enabled(cluster)
+    node = cluster.instances["replica1"]
+
+    postfix = str(uuid.uuid4()).replace("-", "_")
+    mt_table = f"force_failing_validation_mt_table_{postfix}"
+    s3_table = f"force_failing_validation_s3_table_{postfix}"
+
+    create_tables_and_insert_data(node, mt_table, s3_table, "replica1")
+
+    export_zk_path = f"/clickhouse/tables/{mt_table}/exports/2020.default.{s3_table}"
+
+    def zk_transaction_id():
+        return node.query(
+            f"SELECT JSONExtractString(value, 'transaction_id') FROM system.zookeeper"
+            f" WHERE path = '{export_zk_path}' AND name = 'metadata.json'"
+        ).strip()
+
+    minio_ip = cluster.minio_ip
+    minio_port = cluster.minio_port
+
+    with PartitionManager() as pm:
+        # Keep the first export in progress by cutting the node off from MinIO
+        pm.add_rule({
+            "instance": node,
+            "destination": node.ip_address,
+            "protocol": "tcp",
+            "source_port": minio_port,
+            "action": "REJECT --reject-with tcp-reset",
+        })
+        pm.add_rule({
+            "instance": node,
+            "destination": minio_ip,
+            "protocol": "tcp",
+            "destination_port": minio_port,
+            "action": "REJECT --reject-with tcp-reset",
+        })
+
+        node.query(
+            f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}"
+        )
+        wait_for_export_status(node, mt_table, s3_table, "2020", "PENDING")
+
+        original_transaction_id = zk_transaction_id()
+        assert original_transaction_id, "The export entry is missing in ZooKeeper"
+
+        node.query("SYSTEM ENABLE FAILPOINT export_partition_throw_after_validation")
+
+        error = node.query_and_get_error(
+            f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}"
+            f" SETTINGS export_merge_tree_partition_force_export = 1"
+        )
+        assert "FAULT_INJECTED" in error, error
+
+        # The rejected request must have left the in-progress export untouched
+        assert zk_transaction_id() == original_transaction_id, (
+            "The failed forced export purged the existing export"
+        )
+        assert export_transaction_id(node, mt_table, s3_table, "2020") == original_transaction_id
+        wait_for_export_status(node, mt_table, s3_table, "2020", "PENDING")
+
+        # The failpoint is ONCE, so a forced export now goes through and replaces the entry
+        node.query(
+            f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}"
+            f" SETTINGS export_merge_tree_partition_force_export = 1"
+        )
+        new_transaction_id = zk_transaction_id()
+        assert new_transaction_id and new_transaction_id != original_transaction_id, (
+            "The valid forced export did not replace the existing export"
+        )
+        wait_for_new_export_transaction(
+            node, mt_table, s3_table, "2020", original_transaction_id
+        )
