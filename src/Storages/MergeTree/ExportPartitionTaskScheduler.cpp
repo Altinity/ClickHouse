@@ -258,13 +258,24 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
 
                 scheduled_exports_count++;
             }
-            catch (const Exception &)
+            catch (const Exception & e)
             {
                 tryLogCurrentException(__PRETTY_FUNCTION__);
+
+                /// The destination or source schema (or partitioning) can change between the moment the export is accepted
+                /// and the moment a part is dispatched. `exportPartToTable` validates it synchronously, so such a failure
+                /// never reaches the completion callback. It is deterministic, so retrying cannot help: fail the whole task
+                /// right away (and record the exception) instead of leaving it PENDING until the absolute timeout.
+                /// This also releases the lock, as part of the same multi.
+                if (ExportPartitionUtils::isNonRetryableExportError(e.code()))
+                {
+                    handlePartExportFailure(zk_part_name, fs::path(storage.zookeeper_path) / "exports" / key, zk, e, manifest);
+                }
+
                 ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
                 ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRemove);
                 zk->tryRemove(fs::path(storage.zookeeper_path) / "exports" / key / "locks" / zk_part_name);
-                /// Dispatch-time failure (e.g. Keeper node full). We do not arm the local
+                /// Retryable dispatch-time failure (e.g. Keeper node full). We do not arm the local
                 /// back-off here: the export never started, so the part stays immediately
                 /// eligible for this or another replica on the next tick.
             }

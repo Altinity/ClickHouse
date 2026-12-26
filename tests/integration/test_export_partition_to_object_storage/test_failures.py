@@ -823,6 +823,50 @@ def test_dispatch_fails_when_destination_schema_incompatible(cluster):
         node.query(f"SYSTEM START MOVES {mt_table}")
 
 
+def test_replicated_dispatch_fails_when_destination_schema_changes_after_acceptance(cluster):
+    """The destination schema changes between the moment `EXPORT PARTITION` is accepted and the moment a part is
+    dispatched. The schema validation throws synchronously while dispatching, so the task must be failed right away
+    (and the exception recorded) rather than staying PENDING until the absolute task timeout."""
+    node = cluster.instances["replica1"]
+
+    postfix = str(uuid.uuid4()).replace("-", "_")
+    mt_table = f"repl_dispatch_schema_mt_{postfix}"
+    s3_table = f"repl_dispatch_schema_s3_{postfix}"
+
+    create_tables_and_insert_data(node, mt_table, s3_table, "replica1", engine="ReplicatedMergeTree")
+
+    node.query(f"SYSTEM STOP MOVES {mt_table}")
+    try:
+        # The default task timeout is far longer than the wait below, so reaching FAILED proves the task was not
+        # left to time out.
+        node.query(f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}")
+        wait_for_export_to_start(node, mt_table, s3_table, "2020")
+
+        node.query(f"DROP TABLE {s3_table} SYNC")
+        # An extra destination column is always rejected (the source has only id and year).
+        node.query(
+            f"CREATE TABLE {s3_table} (id UInt64, year UInt16, extra String) "
+            f"ENGINE = S3(s3_conn, filename='{s3_table}', format=Parquet, partition_strategy='hive') "
+            f"PARTITION BY year"
+        )
+        node.query(f"SYSTEM START MOVES {mt_table}")
+
+        wait_for_export_status(node, mt_table, s3_table, "2020", "FAILED", timeout=60)
+
+        last_exceptions = node.query(
+            f"SELECT last_exception_per_replica FROM system.partition_exports"
+            f" WHERE source_table = '{mt_table}'"
+            f"   AND destination_table = '{s3_table}'"
+            f"   AND partition_id = '2020'"
+        ).strip()
+        assert last_exceptions not in ("", "[]"), (
+            "Expected an exception to be recorded for the schema mismatch"
+        )
+        assert node.query(f"SELECT count() FROM {s3_table} WHERE year = 2020") == "0\n"
+    finally:
+        node.query(f"SYSTEM START MOVES {mt_table}")
+
+
 def test_export_task_timeout_kills_stuck_pending_task(cluster, source_engine):
     """A task that cannot make progress is torn down by the absolute task timeout, and the reason
     is reported through the system table rather than being silently dropped."""
