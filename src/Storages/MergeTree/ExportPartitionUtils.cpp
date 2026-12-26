@@ -1179,10 +1179,6 @@ namespace
         const auto source_dag = ActionsDAG::cloneSubDAG(
             source_key.expression->getActionsDAG().findInOutputs(source_key.column_names), /*remove_aliases=*/ true);
 
-        if (source_dag.hasArrayJoin() || destination_dag.hasArrayJoin())
-            throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                "Cannot export: a sort order containing ARRAY JOIN is not supported.");
-
         const auto & source_outputs = source_dag.getOutputs();
         const auto matches = matchTrees(source_outputs, destination_dag);
         const auto destination_outputs = destination_dag.findInOutputs(destination_key.column_names);
