@@ -253,6 +253,9 @@ private:
     {
         /// Pre-registered ranges. Sorted and immutable after finalizeRanges().
         std::vector<RangeState> ranges;
+        /// Ranges whose `request` is still set. `releaseFinishedRequests` clears the set when this
+        /// reaches zero, without rescanning the ranges once per released page.
+        size_t live_requests = 0;
     };
 
     FormatParserSharedResourcesPtr parser_shared_resources;

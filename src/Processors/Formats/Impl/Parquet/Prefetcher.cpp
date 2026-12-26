@@ -115,31 +115,31 @@ void Prefetcher::releaseFinishedRequests()
             }
         }
         const size_t range_set_idx = req.range_set_idx;
+        bool range_released = false;
         if (range_set_idx < range_sets.size() && req.range_idx < range_sets[range_set_idx].ranges.size())
         {
             RangeState & range = range_sets[range_set_idx].ranges[req.range_idx];
             if (range.request == requests[slot_idx].get())
+            {
                 range.request = nullptr;
+                range_released = true;
+            }
         }
         requests[slot_idx].reset();
 
-        /// Each incremental split adds a range set. Once every request in a set has been released,
-        /// the ranges are unused. Clear them so a long scan does not keep one set per page.
-        if (range_set_idx < range_sets.size() && !range_sets[range_set_idx].ranges.empty())
+        /// Each split adds a range set. Once every request in a set has been released, the ranges
+        /// are unused. Clear them so a long scan does not keep one set per page. The live count
+        /// replaces a scan of the whole set on every released page, which made `clearColumnChunk`
+        /// quadratic in the number of pages.
+        if (range_set_idx < range_sets.size() && range_released)
         {
-            bool live = false;
-            for (const RangeState & range : range_sets[range_set_idx].ranges)
+            RangeSet & range_set = range_sets[range_set_idx];
+            chassert(range_set.live_requests > 0);
+            --range_set.live_requests;
+            if (range_set.live_requests == 0)
             {
-                if (range.request)
-                {
-                    live = true;
-                    break;
-                }
-            }
-            if (!live)
-            {
-                range_sets[range_set_idx].ranges.clear();
-                range_sets[range_set_idx].ranges.shrink_to_fit();
+                range_set.ranges.clear();
+                range_set.ranges.shrink_to_fit();
             }
         }
     }
@@ -276,6 +276,7 @@ PrefetchHandle Prefetcher::registerRange(size_t offset, size_t length, bool like
     req.coalesce_group = coalesce_group_for_all_ranges ? coalesce_group_for_all_ranges : coalesce_group;
     req.allow_incidental_read.store(likely_to_be_used || length < min_bytes_for_seek, std::memory_order_relaxed);
     range_sets[0].ranges.push_back(RangeState {.request = &req, .start = offset, .end = offset + length});
+    ++range_sets[0].live_requests;
     return PrefetchHandle(&req);
 }
 
@@ -431,6 +432,7 @@ std::vector<PrefetchHandle> Prefetcher::splitRange(
                     r.end = start + length;
                     r.request = req;
                 }
+                range_sets[new_range_set_idx].live_requests = new_ranges.size();
 
                 request.reset(/*diff=*/ nullptr);
                 return out_handles;
