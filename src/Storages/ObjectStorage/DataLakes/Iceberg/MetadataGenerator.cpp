@@ -548,6 +548,7 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
 {
     if (!type->isNullable() && !Iceberg::isIcebergVariantType(type))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow to add non-nullable columns");
+    Iceberg::checkUnknownTypeAllowed(column_name, type, metadata_object->getValue<Int64>(Iceberg::f_format_version));
     auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
 
     Poco::JSON::Object::Ptr current_schema;
@@ -561,26 +562,9 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
         }
     }
 
-<<<<<<< HEAD
     if (!current_schema)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found schema with id {}", current_schema_id);
     current_schema = Iceberg::deepCopy(current_schema);
-=======
-    current_schema->getArray(Iceberg::f_fields)->remove(index_to_drop);
-    current_schema->set(Iceberg::f_schema_id, next_schema_id);
-    metadata_object->set(Iceberg::f_current_schema_id, next_schema_id);
-    metadata_object->getArray(Iceberg::f_schemas)->add(current_schema);
-}
-
-void MetadataGenerator::generateAddColumnMetadata(const String & column_name, DataTypePtr type, bool first, const String & after_column)
-{
-    if (!type->isNullable())
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow to add non-nullable columns");
-    Iceberg::checkUnknownTypeAllowed(column_name, type, metadata_object->getValue<Int64>(Iceberg::f_format_version));
-    const auto next_schema_id = getNextSchemaId(metadata_object);
-
-    auto current_schema = deepCopy(getCurrentSchema());
->>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
 
     auto existing_fields = current_schema->getArray(Iceberg::f_fields);
     for (UInt32 i = 0; i < existing_fields->size(); ++i)
@@ -611,12 +595,8 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
 
 void MetadataGenerator::generateModifyColumnMetadata(const String & column_name, DataTypePtr type)
 {
-<<<<<<< HEAD
-    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
-=======
     Iceberg::checkUnknownTypeAllowed(column_name, type, metadata_object->getValue<Int64>(Iceberg::f_format_version));
-    auto current_schema = getCurrentSchema();
->>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
+    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
 
     Poco::JSON::Object::Ptr current_schema;
     auto schemas = metadata_object->getArray(Iceberg::f_schemas);

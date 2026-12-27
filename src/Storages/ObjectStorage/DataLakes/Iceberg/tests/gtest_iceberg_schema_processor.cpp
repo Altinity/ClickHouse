@@ -136,15 +136,15 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeDecimal)
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeUnknown)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("unknown", getContext().context);
+    auto type = IcebergSchemaProcessor::getSimpleType("unknown");
     EXPECT_EQ(type->getName(), "Nothing");
 }
 
 TEST(IcebergSchemaProcessor, UnknownFieldInSchemaProducesNullableNothing)
 {
     auto schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"placeholder","required":false,"type":"unknown"}]})json");
-    IcebergSchemaProcessor processor(getContext().context);
-    EXPECT_NO_THROW(processor.addIcebergTableSchema(schema, getContext().context));
+    IcebergSchemaProcessor processor;
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(schema));
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeUnknownThrows)

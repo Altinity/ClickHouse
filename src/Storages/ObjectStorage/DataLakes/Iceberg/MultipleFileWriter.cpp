@@ -68,8 +68,8 @@ DataTypePtr stripNothing(const DataTypePtr & type)
         if (kept_elements.empty())
             return nullptr;
         if (tuple_type->hasExplicitNames())
-            return std::make_shared<DataTypeTuple>(kept_elements, kept_names);
-        return std::make_shared<DataTypeTuple>(kept_elements);
+            return make_intrusive<DataTypeTuple>(kept_elements, kept_names);
+        return make_intrusive<DataTypeTuple>(kept_elements);
     }
 
     if (const auto * array_type = typeid_cast<const DataTypeArray *>(type.get()))
@@ -78,7 +78,7 @@ DataTypePtr stripNothing(const DataTypePtr & type)
         auto stripped_nested = stripNothing(nested);
         if (!stripped_nested)
             return nullptr;
-        return stripped_nested == nested ? type : std::make_shared<DataTypeArray>(stripped_nested);
+        return stripped_nested == nested ? type : make_intrusive<DataTypeArray>(stripped_nested);
     }
 
     if (const auto * map_type = typeid_cast<const DataTypeMap *>(type.get()))
@@ -91,7 +91,7 @@ DataTypePtr stripNothing(const DataTypePtr & type)
             return nullptr;
         if (stripped_key == key && stripped_value == value)
             return type;
-        return std::make_shared<DataTypeMap>(stripped_key, stripped_value);
+        return make_intrusive<DataTypeMap>(stripped_key, stripped_value);
     }
 
     return type;
@@ -115,7 +115,7 @@ ColumnPtr stripNothingColumnImpl(const ColumnPtr & column, const DataTypePtr & t
         const auto & nullable_column = assert_cast<const ColumnNullable &>(*full_column);
         return ColumnNullable::create(
             stripNothingColumnImpl(nullable_column.getNestedColumnPtr(), nullable_type->getNestedType()),
-            nullable_column.getNullMapColumnPtr());
+            nullable_column.tryGetNullMapColumnPtr());
     }
 
     if (const auto * tuple_type = typeid_cast<const DataTypeTuple *>(type.get()))
@@ -249,8 +249,6 @@ MultipleFileWriter::MultipleFileWriter(
     }
     else
     {
-        aggregate_stats.excludeColumns(getStatisticsExcludedColumns());
-
         Block filtered;
         for (size_t i = 0; i < sample_block->columns(); ++i)
         {
@@ -268,13 +266,9 @@ void MultipleFileWriter::startNewFile()
     if (buffer)
         finalize();
 
-<<<<<<< HEAD
     current_file_stats = std::make_shared<DataFileStatistics>(fieldIdsOfWrittenColumns(*column_mapper, *sample_block), required_field_ids);
-=======
-    current_file_stats = std::make_shared<DataFileStatistics>(schema);
     if (has_nothing_leaves)
         current_file_stats->excludeColumns(getStatisticsExcludedColumns());
->>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
     current_file_num_rows = 0;
     auto metadata_path = filename_generator.generateDataFileName();
     auto storage_path = path_resolver->resolve(metadata_path);
@@ -301,15 +295,11 @@ void MultipleFileWriter::startNewFile()
     /// The ORC String/FixedString logical-type handling lives in ORCBlockOutputFormat, keyed on
     /// the column mapper, so it covers the compaction/mutation rewrite paths too.
     FormatFilterInfoPtr format_filter_info = std::make_shared<FormatFilterInfo>(nullptr, context, column_mapper, nullptr, nullptr);
-<<<<<<< HEAD
     /// Not `getOutputFormatParallelIfPossible`: `ParallelFormattingOutputFormat` writes to `buffer` from its own thread,
     /// and `consume` reads `buffer->count()` to cut the file. The Iceberg data file formats are not formatted
     /// in parallel anyway: the Parquet writer encodes row groups in parallel itself and writes them on the calling thread.
     output_format = FormatFactory::instance().getOutputFormat(
-        write_format, *buffer, *sample_block, context, file_format_settings, format_filter_info);
-=======
-    output_format = FormatFactory::instance().getOutputFormatParallelIfPossible(
-        write_format, *buffer, *filtered_sample_block, context, format_settings, format_filter_info);
+        write_format, *buffer, *filtered_sample_block, context, file_format_settings, format_filter_info);
 }
 
 std::vector<bool> MultipleFileWriter::getStatisticsExcludedColumns() const
@@ -352,19 +342,10 @@ Columns MultipleFileWriter::filterColumns(const Columns & columns) const
         }
     }
     return filtered_columns;
->>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
 }
 
 void MultipleFileWriter::consume(const Chunk & chunk)
 {
-<<<<<<< HEAD
-    /// The size limit is compared against the bytes written to the current file so far, that is, the compressed size,
-    /// the same measure as `file_size_in_bytes` in the manifest, which the compaction uses to select its input files.
-    /// Comparing it against the uncompressed size makes the files smaller than the target by the compression ratio,
-    /// and the output of the compaction is selected by the compaction again. The file can exceed the limit
-    /// by what the output format has not written yet: an incomplete Parquet row group and the row groups being encoded.
-    if (!current_file_num_rows || *current_file_num_rows >= max_data_file_num_rows || buffer->count() >= max_data_file_num_bytes)
-=======
     /// Validate before starting a file, so a rejected chunk leaves no empty data file behind.
     if (filtered_sample_block->columns() == 0 && sample_block->columns() > 0)
         throw Exception(
@@ -376,8 +357,12 @@ void MultipleFileWriter::consume(const Chunk & chunk)
     if (has_nothing_leaves)
         filtered_columns = filterColumns(chunk.getColumns());
 
-    if (!current_file_num_rows || *current_file_num_rows >= max_data_file_num_rows || *current_file_num_bytes >= max_data_file_num_bytes)
->>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
+    /// The size limit is compared against the bytes written to the current file so far, that is, the compressed size,
+    /// the same measure as `file_size_in_bytes` in the manifest, which the compaction uses to select its input files.
+    /// Comparing it against the uncompressed size makes the files smaller than the target by the compression ratio,
+    /// and the output of the compaction is selected by the compaction again. The file can exceed the limit
+    /// by what the output format has not written yet: an incomplete Parquet row group and the row groups being encoded.
+    if (!current_file_num_rows || *current_file_num_rows >= max_data_file_num_rows || buffer->count() >= max_data_file_num_bytes)
     {
         startNewFile();
     }
