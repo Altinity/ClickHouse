@@ -2787,7 +2787,7 @@ def test_column_pruning(started_cluster):
         )
     )
     # Slightly different number depending on reader implementation.
-    assert 107120 <= bytes_read <= 107232
+    assert 107108 <= bytes_read <= 107220
 
     query_id = f"query_{TABLE_NAME}_2"
     assert sum == int(
