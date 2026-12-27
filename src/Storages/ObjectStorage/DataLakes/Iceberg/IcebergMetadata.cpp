@@ -478,7 +478,6 @@ Int32 IcebergMetadata::parseTableSchema(const Poco::JSON::Object::Ptr & metadata
 {
     const auto format_version = metadata_object->getValue<Int32>(f_format_version);
 
-<<<<<<< HEAD
     if (format_version > 3)
         throw Exception(
             ErrorCodes::NOT_IMPLEMENTED,
@@ -488,52 +487,6 @@ Int32 IcebergMetadata::parseTableSchema(const Poco::JSON::Object::Ptr & metadata
     auto [schema, current_schema_id] = parseCurrentTableSchema(metadata_object);
     schema_processor.addIcebergTableSchema(schema);
     return current_schema_id;
-=======
-    /// v2 and v3 (and later) store schemas in the `schemas` array. Only v1 has a top-level `schema`.
-    /// Using the v1 parser first for v3 looks like a spec violation and logs a false warning.
-    if (format_version >= 2)
-    {
-        auto [schema, current_schema_id] = parseTableSchemaV2Method(metadata_object);
-        schema_processor.addIcebergTableSchema(schema, context_);
-        return current_schema_id;
-    }
-    else
-    {
-        try
-        {
-            auto [schema, current_schema_id] = parseTableSchemaV1Method(metadata_object);
-            schema_processor.addIcebergTableSchema(schema, context_);
-            return current_schema_id;
-        }
-        catch (const Exception & first_error)
-        {
-            if (first_error.code() != ErrorCodes::BAD_ARGUMENTS)
-                throw;
-            try
-            {
-                auto [schema, current_schema_id] = parseTableSchemaV2Method(metadata_object);
-                schema_processor.addIcebergTableSchema(schema, context_);
-                LOG_WARNING(
-                    metadata_logger,
-                    "Iceberg table schema was parsed using v2 specification, but it was impossible to parse it using v1 "
-                    "specification. Be "
-                    "aware that you Iceberg writing engine violates Iceberg specification. Error during parsing {}",
-                    first_error.displayText());
-                return current_schema_id;
-            }
-            catch (const Exception & second_error)
-            {
-                if (first_error.code() != ErrorCodes::BAD_ARGUMENTS)
-                    throw;
-                throw Exception(
-                    ErrorCodes::BAD_ARGUMENTS,
-                    "Cannot parse Iceberg table schema both with v1 and v2 methods. Old method error: {}. New method error: {}",
-                    first_error.displayText(),
-                    second_error.displayText());
-            }
-        }
-    }
->>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 }
 
 static Poco::JSON::Object::Ptr traverseMetadataAndFindNecessarySnapshotObject(

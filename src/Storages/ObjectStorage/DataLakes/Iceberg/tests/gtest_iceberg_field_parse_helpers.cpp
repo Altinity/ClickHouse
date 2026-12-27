@@ -31,7 +31,7 @@ Int64 decimal64Ticks(const Field & field)
 
 TEST(IcebergFieldParseHelpers, MicrosecondDateTime64BoundsAreKept)
 {
-    auto type = std::make_shared<DataTypeDateTime64>(6);
+    DataTypePtr type = make_intrusive<DataTypeDateTime64>(6);
     /// 2024-02-20 10:00:00 UTC as microseconds — spec-correct Iceberg `timestamp`.
     constexpr Int64 us_2024_02_20 = 1'708'423'200'000'000LL;
     auto lower = deserializeFieldFromBinaryRepr(littleEndianInt64(us_2024_02_20), type, true);
@@ -56,7 +56,7 @@ TEST(IcebergFieldParseHelpers, MicrosecondDateTime64BoundsAreKept)
 
 TEST(IcebergFieldParseHelpers, ProvenNanosecondDateTime64BoundsAreConverted)
 {
-    auto type = std::make_shared<DataTypeDateTime64>(6);
+    DataTypePtr type = make_intrusive<DataTypeDateTime64>(6);
     constexpr Int64 ns_2024_01_01 = 1'704'067'200'123'456'789LL;
     auto field = deserializeFieldFromBinaryRepr(littleEndianInt64(ns_2024_01_01), type, true);
     ASSERT_TRUE(field.has_value());
@@ -65,7 +65,7 @@ TEST(IcebergFieldParseHelpers, ProvenNanosecondDateTime64BoundsAreConverted)
 
 TEST(IcebergFieldParseHelpers, FarFutureMicrosecondDateTime64BoundsFailOpen)
 {
-    auto type = std::make_shared<DataTypeDateTime64>(6);
+    DataTypePtr type = make_intrusive<DataTypeDateTime64>(6);
     /// Spark 9999-12-31 sentinel sits in (1e16, 1e18].
     constexpr Int64 spark_9999_us = 253'402'300'799'999'999LL;
     EXPECT_FALSE(deserializeFieldFromBinaryRepr(littleEndianInt64(spark_9999_us), type, false).has_value());
