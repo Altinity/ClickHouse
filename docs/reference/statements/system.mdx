@@ -881,8 +881,6 @@ Wait until all asynchronously loading data parts of a table (outdated data parts
 SYSTEM WAIT LOADING PARTS [ON CLUSTER cluster_name] [db.]merge_tree_family_table_name
 ```
 
-<<<<<<< HEAD
-=======
 ### `SYSTEM CAS GC RUN` {#system-cas-gc-run}
 
 Runs one garbage-collection round of the content-addressed (CAS) `MergeTree` garbage collector synchronously and node-local: it reclaims content-addressed objects that are no longer referenced by any part. This is the on-demand counterpart of the background GC scheduler; it is useful for tests and diagnostics.
@@ -1043,7 +1041,6 @@ are deleted by GC and need no rerun.
 A server started later under the same `server_root_id` rejoins as an empty member once the retirement is
 verified and drained ([details](/antalya/cas/operations/migration#rejoin)).
 
->>>>>>> 8d82ccf86e4c (Merge pull request #3133 from Altinity/work/antalya-26.8/cas-docs-monitoring)
 ## Managing ReplicatedMergeTree Tables {#managing-replicatedmergetree-tables}
 
 ClickHouse can manage background replication related processes in [ReplicatedMergeTree](/reference/engines/table-engines/mergetree-family/replication) tables.
