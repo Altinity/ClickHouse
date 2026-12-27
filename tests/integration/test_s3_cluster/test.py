@@ -128,27 +128,6 @@ def started_cluster():
             user_configs=["configs/users.xml"],
             macros={"replica": "replica1", "shard": "shard2"},
             with_zookeeper=True,
-<<<<<<< HEAD
-=======
-            stay_alive=True,
-        )
-        cluster.add_instance(
-            "c2.s0_0_0",
-            main_configs=["configs/cluster.xml", "configs/named_collections.xml", "configs/hidden_clusters.xml"],
-            user_configs=["configs/users.xml"],
-            macros={"replica": "replica1", "shard": "shard1"},
-            with_zookeeper=True,
-            stay_alive=True,
-        )
-        cluster.add_instance(
-            "c2.s0_0_1",
-            main_configs=["configs/cluster.xml", "configs/named_collections.xml", "configs/hidden_clusters.xml"],
-            user_configs=["configs/users.xml"],
-            # Must be unique per instance: the database disk prefix is .../test-{shard}|{replica}
-            macros={"replica": "replica2_c2", "shard": "shard1"},
-            with_zookeeper=True,
-            stay_alive=True,
->>>>>>> bd4ee4cf7794 (Merge pull request #2556 from Altinity/ci/antalya-26.8/port-26.6-ci-fixes)
         )
 
         logging.info("Starting cluster...")
