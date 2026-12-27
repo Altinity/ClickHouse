@@ -10,7 +10,6 @@ same result without the dictionary filter
 a set of 5000 values matching only the last value of the last row group
 {"result":[{"count()":1,"sum(n)":32767,"min(category)":308191,"max(category)":308191}],"parquet_rows_read":8192}
 same result without the dictionary filter
-<<<<<<< HEAD
 a set of 20000 values that no row group holds: every row group is pruned
 {"result":[{"count()":0,"sum(n)":0,"min(category)":0,"max(category)":0}],"parquet_rows_read":0}
 same result without the dictionary filter
@@ -28,5 +27,3 @@ same result without the dictionary filter
 a set of 20000 values holding only the default value: only the row group with nulls is read
 {"result":[{"count()":512,"sum(n)":6287360,"min(category)":0,"max(category)":0}],"parquet_rows_read":8192}
 same result without the dictionary filter
-=======
->>>>>>> c185499b4efc (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)

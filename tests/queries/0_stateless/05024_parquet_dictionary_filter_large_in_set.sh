@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-<<<<<<< HEAD
 # Random settings limits: input_format_parquet_memory_high_watermark=(67108864, None); max_bytes_before_external_set=(0, 0); max_bytes_ratio_before_external_set=(0, 0)
 # A set of `IN` spilled to disk keeps no elements, so the dictionary filter could not prune with it.
 
@@ -11,18 +10,6 @@
 # row group, one that hits a single row group, and one that hits all of them, each compared against the
 # same query with the dictionary filter disabled. The two files read together hash the same set as Int32
 # and as Int64, which must not share the hashes of the other file.
-=======
-# Tags: no-fasttest
-# no-fasttest: needs the Parquet format which is not built in fasttest.
-
-# `IN` sets larger than the bloom filter's set-size cap (`bloom_filter_max_set_size`, 100) are hashed
-# only for the exact dictionary filter of the native Parquet reader, so `findAnyHash` gets thousands of
-# probe hashes for one column chunk. The dictionary lookup intersects them with its own sorted vector
-# of value hashes in one pass over both sequences, which only works if it is oblivious to how the
-# probes and the values interleave. This test checks the pruning decisions and the results of that
-# intersection: a large set that misses every row group, one that hits a single row group, and one
-# that hits all of them, each compared against the same query with the dictionary filter disabled.
->>>>>>> c185499b4efc (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -41,7 +28,6 @@ ${CLICKHOUSE_CLIENT} --query="
 CH="${CLICKHOUSE_CLIENT} --input_format_parquet_filter_push_down=0 --input_format_parquet_page_filter_push_down=0 --input_format_parquet_bloom_filter_push_down=0 --optimize_move_to_prewhere=0 --use_cache_for_count_from_files=0 --max_threads=1 --max_parsing_threads=1"
 
 # `$1` is the `IN` set expression: the same query runs with and without the dictionary filter.
-<<<<<<< HEAD
 # `$2` is the size of the set (5000 by default), `$3` the table function (the file above by default)
 # and `$4` a SETTINGS clause.
 check() {
@@ -55,16 +41,6 @@ check() {
     # The `numbers(...)` of the set subquery is counted in `rows_read` too, so subtract it to leave
     # the number of rows read from the Parquet file (32768 in total, in 4 row groups of 8192).
     with_filter=$(${CH} --input_format_parquet_dictionary_filter_push_down=100000000 --query="${query} FORMAT JSON" | jq -c "{result: .data, parquet_rows_read: (.statistics.rows_read - ${set_size})}")
-=======
-check() {
-    local set_expression="$1"
-    local query="select count(), sum(n), min(category), max(category) from file('${DATA_FILE}', Parquet) where category in (${set_expression})"
-    local with_filter
-    local without_filter
-    # The `numbers(5000)` of the set subquery is counted in `rows_read` too, so subtract it to leave
-    # the number of rows read from the Parquet file (32768 in total, in 4 row groups of 8192).
-    with_filter=$(${CH} --input_format_parquet_dictionary_filter_push_down=100000000 --query="${query} FORMAT JSON" | jq -c '{result: .data, parquet_rows_read: (.statistics.rows_read - 5000)}')
->>>>>>> c185499b4efc (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
     without_filter=$(${CH} --input_format_parquet_dictionary_filter_push_down=0 --query="${query} FORMAT JSON" | jq -c '.data')
     echo "${with_filter}"
     if [ "$(echo "${with_filter}" | jq -c '.result')" = "${without_filter}" ]; then
@@ -85,7 +61,6 @@ check "select intDiv(number, 1250) * 100000 + (number % 1250) * 2 from numbers(5
 
 echo "a set of 5000 values matching only the last value of the last row group"
 check "select if(number = 4999, 308191, 1000000 + number * 3) from numbers(5000)"
-<<<<<<< HEAD
 
 echo "a set of 20000 values that no row group holds: every row group is pruned"
 check "select 1000000 + number * 3 from numbers(20000)" 20000
@@ -121,5 +96,3 @@ ${CLICKHOUSE_CLIENT} --query="
 
 echo "a set of 20000 values holding only the default value: only the row group with nulls is read"
 check "select if(number = 0, 0, 1000000 + number * 3) from numbers(20000)" 20000 "file('${CLICKHOUSE_TEST_UNIQUE_NAME}_nullable.parquet', Parquet, 'n UInt64, category Int32')"
-=======
->>>>>>> c185499b4efc (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
