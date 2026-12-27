@@ -1,20 +1,11 @@
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
 #include <Columns/IColumn.h>
 #include <Core/Block.h>
 #include <Core/Field.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
-=======
-#include <Common/tests/gtest_global_context.h>
-#include <Common/tests/gtest_global_register.h>
-#include <Core/Block.h>
-#include <DataTypes/DataTypeNullable.h>
-#include <DataTypes/DataTypesNumber.h>
-#include <Interpreters/ExpressionActions.h>
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 #include <DataTypes/IDataType.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>
@@ -575,42 +566,9 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalSignOnlyScaleThrows)
     EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,+)"), DB::Exception);
 }
 
-<<<<<<< HEAD
 /// A manifest schema without `schema-id` gets 0 only when metadata.json binds 0 to the same fields; every other schema gets a
 /// negative id derived from its fields, the same in every processor, so a cluster function worker can register it by itself.
 TEST(IcebergSchemaProcessor, ManifestSchemasWithoutIdGetDistinctIds)
-=======
-/// A copy of a schema in a manifest header carries no `initial-default`: the identical metadata.json copy replaces it,
-/// so a field added with a default reads as that default even if the manifest header copy was registered first.
-TEST(IcebergSchemaProcessor, MetadataSchemaWithInitialDefaultReplacesIdenticalManifestHeader)
-{
-    auto context = getContext().context;
-    auto old_schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"i","required":false,"type":"int"}]})json");
-    auto from_manifest = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"i","required":false,"type":"int"},
-        {"id":2,"name":"j","required":false,"type":"int"}]})json");
-    auto from_metadata = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"i","required":false,"type":"int"},
-        {"id":2,"name":"j","required":false,"type":"int","initial-default":-1}]})json");
-    IcebergSchemaProcessor processor(context);
-    processor.addIcebergTableSchema(old_schema, context, {});
-    processor.addIcebergTableSchema(
-        from_manifest, context, {}, IcebergSchemaProcessor::SchemaSource::ManifestFile, /*tolerate_conflicting_manifest_schemas=*/true);
-    auto stale_dag = processor.getSchemaTransformationDagByIds(context, 0, 1);
-    processor.addIcebergTableSchema(from_metadata, context, {});
-
-    auto dag = processor.getSchemaTransformationDagByIds(context, 0, 1);
-    ASSERT_NE(dag, nullptr);
-    EXPECT_NE(dag.get(), stale_dag.get());
-
-    auto type = std::make_shared<DB::DataTypeNullable>(std::make_shared<DB::DataTypeInt32>());
-    auto column = type->createColumn();
-    column->insert(DB::Field(1));
-    DB::Block block{{std::move(column), type, "i"}};
-    DB::ExpressionActions(dag->clone()).execute(block);
-    EXPECT_EQ((*block.getByName("j").column)[0].dump(), DB::Field(-1).dump());
-}
-
-TEST(IcebergSchemaProcessor, ChangedAnnotationReparsesIdenticalSchema)
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 {
     const std::string current = R"json({"fields":[{"id":1,"name":"new_name","required":false,"type":"int"}]})json";
     const std::string old = R"json({"fields":[{"id":1,"name":"old_name","required":false,"type":"int"}]})json";

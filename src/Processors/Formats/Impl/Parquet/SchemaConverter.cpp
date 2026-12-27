@@ -135,35 +135,6 @@ void SchemaConverter::AbsentField::throwIfRequired() const
             field_id_in_file ? fmt::format("field id {}", *field_id_in_file) : String("no field id in the name mapping"));
 }
 
-bool SchemaConverter::isAbsentFromFile(const String & path) const
-{
-    const auto & encoding = column_mapper->getStorageColumnEncoding();
-    auto field_id = encoding.find(path);
-    if (field_id == encoding.end())
-        return false;
-
-    const std::optional<UnorderedSetWithMemoryTracking<Int64>> * level_field_ids = &top_level_field_ids;
-    if (const String parent = column_mapper->getIcebergParentPath(path); !parent.empty())
-    {
-        auto it = struct_field_ids.find(parent);
-        if (it == struct_field_ids.end())
-        {
-            /// The struct is not in the file either: the field has a value only if the struct has a default.
-            const Field * parent_default = column_mapper->getIcebergInitialDefault(parent);
-            return parent_default && parent_default->getType() == Field::Types::Tuple && isAbsentFromFile(parent);
-        }
-        level_field_ids = &it->second;
-    }
-    return level_field_ids->has_value() && !(*level_field_ids)->contains(field_id->second);
-}
-
-std::optional<Field> SchemaConverter::getAbsentFieldDefault(const String & field, const String & path, const DataTypePtr & type) const
-{
-    if (!column_mapper || !column_mapper->getIcebergInitialDefault(field) || !isAbsentFromFile(field))
-        return {};
-    return column_mapper->getIcebergInitialDefault(field, path, type);
-}
-
 void SchemaConverter::checkHasColumns()
 {
     if (file_metadata.schema.size() < 2)
@@ -185,14 +156,7 @@ void SchemaConverter::prepareForReading()
     {
         TraversalNode node;
         processSubtree(node);
-<<<<<<< HEAD
         addFieldIdOfLevel(*node.element, top_level_field_ids);
-=======
-        if (!node.element->__isset.field_id)
-            top_level_field_ids.reset();
-        else if (top_level_field_ids)
-            top_level_field_ids->insert(node.element->field_id);
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     }
 
     /// Check that all requested columns were found.
@@ -229,7 +193,6 @@ void SchemaConverter::prepareForReading()
     {
         if (found_columns[i])
             continue;
-<<<<<<< HEAD
         /// Before the defaults of absent fields: the field that the file has in the place of a list element says nothing about
         /// the fields of the element.
         if (addMissingColumnOfAbsentListElement(i))
@@ -239,11 +202,6 @@ void SchemaConverter::prepareForReading()
         auto missing_column_default = getAbsentFieldDefault(field, missing_column.name, missing_column.type);
         if (!missing_column_default && addMissingElementOfTupleInArray(i))
             continue;
-=======
-        const auto & missing_column = sample_block->getByPosition(i);
-        const String field = column_mapper ? column_mapper->getIcebergFieldPath(missing_column.name) : String{};
-        auto missing_column_default = getAbsentFieldDefault(field, missing_column.name, missing_column.type);
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
         if (!options.format.parquet.allow_missing_columns && !missing_column_default)
             throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Column {} was not found in parquet schema", missing_column.name);
 
@@ -1540,7 +1498,6 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
     size_t primitive_start = primitive_columns.size();
     size_t output_start = output_columns.size();
     size_t skipped_unsupported_columns = 0;
-<<<<<<< HEAD
     /// The remaining elements of a skipped tuple are still traversed, to advance past its subtree.
     bool skip_tuple = false;
     VectorWithMemoryTracking<String> element_names_in_file;
@@ -1549,16 +1506,6 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
     {
         const parq::SchemaElement & element = file_metadata.schema.at(schema_idx);
         addFieldIdOfLevel(element, element_field_ids);
-=======
-    std::vector<String> element_names_in_file;
-    std::optional<UnorderedSetWithMemoryTracking<Int64>> element_field_ids{std::in_place};
-    for (size_t i = 0; i < size_t(node.element->num_children); ++i)
-    {
-        if (!file_metadata.schema.at(schema_idx).__isset.field_id)
-            element_field_ids.reset();
-        else if (element_field_ids)
-            element_field_ids->insert(file_metadata.schema.at(schema_idx).field_id);
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
         bool not_in_schema = false;
         const String & element_name = element_names_in_file.emplace_back(
@@ -1652,16 +1599,7 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         }
     }
 
-<<<<<<< HEAD
     if (skip_tuple)
-=======
-    /// Only for a struct that is the field of the mapper with its id: one with another id can have the same name.
-    if (column_mapper && column_mapper->hasIcebergInitialDefaults() && node.element->__isset.field_id
-        && column_mapper->getFieldIdToClickHouseName().contains(node.element->field_id))
-        struct_field_ids[node.name] = std::move(element_field_ids);
-
-    if (!node.requested)
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
         return;
 
     /// Only for a struct that is the field of the mapper with its id: one with another id can have the same name,
@@ -1695,7 +1633,6 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         {
             if (elements[i] != UINT64_MAX)
                 continue;
-<<<<<<< HEAD
             const String missing_element = tuple_type_hint->hasExplicitNames() ? tuple_type_hint->getNameByPosition(i + 1) : std::to_string(i + 1);
             String missing_name = node.name + "." + missing_element;
             const String missing_field = node.getColumnMapperPath() + "." + missing_element;
@@ -1704,12 +1641,6 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
             /// A map element that is not read is filled with defaults, sized by the offsets of the other one.
             const bool skipped_map_element = node.schema_context == SchemaContext::MapTuple && node.map_element_to_skip == i;
             if (!options.format.parquet.allow_missing_columns && !missing_column_default && !skipped_map_element)
-=======
-            String missing_name = node.name + "." + (tuple_type_hint->hasExplicitNames() ? tuple_type_hint->getNameByPosition(i + 1) : std::to_string(i + 1));
-            const DataTypePtr & missing_type = tuple_type_hint->getElement(i);
-            auto missing_column_default = getAbsentFieldDefault(missing_name, missing_name, missing_type);
-            if (!options.format.parquet.allow_missing_columns && !missing_column_default)
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
                 throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Requested tuple element {} of column {} was not found in parquet schema ({})", tuple_type_hint->getNameByPosition(i + 1), node.getNameForLogging(), element_names_in_file);
 
             elements[i] = output_columns.size();

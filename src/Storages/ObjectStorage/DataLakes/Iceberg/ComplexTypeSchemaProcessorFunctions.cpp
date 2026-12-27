@@ -504,15 +504,12 @@ public:
 
         const auto & inserted_type = current_types[index_to_insert];
         inserted_value = getIcebergInitialDefault(subfield, inserted_type).value_or(inserted_type->getDefault());
-<<<<<<< HEAD
 
         if (std::ranges::all_of(operation_.getPath(), [](const auto & edge) { return edge.parent_type == TransformType::STRUCT; }))
         {
             auto column = inserted_type->createColumnConst(1, inserted_value);
             bytes_per_row_added = assert_cast<const ColumnConst &>(*column).getDataColumn().byteSize();
         }
-=======
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     }
 
     [[nodiscard]] size_t getBytesPerRowAdded() const override { return bytes_per_row_added; }
@@ -527,10 +524,7 @@ private:
     size_t index_to_insert;
     DataTypes current_types;
     Field inserted_value;
-<<<<<<< HEAD
     size_t bytes_per_row_added = 0;
-=======
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 };
 
 class ReorderingTransform : public IIcebergSchemaTransform

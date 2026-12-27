@@ -300,15 +300,12 @@ private:
     /// column names with dots (e.g. `integer.col` in Iceberg).
     std::string_view useColumnMapperIfNeeded(
         const parq::SchemaElement & element, const String & current_path, bool & out_not_in_schema) const;
-<<<<<<< HEAD
     /// `subnode` is the element of a list, at `schema_idx`.
     void setListElementColumnMapperPath(TraversalNode & subnode) const;
 
     /// Whether a requested name matches the name of `element` case-insensitively: not if the column mapper names the element by its
     /// field id, because names that differ only by case are different fields in the data lake schema.
     [[nodiscard]] bool matchesCaseInsensitively(const parq::SchemaElement & element) const;
-=======
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
     /// Whether the file proves the field at `path` of the ColumnMapper absent: all fields at its level of the file schema
     /// have field ids and none of them is its id.
@@ -316,13 +313,10 @@ private:
     /// The `initial-default` of the column or subcolumn `path` of the field `field` of the ColumnMapper as a value of `type`,
     /// if the field is absent.
     [[nodiscard]] std::optional<Field> getAbsentFieldDefault(const String & field, const String & path, const DataTypePtr & type) const;
-<<<<<<< HEAD
     /// Whether the map key, map value or list element (`name` is `key`, `value` or `element`) of the map or list `node` is
     /// absent from the file: `element` is the field in its place. It does not depend on what is requested.
     [[nodiscard]] std::optional<AbsentField> getAbsentField(
         const TraversalNode & node, std::string_view name, const parq::SchemaElement & element) const;
-=======
->>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
     /// The field ids of the top-level fields of the file, and of the fields of each of its structs by the path of the
     /// struct; nullopt if one of them has no field id.
