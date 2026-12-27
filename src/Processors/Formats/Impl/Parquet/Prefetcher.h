@@ -293,7 +293,6 @@ private:
     /// If splitting, the request is being cancelled and replaced by a smaller range
     /// (splitAndPrefetchRange), and only subrange [subrange_start, subrange_end) needs to be read.
     void pickRangesAndCreateTaskIfNotExists(RequestState *, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock);
-<<<<<<< HEAD
     /// Returns nullptr if the request already has a task. If set, only requests in `coalesce_only` are coalesced into it.
     Task * pickRangesAndCreateTaskLocked(RequestState * initial_req, bool splitting, size_t start_offset, size_t end_offset, const UnorderedSetWithMemoryTracking<const RequestState *> * coalesce_only);
     struct PickedRanges
@@ -308,12 +307,9 @@ private:
     /// its `allow_incidental_read` is set.
     PickedRanges pickRangesLocked(const RequestState * initial_req, bool splitting, size_t start_offset, size_t end_offset,
         const UnorderedSetWithMemoryTracking<const RequestState *> * coalesce_set, bool allow_incidental) const;
-    static void decreaseTaskRefcount(Task * task, size_t amount);
-=======
     /// `diff` records the release of a coalesced-buffer charge when the last reference drops.
     /// Nullptr on shutdown, where that accounting is abandoned with the reader.
     static void decreaseTaskRefcount(Task * task, size_t amount, MemoryUsageDiff * diff);
->>>>>>> 221a51233c01 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);
     [[noreturn]] void rethrowException(Task * task);

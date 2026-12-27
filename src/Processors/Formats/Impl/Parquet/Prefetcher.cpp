@@ -289,7 +289,19 @@ void Prefetcher::startPrefetch(const VectorWithMemoryTracking<PrefetchHandle *> 
     }
 }
 
-<<<<<<< HEAD
+bool Prefetcher::prefetchChargeIsCovered(const PrefetchHandle & handle) const
+{
+    if (!handle.request || handle.memory)
+        return true;
+    const RequestState * req = handle.request;
+    if (req->state.load(std::memory_order_acquire) != RequestState::State::HasTask)
+        return false;
+    /// `startPrefetch` publishes `task->length` once. After `coalesce_memory_state` is 1 every
+    /// handle of that task adds nothing, whichever coalesce group it was registered in.
+    const Task * task = req->task;
+    return task->coalesce_memory_state.load(std::memory_order_acquire) == 1;
+}
+
 std::optional<size_t> Prefetcher::startPrefetchWithinLimit(
     const VectorWithMemoryTracking<PrefetchHandle *> & requests_to_start, MemoryUsageDiff * diff, size_t max_memory,
     VectorWithMemoryTracking<size_t> * created_task_first_handle)
@@ -448,23 +460,6 @@ std::optional<Prefetcher::AdjacentRanges> Prefetcher::getAdjacentRanges(const Ve
 
 VectorWithMemoryTracking<PrefetchHandle> Prefetcher::splitRange(
     PrefetchHandle request, const VectorWithMemoryTracking<std::pair</*global_offset*/ size_t, /*length*/ size_t>> & subranges, bool likely_to_be_used)
-=======
-bool Prefetcher::prefetchChargeIsCovered(const PrefetchHandle & handle) const
-{
-    if (!handle.request || handle.memory)
-        return true;
-    const RequestState * req = handle.request;
-    if (req->state.load(std::memory_order_acquire) != RequestState::State::HasTask)
-        return false;
-    /// `startPrefetch` publishes `task->length` once. After `coalesce_memory_state` is 1 every
-    /// handle of that task adds nothing, whichever coalesce group it was registered in.
-    const Task * task = req->task;
-    return task->coalesce_memory_state.load(std::memory_order_acquire) == 1;
-}
-
-std::vector<PrefetchHandle> Prefetcher::splitRange(
-    PrefetchHandle request, const std::vector<std::pair</*global_offset*/ size_t, /*length*/ size_t>> & subranges, bool likely_to_be_used)
->>>>>>> 221a51233c01 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
 {
     chassert(ranges_finalized.load(std::memory_order_relaxed));
     chassert(std::is_sorted(subranges.begin(), subranges.end()));
@@ -622,11 +617,6 @@ Prefetcher::PickedRanges Prefetcher::pickRangesLocked(
     for (size_t idx = range_idx; idx > 0; --idx)
     {
         const RangeState & r = ranges[idx - 1];
-<<<<<<< HEAD
-        if (gapAtLeast(r.end, start_offset, min_bytes_for_seek) || // short gap
-            gapAtLeast(r.start, initial_offset, bytes_per_read_task) || // task not too big
-            !may_coalesce(r.request)) // range wants to be coalesced
-=======
         const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
         /// A bloom-filter group stays inside itself. Column data must not merge with a filter, whichever range starts the read.
         /// `across_gaps` is the small-file path: one read covers the whole object.
@@ -643,12 +633,10 @@ Prefetcher::PickedRanges Prefetcher::pickRangesLocked(
         const bool positive_gap = same_group ? r.end < start_offset : true;
         if (group_boundary ||
             bodyEndBeforeHeader(idx - 1) != 0 || // taking that header would cover its body
-            (positive_gap && r.end + gap_limit <= start_offset) || // short gap
-            /// `end_past_cap` is the same-group cap. This addition wraps when the cap is `UInt64` max.
-            (!same_group && r.start + span_limit <= initial_offset) || // task not too big
+            (positive_gap && gapAtLeast(r.end, start_offset, gap_limit)) || // short gap
+            (!same_group && gapAtLeast(r.start, initial_offset, span_limit)) || // task not too big
             end_past_cap ||
-            (!same_group && !r.request->allow_incidental_read.load(std::memory_order_relaxed))) // range wants to be coalesced
->>>>>>> 221a51233c01 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
+            (!same_group && !may_coalesce(r.request))) // range wants to be coalesced
             break;
 
         const auto s = r.request->state.load(std::memory_order_relaxed);
@@ -680,14 +668,8 @@ Prefetcher::PickedRanges Prefetcher::pickRangesLocked(
     initial_offset = end_offset;
     for (size_t idx = range_idx + 1; idx < ranges.size(); ++idx)
     {
-<<<<<<< HEAD
         /// `end_idx` only advances past accepted ranges, so it would stay on a cancelled one.
         const RangeState & r = ranges[idx];
-        if (gapAtLeast(end_offset, r.start, min_bytes_for_seek) ||
-            gapAtLeast(initial_offset, r.end, bytes_per_read_task) ||
-            !may_coalesce(r.request))
-=======
-        const RangeState & r = ranges[end_idx];
         const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
         const size_t gap_limit = (same_group && coalesce_group_across_gaps) ? coalesce_group_span_limit : min_bytes_for_seek;
         const size_t span_limit = same_group ? coalesce_group_span_limit : bytes_per_read_task;
@@ -700,11 +682,10 @@ Prefetcher::PickedRanges Prefetcher::pickRangesLocked(
         const bool positive_gap = same_group ? end_offset < r.start : true;
         if (group_boundary ||
             (body_end_before_initial != 0 && end_offset < body_end_before_initial) || // would cover the body
-            (positive_gap && end_offset + gap_limit <= r.start) ||
-            (!same_group && initial_offset + span_limit <= r.end) ||
+            (positive_gap && gapAtLeast(end_offset, r.start, gap_limit)) ||
+            (!same_group && gapAtLeast(initial_offset, r.end, span_limit)) ||
             end_past_cap ||
-            (!same_group && !r.request->allow_incidental_read.load(std::memory_order_relaxed)))
->>>>>>> 221a51233c01 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
+            (!same_group && !may_coalesce(r.request)))
             break;
 
         const auto s = r.request->state.load(std::memory_order_relaxed);
