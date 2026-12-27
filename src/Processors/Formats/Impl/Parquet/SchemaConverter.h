@@ -254,7 +254,6 @@ private:
     bool processSubtreeArrayInner(TraversalNode & node);
     void processSubtreeTuple(TraversalNode & node);
     bool processSubtreeDynamic(TraversalNode & node);
-<<<<<<< HEAD
 
     /// The sizes of an array are stored only in the leaves under it. Adds a primitive column with
     /// PrimitiveColumnInfo::levels_only_arrays = `arrays` and no output, for one of the leaves
@@ -283,8 +282,6 @@ private:
     /// Reads a list whose element is absent from the file: `node` is the list, and the field in the place of the element is
     /// skipped. See processSubtreeArrayOuter for `has_inner_group`.
     void processSubtreeOfAbsentListElement(TraversalNode & node, const AbsentField & absent_element, bool has_inner_group);
-=======
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
     void processPrimitiveColumn(
         const parq::SchemaElement & element, DataTypePtr type_hint, bool time_as_stored_integer,

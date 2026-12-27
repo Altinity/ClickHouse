@@ -1164,12 +1164,8 @@ static bool tupleSubtreeIsAllRequired(const std::vector<parq::SchemaElement> & s
     return true;
 }
 
-<<<<<<< HEAD
 /// The index after the subtree of `schema[idx]`, or `std::nullopt` if the subtree does not fit in `schema`.
 static std::optional<size_t> subtreeEnd(const std::vector<parq::SchemaElement> & schema, size_t idx) // STYLE_CHECK_ALLOW_STD_CONTAINERS -- `parq::FileMetaData::schema` is a thrift-generated std::vector
-=======
-static std::optional<size_t> subtreeEnd(const std::vector<parq::SchemaElement> & schema, size_t idx)
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 {
     size_t remaining = 1;
     while (remaining > 0)
@@ -1189,7 +1185,6 @@ static std::optional<size_t> subtreeEnd(const std::vector<parq::SchemaElement> &
     return idx;
 }
 
-<<<<<<< HEAD
 void checkSchemaTree(const parq::FileMetaData & file_metadata)
 {
     /// A file without a schema is rejected later, by `SchemaConverter::checkHasColumns`.
@@ -1253,29 +1248,18 @@ std::optional<size_t> findSchemaElement(const parq::FileMetaData & file_metadata
     return findSchemaElementImpl(file_metadata, path, /*leaf=*/ false);
 }
 
-=======
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
 {
     if (node.element->num_children != 2 && node.element->num_children != 3)
         return false;
     const size_t num_children = size_t(node.element->num_children);
-<<<<<<< HEAD
-=======
-    if (num_children > file_metadata.schema.size() - schema_idx)
-        return false;
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
     const bool group_annotated_variant = node.element->logicalType.__isset.VARIANT;
 
     enum ChildRole : size_t { Metadata = 0, Value = 1, TypedValue = 2, NumRoles = 3 };
 
     std::array<std::optional<size_t>, NumRoles> schema_idx_of_role;
-<<<<<<< HEAD
     VectorWithMemoryTracking<size_t> role_of_child(num_children);
-=======
-    std::vector<size_t> role_of_child(num_children);
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     size_t child_schema_idx = schema_idx;
     for (size_t i = 0; i < num_children; ++i)
     {
@@ -1295,14 +1279,7 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
         schema_idx_of_role[role] = child_schema_idx;
         role_of_child[i] = role;
 
-<<<<<<< HEAD
         child_schema_idx = subtreeEnd(file_metadata.schema, child_schema_idx).value();
-=======
-        std::optional<size_t> end = subtreeEnd(file_metadata.schema, child_schema_idx);
-        if (!end.has_value())
-            return false;
-        child_schema_idx = *end;
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     }
 
     if (!schema_idx_of_role[Metadata].has_value())
@@ -1314,7 +1291,6 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
     auto is_variant_blob_leaf = [&](size_t idx)
     {
         const parq::SchemaElement & element = file_metadata.schema[idx];
-<<<<<<< HEAD
         const bool is_blob = isPrimitiveNode(element)
             && element.type == parq::Type::BYTE_ARRAY
             && element.repetition_type != parq::FieldRepetitionType::REPEATED
@@ -1326,12 +1302,6 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
                 "Malformed Parquet variant column {}: `{}` must be an unannotated BYTE_ARRAY leaf",
                 node.getNameForLogging(), element.name);
         return is_blob;
-=======
-        return isPrimitiveNode(element)
-            && element.type == parq::Type::BYTE_ARRAY
-            && element.repetition_type != parq::FieldRepetitionType::REPEATED
-            && (group_annotated_variant || (!element.logicalType.__isset.STRING && !element.__isset.converted_type));
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     };
 
     if (!is_variant_blob_leaf(*schema_idx_of_role[Metadata]))
@@ -1341,21 +1311,13 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
 
     const DataTypePtr type_hint = node.type_hint ? removeNullable(node.type_hint) : nullptr;
     const bool read_as_json = type_hint && isObject(type_hint);
-<<<<<<< HEAD
     const bool read_as_variant = type_hint && isVariant(type_hint) && !type_hint->getCustomName();
     if (type_hint && !read_as_json && !read_as_variant && !isDynamic(type_hint))
-=======
-    if (type_hint && !read_as_json && !isDynamic(type_hint))
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
         return false;
 
     /// Spark 4.0 writes variant columns without the `VARIANT` logical type, so they can only be
     /// recognized by structure. Before this was supported, such groups were read as `Tuple`, hence
-<<<<<<< HEAD
     /// the setting. An explicit `Dynamic`/`JSON`/`Variant` request is not ambiguous and bypasses it.
-=======
-    /// the setting. An explicit `Dynamic`/`JSON` request is not ambiguous and bypasses it.
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     if (!group_annotated_variant && !node.type_hint && !options.format.parquet.detect_variant_by_structure)
         return false;
 
@@ -1406,11 +1368,7 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
     output.name = node.name;
     output.primitive_start = primitive_start;
     output.primitive_end = primitive_columns.size();
-<<<<<<< HEAD
     output.input_type = read_as_json || read_as_variant ? node.type_hint : make_intrusive<DataTypeDynamic>();
-=======
-    output.input_type = read_as_json ? node.type_hint : std::make_shared<DataTypeDynamic>();
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     output.output_type = output.input_type;
     output.nested_columns = {output_idx_of_role[Metadata].value(), output_idx_of_role[Value].value()};
     return true;

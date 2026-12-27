@@ -11,10 +11,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/StringUtils.h>
 #include <Columns/ColumnArray.h>
-<<<<<<< HEAD
 #include <Columns/ColumnDecimal.h>
-=======
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 #include <Columns/ColumnDynamic.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Processors/Formats/Impl/ArrowGeoTypes.h>
@@ -5226,11 +5223,7 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
         else
             res = ColumnTuple::create(std::move(columns));
     }
-<<<<<<< HEAD
     else if (kind == TypeIndex::Dynamic || kind == TypeIndex::Object || kind == TypeIndex::Variant)
-=======
-    else if (kind == TypeIndex::Dynamic || kind == TypeIndex::Object)
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     {
         chassert(output_info.nested_columns.size() == 2);
         MutableColumnPtr metadata = formOutputColumn(row_subgroup, output_info.nested_columns[0], num_rows);
@@ -5238,11 +5231,7 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
 
         res = output_info.input_type->createColumn();
         res->reserve(num_rows);
-<<<<<<< HEAD
         decodeVariantColumn(*metadata, *value, *res, output_info.input_type, output_info.name, num_rows, VariantSettings(options.format));
-=======
-        decodeVariantColumn(*metadata, *value, *res, output_info.input_type, output_info.name, num_rows, options.format);
->>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     }
     else
     {
