@@ -346,13 +346,8 @@ std::optional<String> writeStatisticsNdv(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathResolver & resolver,
     const ObjectStoragePtr & object_storage,
-<<<<<<< HEAD
-    const ContextPtr & context)
-=======
     ExternalStorageCache & external_storages,
-    const ContextPtr & context,
-    IcebergStatisticsNdvPendingWrite * pending_write)
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+    const ContextPtr & context)
 {
     chassert(finish_new_sketches || union_with_parent);
     const auto log = getLogger("IcebergTableStatisticsNdv");
@@ -440,13 +435,9 @@ std::optional<String> writeIcebergTableStatisticsNdv(
     std::function<IcebergColumnSketches::Finished()> finish_new_sketches;
     if (column_sketches)
         finish_new_sketches = [&] { return column_sketches->finish(); };
-<<<<<<< HEAD
-    return writeStatisticsNdv(finish_new_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, context);
-=======
     return writeStatisticsNdv(
         finish_new_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, external_storages,
-        context, nullptr);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+        context);
 }
 
 std::optional<String> writeIcebergTableStatisticsNdv(
@@ -457,13 +448,8 @@ std::optional<String> writeIcebergTableStatisticsNdv(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathResolver & resolver,
     const ObjectStoragePtr & object_storage,
-<<<<<<< HEAD
-    const ContextPtr & context)
-=======
     ExternalStorageCache & external_storages,
-    const ContextPtr & context,
-    IcebergStatisticsNdvPendingWrite * pending_write)
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+    const ContextPtr & context)
 {
     const auto union_sketches = [&]() -> IcebergColumnSketches::Finished
     {
@@ -481,49 +467,9 @@ std::optional<String> writeIcebergTableStatisticsNdv(
             result.emplace(field_id, unionThetaSketches(sketches).bytes);
         return result;
     };
-<<<<<<< HEAD
-    return writeStatisticsNdv(union_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, context);
-=======
     return writeStatisticsNdv(
         union_sketches, union_with_parent, metadata, snapshot, generator, resolver, object_storage, external_storages,
-        context, pending_write);
-}
-
-void IcebergStatisticsNdvPendingWrite::wait()
-{
-    if (!future.valid())
-        return;
-    try
-    {
-        future.get();
-    }
-    catch (...)
-    {
-        tryLogCurrentException(getLogger("IcebergTableStatisticsNdv"), fmt::format("Cannot write the statistics file {}", path_in_storage));
-        if (statistics_before)
-            metadata->set(Iceberg::f_statistics, statistics_before);
-        else
-            metadata->remove(Iceberg::f_statistics);
-        tryRemoveStatisticsFile(object_storage, path_in_storage);
-    }
-}
-
-bool canWriteIcebergTableStatisticsNdvOnCurrentSnapshot(const Poco::JSON::Object::Ptr & metadata)
-{
-    if (!metadata->has(Iceberg::f_current_snapshot_id) || metadata->isNull(Iceberg::f_current_snapshot_id))
-        return true;
-    /// Malformed metadata fails the statistics write, not the commit, as in `writeStatisticsNdv`.
-    try
-    {
-        return SnapshotStatisticsNdv::canReadParentSketches(metadata, metadata->getValue<Int64>(Iceberg::f_current_snapshot_id));
-    }
-    catch (...)
-    {
-        tryLogCurrentException(
-            getLogger("IcebergTableStatisticsNdv"), "Cannot read the statistics of the current snapshot, no statistics will be written");
-        return false;
-    }
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+        context);
 }
 
 bool shouldWriteIcebergTableStatisticsNdv(const ContextPtr & context, const std::shared_ptr<DataLake::ICatalog> & catalog)

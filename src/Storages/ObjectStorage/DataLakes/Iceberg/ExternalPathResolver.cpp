@@ -715,7 +715,6 @@ static std::optional<std::pair<DB::ObjectStoragePtr, std::string>> tryResolveObj
                 return;
             case ObjectStorageType::None:
             case ObjectStorageType::Web:
-            case ObjectStorageType::SFTP:
             case ObjectStorageType::Max:
                 break;
         }
@@ -1313,7 +1312,7 @@ static std::optional<std::pair<DB::ObjectStoragePtr, std::string>> tryResolveObj
                 auto hdfs_settings = std::make_unique<HDFSObjectStorageSettings>(
                     settings[Setting::remote_read_min_bytes_for_seek], settings[Setting::hdfs_replication]);
                 return std::make_shared<HDFSObjectStorage>(
-                    cache_key, std::move(hdfs_settings), context->getConfigRefSlow(), /*lazy_initialize*/ false, storage_name);
+                    cache_key, std::move(hdfs_settings), context->getConfigRef(), /*lazy_initialize*/ false, storage_name);
             });
     }
 #endif

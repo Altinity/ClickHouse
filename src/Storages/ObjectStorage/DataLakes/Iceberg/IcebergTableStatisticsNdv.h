@@ -81,13 +81,8 @@ std::optional<String> writeIcebergTableStatisticsNdv(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathResolver & resolver,
     const ObjectStoragePtr & object_storage,
-<<<<<<< HEAD
-    const ContextPtr & context);
-=======
     ExternalStorageCache & external_storages,
-    const ContextPtr & context,
-    IcebergStatisticsNdvPendingWrite * pending_write);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+    const ContextPtr & context);
 
 }
 

@@ -1078,8 +1078,6 @@ std::string StorageObjectStorageSource::getUniqueStoragePathIdentifier(
     const ObjectStoragePtr & object_storage,
     bool include_connection_info)
 {
-<<<<<<< HEAD
-=======
     auto resolved_storage = object_info->getResolvedStorage(object_storage);
     if (resolved_storage != object_storage)
     {
@@ -1116,10 +1114,7 @@ std::optional<ObjectMetadata> StorageObjectStorageSource::tryMakeObjectMetadataF
     std::optional<size_t> size_from_table,
     const String & file_format)
 {
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
     /// Parquet and ORC locate their footer from the size, so a wrong size fails the read instead of dropping rows.
-    const auto size_from_table = object_info.getFileSizeHint();
-    const auto file_format = object_info.getFileFormat().value_or(configuration.format);
     if (!configuration.dataFilesAreImmutable()
         || storage_id.uuid == UUIDHelpers::Nil
         || !size_from_table
@@ -1137,37 +1132,6 @@ std::optional<ObjectMetadata> StorageObjectStorageSource::tryMakeObjectMetadataF
                     data_source_description, *size_from_table));
 }
 
-<<<<<<< HEAD
-=======
-static void letPositionDeletesUseTableRecords(
-    ObjectInfo & object_info,
-    const StorageObjectStorageConfigurationPtr & configuration,
-    const ObjectStoragePtr & object_storage,
-    const StorageID & storage_id)
-{
-#if USE_AVRO
-    auto * iceberg_object = dynamic_cast<IcebergDataObjectInfo *>(&object_info);
-    if (!iceberg_object || iceberg_object->info.position_deletes_objects.empty())
-        return;
-
-    iceberg_object->position_delete_metadata_from_table
-        = [configuration, object_storage, storage_id](const Iceberg::PositionDeleteObject & position_delete, const ObjectStoragePtr & storage)
-    {
-        std::optional<size_t> size_from_table;
-        if (position_delete.file_size_in_bytes > 0)
-            size_from_table = static_cast<size_t>(position_delete.file_size_in_bytes);
-        return StorageObjectStorageSource::tryMakeObjectMetadataFromTableRecords(
-            *configuration, object_storage, storage, storage_id, size_from_table, position_delete.file_format);
-    };
-#else
-    UNUSED(object_info);
-    UNUSED(configuration);
-    UNUSED(object_storage);
-    UNUSED(storage_id);
-#endif
-}
-
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 /// The object identifier already uses the full path, so files that share a base name in
 /// different directories do not collide. For general (non-data-lake) remote objects the path
 /// alone is not a stable identity - an object can be overwritten in place under the same path -
@@ -1809,13 +1773,8 @@ Chunk StorageObjectStorageSource::generate()
             && !(reader.getInputFormat() && reader.getInputFormat()->isJoinRuntimeFilterApplied()))
         {
             const auto & object_info = reader.getObjectInfo();
-<<<<<<< HEAD
-            const auto query_condition_cache_key = makeQueryConditionCacheKey(*configuration, *object_info, storage_id.uuid);
-            try
-=======
             const auto query_condition_cache_key = makeQueryConditionCacheKey(*configuration, object_info, object_storage, storage_id.uuid);
-            if (reader.getInputFormat() && object_info->split_object_read_state)
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+            try
             {
                 const auto * input_format = reader.getInputFormat();
                 if (input_format)
@@ -1904,14 +1863,8 @@ Chunk StorageObjectStorageSource::generate()
             && !reader.getInputFormat()->isJoinRuntimeFilterApplied()
             && !hasAttachedDeletes(*reader.getObjectInfo())
             && !reader.getObjectInfo()->rows_to_read
-<<<<<<< HEAD
             && !reader.getObjectInfo()->file_bucket_info)
-            addNumRowsToCache(*reader.getObjectInfo(), total_rows_in_file);
-=======
-            && !reader.getObjectInfo()->file_bucket_info
-            && !reader.getObjectInfo()->read_bounded_by_listed_size)
             addNumRowsToCache(reader.getObjectInfo(), total_rows_in_file);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 
         total_rows_in_file = 0;
 
@@ -1970,18 +1923,7 @@ void StorageObjectStorageSource::addNumRowsToCache(const ObjectInfoPtr & object_
         object_info->getFileFormat().value_or(configuration->format),
         format_settings,
         read_context);
-<<<<<<< HEAD
     schema_cache.addNumRows(cache_key, num_rows);
-=======
-    schema_cache.addNumRows(
-        cache_key,
-        num_rows,
-        getColumnNamesHashForNumRowsCache(
-            object_info->getFileFormat().value_or(configuration->format),
-            format_settings,
-            read_from_format_info.format_header,
-            read_context));
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 }
 
 StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReader(bool prefetch_input_format)
@@ -2112,10 +2054,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             if (metadata_from_table)
             {
                 object_info->setObjectMetadata(*metadata_from_table);
-<<<<<<< HEAD
-=======
-                letPositionDeletesUseTableRecords(*object_info, configuration, object_storage, storage_id);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
             }
             else if (query_settings.ignore_non_existent_file)
             {
@@ -2368,13 +2306,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 read_buf = createReadBuffer(
                     object_info->relative_path_with_metadata, storage_to_use, context_, log,
                     read_settings, !headers_requested, object_read_authorized);
-<<<<<<< HEAD
-=======
-                /// After `createReadBuffer`, which may fetch the metadata of the object.
-                compression_method = chooseCompressionMethodForRead(
-                    object_info->relative_path_with_metadata, *storage_to_use, read_buf, object_info->getFileName(),
-                    configuration->compression_method);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
             }
         };
 
@@ -2391,11 +2322,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                  && (format_filter_info->prewhere_info || format_filter_info->row_level_filter || format_filter_info->top_k_filter
                      || format_filter_info->need_row_numbers))
             /// The caches do not know the credentials, so a read that `createReadBuffer` may authorize by a `HEAD` opens the object.
-<<<<<<< HEAD
-            && getCredentialsIdentityForPageCache(*object_storage).has_value();
-=======
-            && getCredentialsIdentity(*object_info->getResolvedStorage(object_storage)).has_value();
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+            && getCredentialsIdentityForPageCache(*object_info->getResolvedStorage(object_storage)).has_value();
         if (!may_read_from_caches_only)
             open_object();
 
@@ -2806,30 +2733,10 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             }
 #endif
             /// The relative path alone does not identify the object: another bucket, container or
-<<<<<<< HEAD
             /// endpoint can have an object with the same key and version token.
-            if (auto table_uuid = getColumnsCacheTableUUIDOfExternalFile(storage_id))
-=======
-            /// endpoint can have an object with the same key and version token. The path qualified by
-            /// the storage has only the host of the URL, so the description of the object storage
-            /// adds the scheme and the endpoint after the addressing style is resolved. An object that
-            /// any of several URLs can serve has no identity, see `webObjectHasSeveralURLs`.
-            const auto storage_to_use = object_info->getResolvedStorage(object_storage);
-            if (storage_to_use->getType() != ObjectStorageType::Web)
-                object_with_metadata->path_for_content_cache
-                    = getObjectStorageHash(*storage_to_use) + ":" + getUniqueStoragePathIdentifier(*configuration, object_info, object_storage);
-            else if (const auto & web_object_storage = assert_cast<const WebObjectStorage &>(*storage_to_use);
-                     !webObjectHasSeveralURLs(*object_with_metadata, web_object_storage))
-                object_with_metadata->path_for_content_cache = getWebObjectIdentity(*object_with_metadata, web_object_storage);
-            /// The metadata from a listing proves only the permission to list the objects, not to read them.
-            auto credentials_identity = getCredentialsIdentity(*storage_to_use);
-            if (!credentials_identity && object_read_authorized)
-                credentials_identity = String{};
-            object_with_metadata->credentials_identity_for_content_cache = std::move(credentials_identity);
             if (auto table_uuid = getColumnsCacheTableUUIDOfExternalFile(storage_id); table_uuid && !is_outside_table_directory)
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
             {
-                object_with_metadata->path_for_content_cache = getUniqueStoragePathIdentifier(*configuration, *object_info);
+                object_with_metadata->path_for_content_cache = getUniqueStoragePathIdentifier(*configuration, object_info, object_storage);
                 object_with_metadata->storage_type_for_content_cache = configuration->getType();
                 object_with_metadata->table_uuid_for_content_cache = *table_uuid;
             }
@@ -4373,13 +4280,11 @@ StorageObjectStorageSource::ArchiveIterator::createArchiveReader(ObjectInfoPtr o
     return DB::createArchiveReader(
         /* path_to_archive */
         object_info->getPath(),
-<<<<<<< HEAD
         /* archive_read_function */ [=, this]()
-        { return createReadBuffer(object_info->relative_path_with_metadata, object_storage, getContext(), log); },
-=======
-        /* archive_read_function */ makeArchiveReadFunction(
-            object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context, log),
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
+        {
+            return createReadBuffer(
+                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), getContext(), log);
+        },
         /* archive_size */ size);
 }
 

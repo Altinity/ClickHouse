@@ -13,11 +13,7 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergPath.h>
 #include <base/types.h>
 
-<<<<<<< HEAD
-=======
-#include <functional>
 #include <unordered_map>
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 
 namespace DB::Iceberg
 {
@@ -168,14 +164,6 @@ struct IcebergDataObjectInfo : public ObjectInfo, std::enable_shared_from_this<I
 
     void addEqualityDeleteObject(const Iceberg::ProcessedManifestFileEntryPtr & equality_delete_object, const String & resolved_storage_path);
     Iceberg::IcebergObjectSerializableInfo info;
-<<<<<<< HEAD
-=======
-    /// Makes the object metadata of a position delete file of this data file, read from `storage`, from the table records.
-    /// Returns nothing unless the source reads the data file itself without an object metadata request.
-    std::function<std::optional<ObjectMetadata>(const Iceberg::PositionDeleteObject &, const ObjectStoragePtr & storage)>
-        position_delete_metadata_from_table
-        = [](const Iceberg::PositionDeleteObject &, const ObjectStoragePtr &) { return std::optional<ObjectMetadata>(); };
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 
     VectorWithMemoryTracking<UInt64> split_offsets;
 

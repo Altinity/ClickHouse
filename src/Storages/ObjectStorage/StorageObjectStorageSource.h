@@ -164,8 +164,6 @@ public:
         const ObjectStoragePtr & object_storage,
         bool include_connection_info = true);
 
-<<<<<<< HEAD
-=======
     static std::optional<ObjectMetadata> tryMakeObjectMetadataFromTableRecords(
         const StorageObjectStorageConfiguration & configuration,
         const ObjectInfo & object_info,
@@ -181,7 +179,6 @@ public:
         std::optional<size_t> size_from_table,
         const String & file_format);
 
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
     /// Compose the Query Condition Cache key (`part_name`) for an object, or return nullopt when the
     /// object cannot be safely cached and caching must be skipped (fail-close). Exposed for testing:
     /// the safety-critical contract is that a weak etag (e.g. HDFS) never keys the cache.
@@ -316,40 +313,7 @@ protected:
 
     std::future<ReaderHolder> createReaderAsync();
 
-<<<<<<< HEAD
-    void addNumRowsToCache(const ObjectInfo & object_info, size_t num_rows);
-=======
-    /// Adds the matching row groups of a split object's bucket; the source finishing the last bucket writes the cache entry.
-    void finishReadingSplitObjectBucket(
-        const ObjectInfo & object_info, const IInputFormat & input_format, const std::optional<String> & query_condition_cache_key);
-
-    /// While the sources read their files, the readers of the next files are created ahead: such a reader
-    /// takes its file from the iterator, opens it and starts to read it. It does not belong to the source
-    /// that created it: the sources of one iterator share these readers, and the source that needs a reader
-    /// first takes the one that was created first. So a file that was taken from the iterator ahead is read
-    /// by the source that is free first, which may be one that started late and found no file in the
-    /// iterator, and not by the source that took it, after its own file. Otherwise, if the files are fewer
-    /// than twice the sources, the sources that start first read two files each while the others read
-    /// nothing, and the longest of these pairs sets the time of the query.
-    ///
-    /// There are at most as many of these readers as there are sources with a reader, as if every source
-    /// had the reader of its own next file, and a source creates one at a time.
-    void createReaderAhead();
-    /// Takes the first of the readers created ahead that has a file. Waits for it to be created.
-    /// Returns an empty holder if there is none.
-    ReaderHolder takeReaderCreatedAhead();
-    /// The reader of the next file for this source: one of the readers created ahead, or a new one.
-    /// A source that starts creates a new one first, so that the readers created ahead are left to
-    /// the sources that have read their files. Returns an empty holder if there are no more files.
-    ReaderHolder takeNextReader(bool created_ahead_first);
-    /// Takes away the readers that this source created ahead and nobody took. Waits for them to be created.
-    void removeReadersCreatedAhead();
-    /// The source has a reader / is not going to read anymore, see `ReadersAhead::sources_reading`.
-    void startReading();
-    void stopReading();
-
     void addNumRowsToCache(const ObjectInfoPtr & object_info, size_t num_rows);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
     /// Add the number of rows of the object recorded in the table metadata (e.g. `record_count` of an
     /// Iceberg data file) to the total number of rows to read, so that the progress of the query is known.
     void addTotalRowsApproxFromMetadata(const ObjectInfo & object_info);

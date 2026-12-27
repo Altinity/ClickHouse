@@ -10,11 +10,7 @@
 
 #include <algorithm>
 #include <cstddef>
-<<<<<<< HEAD
-=======
 #include <functional>
-#include <map>
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 #include <memory>
 #include <optional>
 #include <Columns/ColumnConst.h>

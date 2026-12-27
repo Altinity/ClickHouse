@@ -132,17 +132,8 @@ IcebergPositionDeletesReader::IcebergPositionDeletesReader(
             path_resolver.getTableLocation(), position_deletes_object.file_path, object_storage, external_storages, context,
             path_resolver);
 
-<<<<<<< HEAD
-        auto object_path = position_deletes_object.file_path;
-        auto object_metadata = getObjectMetadataForRead(*object_storage, RelativePathWithMetadata(object_path), /*with_tags=*/ false);
-        auto object_info = RelativePathWithMetadata{object_path, object_metadata};
-
-=======
-        auto object_metadata = iceberg_object_info->position_delete_metadata_from_table(position_deletes_object, delete_storage_to_use);
-        if (!object_metadata)
-            object_metadata = getObjectMetadataForRead(*delete_storage_to_use, RelativePathWithMetadata(resolved_key), /*with_tags=*/ false);
+        auto object_metadata = getObjectMetadataForRead(*delete_storage_to_use, RelativePathWithMetadata(resolved_key), /*with_tags=*/ false);
         RelativePathWithMetadata object_info(resolved_key, object_metadata);
->>>>>>> 4b1012f06513 (Merge 7a7e6d0b37369a19f4ad038e81423bfe0a57f2b6 into fa7fe4974a3277f56df4ae0ebe5ce41c176a9b39)
 
         String format = position_deletes_object.file_format;
         const String format_lower = boost::to_lower_copy(format);
