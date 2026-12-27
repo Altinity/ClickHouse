@@ -8,7 +8,6 @@
 #if USE_AWS_S3 && USE_AVRO
 
 #include <aws/glue/GlueClient.h>
-#include <aws/glue/GlueErrors.h>
 #include <aws/glue/model/GetTablesRequest.h>
 #include <aws/glue/model/GetTableRequest.h>
 #include <aws/glue/model/GetDatabaseRequest.h>
@@ -823,120 +822,9 @@ void GlueCatalog::createTable(const String & namespace_name, const String & tabl
     table_input.SetName(table_name);
 
     Aws::Glue::Model::StorageDescriptor sd;
-<<<<<<< HEAD
     sd.SetLocation(tableLocationFromMetadataPath(new_metadata_path));
     /// Athena cannot read a Glue table without columns in its storage descriptor.
     sd.SetColumns(glueColumnsFromIcebergSchema(getCurrentSchema(metadata_content)));
-=======
-    if (!effective_metadata_path.empty())
-    {
-        fs::path original_path = effective_metadata_path;
-
-        fs::path parent = original_path.parent_path();
-        fs::path grandparent = parent.parent_path();
-
-        sd.SetLocation(grandparent.c_str());
-    }
-
-    if (metadata_content)
-    {
-        auto schema = getCurrentSchemaFromMetadata(metadata_content);
-        sd.SetColumns(icebergSchemaToGlueColumns(schema));
-    }
-
-    table_input.SetStorageDescriptor(sd);
-    table_input.SetTableType("ICEBERG");
-
-    Aws::Map<Aws::String, Aws::String> parameters;
-    parameters["metadata_location"] = effective_metadata_path;
-    parameters["table_type"] = "ICEBERG";
-
-    table_input.SetParameters(parameters);
-
-    request.SetTableInput(table_input);
-
-    Aws::Glue::Model::CreateTableOutcome response;
-
-    {
-        ProfileEvents::increment(ProfileEvents::DataLakeGlueCatalogCreateTable);
-        auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeGlueCatalogCreateTableMicroseconds);
-        response = client.client->CreateTable(request);
-    }
-
-    if (!response.IsSuccess())
-    {
-        if (if_not_exists && response.GetError().GetErrorType() == Aws::Glue::GlueErrors::ALREADY_EXISTS)
-            return false;
-        throw DB::Exception(
-            DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Can not create metadata in glue catalog: {}", response.GetError().GetMessage());
-    }
-
-    registered = true;
-    return true;
-}
-
-GlueCatalog::TableVersion GlueCatalog::getTableVersion(
-    const String & namespace_name,
-    const String & table_name,
-    const DB::ForwardedAuthTokenPtr & auth_token) const
-{
-    auto client = getClient(auth_token);
-
-    Aws::Glue::Model::GetTableRequest request;
-    request.SetDatabaseName(namespace_name);
-    request.SetName(table_name);
-
-    Aws::Glue::Model::GetTableOutcome outcome;
-    {
-        ProfileEvents::increment(ProfileEvents::DataLakeGlueCatalogGetTable);
-        auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeGlueCatalogGetTableMicroseconds);
-        outcome = client.client->GetTable(request);
-    }
-
-    /// Without the version the update would be an unconditional overwrite, so a failure must not be swallowed.
-    if (!outcome.IsSuccess())
-        throw DB::Exception(
-            DB::ErrorCodes::DATALAKE_DATABASE_ERROR,
-            "Exception calling GetTable for table {}.{}: {}",
-            namespace_name, table_name, outcome.GetError().GetMessage());
-
-    const auto & table = outcome.GetResult().GetTable();
-    TableVersion result;
-    result.version_id = table.GetVersionId();
-    if (auto it = table.GetParameters().find("metadata_location"); it != table.GetParameters().end())
-        result.metadata_location = it->second;
-    return result;
-}
-
-bool GlueCatalog::updateTableInGlue(
-    const String & namespace_name,
-    const String & table_name,
-    const String & new_metadata_path,
-    const DB::ForwardedAuthTokenPtr & auth_token,
-    const std::vector<Aws::Glue::Model::Column> & columns,
-    const String & version_id) const
-{
-    auto client = getClient(auth_token);
-
-    Aws::Glue::Model::UpdateTableRequest request;
-    request.SetDatabaseName(namespace_name);
-
-    Aws::Glue::Model::TableInput table_input;
-    table_input.SetName(table_name);
-
-    Aws::Glue::Model::StorageDescriptor sd;
-    fs::path original_path = new_metadata_path;
-
-    fs::path parent = original_path.parent_path();
-    fs::path grandparent = parent.parent_path();
-
-    /// `new_metadata_path` looks like s3://<bucket>/some/your/path/metadata/v<i>-metadata.json
-    /// We should drop `metadata/v<i>-metadata.json` suffix to get location.
-    sd.SetLocation(grandparent.c_str());
-
-    if (!columns.empty())
-        sd.SetColumns(columns);
->>>>>>> d187557347d2 (Merge pull request #2861 from Altinity/2733-optimize-on-a-glue-iceberg-table-can-drop-a-commit-that-lands-while-it-is-publishing)
 
     table_input.SetStorageDescriptor(sd);
     table_input.SetTableType("ICEBERG");
@@ -949,42 +837,10 @@ bool GlueCatalog::updateTableInGlue(
 
     request.SetTableInput(table_input);
 
-<<<<<<< HEAD
     auto response = glue_client->CreateTable(request);
 
     if (!response.IsSuccess())
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Can not create metadata in glue catalog: {}", response.GetError().GetMessage());
-=======
-    /// Optimistic concurrency: when a VersionId is supplied, Glue rejects the
-    /// update if the table has been modified since that version was read. It is only sound together
-    /// with a check of `metadata_location` made on the same read (see `updateMetadataIfCurrent`).
-    if (!version_id.empty())
-        request.SetVersionId(version_id);
-
-    Aws::Glue::Model::UpdateTableOutcome response;
-
-    {
-        ProfileEvents::increment(ProfileEvents::DataLakeGlueCatalogUpdateTable);
-        auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeGlueCatalogUpdateTableMicroseconds);
-        response = client.client->UpdateTable(request);
-    }
-
-    if (!response.IsSuccess())
-    {
-        const auto error_type = response.GetError().GetErrorType();
-        if (error_type == Aws::Glue::GlueErrors::CONCURRENT_MODIFICATION
-            || error_type == Aws::Glue::GlueErrors::VERSION_MISMATCH)
-        {
-            LOG_WARNING(getLogger("GlueCatalog"),
-                "Glue UpdateTable for {}.{} rejected (version conflict): {}",
-                namespace_name, table_name, response.GetError().GetMessage());
-            return false;
-        }
-        throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Can not update metadata in glue catalog {}", response.GetError().GetMessage());
-    }
-
-    return true;
->>>>>>> d187557347d2 (Merge pull request #2861 from Altinity/2733-optimize-on-a-glue-iceberg-table-can-drop-a-commit-that-lands-while-it-is-publishing)
 }
 
 Aws::Glue::Model::TableInput GlueCatalog::buildUpdatedTableInput(
@@ -993,7 +849,6 @@ Aws::Glue::Model::TableInput GlueCatalog::buildUpdatedTableInput(
     const Poco::JSON::Object::Ptr & new_schema,
     const Poco::JSON::Object::Ptr & new_metadata)
 {
-<<<<<<< HEAD
     Aws::Glue::Model::TableInput table_input;
     table_input.SetName(existing.GetName());
 
@@ -1153,37 +1008,6 @@ bool GlueCatalog::updateMetadata(
             "Iceberg Glue commit outcome is unknown for table {}.{}, the data may have been committed: {}",
             namespace_name, table_name, DB::getCurrentExceptionMessage(/* with_stacktrace */ false));
     }
-=======
-    /// The caller gave no base metadata, so there is nothing to compare with and the update is unconditional.
-    return updateTableInGlue(namespace_name, table_name, new_metadata_path, auth_token);
->>>>>>> d187557347d2 (Merge pull request #2861 from Altinity/2733-optimize-on-a-glue-iceberg-table-can-drop-a-commit-that-lands-while-it-is-publishing)
-}
-
-bool GlueCatalog::updateMetadataIfCurrent(
-    const String & namespace_name,
-    const String & table_name,
-    const String & new_metadata_path,
-    Poco::JSON::Object::Ptr /*new_snapshot*/,
-    const String & expected_metadata_location,
-    const DB::ForwardedAuthTokenPtr & auth_token) const
-{
-    /// Same order as Iceberg Java's `GlueTableOperations::doCommit`: read the table, check that it still
-    /// points at the writer's base, and send `UpdateTable` with the `VersionId` of that same read. The
-    /// `VersionId` alone would not do, because a read taken after a concurrent commit already includes it.
-    ///
-    /// A table registered by `Location` only has no `metadata_location` parameter, and `getTableMetadata` reports
-    /// the newest metadata file found in storage as its location. There is no pointer to compare then: a writer
-    /// that registered one since the base was read makes the parameter non-empty and different, which is rejected
-    /// below, and the `VersionId` guards against a write between this read and the update.
-    const auto current = getTableVersion(namespace_name, table_name, auth_token);
-    if (!current.metadata_location.empty() && current.metadata_location != expected_metadata_location)
-    {
-        LOG_WARNING(getLogger("GlueCatalog"),
-            "Glue table {}.{} points at {} while the commit is based on {}",
-            namespace_name, table_name, current.metadata_location, expected_metadata_location);
-        return false;
-    }
-    return updateTableInGlue(namespace_name, table_name, new_metadata_path, auth_token, {}, current.version_id);
 }
 
 bool GlueCatalog::updateSchema(
