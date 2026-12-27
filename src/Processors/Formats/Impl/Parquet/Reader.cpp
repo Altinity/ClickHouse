@@ -11,11 +11,8 @@
 #include <Common/ProfileEvents.h>
 #include <Common/StringUtils.h>
 #include <Columns/ColumnArray.h>
-<<<<<<< HEAD
-#include <Columns/ColumnDecimal.h>
-=======
 #include <Columns/ColumnConst.h>
->>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
+#include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnDynamic.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Processors/Formats/Impl/ArrowGeoTypes.h>
@@ -90,7 +87,7 @@ namespace ProfileEvents
     extern const Event ParquetColumnsFilterExpression;
     extern const Event ParquetReadPages;
     extern const Event ParquetPrunedPages;
-<<<<<<< HEAD
+    extern const Event ParquetConstantColumnChunks;
     extern const Event ParquetTopKPrunedPages;
     extern const Event ParquetColumnChunksPagesLocatedFromHeaders;
     extern const Event ParquetRowsDecodedAsDictionaryIndexes;
@@ -105,10 +102,6 @@ namespace ProfileEvents
     extern const Event ParquetTopKRowGroupsBoundedByDictionary;
     extern const Event ParquetMetadataCacheOffsetIndexHits;
     extern const Event ParquetMetadataCacheColumnIndexHits;
-=======
-    extern const Event ParquetConstantColumnChunks;
-    extern const Event ParquetFooterSecondRead;
->>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
 }
 
 namespace DB::Parquet
@@ -1995,7 +1988,6 @@ std::shared_ptr<const VectorWithMemoryTracking<size_t>> Reader::collectSortedMet
         {
             if (column_idx >= numColumnChunks(row_group_idx))
                 continue;
-<<<<<<< HEAD
             const auto & col = chunks[row_group_idx];
             all_offsets.push_back(col.file_offset);
             if (col.__isset.offset_index_offset)
@@ -2007,36 +1999,6 @@ std::shared_ptr<const VectorWithMemoryTracking<size_t>> Reader::collectSortedMet
             all_offsets.push_back(col.meta_data.data_page_offset);
             if (col.meta_data.__isset.bloom_filter_offset)
                 all_offsets.push_back(col.meta_data.bloom_filter_offset);
-=======
-            for (size_t column_idx = 0; column_idx < primitive_columns.size(); ++column_idx)
-            {
-                /// Same gates as the bloom-filter registration below. A dictionary-filtered chunk still
-                /// reads its bloom filter as a fallback, so it counts. A chunk that will not register
-                /// a range must not turn on a whole-file read.
-                const auto & column_info = primitive_columns[column_idx];
-                if (row_group.columns[column_idx].is_constant)
-                    continue;
-                if (!column_info.use_bloom_filter || column_info.bloom_filter_hashes.empty())
-                    continue;
-                const auto & meta = row_group.columns[column_idx].meta->meta_data;
-                const bool nullable = column_info.levels.back().def > 0;
-                const bool can_be_null = !meta.statistics.__isset.null_count || meta.statistics.null_count != 0;
-                if (nullable && can_be_null && !column_info.output_nullable)
-                    continue;
-                /// `bloom_filter_length` is optional (Parquet 2.10). An offset without it is still a
-                /// filter; the hard-way path below derives the length and registers that range.
-                const bool length_missing_or_positive = !meta.__isset.bloom_filter_length || meta.bloom_filter_length > 0;
-                if (meta.__isset.bloom_filter_offset && length_missing_or_positive)
-                    ++bloom_count;
-            }
-        }
-        if (bloom_count >= 2)
-        {
-            const size_t file_size = prefetcher.getFileSize();
-            const size_t seek = options.min_bytes_for_seek;
-            const bool whole_file = file_size <= coalesce_max && seek > 0 && bloom_count >= (file_size + seek - 1) / seek;
-            prefetcher.configureCoalescing(whole_file ? file_size : coalesce_max, whole_file, whole_file);
->>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
         }
     }
     std::sort(all_offsets.begin(), all_offsets.end());
@@ -4031,7 +3993,6 @@ double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const
     return res;
 }
 
-<<<<<<< HEAD
 bool Reader::decodedSizeIsUnknown(const ColumnChunk & column, const PrimitiveColumnInfo & column_info) const
 {
     const auto & meta = column.meta->meta_data;
@@ -4070,11 +4031,6 @@ static constexpr size_t max_gap_bytes_to_coalesce = 128;
 /// Wider values cost more to copy again when dropping the gap than the skip saves.
 static constexpr size_t max_coalesced_value_bytes = 8;
 
-void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup)
-{
-    ScopedZstdContext zstd_context;
-
-=======
 bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const
 {
     if (!options.format.parquet.use_constant_column_optimization)
@@ -4155,7 +4111,7 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     column.constant_value = std::move(value);
 }
 
-void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
+void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
 {
     if (column.is_constant)
     {
@@ -4188,7 +4144,9 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         }
         return;
     }
->>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
+
+    ScopedZstdContext zstd_context;
+
     /// Allocate columns for values, null map, and array offsets.
     /// Size hints from the metadata are trusted only if their reserves stay below the allocator's size limit.
     constexpr double estimate_limit = static_cast<double>(MAX_ALLOCATION_SIZE) / 4;

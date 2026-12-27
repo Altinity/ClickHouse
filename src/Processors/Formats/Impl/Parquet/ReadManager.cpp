@@ -1414,7 +1414,7 @@ void ReadManager::runTask(Task task, bool last_in_batch, MemoryUsageDiff & diff)
                 chassert(task.row_subgroup_idx != UINT64_MAX);
                 reader.decodePrimitiveColumn(
                     column, column_info, row_subgroup.columns.at(task.column_idx),
-                    row_group, row_subgroup);
+                    row_group, row_subgroup, diff);
 
                 for (size_t i = prev_page_idx; i < column.data_pages_idx; ++i)
                 {
@@ -1490,12 +1490,9 @@ void ReadManager::clearRowSubgroup(RowSubgroup & row_subgroup, MemoryUsageDiff &
     for (ColumnSubchunk & col : row_subgroup.columns)
     {
         col.column_and_offsets_memory.reset(&diff);
-<<<<<<< HEAD
-    row_subgroup.freeStorage();
-=======
         col.constant_value = Field{};
     }
->>>>>>> 6467b3f2f251 (Merge pull request #3108 from Altinity/feature/antalya-26.8/parquet-constant-columns-tier1)
+    row_subgroup.freeStorage();
 }
 
 std::string ReadManager::collectDeadlockDiagnostics()

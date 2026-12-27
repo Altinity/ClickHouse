@@ -868,7 +868,7 @@ struct Reader
     /// capped far below overflow.
     size_t memoryEstimateLimit() const;
 
-    void decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup);
+    void decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff);
 
     /// If the column chunk provably holds one repeated value in every row (min_value == max_value
     /// with no nulls, or all-null with null_count == num_values), sets column.is_constant and
