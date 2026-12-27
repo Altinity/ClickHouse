@@ -55,12 +55,8 @@ namespace DB
     PAUSEABLE_ONCE(distributed_sink_pause_before_push) \
     PAUSEABLE_ONCE(access_control_pause_after_feature_tier_check) \
     ONCE(connection_stale_on_establish) \
-<<<<<<< HEAD
-=======
     REGULAR(unresponsive_pooled_connection) \
     REGULAR(pooled_connection_ping_timeout) \
-    PAUSEABLE(swarm_mode_before_task_request) \
->>>>>>> f728ad09eb38 (Merge pull request #2912 from Altinity/bugfix/antalya-26.8/ping-unresponsive-cluster-replicas)
     REGULAR(cluster_discovery_faults) \
     REGULAR(stripe_log_sink_write_fallpoint) \
     REGULAR(parallel_gzip_compression_fail) \
