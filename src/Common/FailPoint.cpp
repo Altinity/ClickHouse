@@ -350,16 +350,13 @@ namespace DB
     ONCE(iceberg_mutation_lose_metadata_commit_request) \
     PAUSEABLE_ONCE(glue_catalog_pause_before_update_table) \
     REGULAR(iceberg_slow_manifest_read) \
-<<<<<<< HEAD
     PAUSEABLE_ONCE(iceberg_drop_partition_pause_after_discovery) \
     PAUSEABLE_ONCE(iceberg_metadata_prefetch_pause) \
     PAUSEABLE_ONCE(hudi_pause_before_iterate) \
     PAUSEABLE_ONCE(hudi_pause_in_listing_data_files) \
     PAUSEABLE_ONCE(hudi_pause_after_listing_timeline) \
-=======
     ONCE(iceberg_alter_catalog_update_schema_fail) \
     ONCE(iceberg_alter_catalog_commit_reported_as_failed) \
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
     REGULAR(storage_cluster_read_sleep) \
     REGULAR(s3_slow_response) \
     REGULAR(local_object_storage_slow_response) \

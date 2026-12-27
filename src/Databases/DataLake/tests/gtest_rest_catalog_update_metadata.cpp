@@ -110,7 +110,8 @@ TEST(RestCatalogUpdateMetadataBody, SnapshotUpdateWithoutParent)
     ASSERT_TRUE(body->has("requirements"));
     auto req = body->getArray("requirements")->getObject(0);
     EXPECT_EQ(req->getValue<std::string>("type"), "assert-ref-snapshot-id");
-    EXPECT_FALSE(req->has("snapshot-id"));
+    EXPECT_TRUE(req->has("snapshot-id"));
+    EXPECT_TRUE(req->isNull("snapshot-id"));
 
     auto updates = body->getArray("updates");
     ASSERT_TRUE(findUpdateByAction(updates, "add-snapshot"));
@@ -128,7 +129,8 @@ TEST(RestCatalogUpdateMetadataBody, SnapshotUpdateParentMinusOneNoRequirement)
     ASSERT_TRUE(body->has("requirements"));
     auto req = body->getArray("requirements")->getObject(0);
     EXPECT_EQ(req->getValue<std::string>("type"), "assert-ref-snapshot-id");
-    EXPECT_FALSE(req->has("snapshot-id"));
+    EXPECT_TRUE(req->has("snapshot-id"));
+    EXPECT_TRUE(req->isNull("snapshot-id"));
 }
 
 TEST(RestCatalogUpdateSchemaBody, EquivalentSchemaDeduplicates)

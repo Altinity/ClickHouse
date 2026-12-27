@@ -33,7 +33,7 @@ namespace DB::ErrorCodes
 
 namespace DB::Setting
 {
-extern const SettingsBool allow_experimental_geo_types_in_iceberg;
+extern const SettingsBool allow_geo_types_in_iceberg;
 }
 
 
@@ -141,52 +141,10 @@ void assignIdAndAppendSchema(Poco::JSON::Object::Ptr & metadata, Poco::JSON::Arr
     if (max_schema_id == std::numeric_limits<Int32>::max())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "No more Iceberg schema IDs are available");
 
-<<<<<<< HEAD
     const auto new_schema_id = max_schema_id + 1;
     schema->set(Iceberg::f_schema_id, new_schema_id);
     schemas->add(schema);
     metadata->set(Iceberg::f_current_schema_id, new_schema_id);
-=======
-    if (old_type.isString() && new_type.isString())
-    {
-        auto old_str = old_type.extract<String>();
-        auto new_str = new_type.extract<String>();
-        if (old_str.starts_with("decimal(") && old_str.ends_with(')')
-            && new_str.starts_with("decimal(") && new_str.ends_with(')'))
-        {
-            auto parse = [](const String & s) -> std::pair<size_t, size_t>
-            {
-                DB::ReadBufferFromString buf(std::string_view(s.begin() + 8, s.end() - 1));
-                size_t p = 0, sc = 0;
-                readIntText(p, buf);
-                skipWhitespaceIfAny(buf);
-                assertChar(',', buf);
-                skipWhitespaceIfAny(buf);
-                readIntText(sc, buf);
-                return {p, sc};
-            };
-            auto [old_precision, old_scale] = parse(old_str);
-            auto [new_precision, new_scale] = parse(new_str);
-            if (old_precision <= new_precision && old_scale == new_scale)
-                return true;
-        }
-    }
-
-    if (!old_type.isString() && !new_type.isString())
-    {
-        auto old_complex_type = old_type.extract<Poco::JSON::Object::Ptr>();
-        auto new_complex_type = new_type.extract<Poco::JSON::Object::Ptr>();
-
-        if (old_complex_type && new_complex_type && old_complex_type->has("precision") && new_complex_type->has("precision") &&
-            (old_complex_type->getValue<Int32>("precision") <= new_complex_type->getValue<Int32>("precision") &&
-             old_complex_type->getValue<Int32>("scale") == new_complex_type->getValue<Int32>("scale")))
-        {
-            return true;
-        }
-    }
-
-    return false;
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 
@@ -237,8 +195,8 @@ bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Va
     if (!old_object || !new_object)
         return false;
 
-    auto old_stripped = deepCopy(old_object);
-    auto new_stripped = deepCopy(new_object);
+    auto old_stripped = Iceberg::deepCopy(old_object);
+    auto new_stripped = Iceberg::deepCopy(new_object);
     stripNestedFieldIds(old_stripped);
     stripNestedFieldIds(new_stripped);
 
@@ -262,17 +220,6 @@ Poco::JSON::Array::Ptr getOrCreateArray(Poco::JSON::Object::Ptr object, const ch
         object->set(field_name, array);
     }
     return array;
-}
-
-/// Allocate the next schema id as max(existing schema ids) + 1 to avoid
-/// collisions when current-schema-id is not the highest in the list.
-Int32 getNextSchemaId(Poco::JSON::Object::Ptr metadata_object)
-{
-    Int32 max_id = 0;
-    auto schemas = metadata_object->getArray(Iceberg::f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-        max_id = std::max(max_id, schemas->getObject(i)->getValue<Int32>(Iceberg::f_schema_id));
-    return max_id + 1;
 }
 
 }
@@ -632,16 +579,7 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
     else
         metadata_object->getObject(Iceberg::f_refs)->getObject(Iceberg::f_main)->set(Iceberg::f_metadata_snapshot_id, snapshot_id);
 
-<<<<<<< HEAD
     appendToMetadataLog(metadata_object, metadata_file_path.serialize(), timestamp, metadata_previous_versions_max);
-=======
-    {
-        Poco::JSON::Object::Ptr new_metadata_item = new Poco::JSON::Object;
-        new_metadata_item->set(Iceberg::f_metadata_file, metadata_file_path.serialize());
-        new_metadata_item->set(Iceberg::f_timestamp_ms, timestamp);
-        getOrCreateArray(metadata_object, Iceberg::f_metadata_log)->add(new_metadata_item);
-    }
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
     {
         Poco::JSON::Object::Ptr new_snapshot_item = new Poco::JSON::Object;
         new_snapshot_item->set(Iceberg::f_metadata_snapshot_id, snapshot_id);
@@ -766,28 +704,9 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateManifestOnlySna
 
 void MetadataGenerator::generateDropColumnMetadata(const String & column_name)
 {
-<<<<<<< HEAD
-    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
-
-    Poco::JSON::Object::Ptr current_schema;
     auto schemas = metadata_object->getArray(Iceberg::f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-    {
-        if (schemas->getObject(i)->getValue<Int32>(Iceberg::f_schema_id) == current_schema_id)
-        {
-            current_schema = schemas->getObject(i);
-            break;
-        }
-    }
 
-    if (!current_schema)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found schema with id {}", current_schema_id);
-    current_schema = Iceberg::deepCopy(current_schema);
-=======
-    const auto next_schema_id = getNextSchemaId(metadata_object);
-
-    auto current_schema = deepCopy(getCurrentSchema());
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
+    auto current_schema = Iceberg::deepCopy(getCurrentSchema());
 
     auto fields = current_schema->getArray(Iceberg::f_fields);
     UInt32 index_to_drop = static_cast<UInt32>(fields->size());
@@ -860,41 +779,16 @@ void MetadataGenerator::generateDropColumnMetadata(const String & column_name)
     }
 
     current_schema->getArray(Iceberg::f_fields)->remove(index_to_drop);
-<<<<<<< HEAD
     assignIdAndAppendSchema(metadata_object, schemas, current_schema);
-=======
-    current_schema->set(Iceberg::f_schema_id, next_schema_id);
-    metadata_object->set(Iceberg::f_current_schema_id, next_schema_id);
-    metadata_object->getArray(Iceberg::f_schemas)->add(current_schema);
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 void MetadataGenerator::generateAddColumnMetadata(const String & column_name, DataTypePtr type)
 {
     if (!type->isNullable() && !Iceberg::isIcebergVariantType(type))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow to add non-nullable columns");
-<<<<<<< HEAD
-    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
-
-    Poco::JSON::Object::Ptr current_schema;
     auto schemas = metadata_object->getArray(Iceberg::f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-    {
-        if (schemas->getObject(i)->getValue<Int32>(Iceberg::f_schema_id) == current_schema_id)
-        {
-            current_schema = schemas->getObject(i);
-            break;
-        }
-    }
 
-    if (!current_schema)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found schema with id {}", current_schema_id);
-    current_schema = Iceberg::deepCopy(current_schema);
-=======
-    const auto next_schema_id = getNextSchemaId(metadata_object);
-
-    auto current_schema = deepCopy(getCurrentSchema());
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
+    auto current_schema = Iceberg::deepCopy(getCurrentSchema());
 
     auto existing_fields = current_schema->getArray(Iceberg::f_fields);
     for (UInt32 i = 0; i < existing_fields->size(); ++i)
@@ -920,38 +814,14 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
     new_field->set(Iceberg::f_type, new_type.first);
 
     current_schema->getArray(Iceberg::f_fields)->add(new_field);
-<<<<<<< HEAD
     assignIdAndAppendSchema(metadata_object, schemas, current_schema);
-=======
-    current_schema->set(Iceberg::f_schema_id, next_schema_id);
-    metadata_object->set(Iceberg::f_current_schema_id, next_schema_id);
-    metadata_object->getArray(Iceberg::f_schemas)->add(current_schema);
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 bool MetadataGenerator::generateModifyColumnMetadata(const String & column_name, DataTypePtr type, ContextPtr context)
 {
-<<<<<<< HEAD
-    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
-
-    Poco::JSON::Object::Ptr current_schema;
     auto schemas = metadata_object->getArray(Iceberg::f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-    {
-        if (schemas->getObject(i)->getValue<Int32>(Iceberg::f_schema_id) == current_schema_id)
-        {
-            current_schema = schemas->getObject(i);
-            break;
-        }
-    }
-
-    if (!current_schema)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found schema with id {}", current_schema_id);
-    current_schema = Iceberg::deepCopy(current_schema);
-=======
     auto current_schema = getCurrentSchema();
 
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
     auto last_column_id = metadata_object->getValue<Int32>(Iceberg::f_last_column_id);
     auto new_type = Iceberg::getIcebergType(type, last_column_id);
     Iceberg::checkIcebergTypeSupportedByFormatVersion(new_type.first, metadata_object->getValue<Int32>(Iceberg::f_format_version), column_name);
@@ -962,26 +832,6 @@ bool MetadataGenerator::generateModifyColumnMetadata(const String & column_name,
         auto current_field = schema_fields->getObject(i);
         if (current_field->getValue<String>(Iceberg::f_name) == column_name)
         {
-<<<<<<< HEAD
-            const auto old_field_type = current_field->get(Iceberg::f_type);
-            if (!checkValidSchemaEvolution(old_field_type, new_type.first))
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow schema evolution to type {}", type->getPrettyName());
-
-            /// The Iceberg spec limits the precision of a decimal to 38. A table with a wider decimal
-            /// cannot be loaded by the readers that enforce it, so do not promote a column to such a type.
-            const auto nested_type = removeNullable(type);
-            if (isDecimal(nested_type) && getDecimalPrecision(*nested_type) > max_iceberg_decimal_precision
-                && old_field_type.convert<String>() != new_type.first.convert<String>())
-                throw Exception(
-                    ErrorCodes::BAD_ARGUMENTS,
-                    "Iceberg spec doesn't allow schema evolution to type {}: the maximum precision of an Iceberg decimal is {}",
-                    type->getPrettyName(),
-                    max_iceberg_decimal_precision);
-
-            auto old_type = Iceberg::deepCopy(current_field);
-            current_field->set(Iceberg::f_type, new_type.first);
-            if (!current_field->getValue<bool>(Iceberg::f_required) && new_type.second)
-=======
             if (current_field->getValue<bool>(Iceberg::f_required) == new_type.second
                 && icebergTypesEqualIgnoringIds(current_field->get(Iceberg::f_type), new_type.first))
             {
@@ -990,8 +840,7 @@ bool MetadataGenerator::generateModifyColumnMetadata(const String & column_name,
                 {
                     auto reconstructed_ch_type = Iceberg::IcebergSchemaProcessor::getSimpleType(
                         existing_iceberg_type.extract<String>(),
-                        context,
-                        context->getSettingsRef()[Setting::allow_experimental_geo_types_in_iceberg]);
+                        context->getSettingsRef()[Setting::allow_geo_types_in_iceberg]);
                     if (!current_field->getValue<bool>(Iceberg::f_required) && reconstructed_ch_type->canBeInsideNullable())
                         reconstructed_ch_type = makeNullable(reconstructed_ch_type);
 
@@ -1015,61 +864,43 @@ bool MetadataGenerator::generateModifyColumnMetadata(const String & column_name,
                     column_name);
             }
 
-            if (!checkValidSchemaEvolution(current_field->get(Iceberg::f_type), new_type.first))
+            const auto old_field_type = current_field->get(Iceberg::f_type);
+            if (!checkValidSchemaEvolution(old_field_type, new_type.first))
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow schema evolution to type {}", type->getPrettyName());
 
-            if (!current_field->getValue<bool>(Iceberg::f_required) && !type->isNullable())
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
+            /// The Iceberg spec limits the precision of a decimal to 38. A table with a wider decimal
+            /// cannot be loaded by the readers that enforce it, so do not promote a column to such a type.
+            const auto nested_type = removeNullable(type);
+            if (isDecimal(nested_type) && getDecimalPrecision(*nested_type) > max_iceberg_decimal_precision
+                && old_field_type.convert<String>() != new_type.first.convert<String>())
+                throw Exception(
+                    ErrorCodes::BAD_ARGUMENTS,
+                    "Iceberg spec doesn't allow schema evolution to type {}: the maximum precision of an Iceberg decimal is {}",
+                    type->getPrettyName(),
+                    max_iceberg_decimal_precision);
+
+            if (!current_field->getValue<bool>(Iceberg::f_required) && new_type.second)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow change type from nullable to non-nullable {}", type->getPrettyName());
 
-            const auto next_schema_id = getNextSchemaId(metadata_object);
-
-            current_schema = deepCopy(current_schema);
+            current_schema = Iceberg::deepCopy(current_schema);
             schema_fields = current_schema->getArray(Iceberg::f_fields);
             current_field = schema_fields->getObject(i);
 
             current_field->set(Iceberg::f_type, new_type.first);
             current_field->set(Iceberg::f_required, new_type.second);
 
-            metadata_object->set(Iceberg::f_current_schema_id, next_schema_id);
-            current_schema->set(Iceberg::f_schema_id, next_schema_id);
-            metadata_object->getArray(Iceberg::f_schemas)->add(current_schema);
+            assignIdAndAppendSchema(metadata_object, schemas, current_schema);
             return true;
         }
     }
 
-<<<<<<< HEAD
-    if (!found)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found column {}", column_name);
-
-    assignIdAndAppendSchema(metadata_object, schemas, current_schema);
-=======
     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Column {} not found in schema", column_name);
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 void MetadataGenerator::generateRenameColumnMetadata(const String & column_name, const String & new_column_name)
 {
-<<<<<<< HEAD
-    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
-
-    Poco::JSON::Object::Ptr current_schema;
     auto schemas = metadata_object->getArray(Iceberg::f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-    {
-        if (schemas->getObject(i)->getValue<Int32>(Iceberg::f_schema_id) == current_schema_id)
-        {
-            current_schema = schemas->getObject(i);
-            break;
-        }
-    }
-
-    if (!current_schema)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found schema with id {}", current_schema_id);
-    current_schema = Iceberg::deepCopy(current_schema);
-=======
-    auto current_schema = deepCopy(getCurrentSchema());
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
+    auto current_schema = Iceberg::deepCopy(getCurrentSchema());
 
     auto schema_fields = current_schema->getArray(Iceberg::f_fields);
 
@@ -1094,14 +925,7 @@ void MetadataGenerator::generateRenameColumnMetadata(const String & column_name,
     if (!found)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found column {}", column_name);
 
-<<<<<<< HEAD
     assignIdAndAppendSchema(metadata_object, schemas, current_schema);
-=======
-    const auto next_schema_id = getNextSchemaId(metadata_object);
-    metadata_object->set(Iceberg::f_current_schema_id, next_schema_id);
-    current_schema->set(Iceberg::f_schema_id, next_schema_id);
-    metadata_object->getArray(Iceberg::f_schemas)->add(current_schema);
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 }

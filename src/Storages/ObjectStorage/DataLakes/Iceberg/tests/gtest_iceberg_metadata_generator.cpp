@@ -236,7 +236,6 @@ TEST(IcebergMetadataGenerator, ThrowsWhenSnapshotsArrayMissingButParentSnapshotE
     EXPECT_FALSE(metadata->has(Iceberg::f_snapshots));
 }
 
-<<<<<<< HEAD
 /// `refs` is optional per the Iceberg spec too, so a manifest-only rewrite (OPTIMIZE ... MANIFEST)
 /// must seed it. isObject is asserted, not just the absence of a throw: it matches on the same
 /// typeid(Object::Ptr) as getObject, so it also rejects seeding a raw Poco::JSON::Object pointer.
@@ -342,7 +341,8 @@ TEST(IcebergMetadataGenerator, MetadataLogTablePropertyKeepsAtLeastOneEntry)
     ASSERT_EQ(files.size(), 2u);
     EXPECT_EQ(files[0], "old4");
     EXPECT_NE(files[1].find("v1"), String::npos);
-=======
+}
+
 namespace
 {
 
@@ -436,7 +436,7 @@ void expectSchemaUnchanged(const Poco::JSON::Object::Ptr & metadata, const Schem
 void expectDropRejected(const Poco::JSON::Object::Ptr & metadata, const String & column)
 {
     const auto before = readSchemaState(metadata);
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
     try
     {
         gen.generateDropColumnMetadata(column);
@@ -455,9 +455,9 @@ void expectDropRejected(const Poco::JSON::Object::Ptr & metadata, const String &
 TEST(IcebergMetadataGenerator, AddColumnAllocatesSchemaIdAboveMax)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
-    gen.generateAddColumnMetadata("z", makeNullable(std::make_shared<DataTypeInt64>()));
+    gen.generateAddColumnMetadata("z", makeNullable(make_intrusive<DataTypeInt64>()));
 
     auto new_schema_id = metadata->getValue<Int32>(f_current_schema_id);
     EXPECT_EQ(new_schema_id, 6);
@@ -479,7 +479,7 @@ TEST(IcebergMetadataGenerator, AddColumnAllocatesSchemaIdAboveMax)
 TEST(IcebergMetadataGenerator, DropColumnAllocatesSchemaIdAboveMax)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
     gen.generateDropColumnMetadata("y");
 
@@ -535,9 +535,9 @@ TEST(IcebergMetadataGenerator, DropColumnRejectsIfInPartitionSpec)
 TEST(IcebergMetadataGenerator, ModifyColumnNoopSameType)
 {
     auto metadata = makeMinimalMetadata(0, 1);
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
-    bool changed = gen.generateModifyColumnMetadata("x", std::make_shared<DataTypeInt32>(), getContext().context);
+    bool changed = gen.generateModifyColumnMetadata("x", make_intrusive<DataTypeInt32>(), getContext().context);
     EXPECT_FALSE(changed);
 }
 
@@ -545,9 +545,9 @@ TEST(IcebergMetadataGenerator, ModifyColumnNoopSameType)
 TEST(IcebergMetadataGenerator, AddColumnAppliedDetectsCommittedColumn)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
-    auto type = makeNullable(std::make_shared<DataTypeInt64>());
+    auto type = makeNullable(make_intrusive<DataTypeInt64>());
     EXPECT_FALSE(gen.isAddColumnApplied("z", type));
 
     /// Emulate the commit that the catalog applied while reporting a failure.
@@ -559,12 +559,12 @@ TEST(IcebergMetadataGenerator, AddColumnAppliedDetectsCommittedColumn)
 TEST(IcebergMetadataGenerator, AddColumnAppliedDetectsCommittedComplexColumn)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
     /// `getIcebergType` numbers the nested fields of a complex type from `last-column-id`, which
     /// the applied commit has already advanced. The detection must look past those ids.
-    auto type = makeNullable(std::make_shared<DataTypeTuple>(
-        DataTypes{std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt64>()},
+    auto type = makeNullable(make_intrusive<DataTypeTuple>(
+        DataTypes{make_intrusive<DataTypeInt32>(), make_intrusive<DataTypeInt64>()},
         Names{"a", "b"}));
     EXPECT_FALSE(gen.isAddColumnApplied("t", type));
 
@@ -576,21 +576,21 @@ TEST(IcebergMetadataGenerator, AddColumnAppliedDetectsCommittedComplexColumn)
 TEST(IcebergMetadataGenerator, AddColumnAppliedRejectsComplexTypeMismatch)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
-    auto type = makeNullable(std::make_shared<DataTypeTuple>(
-        DataTypes{std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt64>()},
+    auto type = makeNullable(make_intrusive<DataTypeTuple>(
+        DataTypes{make_intrusive<DataTypeInt32>(), make_intrusive<DataTypeInt64>()},
         Names{"a", "b"}));
     gen.generateAddColumnMetadata("t", type);
 
     /// Ignoring the nested ids must not make structurally different types compare equal.
-    auto renamed_element = makeNullable(std::make_shared<DataTypeTuple>(
-        DataTypes{std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt64>()},
+    auto renamed_element = makeNullable(make_intrusive<DataTypeTuple>(
+        DataTypes{make_intrusive<DataTypeInt32>(), make_intrusive<DataTypeInt64>()},
         Names{"a", "c"}));
     EXPECT_FALSE(gen.isAddColumnApplied("t", renamed_element));
 
-    auto retyped_element = makeNullable(std::make_shared<DataTypeTuple>(
-        DataTypes{std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeString>()},
+    auto retyped_element = makeNullable(make_intrusive<DataTypeTuple>(
+        DataTypes{make_intrusive<DataTypeInt32>(), make_intrusive<DataTypeString>()},
         Names{"a", "b"}));
     EXPECT_FALSE(gen.isAddColumnApplied("t", retyped_element));
 }
@@ -599,20 +599,20 @@ TEST(IcebergMetadataGenerator, AddColumnAppliedRejectsComplexTypeMismatch)
 TEST(IcebergMetadataGenerator, AddColumnAppliedRejectsTypeMismatch)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
     /// `y` exists as an optional Iceberg `string`, so the same name with another type is not the
     /// column this ALTER asked for and must still be applied.
-    EXPECT_TRUE(gen.isAddColumnApplied("y", makeNullable(std::make_shared<DataTypeString>())));
-    EXPECT_FALSE(gen.isAddColumnApplied("y", makeNullable(std::make_shared<DataTypeInt64>())));
-    EXPECT_FALSE(gen.isAddColumnApplied("y", std::make_shared<DataTypeString>()));
+    EXPECT_TRUE(gen.isAddColumnApplied("y", makeNullable(make_intrusive<DataTypeString>())));
+    EXPECT_FALSE(gen.isAddColumnApplied("y", makeNullable(make_intrusive<DataTypeInt64>())));
+    EXPECT_FALSE(gen.isAddColumnApplied("y", make_intrusive<DataTypeString>()));
 }
 
 
 TEST(IcebergMetadataGenerator, DropColumnAppliedDetectsCommittedDrop)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
     EXPECT_FALSE(gen.isDropColumnApplied("y"));
 
@@ -624,7 +624,7 @@ TEST(IcebergMetadataGenerator, DropColumnAppliedDetectsCommittedDrop)
 TEST(IcebergMetadataGenerator, RenameColumnAppliedDetectsCommittedRename)
 {
     auto metadata = makeMetadataWithGap();
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
 
     EXPECT_FALSE(gen.isRenameColumnApplied("y", "w"));
 
@@ -712,7 +712,7 @@ void expectModifyRejected(
     const Poco::JSON::Object::Ptr & metadata, const String & column, const DataTypePtr & requested_type)
 {
     const auto before = readSchemaState(metadata);
-    MetadataGenerator gen(metadata);
+    MetadataGenerator gen(metadata, std::nullopt);
     try
     {
         gen.generateModifyColumnMetadata(column, requested_type, getContext().context);
@@ -734,24 +734,24 @@ TEST(IcebergMetadataGenerator, ModifyColumnAppliedRecognisesTypeAlreadyInSchema)
 {
     /// The schema already says `long`, so a MODIFY to Int64 has taken effect.
     auto metadata = makeMetadataWithField("x", "long", /* required */ true);
-    EXPECT_TRUE(MetadataGenerator(metadata).isModifyColumnApplied("x", std::make_shared<DataTypeInt64>()));
+    EXPECT_TRUE(MetadataGenerator(metadata, std::nullopt).isModifyColumnApplied("x", make_intrusive<DataTypeInt64>()));
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnAppliedRejectsTypeNotYetInSchema)
 {
     auto metadata = makeMetadataWithField("x", "int", /* required */ true);
-    EXPECT_FALSE(MetadataGenerator(metadata).isModifyColumnApplied("x", std::make_shared<DataTypeInt64>()));
+    EXPECT_FALSE(MetadataGenerator(metadata, std::nullopt).isModifyColumnApplied("x", make_intrusive<DataTypeInt64>()));
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnAppliedDistinguishesNullability)
 {
-    auto nullable_int = makeNullable(std::make_shared<DataTypeInt32>());
+    auto nullable_int = makeNullable(make_intrusive<DataTypeInt32>());
 
     auto required_field = makeMetadataWithField("x", "int", /* required */ true);
-    EXPECT_FALSE(MetadataGenerator(required_field).isModifyColumnApplied("x", nullable_int));
+    EXPECT_FALSE(MetadataGenerator(required_field, std::nullopt).isModifyColumnApplied("x", nullable_int));
 
     auto optional_field = makeMetadataWithField("x", "int", /* required */ false);
-    EXPECT_TRUE(MetadataGenerator(optional_field).isModifyColumnApplied("x", nullable_int));
+    EXPECT_TRUE(MetadataGenerator(optional_field, std::nullopt).isModifyColumnApplied("x", nullable_int));
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnAppliedRecognisesTypesIcebergCannotDistinguish)
@@ -760,27 +760,27 @@ TEST(IcebergMetadataGenerator, ModifyColumnAppliedRecognisesTypesIcebergCannotDi
     /// the commit as failed. Iceberg records Int64 and UInt64 alike as `long`, so a retry
     /// must recognise the change as already present instead of reporting a failure.
     auto metadata = makeMetadataWithField("x", "long", /* required */ true);
-    EXPECT_TRUE(MetadataGenerator(metadata).isModifyColumnApplied("x", std::make_shared<DataTypeUInt64>()));
+    EXPECT_TRUE(MetadataGenerator(metadata, std::nullopt).isModifyColumnApplied("x", make_intrusive<DataTypeUInt64>()));
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnAppliedFalseForColumnNotInSchema)
 {
     auto metadata = makeMetadataWithField("x", "int", /* required */ true);
-    EXPECT_FALSE(MetadataGenerator(metadata).isModifyColumnApplied("absent", std::make_shared<DataTypeInt32>()));
+    EXPECT_FALSE(MetadataGenerator(metadata, std::nullopt).isModifyColumnApplied("absent", make_intrusive<DataTypeInt32>()));
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnRejectsIndistinguishablePrimitiveType)
 {
     /// Int32 and UInt32 are both Iceberg `int`, so the requested change is unrecordable.
     auto metadata = makeMetadataWithField("x", "int", /* required */ true);
-    expectModifyRejected(metadata, "x", std::make_shared<DataTypeUInt32>());
+    expectModifyRejected(metadata, "x", make_intrusive<DataTypeUInt32>());
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnRejectsIndistinguishableComplexType)
 {
     /// Same for a nested type: Tuple(a Int32) and Tuple(a UInt32) are one Iceberg struct.
     auto metadata = makeMetadataWithField("t", makeStructType("a", "int", 2), /* required */ true, /* last_column_id */ 2);
-    auto requested = std::make_shared<DataTypeTuple>(DataTypes{std::make_shared<DataTypeUInt32>()}, Names{"a"});
+    auto requested = make_intrusive<DataTypeTuple>(DataTypes{make_intrusive<DataTypeUInt32>()}, Names{"a"});
     expectModifyRejected(metadata, "t", requested);
 }
 
@@ -789,8 +789,8 @@ TEST(IcebergMetadataGenerator, ModifyColumnToTypeAlreadyInSchemaAddsNoSchema)
     auto metadata = makeMetadataWithField("x", "int", /* required */ true);
     const auto before = readSchemaState(metadata);
 
-    EXPECT_FALSE(MetadataGenerator(metadata).generateModifyColumnMetadata(
-        "x", std::make_shared<DataTypeInt32>(), getContext().context));
+    EXPECT_FALSE(MetadataGenerator(metadata, std::nullopt).generateModifyColumnMetadata(
+        "x", make_intrusive<DataTypeInt32>(), getContext().context));
     expectSchemaUnchanged(metadata, before);
 }
 
@@ -799,8 +799,8 @@ TEST(IcebergMetadataGenerator, ModifyColumnWideningRecordsTheNewTypeInANewSchema
     auto metadata = makeMetadataWithField("x", "int", /* required */ true);
     const auto before = readSchemaState(metadata);
 
-    EXPECT_TRUE(MetadataGenerator(metadata).generateModifyColumnMetadata(
-        "x", std::make_shared<DataTypeInt64>(), getContext().context));
+    EXPECT_TRUE(MetadataGenerator(metadata, std::nullopt).generateModifyColumnMetadata(
+        "x", make_intrusive<DataTypeInt64>(), getContext().context));
 
     const auto after = readSchemaState(metadata);
     EXPECT_EQ(after.schema_count, before.schema_count + 1);
@@ -809,7 +809,6 @@ TEST(IcebergMetadataGenerator, ModifyColumnWideningRecordsTheNewTypeInANewSchema
     auto stored_type = findCurrentFieldType(metadata, "x");
     ASSERT_TRUE(stored_type.isString());
     EXPECT_EQ(stored_type.extract<String>(), "long");
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 #endif

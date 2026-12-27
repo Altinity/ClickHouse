@@ -70,17 +70,14 @@ extern const int BAD_ARGUMENTS;
 extern const int LOGICAL_ERROR;
 extern const int LIMIT_EXCEEDED;
 extern const int NOT_IMPLEMENTED;
-<<<<<<< HEAD
 extern const int ICEBERG_COMMIT_STATE_UNKNOWN;
+extern const int SUPPORT_IS_DISABLED;
+extern const int QUERY_WAS_CANCELLED;
 }
 
 namespace DB::Setting
 {
 extern const SettingsNonZeroUInt64 iceberg_metadata_previous_versions_max;
-=======
-extern const int SUPPORT_IS_DISABLED;
-extern const int QUERY_WAS_CANCELLED;
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
 }
 
 namespace DB::DataLakeStorageSetting
@@ -1947,15 +1944,11 @@ void alter(
         {
             auto catalog_filename = persistent_table_components.path_resolver.resolveForCatalog(metadata_info.path);
             const auto & [namespace_name, table_name] = DataLake::parseTableName(storage_id.getTableName());
-<<<<<<< HEAD
-            if (!catalog->updateSchema(namespace_name, table_name, catalog_filename, base_catalog_metadata_location, new_schema, previous_schema_id))
-=======
             const auto new_last_column_id = std::max(
                 metadata->getValue<Int32>(Iceberg::f_last_column_id),
                 getHighestFieldId(new_schema));
             commit_attempted = true;
-            if (!catalog->updateSchema(namespace_name, table_name, catalog_filename, new_schema, previous_schema_id, new_last_column_id, metadata))
->>>>>>> a6b6f62c46ac (Merge pull request #2462 from Altinity/feature/antalya-26.8/pr-2157)
+            if (!catalog->updateSchema(namespace_name, table_name, catalog_filename, base_catalog_metadata_location, new_schema, previous_schema_id, new_last_column_id, metadata))
             {
                 if (!catalog_writes_metadata_file)
                     removeRejectedMetadataFile(persistent_table_components.path_resolver, metadata_info, object_storage);

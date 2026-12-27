@@ -42,7 +42,7 @@ TEST(IcebergTypeMapping, NullableBoolMapsToBoolean)
 
 TEST(IcebergTypeMapping, UInt8MapsToInt)
 {
-    auto type = std::make_shared<DataTypeUInt8>();
+    auto type = make_intrusive<DataTypeUInt8>();
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -52,7 +52,7 @@ TEST(IcebergTypeMapping, UInt8MapsToInt)
 
 TEST(IcebergTypeMapping, Int8MapsToInt)
 {
-    auto type = std::make_shared<DataTypeInt8>();
+    auto type = make_intrusive<DataTypeInt8>();
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -61,7 +61,7 @@ TEST(IcebergTypeMapping, Int8MapsToInt)
 
 TEST(IcebergTypeMapping, UInt16MapsToInt)
 {
-    auto type = std::make_shared<DataTypeUInt16>();
+    auto type = make_intrusive<DataTypeUInt16>();
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -70,7 +70,7 @@ TEST(IcebergTypeMapping, UInt16MapsToInt)
 
 TEST(IcebergTypeMapping, Int16MapsToInt)
 {
-    auto type = std::make_shared<DataTypeInt16>();
+    auto type = make_intrusive<DataTypeInt16>();
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -79,7 +79,7 @@ TEST(IcebergTypeMapping, Int16MapsToInt)
 
 TEST(IcebergTypeMapping, Decimal32MapsToDecimal)
 {
-    auto type = std::make_shared<DataTypeDecimal<Decimal32>>(9, 2);
+    auto type = make_intrusive<DataTypeDecimal<Decimal32>>(9, 2);
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -89,7 +89,7 @@ TEST(IcebergTypeMapping, Decimal32MapsToDecimal)
 
 TEST(IcebergTypeMapping, Decimal64MapsToDecimal)
 {
-    auto type = std::make_shared<DataTypeDecimal<Decimal64>>(18, 5);
+    auto type = make_intrusive<DataTypeDecimal<Decimal64>>(18, 5);
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -98,7 +98,7 @@ TEST(IcebergTypeMapping, Decimal64MapsToDecimal)
 
 TEST(IcebergTypeMapping, Decimal128MapsToDecimal)
 {
-    auto type = std::make_shared<DataTypeDecimal<Decimal128>>(38, 10);
+    auto type = make_intrusive<DataTypeDecimal<Decimal128>>(38, 10);
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
@@ -107,7 +107,7 @@ TEST(IcebergTypeMapping, Decimal128MapsToDecimal)
 
 TEST(IcebergTypeMapping, NullableDecimalMapsToDecimalNotRequired)
 {
-    auto type = makeNullable(std::make_shared<DataTypeDecimal<Decimal32>>(7, 3));
+    auto type = makeNullable(make_intrusive<DataTypeDecimal<Decimal32>>(7, 3));
     Int32 iter = 0;
     auto [iceberg_type, required] = getIcebergType(type, iter);
     ASSERT_TRUE(iceberg_type.isString());
