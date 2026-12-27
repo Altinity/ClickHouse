@@ -331,20 +331,9 @@ DB::Row normalizePartitionKeyValue(
 using PartitionColumnValues = std::vector<std::pair<String, DB::Field>>;
 
 PartitionColumnValues getIdentityPartitionColumnValues(
-<<<<<<< HEAD
-    const ProcessedManifestFileEntry & manifest_file_entry, const IcebergSchemaProcessor & schema_processor);
-=======
     const ProcessedManifestFileEntry & manifest_file_entry,
     const IcebergSchemaProcessor & schema_processor,
     std::optional<Int32> target_schema_id = std::nullopt);
-
-/// Walk a schema's fields array and return field-id -> raw Iceberg type string
-/// (e.g. "date", "timestamptz") for every leaf field, including nested struct members.
-std::unordered_map<Int64, String> collectIcebergTypesByFieldId(Poco::JSON::Array::Ptr schema_fields);
-
-/// Returns the manifest-list path of the current snapshot, or empty string if no current snapshot.
-String getCurrentManifestListPath(const Poco::JSON::Object::Ptr & metadata);
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
 }
 
 #endif

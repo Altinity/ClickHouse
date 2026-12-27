@@ -1,12 +1,8 @@
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
-<<<<<<< HEAD
-=======
 #include "config.h"
 #if USE_AVRO
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #endif
-#include <Storages/MergeTree/MergeTreePartInfo.h>
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
 
 #include <Analyzer/ArrayJoinNode.h>
 #include <Analyzer/QueryNode.h>
@@ -785,7 +781,6 @@ std::optional<UInt64> StorageObjectStorage::totalBytes(ContextPtr query_context)
     return configuration->totalBytes(query_context);
 }
 
-<<<<<<< HEAD
 StoragePtr StorageObjectStorage::getStorageForParallelReplicasRead(const StorageSnapshotPtr & storage_snapshot, const ContextPtr & context) const
 {
     if (!has_cluster_variant || is_table_function || distributed_processing)
@@ -858,7 +853,8 @@ bool StorageObjectStorage::isReadOnReplicaForInitiator(const ContextPtr & contex
 
     const auto * table_node = table_expression->as<TableNode>();
     return table_node && resolveStorageProxy(table_node->getStorage()).get() == this;
-=======
+}
+
 std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorage::getIdentityPartitionFiles(
     const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
 {
@@ -885,7 +881,6 @@ std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorage::getIdent
     (void)query_context;
     return std::nullopt;
 #endif
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
 }
 
 void StorageObjectStorage::read(

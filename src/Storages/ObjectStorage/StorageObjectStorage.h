@@ -215,13 +215,10 @@ public:
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
     std::optional<UInt64> totalRowsInSnapshot(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
-<<<<<<< HEAD
     std::optional<MinMaxCountStatistics>
     getMinMaxCountStatistics(const MinMaxCountColumns & columns, const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
-=======
     std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
         const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const override;
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
 
     bool optimize(
         const ASTPtr & /*query*/,

@@ -24,14 +24,12 @@
 #include <expected>
 #include <functional>
 #include <optional>
-<<<<<<< HEAD
 #include <Processors/IProcessor_fwd.h>
 #include <Poco/Timespan.h>
-=======
 #include <list>
 #include <utility>
 #include <vector>
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
+
 
 
 namespace DB

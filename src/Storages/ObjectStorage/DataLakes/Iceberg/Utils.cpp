@@ -3072,23 +3072,11 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (Poco::toLower(partition_field.transform_name) != "identity")
             continue;
 
-        if (partition_field.source_ids.empty())
-            continue;
-
         if (partition_field.tuple_index < 0 || static_cast<size_t>(partition_field.tuple_index) >= partition_key_value.size())
             continue;
 
-        const Int32 source_id = partition_field.source_ids[0];
+        const Int32 source_id = partition_field.source_id;
         const auto name_and_type
-<<<<<<< HEAD
-            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, partition_field.source_id);
-        if (!name_and_type.has_value())
-            continue;
-
-        Field value = convertFieldToTypeOrThrow(
-            normalizePartitionValue(partition_key_value[partition_field.tuple_index], name_and_type->type), *name_and_type->type);
-        result.emplace_back(name_and_type->name, std::move(value));
-=======
             = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, source_id);
         if (!name_and_type.has_value())
             continue;
@@ -3101,11 +3089,7 @@ PartitionColumnValues getIdentityPartitionColumnValues(
                 continue;
         }
 
-        const Field & raw_value = partition_key_value[partition_field.tuple_index];
-        /// Avro has no `timestamp-nanos` logical type, so `timestamp_ns` / `timestamptz_ns` (and
-        /// similarly `Time64`) identity partition values arrive as a raw Int64 of ticks at the
-        /// column's scale. `convertFieldToType` would treat that integer as whole seconds and
-        /// overflow while rescaling, so wrap the ticks directly instead (mirrors the pruning path).
+        const Field raw_value = normalizePartitionValue(partition_key_value[partition_field.tuple_index], name_and_type->type);
         auto convert_or_skip = [&](const Field & src, const IDataType & dst_type, Field & out) -> bool
         {
             if (target_schema_id.has_value())
@@ -3123,21 +3107,8 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         };
 
         Field value;
-        if (!raw_value.isNull() && raw_value.getType() == Field::Types::Int64)
-        {
-            auto target_type = removeNullable(name_and_type->type);
-            WhichDataType which(target_type);
-            if (which.isDateTime64())
-                value = DecimalField<DateTime64>(DateTime64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else if (which.isTime64())
-                value = DecimalField<Time64>(Time64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else if (!convert_or_skip(raw_value, *name_and_type->type, value))
-                continue;
-        }
-        else if (!convert_or_skip(raw_value, *name_and_type->type, value))
-        {
+        if (!convert_or_skip(raw_value, *name_and_type->type, value))
             continue;
-        }
         if (target_name_and_type.has_value())
         {
             if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
@@ -3153,7 +3124,6 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         {
             result.emplace_back(name_and_type->name, std::move(value));
         }
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
     }
 
     return result;

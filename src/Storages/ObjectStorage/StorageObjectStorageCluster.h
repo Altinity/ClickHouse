@@ -39,64 +39,6 @@ public:
 
     std::optional<QualifiedTableName> getTableReadOnReplicas() const override;
 
-<<<<<<< HEAD
-=======
-    ImportResult import(
-        const std::string & file_name,
-        Block & block_with_partition_values,
-        const std::function<void(const std::string &)> & new_file_path_callback,
-        MergeTreePartExportFileAlreadyExistsPolicy file_already_exists_policy,
-        std::size_t max_bytes_per_file,
-        std::size_t max_rows_per_file,
-        const std::optional<std::string> & iceberg_metadata_json_string,
-        const std::optional<FormatSettings> & format_settings_,
-        ContextPtr context) override;
-
-    ExportPartitionCommitInfo commitExportPartitionTransaction(
-        const String & transaction_id,
-        const String & partition_id,
-        const Strings & exported_paths,
-        const IcebergCommitExportPartitionArguments & iceberg_commit_export_partition_arguments,
-        ContextPtr local_context) override;
-
-    StorageMetadataHandle getExportDestinationMetadata(
-        const std::optional<std::string> & iceberg_metadata_json,
-        ContextPtr context) const override;
-
-    void checkExportDestinationUnchanged(
-        const std::optional<std::string> & iceberg_metadata_json,
-        ContextPtr context) const override;
-
-    void checkTableCanBeDropped(ContextPtr query_context) const override { configuration->checkCanBeDropped(query_context); }
-    void prepareForDrop(ContextPtr query_context) override;
-
-    RemoteQueryExecutor::Extension getTaskIteratorExtension(
-        const ActionsDAG::Node * predicate,
-        const ActionsDAG * filter,
-        const ContextPtr & context,
-        ClusterPtr cluster,
-        StorageMetadataPtr storage_metadata_snapshot) const override;
-
-    String getPathSample(ContextPtr context);
-
-    std::optional<UInt64> totalRows(ContextPtr query_context) const override;
-    std::optional<UInt64> totalRowsInSnapshot(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
-    std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
-    std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
-        const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const override;
-
-    void setClusterNameFromFunctionArgument(bool cluster_name_from_function_argument_)
-    {
-        cluster_name_from_function_argument = cluster_name_from_function_argument_;
-    }
-
-    String getClusterName(ContextPtr context) const override;
-
-    QueryProcessingStage::Enum getQueryProcessingStage(ContextPtr, QueryProcessingStage::Enum, const StorageSnapshotPtr &, SelectQueryInfo &) const override;
-
-    /// Direct inserts (e.g. `INSERT ... VALUES`) are written from the initiator even when a cluster is set;
-    /// only `INSERT ... SELECT` is distributed, see `distributedWrite`.
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
     SinkToStoragePtr write(
         const ASTPtr & query,
         const StorageMetadataPtr & metadata_snapshot,
@@ -171,6 +113,8 @@ public:
     std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
     std::optional<MinMaxCountStatistics>
     getMinMaxCountStatistics(const MinMaxCountColumns & columns, const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
+    std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
+        const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const override;
 
     void updateExternalDynamicMetadataIfExists(ContextPtr query_context) override;
 

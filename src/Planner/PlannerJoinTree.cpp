@@ -681,7 +681,7 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
     if (!storage)
         return false;
 
-    if (getEffectiveRowPolicyFilter(storage, query_context))
+    if (getEffectiveRowPolicyFilter(*storage, query_context))
         return false;
 
     if (select_query_info.additional_filter_ast)
@@ -737,7 +737,7 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
             case QueryTreeNodeType::FUNCTION:
             {
                 const auto & function = node->as<const FunctionNode &>();
-                if (!function.isOrdinaryFunction() || function.getFunctionName() == "arrayJoin")
+                if (!function.isOrdinaryCall() || function.getFunctionName() == "arrayJoin")
                     return false;
                 /// One file stands for every row in it. `rand` and `rowNumberInBlock` differ per row,
                 /// and `sleep` is observable each time it runs. A deterministic function of the identity
@@ -792,7 +792,7 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
     for (const auto & aggregate_node : collectAggregateFunctionNodes(query_tree))
     {
         const auto & function = aggregate_node->as<const FunctionNode &>();
-        if (!function.isAggregateFunction() || !function.getAggregateFunction())
+        if (!function.isAggregationCall() || !function.getAggregateFunction())
             return false;
         if (!function.getParameters().getNodes().empty() || !function.getAggregateFunction()->getParameters().empty())
             return false;
@@ -805,7 +805,7 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
         if (!aggregate_names.emplace(spec.action_name).second)
             continue;
 
-        spec.state_type = std::make_shared<DataTypeAggregateFunction>(
+        spec.state_type = make_intrusive<DataTypeAggregateFunction>(
             spec.function, spec.function->getArgumentTypes(), spec.function->getParameters());
 
         const auto & name = spec.function->getName();
@@ -953,10 +953,10 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
         if (filter_block.columns() == 0)
         {
             auto dummy = ColumnUInt8::create(files->size());
-            filter_block.insert(ColumnWithTypeAndName(std::move(dummy), std::make_shared<DataTypeUInt8>(), "_dummy"));
+            filter_block.insert(ColumnWithTypeAndName(std::move(dummy), make_intrusive<DataTypeUInt8>(), "_dummy"));
         }
 
-        ColumnNodePtrWithHashSet no_correlated_columns;
+        ColumnNodePtrWithLocalHashSet no_correlated_columns;
         auto [filter_dag, correlated] = buildActionsDAGFromExpressionNode(
             query_node.getWhere(), input_columns, planner_context, no_correlated_columns);
         if (correlated.notEmpty() || filter_dag.getOutputs().size() != 1)
@@ -2884,9 +2884,11 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
 
         /// Apply trivial_count if possible. The plain variant requires no `WHERE`; the
         /// sparsity-filter variant requires a `WHERE`, so at most one of them fires.
-<<<<<<< HEAD
-        const bool can_answer_from_metadata = !select_query_options.only_analyze && !select_query_options.build_logical_plan
-            && is_single_table_expression && (table_node || table_function_node) && select_query_info.has_aggregates;
+        /// Iceberg identity partitions are answered afterwards, so an unfiltered `count()` keeps
+        /// the existing trivial-count path and its profile event.
+        const bool can_apply_metadata_aggregate = !select_query_options.only_analyze && !select_query_options.build_logical_plan
+            && is_single_table_expression && (table_node || table_function_node);
+        const bool can_answer_from_metadata = can_apply_metadata_aggregate && select_query_info.has_aggregates;
 
         QueryTreeNodePtr trivial_count_aggregate;
         if (can_answer_from_metadata)
@@ -2894,14 +2896,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                 table_expression, select_query_info.query_tree, planner_context->getQueryContext());
 
         is_trivial_count_applied = (trivial_count_aggregate
-=======
-        /// Iceberg identity partitions are answered afterwards, so an unfiltered `count()` keeps
-        /// the existing trivial-count path and its profile event.
-        const bool can_apply_metadata_aggregate = !select_query_options.only_analyze && !select_query_options.build_logical_plan
-            && is_single_table_expression && (table_node || table_function_node);
-
-        is_trivial_count_applied = can_apply_metadata_aggregate && select_query_info.has_aggregates
->>>>>>> 0cbc68076390 (Merge pull request #2703 from Altinity/feature/antalya-26.8/iceberg-partition-aggregate-metadata)
             && (applyTrivialCountIfPossible(
                     query_plan,
                     table_expression_query_info,
