@@ -17,10 +17,12 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 
+#include <fmt/format.h>
 #include <Common/checkStackSize.h>
 
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
+#include <Poco/URI.h>
 
 #include <cctype>
 
@@ -246,4 +248,161 @@ std::pair<std::string, std::string> parseTableName(const std::string & name)
     return *result;
 }
 
+<<<<<<< HEAD
+=======
+String constructTableLocation(
+    const String & location_scheme,
+    const String & storage_endpoint,
+    const String & namespace_name,
+    const String & table_name,
+    DB::S3UriStyle uri_style)
+{
+    Poco::URI uri(storage_endpoint);
+    auto path = uri.getPath();
+    while (path.starts_with('/'))
+        path.erase(0, 1);
+    while (path.ends_with('/'))
+        path.pop_back();
+
+    if (location_scheme == "abfss")
+    {
+        /// Azure: `abfss://<container>@<host>/<path>`. `storage_endpoint` is
+        /// `https://<host>/<container>/<extra>` or `abfss://<container>@<host>/<extra>`
+        String container{uri.getUserInfo()};
+        String account_host = uri.getHost();
+        String extra_path = path;
+
+        if (container.empty())
+        {
+            auto first_slash = extra_path.find('/');
+            if (first_slash == String::npos)
+            {
+                container = std::move(extra_path);
+                extra_path.clear();
+            }
+            else
+            {
+                container = extra_path.substr(0, first_slash);
+                extra_path = extra_path.substr(first_slash + 1);
+            }
+        }
+
+        if (account_host.empty() || container.empty())
+            throw DB::Exception(
+                DB::ErrorCodes::BAD_ARGUMENTS,
+                "`storage_endpoint` ({}) for Azure must include both account host and container "
+                "(expected https://<account>.dfs.core.windows.net/<container>[/<sub-path>] or "
+                "abfss://<container>@<account>.dfs.core.windows.net[/<sub-path>])",
+                storage_endpoint);
+
+        /// Reopening the table resolves its location against `storage_endpoint` again, see
+        /// `TableMetadata::constructLocation`, which would repeat a sub-path of the container.
+        if (!extra_path.empty())
+            throw DB::Exception(
+                DB::ErrorCodes::BAD_ARGUMENTS,
+                "`storage_endpoint` ({}) has a path below the container, which CREATE TABLE in DataLakeCatalog "
+                "does not support. Use a `storage_endpoint` that ends at the container and set `default_base_location` "
+                "to abfss://<container>@<account>.dfs.core.windows.net/<sub-path> instead",
+                storage_endpoint);
+
+        return fmt::format("abfss://{}@{}/{}/{}", container, account_host, namespace_name, table_name);
+    }
+
+    if (location_scheme == "s3")
+    {
+        if (uri_style == DB::S3UriStyle::VIRTUAL_HOSTED)
+            throw DB::Exception(
+                DB::ErrorCodes::BAD_ARGUMENTS,
+                "CREATE TABLE with `storage_uri_style = 'virtual_hosted'` cannot derive the bucket from "
+                "`storage_endpoint` ({}); set `default_base_location` (a full s3://<bucket>/<prefix>) instead.",
+                storage_endpoint);
+
+        /// A path-style HTTP endpoint names the bucket in the first path component,
+        /// a storage URI (`s3://<bucket>`, `gs://<bucket>`) in the authority.
+        const bool bucket_in_authority = uri.getScheme() != "http" && uri.getScheme() != "https";
+        const String bucket = bucket_in_authority ? uri.getAuthority() : path;
+        const bool has_path_below_bucket = bucket_in_authority ? !path.empty() : path.contains('/');
+
+        if (bucket.empty())
+            throw DB::Exception(
+                DB::ErrorCodes::BAD_ARGUMENTS,
+                "`storage_endpoint` ({}) does not contain a bucket; "
+                "CREATE TABLE in DataLakeCatalog requires `storage_endpoint` to include a non-empty bucket path.",
+                storage_endpoint);
+
+        /// Same as for Azure: a prefix below the bucket would be repeated when the table is reopened.
+        if (has_path_below_bucket)
+            throw DB::Exception(
+                DB::ErrorCodes::BAD_ARGUMENTS,
+                "`storage_endpoint` ({}) has a path below the bucket, which CREATE TABLE in DataLakeCatalog "
+                "does not support. Use a `storage_endpoint` that ends at the bucket and set `default_base_location` "
+                "to s3://<bucket>/<prefix> instead",
+                storage_endpoint);
+
+        return fmt::format("s3://{}/{}/{}", bucket, namespace_name, table_name);
+    }
+
+    String authority = uri.getAuthority();
+    if (authority.empty())
+    {
+        if (path.empty())
+            throw DB::Exception(
+                DB::ErrorCodes::BAD_ARGUMENTS,
+                "`storage_endpoint` ({}) does not contain a path",
+                storage_endpoint);
+        return fmt::format("{}:///{}/{}/{}", location_scheme, path, namespace_name, table_name);
+    }
+
+    if (path.empty())
+        return fmt::format("{}://{}/{}/{}", location_scheme, authority, namespace_name, table_name);
+    return fmt::format("{}://{}/{}/{}/{}", location_scheme, authority, path, namespace_name, table_name);
+}
+
+void rewriteS3CredentialArguments(DB::ASTs & engine_args)
+{
+    /// The S3 arguments read the named arguments, `headers` and `extra_credentials` apart, and choose the form by the
+    /// other arguments.
+    DB::ASTs credentials;
+    DB::ASTs named;
+    for (size_t i = 1; i < engine_args.size(); ++i)
+    {
+        const auto * function = engine_args[i]->as<DB::ASTFunction>();
+        if (function && (function->name == "equals" || function->name == "headers" || function->name == "extra_credentials"))
+            named.push_back(engine_args[i]);
+        else
+            credentials.push_back(engine_args[i]);
+    }
+    if (credentials.size() != 2 && credentials.size() != 3)
+        return;
+    DB::Strings values;
+    for (const auto & credential : credentials)
+    {
+        const auto * literal = credential->as<DB::ASTLiteral>();
+        if (literal && literal->value.getType() == DB::Field::Types::String)
+            values.push_back(literal->value.safeGet<String>());
+    }
+
+    engine_args.resize(1);
+    if (values.size() == credentials.size())
+    {
+        /// The database takes `user, password[, session_token]`, all secret after the user. Only `'NOSIGN', format` reads
+        /// no credential; the short form may read the others as a format or a compression method.
+        if (values.size() == 2 && DB::isS3NoSignArgument(values[0]) && DB::isS3FormatArgument(values[1]))
+            engine_args.insert(engine_args.end(), credentials.begin(), credentials.end());
+        else
+            DB::addS3CredentialArguments(engine_args, values[0], values[1], values.size() == 3 ? values[2] : "", /* with_structure= */ false);
+    }
+    else
+    {
+        /// The values of expressions are not known yet, so write the form that reads no value.
+        engine_args.insert(engine_args.end(), credentials.begin(), credentials.end());
+        if (credentials.size() == 2)
+            engine_args.push_back(DB::make_intrusive<DB::ASTLiteral>(""));
+        engine_args.push_back(DB::make_intrusive<DB::ASTLiteral>("auto"));
+        engine_args.push_back(DB::make_intrusive<DB::ASTLiteral>("auto"));
+    }
+    engine_args.insert(engine_args.end(), named.begin(), named.end());
+}
+
+>>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
 }

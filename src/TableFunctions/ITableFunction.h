@@ -142,6 +142,15 @@ public:
     /// query do not register anything.
     virtual String getUsedNamedCollectionName() const { return {}; }
 
+<<<<<<< HEAD
+=======
+    /// Whether `DROP TABLE` can delete the data of the returned storage (see `data_lake_delete_data_on_drop`).
+    [[nodiscard]] virtual bool canDeleteDataOnDrop() const { return false; }
+    /// The `ASTStorage` (`ENGINE = E(...)`) that creates the same table as `CREATE TABLE ... AS` this call, built from
+    /// the values `parseArguments` resolved; nullptr if there is none.
+    virtual ASTPtr getTableEngineDefinition() const { return nullptr; }
+
+>>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
     /// The function sets the expression of `INSERT INTO FUNCTION ... PARTITION BY`.
     /// Only the interpreter of `INSERT INTO FUNCTION` calls it.
     void setPartitionBy(const ASTPtr & partition_by_) { partition_by = partition_by_; }

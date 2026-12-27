@@ -96,6 +96,7 @@ namespace ErrorCodes
 
 namespace Setting
 {
+    extern const SettingsBool data_lake_delete_data_on_drop;
     extern const SettingsBool fsync_metadata;
     extern const SettingsBool show_data_lake_catalogs_in_system_tables;
     extern const SettingsBool show_remote_databases_in_system_tables;
@@ -1715,6 +1716,14 @@ String DatabaseCatalog::getPathForDroppedMetadata(const StorageID & table_id) co
                toString(table_id.uuid)));
 }
 
+String DatabaseCatalog::getPathForDroppedTableDeleteDataMarker(const String & dropped_metadata_path)
+{
+    /// The extension has the length of `.sql`, so the name fits the table name length limit (see `computeMaxTableNameLength`).
+    /// Loading of dropped tables ignores files that do not end with `.sql`.
+    chassert(dropped_metadata_path.ends_with(".sql"));
+    return dropped_metadata_path.substr(0, dropped_metadata_path.size() - strlen(".sql")) + ".del";
+}
+
 String DatabaseCatalog::getPathForMetadata(const StorageID & table_id) const
 {
     auto database = getDatabase(table_id.getDatabaseName());
@@ -1774,6 +1783,42 @@ void DatabaseCatalog::enqueueDroppedTableCleanup(
                                             ". Will remove metadata and " + data_path +
                                             ". Garbage may be left in ZooKeeper.");
             }
+<<<<<<< HEAD
+=======
+
+            /// If the `DROP TABLE` query requested to delete the data, `dropTableFinally` restores that decision
+            /// from the marker next to the dropped metadata.
+            /// Fail close: if the storage object could not be materialized but the
+            /// metadata declares `leader_election = 1`, the table's data lives on
+            /// shared object storage owned by another node. `removeRecursive` here
+            /// would delete data the live leader still owns. Skip per-disk cleanup
+            /// instead — leaking the metadata file is preferable to destroying
+            /// shared data on a transient load failure.
+            if (!table && create->storage && create->storage->settings)
+            {
+                /// The last occurrence of the setting: a definition may state it several times, and the last
+                /// one is the value that the table had.
+                const Field * value = nullptr;
+                for (const auto & change : create->storage->settings->changes)
+                    if (change.name == "leader_election")
+                        value = &change.value;
+
+                if (value)
+                {
+                    try
+                    {
+                        skip_disk_cleanup = !value->isNull() && applyVisitor(FieldVisitorConvertToNumber<bool>(), *value);
+                    }
+                    catch (...) /// Ok: fail close on any parse error
+                    {
+                        /// Treat an unparsable `leader_election` value as fail close: we
+                        /// cannot prove the table is local, so do not risk a destructive
+                        /// `removeRecursive` against shared object storage.
+                        skip_disk_cleanup = true;
+                    }
+                }
+            }
+>>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
         }
         else
         {
@@ -1881,6 +1926,22 @@ void DatabaseCatalog::undropTable(StorageID table_id, std::function<void()> thro
             LOG_ERROR(log, "Table {} is missing from tables_marked_dropped_ids while being undropped, it's a bug",
                       dropped_table.table_id.getNameForLogs());
         CurrentMetrics::sub(CurrentMetrics::TablesToDropQueueSize, 1);
+    }
+
+    /// The table is out of the drop queue, so the marker requesting to delete its data on drop is not needed anymore.
+    /// It is removed only after leaving the queue: the table is live once its metadata is moved, and an exception
+    /// between the move and the removal from the queue would let `dropTableFinally` delete the data of a live table.
+    /// A leftover marker is harmless: it is read only together with the dropped metadata at the same path
+    /// (which contains the UUID of the table), and the next drop of the table rewrites or removes it
+    /// (see `DatabaseAtomic::dropTableImpl`). So a failed removal must not fail the `UNDROP` after the table left the queue.
+    try
+    {
+        db_disk->removeFileIfExists(getPathForDroppedTableDeleteDataMarker(latest_metadata_dropped_path));
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, "Cannot remove the marker requesting to delete the data of undropped table "
+            + dropped_table.table_id.getNameForLogs() + ", it is left in place");
     }
 
     LOG_INFO(log, "Attaching undropped table {} (metadata moved from {})",
@@ -2086,8 +2147,22 @@ void DatabaseCatalog::dropTableFinally(const TableMarkedAsDropped & table)
     auto component_guard = Coordination::setCurrentComponent("DatabaseCatalog::dropTableFinally");
     auto db_disk = table.db_disk;
 
+    const String delete_data_marker_path = getPathForDroppedTableDeleteDataMarker(table.metadata_path);
     if (table.table)
     {
+        /// The `DROP TABLE` query requested to delete the data (see `DatabaseAtomic::dropTableImpl`), but the decision
+        /// of `prepareForDrop` is not in memory: the table was loaded from the dropped metadata after a restart.
+        /// Restore the decision here. If this throws (e.g. a temporary outage of the storage), the table and the marker
+        /// stay in the queue (see `dropTablesParallel`), so the requested deletion is retried later instead of being lost.
+        if (!table.table->deletesDataOnDrop() && db_disk->existsFile(delete_data_marker_path))
+        {
+            auto drop_context = Context::createCopy(getContext());
+            Settings drop_settings = drop_context->getSettingsCopy();
+            drop_settings[Setting::data_lake_delete_data_on_drop] = true;
+            drop_context->setSettings(drop_settings);
+            table.table->prepareForDrop(drop_context);
+        }
+
         table.table->drop();
     }
 
@@ -2120,6 +2195,8 @@ void DatabaseCatalog::dropTableFinally(const TableMarkedAsDropped & table)
     }
 
     LOG_INFO(log, "Removing metadata {} of dropped table {}", table.metadata_path, table.table_id.getNameForLogs());
+    /// The marker is removed only after `drop` above completed the requested deletion.
+    db_disk->removeFileIfExists(delete_data_marker_path);
     db_disk->removeFileIfExists(pathToGenericString(fs::path(table.metadata_path)));
 
     removeUUIDMappingFinally(table.table_id.uuid);

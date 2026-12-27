@@ -1044,7 +1044,8 @@ static bool writeMetadataFiles(
     std::optional<ChunkPartitioner> & chunk_partitioner,
     SharedHeader data_sample_block,
     const DeletionVectors * deletion_vectors,
-    const PersistentTableComponents & persistent_table_components)
+    const PersistentTableComponents & persistent_table_components,
+    const Iceberg::IcebergPathFromMetadata & previous_metadata_file_path)
 {
     auto delete_sample_block = std::make_shared<const Block>(getPositionDeleteFileSampleBlock());
 
@@ -1107,7 +1108,7 @@ static bool writeMetadataFiles(
 
     auto result = MetadataGenerator(metadata, context->getSettingsRef()[Setting::iceberg_metadata_previous_versions_max]).generateNextMetadata(
         filename_generator,
-        metadata_info.path,
+        previous_metadata_file_path,
         parent_snapshot,
         /* added_files */ data_files_count,
         /* added_records */ data_rows,
@@ -1468,7 +1469,14 @@ void mutate(
         filename_generator.setVersion(last_version + 1);
         filename_generator.setCompressionMethod(compression_method);
 
+<<<<<<< HEAD
         auto metadata = deepCopy(getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, compression_method, persistent_table_components.table_uuid));
+=======
+        auto metadata = deepCopy(getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, persistent_table_components.table_uuid));
+        auto previous_metadata_path = persistent_table_components.path_resolver.reverseResolve(metadata_path);
+        const bool write_statistics
+            = shouldWriteIcebergTableStatisticsNdv(context, catalog) && canWriteIcebergTableStatisticsNdvOnCurrentSnapshot(metadata);
+>>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
 
         const auto format_version = metadata->getValue<Int32>(f_format_version);
         if (format_version < 2)
@@ -1592,7 +1600,8 @@ void mutate(
                     chunk_partitioner,
                     addRowLineageColumns(sample_block),
                     &deletion_vectors,
-                    persistent_table_components))
+                    persistent_table_components,
+                    previous_metadata_path))
                 continue;
             break;
         }
@@ -1649,7 +1658,8 @@ void mutate(
                 chunk_partitioner,
                 sample_block,
                 /* deletion_vectors */ nullptr,
-                persistent_table_components))
+                persistent_table_components,
+                previous_metadata_path))
             continue;
         break;
     }

@@ -2,6 +2,7 @@
 #include <Databases/TablesDependencyGraph.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/DDLTask.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/InterpreterFactory.h>
@@ -438,6 +439,25 @@ BlockIO InterpreterDropQuery::executeToTableImpl(const ContextPtr & context_, AS
             DatabaseCatalog::instance().checkTableCanBeRemovedOrRenamed(table_id, check_ref_deps, check_loading_deps, is_drop_or_detach_database);
             StorageMaterializedView::checkTableIsNotIncrementalRefreshSource(table_id, context_, is_drop_or_detach_database);
 
+            /// A secondary replica of a `Replicated` database cannot reject a drop the initiator has committed,
+            /// so a failure to prepare the deletion of its own data keeps the data instead of failing the drop.
+            if (auto txn = context_->getZooKeeperMetadataTransaction(); txn && !txn->isInitialQuery())
+            {
+                try
+                {
+                    table->prepareForDrop(context_);
+                }
+                catch (...)
+                {
+                    tryLogCurrentException(
+                        "InterpreterDropQuery",
+                        fmt::format("Cannot prepare the data of {} for deletion on drop, keeping it", table_id.getNameForLogs()),
+                        LogsLevel::warning);
+                }
+            }
+            else
+                table->prepareForDrop(context_);
+
             context_->onQueryExecutionStarted();
             table->flushAndShutdown(true);
 
@@ -449,10 +469,75 @@ BlockIO InterpreterDropQuery::executeToTableImpl(const ContextPtr & context_, AS
             NamedCollectionFactory::instance().removeDependencies(table_id);
             database->dropTable(context_, table_id.table_name, query.sync);
 
+<<<<<<< HEAD
             /// We have to clear mmapio cache when dropping table from Ordinary database
             /// to avoid reading old data if new table with the same name is created
             if (database->getUUID() == UUIDHelpers::Nil)
                 context_->clearMMappedFileCache();
+=======
+            /// The dependents are not checked again: the table is already shut down, see `reportRemainingDependents`.
+            auto [removed_ref_deps, removed_loading_deps, removed_view_deps] = DatabaseCatalog::instance().removeDependencies(
+                table_id, /*check_referential_dependencies=*/ false, /*check_loading_dependencies=*/ false);
+
+            /// What has to be done as soon as the table is gone, also when `dropTable` reports an error after that.
+            auto on_table_gone = [&]
+            {
+                /// Only once the table is gone: a `dropTable` that throws before that leaves the table on disk, and
+                /// it is attached again at the next start, so it must keep blocking `DROP NAMED COLLECTION`.
+                NamedCollectionFactory::instance().removeDependencies(table_id);
+
+                /// We have to clear mmapio cache when dropping table from Ordinary database
+                /// to avoid reading old data if new table with the same name is created
+                if (database->getUUID() == UUIDHelpers::Nil)
+                    context_->clearMMappedFileCache();
+
+                reportRemainingDependents(table_id, check_ref_deps, check_loading_deps, *database, tables_left_to_drop, context_);
+            };
+
+            try
+            {
+                if (!DatabaseCatalog::isPredefinedDatabase(table_id.database_name))
+                    fiu_do_on(FailPoints::drop_table_fail_before_metadata_drop,
+                    {
+                        throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting fault before dropping the metadata of table {}", table_id.getNameForLogs());
+                    });
+                /// Otherwise the inner tables would be dropped from `drop` with the global context, ignoring the settings
+                /// of this query (e.g. `data_lake_delete_data_on_drop`). `DatabaseAtomic::dropTable` does the same.
+                if (database->getUUID() == UUIDHelpers::Nil)
+                    table->dropInnerTableIfAny(query.sync, context_);
+                database->dropTable(context_, table_id.table_name, query.sync, query.if_exists);
+                if (!DatabaseCatalog::isPredefinedDatabase(table_id.database_name))
+                    fiu_do_on(FailPoints::drop_table_fail_after_metadata_drop,
+                    {
+                        throw Exception(ErrorCodes::FAULT_INJECTED, "Injecting fault after dropping the metadata of table {}", table_id.getNameForLogs());
+                    });
+            }
+            catch (...)
+            {
+                /// An exception does not tell whether the table survived: `dropTable` can also throw once the
+                /// table is irreversibly gone, while cleaning up after it (`DatabaseOnDisk::dropTable` removes
+                /// the data directories only after the metadata is renamed away and the table is detached).
+                /// So look at the table itself: a database marks a table as detached when it takes the table out,
+                /// and clears the mark when it puts the table back to undo a failed drop. The mark is used
+                /// instead of a lookup in the database, because a lookup may have to ask a remote service.
+                if (!table->is_detached)
+                {
+                    /// The table keeps its metadata and is attached again at the next start, so it must keep its
+                    /// dependencies: without them a table it depends on can be dropped while it still needs it.
+                    /// Its named-collection dependencies are still registered.
+                    DatabaseCatalog::instance().addDependencies(table_id, removed_ref_deps, removed_loading_deps, removed_view_deps);
+                }
+                else
+                {
+                    /// The table is gone, so restoring its dependencies would make a table that does not exist
+                    /// block the drop of the tables it depended on. The same for the named collections:
+                    /// a dependency that is not keyed by UUID would be inherited by the next table with this name.
+                    on_table_gone();
+                }
+                throw;
+            }
+            on_table_gone();
+>>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
         }
 
         db = database;
@@ -489,8 +574,12 @@ BlockIO InterpreterDropQuery::executeToTemporaryTable(const String & table_name,
         }
         else if (query.kind == ASTDropQuery::Kind::Drop)
         {
+<<<<<<< HEAD
             if (query.if_empty)
                 checkTableIsEmpty(table, table_name, getContext());
+=======
+            table->prepareForDrop(getContext());
+>>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
             context_handle->removeExternalTable(table_name);
         }
     }
