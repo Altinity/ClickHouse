@@ -6484,11 +6484,13 @@ def test_liquid_clustering_predicate_fallback(started_cluster):
     assert result.strip() == "42"
 
     # The fallback predicate must never be stricter than the full filter. The clustering
-    # conjuncts `a >= 42` and `a <= 4043` are top-level `AND` atoms next to the non-clustering
+    # conjuncts `a >= 42` and `a <= 1043` are top-level `AND` atoms next to the non-clustering
     # `NOT startsWith(c, '43')`; only the clustering conjuncts may be pushed.
+    # The range spans two of the five inserted batches: most of the table is outside of it,
+    # so there are files to skip, and more than one file has matching rows.
     range_query = (
         f"SELECT count(), sum(a) FROM {TABLE_NAME} "
-        f"WHERE a >= 42 AND a <= 4043 AND NOT startsWith(c, '43')"
+        f"WHERE a >= 42 AND a <= 1043 AND NOT startsWith(c, '43')"
     )
     expected = instance.query(f"{range_query} SETTINGS delta_lake_enable_engine_predicate = 0")
     range_query_id = f"{TABLE_NAME}_fallback_range"
@@ -6535,6 +6537,18 @@ def test_liquid_clustering_predicate_fallback(started_cluster):
     assert range_scan_files < full_scan_files, (
         f"Expected the range fallback predicate to enable file skipping: range query scanned "
         f"{range_scan_files} files but full scan scanned {full_scan_files} files"
+    )
+    # Exactly the files whose [min(a), max(a)] overlaps the range must be left.
+    file_ranges = instance.query(
+        f"SELECT _path, min(a), max(a) FROM {TABLE_NAME} GROUP BY _path ORDER BY min(a)"
+    )
+    overlapping_files = sum(
+        int(min_a) <= 1043 and int(max_a) >= 42
+        for _, min_a, max_a in (line.split("\t") for line in file_ranges.splitlines())
+    )
+    assert range_scan_files == overlapping_files, (
+        f"Expected the range query to scan {overlapping_files} files, "
+        f"but it scanned {range_scan_files}. Files:\n{file_ranges}"
     )
 
 
