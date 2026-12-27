@@ -170,7 +170,7 @@ def started_cluster():
             ],
             user_configs=["configs/users.d/users.xml"],
             with_installed_binary=True,
-            image="altinity/clickhouse-server",
+            image="clickhouse/clickhouse-server",
             tag=CLICKHOUSE_CI_MIN_TESTED_VERSION,
             with_minio=True,
             with_azurite=True,
