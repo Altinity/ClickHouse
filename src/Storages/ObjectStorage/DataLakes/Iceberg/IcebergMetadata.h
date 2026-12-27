@@ -122,8 +122,6 @@ public:
 
     bool supportsWrites() const override { return true; }
     bool supportsParallelInsert() const override { return true; }
-    bool supportsTruncate() const override { return true; }
-    void truncate(ContextPtr context, std::shared_ptr<DataLake::ICatalog> catalog, const StorageID & storage_id) override;
 
     std::optional<String> getRefreshCursor(ContextPtr local_context) const override;
 

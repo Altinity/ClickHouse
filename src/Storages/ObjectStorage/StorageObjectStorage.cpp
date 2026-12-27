@@ -1213,18 +1213,10 @@ void StorageObjectStorage::truncate(
 
     if (configuration->isDataLakeConfiguration())
     {
-<<<<<<< HEAD
         if (!configuration->supportsTruncate())
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Truncate is not supported for this data lake engine");
 
         getExternalMetadata(local_context)->truncate(local_context, catalog, getStorageID());
-=======
-        auto data_lake_metadata = getExternalMetadata(local_context);
-        if (!data_lake_metadata || !data_lake_metadata->supportsTruncate())
-            throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Truncate is not supported for this data lake engine");
-
-        data_lake_metadata->truncate(local_context, catalog, getStorageID());
->>>>>>> 640494377eb4 (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
         return;
     }
 
