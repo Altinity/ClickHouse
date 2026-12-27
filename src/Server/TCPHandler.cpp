@@ -11,11 +11,8 @@
 #include <Compression/CompressedReadBuffer.h>
 #include <Compression/CompressedWriteBuffer.h>
 #include <Compression/CompressionFactory.h>
-<<<<<<< HEAD
 #include <Compression/chooseNetworkCompressionCodec.h>
-=======
 #include <Core/AntalyaProtocol.h>
->>>>>>> 0d8f0107562c (Merge pull request #2487 from Altinity/feature/antalya-26.8/auto-grp-pr-2378)
 #include <Core/Block.h>
 #include <Core/NativeProtocolHandshake.h>
 #include <Core/ProtocolDefines.h>
@@ -229,55 +226,6 @@ namespace
         Protocol::Client::toString(packet_type));
 }
 
-<<<<<<< HEAD
-=======
-void validateClientInfo(const ClientInfo & session_client_info, const ClientInfo & client_info)
-{
-    // Secondary query may contain different client_info.
-    // In the case of select from distributed table or 'select * from remote' from non-tcp handler. Server sends the initial client_info data.
-    //
-    // Example 1: curl -q -s --max-time 60 -sS "http://127.0.0.1:8123/?" -d "SELECT 1 FROM remote('127.0.0.1', system.one)"
-    // HTTP handler initiates TCP connection with remote 127.0.0.1 (session on remote 127.0.0.1 use TCP interface)
-    // HTTP handler sends client_info with HTTP interface and HTTP data by TCP protocol in Protocol::Client::Query message.
-    //
-    // Example 2: select * from <distributed_table>  --host shard_1 // distributed table has 2 shards: shard_1, shard_2
-    // shard_1 receives a message with 'ClickHouse client' client_name
-    // shard_1 initiates TCP connection with shard_2 with 'ClickHouse server' client_name.
-    // shard_1 sends 'ClickHouse client' client_name in Protocol::Client::Query message to shard_2.
-    if (client_info.query_kind == ClientInfo::QueryKind::SECONDARY_QUERY)
-        return;
-
-    if (session_client_info.interface != client_info.interface)
-    {
-        throw Exception(
-            DB::ErrorCodes::CLIENT_INFO_DOES_NOT_MATCH,
-            "Client info's interface does not match: {} not equal to {}",
-            toString(session_client_info.interface),
-            toString(client_info.interface));
-    }
-
-    if (session_client_info.interface == ClientInfo::Interface::TCP)
-    {
-        /// The Antalya marker is only in the Hello `client_name`, not in the Query packet.
-        if (AntalyaProtocol::removeMarker(session_client_info.client_name) != client_info.client_name)
-            throw Exception(
-                DB::ErrorCodes::CLIENT_INFO_DOES_NOT_MATCH,
-                "Client info's client_name does not match: {} not equal to {}",
-                session_client_info.client_name,
-                client_info.client_name);
-
-        // TCP handler got patch version 0 always for backward compatibility.
-        if (!session_client_info.clientVersionEquals(client_info, false))
-            throw Exception(
-                DB::ErrorCodes::CLIENT_INFO_DOES_NOT_MATCH,
-                "Client info's version does not match: {} not equal to {}",
-                session_client_info.getVersionStr(),
-                client_info.getVersionStr());
-
-        // os_user, quota_key, client_trace_context can be different.
-    }
-}
->>>>>>> 0d8f0107562c (Merge pull request #2487 from Altinity/feature/antalya-26.8/auto-grp-pr-2378)
 struct TurnOffBoolSettingTemporary
 {
     bool & setting;
@@ -2375,22 +2323,9 @@ void TCPHandler::receiveHello()
                                "Unexpected packet from client (expected Hello, got {})", packet_type);
     }
 
-<<<<<<< HEAD
     NativeProtocolHandshake::readClientHello(
         *in, client_name, client_version_major, client_version_minor, client_tcp_protocol_version, default_database, user, password);
-=======
-    readStringBinary(client_name, *in, MAX_HELLO_STRING_SIZE);
     client_antalya_protocol_version = AntalyaProtocol::parseMarker(client_name);
-    readVarUInt(client_version_major, *in);
-    readVarUInt(client_version_minor, *in);
-    // NOTE For backward compatibility of the protocol, client cannot send its version_patch.
-    readVarUInt(client_tcp_protocol_version, *in);
-    readStringBinary(default_db, *in, MAX_HELLO_STRING_SIZE);
-    if (!default_db.empty())
-        default_database = default_db;
-    readStringBinary(user, *in, MAX_HELLO_STRING_SIZE);
-    readStringBinary(password, *in, MAX_HELLO_STRING_SIZE);
->>>>>>> 0d8f0107562c (Merge pull request #2487 from Altinity/feature/antalya-26.8/auto-grp-pr-2378)
 
     /// An empty user name means the default session user: the `default_session_user`
     /// server setting, possibly overridden for this listener in the `protocols` section.
