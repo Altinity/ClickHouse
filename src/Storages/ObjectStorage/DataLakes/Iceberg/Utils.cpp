@@ -1245,7 +1245,7 @@ static IcebergMetadataFilesCacheCellPtr getMetadataJSONManagedObjectImpl(
             IcebergSchemaProcessor::checkTableSchemas(metadata);
         };
     return metadata_cache->getOrSetTableMetadataCell(
-        IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path),
+        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
         [&]()
         {
             auto metadata_json_str = read_fn();
@@ -1300,7 +1300,6 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
 {
     switch (type->getTypeId())
     {
-<<<<<<< HEAD
         case TypeIndex::UInt8:
             if (isBool(type))
                 return {Iceberg::f_boolean, true};
@@ -1340,17 +1339,6 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
         case TypeIndex::Decimal256:
             return {fmt::format("decimal({}, {})", getDecimalPrecision(*type), getDecimalScale(*type)), true};
         case TypeIndex::Tuple:
-=======
-        return readMetadataJSONString(metadata_file_path, object_storage, metadata_cache != nullptr, local_context, log, compression_method);
-    };
-
-    if (!metadata_cache || !table_uuid.has_value())
-        return parseMetadataJSONString(read_fn());
-
-    return metadata_cache->getOrSetTableMetadata(
-        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
-        [&]()
->>>>>>> 462d64580482 (Merge pull request #2947 from Altinity/feature/antalya-26.8/iceberg-first-read-cache-identity)
         {
             auto type_tuple = boost::static_pointer_cast<const DataTypeTuple>(type);
             Poco::JSON::Object::Ptr result = new Poco::JSON::Object;
