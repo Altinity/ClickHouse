@@ -194,7 +194,6 @@ static bool subtreeHasUnshippableRead(const QueryPlan::Node * node)
     return false;
 }
 
-<<<<<<< HEAD
 static bool subtreeHasNonClonableSets(const QueryPlan::Node * node)
 {
     if (const auto * delayed = typeid_cast<const DelayedCreatingSetsStep *>(node->step.get());
@@ -202,7 +201,10 @@ static bool subtreeHasNonClonableSets(const QueryPlan::Node * node)
         return true;
     for (const auto * child : node->children)
         if (subtreeHasNonClonableSets(child))
-=======
+            return true;
+    return false;
+}
+
 /// `ReadFromObjectStorageStep` is serializable for `make_distributed_plan`, whose workers are trusted. A fragment
 /// with it cannot be shipped with plan-based parallel replicas: the replica receives the fragment in the client
 /// `QueryPlan` packet, deserializes it as untrusted (see `TCPHandler::receiveQueryPlan`), and rejects the step.
@@ -214,7 +216,6 @@ static bool subtreeHasObjectStorageRead(const QueryPlan::Node * node)
         return true;
     for (const auto * child : node->children)
         if (subtreeHasObjectStorageRead(child))
->>>>>>> e31d15bced14 (Merge pull request #3175 from Altinity/bugfix/antalya-26.8/parallel-replicas-object-storage-join)
             return true;
     return false;
 }
@@ -226,17 +227,15 @@ static bool subtreeHasObjectStorageRead(const QueryPlan::Node * node)
 /// are consumed when the fragment is built (see ConvertToDistributedVisitor) and never get serialized.
 static bool subtreeIsShippable(const QueryPlan::Node * node)
 {
-<<<<<<< HEAD
     /// `QueryPlan::cloneSubtree` rejects a `DelayedCreatingSetsStep` holding single-use set sources.
     if (subtreeHasNonClonableSets(node))
         return false;
-=======
+
     if (subtreeHasObjectStorageRead(node))
     {
         LOG_DEBUG(getLogger("ApplyParallelReplicas"), "Keeping the plan fragment local: it reads from object storage");
         return false;
     }
->>>>>>> e31d15bced14 (Merge pull request #3175 from Altinity/bugfix/antalya-26.8/parallel-replicas-object-storage-join)
 
     const auto ignore_split_marker
         = [](const IQueryPlanStep & step) { return typeid_cast<const ParallelReplicasSplitStep *>(&step) != nullptr; };
