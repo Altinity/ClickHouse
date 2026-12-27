@@ -27,13 +27,13 @@ ASTPtr parseExpression(const std::string & text)
 
 NamesAndTypesList hybridColumnsForTests()
 {
-    return {
-        {"ts", std::make_shared<DataTypeDateTime>()},
-        {"date", std::make_shared<DataTypeDate>()},
-        {"customerid", std::make_shared<DataTypeUInt64>()},
-        {"x", std::make_shared<DataTypeInt64>()},
-        {"y", std::make_shared<DataTypeInt64>()},
-    };
+    NamesAndTypesList columns;
+    columns.emplace_back("ts", DataTypePtr(make_intrusive<DataTypeDateTime>()));
+    columns.emplace_back("date", DataTypePtr(make_intrusive<DataTypeDate>()));
+    columns.emplace_back("customerid", DataTypePtr(make_intrusive<DataTypeUInt64>()));
+    columns.emplace_back("x", DataTypePtr(make_intrusive<DataTypeInt64>()));
+    columns.emplace_back("y", DataTypePtr(make_intrusive<DataTypeInt64>()));
+    return columns;
 }
 
 /// Build a HybridSegmentPruner over `where_text` and ask whether `segment_text` can be pruned.

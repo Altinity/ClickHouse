@@ -32,15 +32,15 @@ ColumnsDescription StorageSystemHybridWatermarks::getColumnsDescription()
 {
     return ColumnsDescription
     {
-        {"database",       std::make_shared<DataTypeString>(), "Name of the database."},
-        {"table",          std::make_shared<DataTypeString>(), "Name of the Hybrid table."},
-        {"name",           std::make_shared<DataTypeString>(),
+        {"database",       make_intrusive<DataTypeString>(), "Name of the database."},
+        {"table",          make_intrusive<DataTypeString>(), "Name of the Hybrid table."},
+        {"name",           make_intrusive<DataTypeString>(),
             "Watermark parameter name from hybridParam() (always starts with hybrid_watermark_). Empty on a diagnostic row."},
-        {"value",          std::make_shared<DataTypeString>(),
+        {"value",          make_intrusive<DataTypeString>(),
             "Current effective watermark value from the runtime snapshot. Empty on a diagnostic row."},
-        {"type",           std::make_shared<DataTypeString>(),
+        {"type",           make_intrusive<DataTypeString>(),
             "Declared type from hybridParam('name', 'type'). Empty on a diagnostic row."},
-        {"last_exception", std::make_shared<DataTypeString>(),
+        {"last_exception", make_intrusive<DataTypeString>(),
             "Empty on success. Populated when reading this table's hybrid metadata raised an exception or produced an inconsistent view."},
     };
 }
@@ -48,8 +48,8 @@ ColumnsDescription StorageSystemHybridWatermarks::getColumnsDescription()
 Block StorageSystemHybridWatermarks::getFilterSampleBlock() const
 {
     return {
-        { {}, std::make_shared<DataTypeString>(), "database" },
-        { {}, std::make_shared<DataTypeString>(), "table" },
+        { {}, make_intrusive<DataTypeString>(), "database" },
+        { {}, make_intrusive<DataTypeString>(), "table" },
     };
 }
 
@@ -128,8 +128,8 @@ void StorageSystemHybridWatermarks::fillData(
     {
         Block filtered_block
         {
-            { col_database_to_filter, std::make_shared<DataTypeString>(), "database" },
-            { col_table_to_filter, std::make_shared<DataTypeString>(), "table" },
+            { col_database_to_filter, make_intrusive<DataTypeString>(), "database" },
+            { col_table_to_filter, make_intrusive<DataTypeString>(), "table" },
         };
 
         VirtualColumnUtils::filterBlockWithPredicate(predicate, filtered_block, context);

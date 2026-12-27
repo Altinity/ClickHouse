@@ -228,14 +228,11 @@ public:
             case QueryTreeNodeType::FUNCTION:
             {
                 const auto & function_node = node->as<FunctionNode &>();
-<<<<<<< HEAD
                 if (const auto stream_column = tryGetStreamColumnOfFunctionNode(node))
                 {
                     result = getStreamColumnName(*stream_column);
                     break;
                 }
-                if (function_node.getFunctionName() == "__actionName")
-=======
                 if (function_node.getFunctionName() == "__aliasMarker")
                 {
                     /// Perform sanity check, because user may call this function with unexpected arguments
@@ -255,7 +252,6 @@ public:
                     break;
                 }
                 else if (function_node.getFunctionName() == "__actionName")
->>>>>>> a87b65bce227 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
                 {
                     /// Perform sanity check, because user may call this function with unexpected arguments
                     const auto & function_argument_nodes = function_node.getArguments().getNodes();
