@@ -9889,6 +9889,7 @@ bool KeyCondition::mayBeTrueOnNull(size_t key_column) const
                 stack.push_back(uses_this_column ? TruthOnNull::isFalse() : TruthOnNull::any());
                 break;
             case RPNElement::FUNCTION_UNKNOWN:
+            case RPNElement::FUNCTION_ATOM_GROUP:
                 stack.push_back(TruthOnNull::any());
                 break;
             case RPNElement::ALWAYS_FALSE:

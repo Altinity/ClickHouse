@@ -386,14 +386,12 @@ public:
         /// Whether to relax the key condition (e.g., for LIKE queries without a perfect prefix).
         bool relaxed = false;
 
-<<<<<<< HEAD
         /// Whether the atom is under an odd number of FUNCTION_NOT. Assigned when the condition is built.
         bool under_not = false;
-=======
+
         /// `isNotDistinctFrom` (`<=>`) with a non-NULL constant is false when the column is NULL.
         /// A normal comparison is unknown. `NOT` of this atom is therefore true for NULL.
         bool false_on_null = false;
->>>>>>> a7561812f25e (Merge pull request #2657 from Altinity/feature/antalya-26.8/iceberg-nullable-minmax-pruning)
 
         /// For FUNCTION_IN_RANGE and FUNCTION_NOT_IN_RANGE.
         Range range = Range::createWholeUniverse();
