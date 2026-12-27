@@ -241,9 +241,6 @@ public:
     std::pair<Iceberg::IcebergDataSnapshotPtr, Iceberg::TableStateSnapshot> getRelevantState(
         const ContextPtr & context, const Iceberg::MetadataFileWithInfo & metadata_file) const;
 
-    std::pair<Iceberg::IcebergDataSnapshotPtr, Iceberg::TableStateSnapshot>
-    getState(const ContextPtr & local_context, const String & metadata_path, Int32 metadata_version) const;
-
     const DB::Iceberg::PersistentTableComponents & getPersistentComponents() const
     {
         return persistent_components;
@@ -262,13 +259,9 @@ private:
 
     Iceberg::IcebergDataSnapshotPtr createIcebergDataSnapshotFromSnapshotJSON(Poco::JSON::Object::Ptr metadata_object, Poco::JSON::Object::Ptr snapshot_object, Int64 snapshot_id, ContextPtr local_context) const;
     std::pair<Iceberg::IcebergDataSnapshotPtr, Int32>
-<<<<<<< HEAD
     getStateImpl(const ContextPtr & local_context, const IcebergMetadataFilesCacheCellPtr & metadata_cell) const;
     std::pair<Iceberg::IcebergDataSnapshotPtr, Iceberg::TableStateSnapshot>
     getState(const ContextPtr & local_context, const String & metadata_path, Int32 metadata_version) const;
-=======
-    getStateImpl(const ContextPtr & local_context, Poco::JSON::Object::Ptr metadata_object) const;
->>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
     Iceberg::IcebergDataSnapshotPtr
     getRelevantDataSnapshotFromTableStateSnapshot(Iceberg::TableStateSnapshot table_state_snapshot, ContextPtr local_context) const;
     StorageObjectStorageConfigurationPtr getConfiguration() const;
@@ -308,14 +301,7 @@ private:
     void backgroundMetadataPrefetcherThread();
 
     void alterPartitionDropImpl(
-<<<<<<< HEAD
         const PartitionCommand & command, ContextPtr context, std::shared_ptr<DataLake::ICatalog> catalog, StorageID storage_id);
-=======
-        const PartitionCommand & command,
-        ContextPtr context,
-        std::shared_ptr<DataLake::ICatalog> catalog,
-        const StorageID & storage_id);
->>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
 };
 }
 
