@@ -45,7 +45,7 @@ jobs:
 
         - name: Set up Python
           run: |
-            export TESTFLOWS_VERSION="2.4.19"
+            export TESTFLOWS_VERSION="2.5.1"
             sudo apt-get update
             sudo apt-get install -y python3-pip python3-venv
             python3 -m venv venv
