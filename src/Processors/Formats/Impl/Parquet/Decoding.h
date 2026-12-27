@@ -79,7 +79,6 @@ struct Dictionary
     [[nodiscard]] double getAverageValueSize() const;
     /// Memory owned by the decoded dictionary (the decompression buffer, string offsets, and the
     /// decoded `col`), excluding `data` which only points into one of those or into prefetcher memory.
-<<<<<<< HEAD
     [[nodiscard]] size_t allocatedBytes() const;
     /// `use_string_value_filter` = false gathers the raw values even when a `string_value_filter_mask`
     /// was built, and does not report the observed selectivity to the shared `StringValueFilter`.
@@ -90,18 +89,10 @@ struct Dictionary
     /// Append the values at the given dictionary indexes to `out`. Same as `index`, from a plain
     /// array; `index` delegates here. The indexes must be within bounds.
     void appendIndexes(const UInt32 * indexes, size_t n, IColumn & out, bool use_string_value_filter = true);
-=======
-    size_t allocatedBytes() const;
-    void index(const ColumnUInt32 & indexes_col, IColumn & out);
-    /// Append the values at the given dictionary indexes to `out`. Same as `index`, from a plain
-    /// array; `index` delegates here. The indexes must be within bounds.
-    void appendIndexes(const UInt32 * indexes, size_t n, IColumn & out);
->>>>>>> 8d2c42696778 (Merge pull request #2750 from Altinity/backports/antalya-26.8/115819)
     /// Append the value at dictionary index `idx` to `out`, `n` times. Used by the fused
     /// decode-and-index path (`PageDecoder::decodeAndIndex`) to turn an RLE run of a repeated
     /// index into a bulk fill, instead of expanding the run into explicit indexes and gathering
     /// them one by one.
-<<<<<<< HEAD
     /// The whole run references a single dictionary entry, so a `string_value_filter_mask` is
     /// consulted once for the entire run, and the run is accounted in the filter statistics as a
     /// whole - the adaptive disable covers repeated runs exactly as it covers explicit indexes.
@@ -112,9 +103,6 @@ struct Dictionary
     /// Reports the pending statistics. Called once per decoded column subchunk: a subchunk read
     /// through a filter calls `index` / `decodeAndIndex` once per passing row range.
     void flushStringValueFilterStats();
-=======
-    void appendRepeated(size_t idx, size_t n, IColumn & out);
->>>>>>> 8d2c42696778 (Merge pull request #2750 from Altinity/backports/antalya-26.8/115819)
     void decode(parq::Encoding::type encoding, const PageDecoderInfo & info, size_t num_values, std::span<const char> data_, const IDataType & raw_decoded_type);
     /// Checks every dictionary entry against the filter, see `string_value_filter_mask`.
     /// `num_rows` is the number of rows expected to consult the mask, or 0 to credit every entry with a single row.
