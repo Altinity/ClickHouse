@@ -351,7 +351,6 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
 
     ProfileEvents::increment(ProfileEvents::DistributedConnectionConnectCount);
 
-<<<<<<< HEAD
     /// Remove the possibly stale entries from the DNS cache. The local `bind_host` too: a client
     /// program has no `DNSCacheUpdater`, so a cached source address that is no longer assigned to
     /// this host would otherwise fail every bind until the process is restarted.
@@ -362,11 +361,9 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             DNSResolver::instance().removeHostFromCache(bind_host);
     };
 
-=======
 #if USE_JWT_CPP && USE_SSL
 retry_handshake_with_fresh_jwt:
 #endif
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
     try
     {
         LOG_TRACE(log_wrapper.get(), "Connecting. Database: {}. User: {}{}{}. Bind_Host: {}",
@@ -1094,31 +1091,13 @@ void Connection::reconnectIfNeeded(const ConnectionTimeouts & timeouts)
     reconnectIfNeededImpl(timeouts, /*reconnect_allowed=*/ true);
 }
 
-<<<<<<< HEAD
 void Connection::reconnectIfNeededImpl(const ConnectionTimeouts & timeouts, bool reconnect_allowed)
 {
-#if USE_JWT_CPP && USE_SSL
-    if (jwt_provider && !jwt.empty())
-    {
-        if (JWTProvider::getJwtExpiry(jwt) < (Poco::Timestamp() + Poco::Timespan(30, 0)))
-        {
-            String new_jwt = jwt_provider->getJWT();
-            if (!new_jwt.empty())
-            {
-                jwt = new_jwt;
-                // We have a new token, so we need to reconnect.
-                // The current connection is still using the old token.
-                disconnect();
-            }
-        }
-    }
-#endif
-
     if (connected)
         return;
 
     /// The caller checked the query against the session of the connection that is gone now (it was
-    /// closed, or the renewed token above closed it), and a new connection is another session,
+    /// closed), and a new connection is another session,
     /// possibly on another server. It stays closed, for the owner to connect again and to see it.
     if (!reconnect_allowed)
         throw Exception(
@@ -1172,10 +1151,6 @@ void Connection::sendQuery(
     }
 
     reconnectIfNeededImpl(timeouts, reconnect_in_send_query_allowed);
-=======
-    if (!connected)
-        connect(timeouts);
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 
     /// Query is not executed within sendQuery() function.
     ///

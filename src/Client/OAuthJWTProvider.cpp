@@ -26,9 +26,16 @@ namespace DB
 ///      or rejected
 class OAuthJWTProvider : public JWTProvider
 {
+    static JWTProviderOptions makeOptions(const OAuthCredentials & creds)
+    {
+        JWTProviderOptions options;
+        options.client_id = creds.client_id;
+        return options;
+    }
+
 public:
     OAuthJWTProvider(OAuthCredentials creds, OAuthFlowMode mode)
-        : JWTProvider("", creds.client_id, "", std::cerr, std::cerr)
+        : JWTProvider(makeOptions(creds), std::cerr, std::cerr)
         , creds_(std::move(creds))
         , mode_(mode)
     {}

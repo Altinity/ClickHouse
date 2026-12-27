@@ -150,9 +150,6 @@ bool AuthenticationData::Util::checkPasswordBcrypt(std::string_view password [[m
 
 bool operator ==(const AuthenticationData & lhs, const AuthenticationData & rhs)
 {
-<<<<<<< HEAD
-    return (lhs.type == rhs.type) && (lhs.password_hash == rhs.password_hash) && (lhs.otp_secret == rhs.otp_secret)
-=======
     /// `MemoryAccessStorage::updateNoLock` short-circuits when the existing
     /// entity equals the new one, so any field omitted from this comparator
     /// becomes invisible to ALTER USER -- same-type ALTER would silently
@@ -160,8 +157,7 @@ bool operator ==(const AuthenticationData & lhs, const AuthenticationData & rhs)
     /// `jwt_claims`) and they MUST take part in equality, otherwise re-pinning
     /// a JWT user via ALTER USER is a no-op (CREATE USER OR REPLACE works
     /// only by accident, via storage->insertOrReplace).
-    return (lhs.type == rhs.type) && (lhs.password_hash == rhs.password_hash)
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
+    return (lhs.type == rhs.type) && (lhs.password_hash == rhs.password_hash) && (lhs.otp_secret == rhs.otp_secret)
         && (lhs.ldap_server_name == rhs.ldap_server_name) && (lhs.kerberos_realm == rhs.kerberos_realm)
 #if USE_SSL
         && (lhs.ssl_certificate_subjects == rhs.ssl_certificate_subjects)
@@ -172,14 +168,10 @@ bool operator ==(const AuthenticationData & lhs, const AuthenticationData & rhs)
         && (lhs.salt == rhs.salt)
         && (lhs.http_auth_scheme == rhs.http_auth_scheme)
         && (lhs.http_auth_server_name == rhs.http_auth_server_name)
-<<<<<<< HEAD
-        && (lhs.valid_until == rhs.valid_until)
-        && (lhs.grants == rhs.grants);
-=======
         && (lhs.token_processor_name == rhs.token_processor_name)
         && (lhs.jwt_claims == rhs.jwt_claims)
-        && (lhs.valid_until == rhs.valid_until);
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
+        && (lhs.valid_until == rhs.valid_until)
+        && (lhs.grants == rhs.grants);
 }
 
 

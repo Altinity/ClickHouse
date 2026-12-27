@@ -1,17 +1,7 @@
 #include <Access/AccessBackup.h>
 #include <Access/AccessChangesNotifier.h>
 #include <Access/AccessControl.h>
-<<<<<<< HEAD
 #include <Access/Authentication.h>
-=======
-#include <Access/MultipleAccessStorage.h>
-#include <Access/MemoryAccessStorage.h>
-#include <Access/ReplicatedAccessStorage.h>
-#include <Access/UsersConfigAccessStorage.h>
-#include <Access/DiskAccessStorage.h>
-#include <Access/LDAPAccessStorage.h>
-#include <Access/TokenAccessStorage.h>
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 #include <Access/ContextAccess.h>
 #include <Access/DiskAccessStorage.h>
 #include <Access/EnabledRolesInfo.h>
@@ -28,6 +18,7 @@
 #include <Access/RowPolicyCache.h>
 #include <Access/SettingsConstraints.h>
 #include <Access/SettingsProfilesCache.h>
+#include <Access/TokenAccessStorage.h>
 #include <Access/User.h>
 #include <Access/UsersConfigAccessStorage.h>
 #include <Access/resolveEffectiveSettings.h>
@@ -71,16 +62,13 @@ namespace ErrorCodes
     extern const int WRONG_PASSWORD;
     extern const int CANNOT_COMPILE_REGEXP;
     extern const int BAD_ARGUMENTS;
-<<<<<<< HEAD
     extern const int ACCESS_ENTITY_ALREADY_EXISTS;
+    extern const int INVALID_CONFIG_PARAMETER;
 }
 
 namespace FailPoints
 {
 extern const char access_control_pause_after_feature_tier_check[];
-=======
-    extern const int INVALID_CONFIG_PARAMETER;
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 }
 
 namespace

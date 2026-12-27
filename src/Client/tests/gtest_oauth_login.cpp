@@ -9,6 +9,7 @@
 #include <Common/Exception.h>
 #include <Common/OpenSSLHelpers.h>
 #include <Common/scope_guard_safe.h>
+#include <Server/tests/TestHTTPServer.h>
 #include <gtest/gtest.h>
 
 #include <Poco/AutoPtr.h>
@@ -16,7 +17,7 @@
 #include <Poco/Net/HTTPClientSession.h>
 #include <Poco/Net/HTTPRequest.h>
 #include <Poco/Net/HTTPResponse.h>
-#include <Poco/Net/HTTPServer.h>
+#include <Poco/Net/HTTPRequestHandlerFactory.h>
 #include <Poco/Net/HTTPServerParams.h>
 #include <Poco/Net/ServerSocket.h>
 #include <Poco/Net/SocketAddress.h>
@@ -417,12 +418,12 @@ struct RunningCallbackServer
 {
     OAuthCallbackState state;
     Poco::Net::ServerSocket server_socket;
-    Poco::Net::HTTPServer server;
+    TestHTTPServer server;
     uint16_t port;
 
     explicit RunningCallbackServer(const std::string & expected_state = "")
         : server_socket(makeSocket())
-        , server(createOAuthCallbackHandlerFactory(state), server_socket, makeParams())
+        , server(Poco::Net::HTTPRequestHandlerFactory::Ptr(createOAuthCallbackHandlerFactory(state)), server_socket, makeParams())
         , port(server_socket.address().port())
     {
         /// Set before `start`, so the handler thread reads it race-free.

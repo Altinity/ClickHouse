@@ -27,7 +27,7 @@ namespace ErrorCodes
 }
 
 CommandJWTProvider::CommandJWTProvider(std::string command_, int timeout_seconds_)
-    : JWTProvider(/*auth_url=*/"", /*client_id=*/"", /*audience=*/"", std::cout, std::cerr)
+    : JWTProvider(JWTProviderOptions{}, std::cout, std::cerr)
     , command(std::move(command_))
     , timeout_seconds(timeout_seconds_)
 {

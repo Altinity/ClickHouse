@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <limits>
+#include <sstream>
 
 namespace DB {
 

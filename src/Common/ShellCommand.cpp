@@ -120,18 +120,8 @@ namespace
     /// What the child writes to the parent if it cannot run the program.
     struct ChildFailure
     {
-<<<<<<< HEAD
-        int fd; /// The descriptor that `dup2` could not set up, or -1 if `execv` failed.
+        int fd; /// The descriptor that `dup2` could not set up, -1 if `execv` failed, or -2 if `setpgid` failed.
         int error;
-=======
-        CANNOT_DUP_STDIN            = 0x55555555,   /// The value is not important, but it is chosen so that it's rare to conflict with the program return code.
-        CANNOT_DUP_STDOUT           = 0x55555556,
-        CANNOT_DUP_STDERR           = 0x55555557,
-        CANNOT_EXEC                 = 0x55555558,
-        CANNOT_DUP_READ_DESCRIPTOR  = 0x55555559,
-        CANNOT_DUP_WRITE_DESCRIPTOR = 0x55555560,
-        CANNOT_SETPGID              = 0x55555561,
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
     };
 
     /// Called in the child after `vfork`, so only async-signal-safe functions.
@@ -323,68 +313,6 @@ std::unique_ptr<ShellCommand> ShellCommand::executeImpl(
             fds->tryIncreaseSize(pipe_capacity);
     }
 
-<<<<<<< HEAD
-=======
-    pid_t pid = reinterpret_cast<pid_t(*)()>(real_vfork)();
-
-    if (pid == -1)
-        throw ErrnoException(ErrorCodes::CANNOT_FORK, "Cannot vfork");
-
-    if (0 == pid)
-    {
-        /// We are in the freshly created process.
-
-        /// Why `_exit` and not `exit`? Because `exit` calls `atexit` and destructors of thread local storage.
-        /// And there is a lot of garbage (including, for example, mutex is blocked). And this can not be done after `vfork` - deadlock happens.
-
-        /// Replace the file descriptors with the ends of our pipes.
-        if (STDIN_FILENO != dup2(pipe_stdin.fds_rw[0], STDIN_FILENO))
-            _exit(static_cast<int>(ReturnCodes::CANNOT_DUP_STDIN));
-
-        if (!config.pipe_stdin_only)
-        {
-            if (STDOUT_FILENO != dup2(pipe_stdout.fds_rw[1], STDOUT_FILENO))
-                _exit(static_cast<int>(ReturnCodes::CANNOT_DUP_STDOUT));
-
-            if (STDERR_FILENO != dup2(pipe_stderr.fds_rw[1], STDERR_FILENO))
-                _exit(static_cast<int>(ReturnCodes::CANNOT_DUP_STDERR));
-        }
-
-        for (size_t i = 0; i < config.read_fds.size(); ++i)
-        {
-            auto & fds = *read_pipe_fds[i];
-            auto fd = config.read_fds[i];
-
-            if (fd != dup2(fds.fds_rw[1], fd))
-                _exit(static_cast<int>(ReturnCodes::CANNOT_DUP_READ_DESCRIPTOR));
-        }
-
-        for (size_t i = 0; i < config.write_fds.size(); ++i)
-        {
-            auto & fds = *write_pipe_fds[i];
-            auto fd = config.write_fds[i];
-
-            if (fd != dup2(fds.fds_rw[0], fd))
-                _exit(static_cast<int>(ReturnCodes::CANNOT_DUP_WRITE_DESCRIPTOR));
-        }
-
-        // Reset the signal mask: it may be non-empty and will be inherited
-        // by the child process, which might not expect this.
-        sigset_t mask;
-        sigemptyset(&mask);
-        sigprocmask(0, nullptr, &mask); // NOLINT(concurrency-mt-unsafe)
-        sigprocmask(SIG_UNBLOCK, &mask, nullptr); // NOLINT(concurrency-mt-unsafe)
-
-        if (config.new_process_group && setpgid(0, 0) != 0)
-            _exit(static_cast<int>(ReturnCodes::CANNOT_SETPGID));
-
-        execv(filename, argv);
-        /// If the process is running, then `execv` does not return here.
-
-        _exit(static_cast<int>(ReturnCodes::CANNOT_EXEC));
-    }
-
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
     std::unique_ptr<ShellCommand> res(new ShellCommand(
         pipe_stdin.fds_rw[1],
         pipe_stdout.fds_rw[0],
@@ -482,6 +410,9 @@ std::unique_ptr<ShellCommand> ShellCommand::executeImpl(
         sigprocmask(0, nullptr, &mask); // NOLINT(concurrency-mt-unsafe)
         sigprocmask(SIG_UNBLOCK, &mask, nullptr); // NOLINT(concurrency-mt-unsafe)
 
+        if (config.new_process_group && setpgid(0, 0) != 0)
+            reportChildFailure(pipe_child_failure.fds_rw[1], -2);
+
         execv(filename, argv);
         /// If the process is running, then `execv` does not return here.
 
@@ -508,6 +439,8 @@ std::unique_ptr<ShellCommand> ShellCommand::executeImpl(
         while (-1 == waitpid(pid, &status, 0) && errno == EINTR) {}
         res->pid = -1;
 
+        if (failure.fd == -2)
+            ErrnoException::throwWithErrno(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, failure.error, "Cannot setpgid in child process");
         if (failure.fd == -1)
             ErrnoException::throwWithErrno(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, failure.error, "Cannot execute {}", filename);
         ErrnoException::throwWithErrno(
@@ -668,31 +601,7 @@ ShellCommand::tryWaitResult ShellCommand::tryWaitImpl(bool blocking, bool check_
 void ShellCommand::handleProcessRetcode(int retcode) const
 {
     if (retcode != EXIT_SUCCESS)
-<<<<<<< HEAD
         throw Exception(ErrorCodes::CHILD_WAS_NOT_EXITED_NORMALLY, "Child process was exited with return code {}", toString(retcode));
-=======
-    {
-        switch (retcode)
-        {
-            case static_cast<int>(ReturnCodes::CANNOT_DUP_STDIN):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot dup2 stdin of child process");
-            case static_cast<int>(ReturnCodes::CANNOT_DUP_STDOUT):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot dup2 stdout of child process");
-            case static_cast<int>(ReturnCodes::CANNOT_DUP_STDERR):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot dup2 stderr of child process");
-            case static_cast<int>(ReturnCodes::CANNOT_EXEC):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot execv in child process");
-            case static_cast<int>(ReturnCodes::CANNOT_DUP_READ_DESCRIPTOR):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot dup2 read descriptor of child process");
-            case static_cast<int>(ReturnCodes::CANNOT_DUP_WRITE_DESCRIPTOR):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot dup2 write descriptor of child process");
-            case static_cast<int>(ReturnCodes::CANNOT_SETPGID):
-                throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, "Cannot setpgid in child process");
-            default:
-                throw Exception(ErrorCodes::CHILD_WAS_NOT_EXITED_NORMALLY, "Child process was exited with return code {}", toString(retcode));
-        }
-    }
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 }
 
 bool ShellCommand::waitIfProccesTerminated()

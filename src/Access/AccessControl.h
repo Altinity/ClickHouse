@@ -51,11 +51,8 @@ class SettingsProfilesCache;
 class SettingsProfileElements;
 class ClientInfo;
 class ExternalAuthenticators;
-<<<<<<< HEAD
 class OneTimePasswordUsageTracker;
-=======
 struct ConnectionTimeouts;
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 struct Settings;
 
 
@@ -149,14 +146,10 @@ public:
     /// Makes a backup of access entities.
     void restoreFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup) override;
 
-<<<<<<< HEAD
     /// Returns the storage `restoreFromBackup` restores access entities into.
     StoragePtr getStorageForRestore();
 
-    void setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config);
-=======
     void setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config, const ConnectionTimeouts & token_http_timeouts);
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 
     /// Sets the default profile's name.
     /// The default profile's settings are always applied before any other profile's.
@@ -414,11 +407,8 @@ private:
     std::atomic_bool enable_user_name_access_type = true;
     std::atomic_bool enable_read_write_grants = false;
     std::atomic_bool allow_impersonate_user = false;
-<<<<<<< HEAD
     std::atomic_bool readonly_restricts_set_role = false;
-=======
     std::atomic_bool enable_token_auth = true;
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 };
 
 }

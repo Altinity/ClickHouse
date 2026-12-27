@@ -1272,12 +1272,7 @@ void Client::addExtraOptions(OptionsDescription & options_description)
             "Path to OAuth credentials JSON file "
             "(default: ~/.clickhouse-client/oauth_client.json)")
 #if USE_JWT_CPP && USE_SSL
-<<<<<<< HEAD
-        ("login", po::bool_switch(), "Use OAuth 2.0 device authorization grant to login")
         ("oauth-url", po::value<std::string>(), "OAuth / OIDC issuer base URL (used for endpoint discovery)")
-=======
-        ("oauth-url", po::value<std::string>(), "The base URL for the OAuth 2.0 authorization server")
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
         ("oauth-client-id", po::value<std::string>(), "The client ID for the OAuth 2.0 application")
         ("oauth-client-secret", po::value<std::string>(), "Optional client secret for confidential OAuth clients")
         ("oauth-client-auth", po::value<std::string>(), "Confidential client auth method: basic (default) or post")

@@ -566,12 +566,12 @@ Poco::Timestamp JWTProvider::getJwtExpiry(const std::string & token)
     }
 }
 
-<<<<<<< HEAD
 bool JWTProviderOptions::empty() const
 {
     return auth_url.empty() && client_id.empty() && client_secret.empty() && audience.empty() && scope.empty()
         && device_authorization_endpoint.empty() && token_endpoint.empty() && client_auth_method.empty();
-=======
+}
+
 bool JWTProvider::isJWT(const std::string & token)
 {
     if (token.empty())
@@ -585,7 +585,6 @@ bool JWTProvider::isJWT(const std::string & token)
     {
         return false;
     }
->>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 }
 
 std::unique_ptr<JWTProvider> createJwtProvider(

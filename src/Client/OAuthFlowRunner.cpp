@@ -10,6 +10,9 @@
 #include <Common/Exception.h>
 #include <Common/OpenSSLHelpers.h>
 
+#include <Server/TCPServer.h>
+#include <Server/TCPServerConnectionFactory.h>
+
 #include <Poco/AutoPtr.h>
 #include <Poco/Dynamic/Var.h>
 #include <Poco/JSON/Object.h>
@@ -19,7 +22,7 @@
 #include <Poco/Net/HTTPRequestHandler.h>
 #include <Poco/Net/HTTPRequestHandlerFactory.h>
 #include <Poco/Net/HTTPResponse.h>
-#include <Poco/Net/HTTPServer.h>
+#include <Poco/Net/HTTPServerConnection.h>
 #include <Poco/Net/HTTPServerParams.h>
 #include <Poco/Net/HTTPServerRequest.h>
 #include <Poco/Net/HTTPServerResponse.h>
@@ -329,6 +332,55 @@ private:
     OAuthCallbackState & state;
 };
 
+/// Serves a `Poco::Net::HTTPRequestHandlerFactory` on a `TCPServer` (this tree has no `Poco::Net::HTTPServer`).
+class LoopbackHTTPServer
+{
+public:
+    LoopbackHTTPServer(
+        Poco::Net::HTTPRequestHandlerFactory::Ptr factory,
+        const Poco::Net::ServerSocket & socket_,
+        Poco::Net::HTTPServerParams::Ptr params)
+        : server_socket(socket_)
+        , thread_pool(params->getMaxThreads() > 0 ? params->getMaxThreads() : 16)
+        , server(new ConnectionFactory(params, factory), thread_pool, server_socket, params)
+    {
+    }
+
+    ~LoopbackHTTPServer() { stop(); }
+
+    void start() { server.start(); }
+
+    void stop()
+    {
+        server.stop();
+        thread_pool.wait();
+    }
+
+private:
+    class ConnectionFactory : public TCPServerConnectionFactory
+    {
+    public:
+        ConnectionFactory(Poco::Net::HTTPServerParams::Ptr params_, Poco::Net::HTTPRequestHandlerFactory::Ptr factory_)
+            : params(params_), factory(factory_)
+        {
+        }
+
+        Poco::Net::TCPServerConnection * createConnectionImpl(const Poco::Net::StreamSocket & socket, TCPServer &) override
+        {
+            return new Poco::Net::HTTPServerConnection(socket, params, factory);
+        }
+
+    private:
+        Poco::Net::HTTPServerParams::Ptr params;
+        Poco::Net::HTTPRequestHandlerFactory::Ptr factory;
+    };
+
+    Poco::Net::ServerSocket server_socket;
+    TCPServerThreadPool thread_pool;
+    /// Declared after the pool it uses.
+    TCPServer server;
+};
+
 }
 
 Poco::Net::HTTPRequestHandlerFactory * createOAuthCallbackHandlerFactory(OAuthCallbackState & state)
@@ -484,7 +536,8 @@ std::string runOAuthAuthCodeFlow(const OAuthCredentials & creds)
     auto params = Poco::AutoPtr<Poco::Net::HTTPServerParams>(new Poco::Net::HTTPServerParams());
     params->setMaxQueued(1);
     params->setMaxThreads(1);
-    Poco::Net::HTTPServer server(createOAuthCallbackHandlerFactory(state), server_socket, params);
+    LoopbackHTTPServer server(
+        Poco::Net::HTTPRequestHandlerFactory::Ptr(createOAuthCallbackHandlerFactory(state)), server_socket, params);
     server.start();
 
     /// Launch the browser with the authorization URL. Handing the URL to a
