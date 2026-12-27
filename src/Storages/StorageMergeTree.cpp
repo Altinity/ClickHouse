@@ -1499,7 +1499,6 @@ void StorageMergeTree::setMutationCSN(const String & mutation_id, CSN csn)
     LOG_INFO(log, "Writing CSN {} for mutation {}", csn, mutation_id);
     UInt64 version = MergeTreeMutationEntry::parseFileName(mutation_id);
 
-<<<<<<< HEAD
     /// A transient storage error is retried here when the caller is the `noexcept` commit
     /// callback of a transaction, which could only terminate otherwise. Every attempt takes
     /// the mutex and looks the entry up again, so no lock is held while an attempt waits.
@@ -1517,19 +1516,6 @@ void StorageMergeTree::setMutationCSN(const String & mutation_id, CSN csn)
         }
         it->second.writeCSN(csn, (*getSettings())[MergeTreeSetting::fsync_part_directory]);
     });
-=======
-    std::lock_guard lock(currently_processing_in_background_mutex);
-    auto it = current_mutations_by_version.find(version);
-    if (it == current_mutations_by_version.end())
-    {
-        /// `KILL MUTATION` erases the entry before the committing transaction stores the CSN,
-        /// and cannot roll that transaction back any more. The parts are already mutated; the
-        /// file, if its deletion is still pending or failed, is resolved at the next load.
-        LOG_WARNING(log, "Mutation {} was killed before its CSN {} could be stored", mutation_id, csn);
-        return;
-    }
-    it->second.writeCSN(csn);
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
 }
 
 void StorageMergeTree::mutate(const MutationCommands & commands, ContextPtr query_context)
@@ -2098,7 +2084,6 @@ void StorageMergeTree::loadMutations()
     {
         /// The names are taken before any file is touched: repairing a record rewrites
         /// `mutation_N.txt` through a temporary file, and a directory iterator gives no
-<<<<<<< HEAD
         /// guarantee about entries that change under it. `iterateDirectory`, not `listFiles`:
         /// it is empty, not an error, on a broken disk or a disk without this table's directory.
         std::vector<String> names;
@@ -2123,18 +2108,6 @@ void StorageMergeTree::loadMutations()
                   */
                 resolvePartitionIdsOfScopedCommands(*entry.commands, getContext(), /* only_pinned = */ true);
 
-=======
-        /// guarantee about entries that change under it.
-        std::vector<String> names;
-        disk->listFiles(relative_data_path, names);
-        for (const auto & name : names)
-        {
-            const String path = fs::path(relative_data_path) / name;
-            if (startsWith(name, "mutation_"))
-            {
-                MergeTreeMutationEntry entry(disk, relative_data_path, name);
-                UInt64 block_number = entry.block_number;
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
                 LOG_DEBUG(log, "Loading mutation: {} entry, commands size: {}", name, entry.commands->size());
 
                 if (!entry.tid.isNonTransactional() && !entry.csn)

@@ -1,9 +1,6 @@
 #include <base/pathToString.h>
 #include <Storages/MergeTree/MergeTreeMutationEntry.h>
-<<<<<<< HEAD
 #include <Common/ErrnoException.h>
-=======
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
 #include <Common/FailPoint.h>
 #include <Common/logger_useful.h>
 #include <IO/Operators.h>
@@ -24,21 +21,14 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
-<<<<<<< HEAD
     extern const int CANNOT_WRITE_TO_FILE;
     extern const int CANNOT_WRITE_TO_OSTREAM;
-=======
-    extern const int FAULT_INJECTED;
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
 }
 
 namespace FailPoints
 {
     extern const char transaction_mutation_csn_store_fail[];
-<<<<<<< HEAD
     extern const char transaction_mutation_csn_store_fail_after_write[];
-=======
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
 }
 
 String MergeTreeMutationEntry::versionToFileName(UInt64 block_number_)
@@ -86,11 +76,7 @@ MergeTreeMutationEntry::MergeTreeMutationEntry(MutationCommands commands_, DiskP
         if (tid.isNonTransactional())
             csn = Tx::NonTransactionalCSN;
 
-<<<<<<< HEAD
         auto out = disk->writeFile(pathToGenericString(std::filesystem::path(path_prefix) / file_name), DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, settings);
-=======
-        auto out = disk->writeFile(std::filesystem::path(path_prefix) / file_name, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, settings);
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
         writeRecord(*out);
         out->finalize();
         out->sync();
@@ -141,17 +127,10 @@ void MergeTreeMutationEntry::removeFile()
 
 void MergeTreeMutationEntry::writeCSN(CSN csn_, bool sync_directory)
 {
-<<<<<<< HEAD
     /// Fault injection for tests: a transient failure before any I/O, so the old file stays intact.
     fiu_do_on(FailPoints::transaction_mutation_csn_store_fail,
     {
         throw Exception(ErrorCodes::CANNOT_WRITE_TO_OSTREAM, "Injected transient failure while storing mutation CSN");
-=======
-    /// Fault injection for tests: fail before any I/O, so the old file stays intact.
-    fiu_do_on(FailPoints::transaction_mutation_csn_store_fail,
-    {
-        throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while storing mutation CSN");
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
     });
 
     /// The whole record is rewritten through a temporary file instead of appending the
@@ -166,7 +145,6 @@ void MergeTreeMutationEntry::writeCSN(CSN csn_, bool sync_directory)
     *out << "csn: " << csn_ << "\n";
     out->finalize();
     out->sync();
-<<<<<<< HEAD
     /// Fault injection for tests: a disk error after the temporary file is complete, so a retry
     /// has to overwrite it.
     fiu_do_on(FailPoints::transaction_mutation_csn_store_fail_after_write,
@@ -181,9 +159,6 @@ void MergeTreeMutationEntry::writeCSN(CSN csn_, bool sync_directory)
     disk->replaceFile(path_prefix + tmp_file_name, path_prefix + file_name);
     if (sync_guard)
         sync_guard->sync();
-=======
-    disk->replaceFile(path_prefix + tmp_file_name, path_prefix + file_name);
->>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
     csn = csn_;
 }
 
