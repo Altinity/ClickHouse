@@ -1329,15 +1329,12 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
         case TypeIndex::DateTime:
         case TypeIndex::DateTime64:
             return {"timestamp", true};
-<<<<<<< HEAD
-=======
         case TypeIndex::Time:
             return {"time", true};
         case TypeIndex::Time64:
             if (getDecimalScale(*type) <= 6)
                 return {"time", true};
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
->>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
         case TypeIndex::String:
             return {"string", true};
         case TypeIndex::UUID:
@@ -1447,6 +1444,8 @@ bool canGetAvroType(const DataTypePtr & type)
             return true;
         case TypeIndex::DateTime64:
             return getDecimalScale(*type) == 6;
+        case TypeIndex::Time64:
+            return getDecimalScale(*type) <= 6;
         case TypeIndex::Nullable:
             return canGetAvroType(assert_cast<const DataTypeNullable &>(*type).getNestedType());
         default:
@@ -1577,7 +1576,7 @@ Poco::Dynamic::Var getAvroLogicalType(DataTypePtr type)
 {
     if (type->isNullable())
     {
-        auto type_nullable = std::static_pointer_cast<const DataTypeNullable>(type);
+        auto type_nullable = boost::static_pointer_cast<const DataTypeNullable>(type);
         return getAvroLogicalType(type_nullable->getNestedType());
     }
 

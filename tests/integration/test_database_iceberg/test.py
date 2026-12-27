@@ -4684,7 +4684,6 @@ def test_catalog_listing_error_surfaces_in_system_tables(started_cluster):
     node.query(f"DROP DATABASE IF EXISTS {CATALOG_NAME}")
 
 
-<<<<<<< HEAD
 def test_incremental_refreshable_mv_rest_catalog(started_cluster):
     # Exactly-once incremental refreshable MV writing MergeTree -> a REST-catalog Iceberg table.
     # The refresh appends through the catalog's compare-and-swap commit and embeds the advanced cursor
@@ -4806,7 +4805,8 @@ def test_rename_mv_source_with_unreachable_target(started_cluster):
 
     node.query(f"DROP TABLE {mv} SYNC")
     node.query(f"DROP TABLE {src}_moved SYNC")
-=======
+
+
 def test_partitioning_by_time(started_cluster):
     node = started_cluster.instances["node1"]
 
@@ -4901,7 +4901,6 @@ def test_partitioning_by_string(started_cluster):
     create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
 
     assert node.query(f"SELECT * FROM {CATALOG_NAME}.`{namespace}.{table_name}`") == "a:b,c[d=e/f%g?h\ttest\t12:00:00.000000\n"
->>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 
 
 def test_catalog_commit_conflict_reaches_caller_at_once(started_cluster):
