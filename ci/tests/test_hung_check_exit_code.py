@@ -500,7 +500,9 @@ def _drive_sequential_stop_arm(carrier_value):
                 _runner_args(),
                 multiprocessing.Value("i", 0),
                 stop_testing,
-                multiprocessing.Value("i", 0),
+                multiprocessing.Value("i", 0),  # workers_to_shed
+                multiprocessing.Value("i", 1),  # live_workers
+                0,  # min_workers
                 [],
                 1,
                 multiprocessing.Value("i", 0),
@@ -680,7 +682,7 @@ _IN_LOOP_CONSUMER, _POST_LOOP_CONSUMER = _carrier_consumer_lines()
 
 def _worker_claiming(exit_code):
     def worker(params):
-        _runner.try_claim_stop_cause(params[13], exit_code)
+        _runner.try_claim_stop_cause(params[15], exit_code)
         params[6].set()
 
     return worker
@@ -1073,7 +1075,9 @@ def _drive_abort_site_with_a_competitor(
                     _runner_args(),
                     multiprocessing.Value("i", 0),
                     multiprocessing.Event(),
-                    multiprocessing.Value("i", 0),
+                    multiprocessing.Value("i", 0),  # workers_to_shed
+                    multiprocessing.Value("i", 1),  # live_workers
+                    0,  # min_workers
                     [],
                     1,
                     multiprocessing.Value("i", 0),
