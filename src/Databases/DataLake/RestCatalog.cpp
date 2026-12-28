@@ -84,14 +84,9 @@ namespace DB::Setting
 namespace DB::FailPoints
 {
     extern const char check_database_datalake_negative[];
-<<<<<<< HEAD
-=======
-    extern const char iceberg_alter_catalog_update_schema_fail[];
-    extern const char iceberg_alter_catalog_commit_reported_as_failed[];
     extern const char iceberg_catalog_update_metadata_fail[];
     extern const char iceberg_catalog_update_metadata_reported_as_failed[];
     extern const char iceberg_catalog_update_metadata_throw_after_apply[];
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 }
 
 namespace ProfileEvents
@@ -2199,9 +2194,6 @@ void RestCatalog::createTableAtDefaultLocation(const String & namespace_name, co
     const std::string endpoint = getCreateTableEndpoint(*state_snapshot, namespace_name);
     auto request_body = buildCreateTableRequestBody(table_name, /* location */ std::nullopt, metadata_content);
 
-    /// Simulates a retryable failure where the catalog did not apply the update.
-    fiu_do_on(DB::FailPoints::iceberg_catalog_update_metadata_fail, { return false; });
-
     try
     {
         sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false, /* allow_retries */ false);
@@ -2304,6 +2296,9 @@ bool RestCatalog::updateMetadata(const String & namespace_name, const String & t
         request_body->set("updates", updates);
     }
 
+    /// Simulates a retryable failure where the catalog did not apply the update.
+    fiu_do_on(DB::FailPoints::iceberg_catalog_update_metadata_fail, { return false; });
+
     const auto http_settings = getContext()->getReadSettings().http_settings;
     const size_t max_tries = std::max(size_t{1}, http_settings.max_tries);
     size_t backoff_ms = http_settings.retry_initial_backoff_ms;
@@ -2332,6 +2327,20 @@ bool RestCatalog::updateMetadata(const String & namespace_name, const String & t
             }
             /// Retry here so a later rejection cannot hide an earlier ambiguous attempt.
             sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false, /* allow_retries */ false);
+
+            /// Simulates the Iceberg "commit state unknown" case: the catalog applied the update but the
+            /// client observes a failure, e.g. because a proxy turned the response into a 5xx.
+            fiu_do_on(DB::FailPoints::iceberg_catalog_update_metadata_reported_as_failed, { return false; });
+
+            /// Simulates a transport error after the catalog applied the update, e.g. a lost response.
+            fiu_do_on(DB::FailPoints::iceberg_catalog_update_metadata_throw_after_apply,
+            {
+                throw DB::Exception(
+                    DB::ErrorCodes::DATALAKE_DATABASE_ERROR,
+                    "Injected failure after the catalog applied the update of table {}.{}",
+                    namespace_name, table_name);
+            });
+
             return true;
         }
         catch (const DB::HTTPException & ex)
@@ -2504,7 +2513,6 @@ Poco::JSON::Object::Ptr RestCatalog::removeSnapshots(
             ex.displayText());
     }
 
-<<<<<<< HEAD
     /// `CommitTableResponse`: the metadata the catalog has committed. The caller needs it to tell the files
     /// still referenced by the table from the files that only the removed snapshots referenced.
     Poco::JSON::Parser parser;
@@ -2516,22 +2524,6 @@ Poco::JSON::Object::Ptr RestCatalog::removeSnapshots(
             namespace_name,
             table_name);
     return response_object->getObject("metadata");
-=======
-    /// Simulates the Iceberg "commit state unknown" case: the catalog applied the update but the
-    /// client observes a failure, e.g. because a proxy turned the response into a 5xx.
-    fiu_do_on(DB::FailPoints::iceberg_catalog_update_metadata_reported_as_failed, { return false; });
-
-    /// Simulates a transport error after the catalog applied the update, e.g. a lost response.
-    fiu_do_on(DB::FailPoints::iceberg_catalog_update_metadata_throw_after_apply,
-    {
-        throw DB::Exception(
-            DB::ErrorCodes::DATALAKE_DATABASE_ERROR,
-            "Injected failure after the catalog applied the update of table {}.{}",
-            namespace_name, table_name);
-    });
-
-    return true;
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 }
 
 bool RestCatalog::updateSchema(

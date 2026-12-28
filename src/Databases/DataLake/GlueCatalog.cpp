@@ -75,11 +75,8 @@ namespace DB::ErrorCodes
 namespace DB::FailPoints
 {
     extern const char check_database_datalake_negative[];
-<<<<<<< HEAD
     extern const char glue_catalog_pause_before_update_table[];
-=======
     extern const char iceberg_glue_update_table_fail[];
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 }
 
 namespace DB::Setting
@@ -841,26 +838,7 @@ void GlueCatalog::createTable(const String & namespace_name, const String & tabl
 
     request.SetTableInput(table_input);
 
-<<<<<<< HEAD
     auto response = glue_client->CreateTable(request);
-=======
-    /// Simulates Glue rejecting the update with `CONCURRENT_MODIFICATION` or `VERSION_MISMATCH`, without applying it.
-    fiu_do_on(DB::FailPoints::iceberg_glue_update_table_fail, { return false; });
-
-    /// Optimistic concurrency: when a VersionId is supplied, Glue rejects the
-    /// update if the table has been modified since that version was read. It is only sound together
-    /// with a check of `metadata_location` made on the same read (see `updateMetadataIfCurrent`).
-    if (!version_id.empty())
-        request.SetVersionId(version_id);
-
-    Aws::Glue::Model::UpdateTableOutcome response;
-
-    {
-        ProfileEvents::increment(ProfileEvents::DataLakeGlueCatalogUpdateTable);
-        auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeGlueCatalogUpdateTableMicroseconds);
-        response = client.client->UpdateTable(request);
-    }
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 
     if (!response.IsSuccess())
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Can not create metadata in glue catalog: {}", response.GetError().GetMessage());
@@ -976,6 +954,9 @@ bool GlueCatalog::commitTableUpdate(
         request.SetVersionId(existing.GetVersionId());
         bool request_retried = false;
         request.SetRequestRetryHandler([&request_retried](const Aws::AmazonWebServiceRequest &) { request_retried = true; });
+
+        /// Simulates Glue rejecting the update with `CONCURRENT_MODIFICATION` or `VERSION_MISMATCH`, without applying it.
+        fiu_do_on(DB::FailPoints::iceberg_glue_update_table_fail, { return false; });
 
         auto response = glue_client->UpdateTable(request);
         if (response.IsSuccess())

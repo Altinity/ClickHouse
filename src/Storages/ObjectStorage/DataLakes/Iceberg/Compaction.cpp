@@ -586,13 +586,7 @@ static bool writeConsolidatedManifestFile(
     CompressionMethod compression_method,
     const DataLakeStorageSettings & data_lake_settings,
     std::shared_ptr<DataLake::ICatalog> catalog,
-<<<<<<< HEAD
     const StorageID & table_id)
-=======
-    const StorageID & table_id,
-    const String & raw_catalog_metadata_location,
-    ExternalStorageCache & external_storages)
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 {
     auto log = getLogger("IcebergManifestConsolidation");
 
@@ -758,17 +752,13 @@ static bool writeConsolidatedManifestFile(
     /// Cleanup for both commit conflict and exceptions; paths are tracked before writeObject so partially-created objects are removed (removeObjectIfExists tolerates missing objects).
     auto cleanup = [&]()
     {
-<<<<<<< HEAD
-        for (const auto & mp : rewritten.paths)
-=======
         if (published)
         {
             LOG_INFO(log, "Not removing the new manifest files: the new snapshot may already be visible");
             return;
         }
 
-        for (const auto & mp : consolidated_manifest_paths)
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
+        for (const auto & mp : rewritten.paths)
         {
             try
             {
@@ -852,24 +842,12 @@ static bool writeConsolidatedManifestFile(
             published = true;
 
             /// Advance the catalog pointer to the new metadata so catalog-based readers see the compacted snapshot.
-            /// `updateMetadataIfCurrent` applies the update only if the catalog still points at the base:
-            /// REST through the update requirements, Glue by comparing the location and sending `UpdateTable`
-            /// with the `VersionId` of that same read.
+            /// `updateMetadata` applies the update only if the catalog still points at the base.
             if (catalog)
             {
                 auto catalog_filename = path_resolver.resolveForCatalog(generated_metadata_info.path);
                 const auto & [namespace_name, table_name] = DataLake::parseTableName(table_id.getTableName());
-<<<<<<< HEAD
                 if (!catalog->updateMetadata(namespace_name, table_name, catalog_filename, base_catalog_metadata_location, new_snapshot.snapshot, metadata_object))
-                {
-                    LOG_INFO(log, "Metadata commit conflict detected via catalog, cleaning up temporary files");
-                    if (!catalog_writes_metadata_file)
-                        removeRejectedMetadataFile(path_resolver, generated_metadata_info, object_storage);
-                    cleanup();
-=======
-                if (!catalog->updateMetadataIfCurrent(
-                        namespace_name, table_name, catalog_filename, new_snapshot.snapshot, raw_catalog_metadata_location,
-                        context->getForwardedAuthToken()))
                 {
                     /// A catalog reports both a lost race and a request whose outcome is unknown (a timeout or
                     /// a 5xx response) as a rejection, so the snapshot may still be live: the files stay.
@@ -879,7 +857,6 @@ static bool writeConsolidatedManifestFile(
                         log,
                         "Catalog did not accept manifest compaction snapshot {}; files written by this attempt were left in place",
                         new_snapshot.snapshot->getValue<Int64>(Iceberg::f_metadata_snapshot_id));
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
                     return false;
                 }
             }
@@ -1321,7 +1298,6 @@ void compactIcebergManifests(
         if (attempt > 0)
             LOG_INFO(log, "Retrying manifest compaction (attempt {}/{})", attempt + 1, MAX_COMPACTION_RETRIES);
 
-<<<<<<< HEAD
         const auto [metadata_version, metadata_file_path, _, base_catalog_metadata_location] = getLatestMetadataFileAndVersionWithCatalog(
             object_storage_,
             catalog,
@@ -1344,14 +1320,6 @@ void compactIcebergManifests(
             /// As in `getPlan`: read the selected file with the codec that belongs to it.
             getCompressionMethodFromMetadataFile(metadata_file_path),
             persistent_table_components.table_uuid));
-=======
-        /// With a catalog, the catalog names the current metadata file. Listing the storage instead may pick the
-        /// metadata of another table that shares the location, or miss a commit that is visible only in the catalog.
-        /// The new version is above every file in the directory, so a file left by an attempt whose catalog
-        /// update was rejected does not make every later attempt collide with it.
-        const auto [metadata_version, metadata_object, catalog_metadata_location, raw_catalog_metadata_location, metadata_file_path]
-            = readLatestMetadata(persistent_table_components, object_storage_, data_lake_settings, context_, catalog, table_id, log);
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 
         /// Validate the format version on the freshly-fetched metadata (before the threshold early-return), since the table may have been upgraded to v3 by another writer after this table object was created.
         const Int32 format_version = metadata_object->getValue<Int32>(Iceberg::f_format_version);
@@ -1387,13 +1355,7 @@ void compactIcebergManifests(
                 persistent_table_components.metadata_compression_method,
                 data_lake_settings,
                 catalog,
-<<<<<<< HEAD
                 table_id))
-=======
-                table_id,
-                raw_catalog_metadata_location,
-                external_storages))
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
         {
             // Invalidate metadata cache so the next reader picks up the new state
             if (persistent_table_components.metadata_cache)

@@ -351,15 +351,10 @@ namespace DB
     PAUSEABLE_ONCE(glue_catalog_pause_before_update_table) \
     REGULAR(iceberg_slow_manifest_read) \
     PAUSEABLE_ONCE(iceberg_drop_partition_pause_after_discovery) \
-<<<<<<< HEAD
-=======
-    ONCE(iceberg_alter_catalog_update_schema_fail) \
-    ONCE(iceberg_alter_catalog_commit_reported_as_failed) \
     ONCE(iceberg_catalog_update_metadata_fail) \
     ONCE(iceberg_catalog_update_metadata_reported_as_failed) \
     ONCE(iceberg_catalog_update_metadata_throw_after_apply) \
     ONCE(iceberg_glue_update_table_fail) \
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
     PAUSEABLE_ONCE(iceberg_metadata_prefetch_pause) \
     PAUSEABLE_ONCE(hudi_pause_before_iterate) \
     PAUSEABLE_ONCE(hudi_pause_in_listing_data_files) \

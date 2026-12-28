@@ -2917,9 +2917,6 @@ def test_catalog_schema_with_empty_column_name_is_rejected(started_cluster):
     node.query(f"DROP DATABASE IF EXISTS {db_name} SYNC")
 
 
-<<<<<<< HEAD
-def test_geo_types_opt_in_per_query(started_cluster):
-=======
 def test_optimize_manifest_glue_update_fails(started_cluster):
     """`OPTIMIZE TABLE ... MANIFEST` must recover when Glue rejects the update of the table pointer.
 
@@ -3038,15 +3035,7 @@ def test_optimize_manifest_glue_update_fails(started_cluster):
     assert node.query(f"SELECT x FROM {table_ref} ORDER BY x") == rows_before
 
 
-def test_optimize_bin_pack_concurrent_commit(started_cluster):
-    """Regression test for https://github.com/Altinity/ClickHouse/issues/2733.
-
-    Bin-pack OPTIMIZE on a Glue-catalog table pauses right before it publishes its metadata. While it is
-    paused, pyiceberg lands another commit. pyiceberg names its metadata files differently from ClickHouse,
-    so the commit does not collide with OPTIMIZE's metadata file in storage and only the catalog can notice
-    it. When OPTIMIZE resumes, Glue must refuse its update, because the table no longer points at the
-    metadata OPTIMIZE was based on, and OPTIMIZE must retry on the new snapshot. No row may be lost."""
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
+def test_geo_types_opt_in_per_query(started_cluster):
     node = started_cluster.instances["node1"]
     test_ref = f"test_glue_geo_{uuid.uuid4()}"
     table_name = f"{test_ref}_table"

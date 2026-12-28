@@ -1217,7 +1217,6 @@ def test_optimize_manifest_with_catalog(started_cluster):
     assert rows_after == rows_before
 
 
-<<<<<<< HEAD
 MERGE_MANIFESTS_SCHEMA = Schema(
     NestedField(field_id=1, name="p", field_type=LongType(), required=False),
     NestedField(field_id=2, name="v", field_type=LongType(), required=False),
@@ -1537,7 +1536,8 @@ def test_expire_snapshots_with_catalog_requires_grant(started_cluster):
         node.query(f"DROP USER {user}")
 
     assert node.query(f"SELECT x FROM {table_ref}") == "1\n"
-=======
+
+
 def _split_object_path(path):
     """Split `s3://bucket/key` or `http://host:port/bucket/key` into (bucket, key)."""
     if path.startswith("s3://"):
@@ -1762,7 +1762,6 @@ def test_optimize_manifest_uses_catalog_metadata(started_cluster):
     node.query("SYSTEM DROP ICEBERG METADATA CACHE")
     assert node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL") == rows_before
     assert node.query(f"SELECT symbol, bid, ask FROM {other_ref} ORDER BY ALL") == other_rows_before
->>>>>>> 648d2bd6947a (Merge pull request #2881 from Altinity/2416-optimize-manifest-published-snapshot-antalya-26.8)
 
 
 @pytest.mark.parametrize(
