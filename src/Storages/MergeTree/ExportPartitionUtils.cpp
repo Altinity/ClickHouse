@@ -1182,7 +1182,7 @@ namespace
         {
             const auto source_column_names = source_metadata.getColumns().getReadable().getNames();
             const auto destination_column_names = destination_columns.getNames();
-            const auto destination_columns_description = ColumnsDescription::fromNamesAndTypes(destination_columns);
+            const ColumnsDescription destination_columns_description(destination_columns);
             for (const auto & required_name : destination_key.expression->getRequiredColumns())
             {
                 /// The sort order can read a subcolumn (`t.a`), whose position is the one of the column that owns it (`t`).
