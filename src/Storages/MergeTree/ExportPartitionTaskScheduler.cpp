@@ -231,8 +231,9 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
             /// schema, so a schema failure on it says nothing about the export. Sampled before `exportPartToTable`: the
             /// metadata version only grows, so the validation inside sees a schema at least as new as this one.
             /// A task without the version (scheduled before it was stored) can not be proven caught up, so it is never failed here.
+            const auto local_source_metadata = storage.getInMemoryMetadataPtr(storage.getContext(), false);
             const bool source_schema_caught_up = manifest.source_metadata_version
-                && storage.getInMemoryMetadataPtr(storage.getContext(), false)->getMetadataVersion() >= *manifest.source_metadata_version;
+                && local_source_metadata->getMetadataVersion() >= *manifest.source_metadata_version;
 
             try
             {
