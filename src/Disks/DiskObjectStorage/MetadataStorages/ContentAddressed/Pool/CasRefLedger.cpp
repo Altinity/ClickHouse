@@ -4399,7 +4399,12 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
     /// under the generation the transaction was admitted at. The engine refuses every request once that
     /// generation moves, so a chunk admitted by an incarnation this mount no longer holds makes nothing
     /// durable.
+    bool write_attempt_started = false;
     CasOperation op = mount_requests.resume(admitted_fence_generation, runtime_live);
+    op.observeRequests(RequestObserver{
+        .on_write_attempt = [&write_attempt_started](uint32_t) noexcept { write_attempt_started = true; },
+        .on_failure = {},
+    });
 
     /// Install the exact attempt before the first possible send. This is NOT preparation -- it mutates
     /// `RefTableRuntime` and takes `state_mutex` -- so it stays here, between preparation and the first
@@ -4505,10 +4510,22 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
     }
     catch (...)
     {
-        /// Every classified outcome comes back as a value, so an exception here is a deterministic
-        /// local failure raised at a point where an attempt may already have been sent. That is
-        /// ambiguous, and it therefore transfers ownership from `Writing` to `Wedged`; the exact
-        /// attempt remains installed.
+        /// Before the first attempt there is nothing to resolve. Keeping the bytes in `Wedged`
+        /// would let the next writer publish the rejected transaction.
+        if (!write_attempt_started)
+        {
+            {
+                std::lock_guard lock(rt->state_mutex);
+                if (rt->lane_state == RefLaneState::Writing && rt->append_attempt && rt->append_attempt->txn_id == id)
+                {
+                    rt->append_attempt.reset();
+                    rt->lane_state = RefLaneState::Ready;
+                }
+            }
+            complete_error(chunk_survivors, std::current_exception());
+            return false;
+        }
+
         if (wedge_lane())
             logLaneStopped(rt->life, RefLaneState::Wedged, id.writer_epoch, active_attempt.key,
                 "the create threw: " + getCurrentExceptionMessage(false, false, false, false));
