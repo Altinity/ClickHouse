@@ -201,7 +201,7 @@ public:
         bool use_composite_estimate_,
         const DataTypes & argument_types_,
         const Array & params_)
-        : Base(argument_types_, params_, std::make_shared<DataTypeUInt64>())
+        : Base(argument_types_, params_, make_intrusive<DataTypeUInt64>())
         , lg_config_k(lg_config_k_)
         , target_type(target_type_)
         , use_composite_estimate(use_composite_estimate_)
@@ -290,7 +290,7 @@ public:
 
         AggregateFunctionProperties properties;
         auto function = AggregateFunctionFactory::instance().get("uniqApacheHLL", NullsAction::EMPTY, normalized_argument_types, normalized_params, properties);
-        return std::make_shared<DataTypeAggregateFunction>(function, normalized_argument_types, normalized_params);
+        return make_intrusive<DataTypeAggregateFunction>(function, normalized_argument_types, normalized_params);
     }
 
     void mergeImpl(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs, Arena *) const override

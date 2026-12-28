@@ -51,7 +51,7 @@ public:
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
     {
         checkIsStringOrFixedString(getName(), arguments[0]);
-        return std::make_shared<DataTypeString>();
+        return make_intrusive<DataTypeString>();
     }
 
     ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr &, size_t input_rows_count) const override
@@ -103,11 +103,11 @@ public:
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
     {
         if (arguments[0]->onlyNull())
-            return makeNullable(std::make_shared<DataTypeNothing>());
+            return makeNullable(make_intrusive<DataTypeNothing>());
 
         checkIsStringOrFixedString(getName(), removeNullable(arguments[0]));
 
-        DataTypePtr result_type = std::make_shared<DataTypeString>();
+        DataTypePtr result_type = make_intrusive<DataTypeString>();
         if (arguments[0]->isNullable())
             return makeNullable(result_type);
         return result_type;
@@ -120,15 +120,14 @@ public:
 
         const auto * nullable_column = checkAndGetColumn<ColumnNullable>(arguments[0].column.get());
         const IColumn & column = nullable_column ? nullable_column->getNestedColumn() : *arguments[0].column;
-        const NullMap * null_map = nullable_column ? &nullable_column->getNullMapData() : nullptr;
+        const auto null_map = nullable_column ? nullable_column->tryGetNullMapData() : std::nullopt;
 
         auto result = ColumnString::create();
         result->reserve(input_rows_count);
 
         for (size_t row = 0; row < input_rows_count; ++row)
         {
-            if (null_map && (*null_map)[row])
-            {
+            if (null_map && (*null_map)[row])            {
                 result->insertDefault();
                 continue;
             }
@@ -172,7 +171,7 @@ public:
         }
 
         if (nullable_column)
-            return ColumnNullable::create(std::move(result), nullable_column->getNullMapColumnPtr());
+            return ColumnNullable::create(std::move(result), nullable_column->tryGetNullMapColumnPtr());
         return result;
     }
 };
@@ -196,7 +195,7 @@ public:
                 "Illegal type {} of argument of function {}, expected UInt8, UInt16, UInt32 or UInt64",
                 arguments[0]->getName(),
                 getName());
-        return std::make_shared<DataTypeString>();
+        return make_intrusive<DataTypeString>();
     }
 
     ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr &, size_t input_rows_count) const override
