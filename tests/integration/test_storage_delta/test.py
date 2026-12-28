@@ -6445,16 +6445,19 @@ def test_liquid_clustering_predicate_fallback(started_cluster):
         USING DELTA CLUSTER BY (a, b)
     """)
 
+    # Every `INSERT` has one partition (the last argument of `range`), so it writes exactly one
+    # file: file `i` always holds `a` from `i * 1000` to `i * 1000 + 999`. There is no `OPTIMIZE`
+    # here on purpose: it adds random noise when it repartitions rows and splits files by their
+    # size, while the checks below need to know exactly which rows are in which file. The
+    # clustering columns come from the table metadata, so the fallback doesn't need it either.
     for i in range(5):
         spark.sql(f"""
             INSERT INTO delta.`{delta_path}`
             SELECT id + {i * 1000} as a,
                    CAST(id + {i * 1000} AS STRING) as b,
                    CAST(id + {i * 1000} + 1 AS STRING) as c
-            FROM range(1000)
+            FROM range(0, 1000, 1, 1)
         """)
-    # Several files are needed so that the fallback predicate has files to skip.
-    optimize_into_small_files(spark, delta_path)
 
     files = default_upload_directory(started_cluster, "s3", delta_path, "")
     assert len(files) > 0
@@ -6486,8 +6489,7 @@ def test_liquid_clustering_predicate_fallback(started_cluster):
     # The fallback predicate must never be stricter than the full filter. The clustering
     # conjuncts `a >= 42` and `a <= 1043` are top-level `AND` atoms next to the non-clustering
     # `NOT startsWith(c, '43')`; only the clustering conjuncts may be pushed.
-    # The range spans two of the five inserted batches: most of the table is outside of it,
-    # so there are files to skip, and more than one file has matching rows.
+    # The range overlaps the first two of the five files, so three files must be skipped.
     range_query = (
         f"SELECT count(), sum(a) FROM {TABLE_NAME} "
         f"WHERE a >= 42 AND a <= 1043 AND NOT startsWith(c, '43')"
@@ -6526,29 +6528,19 @@ def test_liquid_clustering_predicate_fallback(started_cluster):
         "Expected the clustering predicate fallback to fire for the range query"
     )
 
-    # The fallback scan must actually prune files, not just be counted.
+    # The fallback scan must actually prune files, not just be counted. The layout is fixed,
+    # so the number of files left for each query is known exactly.
     full_scan_files = profile_event(full_scan_id, "DeltaLakeScannedFiles")
+    assert full_scan_files == 5, f"Expected one file per INSERT, got {full_scan_files} files"
     fallback_scan_files = profile_event(fallback_query_id, "DeltaLakeScannedFiles")
-    assert fallback_scan_files < full_scan_files, (
-        f"Expected the fallback predicate to enable file skipping: fallback query scanned "
-        f"{fallback_scan_files} files but full scan scanned {full_scan_files} files"
+    assert fallback_scan_files == 1, (
+        f"Expected the fallback predicate to leave only the file with `a = 42`, "
+        f"but {fallback_scan_files} of {full_scan_files} files were scanned"
     )
     range_scan_files = profile_event(range_query_id, "DeltaLakeScannedFiles")
-    assert range_scan_files < full_scan_files, (
-        f"Expected the range fallback predicate to enable file skipping: range query scanned "
-        f"{range_scan_files} files but full scan scanned {full_scan_files} files"
-    )
-    # Exactly the files whose [min(a), max(a)] overlaps the range must be left.
-    file_ranges = instance.query(
-        f"SELECT _path, min(a), max(a) FROM {TABLE_NAME} GROUP BY _path ORDER BY min(a)"
-    )
-    overlapping_files = sum(
-        int(min_a) <= 1043 and int(max_a) >= 42
-        for _, min_a, max_a in (line.split("\t") for line in file_ranges.splitlines())
-    )
-    assert range_scan_files == overlapping_files, (
-        f"Expected the range query to scan {overlapping_files} files, "
-        f"but it scanned {range_scan_files}. Files:\n{file_ranges}"
+    assert range_scan_files == 2, (
+        f"Expected the range fallback predicate to leave only the two files that overlap "
+        f"the range, but {range_scan_files} of {full_scan_files} files were scanned"
     )
 
 
