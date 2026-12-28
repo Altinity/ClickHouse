@@ -3,6 +3,7 @@ import time
 from helpers.export_partition_helpers import (
     make_iceberg_s3,
     make_source,
+    setup_source_tables,
     unique_suffix,
     wait_for_exception_count,
     wait_for_export_status,
@@ -199,6 +200,35 @@ def test_export_partition_retryable_error_killed_on_timeout(cluster, source_engi
     assert count == 0, f"Expected 0 rows in Iceberg table after a killed export, got {count}"
 
 
+def test_export_partition_null_into_required_column_fails_without_retry(cluster, source_engine):
+    """
+    A NULL exported into a required Iceberg field is a deterministic data error: the cast to the non-nullable
+    destination type throws CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN on every attempt. It must be classified as
+    non-retryable, so the task goes to FAILED right away instead of being retried until the task timeout, which
+    is left at its large default.
+    """
+    node = cluster.instances["replica1"]
+
+    uid = unique_suffix()
+    mt_table = f"mt_null_required_{uid}"
+    iceberg_table = f"iceberg_null_required_{uid}"
+
+    make_source(node, mt_table, "id Nullable(Int32), year Int32", "year", replica_name="replica1", engine=source_engine)
+    node.query(f"INSERT INTO {mt_table} VALUES (1, 2020), (NULL, 2020)")
+
+    # `id Int32` is created as a required Iceberg field.
+    make_iceberg_s3(node, iceberg_table, "id Int32, year Int32", partition_by="year")
+
+    node.query(
+        f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {iceberg_table}",
+        settings={"allow_insert_into_iceberg": 1},
+    )
+
+    wait_for_export_status(node, mt_table, iceberg_table, "2020", "FAILED", timeout=60)
+
+    assert int(node.query(f"SELECT count() FROM {iceberg_table}").strip()) == 0
+
+
 def test_export_partition_retryable_error_recovers_after_failpoint_cleared(cluster, source_engine):
     """
     A retryable part-export error must keep the task PENDING (not FAILED) while the
@@ -331,6 +361,49 @@ def test_export_partition_local_backoff_does_not_block_other_replica(cluster):
 
     count = int(replica2.query(f"SELECT count() FROM {iceberg_table} WHERE year = 2020").strip())
     assert count == 3, f"Expected 3 rows after replica2 completed the export, got {count}"
+
+
+def test_export_partition_replica_with_uint32_declared_over_iceberg_int(cluster):
+    """
+    A replica whose destination table is declared `UInt32` over an Iceberg `int` field (as left by a release that
+    stored `UInt32` as `int`, on a node that has not reloaded the columns yet) exports it as the `Int32` the
+    field is, like the scheduling node. replica2 attaches to the Iceberg table with `id UInt32` and never queries
+    it, so its declared column still differs from the Iceberg `int` (`Int32`). The export is scheduled on replica1 (declared `Int32`) and
+    replica2 is the only replica that runs it. A negative `Int32` source value could not be cast to the declared
+    `UInt32` without the lossy-cast opt-in, so the export only completes if replica2 corrects the declared type to the Iceberg one.
+    """
+    replica1 = cluster.instances["replica1"]
+    replica2 = cluster.instances["replica2"]
+
+    uid = unique_suffix()
+    mt_table = f"mt_replica_schema_{uid}"
+    iceberg_table = f"iceberg_replica_schema_{uid}"
+
+    setup_source_tables(
+        [replica1, replica2],
+        mt_table,
+        "id Int32, year Int32",
+        "year",
+        "ReplicatedMergeTree",
+        insert_values="(-5, 2020), (7, 2020)",
+        replica_names=["replica1", "replica2"],
+    )
+
+    make_iceberg_s3(replica1, iceberg_table, "id Int32, year Int32", partition_by="year")
+    make_iceberg_s3(replica2, iceberg_table, "id UInt32, year Int32", partition_by="year", if_not_exists=True)
+
+    # Only replica2 runs the export.
+    replica1.query(f"SYSTEM STOP MOVES {mt_table}")
+
+    replica1.query(
+        f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {iceberg_table}",
+        settings={"allow_insert_into_iceberg": 1},
+    )
+
+    wait_for_export_status(replica1, mt_table, iceberg_table, "2020", "COMPLETED", timeout=60)
+
+    result = replica1.query(f"SELECT id, toTypeName(id), year FROM {iceberg_table} ORDER BY id").strip()
+    assert result == "-5\tInt32\t2020\n7\tInt32\t2020", f"Unexpected exported data:\n{result}"
 
 
 def test_export_partition_scheduler_skipped_when_moves_stopped(cluster, source_engine):
@@ -736,6 +809,88 @@ def test_export_partition_commit_uses_exported_parts_not_new_inserts(cluster):
     assert meta_days == {exported_day}, (
         f"Metadata day {meta_days} must equal the exported day {exported_day} (2024-03-20), "
         f"not the injected day {injected_day} (2024-03-05)."
+    )
+
+    assert int(node.query(f"SELECT count() FROM {iceberg_table}").strip()) == 2, (
+        "Only the two exported rows must be present in the destination."
+    )
+
+
+def test_export_partition_commit_survives_restart_after_exported_parts_merged(cluster):
+    """The Iceberg partition values are stored with the task when the export is scheduled, so a commit that
+    is still pending across a restart does not need the exported parts any more. Without that, the parts,
+    merged away while the commit was wedged, are removed by the cleanup right after the restart (the only
+    thing holding them, a reference in memory, is gone) and every commit attempt fails with
+    NO_SUCH_DATA_PART until the task times out.
+
+    The commit is kept pending across the restart by detaching the destination table and attaching it
+    again afterwards. The object storage cannot be cut off instead: with a database on an object storage
+    disk the server would not start without it.
+
+    Replicated-only, like test_export_task_timeout_kills_stuck_pending_task: the commit failpoint only
+    exists on the ZooKeeper-coordinated commit path."""
+    node = cluster.instances["replica1"]
+    uid = unique_suffix()
+    mt_table = f"mt_restart_{uid}"
+    iceberg_table = f"iceberg_restart_{uid}"
+
+    make_source(
+        node, mt_table, "id Int64, event_date Date", "toYYYYMM(event_date)", replica_name="replica1",
+        extra_settings="old_parts_lifetime = 1, cleanup_delay_period = 1, max_cleanup_delay_period = 1",
+    )
+    node.query(f"INSERT INTO {mt_table} VALUES (1, '2024-03-20'), (2, '2024-03-20')")
+    make_iceberg_s3(node, iceberg_table, "id Int64, event_date Date",
+                    partition_by="toRelativeDayNum(event_date)")
+
+    exported_day = int(node.query("SELECT toRelativeDayNum(toDate('2024-03-20'))").strip())
+
+    node.query("SYSTEM ENABLE FAILPOINT export_partition_commit_always_throw")
+    try:
+        node.query(
+            f"ALTER TABLE {mt_table} EXPORT PARTITION ID '202403' TO TABLE {iceberg_table}"
+            f" SETTINGS allow_insert_into_iceberg = 1"
+        )
+        # A non-zero exception count means the data files are written and the commit is wedged by the failpoint.
+        wait_for_exception_count(node, mt_table, iceberg_table, "202403", min_exception_count=1, timeout=90)
+
+        # The exported part becomes Outdated, held only by the export task.
+        node.query(f"INSERT INTO {mt_table} VALUES (3, '2024-03-05')")
+        node.query(f"OPTIMIZE TABLE {mt_table} PARTITION ID '202403' FINAL")
+
+        # The failpoint does not survive the restart. Without the destination the commit keeps being skipped.
+        node.query(f"DETACH TABLE {iceberg_table} PERMANENTLY")
+        node.restart_clickhouse()
+    finally:
+        node.query("SYSTEM DISABLE FAILPOINT export_partition_commit_always_throw")
+
+    # Give the cleanup the chance to remove the merged-away part. Without the stored partition values
+    # that makes the commit fail for good. With them it does not matter whether the part is removed.
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        parts_count = int(node.query(
+            f"SELECT count() FROM system.parts"
+            f" WHERE database = currentDatabase() AND table = '{mt_table}' AND partition_id = '202403'"
+        ).strip())
+        if parts_count == 1:
+            break
+        time.sleep(0.5)
+
+    node.query(f"ATTACH TABLE {iceberg_table}")
+
+    wait_for_export_status(node, mt_table, iceberg_table, "202403", "COMPLETED", timeout=120)
+
+    query_id = f"restart_commit_{uid}"
+    node.query(
+        f"SELECT * FROM {iceberg_table}",
+        query_id=query_id,
+        settings={"iceberg_metadata_log_level": "manifest_file_entry"},
+    )
+    entries = fetch_manifest_entries(node, query_id)
+    partitions = data_file_partition_records(entries)
+    assert partitions, "No data-file partition records found in manifest entries"
+    meta_days = {int(partition_scalar(p, "event_date")) for p in partitions}
+    assert meta_days == {exported_day}, (
+        f"Metadata day {meta_days} must equal the exported day {exported_day} (2024-03-20)."
     )
 
     assert int(node.query(f"SELECT count() FROM {iceberg_table}").strip()) == 2, (

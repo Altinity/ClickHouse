@@ -18,6 +18,7 @@
 #include <DataTypes/DataTypesDecimal.h>
 #include <Common/assert_cast.h>
 #include <DataTypes/DataTypeTuple.h>
+#include <Formats/ClickHouseTypeAnnotationUtils.h>
 #include <IO/CompressionMethod.h>
 #include <Interpreters/Context_fwd.h>
 #include <Parsers/ASTExpressionList.h>
@@ -45,6 +46,7 @@
 #include <Poco/UUIDGenerator.h>
 #include <Common/DateLUT.h>
 #include <Common/quoteString.h>
+#include <Common/StringUtils.h>
 #include <Core/ColumnWithTypeAndName.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Disks/IStoragePolicy.h>
@@ -54,10 +56,310 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #include <Poco/String.h>
 
+#include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
+
+namespace DB::ErrorCodes
+{
+extern const int BAD_ARGUMENTS;
+}
+
+namespace DB::Iceberg
+{
+
+/// Returns type and required
+std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version)
+{
+    switch (type->getTypeId())
+    {
+        case TypeIndex::UInt8:
+        {
+            if (isBool(type))
+                return {"boolean", true};
+            return {"int", true};
+        }
+        case TypeIndex::Int8:
+        case TypeIndex::UInt16:
+        case TypeIndex::Int16:
+        case TypeIndex::Int32:
+            return {"int", true};
+        case TypeIndex::UInt32:
+        case TypeIndex::Int64:
+            return {"long", true};
+        case TypeIndex::UInt64:
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Type {} cannot be stored in Iceberg: the widest Iceberg integer type is the signed 64-bit `long`, "
+                "which cannot represent every UInt64 value. Use Int64 or Decimal(20, 0) instead",
+                type->getName());
+        case TypeIndex::Float32:
+            return {"float", true};
+        case TypeIndex::Float64:
+            return {"double", true};
+        case TypeIndex::Date:
+        case TypeIndex::Date32:
+            return {"date", true};
+        case TypeIndex::DateTime:
+            return {"timestamp", true};
+        case TypeIndex::DateTime64:
+        {
+            /// Iceberg `timestamp` is microseconds; `timestamp_ns` is nanoseconds and is
+            /// allowed only in format version 3. Writing it into v1/v2 metadata is invalid.
+            const auto scale = getDecimalScale(*type);
+            if (scale == 9)
+            {
+                if (format_version < 3)
+                    throw Exception(
+                        ErrorCodes::BAD_ARGUMENTS,
+                        "Iceberg type {} requires format version 3 or higher, got version {}",
+                        type->getName(),
+                        format_version);
+
+                auto date_time64 = std::static_pointer_cast<const DataTypeDateTime64>(type);
+                if (date_time64->hasExplicitTimeZone())
+                    return {Iceberg::f_timestamptz_ns, true};
+                return {Iceberg::f_timestamp_ns, true};
+            }
+            if (scale <= 6)
+                return {Iceberg::f_timestamp, true};
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+        }
+        case TypeIndex::Time:
+            return {"time", true};
+        case TypeIndex::Time64:
+            if (getDecimalScale(*type) <= 6)
+                return {"time", true};
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+        case TypeIndex::String:
+            return {"string", true};
+        case TypeIndex::AggregateFunction:
+            return {Iceberg::f_binary, true};
+        case TypeIndex::UUID:
+            return {"uuid", true};
+        case TypeIndex::Nothing:
+            return {"unknown", false};
+        case TypeIndex::Decimal32:
+        case TypeIndex::Decimal64:
+        case TypeIndex::Decimal128:
+        case TypeIndex::Decimal256:
+        {
+            auto precision = getDecimalPrecision(*type);
+            if (precision > 38)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                    "Iceberg decimal type supports precision up to 38, got {}", precision);
+            return {"decimal(" + std::to_string(precision) + ", " + std::to_string(getDecimalScale(*type)) + ")", true};
+        }
+        case TypeIndex::Tuple:
+        {
+            auto type_tuple = std::static_pointer_cast<const DataTypeTuple>(type);
+            Poco::JSON::Object::Ptr result = new Poco::JSON::Object;
+            result->set(Iceberg::f_type, "struct");
+            Poco::JSON::Array::Ptr fields = new Poco::JSON::Array;
+            size_t iter_names = 1;
+            size_t iter_fields = iter;
+            iter += type_tuple->getElements().size();
+            for (const auto & element : type_tuple->getElements())
+            {
+                Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
+                field->set(Iceberg::f_id, ++iter_fields);
+                field->set(Iceberg::f_name, type_tuple->getNameByPosition(iter_names));
+                /// Recurse on the element itself: `getNormalizedType` would rename a nested
+                /// tuple's elements to "1", "2", ... (`DataTypeTuple::getNormalizedType`).
+                auto child_type = getIcebergType(element, iter, format_version);
+                field->set(Iceberg::f_required, child_type.second);
+                field->set(Iceberg::f_type, child_type.first);
+                fields->add(field);
+                ++iter_names;
+            }
+            result->set(Iceberg::f_fields, fields);
+            return {result, true};
+        }
+        case TypeIndex::Array:
+        {
+            auto type_array = std::static_pointer_cast<const DataTypeArray>(type);
+            Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
+
+            field->set(Iceberg::f_type, "list");
+            field->set(Iceberg::f_element_id, ++iter);
+            auto child_type = getIcebergType(type_array->getNestedType(), iter, format_version);
+            field->set(Iceberg::f_required, false);
+            field->set(Iceberg::f_element, child_type.first);
+            field->set(Iceberg::f_element_required, child_type.second);
+            return {field, true};
+        }
+        case TypeIndex::Map:
+        {
+            auto type_map = std::static_pointer_cast<const DataTypeMap>(type);
+            Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
+
+            field->set(Iceberg::f_type, "map");
+            field->set(Iceberg::f_key_id, ++iter);
+            field->set(Iceberg::f_value_id, ++iter);
+
+            field->set(Iceberg::f_key, getIcebergType(type_map->getKeyType(), iter, format_version).first);
+            auto value_type = getIcebergType(type_map->getValueType(), iter, format_version);
+            field->set(Iceberg::f_value, value_type.first);
+            field->set(Iceberg::f_value_required, value_type.second);
+            return {field, true};
+        }
+        case TypeIndex::Nullable:
+        {
+            auto type_nullable = std::static_pointer_cast<const DataTypeNullable>(type);
+            return {getIcebergType(type_nullable->getNestedType(), iter, format_version).first, false};
+        }
+        case TypeIndex::Variant:
+        {
+            if (type->getCustomName() && type->getCustomName()->getName() == "Geometry")
+                return {Iceberg::f_geometry, false};
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+        }
+        default:
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+    }
+}
+
+namespace
+{
+
+String removeASCIIWhitespace(const String & s)
+{
+    String result;
+    result.reserve(s.size());
+    for (char c : s)
+    {
+        if (!isWhitespaceASCII(c))
+            result.push_back(c);
+    }
+    return result;
+}
+
+/// A missing key matches only a missing key.
+bool optionalBoolsEqual(const Poco::JSON::Object::Ptr & first, const Poco::JSON::Object::Ptr & second, const char * key)
+{
+    const bool first_has = first->has(key);
+    if (first_has != second->has(key))
+        return false;
+    return !first_has || first->getValue<bool>(key) == second->getValue<bool>(key);
+}
+
+/// Whether an optional field of Iceberg type `iceberg_type` still reads as the non-`Nullable` `type`, as
+/// `IcebergSchemaProcessor::getFieldType` reads it: a struct, list or map, or a type that can't be inside `Nullable`.
+bool readsAsRequiredWhenOptional(const Poco::Dynamic::Var & iceberg_type, const DataTypePtr & type)
+{
+    return !iceberg_type.isString() || !type->canBeInsideNullable();
+}
+
+/// With `annotated_type`, the ClickHouse type of the field the flag `key` applies to, a flag that is false in `old_object`
+/// and true in `new_object` also matches when that field of Iceberg type `old_field_type` reads as `annotated_type` anyway.
+bool requiredFlagsMatch(
+    const Poco::JSON::Object::Ptr & old_object,
+    const Poco::JSON::Object::Ptr & new_object,
+    const char * key,
+    const Poco::Dynamic::Var & old_field_type,
+    const DataTypePtr & annotated_type)
+{
+    if (optionalBoolsEqual(old_object, new_object, key))
+        return true;
+    return annotated_type && old_object->has(key) && new_object->has(key) && !old_object->getValue<bool>(key)
+        && new_object->getValue<bool>(key) && readsAsRequiredWhenOptional(old_field_type, annotated_type);
+}
+
+}
+
+/// Only the properties that define the type are compared. Field ids are ignored because
+/// `getIcebergType` allocates them from a running counter, so a previous attempt may have written
+/// the very same type with lower ids. Other keys (`doc`, defaults, the `required` that
+/// `getIcebergType` puts on a list) are ignored because other writers emit or omit them freely.
+bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type, const DataTypePtr & annotated_type)
+{
+    if (old_type.isString() || new_type.isString())
+    {
+        if (!old_type.isString() || !new_type.isString())
+            return false;
+        /// Writers differ in spacing, e.g. `decimal(10,2)` and `decimal(10, 2)`.
+        return removeASCIIWhitespace(old_type.extract<String>()) == removeASCIIWhitespace(new_type.extract<String>());
+    }
+
+    if (old_type.type() != typeid(Poco::JSON::Object::Ptr) || new_type.type() != typeid(Poco::JSON::Object::Ptr))
+        return false;
+
+    auto old_object = old_type.extract<Poco::JSON::Object::Ptr>();
+    auto new_object = new_type.extract<Poco::JSON::Object::Ptr>();
+    if (!old_object || !new_object)
+        return false;
+
+    if (old_object->has("precision") || new_object->has("precision"))
+    {
+        return old_object->has("precision") && new_object->has("precision")
+            && old_object->getValue<Int32>("precision") == new_object->getValue<Int32>("precision")
+            && old_object->getValue<Int32>("scale") == new_object->getValue<Int32>("scale");
+    }
+
+    if (!old_object->has(Iceberg::f_type) || !new_object->has(Iceberg::f_type))
+        return false;
+    const auto kind = old_object->getValue<String>(Iceberg::f_type);
+    if (kind != new_object->getValue<String>(Iceberg::f_type))
+        return false;
+
+    /// `new_type` is the Iceberg type of `annotated_type`, so the kinds of both match.
+    const DataTypePtr annotated_nested_type = annotated_type ? removeNullable(annotated_type) : nullptr;
+
+    if (kind == Iceberg::f_list)
+    {
+        const DataTypePtr element_type
+            = annotated_nested_type ? assert_cast<const DataTypeArray &>(*annotated_nested_type).getNestedType() : nullptr;
+        return requiredFlagsMatch(old_object, new_object, Iceberg::f_element_required, old_object->get(Iceberg::f_element), element_type)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_element), new_object->get(Iceberg::f_element), element_type);
+    }
+
+    if (kind == Iceberg::f_map)
+    {
+        const auto * map_type = annotated_nested_type ? &assert_cast<const DataTypeMap &>(*annotated_nested_type) : nullptr;
+        const DataTypePtr key_type = map_type ? map_type->getKeyType() : nullptr;
+        const DataTypePtr value_type = map_type ? map_type->getValueType() : nullptr;
+        return requiredFlagsMatch(old_object, new_object, Iceberg::f_value_required, old_object->get(Iceberg::f_value), value_type)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_key), new_object->get(Iceberg::f_key), key_type)
+            && icebergTypesEqualIgnoringIds(old_object->get(Iceberg::f_value), new_object->get(Iceberg::f_value), value_type);
+    }
+
+    if (kind == Iceberg::f_struct)
+    {
+        auto old_fields = old_object->getArray(Iceberg::f_fields);
+        auto new_fields = new_object->getArray(Iceberg::f_fields);
+        if (!old_fields || !new_fields || old_fields->size() != new_fields->size())
+            return false;
+        const auto * tuple_type = annotated_nested_type ? &assert_cast<const DataTypeTuple &>(*annotated_nested_type) : nullptr;
+        for (UInt32 i = 0; i < old_fields->size(); ++i)
+        {
+            auto old_field = old_fields->getObject(i);
+            auto new_field = new_fields->getObject(i);
+            const DataTypePtr element_type = tuple_type ? tuple_type->getElement(i) : nullptr;
+            if (!old_field || !new_field
+                || old_field->getValue<String>(Iceberg::f_name) != new_field->getValue<String>(Iceberg::f_name)
+                || !requiredFlagsMatch(old_field, new_field, Iceberg::f_required, old_field->get(Iceberg::f_type), element_type)
+                || !icebergTypesEqualIgnoringIds(old_field->get(Iceberg::f_type), new_field->get(Iceberg::f_type), element_type))
+                return false;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+/// The format version affects only whether `timestamp_ns` may be written, so the latest one is used and the field's own type decides.
+bool clickHouseTypeAnnotationFitsField(const DataTypePtr & annotated_type, const Poco::Dynamic::Var & iceberg_type, bool required)
+{
+    Int32 unused_field_id = 0;
+    const auto [annotated_iceberg_type, annotated_required] = getIcebergType(annotated_type, unused_field_id, /*format_version=*/ 3);
+    /// Another engine may make a field optional, at any depth, that still reads as the annotated type.
+    return (annotated_required == required || (annotated_required && !required && readsAsRequiredWhenOptional(iceberg_type, annotated_type)))
+        && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type, annotated_type);
+}
+
+}
+
 #if USE_AVRO
 
 #include <Processors/Formats/Impl/AvroRowInputFormat.h>
-#include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergDataObjectInfo.h>
 #include <IO/ReadHelpers.h>
 #include <filesystem>
@@ -84,7 +386,6 @@ using namespace DB;
 namespace DB::ErrorCodes
 {
 extern const int FILE_DOESNT_EXIST;
-extern const int BAD_ARGUMENTS;
 extern const int ICEBERG_SPECIFICATION_VIOLATION;
 extern const int LOGICAL_ERROR;
 extern const int UNSUPPORTED_METHOD;
@@ -97,11 +398,13 @@ namespace DB::DataLakeStorageSetting
     extern const DataLakeStorageSettingsBool iceberg_recent_metadata_file_by_last_updated_ms_field;
     extern const DataLakeStorageSettingsBool iceberg_use_version_hint;
     extern const DataLakeStorageSettingsNonZeroUInt64 iceberg_format_version;
+    extern const DataLakeStorageSettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
 namespace DB::Setting
 {
 extern const SettingsString iceberg_metadata_compression_method;
+extern const SettingsBool allow_aggregate_function_states_in_open_formats;
 extern const SettingsBool datalake_ignore_unsupported_table_properties;
 }
 
@@ -686,7 +989,7 @@ Poco::JSON::Object::Ptr getMetadataJSONObject(
         return parseMetadataJSONString(read_fn());
 
     return metadata_cache->getOrSetTableMetadata(
-        IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path),
+        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
         [&]()
         {
             auto metadata_json_str = read_fn();
@@ -721,148 +1024,80 @@ void checkUnknownTypeAllowed(const String & column_name, const DataTypePtr & typ
         column_name, type->getName(), format_version);
 }
 
-/// Returns type and required
-std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version)
+String getClickHouseTypePropertyKey(Int32 field_id, Int32 schema_id)
 {
-    switch (type->getTypeId())
+    return fmt::format("{}.{}.{}", Iceberg::f_clickhouse_type, field_id, schema_id);
+}
+
+ClickHouseTypeAnnotations getClickHouseTypeAnnotations(const Poco::JSON::Object::Ptr & metadata_object, Int32 schema_id)
+{
+    ClickHouseTypeAnnotations annotations;
+    if (!metadata_object->has(Iceberg::f_properties))
+        return annotations;
+    const auto properties = metadata_object->getObject(Iceberg::f_properties);
+    const String prefix = String(Iceberg::f_clickhouse_type) + ".";
+    /// For each field, the schema id of the entry in effect and its value.
+    std::map<Int32, std::pair<Int32, String>> entries;
+    for (const auto & [key, value] : *properties)
     {
-        case TypeIndex::UInt8:
-        {
-            if (isBool(type))
-                return {"boolean", true};
-            return {"int", true};
-        }
-        case TypeIndex::Int8:
-        case TypeIndex::UInt16:
-        case TypeIndex::Int16:
-        case TypeIndex::UInt32:
-        case TypeIndex::Int32:
-            return {"int", true};
-        case TypeIndex::UInt64:
-        case TypeIndex::Int64:
-            return {"long", true};
-        case TypeIndex::Float32:
-            return {"float", true};
-        case TypeIndex::Float64:
-            return {"double", true};
-        case TypeIndex::Date:
-        case TypeIndex::Date32:
-            return {"date", true};
-        case TypeIndex::DateTime:
-            return {"timestamp", true};
-        case TypeIndex::DateTime64:
-        {
-            /// Iceberg `timestamp` is microseconds; `timestamp_ns` is nanoseconds and is
-            /// allowed only in format version 3. Writing it into v1/v2 metadata is invalid.
-            const auto scale = getDecimalScale(*type);
-            if (scale == 9)
-            {
-                if (format_version < 3)
-                    throw Exception(
-                        ErrorCodes::BAD_ARGUMENTS,
-                        "Iceberg type {} requires format version 3 or higher, got version {}",
-                        type->getName(),
-                        format_version);
-
-                auto date_time64 = std::static_pointer_cast<const DataTypeDateTime64>(type);
-                if (date_time64->hasExplicitTimeZone())
-                    return {Iceberg::f_timestamptz_ns, true};
-                return {Iceberg::f_timestamp_ns, true};
-            }
-            if (scale <= 6)
-                return {Iceberg::f_timestamp, true};
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
-        }
-        case TypeIndex::Time:
-            return {"time", true};
-        case TypeIndex::Time64:
-            if (getDecimalScale(*type) <= 6)
-                return {"time", true};
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
-        case TypeIndex::String:
-            return {"string", true};
-        case TypeIndex::UUID:
-            return {"uuid", true};
-        case TypeIndex::Nothing:
-            return {"unknown", false};
-        case TypeIndex::Decimal32:
-        case TypeIndex::Decimal64:
-        case TypeIndex::Decimal128:
-        case TypeIndex::Decimal256:
-        {
-            auto precision = getDecimalPrecision(*type);
-            if (precision > 38)
-                throw Exception(ErrorCodes::BAD_ARGUMENTS,
-                    "Iceberg decimal type supports precision up to 38, got {}", precision);
-            return {"decimal(" + std::to_string(precision) + ", " + std::to_string(getDecimalScale(*type)) + ")", true};
-        }
-        case TypeIndex::Tuple:
-        {
-            auto type_tuple = std::static_pointer_cast<const DataTypeTuple>(type);
-            Poco::JSON::Object::Ptr result = new Poco::JSON::Object;
-            result->set(Iceberg::f_type, "struct");
-            Poco::JSON::Array::Ptr fields = new Poco::JSON::Array;
-            size_t iter_names = 1;
-            size_t iter_fields = iter;
-            iter += type_tuple->getElements().size();
-            for (const auto & element : type_tuple->getElements())
-            {
-                Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
-                field->set(Iceberg::f_id, ++iter_fields);
-                field->set(Iceberg::f_name, type_tuple->getNameByPosition(iter_names));
-                /// Recurse on the element itself: `getNormalizedType` would rename a nested
-                /// tuple's elements to "1", "2", ... (`DataTypeTuple::getNormalizedType`).
-                auto child_type = getIcebergType(element, iter, format_version);
-                field->set(Iceberg::f_required, child_type.second);
-                field->set(Iceberg::f_type, child_type.first);
-                fields->add(field);
-                ++iter_names;
-            }
-            result->set(Iceberg::f_fields, fields);
-            return {result, true};
-        }
-        case TypeIndex::Array:
-        {
-            auto type_array = std::static_pointer_cast<const DataTypeArray>(type);
-            Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
-
-            field->set(Iceberg::f_type, "list");
-            field->set(Iceberg::f_element_id, ++iter);
-            auto child_type = getIcebergType(type_array->getNestedType(), iter, format_version);
-            field->set(Iceberg::f_required, false);
-            field->set(Iceberg::f_element, child_type.first);
-            field->set(Iceberg::f_element_required, child_type.second);
-            return {field, true};
-        }
-        case TypeIndex::Map:
-        {
-            auto type_map = std::static_pointer_cast<const DataTypeMap>(type);
-            Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
-
-            field->set(Iceberg::f_type, "map");
-            field->set(Iceberg::f_key_id, ++iter);
-            field->set(Iceberg::f_value_id, ++iter);
-
-            field->set(Iceberg::f_key, getIcebergType(type_map->getKeyType(), iter, format_version).first);
-            auto value_type = getIcebergType(type_map->getValueType(), iter, format_version);
-            field->set(Iceberg::f_value, value_type.first);
-            field->set(Iceberg::f_value_required, value_type.second);
-            return {field, true};
-        }
-        case TypeIndex::Nullable:
-        {
-            auto type_nullable = std::static_pointer_cast<const DataTypeNullable>(type);
-            return {getIcebergType(type_nullable->getNestedType(), iter, format_version).first, false};
-        }
-        case TypeIndex::Variant:
-        {
-            if (type->getCustomName() && type->getCustomName()->getName() == "Geometry")
-                return {Iceberg::f_geometry, false};
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
-        }
-        default:
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+        if (!key.starts_with(prefix))
+            continue;
+        /// Only keys whose suffix is `<field-id>.<schema-id>` are annotations
+        const std::string_view suffix = std::string_view(key).substr(prefix.size());
+        const size_t dot = suffix.find('.');
+        Int32 field_id;
+        Int32 entry_schema_id;
+        if (dot == std::string_view::npos || !tryParse(field_id, suffix.substr(0, dot))
+            || !tryParse(entry_schema_id, suffix.substr(dot + 1)) || entry_schema_id > schema_id)
+            continue;
+        auto [it, inserted] = entries.try_emplace(field_id, entry_schema_id, value.toString());
+        if (!inserted && it->second.first < entry_schema_id)
+            it->second = {entry_schema_id, value.toString()};
     }
+    for (auto & [field_id, entry] : entries)
+    {
+        if (!entry.second.empty())
+            annotations.emplace(
+                field_id, ClickHouseTypeAnnotation{.type_name = std::move(entry.second), .inherited = entry.first < schema_id});
+    }
+    return annotations;
+}
+
+void setClickHouseTypeAnnotation(Poco::JSON::Object::Ptr metadata_object, Int32 field_id, Int32 schema_id, const String & annotation)
+{
+    const auto key = getClickHouseTypePropertyKey(field_id, schema_id);
+    const auto inherited_annotations = getClickHouseTypeAnnotations(metadata_object, schema_id - 1);
+    const auto inherited = inherited_annotations.find(field_id);
+    const String & inherited_annotation = inherited == inherited_annotations.end() ? String{} : inherited->second.type_name;
+    if (annotation == inherited_annotation)
+    {
+        if (metadata_object->has(Iceberg::f_properties))
+            metadata_object->getObject(Iceberg::f_properties)->remove(key);
+        return;
+    }
+
+    if (!metadata_object->has(Iceberg::f_properties))
+        metadata_object->set(Iceberg::f_properties, Poco::JSON::Object::Ptr(new Poco::JSON::Object));
+    metadata_object->getObject(Iceberg::f_properties)->set(key, annotation);
+}
+
+void addIcebergTableSchemasFromMetadata(
+    const Poco::JSON::Object::Ptr & metadata_object, IcebergSchemaProcessor & schema_processor, ContextPtr context)
+{
+    auto add_schema = [&](const Poco::JSON::Object::Ptr & schema)
+    {
+        schema_processor.addIcebergTableSchema(
+            schema, context, getClickHouseTypeAnnotations(metadata_object, schema->getValue<Int32>(f_schema_id)));
+    };
+    /// `schemas` is optional in format version 1, which keeps its only schema in the top-level `schema`.
+    if (!metadata_object->has(f_schemas))
+    {
+        add_schema(parseTableSchemaV1Method(metadata_object).first);
+        return;
+    }
+    auto schemas = metadata_object->getArray(f_schemas);
+    for (UInt32 i = 0; i < schemas->size(); ++i)
+        add_schema(schemas->getObject(i));
 }
 
 Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id)
@@ -873,11 +1108,11 @@ Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id)
         case TypeIndex::Int8:
         case TypeIndex::UInt16:
         case TypeIndex::Int16:
-        case TypeIndex::UInt32:
         case TypeIndex::Int32:
         case TypeIndex::Date:
         case TypeIndex::Date32:
             return "int";
+        case TypeIndex::UInt32:
         case TypeIndex::UInt64:
         case TypeIndex::Int64:
         case TypeIndex::DateTime:
@@ -1353,6 +1588,8 @@ std::pair<Poco::JSON::Object::Ptr, String> createEmptyMetadataFile(
         auto type = getIcebergType(column.type, iter, format_version);
         field->set(Iceberg::f_required, type.second);
         field->set(Iceberg::f_type, type.first);
+        if (auto annotation = getAggregateFunctionTypeAnnotation(column.type); !annotation.empty())
+            setClickHouseTypeAnnotation(new_metadata_file_content, iter_for_initial_columns, /*schema_id=*/ 0, annotation);
         column_name_to_source_id[column.name] = iter_for_initial_columns;
         schema_fields->add(field);
     }
@@ -1615,6 +1852,14 @@ std::optional<Int32> getMaxMetadataFileVersionInDirectory(const ObjectStoragePtr
     return max_version;
 }
 
+bool getTableAllowAggregateFunctionStates(const DataLakeStorageSettings & data_lake_settings, const ContextPtr & context)
+{
+    const auto & setting = data_lake_settings[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats];
+    if (setting.changed)
+        return setting.value;
+    return context->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats].value;
+}
+
 MetadataFileWithInfo getLatestOrExplicitMetadataFileAndVersion(
     const ObjectStoragePtr & object_storage,
     const String & table_path,
@@ -1742,6 +1987,103 @@ MetadataFileWithInfo getLatestMetadataFileAndVersionWithCatalog(
         known_compression_method,
         /* force_fetch_latest_metadata */ true,
         /* ignore_explicit_metadata_file_path */ false);
+}
+
+/// The metadata location exactly as the catalog reports it. `table_metadata` receives the table metadata, which
+/// `getMetadataLocation` needs to turn the raw value into a storage-relative one.
+static String getRawCatalogMetadataLocation(
+    const DataLake::ICatalog & catalog, const StorageID & storage_id, ContextPtr context, DataLake::TableMetadata & table_metadata)
+{
+    table_metadata = DataLake::TableMetadata().withDataLakeSpecificProperties().withLocation();
+    const auto & [namespace_name, table_name] = DataLake::parseTableName(storage_id.getTableName());
+    catalog.getTableMetadata(namespace_name, table_name, context, table_metadata);
+
+    auto specific_properties = table_metadata.getDataLakeSpecificProperties();
+    if (!specific_properties.has_value() || specific_properties->iceberg_metadata_file_location.empty())
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Catalog did not return a metadata file location for table '{}.{}'",
+            namespace_name, table_name);
+
+    return specific_properties->iceberg_metadata_file_location;
+}
+
+String getCatalogMetadataLocation(const DataLake::ICatalog & catalog, const StorageID & storage_id, ContextPtr context)
+{
+    DataLake::TableMetadata table_metadata;
+    const auto raw_location = getRawCatalogMetadataLocation(catalog, storage_id, context, table_metadata);
+    return table_metadata.getMetadataLocation(raw_location);
+}
+
+LatestMetadata readLatestMetadata(
+    const PersistentTableComponents & persistent_table_components,
+    ObjectStoragePtr object_storage,
+    const DataLakeStorageSettings & data_lake_settings,
+    ContextPtr context,
+    const std::shared_ptr<DataLake::ICatalog> & catalog,
+    const StorageID & storage_id,
+    LoggerPtr log)
+{
+    if (catalog)
+    {
+        /// The catalog, not the newest file in the `metadata` directory, holds the current
+        /// snapshot: a newer file may be left by a commit that failed before updating the catalog.
+        DataLake::TableMetadata table_metadata;
+        String raw_catalog_metadata_location = getRawCatalogMetadataLocation(*catalog, storage_id, context, table_metadata);
+        String catalog_metadata_location = table_metadata.getMetadataLocation(raw_catalog_metadata_location);
+
+        DataLakeStorageSettings effective_settings = data_lake_settings;
+        effective_settings[DataLakeStorageSetting::iceberg_metadata_file_path] = catalog_metadata_location;
+        const auto catalog_metadata = getLatestOrExplicitMetadataFileAndVersion(
+            object_storage,
+            persistent_table_components.table_path,
+            effective_settings,
+            persistent_table_components.metadata_cache,
+            context,
+            log.get(),
+            persistent_table_components.table_uuid,
+            persistent_table_components.metadata_compression_method,
+            /* force_fetch_latest_metadata */ true,
+            /* ignore_explicit_metadata_file_path */ false);
+
+        auto metadata_object = deepCopy(getMetadataJSONObject(
+            catalog_metadata.path,
+            object_storage,
+            persistent_table_components.metadata_cache,
+            context,
+            log,
+            catalog_metadata.compression_method,
+            persistent_table_components.table_uuid));
+
+        /// The new metadata file must not reuse the name of a newer file left in the directory.
+        const auto max_directory_version = getMaxMetadataFileVersionInDirectory(object_storage, persistent_table_components.table_path);
+        const Int32 version = std::max(catalog_metadata.version, max_directory_version.value_or(catalog_metadata.version));
+
+        return {version, metadata_object, std::move(catalog_metadata_location), std::move(raw_catalog_metadata_location), catalog_metadata.path};
+    }
+
+    const auto [metadata_version, metadata_file_path, _] = getLatestOrExplicitMetadataFileAndVersion(
+        object_storage,
+        persistent_table_components.table_path,
+        data_lake_settings,
+        persistent_table_components.metadata_cache,
+        context,
+        log.get(),
+        persistent_table_components.table_uuid,
+        persistent_table_components.metadata_compression_method,
+        /* force_fetch_latest_metadata */ true,
+        /* ignore_explicit_metadata_file_path */ true);
+
+    auto metadata_object = deepCopy(getMetadataJSONObject(
+        metadata_file_path,
+        object_storage,
+        persistent_table_components.metadata_cache,
+        context,
+        log,
+        persistent_table_components.metadata_compression_method,
+        persistent_table_components.table_uuid));
+
+    return {metadata_version, metadata_object, {}, {}, metadata_file_path};
 }
 
 
@@ -2288,7 +2630,9 @@ void forEachAvroEntry(
 }
 
 PartitionColumnValues getIdentityPartitionColumnValues(
-    const ProcessedManifestFileEntry & manifest_file_entry, const IcebergSchemaProcessor & schema_processor)
+    const ProcessedManifestFileEntry & manifest_file_entry,
+    const IcebergSchemaProcessor & schema_processor,
+    std::optional<Int32> target_schema_id)
 {
     const auto & partition_key_value = manifest_file_entry.parsed_entry->partition_key_value;
     if (partition_key_value.empty())
@@ -2300,19 +2644,47 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (Poco::toLower(partition_field.transform_name) != "identity")
             continue;
 
+        if (partition_field.source_ids.empty())
+            continue;
+
         if (partition_field.tuple_index < 0 || static_cast<size_t>(partition_field.tuple_index) >= partition_key_value.size())
             continue;
 
+        const Int32 source_id = partition_field.source_ids[0];
         const auto name_and_type
-            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, partition_field.source_ids[0]);
+            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, source_id);
         if (!name_and_type.has_value())
             continue;
+
+        std::optional<NameAndTypePair> target_name_and_type;
+        if (target_schema_id.has_value())
+        {
+            target_name_and_type = schema_processor.tryGetFieldCharacteristics(*target_schema_id, source_id);
+            if (!target_name_and_type.has_value())
+                continue;
+        }
 
         const Field & raw_value = partition_key_value[partition_field.tuple_index];
         /// Avro has no `timestamp-nanos` logical type, so `timestamp_ns` / `timestamptz_ns` (and
         /// similarly `Time64`) identity partition values arrive as a raw Int64 of ticks at the
         /// column's scale. `convertFieldToType` would treat that integer as whole seconds and
         /// overflow while rescaling, so wrap the ticks directly instead (mirrors the pruning path).
+        auto convert_or_skip = [&](const Field & src, const IDataType & dst_type, Field & out) -> bool
+        {
+            if (target_schema_id.has_value())
+            {
+                if (src.isNull())
+                {
+                    out = Field();
+                    return true;
+                }
+                out = convertFieldToType(src, dst_type);
+                return !out.isNull();
+            }
+            out = convertFieldToTypeOrThrow(src, dst_type);
+            return true;
+        };
+
         Field value;
         if (!raw_value.isNull() && raw_value.getType() == Field::Types::Int64)
         {
@@ -2322,17 +2694,28 @@ PartitionColumnValues getIdentityPartitionColumnValues(
                 value = DecimalField<DateTime64>(DateTime64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
             else if (which.isTime64())
                 value = DecimalField<Time64>(Time64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else
-                value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
+            else if (!convert_or_skip(raw_value, *name_and_type->type, value))
+                continue;
+        }
+        else if (!convert_or_skip(raw_value, *name_and_type->type, value))
+        {
+            continue;
+        }
+        if (target_name_and_type.has_value())
+        {
+            if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
+            {
+                Field target_value;
+                if (!convert_or_skip(value, *target_name_and_type->type, target_value))
+                    continue;
+                value = std::move(target_value);
+            }
+            result.emplace_back(target_name_and_type->name, std::move(value));
         }
         else
         {
-            value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
+            result.emplace_back(name_and_type->name, std::move(value));
         }
-        if (value.isNull())
-            continue;
-
-        result.emplace_back(name_and_type->name, std::move(value));
     }
 
     return result;

@@ -1,0 +1,23 @@
+antalya/cas/quick-start.md: failed 0
+antalya/cas/two-servers.md: failed 0
+antalya/cas/deployment.md: failed 0
+antalya/cas/configuration.md: failed 0
+antalya/cas/operations/backup.md: failed 0
+antalya/cas/operations/capacity.md: failed 0
+antalya/cas/operations/debugging.md: failed 0
+antalya/cas/operations/health.md: failed 0
+antalya/cas/operations/migration.md: failed 0
+antalya/cas/operations/monitoring.md: failed 0
+antalya/cas/operations/servers.md: failed 0
+antalya/cas/operations/troubleshooting.md: failed 0
+antalya/cas/operations/upgrade.md: failed 0
+antalya/cas/reference/statements.md: failed 0
+antalya/metrics_and_events.md: failed 0
+operations/system-tables/cas_disks.md: failed 0
+operations/system-tables/cas_gc.md: failed 0
+operations/system-tables/cas_gc_log.md: failed 0
+operations/system-tables/cas_log.md: failed 0
+operations/system-tables/cas_pool_members.md: failed 0
+analysed >= 30: 1
+not run >= 10: 1
+indented fence extracted: 1

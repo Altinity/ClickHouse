@@ -13,6 +13,7 @@
 #include <Storages/PartitionCommands.h>
 #include <Storages/IStorage.h>
 #include <Common/Exception.h>
+#include <Common/SettingsChanges.h>
 #include <Storages/StorageFactory.h>
 #include <Formats/FormatFilterInfo.h>
 #include <Storages/ObjectStorage/DataLakes/IDataLakeMetadata.h>
@@ -215,6 +216,15 @@ public:
 
     virtual void update(ObjectStoragePtr object_storage, ContextPtr local_context);
     virtual void lazyInitializeIfNeeded(ObjectStoragePtr object_storage, ContextPtr local_context);
+
+    /// Installs metadata built from the pinned `state` (replacing any metadata already
+    /// populated during table-function construction) when the format supports it, so that the
+    /// worker reads the exact files and partition values pinned on the initiator.
+    virtual void initializeFromTableState(
+        ObjectStoragePtr object_storage, ContextPtr local_context, const DataLakeTableStateSnapshot & /*state*/)
+    {
+        lazyInitializeIfNeeded(object_storage, local_context);
+    }
 
     virtual void create(
         ObjectStoragePtr object_storage,
@@ -423,6 +433,9 @@ public:
     /// startup (see `getClient` and the `s3_load_table_anonymously_if_credentials_restricted` server setting).
     bool is_loading_from_existing_metadata = false;
 
+    /// Set by `initialize` when the arguments come from a named collection.
+    bool initialized_from_named_collection = false;
+
     /// False when the storage is instantiated from anything other than a user-issued `CREATE`
     /// (ATTACH, server startup, RESTORE, replicated-DDL replay). `initPartitionStrategy` must not
     /// apply the `file_like_engine_default_partition_strategy` default to such tables: a pre-26.6
@@ -442,6 +455,19 @@ public:
     /// collection. `initialize` materializes it back into the engine args so that the persisted
     /// DDL does not depend on the setting at attach time.
     String url_overridden_by_base_setting;
+
+    /// Table-level SETTINGS from `CREATE TABLE ... ENGINE = S3/Azure/HDFS(...) [SETTINGS ...]`
+    /// so distributed query plan workers can reconstruct the same `FormatSettings` from global
+    /// context + table overrides (engaged even when no explicit `SETTINGS` clause was given;
+    /// disengaged for table functions that use query-context format settings).
+    std::optional<SettingsChanges> table_format_settings_changes;
+
+    /// The Iceberg `table-uuid` a catalog has already returned for this table together with its metadata
+    /// location, empty if unknown. It is set only by a `DataLakeCatalog` database. The Iceberg metadata
+    /// layer uses it to key the metadata files cache for the very first metadata read, whose uuid
+    /// otherwise could only be learned by reading that file. It does not take part in the resolution
+    /// of the metadata file, which is why it is not an `iceberg_metadata_table_uuid` setting.
+    String catalog_iceberg_table_uuid;
 
 protected:
     void checkFormat() const;

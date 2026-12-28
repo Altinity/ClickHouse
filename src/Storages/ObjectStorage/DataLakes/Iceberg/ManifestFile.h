@@ -31,6 +31,11 @@ struct ColumnInfo
 
 #include <boost/noncopyable.hpp>
 
+namespace DB
+{
+struct FormatSettings;
+}
+
 namespace DB::Iceberg
 {
 
@@ -83,10 +88,18 @@ struct PartitionFieldSummary
 
 using PartitionFieldSummaries = std::vector<PartitionFieldSummary>;
 
+/// The bytes of a manifest file, parsed by the first `getDeserializer` call.
 struct ManifestFileCacheableInfo
 {
-    std::shared_ptr<AvroForIcebergDeserializer> deserializer;
-    size_t file_bytes_size;
+    struct State;
+
+    static ManifestFileCacheableInfo fromBytes(String bytes, const IcebergPathFromMetadata & path, const FormatSettings & format_settings);
+
+    /// Thread-safe. Concurrent callers wait for one parse; if it throws, the next caller parses again.
+    std::shared_ptr<AvroForIcebergDeserializer> getDeserializer() const;
+
+    std::shared_ptr<State> state;
+    size_t file_bytes_size = 0;
 };
 
 /// Description of Data file in manifest file
@@ -215,6 +228,16 @@ bool operator<(const PartitionSpecification & lhs, const PartitionSpecification 
 bool operator<(const DB::Row & lhs, const DB::Row & rhs);
 
 std::weak_ordering operator<=>(const ProcessedManifestFileEntryPtr & lhs, const ProcessedManifestFileEntryPtr & rhs);
+
+/// Position delete files whose `file_path` lower and upper bounds are the same data file path, by that path, and the other ones,
+/// each in the order of the input.
+struct PositionDeletesByDataFile
+{
+    std::unordered_map<IcebergPathFromMetadata, std::vector<ProcessedManifestFileEntryPtr>> single_data_file;
+    std::vector<ProcessedManifestFileEntryPtr> other;
+};
+
+PositionDeletesByDataFile groupPositionDeletesByDataFile(const std::vector<ProcessedManifestFileEntryPtr> & position_deletes);
 
 }
 

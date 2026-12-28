@@ -2,6 +2,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBlobDigest.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Common/Exception.h>
+#include <base/hex.h>
+#include <algorithm>
 #include <charconv>
 
 namespace DB::ErrorCodes
@@ -53,14 +55,10 @@ std::optional<BlobRef> parseBlobSegments(std::string_view algo_name, std::string
     const std::optional<BlobHashAlgo> algo = algoFromPathSegment(algo_name);
     if (!algo || hex.size() != 2 * blobHashLenFor(*algo) || shard != hex.substr(0, 2))
         return std::nullopt;
-    try
-    {
-        return BlobRef{*algo, codecFor(*algo).fromHex(String(hex))};
-    }
-    catch (const Exception &)
-    {
-        return std::nullopt;   /// non-hex characters
-    }
+    /// Syntax is checked here so that no exception is read as "not a blob key": a memory limit must propagate.
+    if (std::any_of(hex.begin(), hex.end(), [](char c) { return unhex(c) == 0xff; }))
+        return std::nullopt;
+    return BlobRef{*algo, codecFor(*algo).fromHex(hex)};
 }
 
 }
@@ -319,6 +317,29 @@ std::optional<ManifestId> Layout::parseManifestKey(std::string_view key) const
     parsed.ref.build_sequence = build->ref_sequence;
     parsed.ref.manifest_ordinal = ordinal;
     return parsed;
+}
+
+std::optional<uint64_t> Layout::generationOfGcGenKey(std::string_view key) const
+{
+    const String base = prefix + "/gc/gen/";
+    if (!key.starts_with(base))
+        return std::nullopt;
+    key.remove_prefix(base.size());
+    const size_t sep = key.find('/');
+    if (sep == std::string_view::npos)
+        return std::nullopt;
+    return parseCanonicalU64(key.substr(0, sep));
+}
+
+std::optional<uint64_t> Layout::foldSealAttemptOf(std::string_view key, uint64_t generation) const
+{
+    const String base = gcGenPrefix(generation) + "attempt/";
+    static constexpr std::string_view seal_suffix = "/fold_seal";
+    if (!key.starts_with(base) || !key.ends_with(seal_suffix) || key.size() < base.size() + seal_suffix.size())
+        return std::nullopt;
+    key.remove_prefix(base.size());
+    key.remove_suffix(seal_suffix.size());
+    return parseCanonicalU64(key);
 }
 
 std::optional<ParsedBlobTargetRunKey> Layout::parseBlobTargetRunKey(std::string_view key) const

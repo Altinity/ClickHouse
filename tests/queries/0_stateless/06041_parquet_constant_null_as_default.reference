@@ -1,0 +1,24 @@
+-- constant-column optimization 0
+0	42	42	x
+1	42	1	x
+2	42	42	x
+3	42	3	x
+4	42	42	x
+5	42	5	x
+-- constant-column optimization 1
+0	42	42	x
+1	42	1	x
+2	42	42	x
+3	42	3	x
+4	42	42	x
+5	42	5	x
+-- checksums are verified (normal decode), for comparison
+0	42	42	x
+1	42	1	x
+2	42	42	x
+3	42	3	x
+4	42	42	x
+5	42	5	x
+-- the constant path is used only with the optimization
+0
+1

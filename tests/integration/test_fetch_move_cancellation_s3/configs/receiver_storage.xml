@@ -1,0 +1,20 @@
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <broken_s3>
+                <type>s3</type>
+                <endpoint>http://resolver:8083/root/data/fetch/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+                <skip_access_check>1</skip_access_check>
+                <!-- A budget the test could exhaust would make the deadline a race with the retries. -->
+                <s3_retry_attempts>1000000</s3_retry_attempts>
+            </broken_s3>
+        </disks>
+        <policies>
+            <fetch_target>
+                <volumes><main><disk>broken_s3</disk></main></volumes>
+            </fetch_target>
+        </policies>
+    </storage_configuration>
+</clickhouse>

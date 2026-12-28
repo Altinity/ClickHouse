@@ -1,23 +1,36 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefLogFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_test_helpers.h"
+#include <base/scope_guard.h>
+
+
+namespace DB::ErrorCodes
+{
+extern const int CORRUPTED_DATA;
+extern const int MEMORY_LIMIT_EXCEEDED;
+}
+
 
 /// THE BOUNDED FOLD WALK.
 ///
-/// Ref intake reads the chain by exact key in successor order and ends at the first key it reads absent,
+/// Ref intake reads the chain by exact key in successor order and ends at the stop planning read absent,
 /// or at a terminal record; nothing above that key is folded in this round, whatever lands meanwhile. A
-/// writer that keeps pace with the walker never lets that read happen, so a time slice bounds the walk:
-/// pass 1 gives every namespace its start and one read window and is never cut, pass 2 continues the
-/// rest from `round mod n`, and a namespace the slice cuts keeps its cursor and stays unproven.
+/// time slice bounds how long that takes: the slice never cuts pass 1, which gives every namespace its start and one
+/// read window, pass 2 continues the rest from `round mod n`, and a namespace the slice cuts keeps its cursor
+/// and stays unproven.
 ///
 /// So the properties these tests pin are:
 ///   * a round stops at its first absent key, and a quiet namespace costs its `_ckpt` and one probe;
@@ -70,12 +83,11 @@ RefTxnId cursorOf(Backend & backend, const Layout & layout, const RootNamespace 
     return cov ? cov->last_folded_ref_id : RefTxnId{};
 }
 
-/// A phase metric, or 0 when the row does not carry it. Reading it this way rather than through
-/// `std::map::at` is deliberate: against the unbounded walk these columns do not exist yet, and a
-/// missing column should fail the assertion that names it, not abort the test with an exception.
+/// A phase metric; a key the row does not carry fails the test.
 UInt64 metric(const std::map<String, UInt64> & row, const String & name)
 {
     const auto it = row.find(name);
+    EXPECT_NE(it, row.end()) << "missing phase metric " << name;
     return it == row.end() ? 0 : it->second;
 }
 
@@ -100,21 +112,35 @@ uint64_t refLogGetsFor(const CountingBackend & backend, const Layout & layout, c
     return total;
 }
 
-/// One round driven directly on `Gc`, capturing the `fold_ref_intake` phase row. Driving `Gc` rather
+/// The `ReadRefChanges` row of one round and the round's report.
+struct IntakeRound
+{
+    std::map<String, UInt64> metrics;
+    RoundReport report;
+
+    bool empty() const { return metrics.empty(); }
+};
+
+UInt64 metric(const IntakeRound & round, const String & name)
+{
+    return metric(round.metrics, name);
+}
+
+/// One round driven directly on `Gc`, capturing the `ReadRefChanges` phase row. Driving `Gc` rather
 /// than `CasGcScheduler` is what lets a caller choose the universe policy, which the suppression test
 /// needs. An EMPTY row means the round deferred and folded nothing at all.
-std::map<String, UInt64> runRoundCapturingIntake(Gc & gc, UniversePolicy policy = UniversePolicy::kDefault)
+IntakeRound runRoundCapturingIntake(Gc & gc, UniversePolicy policy = UniversePolicy::kDefault)
 {
-    std::map<String, UInt64> intake;
+    IntakeRound round;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
-            intake = rec.metrics;
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
+            round.metrics = rec.metrics;
     });
-    const RoundReport report = gc.runRegularRound({}, /*allow_steal*/true, policy);
+    round.report = gc.runRegularRound({}, /*allow_steal*/true, policy);
     gc.setPhaseSink({});
-    EXPECT_TRUE(report.acquired_lease) << "the round must have run at all";
-    return intake;
+    EXPECT_TRUE(round.report.acquired_lease) << "the round must have run at all";
+    return round;
 }
 
 /// Publish ids `first .. last` of `ns` in writer epoch 1, each pinning its own blob.
@@ -243,6 +269,9 @@ public:
         armed.insert(key);
     }
 
+    /// Jumps by one intake slice now.
+    void step() { now.fetch_add(Gc::kRefIntakeBudgetMs); }
+
     std::optional<Raw> read(const String & key, DB::Cas::TransportAccess & access) override
     {
         auto result = CountingBackend::read(key, access);
@@ -276,7 +305,7 @@ RoundReport runRoundCapturingIntakeAndReport(Gc & gc, std::map<String, UInt64> &
 {
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     RoundReport report = gc.runRegularRound({}, /*allow_steal*/true, UniversePolicy::kDefault);
@@ -348,10 +377,10 @@ TEST(CASGCBoundedWalk, ARoundWhereNoTailMovedIsDeferredAndAnAppendUnDefersIt)
     advanceRecoverableCkptForRawFixture(*backend, layout, a, RefTxnId{1, 3});
 
     backend->resetCounts();
-    const std::map<String, UInt64> woken = runRoundCapturingIntake(gc);
+    const IntakeRound woken = runRoundCapturingIntake(gc);
     ASSERT_FALSE(woken.empty()) << "an append must un-defer the round";
-    EXPECT_EQ(metric(woken, "tails_advanced"), 1u) << "the appended-to namespace is walked again";
-    EXPECT_EQ(metric(woken, "tails_unchanged"), 1u) << "and only that one";
+    EXPECT_EQ(metric(woken, GcKey::namespaces_tail_advanced), 1u) << "the appended-to namespace is walked again";
+    EXPECT_EQ(metric(woken, GcKey::namespaces_tail_unchanged), 1u) << "and only that one";
     EXPECT_EQ(cursorOf(*backend, layout, a), (RefTxnId{1, 3}));
     EXPECT_EQ(refLogGetsFor(*backend, layout, b, 1, 8), 1u)
         << "the still-quiet namespace costs one probe of its remembered successor";
@@ -386,10 +415,10 @@ TEST(CASGCBoundedWalk, HeaderThreeCkptUnderCeilingTwoHoldsTheNamespace)
     ScopedReadCeiling c(2);
     backend->resetCounts();
     Gc gc(store, kGc);
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(gc, UniversePolicy::Authoritative);
+    const IntakeRound intake = runRoundCapturingIntake(gc, UniversePolicy::Authoritative);
 
-    EXPECT_EQ(metric(intake, "frontier_proven"), 0u);
-    EXPECT_EQ(metric(intake, "frontier_namespaces"), 1u);
+    EXPECT_EQ(intake.report.namespaces_proven, 0u);
+    EXPECT_EQ(intake.report.namespaces_in_frontier, 1u);
     EXPECT_EQ(backend->deleteTotal(), 0u);
     OperationForTest head_op(*backend);
     EXPECT_TRUE((*head_op).head(layout.blobKey(legacyMetaTestRef(blob)), Retry::standard()).has_value());
@@ -423,10 +452,10 @@ TEST(CASGCBoundedWalk, AListHiddenTailIsCaughtAndFoldedByTheQuietProbePath)
     advanceRecoverableCkptForRawFixture(*backend, layout, ns, RefTxnId{1, 3});
     backend->hidePrefix(layout.namespaceStreamPrefix(fixture::fixtureLife(ns)));
 
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(gc);
+    const IntakeRound intake = runRoundCapturingIntake(gc);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 3}))
         << "the exact-key probe sees what LIST omits, so the hidden record is folded, not lost";
-    EXPECT_EQ(metric(intake, "unhinted_quiet_walked"), 1u) << "it is the quiet path that caught it";
+    EXPECT_EQ(metric(intake, GcKey::quiet_namespaces_probed), 1u) << "it is the quiet path that caught it";
     EXPECT_EQ(inDegreeOf(*backend, layout, DB::UInt128(0x1a3)), 1)
         << "the hidden record's owner edge must be folded, or its blob looks unreferenced";
 }
@@ -544,8 +573,8 @@ TEST(CASGCBoundedWalk, ANamespaceThatFoldedNothingKeepsItsSealedCursor)
     /// new seal that could have dropped the row.
     publishAt(*backend, layout, moved, RefTxnId{1, 2}, "ref_2", 2, DB::UInt128(0x22));
     advanceRecoverableCkptForRawFixture(*backend, layout, moved, RefTxnId{1, 2});
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(gc);
-    ASSERT_EQ(metric(intake, "tails_unchanged"), 1u) << "the fixture must actually exercise the quiet case";
+    const IntakeRound intake = runRoundCapturingIntake(gc);
+    ASSERT_EQ(metric(intake, GcKey::namespaces_tail_unchanged), 1u) << "the fixture must actually exercise the quiet case";
 
     const auto after = coverageOf(*backend, layout, quiet);
     ASSERT_TRUE(after.has_value())
@@ -558,7 +587,7 @@ TEST(CASGCBoundedWalk, ANamespaceThatFoldedNothingKeepsItsSealedCursor)
         << "a namespace that folded nothing must keep the cursor it had";
     EXPECT_EQ(after->hold, before->hold);
     EXPECT_NE(after->classification, CoverageClass::Clamped) << "folding nothing is not a clamp";
-    EXPECT_EQ(metric(intake, "frontier_namespaces"), 2u)
+    EXPECT_EQ(intake.report.namespaces_in_frontier, 2u)
         << "it stays in the round's universe, so its proof is still owed";
 }
 
@@ -580,11 +609,11 @@ TEST(CASGCBoundedWalk, QuietNamespaceCostsCkptAndOneProbeOnceTheSuccessorIsRemem
     ASSERT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 3}));
 
     backend->resetCounts();
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(gc);
+    const IntakeRound intake = runRoundCapturingIntake(gc);
     EXPECT_EQ(backend->getCount(layout.refCkptKey(fixture::fixtureLife(ns))), 1u);
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 4})), 1u) << "the remembered successor is probed";
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 3})), 0u) << "the cursor is not re-read";
-    EXPECT_EQ(metric(intake, "frontier_proven"), 1u);
+    EXPECT_EQ(intake.report.namespaces_proven, 1u);
 }
 
 /// A GC without the memo learns the cursor's kind by reading it: one more GET than the warm path.
@@ -605,11 +634,11 @@ TEST(CASGCBoundedWalk, ColdCursorCostsOneMoreRead)
 
     backend->resetCounts();
     Gc cold(store, kGc);
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(cold);
+    const IntakeRound intake = runRoundCapturingIntake(cold);
     EXPECT_EQ(backend->getCount(layout.refCkptKey(fixture::fixtureLife(ns))), 1u);
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 3})), 1u) << "the cursor is read for its kind";
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 4})), 1u);
-    EXPECT_EQ(metric(intake, "frontier_proven"), 1u);
+    EXPECT_EQ(intake.report.namespaces_proven, 1u);
 }
 
 /// The round ends at the first key it reads absent, even when that key is present a moment later, and it
@@ -628,9 +657,9 @@ TEST(CASGCBoundedWalk, ARoundStopsAtItsFirstAbsentKey)
                      publishLogBytes(*backend, layout, ns, RefTxnId{1, 5}, "ref_5", 5, DB::UInt128(0x55)));
 
     Gc gc(store, kGc);
-    const std::map<String, UInt64> first = runRoundCapturingIntake(gc);
+    const IntakeRound first = runRoundCapturingIntake(gc);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 3}));
-    EXPECT_EQ(metric(first, "frontier_proven"), 1u);
+    EXPECT_EQ(first.report.namespaces_proven, 1u);
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 5})), 0u) << "nothing past the absent key is read";
 
     runRoundCapturingIntake(gc);
@@ -649,10 +678,10 @@ TEST(CASGCBoundedWalk, GenerationThreeCkptWithoutAFrontierIsWalkedNotProven)
     putCkptAtGeneration(*backend, layout, ns, refCkptOf(1), 3);
 
     Gc gc(store, kGc);
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(gc);
+    const IntakeRound intake = runRoundCapturingIntake(gc);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 2}));
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 3})), 1u) << "the frontier is proved by a read";
-    EXPECT_EQ(metric(intake, "frontier_proven"), 1u);
+    EXPECT_EQ(intake.report.namespaces_proven, 1u);
 }
 
 /// A terminal record ends the stream: it proves the frontier and no key after it is read.
@@ -670,9 +699,9 @@ TEST(CASGCBoundedWalk, TerminalRecordProvesTheFrontierWithoutAProbe)
     putCkptAtGeneration(*backend, layout, ns, refCkptOf(1), 3);
 
     Gc gc(store, kGc);
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(gc);
+    const IntakeRound intake = runRoundCapturingIntake(gc);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 3})) << "the terminal record is folded";
-    EXPECT_EQ(metric(intake, "frontier_proven"), 1u);
+    EXPECT_EQ(intake.report.namespaces_proven, 1u);
     EXPECT_EQ(backend->getCount(logKey(layout, ns, RefTxnId{1, 4})), 0u);
 }
 
@@ -693,15 +722,249 @@ TEST(CASGCBoundedWalk, SliceCutLeavesTheNamespaceUnprovenAndKeepsItsCursor)
 
     backend->resetCounts();
     Gc gc(store, kGc, {}, backend->monoMsFn());
-    const std::map<String, UInt64> first = runRoundCapturingIntake(gc);
+    const IntakeRound first = runRoundCapturingIntake(gc);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, kWindow}));
-    EXPECT_EQ(metric(first, "frontier_proven"), 0u);
-    EXPECT_EQ(metric(first, "frontier_namespaces"), 1u);
+    EXPECT_EQ(first.report.namespaces_proven, 0u);
+    EXPECT_EQ(first.report.namespaces_in_frontier, 1u);
     EXPECT_EQ(backend->deleteTotal(), 0u) << "Deleted:" << deletedKeysMessage(*backend);
 
-    const std::map<String, UInt64> second = runRoundCapturingIntake(gc);
+    const IntakeRound second = runRoundCapturingIntake(gc);
     EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, tail}));
-    EXPECT_EQ(metric(second, "frontier_proven"), 1u);
+    EXPECT_EQ(second.report.namespaces_proven, 1u);
+}
+
+/// The slice deadline is taken before planning ends (before `AfterDiscovery`), so planning time is charged to it:
+/// planning that takes the whole slice leaves pass 2 no read, and planning one millisecond shorter leaves a walk
+/// that takes no time enough to finish.
+TEST(CASGCBoundedWalk, PlanningTimeIsChargedToTheSlice)
+{
+    for (const uint64_t planning_ms : {Gc::kRefIntakeBudgetMs - 1, Gc::kRefIntakeBudgetMs})
+    {
+        SCOPED_TRACE(planning_ms);
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolWithSmallWindow(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/hot@cas@"};
+        const uint64_t tail = 3 * kWindow;
+        publishRange(*backend, layout, ns, 1, tail);
+        writeRecoverableCkptForRawFixture(*backend, layout, ns, refCkptOf(1, RefTxnId{1, tail}));
+
+        std::atomic<uint64_t> mono{1'000'000};
+        Gc gc(store, kGc, {}, [&mono] { return mono.load(); });
+        ScopedRoundCallback planning(gc, RoundInterleavePoint::AfterDiscovery, {}, [&] { mono.fetch_add(planning_ms); });
+        const IntakeRound intake = runRoundCapturingIntake(gc);
+        ASSERT_EQ(planning.fired(), 1u);
+        const bool cut = planning_ms >= Gc::kRefIntakeBudgetMs;
+        EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, cut ? kWindow : tail}));
+        EXPECT_EQ(intake.report.namespaces_proven, cut ? 0u : 1u);
+    }
+}
+
+namespace
+{
+/// The text of the first line of `text` that contains `needle`, or empty.
+String lineContaining(const String & text, std::string_view needle)
+{
+    size_t from = 0;
+    while (from < text.size())
+    {
+        size_t end = text.find('\n', from);
+        if (end == String::npos)
+            end = text.size();
+        const String line = text.substr(from, end - from);
+        if (line.find(needle) != String::npos)
+            return line;
+        from = end + 1;
+    }
+    return {};
+}
+
+/// The number after `key=` in `line`, or nullopt when the line has no such field.
+std::optional<uint64_t> fieldOf(const String & line, const String & key)
+{
+    const size_t at = line.find(" " + key + "=");
+    if (at == String::npos)
+        return std::nullopt;
+    return std::stoull(line.substr(at + key.size() + 2));
+}
+
+constexpr std::string_view kPlanningLine = "ref intake planned";
+constexpr std::string_view kProgressLine = "ref intake progress";
+}
+
+/// One folding round plans once, whatever its lives look like: one quiet life, whose first key is absent, and one
+/// hot life with a backlog.
+TEST(CASGCLog, APlannedRoundLogsItsStopsOnce)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolWithSmallWindow(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace quiet{"00/quiet@cas@"};
+    const RootNamespace hot{"01/hot@cas@"};
+    publishRange(*backend, layout, quiet, 1, 3);
+    writeRecoverableCkptForRawFixture(*backend, layout, quiet, refCkptOf(1, RefTxnId{1, 3}));
+    publishRange(*backend, layout, hot, 1, 3);
+    writeRecoverableCkptForRawFixture(*backend, layout, hot, refCkptOf(1, RefTxnId{1, 3}));
+
+    Gc gc(store, kGc);
+    {
+        ScopedLogCapture capture("CasGc", "information");
+        runRoundCapturingIntake(gc);
+        EXPECT_EQ(capture.count(kPlanningLine), 1u) << "positive control: the first round folds and plans";
+    }
+
+    publishRange(*backend, layout, hot, 4, 12);
+    advanceRecoverableCkptForRawFixture(*backend, layout, hot, RefTxnId{1, 12});
+    ScopedLogCapture capture("CasGc", "information");
+    const IntakeRound intake = runRoundCapturingIntake(gc);
+    ASSERT_EQ(intake.report.namespaces_in_frontier, 2u);
+    EXPECT_EQ(capture.count(kPlanningLine), 1u) << capture.captured();
+    const String line = lineContaining(capture.captured(), kPlanningLine);
+    SCOPED_TRACE(line);
+    EXPECT_NE(line.find("round="), String::npos);
+    EXPECT_EQ(fieldOf(line, "lives"), 2u);
+    EXPECT_EQ(fieldOf(line, "hot"), 1u);
+    EXPECT_EQ(fieldOf(line, "quiet"), 1u);
+    EXPECT_EQ(fieldOf(line, "empty_hint"), 1u) << "the quiet life lists nothing above its first key";
+    EXPECT_EQ(fieldOf(line, "crossings"), 0u);
+    EXPECT_EQ(fieldOf(line, "crossing_limit"), 0u);
+    EXPECT_EQ(fieldOf(line, "planner_misses"), 2u) << "one absent key ends each life";
+    EXPECT_GT(fieldOf(line, "retained_bytes").value_or(0), 0u);
+}
+
+/// Planning keeps the bodies it read only up to a byte cap. A body larger than what is left under a nonzero cap is
+/// not kept, and the walk reads it again. Planning reads the first record and, through the listing's last id, the
+/// tail one; the walk then reads every record up to the stop.
+TEST(CASGCLog, ABodyBeyondTheRetentionCapIsReadAgainByTheWalk)
+{
+    const auto run = [](std::optional<size_t> cap_bytes)
+    {
+        struct Out
+        {
+            uint64_t retained_bytes = 0;
+            std::vector<uint64_t> gets;   /// per sequence 1..tail
+            size_t first_body_bytes = 0;
+            size_t last_body_bytes = 0;
+        } out;
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolWithSmallWindow(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/capped@cas@"};
+        const uint64_t tail = 12;
+        publishRange(*backend, layout, ns, 1, tail);
+        writeRecoverableCkptForRawFixture(*backend, layout, ns, refCkptOf(1, RefTxnId{1, tail}));
+        {
+            OperationForTest op(*backend);
+            const auto first = (*op).read(logKey(layout, ns, RefTxnId{1, 1}), Retry::standard());
+            const auto last = (*op).read(logKey(layout, ns, RefTxnId{1, tail}), Retry::standard());
+            EXPECT_TRUE(first.has_value() && last.has_value());
+            out.first_body_bytes = first ? first->bytes.size() : 0;
+            out.last_body_bytes = last ? last->bytes.size() : 0;
+        }
+        backend->resetCounts();
+
+        Gc gc(store, kGc);
+        if (cap_bytes)
+            gc.setRefPlanRetainedBytesForTest(*cap_bytes);
+        ScopedLogCapture capture("CasGc", "information");
+        runRoundCapturingIntake(gc);
+        const String line = lineContaining(capture.captured(), kPlanningLine);
+        EXPECT_FALSE(line.empty());
+        out.retained_bytes = fieldOf(line, "retained_bytes").value_or(0);
+        for (uint64_t seq = 1; seq <= tail; ++seq)
+            out.gets.push_back(backend->getCount(logKey(layout, ns, RefTxnId{1, seq})));
+        return out;
+    };
+
+    const auto uncapped = run(std::nullopt);
+    ASSERT_GT(uncapped.first_body_bytes, 0u);
+    EXPECT_EQ(uncapped.retained_bytes, uncapped.first_body_bytes + uncapped.last_body_bytes)
+        << "positive control: planning read the first and the tail record";
+    for (const uint64_t gets : uncapped.gets)
+        EXPECT_EQ(gets, 1u) << "under the default cap every record is read once";
+
+    /// Room for the first body and one byte short of the tail one.
+    const auto capped = run(uncapped.first_body_bytes + uncapped.last_body_bytes - 1);
+    EXPECT_EQ(capped.retained_bytes, capped.first_body_bytes) << "only the first body fits under the cap";
+    EXPECT_EQ(capped.gets.front(), 1u) << "the kept body is not read again";
+    EXPECT_EQ(capped.gets.back(), 2u) << "the body that did not fit is read again by the walk";
+    for (size_t i = 0; i + 1 < capped.gets.size(); ++i)
+        EXPECT_EQ(capped.gets[i], 1u) << "sequence " << i + 1;
+}
+
+/// Advances the monotonic clock by `step_ms` on every served `GET` of a ref log.
+class TickingLogBackend : public CountingBackend
+{
+public:
+    std::function<uint64_t()> monoMsFn()
+    {
+        return [this] { return now.load(); };
+    }
+
+    void setStep(uint64_t step_ms) { step.store(step_ms); }
+
+    std::optional<Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        auto result = CountingBackend::read(key, access);
+        if (key.find("/_log/") != String::npos)
+            now.fetch_add(step.load());
+        return result;
+    }
+
+private:
+    std::atomic<uint64_t> step{0};
+    std::atomic<uint64_t> now{1'000'000};
+};
+
+/// While pass 2 walks, the round logs its progress at most once per minute of the monotonic clock; a walk shorter
+/// than a minute logs none. The lines do not change what the round does.
+TEST(CASGCLog, ThePassTwoProgressLineIsPacedByTheMonotonicClock)
+{
+    const auto run = [](uint64_t step_ms)
+    {
+        struct Out
+        {
+            size_t lines = 0;
+            uint64_t pass_two_ms = 0;
+            RefTxnId cursor;
+        } out;
+        auto backend = std::make_shared<TickingLogBackend>();
+        auto store = openPoolWithSmallWindow(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/long@cas@"};
+        const uint64_t tail = 3 * kWindow;
+        publishRange(*backend, layout, ns, 1, tail);
+        writeRecoverableCkptForRawFixture(*backend, layout, ns, refCkptOf(1, RefTxnId{1, tail}));
+        backend->setStep(step_ms);
+
+        Gc gc(store, kGc, {}, backend->monoMsFn());
+        const auto now = backend->monoMsFn();
+        uint64_t pass_two_began_ms = 0;
+        gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
+        {
+            if (site.point == RoundInterleavePoint::AfterNamespaceWalk && site.pass == 1)
+                pass_two_began_ms = now();
+            else if (site.point == RoundInterleavePoint::AfterIntake)
+                out.pass_two_ms = now() - pass_two_began_ms;
+        });
+        ScopedLogCapture capture("CasGc", "information");
+        runRoundCapturingIntake(gc);
+        gc.setRoundPointHookForTest({});
+        out.lines = capture.count(kProgressLine);
+        out.cursor = cursorOf(*backend, layout, ns);
+        return out;
+    };
+
+    const auto fast = run(/*step_ms=*/100);
+    EXPECT_LT(fast.pass_two_ms, 60'000u) << "positive control: the walk took under a minute";
+    EXPECT_EQ(fast.lines, 0u);
+
+    const auto slow = run(/*step_ms=*/11'000);
+    EXPECT_GE(slow.pass_two_ms, 120'000u) << "positive control: pass 2 spanned minutes";
+    EXPECT_LE(slow.lines, slow.pass_two_ms / 60'000);
+    EXPECT_GE(slow.lines + 1, slow.pass_two_ms / 60'000);
+    EXPECT_GE(slow.lines, 2u);
+    EXPECT_EQ(slow.cursor, fast.cursor) << "logging changed what the round folded";
 }
 
 /// Deleting objects outside the protocol is unsupported. This records what the walk then does: a tail
@@ -725,12 +988,12 @@ TEST(CASGCBoundedWalk, ATailThatVanishedAboveTheCursorReadsAsTheEndOfTheLog)
     for (uint64_t seq = kWindow + 1; seq <= tail; ++seq)
         removeObject(*backend, logKey(layout, ns, RefTxnId{1, seq}));
 
-    const std::map<String, UInt64> second = runRoundCapturingIntake(gc);
+    const IntakeRound second = runRoundCapturingIntake(gc);
     const auto cov = coverageOf(*backend, layout, ns);
     ASSERT_TRUE(cov.has_value());
     EXPECT_FALSE(cov->hold.has_value());
     EXPECT_EQ(cov->last_folded_ref_id, (RefTxnId{1, kWindow}));
-    EXPECT_EQ(metric(second, "frontier_proven"), 1u);
+    EXPECT_EQ(second.report.namespaces_proven, 1u);
 }
 
 /// Pass 1 gives every namespace one read window even after the slice ended. Pass 2 starts at index
@@ -741,7 +1004,7 @@ TEST(CASGCBoundedWalk, PassOneIsNeverCutAndPassTwoRotatesByRound)
     auto store = openPoolWithSmallWindow(backend);
     const Layout & layout = store->layout();
     const std::vector<RootNamespace> names{RootNamespace{"00/a@cas@"}, RootNamespace{"00/b@cas@"}, RootNamespace{"00/c@cas@"}};
-    const uint64_t tail = 3 * kWindow;
+    const uint64_t tail = 4 * kWindow;
     for (const RootNamespace & ns : names)
     {
         publishRange(*backend, layout, ns, 1, tail);
@@ -751,49 +1014,61 @@ TEST(CASGCBoundedWalk, PassOneIsNeverCutAndPassTwoRotatesByRound)
 
     Gc gc(store, kGc, {}, backend->monoMsFn());
     std::map<String, UInt64> intake;
-    runRoundCapturingIntakeAndReport(gc, intake);
+    const RoundReport first = runRoundCapturingIntakeAndReport(gc, intake);
     for (const RootNamespace & ns : names)
         EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, kWindow})) << ns.string();
-    EXPECT_EQ(metric(intake, "frontier_proven"), 0u);
+    EXPECT_EQ(first.namespaces_proven, 0u);
 
-    /// Each namespace ends at its `{1, tail + 1}`; the slice ends as the first one is read absent.
-    const auto armEnds = [&](const std::vector<RootNamespace> & which)
+    /// The slice ends at the decode of the first pass-2 walk's last record `{1, tail}`, the `decodes`-th walk decode of
+    /// the round. That walk still applies the record and ends at the stop planning fixed, which it checks before the
+    /// slice; the next walk ends at its first slice check.
+    const auto runEndingTheSliceAtDecode = [&](size_t decodes)
     {
-        for (const RootNamespace & ns : which)
-            backend->stepAfterGet(logKey(layout, ns, RefTxnId{1, tail + 1}));
+        const auto seen = std::make_shared<size_t>(0);
+        setWalkRecordDecodeProbeForTest([clock = backend, seen, decodes]
+        {
+            if (++*seen == decodes)
+                clock->step();
+        });
+        SCOPE_EXIT({ setWalkRecordDecodeProbeForTest({}); });
+        const RoundReport report = runRoundCapturingIntakeAndReport(gc, intake);
+        EXPECT_GE(*seen, decodes) << "the slice never ended";
+        return report;
     };
+    /// Planning reads every namespace's end once per round.
     const auto endProbes = [&](const RootNamespace & ns)
     {
         return backend->getCount(logKey(layout, ns, RefTxnId{1, tail + 1}));
     };
 
-    armEnds(names);
     backend->resetCounts();
-    const RoundReport second = runRoundCapturingIntakeAndReport(gc, intake);
+    /// Pass 1 takes `kWindow` records of each life, then the first pass-2 walk takes `{1, 2 * kWindow + 1} .. {1, tail}`.
+    const RoundReport second = runEndingTheSliceAtDecode(names.size() * kWindow + 2 * kWindow);
     const size_t completed = second.round % names.size();
     for (size_t i = 0; i < names.size(); ++i)
     {
         EXPECT_EQ(cursorOf(*backend, layout, names[i]), (RefTxnId{1, i == completed ? tail : 2 * kWindow}))
             << names[i].string() << " in round " << second.round;
-        EXPECT_EQ(endProbes(names[i]), i == completed ? 1u : 0u) << names[i].string();
+        EXPECT_EQ(endProbes(names[i]), 1u) << names[i].string();
     }
-    EXPECT_EQ(metric(intake, "frontier_proven"), 1u);
+    EXPECT_EQ(second.namespaces_proven, 1u);
 
     std::vector<RootNamespace> unfinished;
     for (size_t i = 0; i < names.size(); ++i)
         if (i != completed)
             unfinished.push_back(names[i]);
-    armEnds(unfinished);
     backend->resetCounts();
-    const RoundReport third = runRoundCapturingIntakeAndReport(gc, intake);
+    /// The life completed last round decodes nothing, the others take `kWindow` records each in pass 1, and the first
+    /// pass-2 walk takes `{1, 3 * kWindow + 1} .. {1, tail}`.
+    const RoundReport third = runEndingTheSliceAtDecode(unfinished.size() * kWindow + kWindow);
     const size_t completed_third = third.round % unfinished.size();
     for (size_t i = 0; i < unfinished.size(); ++i)
     {
-        EXPECT_EQ(cursorOf(*backend, layout, unfinished[i]), (RefTxnId{1, tail})) << unfinished[i].string();
-        EXPECT_EQ(endProbes(unfinished[i]), i == completed_third ? 1u : 0u)
+        EXPECT_EQ(cursorOf(*backend, layout, unfinished[i]), (RefTxnId{1, i == completed_third ? tail : 3 * kWindow}))
             << unfinished[i].string() << " in round " << third.round;
+        EXPECT_EQ(endProbes(unfinished[i]), 1u) << unfinished[i].string();
     }
-    EXPECT_EQ(metric(intake, "frontier_proven"), 2u);
+    EXPECT_EQ(third.namespaces_proven, 2u);
 }
 
 /// ===================== WHERE A COLD CURSOR RESUMES =====================
@@ -1053,13 +1328,115 @@ TEST(CASGCBoundedWalk, ColdCursorWhoseLogIsGoneHoldsTheNamespace)
 
     backend->resetCounts();
     Gc cold(store, kGc);
-    const std::map<String, UInt64> intake = runRoundCapturingIntake(cold);
+    const IntakeRound intake = runRoundCapturingIntake(cold);
     const auto cov = coverageOf(*backend, layout, ns);
     ASSERT_TRUE(cov.has_value());
     ASSERT_TRUE(cov->hold.has_value());
     EXPECT_EQ(cov->hold->reason, HoldReason::UnconsumedSealCrossing);
     EXPECT_EQ(cov->hold->offending_position, (RefTxnId{1, 4}));
     EXPECT_EQ(cov->last_folded_ref_id, (RefTxnId{1, 3}));
-    EXPECT_EQ(metric(intake, "frontier_proven"), 0u);
+    EXPECT_EQ(intake.report.namespaces_proven, 0u);
     EXPECT_EQ(backend->deleteTotal(), 0u) << "Deleted:" << deletedKeysMessage(*backend);
+}
+
+/// `SYSTEM CAS GC STOP` does not wait for a long intake: the background round is parked inside a walk read with a
+/// backlog far beyond it, and once `stop` was called the round reads no further ref log, so `stop` returns.
+TEST(CASGCBoundedWalk, ASchedulerStopReturnsWhileARoundIsInsideALongIntake)
+{
+    auto backend = std::make_shared<GetHookBackend>();
+    auto store = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = 1});
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/long@cas@"};
+    const uint64_t tail = 40;
+    publishRange(*backend, layout, ns, 1, tail);
+    writeRecoverableCkptForRawFixture(*backend, layout, ns, refCkptOf(1, RefTxnId{1, tail}));
+
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    /// Planning reads `{1,1}`, the listed tail and the key after it; at concurrency 1 the walk reads `{1,3}` inline.
+    /// At concurrency 1 the read-ahead window is 0 and pass 1 takes one record, so this read is in pass 2: the
+    /// pass-2 coverage of the stop request.
+    backend->armBeforeGet([key = logKey(layout, ns, RefTxnId{1, 3})](const String & k) { return k == key; }, [&]
+    {
+        entered.set_value();
+        (void)released.wait_for(std::chrono::seconds(60));
+    });
+    CasGcScheduler sched(store, std::chrono::seconds(3600), "test::gc", "ca");
+    sched.start();
+    sched.requestRoundSoon();
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(60)), std::future_status::ready)
+        << "the round never reached the walk";
+
+    auto stopping = std::async(std::launch::async, [&sched] { sched.stop("test"); });
+    while (!sched.stopRequested())
+        std::this_thread::yield();
+    const uint64_t gets_at_stop = refLogGetsFor(*backend, layout, ns, 1, tail + 1);
+    release.set_value();
+    ASSERT_EQ(stopping.wait_for(std::chrono::seconds(60)), std::future_status::ready) << "stop waited for the intake";
+    EXPECT_TRUE(sched.isQuiescent());
+    EXPECT_EQ(refLogGetsFor(*backend, layout, ns, 1, tail + 1), gets_at_stop + 1)
+        << "after the stop request the walk read more than the read it was parked in";
+    EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, 3})) << "the round did not keep the records it applied";
+}
+
+/// Planning reads a record it cannot decode as the end of what it plans, and the walk decides what that record
+/// means when it reaches it. Any other error from the decode, here running out of memory, fails the round.
+TEST(CASGCBoundedWalk, AnErrorOtherThanAMalformedRecordFailsThePlanningRound)
+{
+    for (const int code : {DB::ErrorCodes::CORRUPTED_DATA, DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED})
+    {
+        SCOPED_TRACE(code);
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolWithSmallWindow(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/decoded@cas@"};
+        const uint64_t tail = 12;
+        publishRange(*backend, layout, ns, 1, tail);
+        writeRecoverableCkptForRawFixture(*backend, layout, ns, refCkptOf(1, RefTxnId{1, tail}));
+        backend->resetCounts();
+
+        Gc gc(store, kGc);
+        setPlannedRecordDecodeProbeForTest([code] { throw DB::Exception(code, "injected while planning decodes a record"); });
+        SCOPE_EXIT({ setPlannedRecordDecodeProbeForTest({}); });
+        if (code == DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED)
+        {
+            expectThrowsCode(code, [&] { (void)gc.runRegularRound(); });
+        }
+        else
+        {
+            const IntakeRound intake = runRoundCapturingIntake(gc);
+            EXPECT_GT(intake.report.namespaces_in_frontier, 0u) << "positive control: the round folded";
+            EXPECT_EQ(intake.report.namespaces_proven, 0u) << "planning observed nothing past the first record";
+        }
+        EXPECT_EQ(backend->deleteTotal(), 0u) << "Deleted:" << deletedKeysMessage(*backend);
+    }
+}
+
+/// Pass 1 has a take budget, and its read-ahead stays within the records that budget can take, also when the listing
+/// omits the records right after the expected one and names later ones. A body fetched beyond the budget would be
+/// dropped at the end of pass 1 and fetched again in pass 2.
+TEST(CASGCBoundedWalk, PassOneReadsNothingAheadBeyondItsTakeBudget)
+{
+    auto backend = std::make_shared<CountingHintHoleBackend>();
+    auto store = openPoolWithSmallWindow(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/holes@cas@"};
+    const uint64_t tail = 3 * kWindow;
+    publishRange(*backend, layout, ns, 1, tail);
+    writeRecoverableCkptForRawFixture(*backend, layout, ns, refCkptOf(1, RefTxnId{1, tail}));
+    std::vector<String> omitted;
+    for (uint64_t seq = 2; seq <= kWindow; ++seq)
+        omitted.push_back(logKey(layout, ns, RefTxnId{1, seq}));
+    backend->setListOmissions(omitted);
+    backend->resetCounts();
+
+    Gc gc(store, kGc);
+    const IntakeRound intake = runRoundCapturingIntake(gc);
+    EXPECT_EQ(cursorOf(*backend, layout, ns), (RefTxnId{1, tail}));
+    EXPECT_EQ(intake.report.namespaces_proven, 1u);
+    EXPECT_GT(metric(intake, GcKey::ref_log_reads_ahead_used) + metric(intake, GcKey::ref_log_reads_inline), 0u);
+    EXPECT_EQ(metric(intake, GcKey::ref_log_reads_ahead), metric(intake, GcKey::ref_log_reads_ahead_used)) << "a ref log was fetched and dropped";
+    EXPECT_EQ(refLogGetsFor(*backend, layout, ns, 1, tail), tail) << "a ref log was read more than once";
 }

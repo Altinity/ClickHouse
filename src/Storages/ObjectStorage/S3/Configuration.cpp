@@ -469,11 +469,14 @@ void S3StorageParsedArguments::fromAST(ASTs & args, ContextPtr context, bool wit
 
     size_t count = StorageURL::evalArgsAndCollectHeaders(args, headers_from_ast, context);
 
+    /// `evalArgsAndCollectHeaders` rotates any `headers(...)` argument to the end of `args`
+    /// and returns the prefix length without it. Scan only that prefix for key-value arguments.
+    ASTs args_without_headers(args.begin(), args.begin() + count);
     ASTs key_value_asts;
-    if (auto first_key_value_arg_it = getFirstKeyValueArgument(args);
-        first_key_value_arg_it != args.end())
+    if (auto first_key_value_arg_it = getFirstKeyValueArgument(args_without_headers);
+        first_key_value_arg_it != args_without_headers.end())
     {
-        key_value_asts = ASTs(first_key_value_arg_it, args.end());
+        key_value_asts = ASTs(first_key_value_arg_it, args_without_headers.end());
         count -= key_value_asts.size();
     }
 
@@ -919,12 +922,20 @@ static void addStructureAndFormatToArgsIfNeededS3(
 
         size_t count = StorageURL::evalArgsAndCollectHeaders(args, tmp_headers, context);
 
+        /// `evalArgsAndCollectHeaders` rotates any `headers(...)` argument to the end of `args`
+        /// and returns the prefix length without it. Scan only that prefix for key-value arguments,
+        /// then keep any trailing `headers(...)` arguments together with `key_value_asts` so they
+        /// are preserved after positional format/structure arguments are inserted.
+        ASTs args_without_headers(args.begin(), args.begin() + count);
+        auto kv_it_in_prefix = getFirstKeyValueArgument(args_without_headers);
+        auto first_key_value_arg_it = (kv_it_in_prefix != args_without_headers.end())
+            ? args.begin() + std::distance(args_without_headers.begin(), kv_it_in_prefix)
+            : args.end();
         ASTs key_value_asts;
-        auto first_key_value_arg_it = getFirstKeyValueArgument(args);
         if (first_key_value_arg_it != args.end())
         {
             key_value_asts = ASTs(first_key_value_arg_it, args.end());
-            count -= key_value_asts.size();
+            count = std::distance(args.begin(), first_key_value_arg_it);
         }
 
         if (!count)
@@ -1242,10 +1253,54 @@ ASTPtr StorageS3Configuration::createArgsWithAccessData() const
         arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::secret_access_key].value));
         if (!s3_settings->auth_settings[S3AuthSetting::session_token].value.empty())
             arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::session_token].value));
-        if (getFormat() != "auto")
-            arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
-        if (!getCompressionMethod().empty())
-            arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
+    }
+
+    if (getFormat() != "auto")
+        arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
+    if (!getCompressionMethod().empty() && getCompressionMethod() != "auto")
+    {
+        ASTs compression_args = {
+            make_intrusive<ASTIdentifier>("compression_method"),
+            make_intrusive<ASTLiteral>(getCompressionMethod()),
+        };
+        arguments->children.push_back(makeASTOperator("equals", std::move(compression_args)));
+    }
+    if (!headers_from_ast.empty())
+    {
+        ASTs header_args;
+        header_args.reserve(headers_from_ast.size());
+        for (const auto & header : headers_from_ast)
+        {
+            header_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTLiteral>(header.name),
+                make_intrusive<ASTLiteral>(header.value)));
+        }
+        arguments->children.push_back(makeASTFunction("headers", std::move(header_args)));
+    }
+
+    const auto & role_arn = s3_settings->auth_settings[S3AuthSetting::role_arn].value;
+    const auto & role_session_name = s3_settings->auth_settings[S3AuthSetting::role_session_name].value;
+    const auto & external_id = s3_settings->auth_settings[S3AuthSetting::external_id].value;
+    if (!role_arn.empty() || !role_session_name.empty() || !external_id.empty())
+    {
+        ASTs extra_creds_args;
+        if (!role_arn.empty())
+            extra_creds_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTIdentifier>("role_arn"),
+                make_intrusive<ASTLiteral>(role_arn)));
+        if (!role_session_name.empty())
+            extra_creds_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTIdentifier>("role_session_name"),
+                make_intrusive<ASTLiteral>(role_session_name)));
+        if (!external_id.empty())
+            extra_creds_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTIdentifier>("external_id"),
+                make_intrusive<ASTLiteral>(external_id)));
+        arguments->children.push_back(makeASTFunction("extra_credentials", std::move(extra_creds_args)));
     }
 
     return arguments;

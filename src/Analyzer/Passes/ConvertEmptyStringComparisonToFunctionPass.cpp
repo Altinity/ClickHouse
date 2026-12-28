@@ -72,8 +72,17 @@ public:
         size_t expr_idx = 1 - const_idx;
         const auto & expr_node = args[expr_idx];
 
+        /// LowCardinality is supported only over String, because `KeyCondition` does not analyze `empty` of fixed strings.
         const auto expr_type = expr_node->getResultType();
-        if (!expr_type || !isStringOrFixedString(removeLowCardinality(expr_type)))
+        if (!expr_type)
+            return;
+
+        if (expr_type->lowCardinality())
+        {
+            if (!isString(removeLowCardinality(expr_type)))
+                return;
+        }
+        else if (!isStringOrFixedString(expr_type))
             return;
 
         const String replacement_func = (func_name == "equals") ? "empty" : "notEmpty";

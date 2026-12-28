@@ -18,15 +18,16 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace ProfileEvents
 {
-extern const Event CASMountReleaseSkippedForeignOccupant;
 extern const Event CASMountExclusivityViolation;
 }
 
@@ -67,6 +68,89 @@ PoolPtr openPool(const BackendPtr & backend)
     DB::Cas::tests::seedPoolMetaForRestart(*backend);
     return Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
 }
+
+/// Parks every non-test thread's access to one key while the gate is closed, so a background renewer
+/// cannot observe the mount slot between the prefix erase and the recreated pool's claim.
+class MountSlotGateBackend : public InMemoryBackend
+{
+public:
+    void closeGateOn(const String & key)
+    {
+        std::unique_lock lock(mutex);
+        gated_key = key;
+        gate_closed = true;
+        /// An access already past the gate may still read the slot; wait it out.
+        drained.wait(lock, [&] { return in_flight == 0; });
+    }
+
+    void openGate()
+    {
+        {
+            std::lock_guard lock(mutex);
+            gate_closed = false;
+        }
+        reopened.notify_all();
+    }
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value,
+                                             DB::Cas::TransportAccess & access) override
+    {
+        Admission admission(*this, key);
+        return InMemoryBackend::write(key, bytes, expected_value, access);
+    }
+
+    std::optional<Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        Admission admission(*this, key);
+        return InMemoryBackend::read(key, access);
+    }
+
+    void setTestThread(std::thread::id id)
+    {
+        std::lock_guard lock(mutex);
+        test_thread = id;
+    }
+
+private:
+    class Admission
+    {
+    public:
+        Admission(MountSlotGateBackend & owner_, const String & key)
+            : owner(owner_)
+        {
+            std::unique_lock lock(owner.mutex);
+            if (std::this_thread::get_id() == owner.test_thread || key != owner.gated_key)
+                return;
+            owner.reopened.wait(lock, [&] { return !owner.gate_closed; });
+            ++owner.in_flight;
+            counted = true;
+        }
+
+        ~Admission()
+        {
+            if (!counted)
+                return;
+            {
+                std::lock_guard lock(owner.mutex);
+                --owner.in_flight;
+            }
+            owner.drained.notify_all();
+        }
+
+    private:
+        MountSlotGateBackend & owner;
+        bool counted = false;
+    };
+
+    std::mutex mutex;
+    std::condition_variable reopened;
+    std::condition_variable drained;
+    String gated_key;
+    bool gate_closed = false;
+    size_t in_flight = 0;
+    std::thread::id test_thread;
+};
 
 /// The fence-controlled pool of `gtest_cas_ref_install_safety.cpp`, for the pre-attempt refusal: the
 /// boot clock is frozen so `setMountDeadline` alone decides every fence predicate, renewal is parked an
@@ -354,10 +438,10 @@ TEST(CASRefContiguousAlloc, NeedsRecoveryReplaysBeforeAllocatingTheNextId)
     /// The next append first recovers `{epoch, 2}`, then lands at `{epoch, 3}`.
     EXPECT_EQ(publishRef(store, ns, "ref_3", 3), (RefTxnId{epoch, 3}))
         << "the stranded transaction is durable, so the next id must be its successor, not itself";
-    EXPECT_TRUE(store->resolveRef(ns, "ref_3", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_3").has_value())
         << "the append may proceed only after recovery has repaired the cached state";
 
-    EXPECT_TRUE(store->resolveRef(ns, "ref_2", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_2").has_value())
         << "the stranded transaction is back in this cache, which is what repairs the divergence";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
 
@@ -406,7 +490,7 @@ TEST(CASRefContiguousAlloc, NeedsRecoveryReplaysBeforeSnapshotPublication)
 
     /// Publication is safe because recovery installed the stranded transaction first.
     EXPECT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
-    EXPECT_TRUE(store->resolveRef(ns, "ref_2", /*allow_stale=*/false).has_value())
+    EXPECT_TRUE(store->resolveRef(ns, "ref_2").has_value())
         << "the stranded transaction is durable and was re-derived -- publishing is safe precisely "
            "because there is nothing left to omit";
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
@@ -485,7 +569,8 @@ TEST(CASRefContiguousAlloc, RecreationProceedsOnceTheHolderIsTerminal)
 /// cleared is what keeps the ambiguous case from arising at all.
 TEST(CASRefContiguousAlloc, SurvivingWriterIsFencedByTheRecreatedPoolsMount)
 {
-    auto backend = std::make_shared<InMemoryBackend>();
+    auto backend = std::make_shared<MountSlotGateBackend>();
+    backend->setTestThread(std::this_thread::get_id());
     /// The survivor uses the runtime-owned renewal worker, as a real mount does: the runtime terminal
     /// consumer is what latches the write fence when a renewal fails, so a renewer-only call would
     /// reproduce the failure but not the lifecycle effect it causes.
@@ -494,19 +579,30 @@ TEST(CASRefContiguousAlloc, SurvivingWriterIsFencedByTheRecreatedPoolsMount)
     survivor_cfg.mount_renew_period = std::chrono::milliseconds{50};
     DB::Cas::tests::seedPoolMetaForRestart(*backend);
     auto survivor = Pool::open(backend, survivor_cfg);
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    survivor->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    const auto foreign_holder_rows = [&]
+    {
+        size_t rows = 0;
+        for (const CasEvent & e : events->typed(CasLogEventType::MountLeaseRenew))
+            rows += e.status == CasEventStatus::Conflict && e.reason == CasReasonCode::HolderForeign;
+        return rows;
+    };
     const RootNamespace ns{"srv1/contig_survivor"};
     ASSERT_EQ(publishRef(survivor, ns, "ref_1", 1), (RefTxnId{survivor->writerEpoch(), 1}));
-    const uint64_t skipped_before
-        = ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant];
     const uint64_t violations_before
         = ProfileEvents::global_counters[ProfileEvents::CASMountExclusivityViolation];
 
-    /// The prefix is cleared and the pool recreated underneath the still-running survivor.
+    /// The prefix is cleared and the pool recreated underneath the still-running survivor. The survivor's
+    /// renewer is parked across that gap: reading the slot as absent there is a different outcome
+    /// (vanished) from the one under test (foreign successor).
+    backend->closeGateOn(survivor->layout().mountKey("test"));
     ASSERT_GT(eraseKeysContaining(*backend, ""), 0u);
     PoolConfig recreated_cfg{.pool_prefix = "p", .server_root_id = "test"};
     recreated_cfg.server_id = UInt128{7, 7};
     auto recreated = Pool::open(backend, recreated_cfg);
     ASSERT_TRUE(recreated->mayMutate());
+    backend->openGate();
 
     /// The survivor's next renewal finds a slot held by a foreign server and fails closed, and the loop
     /// latches the local write fence. Bounded wait: a real hang fails the test instead of stalling it.
@@ -516,34 +612,28 @@ TEST(CASRefContiguousAlloc, SurvivingWriterIsFencedByTheRecreatedPoolsMount)
     EXPECT_FALSE(survivor->mayMutate())
         << "a survivor whose slot was reclaimed must be fenced closed by its own failing renewal, not "
            "left writing into the new pool";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant],
-              skipped_before + 1)
-        << "the conclusive foreign-successor observation must be counted when deposition is detected";
     EXPECT_NE(messageOfThrow([&] { publishRef(survivor, ns, "ref_2", 2); }), String())
         << "the survivor's queued write must be refused";
+    EXPECT_EQ(foreign_holder_rows(), 1u) << "the failing renewal records the foreign holder once";
 
     /// The recreated pool is unaffected and owns the stream from 1.
     EXPECT_EQ(publishRef(recreated, ns, "ref_1", 1), (RefTxnId{recreated->writerEpoch(), 1}));
 
     /// The survivor's TEARDOWN is the other half, and it is asserted here rather than left to the
     /// destructor at scope exit. A terminal renewer must skip release without backend I/O: the renewal
-    /// conflict already counted the conclusive foreign successor, and teardown must neither double-count
-    /// it nor stamp a farewell over the successor's slot.
+    /// conflict already recorded the conclusive foreign successor, and teardown must neither record it
+    /// again nor stamp a farewell over the successor's slot.
     const String survivor_mount_key = recreated->layout().mountKey("test");
     OperationForTest teardown_op(*backend);
     const auto successor_slot_before = (*teardown_op).read(survivor_mount_key, Retry::once());
     ASSERT_TRUE(successor_slot_before.has_value());
-    const uint64_t skipped_after_deposition
-        = ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant];
 
     survivor.reset();
 
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountReleaseSkippedForeignOccupant],
-              skipped_after_deposition)
-        << "terminal teardown must not count the already-observed successor twice";
+    EXPECT_EQ(foreign_holder_rows(), 1u) << "teardown must not record the foreign holder a second time";
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountExclusivityViolation],
               violations_before)
-        << "and must NOT report an exclusivity violation: this is a failover, not a broken guarantee";
+        << "terminal teardown must NOT report an exclusivity violation: this is a failover, not a broken guarantee";
     const auto successor_slot_after = (*teardown_op).read(survivor_mount_key, Retry::once());
     ASSERT_TRUE(successor_slot_after.has_value());
     EXPECT_EQ(successor_slot_after->bytes, successor_slot_before->bytes)

@@ -5,9 +5,14 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCatalogFormat.h>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace DB::Cas
 {
+
+/// The `CORRUPTED_DATA` message of `chooseRecoveryGrounding` for a Live or Removing life without a usable `_ckpt`.
+inline constexpr std::string_view kRecoveryGroundingNoCkptMessage
+    = "CAS recovery grounding: a Live or Removing namespace requires a readable _ckpt with life_epoch";
 
 /// The pure, catalog-authoritative input to both recovery entry points. `LIST` cannot supply a base,
 /// life epoch, frontier, or stopping condition.
@@ -85,6 +90,10 @@ struct CkptStampResult
     CkptStampOutcome outcome;
     /// Set iff `Stamped`: the body now durable and the token it was written under.
     std::optional<CkptSample> stamped;
+    /// True only for an `Unresolved` write that was sent and may still land; false when nothing that may land was sent.
+    bool sent_any = false;
+    /// For `TokenMismatch`: the query stopped and cut short the read that settles the refusal.
+    bool observed_stop = false;
 };
 
 /// One conditional replace on `accepted.etag` with `{life_epoch, checkpoint_snapshot_id}` at generation 3.

@@ -235,8 +235,10 @@ void MultipleFileWriter::startNewFile()
     auto storage_path = path_resolver.resolve(metadata_path);
 
     data_file_names.push_back(metadata_path);
+    /// Report the path as it is registered in the Iceberg metadata, not the storage key the file is written to: whoever
+    /// registers the file later (the export commit) needs the former, and can get the latter with `resolve`.
     if (new_file_path_callback)
-        new_file_path_callback(storage_path);
+        new_file_path_callback(metadata_path.serialize());
 
     buffer = object_storage->writeObject(
         StoredObject(storage_path), WriteMode::Rewrite, std::nullopt, DBMS_DEFAULT_BUFFER_SIZE, context->getWriteSettings());

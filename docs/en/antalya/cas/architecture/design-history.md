@@ -1,63 +1,54 @@
 ---
-description: 'A condensed record of the paths CAS explored and rejected, and the major design pivots that produced the current architecture.'
-sidebar_label: 'Design history'
+description: 'The designs CAS rejected and the decisions it settled on, each with its reason.'
+sidebar_label: 'Design decisions'
 sidebar_position: 13
 slug: /antalya/cas/architecture/design-history
-title: 'CAS Architecture — Design History'
+title: 'CAS Architecture — Design Decisions'
 doc_type: 'reference'
 ---
 
-# CAS architecture — design history {#design-history}
+# CAS architecture — design decisions {#design-history}
 
-This page is a condensed record of the roads not taken: what was tried, why it was abandoned, and
-the sequence of pivots that produced the architecture described elsewhere in this section.
+:::note
+This page is for developers of CAS. To run CAS you do not need it. Start at the [overview](/antalya/cas).
+:::
 
-## Rejected paths {#rejected-paths}
+Designs that CAS rejects, and the decisions it keeps, each with its reason. These constraints explain the storage and publication protocols that the other pages of this section describe.
 
-| What it was | Why it was abandoned | What replaced it |
+## Rejected designs {#rejected-paths}
+
+| What it was | Why it is rejected | What CAS does instead |
 |---|---|---|
-| **Generation-in-the-key** (Epoch-Based Reclamation core; blob keys carried a generation, `blobs/<hash>/<gen>`) | Required `O(files)` persistent `Keeper` writes per commit and colliding intent keys across writers building identical content; a stuck writer stalled reclamation pool-wide | The incarnation-token design: identity moved into the object body and delete precision into the backend token, removing the generation from every key |
-| **Merkle tree layer** (a `Tree` object kind, `trees/<hash>` prefix, `child_gen` carried inside a tree's own identity) | Depended on the generation-in-the-key core: a reclaim at any child propagated a new generation up the entire tree chain, and the tree layer was itself an extra surface for the same class of bug | Removed entirely; trees became manifest-internal, and `Blob` is the sole durable object kind besides the manifest and the ref |
-| **Integer in-degree refcount** (a mutable counter, incremented per reference, decremented per release) | The decide-to-reference-then-not-yet-durable window let the fold observe in-degree 0 for a still-live blob; a mutable counter also costs a `CAS` round-trip proportional to write volume | A derived count: `GC` folds a multiset of `+`/`-` source-edge deltas, so losing or duplicating a record can only delay reclamation, never accelerate one |
+| **Generation-in-the-key** (blob keys carry a generation, `blobs/<hash>/<gen>`) | Needs `O(files)` persistent `Keeper` writes per commit and colliding intent keys across writers that build identical content; a stuck writer stalls reclamation pool-wide | The incarnation-token design: identity moved into the object body and delete precision into the backend token, removing the generation from every key |
+| **Merkle tree layer** (a `Tree` object kind, `trees/<hash>` prefix, `child_gen` carried inside a tree's own identity) | Needs the generation in the key: a reclaim at any child propagates a new generation up the whole tree chain, and the tree layer is an extra surface for the same class of bug | Trees are manifest-internal, and `Blob` is the sole durable object kind besides the manifest and the ref |
+| **Integer in-degree refcount** (a mutable counter, incremented per reference, decremented per release) | In the window between deciding to reference a blob and the reference being durable, the fold can see in-degree 0 for a live blob. A mutable counter also costs a `CAS` round trip per write | `GC` folds a set of source edges from the ref logs. A record folded twice changes nothing. A round that may have missed a record deletes nothing |
 | **Extending zero-copy replication instead of a new mechanism** | Zero-copy's structural costs (a commit spanning local disk, S3, and `Keeper`; a mutable refcount) are inherent to its design, not a bug to patch | `CAS` is an alternative to zero-copy, not a replacement: both remain available, `metadata_type = cas` is opt-in per disk, and no existing deployment needs to migrate |
-| **Per-incarnation body keys** (`blobs/xx/<hash>.<incarnation>`, an alternative to the in-body incarnation tag) | A resurrect reusing the condemned incarnation instead of minting a fresh one reintroduced the shared-key race; structurally this was generation-in-the-key again | The in-body `incarnation_tag` plus exact-token body delete, which keeps the generation out of every object key |
-| **A per-hash marker object as the lifecycle linearizer** (an object beside every body whose presence/absence *was* the authority for a blob's lifetime) | It was a hint only, so treating it as the linearizer would assert a guarantee the design does not make. Written by every writer for every blob, it also cost about as many requests as the bodies themselves, and few readers used it | The in-body incarnation tag and exact-token delete are the real authority. Only `GC` writes a [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent), only for a blob it is about to delete, and writers read it instead of a marker |
-| **Raw immutable bodies with a three-state tombstone meta** | A resurrect displacing the body forced a terminal-tombstone handshake — a writer↔`GC` liveness coupling that could re-enable data loss | The settled one-key-per-hash design with an in-body incarnation tag |
-| **Conditional blob creation and conditional staged copy** | Coupled immutable payload publication to provider-specific ETag/generation responses, forced generation-token GCS blobs into a single-`PUT` size cliff, and split the writer into provider/source-specific branches | One provider-neutral state machine: durable precommit, mandatory blob `HEAD`, unconditional publication for absent or condemned bodies, a deletion-intent read before any adoption, and explicit `Materialized`/`TrustedManifest` proof |
-| **A persistent, append-only namespace registry for `GC` discovery** | Never deregistered on drop, so it grew monotonically forever; its fence cost scaled with namespaces ever created, not namespaces live | Discovery from the ref data itself, made safe by two independent coordinates: a durable per-shard incarnation plus a pool-global round |
-| **A separate all-shard fence-and-recheck phase per `GC` round** | Both phases cost `O(pool size)` GET+CAS every round regardless of churn — roughly 2.4 million requests at 100k tables | A causal ack-floor: one streaming merge per round, with no separate fence or recheck phase, cutting the request count by roughly three orders of magnitude |
-| **A pool-wide sparse ref-id allocator with completeness certificates bolted on** | Successive additive fixes kept growing without closing the root cause: absence is undecidable in a sparse id space | The invariants were changed instead of patched: dense per-life ids derived from applied state, an in-band epoch seal, and a `_ckpt` head object carrying the exact acknowledged frontier |
+| **Per-incarnation body keys** (`blobs/xx/<hash>.<incarnation>`, an alternative to the in-body incarnation tag) | A resurrect that reuses the condemned incarnation instead of minting a fresh one brings back the shared-key race. Structurally it is generation-in-the-key again | The in-body `incarnation_tag` plus exact-token body delete, which keeps the generation out of every object key |
+| **A per-hash marker object as the lifecycle linearizer** (an object beside every body whose presence or absence is the authority for a blob's lifetime) | It is a hint only, so treating it as the linearizer asserts a guarantee the design does not make. Written by every writer for every blob, it costs about as many requests as the bodies themselves, and few readers use it | The in-body incarnation tag and exact-token delete are the real authority. Only `GC` writes a [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent), only for a blob it is about to delete, and writers read it instead of a marker |
+| **Raw immutable bodies with a three-state tombstone meta** | A resurrect that displaces the body forces a terminal-tombstone handshake, a writer-to-`GC` liveness coupling that can re-enable data loss | One key per hash, with an in-body incarnation tag |
+| **Conditional blob creation and conditional staged copy** | Couples immutable payload publication to provider-specific ETag and generation responses, forces generation-token GCS blobs into a single-`PUT` size cliff, and splits the writer into provider-specific and source-specific branches | One provider-neutral state machine: durable precommit, mandatory blob `HEAD`, unconditional publication for absent or condemned bodies, a deletion-intent read before any adoption, and explicit `Materialized`/`TrustedManifest` proof |
+| **A persistent, append-only namespace registry for `GC` discovery** | It is never deregistered on drop, so it only grows, and its fence cost scales with the namespaces ever created, not the live ones | Discovery from the ref catalog and the ref data, made safe by two independent coordinates: a durable incarnation per namespace life plus a pool-global round |
+| **A separate all-shard fence-and-recheck phase per `GC` round** | Both phases cost `O(pool size)` `GET` and `CAS` requests every round regardless of churn | One streaming merge per round, with no separate fence or recheck phase. The request count follows the live work, not the pool size |
+| **A pool-wide sparse ref-id allocator with completeness certificates bolted on** | Additive fixes do not close the root cause: absence is undecidable in a sparse id space | Dense per-life ids derived from applied state, an in-band epoch seal, and a `_ckpt` object that names the recovery base |
+| **A hole detector in the `GC` intake** (two listings of `cas/ns/stream/` compared; any difference aborts ref folding for the round) | The intake reads ref-log records by exact key, so a hole in a listing cannot make it skip a record. Aborting would halt a round that folds correctly | One `LIST` of `cas/ns/stream/` per round; each chain is walked by key |
+| **A materialization grace after a reclaim** (a pause so that a late conditional `PUT` of a dead epoch lands before the successor trusts its recovery listings) | Recovery does not trust listings, so there is nothing to wait for | If the last epoch of a chain may have ended uncleanly, recovery closes it with an `EpochSeal` written as a conditional create. A late create of that epoch loses to it |
 
-## Turns at a glance {#turns-at-a-glance}
+## Settled decisions {#settled-decisions}
 
-| Date | Turn |
+| Decision | Reason |
 |---|---|
-| 2026-06-01 | Starting point: "content-addressed storage for `MergeTree`" thesis and a working proof of concept |
-| 2026-06-07 – 10 | The generation-in-the-key core is abandoned; the incarnation-token design replaces it |
-| 2026-06-11 | The incarnation model passes exhaustive model checking with zero violations |
-| 2026-06-18 | A dangling manifest reference — a committed manifest naming an already-deleted blob — leads to replacing per-blob protection hints with structural build-root reachability |
-| 2026-06-24 – 26 | Formats begin converging on a single self-describing envelope (completed in July as the all-text, JSON-based codec set) |
-| 2026-06-26 | Root-local full-tree manifests collapse a forest of small `GC` objects into one hot/cold split |
-| 2026-07-01 | The namespace registry is deleted; discovery moves to the two-coordinate incarnation-and-round scheme |
-| 2026-07-02 | Fence-and-recheck `GC` rounds are replaced by the one-pass, causal ack-floor round |
-| 2026-07-06 – 10 | Writer/`GC` simplification: promote-time revalidation of tokened dependencies is proved redundant |
-| 2026-07-13 | Mount-lease handover becomes boundary-exclusive, closing the cross-epoch grace window without a timeout |
-| 2026-07-15 | All part files become content-addressed: the mutable file set drops to empty, and disk-transaction dispatch collapses to one precommit contract |
-| 2026-07-17 | An acknowledged `INSERT` that could be lost is traced to a removed durability guard and fixed |
-| 2026-07-26 | A `LIST` omitting two already-durable ref entries is caught during a soak run — the incident that settles the trust model for listings |
-| 2026-07-27 – 29 | The sparse-id certificate stack is abandoned; the invariants change instead — dense ids, an in-band epoch seal, and a `_ckpt` recovery frontier |
-| 2026-08-01 – 03 | Recovery stops reading listings entirely and works from authoritative objects; the listing trust model is finalized |
-| 2026-08-21 – 23 | Blob creation stops using conditional PUT/copy; the focused `CaBlobPublishCore` model gates mandatory `HEAD` followed by unconditional, multipart-capable publication |
+| Immutable part content is represented by blob references and inline manifest entries. Mutable namespace files and verbatim `roots/` objects have separate storage paths. Every disk transaction goes through one precommit contract | One contract is easier to reason about than a split between mutable and content-addressed files |
+| Part manifests are root-local: one manifest holds the whole part tree | A forest of small `GC` objects per part costs requests and gives `GC` many more things to reconcile |
+| The CAS metadata objects listed in [storage layout](/antalya/cas/architecture/storage-layout) use one self-describing text envelope | Objects are readable with ordinary tools, and one decoder checks the compatibility generation |
+| A new holder takes a mount lease after a farewell, a `GC` fence, or a full [observation](/antalya/cas/architecture/mounts-and-leases#observation) of an unchanged renewal token | Otherwise two writer epochs can overlap |
+| A successful `INSERT` requires all durability guards to finish | Without the guards an acknowledged `INSERT` can be lost |
+| Recovery follows the authoritative ref chain. A listing alone cannot establish durability | A `LIST` can omit keys that are durable. A model check on the [correctness page](/antalya/cas/architecture/correctness#model-invariant-counterexample) reproduces it |
+| Blob creation is unconditional after a mandatory `HEAD` and an intent read | Conditional creation couples publication to provider responses, see the table above |
 
 ## The pattern underneath {#the-pattern}
 
-A few reflexes recur across these pivots and still apply to new design work:
+Rules that apply to new design work:
 
-- **Re-derive the invariant, don't patch the mechanism.** Every durable fix came from asking what
-  property must hold, not from patching the specific failure observed.
-- **Delay is acceptable, authorization is not.** A stale-but-honest observation can only ever
-  postpone a decision; the design consistently rejects any mechanism that could *accelerate* a
-  destructive action past its safety gates — a delay is a latency cost, a wrongful authorization is
-  data loss.
-- **A model that no longer matches the code is worse than no model.** Superseded models are
-  removed rather than kept: an unfaithful proof is false comfort, not documentation.
+- **Re-derive the invariant, don't patch the mechanism.** Start from the property that must hold, not from the failure at hand.
+- **Delay is acceptable, authorization is not.** A stale but honest observation can only postpone a decision. The design rejects any mechanism that could accelerate a destructive action past its safety gates: a delay is a latency cost, a wrongful authorization is data loss.
+- **A model that disagrees with the code is worse than no model.** Remove a superseded model: an unfaithful proof is false comfort.

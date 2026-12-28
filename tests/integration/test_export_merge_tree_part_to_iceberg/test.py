@@ -16,6 +16,8 @@ Coverage:
     test_export_part_multi_column_partition_key_success                     – composite (a, b, c) partition key round-trips
     test_export_part_partition_key_mismatch_variants_are_rejected (parametrized) – partition key column reordering,
         cardinality mismatches, and transform-expression reordering between src/dst are all rejected synchronously
+    test_export_part_aggregate_function_states       – AggregateFunction / SimpleAggregateFunction states survive the export
+    test_export_part_writes_full_data_file_paths     – manifest and part_log list full `s3://` data file paths, as INSERT writes them
 """
 
 import logging
@@ -683,6 +685,64 @@ def test_export_part_writes_column_statistics(cluster):
     node.query(f"DROP TABLE IF EXISTS {iceberg}")
 
 
+def test_export_part_writes_full_data_file_paths(cluster):
+    """
+    A single part is committed inline by the export task. The data file path it registers in the manifest must be
+    the metadata path a regular INSERT writes (`s3://<bucket>/...` for a table whose location has a scheme), not
+    the bare object key: other engines (e.g. Athena) reject the latter with "No scheme for file system location".
+    The same full paths are what `system.part_log` lists for the export.
+    """
+    node = cluster.instances["node1"]
+    sfx = unique_suffix()
+    mt = f"mt_full_path_{sfx}"
+    iceberg = f"iceberg_full_path_{sfx}"
+
+    make_mt(node, mt, "id Int64, year Int32", "year", order_by="id")
+    make_iceberg_s3(
+        node, iceberg, "id Int64, year Int32", "year", settings={"write_full_path_in_iceberg_metadata": 1}
+    )
+
+    node.query(f"INSERT INTO {mt} VALUES (1, 2020), (2, 2020), (3, 2020)")
+
+    part_2020 = get_part(node, mt, "2020")
+    export_part(node, mt, part_2020, iceberg)
+    wait_for_export_part(node, mt, part_2020)
+
+    count = int(node.query(f"SELECT count() FROM {iceberg}").strip())
+    assert count == 3, f"Expected 3 rows after export, got {count}"
+
+    expected_prefix = f"s3://root/data/{iceberg}/data/"
+
+    query_id = f"full_path_part_{sfx}"
+    node.query(
+        f"SELECT * FROM {iceberg}",
+        query_id=query_id,
+        settings={"iceberg_metadata_log_level": "manifest_file_entry"},
+    )
+    entries = fetch_manifest_entries(node, query_id)
+    manifest_paths = [
+        entry["data_file"]["file_path"]
+        for entry in entries
+        if (entry.get("data_file") or {}).get("content", 0) in (0, None)
+    ]
+    assert manifest_paths, "No data-file manifest entry found in system.iceberg_metadata_log"
+    assert all(path.startswith(expected_prefix) for path in manifest_paths), (
+        f"Expected every manifest data file path to start with {expected_prefix!r}, got {manifest_paths!r}"
+    )
+
+    logged_paths = node.query(
+        f"SELECT arrayJoin(remote_file_paths) FROM system.part_log "
+        f"WHERE event_type = 'ExportPart' AND database = currentDatabase() "
+        f"AND table = '{mt}' AND part_name = '{part_2020}'"
+    ).split()
+    assert logged_paths and all(path.startswith(expected_prefix) for path in logged_paths), (
+        f"Expected system.part_log remote_file_paths to start with {expected_prefix!r}, got {logged_paths!r}"
+    )
+
+    node.query(f"DROP TABLE IF EXISTS {mt} SYNC")
+    node.query(f"DROP TABLE IF EXISTS {iceberg}")
+
+
 def test_export_part_column_count_mismatch_source_more_is_rejected(cluster):
     """
     Source has 3 columns (id, year, extra), destination has 2 (id, year).
@@ -1050,7 +1110,7 @@ def test_export_part_with_renamed_destination_column(cluster):
     node.query(f"DROP TABLE IF EXISTS {iceberg}")
 
 
-def test_export_part_reordered_subset_requires_matching_by_name(cluster):
+def test_export_part_reordered_subset_matching_by_name(cluster):
     node = cluster.instances["node1"]
     sfx = unique_suffix()
     mt = f"mt_match_by_name_{sfx}"
@@ -1070,16 +1130,6 @@ def test_export_part_reordered_subset_requires_matching_by_name(cluster):
         "(2, 2020, 'right', 'second', 8)"
     )
     part_2020 = get_part(node, mt, "2020")
-
-    error = node.query_and_get_error(
-        f"ALTER TABLE {mt} EXPORT PART '{part_2020}' TO TABLE {iceberg} "
-        f"SETTINGS allow_experimental_export_merge_tree_part = 1, "
-        f"allow_experimental_insert_into_iceberg = 1, "
-        f"export_merge_tree_part_schema_match_mode = 'POSITION', "
-        f"export_merge_tree_part_ignore_extra_source_columns = 1"
-    )
-    assert "INCOMPATIBLE_COLUMNS" in error, f"Expected positional matching to fail, got: {error!r}"
-    assert node.query(f"SELECT count() FROM {iceberg}").strip() == "0"
 
     export_part(
         node,
@@ -1235,8 +1285,7 @@ def test_export_part_with_castable_widening(cluster):
 def test_export_part_with_unsigned_to_wider_signed_widening(cluster):
     """An unsigned column exported into a strictly wider signed column (UInt8 -> Int16,
     UInt16 -> Int32, UInt32 -> Int64, Nullable(UInt8) -> Nullable(Int16)) is a lossless
-    cast, so it is accepted without export_merge_tree_part_allow_lossy_cast and the
-    maximum values of the source types round-trip unchanged."""
+    cast, and the maximum values of the source types round-trip unchanged."""
     node = cluster.instances["node1"]
     sfx = unique_suffix()
     mt = f"mt_unsigned_widen_{sfx}"
@@ -1264,8 +1313,7 @@ def test_export_part_with_unsigned_to_wider_signed_widening(cluster):
 
 def test_export_part_unsigned_partition_column_widened_to_signed(cluster):
     """A partition column that is unsigned in the source (year UInt16) and a strictly wider
-    signed integer in the destination (year Int32) passes the lossy-cast gate without the
-    opt-in, and the partition value is preserved."""
+    signed integer in the destination (year Int32) is exported, and the partition value is preserved."""
     node = cluster.instances["node1"]
     sfx = unique_suffix()
     mt = f"mt_unsigned_pcol_{sfx}"
@@ -1289,43 +1337,9 @@ def test_export_part_unsigned_partition_column_widened_to_signed(cluster):
     node.query(f"DROP TABLE IF EXISTS {iceberg}")
 
 
-@pytest.mark.parametrize(
-    "source_type,destination_type",
-    [("UInt16", "Int16"), ("UInt32", "Int32"), ("UInt64", "Int64")],
-)
-def test_export_part_unsigned_to_same_size_signed_rejected_without_optin(cluster, source_type, destination_type):
-    """An unsigned column exported into a signed column of the same size is lossy (values above
-    the signed maximum wrap), so it is rejected synchronously with INCOMPATIBLE_COLUMNS unless
-    export_merge_tree_part_allow_lossy_cast is set."""
-    node = cluster.instances["node1"]
-    sfx = unique_suffix()
-    mt = f"mt_unsigned_same_size_{sfx}"
-    iceberg = f"iceberg_unsigned_same_size_{sfx}"
-
-    make_mt(node, mt, f"id {source_type}, year Int32", "year")
-    make_iceberg_s3(node, iceberg, f"id {destination_type}, year Int32", "year")
-
-    node.query(f"INSERT INTO {mt} VALUES (1, 2020)")
-    part_2020 = get_part(node, mt, "2020")
-
-    error = node.query_and_get_error(
-        f"ALTER TABLE {mt} EXPORT PART '{part_2020}' TO TABLE {iceberg} "
-        f"SETTINGS allow_experimental_export_merge_tree_part = 1, "
-        f"allow_experimental_insert_into_iceberg = 1"
-    )
-    assert "INCOMPATIBLE_COLUMNS" in error, f"Expected INCOMPATIBLE_COLUMNS, got: {error!r}"
-    assert "lossy cast" in error, f"Expected 'lossy cast' in error, got: {error!r}"
-
-    count = int(node.query(f"SELECT count() FROM {iceberg}").strip())
-    assert count == 0, f"Expected no rows after a rejected export, got {count}"
-
-    node.query(f"DROP TABLE IF EXISTS {mt} SYNC")
-    node.query(f"DROP TABLE IF EXISTS {iceberg}")
-
-
 def test_export_part_with_castable_narrowing_values_fit(cluster):
-    """A lossy narrowing (id Int64 -> Int32) succeeds once the user opts in via
-    export_merge_tree_part_allow_lossy_cast."""
+    """A narrowing cast (id Int64 -> Int32) is applied like `INSERT ... SELECT` applies it, so values that fit
+    round-trip unchanged."""
     node = cluster.instances["node1"]
     sfx = unique_suffix()
     mt = f"mt_narrow_fit_{sfx}"
@@ -1337,7 +1351,7 @@ def test_export_part_with_castable_narrowing_values_fit(cluster):
     node.query(f"INSERT INTO {mt} VALUES (1, 2020), (2, 2020)")
     part_2020 = get_part(node, mt, "2020")
 
-    export_part(node, mt, part_2020, iceberg, "export_merge_tree_part_allow_lossy_cast = 1")
+    export_part(node, mt, part_2020, iceberg)
     wait_for_export_part(node, mt, part_2020)
 
     count = int(node.query(f"SELECT count() FROM {iceberg}").strip())
@@ -1358,8 +1372,7 @@ def test_export_part_with_castable_narrowing_values_fit(cluster):
 
 def test_export_part_runtime_cast_failure_propagates_async(cluster):
     """A String value that cannot be parsed as the destination Int32 passes the
-    synchronous lossy-cast gate (with export_merge_tree_part_allow_lossy_cast = 1) but
-    fails at runtime in the async worker; the failure surfaces in system.part_log and
+    synchronous schema check but fails at runtime in the async worker; the failure surfaces in system.part_log and
     Iceberg is left empty.
 
     (Integer overflow is not used because the internal cast uses CastType::nonAccurate,
@@ -1376,7 +1389,7 @@ def test_export_part_runtime_cast_failure_propagates_async(cluster):
     node.query(f"INSERT INTO {mt} VALUES ('not a number', 2020)")
     part_2020 = get_part(node, mt, "2020")
 
-    export_part(node, mt, part_2020, iceberg, "export_merge_tree_part_allow_lossy_cast = 1")
+    export_part(node, mt, part_2020, iceberg)
 
     exception = wait_for_failed_export_part(node, mt, part_2020)
     assert exception, (
@@ -1392,7 +1405,7 @@ def test_export_part_runtime_cast_failure_propagates_async(cluster):
     node.query(f"DROP TABLE IF EXISTS {iceberg}")
 
 
-def test_export_part_match_by_name_revalidates_extra_source_columns_in_background_task(cluster):
+def test_export_part_fails_before_writing_when_destination_schema_changes_in_background_task(cluster):
     node = cluster.instances["node1"]
     sfx = unique_suffix()
     mt = f"mt_match_by_name_schema_drift_{sfx}"
@@ -1410,7 +1423,7 @@ def test_export_part_match_by_name_revalidates_extra_source_columns_in_backgroun
             mt,
             part,
             iceberg,
-            "export_merge_tree_part_schema_match_mode = 'NAME'",
+            "export_merge_tree_part_schema_match_mode = 'NAME', export_merge_tree_part_check_destination_schema_staleness_ms = 0",
         )
         node.query("SYSTEM WAIT FAILPOINT export_part_pause_before_schema_validation PAUSE")
 
@@ -1421,8 +1434,8 @@ def test_export_part_match_by_name_revalidates_extra_source_columns_in_backgroun
         node.query("SYSTEM NOTIFY FAILPOINT export_part_pause_before_schema_validation")
 
         exception = wait_for_failed_export_part(node, mt, part)
-        assert "NUMBER_OF_COLUMNS_DOESNT_MATCH" in exception, (
-            f"Expected the background schema check to reject the extra source column, got: {exception}"
+        assert "METADATA_MISMATCH" in exception and "schema changed after the export was scheduled" in exception, (
+            f"Expected the background task to notice the destination schema change before writing, got: {exception}"
         )
         assert node.query(f"SELECT count() FROM {iceberg}").strip() == "0"
     finally:
@@ -1505,6 +1518,42 @@ def test_export_part_tuple_subcolumn_partition_key_iceberg_rejected(cluster):
 
     count = int(node.query(f"SELECT count() FROM {iceberg}").strip())
     assert count == 0, f"Expected 0 rows in Iceberg table after rejected export, got {count}"
+
+    node.query(f"DROP TABLE IF EXISTS {mt} SYNC")
+    node.query(f"DROP TABLE IF EXISTS {iceberg}")
+
+
+def test_export_part_aggregate_function_states(cluster):
+    node = cluster.instances["node1"]
+    sfx = unique_suffix()
+    mt = f"mt_agg_states_{sfx}"
+    iceberg = f"iceberg_agg_states_{sfx}"
+    states = {"allow_aggregate_function_states_in_open_formats": 1}
+
+    columns = (
+        "k Int32, u AggregateFunction(uniq, UInt64), s SimpleAggregateFunction(max, UInt32)"
+    )
+
+    make_mt(node, mt, columns, "k", order_by="k")
+    make_iceberg_s3(node, iceberg, columns, "k", table_settings="allow_aggregate_function_states_in_open_formats = 1")
+
+    node.query(
+        f"INSERT INTO {mt} "
+        f"SELECT toInt32(number % 2), uniqState(toUInt64(number % 23)), maxSimpleState(toUInt32(number)) "
+        f"FROM numbers(200) GROUP BY number % 2"
+    )
+
+    part = get_part(node, mt, "0")
+    export_part(node, mt, part, iceberg, extra_settings="allow_aggregate_function_states_in_open_formats = 1")
+    wait_for_export_part(node, mt, part)
+    assert_part_log(node, mt, part)
+
+    exported = node.query(
+        f"SELECT k, uniqMerge(u), sum(s) FROM {iceberg} GROUP BY k ORDER BY k", settings=states
+    )
+    assert exported == node.query(
+        f"SELECT k, uniqMerge(u), sum(s) FROM {mt} WHERE k = 0 GROUP BY k ORDER BY k"
+    ), f"Exported states do not match the source table:\n{exported}"
 
     node.query(f"DROP TABLE IF EXISTS {mt} SYNC")
     node.query(f"DROP TABLE IF EXISTS {iceberg}")

@@ -14,6 +14,7 @@
 #include <IO/AzureBlobStorage/PocoHTTPClient.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/maskSensitiveQueryParameters.h>
 #include <Common/re2.h>
 #include <Core/Settings.h>
 #include <Poco/Util/AbstractConfiguration.h>
@@ -102,8 +103,11 @@ static void validateStorageAccountUrl(const String & storage_account_url)
     static const RE2 storage_account_url_pattern(storage_account_url_pattern_str);
 
     if (!re2::RE2::FullMatch(storage_account_url, storage_account_url_pattern))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "Blob Storage URL is not valid, should follow the format: {}, got: {}", storage_account_url_pattern_str, storage_account_url);
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "Blob Storage URL is not valid, should follow the format: {}, got: {}",
+            storage_account_url_pattern_str,
+            maskSensitiveQueryParametersInURI(storage_account_url));
 }
 
 static void validateContainerName(const String & container_name)

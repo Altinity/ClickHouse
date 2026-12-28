@@ -1,0 +1,5 @@
+hostname	LowCardinality(String)
+lease_expiration_time	DateTime64(3)
+lease_renewal_time	DateTime64(3)
+server_root_id	LowCardinality(String)
+server_uuid	UUID

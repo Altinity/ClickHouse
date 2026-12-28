@@ -488,15 +488,32 @@ TEST(CASGCFold, DeadPrecommitWithMissingBodyIsSkippedNotClampedForever)
     const RootNamespace ns{"srv/tbl"};
     setWatermarkMinActive(*backend, store->layout(), "srv", /*writer_epoch*/1, /*min_active_build_sequence*/10);
 
-    /// A precommit naming a build (writer_epoch 1, build_sequence 5) whose body is never written.
+    /// A precommit naming a build (writer_epoch 1, build_sequence 5) whose body is absent.
     const ManifestRef dead = ManifestRef{.writer_epoch = 1, .build_sequence = 5, .manifest_ordinal = 1};
     const uint64_t log_seq =
         addPrecommitTransition(*backend, store->layout(), ns, DB::UInt128(7), "r1", std::nullopt, dead);
 
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
     Gc gc(store, kGc);
     const RoundReport report = gc.runRegularRound();
+    store->setEventSink(nullptr);
     EXPECT_FALSE(report.hasAnomaly(ns, /*shard*/0))
         << "a provably-dead precommit's missing body is skipped, not clamped";
+    std::vector<CasEvent> skips;
+    for (const CasEvent & e : sink->snapshot())
+    {
+        EXPECT_FALSE(e.event_type == CasLogEventType::NamespaceFoldHold) << "the skip is not a hold";
+        if (e.event_type == CasLogEventType::PrecommitSkip)
+            skips.push_back(e);
+    }
+    ASSERT_EQ(skips.size(), 1u);
+    EXPECT_EQ(skips[0].status, CasEventStatus::Skipped);
+    EXPECT_EQ(skips[0].reason, CasReasonCode::WriterDead);
+    EXPECT_EQ(skips[0].namespace_, ns.string());
+    EXPECT_EQ(skips[0].manifest_id, manifestRefDebugString(dead));
+    EXPECT_EQ(skips[0].ref_log_id, renderRefTxnId(RefTxnId{1, log_seq}));
+    EXPECT_EQ(skips[0].gc_round_number, report.round);
     EXPECT_GE(foldCursorOf(*backend, store->layout(), ns, 0), log_seq)
         << "the fold advanced past the log instead of holding the barrier forever";
 

@@ -1,0 +1,47 @@
+before a round: pool statistics, fsck
+0
+0
+after a round: each value is known, its metric exists, and the metric equals the column
+namespaces_live	1	1	1
+namespaces_creating	1	1	1
+namespaces_removing	1	1	1
+namespaces_stuck_removing	1	1	1
+namespaces_held	1	1	1
+server_roots_live	1	1	1
+server_roots_fenced	1	1	1
+ref_log_objects	1	1	1
+blobs_condemned	1	1	1
+blobs_condemned_stored_bytes	1	1	1
+blobs_referenced	1	1	1
+blob_references	1	1	1
+blobs_referenced_payload_bytes	1	1	1
+blob_references_payload_bytes	1	1	1
+manifests_owned	1	1	1
+manifests_owned_stored_bytes	1	1	1
+inline_files	1	1	1
+inline_payload_bytes	1	1	1
+statistics_generation	1	1	1
+what the round counted
+1	0	0	1	1	1	1
+age and duration: each metric exists once and is in range
+1	1
+removed metrics
+0
+fsck metrics are absent until this server ran fsck
+0
+status:Ok
+is_partial:0
+1	0	1
+listed stored bytes: the result equals the metric and is not zero
+yes
+fsck metrics are the allowlist
+CASFsckAgeSeconds
+CASFsckBlobsListedStoredBytes
+CASFsckBlobsMissing
+CASFsckBlobsUnaccounted
+CASFsckBlobsUnreferenced
+CASFsckGCRunsCorrupted
+CASFsckIsPartial
+CASFsckManifestsMissingOrMismatched
+CASFsckNamespacesChainBroken
+CASFsckStatus

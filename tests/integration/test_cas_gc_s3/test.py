@@ -38,16 +38,6 @@ NUM_INSERTS = 8
 RECLAIM_RETRIES = 60
 RECLAIM_SLEEP = 1.0  # seconds; total bound ~= RECLAIM_RETRIES * RECLAIM_SLEEP = 60s
 
-# The destructive phases of a GC round. Every one of them stamps `suppressed` into its phase_metrics,
-# which is how a suppressed round says so in a queryable way rather than only in the text log.
-DESTRUCTIVE_PHASES = (
-    "handoff_reclaim",
-    "manifest_deletes",
-    "namespace_cleanup",
-    "ref_object_cleanup",
-    "orphan_sweep",
-)
-
 
 @pytest.fixture(scope="module", autouse=True)
 def start_cluster():
@@ -171,43 +161,46 @@ def test_gc_reclaims_dropped_blobs():
     rounds = gc_log_scalar(
         node,
         "SELECT count() FROM system.cas_gc_log "
-        "WHERE event_type = 'Finish' AND outcome = 'Success'",
+        "WHERE event_type = 'RoundFinish' AND status = 'Ok'",
     )
     assert rounds > 0, "no successful GC round ran at all — this is not suppression, it is a wedge"
 
     #     (b) The rounds report the deletion on their OWN bookkeeping, not only on the S3 object count.
     deleted = gc_log_scalar(
         node,
-        "SELECT sum(objects_deleted + manifests_deleted) "
-        "FROM system.cas_gc_log WHERE event_type = 'Finish'",
+        "SELECT sum(blobs_deleted + manifests_deleted) "
+        "FROM system.cas_gc_log WHERE event_type = 'RoundFinish'",
     )
     assert deleted > 0, "the pool shrank but no round reported deleting anything"
 
-    #     (c) At least one round proved EVERY namespace in its universe (frontier_proven ==
-    #         frontier_namespaces, both nonzero). A round held up by a clamp, a hold or an exhausted
-    #         probe budget would have frontier_proven < frontier_namespaces and could not have opened
+    #     (c) At least one round proved EVERY namespace in its universe (namespaces_proven ==
+    #         namespaces_in_frontier, both nonzero). A round held up by a clamp, a hold or an exhausted
+    #         probe budget would have namespaces_proven < namespaces_in_frontier and could not have opened
     #         the gate.
     fully_proven_rounds = gc_log_scalar(
         node,
         "SELECT count() FROM system.cas_gc_log "
-        "WHERE phase = 'fold_ref_intake' "
-        "  AND phase_metrics['frontier_namespaces'] > 0 "
-        "  AND phase_metrics['frontier_proven'] = phase_metrics['frontier_namespaces']",
+        "WHERE event_type = 'RoundFinish' "
+        "  AND namespaces_in_frontier > 0 "
+        "  AND namespaces_proven = namespaces_in_frontier",
     )
     assert fully_proven_rounds > 0, (
         "no round reached a fully proven frontier, so whatever removed those objects was not a round "
         "acting on a complete frontier"
     )
 
-    #     (d) And no destructive phase reported itself suppressed — the gate really did open.
-    suppressed_phases = gc_log_scalar(
+    #     (d) And no folding round suppressed deletion: the gate really did open.
+    folded_rounds = gc_log_scalar(
         node,
-        "SELECT uniqExact(phase) FROM system.cas_gc_log "
-        "WHERE phase IN {} AND phase_metrics['suppressed'] = 1".format(DESTRUCTIVE_PHASES),
+        "SELECT count() FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Ok'",
     )
-    assert suppressed_phases == 0, (
-        "a destructive phase reported itself suppressed on a pool whose frontier was complete"
+    assert folded_rounds > 0, folded_rounds
+    suppressed_rounds = gc_log_scalar(
+        node,
+        "SELECT count() FROM system.cas_gc_log "
+        "WHERE event_type = 'RoundFinish' AND is_deletion_suppressed = 1",
     )
+    assert suppressed_rounds == 0, "a round suppressed deletion on a pool whose frontier was complete"
 
 
 def test_gc_requests_per_reclaimed_blob():

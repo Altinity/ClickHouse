@@ -1,18 +1,35 @@
+import os
+import sys
 from pathlib import Path
+
+import pytest
 
 from ci.jobs.scripts import clickhouse_version
 from ci.jobs.scripts.clickhouse_version import CHVersion
 from ci.jobs.scripts.workflow_hooks import version_log
 
+# `version_helper` imports sibling modules from `tests/ci` by bare name.
+_CI_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "tests", "ci")
+)
+sys.path.insert(0, _CI_DIR)
+try:
+    from version_helper import check_tag_against_versions  # type: ignore[import-not-found]
+finally:
+    sys.path.remove(_CI_DIR)
 
-FLAVOURED_VERSION_FILE = """\
+
+# Committed layout: upstream DESCRIBE/STRING, Altinity TWEAK/FLAVOUR appended.
+UPSTREAM_BLOCK_VERSION_FILE = """\
 SET(VERSION_REVISION 54513)
 SET(VERSION_MAJOR 26)
 SET(VERSION_MINOR 8)
 SET(VERSION_PATCH 1)
 SET(VERSION_GITHASH 0123456789012345678901234567890123456789)
-SET(VERSION_DESCRIBE v26.8.1.10001.altinitytest)
-SET(VERSION_STRING 26.8.1.10001.altinitytest)
+SET(VERSION_DESCRIBE v26.8.1.1-lts)
+SET(VERSION_STRING 26.8.1.1)
+# end of autochange
+
 SET(VERSION_TWEAK 10001)
 SET(VERSION_FLAVOUR altinitytest)
 """
@@ -26,7 +43,7 @@ def use_version_file(monkeypatch, tmp_path: Path, content: str) -> Path:
 
 
 def test_flavoured_current_version_uses_pinned_file(monkeypatch, tmp_path):
-    use_version_file(monkeypatch, tmp_path, FLAVOURED_VERSION_FILE)
+    use_version_file(monkeypatch, tmp_path, UPSTREAM_BLOCK_VERSION_FILE)
     monkeypatch.setattr(
         clickhouse_version,
         "_tweak_from_git",
@@ -50,7 +67,7 @@ def test_flavoured_current_version_uses_pinned_file(monkeypatch, tmp_path):
 
 
 def test_flavoured_release_version_round_trips_through_dict(monkeypatch, tmp_path):
-    use_version_file(monkeypatch, tmp_path, FLAVOURED_VERSION_FILE)
+    use_version_file(monkeypatch, tmp_path, UPSTREAM_BLOCK_VERSION_FILE)
 
     version = CHVersion.get_release_version()
     restored = CHVersion.from_dict(version.to_dict())
@@ -60,7 +77,7 @@ def test_flavoured_release_version_round_trips_through_dict(monkeypatch, tmp_pat
 
 
 def test_flavoured_version_write_preserves_altinity_fields(monkeypatch, tmp_path):
-    path = use_version_file(monkeypatch, tmp_path, FLAVOURED_VERSION_FILE)
+    path = use_version_file(monkeypatch, tmp_path, UPSTREAM_BLOCK_VERSION_FILE)
 
     CHVersion.get_release_version().write()
 
@@ -104,6 +121,7 @@ class FakeInfo:
     sha = "pr-sha"
     commit_url = "https://example.test/commit/pr-sha"
     git_branch = "feature"
+    base_branch = ""
     workflow_name = "PullRequest"
 
 
@@ -180,3 +198,177 @@ def test_version_log_mirrors_version_into_workflow_custom_data(monkeypatch):
 
     assert stored["kv"] == config.custom_data["version"]
     assert "cidb" not in stored
+
+@pytest.mark.parametrize(
+    "tweak,prerelease,release",
+    [
+        (10001, "altinitytest", "altinitystable"),
+        (20001, "antalyatest", "altinityantalya"),
+        (30001, "altinityfipstest", "altinityfips"),
+    ],
+)
+def test_tag_build_takes_flavour_from_tag(
+    monkeypatch, tmp_path, tweak, prerelease, release
+):
+    content = UPSTREAM_BLOCK_VERSION_FILE.replace("10001", str(tweak)).replace(
+        "altinitytest", prerelease
+    )
+    use_version_file(monkeypatch, tmp_path, content)
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    monkeypatch.setenv("GITHUB_REF_NAME", f"v26.8.1.{tweak}.{release}")
+
+    info = FakeInfo()
+    info.pr_number = 0
+    version = version_log._build_version(info)
+
+    assert version.string == f"26.8.1.{tweak}.{release}"
+    assert version.describe == f"v26.8.1.{tweak}.{release}"
+    assert version.to_dict()["flavour"] == release
+
+
+def test_tag_build_applies_tag_track_when_file_is_stale(monkeypatch, tmp_path):
+    use_version_file(monkeypatch, tmp_path, UPSTREAM_BLOCK_VERSION_FILE)
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    monkeypatch.setenv("GITHUB_REF_NAME", "v26.8.1.20001.altinityantalya")
+
+    info = FakeInfo()
+    info.pr_number = 0
+    version = version_log._build_version(info)
+
+    assert version.string == "26.8.1.20001.altinityantalya"
+    assert version.describe == "v26.8.1.20001.altinityantalya"
+    assert version.to_dict()["flavour"] == "altinityantalya"
+
+
+@pytest.mark.parametrize(
+    "pr_number,git_branch,base_branch,expected",
+    [
+        (123, "fix/antalya-26.8/foo", "stable-26.8", "26.8.1.10001.altinitytest"),
+        (123, "fix/stable-26.8/foo", "antalya-26.8", "26.8.1.20001.antalyatest"),
+        (123, "fix/foo", "fips-25.3", "26.8.1.30001.altinityfipstest"),
+        (0, "stable-26.8", "", "26.8.1.10001.altinitytest"),
+        (0, "antalya-26.8", "", "26.8.1.20001.antalyatest"),
+        (0, "fips-25.3", "", "26.8.1.30001.altinityfipstest"),
+        (0, "fix/antalya-26.8/foo", "", "26.8.1.10001.altinitytest"),
+        (0, "feature", "", "26.8.1.10001.altinitytest"),
+        (123, "fix/stable-26.8/foo", "master", "26.8.1.10001.altinitytest"),
+    ],
+)
+def test_branch_overrides_flavour_and_track(
+    monkeypatch, tmp_path, pr_number, git_branch, base_branch, expected
+):
+    use_version_file(monkeypatch, tmp_path, UPSTREAM_BLOCK_VERSION_FILE)
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    monkeypatch.setattr(version_log, "release_tags", lambda *_args: {})
+
+    info = FakeInfo()
+    info.pr_number = pr_number
+    info.git_branch = git_branch
+    info.base_branch = base_branch
+    version = version_log._build_version(info)
+
+    assert version.string == expected
+    assert version.describe == f"v{expected}"
+    assert version.to_dict()["flavour"] == expected.rsplit(".", 1)[-1]
+
+
+# Tags for 26.8.1, keyed by commit SHA. `123` is an old commit-count tweak.
+# `v26.8.2.*` is a different patch and must not count.
+RELEASE_TAGS = {
+    "v26.8.1.10001.altinitystable": "sha-10001",
+    "v26.8.1.10002.altinitystable": "sha-10002",
+    "v26.8.1.20001.altinityantalya": "sha-20001",
+    "v26.8.1.123.altinitystable": "sha-old",
+    "v26.8.2.10007.altinitystable": "sha-other-patch",
+}
+
+
+@pytest.mark.parametrize(
+    "branch,sha,expected",
+    [
+        ("stable-26.8", "head", "26.8.1.10003.altinitytest"),
+        ("antalya-26.8", "head", "26.8.1.20002.antalyatest"),
+        ("fips-26.8", "head", "26.8.1.30001.altinityfipstest"),
+        ("stable-26.8", "sha-10002", "26.8.1.10002.altinitytest"),
+    ],
+)
+def test_branch_tweak_follows_release_tags(
+    monkeypatch, tmp_path, branch, sha, expected
+):
+    use_version_file(monkeypatch, tmp_path, UPSTREAM_BLOCK_VERSION_FILE)
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    monkeypatch.setattr(version_log, "release_tags", lambda *_args: RELEASE_TAGS)
+
+    info = FakeInfo()
+    info.pr_number = 0
+    info.git_branch = branch
+    info.sha = sha
+
+    assert version_log._build_version(info).string == expected
+
+
+def test_release_tags_uses_peeled_commit(monkeypatch):
+    output = "\n".join(
+        [
+            "tagobj\trefs/tags/v26.8.1.10001.altinitystable",
+            "commit1\trefs/tags/v26.8.1.10001.altinitystable^{}",
+            "commit2\trefs/tags/v26.8.1.20001.altinityantalya",
+        ]
+    )
+    monkeypatch.setattr(
+        clickhouse_version.Shell,
+        "get_res_stdout_stderr",
+        lambda *_args, **_kwargs: (0, output, ""),
+    )
+
+    assert clickhouse_version.release_tags(CHVersion(26, 8, 1, 0)) == {
+        "v26.8.1.10001.altinitystable": "commit1",
+        "v26.8.1.20001.altinityantalya": "commit2",
+    }
+
+
+def test_release_tags_raises_after_retries(monkeypatch):
+    calls = []
+
+    def failing(*_args, **_kwargs):
+        calls.append(1)
+        return 128, "", "network down"
+
+    monkeypatch.setattr(clickhouse_version.Shell, "get_res_stdout_stderr", failing)
+    monkeypatch.setattr(clickhouse_version.time, "sleep", lambda _: None)
+
+    with pytest.raises(RuntimeError):
+        clickhouse_version.release_tags(CHVersion(26, 8, 1, 0))
+    assert len(calls) == 3
+
+
+TAG_VERSIONS = {"major": 26, "minor": 8, "patch": 1}
+
+
+@pytest.mark.parametrize(
+    "tag,sha",
+    [
+        ("v26.8.1.10003.altinitystable", "head"),
+        ("v26.8.1.20002.altinityantalya", "head"),
+        ("v26.8.1.30001.altinityfips", "head"),
+        ("v26.8.1.10002.altinitystable", "sha-10002"),
+    ],
+)
+def test_check_tag_version_accepts_next_release(tag, sha):
+    check_tag_against_versions(tag, TAG_VERSIONS, RELEASE_TAGS, sha)
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "v26.8.1.10002.altinitystable",
+        "v26.8.1.10004.altinitystable",
+        "v26.8.1.10003.altinityantalya",
+        "v26.8.1.10003.altinitytest",
+        "v26.8.1.1-lts",
+        "v26.8.2.10001.altinitystable",
+    ],
+)
+def test_check_tag_version_rejects_wrong_tag(tag):
+    with pytest.raises(ValueError):
+        check_tag_against_versions(tag, TAG_VERSIONS, RELEASE_TAGS, "head")

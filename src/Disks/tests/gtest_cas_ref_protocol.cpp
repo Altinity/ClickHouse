@@ -7,7 +7,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcKeyReader.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Common/CurrentMetrics.h>
-#include <Common/ProfileEvents.h>
+#include <Common/ErrorCodes.h>
 #include <Common/ThreadPool.h>
 #include "cas_test_helpers.h"
 
@@ -37,10 +37,6 @@ extern const Metric LocalThreadActive;
 extern const Metric LocalThreadScheduled;
 }
 
-namespace ProfileEvents
-{
-extern const Event CASGCReadAheadWasted;
-}
 
 namespace
 {
@@ -149,7 +145,7 @@ RefChainOrigin originAt(RefTxnId first, const CkptSample & sample, std::optional
 {
     return RefChainOrigin{
         .first_key = first, .open_transition = std::nullopt, .ckpt_token = sample.etag,
-        .confirm_base_after_end = true, .old_frontier = old_frontier};
+        .confirm_base_after_end = true, .old_frontier = old_frontier, .fixed_end = std::nullopt};
 }
 
 const RefChainVisitor kVisitAll = [](RefLogTxn &&, uint64_t) { return true; };
@@ -330,6 +326,68 @@ TEST(CASRefChainWalk, OtherFailureWithAMovedBasePropagatesUnchanged)
     EXPECT_FALSE(f.backend->after_read) << "the base must have moved under the walk, or this proves nothing";
 }
 
+/// The walk ends at its fixed end without reading it, even when a record has landed there since.
+TEST(CASRefChainWalk, EndsAtItsFixedEndWithoutReadingIt)
+{
+    ScopedReadCeiling c(3);
+    ChainFixture f;
+    const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+    f.putLog(birthAt({1, 1}));
+    f.putLog(ordinaryAt({1, 2}));
+    f.putLog(ordinaryAt({1, 3}));
+    f.backend->resetCounts();
+
+    RefChainOrigin origin = originAt({1, 1}, sample);
+    origin.fixed_end = RefTxnId{1, 3};
+    const RefChainWalk result = walk(f, origin);
+    EXPECT_EQ(result.end, RefChainEnd::AbsentKey);
+    EXPECT_EQ(result.next_key, (RefTxnId{1, 3}));
+    EXPECT_EQ(result.records, 2u);
+    EXPECT_EQ(f.backend->getCount(f.logKey({1, 3})), 0u);
+    EXPECT_EQ(f.backend->getCount(f.ckptKey()), 1u);
+}
+
+/// A key read absent below the fixed end is lost history, not the end of the chain: `CORRUPTED_DATA` under an unchanged
+/// `_ckpt`, a restart once it moved.
+TEST(CASRefChainWalk, AbsentKeyBelowTheFixedEndIsCorruption)
+{
+    ScopedReadCeiling c(3);
+    ChainFixture f;
+    const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+    f.putLog(birthAt({1, 1}));
+    f.putLog(ordinaryAt({1, 3}));
+
+    RefChainOrigin origin = originAt({1, 1}, sample);
+    origin.fixed_end = RefTxnId{1, 4};
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { walk(f, origin); });
+
+    f.backend->watched_key = f.logKey({1, 2});
+    f.backend->after_read = [&] { f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 1}), 3); };
+    EXPECT_EQ(walk(f, origin).end, RefChainEnd::BaseMoved);
+}
+
+/// A walk that leaves the epoch of its fixed end through a seal below that end has passed it: `CORRUPTED_DATA` under an
+/// unchanged `_ckpt`, a restart once it moved.
+TEST(CASRefChainWalk, WalkPassingTheFixedEndIsCorruption)
+{
+    ScopedReadCeiling c(3);
+    ChainFixture f;
+    const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+    f.putLog(birthAt({1, 1}));
+    f.putLog(tombstoneTxn(kWalkNs.string(), {1, 2}, 5));
+    RefLogTxn terminal = terminalAt({5, 1});
+    terminal.prev_epoch_seal = RefTxnId{1, 2};
+    f.putLog(terminal, 3);
+
+    RefChainOrigin origin = originAt({1, 1}, sample);
+    origin.fixed_end = RefTxnId{1, 3};
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { walk(f, origin); });
+
+    f.backend->watched_key = f.logKey({1, 2});
+    f.backend->after_read = [&] { f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 1}), 3); };
+    EXPECT_EQ(walk(f, origin).end, RefChainEnd::BaseMoved);
+}
+
 TEST(CASRefChainWalk, OldFrontierAboveTheEndIsCorruption)
 {
     ScopedReadCeiling c(3);
@@ -464,6 +522,100 @@ TEST(CASRefProtocol, BaseMovedWhileLoadingTheBaseIsARestart)
     }
 }
 
+namespace
+{
+
+UInt64 corruptedDataCount()
+{
+    return DB::ErrorCodes::values[DB::ErrorCodes::CORRUPTED_DATA].get().local.count;
+}
+
+/// Removes the committed ref that `ordinaryAt(published)` adds.
+RefLogTxn removalOf(RefTxnId published, RefTxnId id)
+{
+    const RefOwnerBinding committed{
+        RefOwnerKind::Committed, "r" + std::to_string(published.ref_sequence),
+        ManifestRef{published.writer_epoch, published.ref_sequence, 1}};
+    return RefLogTxn{kWalkNs.string(), id, {DB::Cas::tests::ownerTransitionOp(committed, std::nullopt)}, std::nullopt};
+}
+
+}
+
+/// A view replayed while the table removes a ref sees a prefix of the log, so the removal finds the binding
+/// it names. When a new checkpoint retires the records under the walk, the replay restarts. Neither case
+/// counts an error.
+TEST(CASRefProtocol, RemovalAndCheckpointUnderAViewReplayCountNoCorruption)
+{
+    ScopedReadCeiling c(3);
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(ordinaryAt({1, 2}));
+        const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+        f.backend->watched_key = f.logKey({1, 2});
+        f.backend->after_read = [&] { f.putLog(removalOf({1, 2}, {1, 3})); };
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        const auto recovered = recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample);
+        EXPECT_EQ(corruptedDataCount(), before);
+        ASSERT_TRUE(recovered.has_value());
+        EXPECT_EQ(recovered->next_key, (RefTxnId{1, 4})) << "the replay must have applied the removal";
+        EXPECT_FALSE(recovered->state.getCommitted().contains("r2"));
+    }
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(ordinaryAt({1, 2}));
+        const CkptSample sample = f.putCkpt(DB::Cas::tests::refCkptOf(1, RefTxnId{1, 2}), 1);
+        f.backend->watched_key = f.logKey({1, 1});
+        f.backend->after_read = [&]
+        {
+            f.putLog(removalOf({1, 2}, {1, 3}));
+            f.putSnapshot({1, 3});
+            f.replaceCkpt(generationThreeCkpt(1, RefTxnId{1, 3}), 3);
+            f.remove(f.logKey({1, 1}));
+            f.remove(f.logKey({1, 2}));
+        };
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        EXPECT_FALSE(recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample).has_value());
+        EXPECT_EQ(corruptedDataCount(), before);
+    }
+}
+
+TEST(CASRefProtocol, LostRecordAndUnmatchedRemovalUnderAStableCheckpointAreCorruption)
+{
+    ScopedReadCeiling c(3);
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(ordinaryAt({1, 2}));
+        const CkptSample sample = f.putCkpt(DB::Cas::tests::refCkptOf(1, RefTxnId{1, 2}), 1);
+        f.backend->watched_key = f.logKey({1, 1});
+        f.backend->after_read = [&] { f.remove(f.logKey({1, 2})); };
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
+            [&] { recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample); });
+        EXPECT_GT(corruptedDataCount(), before);
+    }
+    {
+        ChainFixture f;
+        f.putLog(birthAt({1, 1}));
+        f.putLog(removalOf({1, 7}, {1, 2}));
+        const CkptSample sample = f.putCkpt(generationThreeCkpt(1), 3);
+        OperationForTest op(*f.backend);
+
+        const UInt64 before = corruptedDataCount();
+        expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
+            [&] { recoverRefTableDetailedFromAuthority(*op, f.layout, f.catalogEntry(), sample); });
+        EXPECT_GT(corruptedDataCount(), before);
+    }
+}
+
 /// A generation 3 chain has no frontier, so a read-ahead walk does not know where the chain ends. It
 /// hints only a few keys past the record it reads, in each epoch it crosses.
 TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
@@ -480,7 +632,6 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
 
     ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive,
                     CurrentMetrics::LocalThreadScheduled, /*max_threads*/ 4, /*max_free_threads*/ 4, /*queue_size*/ 0};
-    const uint64_t wasted_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
     std::optional<RecoveredRefTable> recovered;
     {
         CasRequests requests = DB::Cas::tests::openRequestsForTest(f.backend);
@@ -490,7 +641,6 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
         ASSERT_EQ(reader.window(), 64u) << "the default GC window, or this measures the wrong shape";
         recovered = recoverRefTableDetailedFromAuthority(op, f.layout, f.catalogEntry(), sample, &reader);
     }
-    const uint64_t wasted = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted] - wasted_before;
     ASSERT_TRUE(recovered.has_value());
     EXPECT_EQ(recovered->next_key, (RefTxnId{2, 3}));
 
@@ -505,10 +655,27 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
     const uint64_t past_end = absent_gets(2, 2);
     RecordProperty("absent_gets_past_tombstone", std::to_string(past_tombstone));
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
-    RecordProperty("read_ahead_wasted", std::to_string(wasted));
     EXPECT_LE(past_tombstone, kHintDepth) << "absent GETs past the tombstone " << past_tombstone;
     EXPECT_LE(past_end, 1 + kHintDepth) << "absent GETs past the end " << past_end;
-    EXPECT_LE(wasted, 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
+
+    /// Every log GET is on a chain key or counted above: a hint that wasted a request elsewhere fails here.
+    uint64_t chain_reads = 0;
+    for (const RefTxnId id : {RefTxnId{1, 1}, RefTxnId{1, 2}, RefTxnId{2, 1}, RefTxnId{2, 2}})
+    {
+        const uint64_t reads = f.backend->getCount(f.logKey(id));
+        EXPECT_EQ(reads, 1u) << "log key " << f.logKey(id);
+        chain_reads += reads;
+    }
+    std::set<String> log_keys;
+    for (const DB::Cas::tests::JournalEntry & entry : f.backend->journal())
+        if (entry.verb == DB::Cas::tests::JournalVerb::Read)
+            for (const String & key : entry.keys)
+                if (key.contains("/_log/"))
+                    log_keys.insert(key);
+    uint64_t total_log_reads = 0;
+    for (const String & key : log_keys)
+        total_log_reads += f.backend->getCount(key);
+    EXPECT_EQ(total_log_reads, chain_reads + past_tombstone + past_end);
 }
 
 namespace

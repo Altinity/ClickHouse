@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <Disks/tests/cas_test_helpers.h>
 #include "cas_format_test_battery.h"
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
@@ -9,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <zstd.h>
+#include <zstd_errors.h>
 
 using namespace DB::Cas;
 
@@ -16,6 +19,7 @@ namespace DB::ErrorCodes
 {
     extern const int CORRUPTED_DATA;
     extern const int UNKNOWN_FORMAT_VERSION;
+    extern const int CANNOT_ALLOCATE_MEMORY;
 }
 
 namespace
@@ -67,7 +71,8 @@ TEST(CASFormatTraits, CompleteUniqueAndGated)
                             FormatId::GcOutcomes, FormatId::PartManifest, FormatId::RunFile,
                             FormatId::FoldSeal, FormatId::Owner, FormatId::ServerEpoch, FormatId::MountLease,
                             FormatId::RefLog, FormatId::RefSnapshot, FormatId::BlobMeta, FormatId::GcHeartbeat,
-                            FormatId::RefCkpt, FormatId::RefCatalog, FormatId::GcMaintenanceState, FormatId::BlobIntent};
+                            FormatId::RefCkpt, FormatId::RefCatalog, FormatId::GcMaintenanceState, FormatId::BlobIntent,
+                            FormatId::FoldStats};
     std::set<std::string_view> types;
     for (FormatId id : all)
     {
@@ -103,7 +108,7 @@ TEST(CASFormatTraits, CompleteUniqueAndGated)
 /// (same pattern as CASBlobDigestDeathTest in gtest_cas_blob_digest.cpp).
 TEST(CASFormatTraitsDeathTest, TraitsForRosterAborts)
 {
-    EXPECT_DEATH({ (void)traitsFor(FormatId::Roster); }, "");
+    CAS_EXPECT_DEATH({ (void)traitsFor(FormatId::Roster); }, "");
 }
 #endif
 
@@ -137,6 +142,27 @@ TEST(CASJsonVocab, WriteAndReadBack)
     ASSERT_TRUE(r.nextKey(key)); EXPECT_EQ(key, "ref");
     EXPECT_EQ(r.readString(), "t-1/all_1_2_0\n\"quoted\"");
     EXPECT_FALSE(r.nextKey(key));
+}
+
+TEST(CASJsonVocab, DecimalUInt64String)
+{
+    const auto read = [](std::string_view digits)
+    {
+        const String json = fmt::format(R"({{"seq":"{}"}})", digits);
+        DB::ReadBufferFromMemory in(json);
+        JsonObjectReader reader(in, "test");
+        String key;
+        EXPECT_TRUE(reader.nextKey(key));
+        return reader.readU64String();
+    };
+
+    EXPECT_EQ(read("007"), 7u);
+    EXPECT_EQ(read("18446744073709551615"), 18446744073709551615ULL);
+    for (const auto * invalid : {"", "+5", "-0", "5x", "18446744073709551616"})
+    {
+        SCOPED_TRACE(invalid);
+        expectCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { read(invalid); });
+    }
 }
 
 TEST(CASJsonVocab, WordArrayFieldAndReaderRejectInvalidValues)
@@ -302,6 +328,19 @@ TEST(CASZstdArm, SealOpenPolicyAndCaps)
     String corrupted = sealed;
     corrupted[corrupted.size() / 2] ^= 0x01;
     expectCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { openObject(FormatId::RefSnapshot, corrupted); });
+}
+
+TEST(CASZstdArm, AllocationFailureIsNotReportedAsCorruption)
+{
+    /// zstd returns an error as the negated error code.
+    const auto failed_with = [](ZSTD_ErrorCode code) { return static_cast<size_t>(0) - static_cast<size_t>(code); };
+
+    const size_t out_of_memory = failed_with(ZSTD_error_memory_allocation);
+    ASSERT_TRUE(ZSTD_isError(out_of_memory));
+    EXPECT_EQ(zstdDecompressErrorCode(out_of_memory), DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY);
+    EXPECT_EQ(zstdDecompressErrorCode(failed_with(ZSTD_error_checksum_wrong)), DB::ErrorCodes::CORRUPTED_DATA);
+    /// A short output is not a zstd error.
+    EXPECT_EQ(zstdDecompressErrorCode(1), DB::ErrorCodes::CORRUPTED_DATA);
 }
 
 TEST(CASTextValueEscaping, ForwardSlashPinnedUnescaped)

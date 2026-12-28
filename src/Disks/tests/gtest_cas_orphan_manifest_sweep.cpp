@@ -436,9 +436,15 @@ TEST(CASOrphanManifestSweep, CursorPageRespectsDeleteBudget)
 
     const ManifestSweepResult result = sweepManifestCursorPageForTest(*store, "", /*list_budget*/100, /*delete_budget*/1);
     EXPECT_EQ(result.deleted, 1u);
+    EXPECT_FALSE(result.wrapped);
+    ASSERT_FALSE(result.next_cursor.empty());
     const bool first_exists = headExists(*backend, store->layout().manifestKey(ManifestId{ns, r1}));
     const bool second_exists = headExists(*backend, store->layout().manifestKey(ManifestId{ns, r2}));
     EXPECT_NE(first_exists, second_exists);
+    const ManifestSweepResult continued = sweepManifestCursorPageForTest(*store, result.next_cursor, /*list_budget*/100, /*delete_budget*/1);
+    EXPECT_TRUE(continued.wrapped);
+    EXPECT_TRUE(continued.next_cursor.empty());
+    EXPECT_EQ(continued.deleted, 1u);
 }
 
 TEST(CASOrphanManifestSweep, CursorPageRetainsRowlessBodyWithoutMountLease)
@@ -957,8 +963,7 @@ TEST(CASOrphanManifestSweep, LaterCatalogCutCannotSpliceOwnershipAuthority)
 /// minted either, because ids are state-derived and a writer that could derive `{E, T+2}` would have had
 /// to observe the seal first.
 ///
-/// `CasEventType::RefLateLogDetected` is retired WITH the detector -- pre-release, so a vocabulary entry
-/// nothing can emit is just dead surface. Soak scenario S38 (`s38_late_put_injection.py`) keeps its
+/// Soak scenario S38 (`s38_late_put_injection.py`) keeps its
 /// injection and FLIPS its assertion: from "the detection fired" to "the fence held" -- the late PUT's
 /// conditional create must LOSE to the occupied slot, with zero data loss and the namespace folding
 /// normally.

@@ -366,7 +366,6 @@ void DisksApp::registerCommands()
     command_descriptions.emplace("wc", makeCommandWordCount());
     command_descriptions.emplace("cas-fsck", makeCommandFsck());
     command_descriptions.emplace("cas-gc-dryrun", makeCommandCaGcDryRun());
-    command_descriptions.emplace("cas-gc-rebuild", makeCommandCaGcRebuild());
     command_descriptions.emplace("cas-inspect", makeCommandCaInspect());
     command_descriptions.emplace("cas-drop-member", makeCommandCaDropMember());
     command_descriptions.emplace("cas-migrate-pool", makeCommandCaMigratePool());

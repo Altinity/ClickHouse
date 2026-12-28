@@ -688,8 +688,7 @@ struct CompleteMPUInvalidPartOnceIngection : InjectionModel
 /// Injects an arbitrary AWSError<S3Errors> on DeleteObject -- used to drive the conditional-remove
 /// (`removeObjectIfTokenMatches`) outcome mapping: a 412-shaped error (exception name "PreconditionFailed",
 /// matched by `S3::isPreconditionFailedError`) must map to `ConditionalRemoveOutcome::TokenMismatch`, and a
-/// 404-shaped error (a `NO_SUCH_KEY`/`RESOURCE_NOT_FOUND`/`NO_SUCH_BUCKET` error type, matched by
-/// `S3::isNotFoundError`) must map to `ConditionalRemoveOutcome::NotFound`.
+/// `NoSuchKey` error must map to `ConditionalRemoveOutcome::NotFound`; another 404, such as `NoSuchBucket`, must not.
 struct DeleteObjectErrorInjection: InjectionModel
 {
     explicit DeleteObjectErrorInjection(Aws::Client::AWSError<Aws::S3::S3Errors> error_) : error(std::move(error_)) {}

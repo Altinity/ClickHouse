@@ -31,7 +31,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05004',
     name = '${CLICKHOUSE_DATABASE}_05004_cas_transactions',
-    path = '${CLICKHOUSE_DATABASE}_05004_cas_transactions_pool/');"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05004_cas_transactions_pool/');"
 
 ${CLICKHOUSE_CLIENT} --query "SYSTEM STOP MERGES t_cas_txn;"
 

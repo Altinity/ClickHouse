@@ -12,6 +12,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageFactory.h>
 #include <IO/S3/URI.h>
 #include <Interpreters/Context.h>
+#include <Poco/Exception.h>
 #include <Poco/String.h>
 #include <Poco/URI.h>
 #include <Poco/Util/MapConfiguration.h>
@@ -272,7 +273,8 @@ std::pair<ObjectStoragePtr, std::string> getOrCreateStorageAndKey(
                 *cfg,
                 config_prefix,
                 context,
-                /*skip_access_check*/ true,
+                /*run_access_check=*/false,
+                /*run_local_paths_check=*/false,
                 RemoteHostFilterCheck::None);
         });
 }
@@ -455,7 +457,25 @@ static std::optional<std::pair<DB::ObjectStoragePtr, std::string>> tryResolveObj
                 DB::ErrorCodes::BAD_ARGUMENTS, "Unsupported storage scheme '{}' in path '{}'", target_scheme_normalized, path);
         }
 
-        const std::string uri_to_check = target_scheme_normalized == "file" ? local_path_for_grant_check(target_decomposed.key) : path;
+        /// Source grant filters are matched against the exact string the caller passes, so a URI is
+        /// normalized here (as `ITableFunction::checkSourceAccessForURI` does); an invalid URI matches nothing.
+        std::string uri_to_check;
+        if (target_scheme_normalized == "file")
+        {
+            uri_to_check = local_path_for_grant_check(target_decomposed.key);
+        }
+        else
+        {
+            try
+            {
+                Poco::URI parsed(path);
+                parsed.normalize();
+                uri_to_check = parsed.toString();
+            }
+            catch (const Poco::Exception &) // NOLINT(bugprone-empty-catch)
+            {
+            }
+        }
         if (access_check)
             access_check->granted = context->getAccess()->isGrantedWithFilter(
                 access_check->access_type, AccessTypeObjects::toStringSource(*source), uri_to_check);

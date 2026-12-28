@@ -1,3 +1,4 @@
+import json
 import re
 import shlex
 import time
@@ -76,24 +77,25 @@ def _disks(node, query):
 # skipped (fail-safe), the run reports rerun with exactly these warnings, and the admin's live body holds the
 # slot until GC fences it: about one lease TTL plus a GC round. Tolerated until the stop waits for an in-flight renewal
 # before the farewell, a tracked follow-up.
-FAREWELL_SKIPPED_BY_A_RACING_STOP = (
-    "the slot does not hold this run's farewell; "
-    "the retirement is not verified; rerun SYSTEM CAS DROP POOL MEMBER"
-)
+FAREWELL_SKIPPED_BY_A_RACING_STOP = [
+    "the slot does not hold this run's farewell",
+    "the retirement is not verified; rerun SYSTEM CAS DROP POOL MEMBER",
+]
 
 # The result row of SYSTEM CAS DROP POOL MEMBER, in column order.
 REPORT_COLUMNS = [
+    "disk_name",
     "server_root_id",
+    "status",
+    "warnings",
     "namespaces_removed",
     "namespaces_already_removed",
-    "committed_refs_removed",
-    "precommits_removed",
-    "manifest_debris_removed",
-    "staging_objects_removed",
-    "mountpoint_objects_removed",
-    "member_retired",
-    "warnings",
     "namespaces_pending_gc",
+    "refs_removed",
+    "precommits_removed",
+    "manifests_deleted",
+    "staging_objects_deleted",
+    "mount_objects_deleted",
 ]
 
 
@@ -102,26 +104,27 @@ def _drop_member(node):
     # FAREWELL_SKIPPED_BY_A_RACING_STOP describes.
     for _ in range(90):
         try:
-            report_tsv = node.query(
-                "SYSTEM CAS DROP POOL MEMBER '{}' FROM DISK '{}'".format(SRID2, CA_DISK)
+            report_json = node.query(
+                "SYSTEM CAS DROP POOL MEMBER '{}' FROM DISK '{}'".format(SRID2, CA_DISK),
+                settings={"default_format": "JSONEachRow"},
             ).rstrip("\n")
         except Exception as e:
             if "alive or contended" not in str(e):
                 raise
             time.sleep(1.0)
             continue
-        fields = report_tsv.split("\t")
-        assert len(fields) == len(REPORT_COLUMNS), report_tsv
-        return report_tsv, dict(zip(REPORT_COLUMNS, fields))
+        report = json.loads(report_json)
+        assert list(report) == REPORT_COLUMNS, report_json
+        return report_json, report
     pytest.fail("decommission kept refusing: lease never lapsed within the bound")
 
 
-def _assert_retired_or_racing_stop(report, report_tsv):
-    if int(report["member_retired"]) == 1:
-        assert report["warnings"] == "", report_tsv
+def _assert_retired_or_racing_stop(report, report_json):
+    if report["status"] == "Ok":
+        assert report["warnings"] == [], report_json
     else:
-        # TSV escapes the apostrophe.
-        assert report["warnings"].replace("\\'", "'") == FAREWELL_SKIPPED_BY_A_RACING_STOP, report_tsv
+        assert report["status"] == "RetirementUnverified", report_json
+        assert report["warnings"] == FAREWELL_SKIPPED_BY_A_RACING_STOP, report_json
 
 
 MANIFESTS_PREFIX = POOL + "/cas/manifests/" + SRID2 + "/"
@@ -131,8 +134,8 @@ ROOTS_PREFIX = POOL + "/roots/" + SRID2 + "/"
 def _srid2_mount(node1):
     return tuple(
         node1.query(
-            "SELECT state, server_uuid FROM system.cas_mounts "
-            "WHERE server_root_id = '{}' AND disk = '{}'".format(SRID2, CA_DISK)
+            "SELECT toString(state), server_uuid FROM system.cas_pool_members "
+            "WHERE server_root_id = '{}' AND disk_name = '{}'".format(SRID2, CA_DISK)
         )
         .strip()
         .split("\t")
@@ -142,8 +145,8 @@ def _srid2_mount(node1):
 def _srid2_retirement(node1):
     return tuple(
         node1.query(
-            "SELECT state, retirement_verified FROM system.cas_mounts "
-            "WHERE server_root_id = '{}' AND disk = '{}'".format(SRID2, CA_DISK)
+            "SELECT toString(state), is_retirement_verified FROM system.cas_pool_members "
+            "WHERE server_root_id = '{}' AND disk_name = '{}'".format(SRID2, CA_DISK)
         )
         .strip()
         .split("\t")
@@ -154,11 +157,11 @@ def _retire_srid2(node1):
     # A rejoin needs a verified retirement, no catalog row left for GC and no object left under the id.
     # The test polls namespaces_pending_gc through the report of a rerun, which is safe only because node2 is
     # stopped; an operator runs SYSTEM CAS GC RUN after a verified run and does not rerun the decommission.
-    report_tsv = ""
+    report_json = ""
     for _ in range(60):
-        report_tsv, report = _drop_member(node1)
+        report_json, report = _drop_member(node1)
         if (
-            int(report["member_retired"]) == 1
+            report["status"] == "Ok"
             and int(report["namespaces_pending_gc"]) == 0
             and _count(MANIFESTS_PREFIX) == 0
             and _count(ROOTS_PREFIX) == 0
@@ -166,7 +169,7 @@ def _retire_srid2(node1):
             return
         node1.query("SYSTEM CAS GC RUN '{}'".format(CA_DISK))
         time.sleep(1.0)
-    pytest.fail("node2 never reached a drained, verified retirement: {}".format(report_tsv))
+    pytest.fail("node2 never reached a drained, verified retirement: {}".format(report_json))
 
 
 def _gc_rounds(nodes, rounds=3):
@@ -211,19 +214,18 @@ def test_drop_dead_pool_member_heals_the_pool():
 
     assert _count(BLOBS_PREFIX) > blobs_baseline, "expected content blobs after both nodes' inserts"
 
-    # (3b) T9: system.cas_mounts scopes the GC-health columns (is_leader et al.) to the
-    #      row for THIS server's own server_root_id; peer rows read NULL. Background GC (1s interval)
-    #      should have led at least one round on each node by now, but that is a background race, not
-    #      something this test synchronizes on directly -- poll rather than assume. For every disk
-    #      that reports any non-NULL is_leader row there must be exactly one such row, and it must
-    #      belong to the querying node's own server_root_id -- never a peer's.
+    # (3b) system.cas_gc reports the GC scheduler of THIS server only, under its own server_root_id;
+    #      a peer's scheduler never shows. A disk whose pool has several members still has one row per
+    #      disk. Background GC (1s interval) is started with the disk, so the row is there by now, but
+    #      poll rather than assume. Every disk with a scheduler (`state != 'Disabled'`) has exactly
+    #      one row, and it belongs to the querying node's own server_root_id.
     for node, own_srid in ((node1, SRID1), (node2, SRID2)):
         rows = []
         for _ in range(30):
             rows = (
                 node.query(
-                    "SELECT disk, server_root_id FROM system.cas_mounts "
-                    "WHERE is_leader IS NOT NULL ORDER BY disk"
+                    "SELECT disk_name, server_root_id FROM system.cas_gc "
+                    "WHERE state != 'Disabled' ORDER BY disk_name"
                 )
                 .strip()
                 .splitlines()
@@ -231,16 +233,16 @@ def test_drop_dead_pool_member_heals_the_pool():
             if rows:
                 break
             time.sleep(1.0)
-        assert rows, "expected at least one GC-health row with is_leader populated on {}".format(
+        assert rows, "expected at least one disk with a GC scheduler on {}".format(
             node.name
         )
         seen_disks = set()
         for row in rows:
             disk, srid = row.split("\t")
-            assert srid == own_srid, "peer server_root_id '{}' leaked GC health on disk '{}': {}".format(
+            assert srid == own_srid, "peer server_root_id '{}' shown for the GC scheduler of disk '{}': {}".format(
                 srid, disk, rows
             )
-            assert disk not in seen_disks, "duplicate non-NULL is_leader row for disk '{}': {}".format(
+            assert disk not in seen_disks, "duplicate GC row for disk '{}': {}".format(
                 disk, rows
             )
             seen_disks.add(disk)
@@ -256,7 +258,7 @@ def test_drop_dead_pool_member_heals_the_pool():
     #     aggregate to a single row for the equality assert.
     assert_eq_with_retry(
         node1,
-        "SELECT min(state != 'live') FROM system.cas_mounts WHERE server_root_id = '{}'".format(
+        "SELECT min(state != 'Live') FROM system.cas_pool_members WHERE server_root_id = '{}'".format(
             SRID2
         ),
         "1",
@@ -266,7 +268,7 @@ def test_drop_dead_pool_member_heals_the_pool():
 
     # (6) Decommission the dead member from node1 -- PHASE 1 of a two-phase heal. SYSTEM queries do
     #     not accept a FORMAT clause (ParserSystemQuery is not part of ParserQueryWithOutput), so parse
-    #     the default TSV row (REPORT_COLUMNS).
+    #     the row of `default_format = JSONEachRow` (REPORT_COLUMNS).
     #
     #     t2 is still `Live` at this point, so THIS call's normal drop path is what appends its
     #     removal terminal and moves its catalog row to `Removing` -- catalog deletion stays GC's job
@@ -280,11 +282,11 @@ def test_drop_dead_pool_member_heals_the_pool():
     #     fail-close direction, so the table saying "not live" does not guarantee the command is
     #     ready yet -- under sanitizer slowdowns the gap is wide enough to hit. Retry the command
     #     itself through the documented "wait for its lease to lapse" refusal, bounded.
-    report_tsv, report = _drop_member(node1)
-    assert report["server_root_id"] == SRID2, report_tsv
-    assert int(report["namespaces_removed"]) >= 1, report_tsv  # the drop half did its work
-    assert int(report["namespaces_pending_gc"]) >= 1, report_tsv  # GC owns the row now
-    _assert_retired_or_racing_stop(report, report_tsv)
+    report_json, report = _drop_member(node1)
+    assert report["server_root_id"] == SRID2, report_json
+    assert int(report["namespaces_removed"]) >= 1, report_json  # the drop half did its work
+    assert int(report["namespaces_pending_gc"]) >= 1, report_json  # GC owns the row now
+    _assert_retired_or_racing_stop(report, report_json)
 
     # (6b) PHASE 2: drive GC and re-run the decommission until no row is pending. Folding a fresh
     #      terminal and pruning its catalog row are two separate GC rounds by design (a fold-then-prune
@@ -295,12 +297,12 @@ def test_drop_dead_pool_member_heals_the_pool():
     #      Stage A's destructive-reclaim suppression, so this heals under the current Stage-A posture.
     for _ in range(30):
         node1.query("SYSTEM CAS GC RUN '{}'".format(CA_DISK))
-        report_tsv, report = _drop_member(node1)
-        _assert_retired_or_racing_stop(report, report_tsv)  # on every rerun
-        if int(report["namespaces_pending_gc"]) == 0 and int(report["member_retired"]) == 1:
+        report_json, report = _drop_member(node1)
+        _assert_retired_or_racing_stop(report, report_json)  # on every rerun
+        if int(report["namespaces_pending_gc"]) == 0 and report["status"] == "Ok":
             break
     else:
-        pytest.fail("pool never healed after driving GC: {}".format(report_tsv))
+        pytest.fail("pool never healed after driving GC: {}".format(report_json))
 
     # (7) node1's own data survives the whole flow untouched.
     assert int(node1.query("SELECT count() FROM t1")) == n1_count
@@ -310,12 +312,21 @@ def test_drop_dead_pool_member_heals_the_pool():
     # the control objects and tombstones the owner.
     assert (
         node1.query(
-            "SELECT state FROM system.cas_mounts WHERE server_root_id = '{}' AND disk = '{}'".format(
+            "SELECT toString(state) FROM system.cas_pool_members WHERE server_root_id = '{}' AND disk_name = '{}'".format(
                 SRID2, CA_DISK
             )
         ).strip()
-        == "retired"
+        == "Retired"
     )
+
+    # (8b) The offline tool prints the columns of the SQL row after `disk_name`, in the same order, one line per
+    # field; a retired member has no warning to print.
+    offline = _disks(node1, "cas-drop-member {}".format(SRID2))
+    printed = [line.split("=", 1) for line in offline.split("\n") if re.match(r"^[a-z_]+=", line)]
+    assert [name for name, _ in printed] == [c for c in REPORT_COLUMNS if c not in ("disk_name", "warnings")], offline
+    values = dict(printed)
+    assert values["status"] == "Ok", offline
+    assert values["server_root_id"] == SRID2, offline
 
     # (9) Drive GC (node1's background GC is already running against the shared pool) to reclaim
     #     node2's now-unreferenced content, then poll for the blob count to drain back to baseline --
@@ -324,7 +335,7 @@ def test_drop_dead_pool_member_heals_the_pool():
     #     pool, so a drain-to-baseline check is only meaningful after t1 is dropped too -- its survival
     #     was already proven byte-for-byte in step 7, so drop it now and demand the pool drain to
     #     EMPTY: node2's content via the decommission, t1's via the ordinary drop, no leftovers from
-    #     either. Then a read-only fsck over the drained pool must report clean (no dangling, no
+    #     either. Then a read-only fsck over the drained pool must report clean (no missing, no
     #     unaccounted objects).
     node1.query("DROP TABLE t1 SYNC")
     at_drop = _count(BLOBS_PREFIX)
@@ -349,15 +360,15 @@ def test_drop_dead_pool_member_heals_the_pool():
     rounds = int(
         node1.query(
             "SELECT count() FROM system.cas_gc_log "
-            "WHERE event_type = 'Finish' AND outcome = 'Success'"
+            "WHERE event_type = 'RoundFinish' AND status = 'Ok'"
         ).strip()
         or 0
     )
     assert rounds > 0, "no successful GC round ran at all"
     deleted = int(
         node1.query(
-            "SELECT sum(objects_deleted + manifests_deleted) "
-            "FROM system.cas_gc_log WHERE event_type = 'Finish'"
+            "SELECT sum(blobs_deleted + manifests_deleted) "
+            "FROM system.cas_gc_log WHERE event_type = 'RoundFinish'"
         ).strip()
         or 0
     )
@@ -368,27 +379,27 @@ def test_drop_dead_pool_member_heals_the_pool():
     # objects are the perpetual namespace janitor's job, not decommission's or GC's own destructive
     # round. t1's row is pruned the same way once dropped. That residue must DRAIN to zero -- the
     # janitor deletes one bounded page per round, so this is polled rather than read once -- and it
-    # must never be hard corruption on the way there, which is why `lifeless_keys` is checked on every
+    # must never be hard corruption on the way there, which is why `keys_unparsable` is checked on every
     # poll and not only at the end.
     for _ in range(RECLAIM_RETRIES):
         fsck = _disks(node1, "cas-fsck")
-        assert "lifeless_keys=0" in fsck, fsck
-        janitor_pending_match = re.search(r"\bjanitor_pending=(\d+)", fsck)
-        assert janitor_pending_match, "cas-fsck summary is missing the janitor_pending field: {}".format(fsck)
+        assert "keys_unparsable=0" in fsck, fsck
+        janitor_pending_match = re.search(r"\bnamespace_objects_pending_cleanup=(\d+)", fsck)
+        assert janitor_pending_match, "cas-fsck summary is missing the namespace_objects_pending_cleanup field: {}".format(fsck)
         if int(janitor_pending_match.group(1)) == 0:
             break
         time.sleep(RECLAIM_SLEEP)
 
-    assert "dangling=0" in fsck, fsck
-    assert "unaccounted=0" in fsck, fsck
+    assert "blobs_missing=0 manifests_missing_or_mismatched=0" in fsck, fsck
+    assert "blobs_unaccounted=0" in fsck, fsck
     assert int(janitor_pending_match.group(1)) == 0, (
         "the dead-life residue from the healed decommission and the t1 drop never drained: {}".format(fsck)
     )
 
     # (10) Re-run the same command: the owner carries a verified retirement, so the rerun is accepted
     #      and reports the member retired again.
-    report_tsv, report = _drop_member(node1)
-    _assert_retired_or_racing_stop(report, report_tsv)
+    report_json, report = _drop_member(node1)
+    _assert_retired_or_racing_stop(report, report_json)
 
 
 def test_drop_pool_member_rejected_on_readonly_disk():
@@ -420,12 +431,12 @@ def test_retired_member_rejoins_empty():
     # Start from a retired node2 whatever ran before: a stop of a stopped server only warns.
     node2.stop_clickhouse(kill=True)
     _retire_srid2(node1)
-    assert _srid2_retirement(node1) == ("retired", "1")
+    assert _srid2_retirement(node1) == ("Retired", "1")
 
     # Same uuid: the restart rejoins, then the member writes a table of its own.
     node2.start_clickhouse()
     state, old_uuid = _srid2_mount(node1)
-    assert state == "live"
+    assert state == "Live"
     node2.query("DROP TABLE IF EXISTS t3 SYNC")
     node2.query(
         "CREATE TABLE t3 (id Int64, s String) ENGINE = MergeTree() ORDER BY id "
@@ -434,20 +445,20 @@ def test_retired_member_rejoins_empty():
     node2.query("INSERT INTO t3 SELECT number, toString(number) FROM numbers(1000)")
     _gc_rounds([node1, node2])
     assert int(node2.query("SELECT count() FROM t3")) == 1000
-    assert _srid2_mount(node1) == ("live", old_uuid)
+    assert _srid2_mount(node1) == ("Live", old_uuid)
 
     node2.stop_clickhouse()
     _retire_srid2(node1)
-    assert _srid2_retirement(node1) == ("retired", "1")
+    assert _srid2_retirement(node1) == ("Retired", "1")
 
     # The same uuid comes back empty: the local table definition attaches with no rows and takes writes.
     node2.start_clickhouse()
-    assert _srid2_mount(node1) == ("live", old_uuid)
+    assert _srid2_mount(node1) == ("Live", old_uuid)
     assert int(node2.query("SELECT count() FROM t3")) == 0
     node2.query("INSERT INTO t3 SELECT number, toString(number) FROM numbers(10)")
     _gc_rounds([node1, node2])
     assert int(node2.query("SELECT count() FROM t3")) == 10
-    assert _srid2_mount(node1) == ("live", old_uuid)
+    assert _srid2_mount(node1) == ("Live", old_uuid)
 
     # A new uuid (the local uuid file regenerated) rejoins the same id, also empty.
     node2.stop_clickhouse()
@@ -455,12 +466,12 @@ def test_retired_member_rejoins_empty():
     node2.exec_in_container(["rm", "-f", "/var/lib/clickhouse/uuid"], user="root")
     node2.start_clickhouse()
     state, new_uuid = _srid2_mount(node1)
-    assert state == "live"
+    assert state == "Live"
     assert new_uuid != old_uuid
     assert int(node2.query("SELECT count() FROM t3")) == 0
     node2.query("INSERT INTO t3 SELECT number, toString(number) FROM numbers(10)")
     _gc_rounds([node1, node2])
     assert int(node2.query("SELECT count() FROM t3")) == 10
-    assert _srid2_mount(node1) == ("live", new_uuid)
+    assert _srid2_mount(node1) == ("Live", new_uuid)
 
     node2.query("DROP TABLE t3 SYNC")

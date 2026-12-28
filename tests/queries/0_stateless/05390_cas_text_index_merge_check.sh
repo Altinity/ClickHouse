@@ -11,21 +11,21 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CLIENT="${CLICKHOUSE_CLIENT} --allow_experimental_full_text_index=1"
 
 disk() {
-    echo "disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_$1', name = '${CLICKHOUSE_DATABASE}_$1', path = '${CLICKHOUSE_DATABASE}_$1_pool/')"
+    echo "disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_$1', name = '${CLICKHOUSE_DATABASE}_$1', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_$1_pool/')"
 }
 
-# Per manifest that was renamed to a final name: one build_publish under a tmp name, no repoint.
+# Per manifest that was renamed to a final name: one `RefPublish` under a tmp name, no repoint.
 counts() {
     ${CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
     ${CLIENT} -q "SELECT '$1', count() >= 1 AS moved, min(bp = 1 AND rp = 0) AS published_once FROM
-        (SELECT object_hash,
-                countIf(event_type = 'build_publish' AND startsWith(ref_name, 'tmp_')) AS bp,
-                countIf(event_type = 'ref_repoint') AS rp
+        (SELECT manifest_id,
+                countIf(event_type = 'RefPublish' AND startsWith(ref_name, 'tmp_')) AS bp,
+                countIf(event_type = 'RefRepoint') AS rp
          FROM system.cas_log
          WHERE disk_name = '${CLICKHOUSE_DATABASE}_$1'
-           AND event_type IN ('build_publish', 'ref_repoint', 'ref_move')
-         GROUP BY object_hash
-         HAVING countIf(event_type = 'ref_move') > 0)"
+           AND event_type IN ('RefPublish', 'RefRepoint', 'RefMove')
+         GROUP BY manifest_id
+         HAVING countIf(event_type = 'RefMove') > 0)"
 }
 
 check() {

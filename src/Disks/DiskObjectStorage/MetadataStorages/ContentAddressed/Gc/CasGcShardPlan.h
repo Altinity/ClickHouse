@@ -42,21 +42,6 @@ inline uint64_t blobShard(const BlobRef & ref, uint64_t gc_shards)
     return high64 % gc_shards;
 }
 
-/// Route a part-manifest cleanup bundle to a worker by its namespace-qualified `ManifestId`. Workers
-/// own disjoint ranges; routing by `ManifestRef` alone would merge cleanup work from two namespaces
-/// that happen to reuse the same reference components. `gc_shards == 1` routes every `ManifestId`
-/// to owner shard 0.
-///
-/// The hash mixes both the `root_namespace` string and the three `ManifestRef` components — the
-/// same mixing used by `std::hash<ManifestId>`. Two `ManifestId`s that share the same `ManifestRef`
-/// but carry different namespaces produce independent hash values and may route to different shards.
-///
-/// Properties:
-///   - Deterministic/stable: same inputs always yield the same shard.
-///   - Total: result is in [0, gc_shards).
-///   - Single-shard equivalence: gc_shards == 1 always returns 0.
-uint64_t manifestCleanupShard(const ManifestId & id, uint64_t gc_shards);
-
 /// Role split of a sharded GC round (`gc_shards > 1`):
 ///
 ///   - COORDINATOR (exactly one per round — the lease holder): owns input-seal, round-visibility,
@@ -65,9 +50,9 @@ uint64_t manifestCleanupShard(const ManifestId & id, uint64_t gc_shards);
 ///     can protect a blob assigned to ANY target shard, so an independent per-reducer fence is
 ///     unsafe. `Gc::fence` therefore stays the single coordinator fence over the entire universe.
 ///
-///   - REDUCERS / CLEANUP WORKERS (one per disjoint shard): own ONLY their shard's blob-target reduce
-///     (`foldDeltasIntoGeneration` for that shard) or part-manifest cleanup (`manifestCleanupShard`).
-///     Their key namespaces are disjoint, so two replicas may reduce DIFFERENT shards concurrently.
+///   - REDUCERS (one per disjoint shard): own ONLY their shard's blob-target reduce
+///     (`foldDeltasIntoGeneration` for that shard). The coordinator deletes part manifests itself.
+///     The reducers' key namespaces are disjoint, so two replicas may reduce DIFFERENT shards concurrently.
 ///     Reducer work needs NO lease: the lease is work-dedup only (see `CasGcScheduler`), not a
 ///     coordination primitive.
 

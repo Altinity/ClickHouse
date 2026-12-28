@@ -81,7 +81,9 @@
 #include <Storages/System/StorageSystemDDLWorkerQueue.h>
 #include <Storages/System/StorageSystemLicenses.h>
 #include <Storages/System/StorageSystemTimeZones.h>
-#include <Storages/System/StorageSystemContentAddressedMounts.h>
+#include <Storages/System/StorageSystemCasPoolMembers.h>
+#include <Storages/System/StorageSystemCasGc.h>
+#include <Storages/System/StorageSystemCasDisks.h>
 #include <Storages/System/StorageSystemDisks.h>
 #include <Storages/System/StorageSystemDiskTypes.h>
 #include <Storages/System/StorageSystemStoragePolicies.h>
@@ -273,9 +275,13 @@ void attachSystemTablesServer(ContextPtr context, IDatabase & system_database, b
     attachNoDescription<StorageSystemPartsColumns>(context, system_database, "parts_columns", "Contains a list of columns of all currently existing parts of all MergeTree tables. Each column is represented by a single row.");
     attachNoDescription<StorageSystemProjectionPartsColumns>(context, system_database, "projection_parts_columns", "Contains a list of columns of all currently existing projection parts of all MergeTree tables. Each column is represented by a single row.");
     attachNoDescription<StorageSystemDisks>(context, system_database, "disks", "Contains information about disks defined in the server configuration.");
-    attachNoDescription<StorageSystemContentAddressedMounts>(context, system_database, "cas_mounts",
-        "One row per content-addressed (CAS) mount slot: live lease state per server root id — who holds "
-        "which slot, renewal health, fenced/terminated state.");
+    attach<StorageSystemCasPoolMembers>(context, system_database, "cas_pool_members",
+        "One row per mount slot of the pool of each content-addressed (CAS) disk: who holds which slot, "
+        "its lease times, and whether it is terminated, fenced or retired. Read from the store.");
+    attach<StorageSystemCasDisks>(context, system_database, "cas_disks",
+        "One row per content-addressed (CAS) disk: its lifecycle state, writer epoch and lease renewal, read without any store request.");
+    attach<StorageSystemCasGc>(context, system_database, "cas_gc",
+        "One row per content-addressed (CAS) disk: what its GC does now, read without any store request.");
     attachNoDescription<StorageSystemStoragePolicies>(context, system_database, "storage_policies", "Contains information about storage policies and volumes defined in the server configuration.");
     attach<StorageSystemProcesses>(context, system_database, "processes", "Contains a list of currently executing processes (queries) with their progress.");
     attach<StorageSystemMetrics>(context, system_database, "metrics", "Contains metrics which can be calculated instantly, or have a current value. For example, the number of simultaneously processed queries or the current replica delay. This table is always up to date.");

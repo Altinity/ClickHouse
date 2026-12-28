@@ -11,7 +11,7 @@ void EventDispatcher::setSink(Sink sink_)
 {
     std::lock_guard<std::mutex> lock(mutex);
     sink = std::move(sink_);
-    has_sink.store(static_cast<bool>(sink), std::memory_order_release);
+    has_sink.store(sink.installed(), std::memory_order_release);
 }
 
 void EventDispatcher::emit(CasEvent event)
@@ -38,15 +38,23 @@ void EventDispatcher::emit(CasEvent event)
         {
             /// `sink` is set pre-traffic and never swapped concurrently with delivery, so reading it
             /// here without `mutex` is race-free.
-            if (sink)
+            if (sink.installed())
                 sink(std::move(next));
         }
         catch (...)
         {
             /// Contain the sink failure: dropping one audit event must not abandon the queued
             /// remainder nor leave `draining` stuck true (which would silently mute all future events).
-            DB::tryLogCurrentException("CasEventDispatcher",
-                "Content-addressed audit event sink threw; the event was dropped");
+            /// Building the logger name and message allocates and can itself throw; the loop must still
+            /// reach `draining = false`.
+            try
+            {
+                DB::tryLogCurrentException("CasEventDispatcher",
+                    "Content-addressed audit event sink threw; the event was dropped");
+            }
+            catch (...) // NOLINT(bugprone-empty-catch)
+            {
+            }
         }
         lock.lock();
     }

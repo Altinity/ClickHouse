@@ -35,8 +35,8 @@ using PartWriteTxnPtr = std::shared_ptr<PartWriteTxn>;
 ///                          `Present`+identity-match recovery rule fires only from here (or `Live`).
 ///   - `IdentityLost`     — the pool sentinels are authoritatively absent (both KeyAbsent), or a
 ///                          remount found the owner at another life: fail-loud and TERMINAL. The remount/GC workers self-exit;
-///                          matching-sentinel reappearance does NOT auto-revive it; recovery is a
-///                          restart or `SYSTEM CAS FORGET`.
+///                          matching-sentinel reappearance does NOT auto-revive it. A restart can come back
+///                          with an empty disk.
 ///   - `Vanished*`        — fully terminal truth: the data root was replaced by a foreign pool, or the
 ///                          disk was decommissioned by `FORGET`. Store-class access fails loud from here.
 enum class PoolLifecycle : uint8_t
@@ -68,9 +68,8 @@ using RuntimeWorkerFactory = std::function<ThreadFromGlobalPool(std::function<vo
 /// lower-layer header to describe its own dependencies.
 struct MountConfig
 {
-    /// The values of a pool opened without disk settings (unit tests); a disk defaults to 40000/10000.
-    std::chrono::milliseconds mount_lease_ttl_ms{30000};
-    std::chrono::milliseconds mount_renew_period{10000};
+    std::chrono::milliseconds mount_lease_ttl_ms{kDirectPoolMountLeaseTtlMs};
+    std::chrono::milliseconds mount_renew_period{kDefaultMountRenewPeriodMs};
     /// When false, tests drive `renewWatermarkOnce` explicitly. In production this flag enables both
     /// the merged mount-lease/build-watermark heartbeat and self-remount recovery.
     bool background_watermark = false;
@@ -124,8 +123,8 @@ struct MountConfig
 /// `deadline_boot_ms` from its own confirmed request's pre-I/O `CLOCK_BOOTTIME` anchor plus the lease
 /// TTL, never from the durable `expires_at_ms` stamp, which is a writer-stamped diagnostic only; a
 /// foreign owner, newer `writer_epoch`, or failed renewal latches `lost`. Mutable operations are
-/// allowed only while the latch is clear and the local deadline has not passed. The `writer_epoch` is
-/// the durable fencing token.
+/// allowed only while the latch is clear and the local deadline has not passed. The durable fencing token
+/// is the `writer_epoch` of the mount lease, which this struct does not hold.
 ///
 /// The fence uses `CLOCK_BOOTTIME`, not `CLOCK_MONOTONIC`: monotonic time does not advance while a VM is
 /// suspended, so a resumed sleeper would compute the same "not yet expired" verdict it had before the nap
@@ -135,8 +134,6 @@ struct MountConfig
 /// Container pause is already safe under either clock (the process is frozen, so no local check runs).
 struct MountFence
 {
-    UInt128 server_uuid{};
-    uint64_t writer_epoch = 0;
     /// Until something arms a real lease deadline, the permissive default allows mutations. UINT64_MAX =
     /// unarmed (never expires); otherwise a CLOCK_BOOTTIME-milliseconds instant.
     std::atomic<uint64_t> deadline_boot_ms{std::numeric_limits<uint64_t>::max()};
@@ -210,7 +207,7 @@ public:
     /// Publish the BOOTTIME deadline from a successful lease renewal.
     void setMountDeadline(uint64_t deadline_boot_ms);
     /// Arm a new lease incarnation and clear any loss latched for the prior incarnation.
-    void armMountFence(UInt128 server_uuid, uint64_t writer_epoch, uint64_t deadline_boot_ms);
+    void armMountFence(uint64_t deadline_boot_ms);
     /// Test-only interposition at the publication boundary between the re-armed generation and the
     /// live fence. A caller admitted from this hook must be refused: the old generation is already
     /// dead, while the new generation is not live until `lost` is cleared.
@@ -269,7 +266,7 @@ public:
 
     /// One-way terminal transition to `IdentityLost`, from `TransientNotLive` only (a compare-exchange
     /// FROM `TransientNotLive`, so it is idempotent and cannot fire from `Live`/`Vanished`). On the
-    /// transition it emits ONE WARN and one `CASIdentityLost` ProfileEvent. `IdentityLost` is a
+    /// transition it emits ONE WARN and one `CASDisksIdentityLost` ProfileEvent. `IdentityLost` is a
     /// fail-loud TERMINAL state — `remountTerminal` reports it, so the remount worker self-exits
     /// (and the GC scheduler self-exits, through `Pool`) at its next boundary; there is no demoted observer.
     /// It deliberately does NOT publish the `vanished_intent` latch (which is reserved for the `Vanished*`
@@ -296,7 +293,7 @@ public:
     /// One-way transition to a fully-terminal `Vanished` value (spec §3). Publishes the terminal-intent
     /// latch (so the runtime stops scheduling remount work and the remount loop exits at its next step
     /// boundary) if it is not already published, records `reason`, stores the state, then emits ONE WARN +
-    /// one `CASDataRootVanished` ProfileEvent. Idempotent: the first terminal STATE transition wins (a
+    /// one `CASDisksVanished` ProfileEvent. Idempotent: the first terminal STATE transition wins (a
     /// dedicated latch keyed separately from `vanished_intent`, because FORGET publishes that intent latch
     /// early at step 1). `which` MUST be one of the two `Vanished*` values (`VanishedReplaced` or
     /// `VanishedForgotten`). `reason` is retained and
@@ -315,8 +312,8 @@ public:
     const String & vanishedReason() const { return vanished_reason; }
 
     /// Wall-clock second (`system_clock`, seconds since epoch) at which the pool ENTERED its current
-    /// non-`Live` lifecycle state, or 0 while `Live`. This is the `since` the non-gated
-    /// `system.cas_mounts` lifecycle snapshot (spec §7) reports. Written (release) at each
+    /// non-`Live` lifecycle state, or 0 while `Live`. This is the value
+    /// `system.cas_disks.non_live_start_time` reports. Written (release) at each
     /// lifecycle edge — `noteLeaseLost`/`enterIdentityLost`/`enterVanished` set it to now, `noteRemounted`
     /// clears it to 0 — and by `setLifecycleForTest`, so a forced state carries a `since` indistinguishable
     /// from a naturally-reached one.
@@ -342,12 +339,26 @@ public:
     /// `Live` and the fence is not lost: the renewal keeps retrying and writes are paused. Empty while
     /// writes are admitted. I/O-free.
     std::optional<uint64_t> writesPausedSinceBootMs() const;
+    /// Counts `CASMountWritePauses` once per lease deadline that writes paused under. Cheap and lock-free, so
+    /// the renewal attempts and the lifecycle snapshot of every metrics update both call it.
+    void countWritePause() const;
+    /// Whether the mount fence is lost: writes are refused whatever the lifecycle says, for example while a forget
+    /// runs, when the pool stays `Live` until it vanishes.
+    bool mountFenceLost() const { return mount_fence.lost.load(std::memory_order_acquire); }
+
+    /// Milliseconds of write admission left under the armed lease deadline, after the room one write and the
+    /// safety margin need: 0 once writes are paused or the fence is lost, empty while no deadline is armed.
+    /// Reads only atomics, so it never waits on a renewal.
+    std::optional<uint64_t> writeAdmissionRemainingMs() const;
+
+    /// The renewal driver's state. Takes `driver_mutex`, which is never held across a store request.
+    RenewalDriverState renewalDriverState() const;
 
     /// TRUE once the pool has reached — or is being driven toward — a state on which the self-remount
     /// worker must stop: a published terminal `Vanished` intent (`vanished_intent` — set early by
     /// FORGET, or by a natural `enterVanished`, and already subsuming every settled `Vanished*` state since
     /// it is published before the state store) OR `IdentityLost` (a fail-loud TERMINAL state — no
-    /// demoted observer; recovery is restart or FORGET). Consulted by `scheduleRemount` before arming and by
+    /// demoted observer, no recovery in this process). Consulted by `scheduleRemount` before arming and by
     /// the remount loop at every step boundary. (The GC scheduler applies the same three-way test through
     /// `Pool`.)
     bool remountTerminal() const
@@ -408,8 +419,10 @@ public:
     void renewerReset();
     void startBackgroundWorkers(std::chrono::milliseconds period);
     void stopBackgroundWorkers();
-    /// Latch a recovery generation. Persistent remount ownership means this never constructs a thread.
-    void scheduleRemount();
+    /// Latch a recovery generation. Returns true iff this call latched one for started workers: after shutdown
+    /// began or on a terminal mount nothing is latched, and before `startBackgroundWorkers` the result is false.
+    /// Persistent remount ownership means this never constructs a thread.
+    bool scheduleRemount();
     bool scheduleRemountForTest();
     void beginShutdownForTest();
     /// Return how many times `scheduleRemount` was entered, including calls refused by the background
@@ -440,7 +453,7 @@ public:
 
     /// Forward renewer events to the injected sink. The sink is held by reference so it observes the
     /// owning pool's current event routing for the runtime's entire lifetime.
-    void emitEvent(CasEvent && e) const { if (event_sink) event_sink(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink.installed()) event_sink(std::move(e)); }
 
 private:
     class DriverLease
@@ -571,6 +584,8 @@ private:
     /// `fenceGeneration`/`checkFenceOrThrow`.
     std::atomic<uint64_t> fence_generation{0};
     std::atomic<bool> writes_paused_warned{false};
+    /// The latest lease deadline a write pause was counted under, zero before the first; only moves forward.
+    mutable std::atomic<uint64_t> write_pause_counted_deadline{0};
     std::function<void()> arm_mount_fence_interposition_hook_for_test;
 
     /// The pool lifecycle condition. Starts `Live`. Non-terminal transitions

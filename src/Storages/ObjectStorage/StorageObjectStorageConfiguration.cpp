@@ -114,6 +114,7 @@ void StorageObjectStorageConfiguration::initialize(
     else if (auto named_collection = tryGetNamedCollectionWithOverrides(engine_args, local_context, true, nullptr, table_id))
     {
         fromNamedCollection(*named_collection, local_context);
+        initialized_from_named_collection = true;
 
         /// A base-URL setting (e.g. `s3_base`) rewrote a relative URL coming from the named
         /// collection. Materialize the resolved URL back into the engine args as a `url='...'`

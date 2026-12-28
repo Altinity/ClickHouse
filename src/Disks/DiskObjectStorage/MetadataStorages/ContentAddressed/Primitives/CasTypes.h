@@ -139,6 +139,9 @@ struct PublishPolicy
 {
     /// The manifest the ref must still name for an intended repoint; unset = first-time commit.
     std::optional<ManifestRef> expected;
+    /// A precommit of the same ref that protects blobs this build did not upload itself. Unless it is
+    /// still live, the promote fails with write-retry-later. Unset = no such blobs.
+    std::optional<ManifestRef> protecting_precommit;
 
     static PublishPolicy create() { return {}; }
     static PublishPolicy replaceIfCurrent(ManifestRef expected_)

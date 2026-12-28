@@ -20,7 +20,7 @@ TEST(CASEnvelope, BlobRoundTripNoExtensions)
     h.build_id = 0x33;
     const std::string obj = encodeEnvelopeHeader(h, 256) + payload;
 
-    const EnvelopeHeader d = decodeEnvelopeHeader(obj, obj.size(), ObjectKind::Blob);
+    const EnvelopeHeader d = decodeEnvelopeHeader(obj, ObjectKind::Blob);
     EXPECT_EQ(d.kind, ObjectKind::Blob);
     EXPECT_EQ(d.compatibility_version, G_WRITE_FLOOR);
     EXPECT_FALSE(d.provenance.has_value());    /// none set -> the ts/by/op/ch keys are absent
@@ -48,8 +48,8 @@ TEST(CASEnvelope, IncarnationZoneDoesNotAffectPayload)
     const std::string hb = encodeEnvelopeHeader(b, 256);
     EXPECT_NE(ha, hb);   /// headers differ (incarnation zone)
 
-    const EnvelopeHeader da = decodeEnvelopeHeader(ha + payload, ha.size() + payload.size(), ObjectKind::Blob);
-    const EnvelopeHeader db = decodeEnvelopeHeader(hb + payload, hb.size() + payload.size(), ObjectKind::Blob);
+    const EnvelopeHeader da = decodeEnvelopeHeader(ha + payload, ObjectKind::Blob);
+    const EnvelopeHeader db = decodeEnvelopeHeader(hb + payload, ObjectKind::Blob);
     EXPECT_EQ((ha + payload).substr(payloadOffset(da)), payload);
     EXPECT_EQ((hb + payload).substr(payloadOffset(db)), payload);
 }

@@ -17,6 +17,7 @@ import pytest
 
 from helpers.client import QueryRuntimeException
 from helpers.cluster import ClickHouseCluster
+from helpers.test_tools import assert_eq_with_retry
 
 cluster = ClickHouseCluster(__file__)
 
@@ -370,9 +371,23 @@ def test_backup_to_s3_ranged_copy_spans_several_parts():
     node.query(f"DROP TABLE {restored} SYNC")
 
 
+def active_disks(node, table):
+    return node.query(
+        f"SELECT DISTINCT disk_name FROM system.parts "
+        f"WHERE database = currentDatabase() AND table = '{table}' AND active ORDER BY disk_name"
+    ).split()
+
+
+def check_table(node, table):
+    return node.query(
+        f"CHECK TABLE {table} SETTINGS check_query_single_value_result = 1"
+    ).strip()
+
+
 def test_move_partition_from_cas_to_s3_disk_with_empty_arrays():
     """A zero-size `.bin` still becomes a blob: `partFileMustStayBlob` keys on the file name, not
-    the size. Moving it off a CAS disk must copy it through buffers.
+    the size. Moving it off a CAS disk must copy it through buffers. The part then moves back to
+    the CAS disk and must hold the same rows.
     """
     node = cluster.instances["node"]
     table = "cas_move_empty_arrays"
@@ -398,10 +413,12 @@ def test_move_partition_from_cas_to_s3_disk_with_empty_arrays():
         f"SELECT count(), sum(cityHash64(s)), sum(length(empty)) FROM {table}"
     ).strip()
 
+    assert active_disks(node, table) == ["disk_cas_backup_s3"]
     node.query(
         f"ALTER TABLE {table} MOVE PARTITION tuple() TO DISK 'backup_disk_s3'",
         query_id=query_id,
     )
+    assert active_disks(node, table) == ["backup_disk_s3"]
 
     events = transfer_events(node, query_id)
     assert (events["server_side_part_copy"], events["server_side_object_copy"]) == (0, 0), (
@@ -415,12 +432,62 @@ def test_move_partition_from_cas_to_s3_disk_with_empty_arrays():
         ).strip()
         == expected
     )
+    assert check_table(node, table) == "1"
+
+    node.query(
+        f"ALTER TABLE {table} MOVE PARTITION tuple() TO DISK 'disk_cas_backup_s3'"
+    )
+    assert active_disks(node, table) == ["disk_cas_backup_s3"]
     assert (
         node.query(
-            f"CHECK TABLE {table} SETTINGS check_query_single_value_result = 1"
+            f"SELECT count(), sum(cityHash64(s)), sum(length(empty)) FROM {table}"
         ).strip()
-        == "1"
+        == expected
     )
+    assert check_table(node, table) == "1"
+
+    node.query(f"DROP TABLE {table} SYNC")
+
+
+def test_ttl_move_from_cas_to_s3_disk():
+    """A background TTL move off a CAS disk copies the file contents, like `MOVE PARTITION`.
+    The `plain` volume does not apply TTL on insert, so the part starts on the CAS disk.
+    """
+    node = cluster.instances["node"]
+    table = "cas_ttl_move"
+    fingerprint = f"SELECT count(), sum(cityHash64(k, s, empty)) FROM {table}"
+
+    node.query(f"DROP TABLE IF EXISTS {table} SYNC")
+    node.query(
+        f"""
+        CREATE TABLE {table} (k UInt64, d DateTime, s String, empty Array(UInt32))
+        ENGINE = MergeTree ORDER BY k
+        TTL d + INTERVAL 1 DAY TO VOLUME 'plain'
+        SETTINGS storage_policy = 'cas_then_plain', min_bytes_for_wide_part = 0
+        """
+    )
+    node.query(f"SYSTEM STOP MOVES {table}")
+    node.query(
+        f"""
+        INSERT INTO {table}
+        SELECT number, now() - INTERVAL 2 DAY, randomPrintableASCII(64), []
+        FROM numbers({NUM_ROWS})
+        """
+    )
+    expected = node.query(fingerprint).strip()
+    assert active_disks(node, table) == ["disk_cas_backup_s3"]
+
+    node.query(f"SYSTEM START MOVES {table}")
+    assert_eq_with_retry(
+        node,
+        f"SELECT DISTINCT disk_name FROM system.parts "
+        f"WHERE database = currentDatabase() AND table = '{table}' AND active",
+        "backup_disk_s3",
+        retry_count=120,
+    )
+
+    assert node.query(fingerprint).strip() == expected
+    assert check_table(node, table) == "1"
 
     node.query(f"DROP TABLE {table} SYNC")
 

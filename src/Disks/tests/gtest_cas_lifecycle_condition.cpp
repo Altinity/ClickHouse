@@ -26,6 +26,7 @@ extern const int INVALID_STATE;
 
 using namespace DB::Cas;
 using DB::Cas::tests::CountingBackend;
+using DB::Cas::tests::isTypedEvent;
 
 namespace
 {
@@ -131,11 +132,20 @@ TEST(CASLifecycleCondition, SentinelsDeletedEntersIdentityLostTerminal)
     /// Both sentinels gone (other objects may or may not remain — rev.8 does not distinguish).
     deleteKeyReturningBody(*backend, meta_key);
     deleteKeyReturningBody(*backend, owner_key);
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent event) { events->push(std::move(event)); });
 
     /// Even from `Live` (no fence trip), a direct remount attempt transitions through `TransientNotLive`
     /// and enters `IdentityLost` at step 0 — WITHOUT reaching `claimOwnerOrThrow`.
     EXPECT_FALSE(store->tryRemountOnce());
     EXPECT_EQ(store->lifecycle(), PoolLifecycle::IdentityLost);
+    {
+        const std::vector<CasEvent> remounts = events->typed(CasLogEventType::MountRemount);
+        ASSERT_EQ(remounts.size(), 1u);
+        EXPECT_TRUE(isTypedEvent(remounts[0], CasLogEventType::MountRemount, CasEventStatus::Failed));
+        EXPECT_EQ(remounts[0].reason, CasReasonCode::PoolIdentityLost);
+        EXPECT_TRUE(remounts[0].error.starts_with("pool_identity_probe: ")) << remounts[0].error;
+    }
     EXPECT_FALSE(store->isVanished()) << "IdentityLost is a distinct terminal, not a Vanished state";
 
     /// store()-class access now fails loud with the typed lifecycle error.
@@ -146,6 +156,12 @@ TEST(CASLifecycleCondition, SentinelsDeletedEntersIdentityLostTerminal)
     backend->resetCounts();
     EXPECT_FALSE(store->tryRemountOnce());
     EXPECT_EQ(store->lifecycle(), PoolLifecycle::IdentityLost);
+    {
+        const std::vector<CasEvent> remounts = events->typed(CasLogEventType::MountRemount);
+        ASSERT_EQ(remounts.size(), 2u);
+        EXPECT_EQ(remounts[1].status, CasEventStatus::Failed);
+        EXPECT_EQ(remounts[1].reason, CasReasonCode::PoolIdentityLost);
+    }
     EXPECT_EQ(backend->writeTotal(), 0u) << "a terminal-IdentityLost gate probe must never claim, allocate, or write";
     EXPECT_GE(backend->headCount(meta_key), 1u) << "the gate still probes _pool_meta authoritatively";
 }
@@ -189,14 +205,53 @@ TEST(CASLifecycleCondition, PoolMetaForeignPoolIdEntersVanishedReplacedImmediate
     PoolMeta foreign = decodePoolMeta(got->bytes);
     foreign.pool_id = foreign.pool_id + DB::UInt128(1);
     ASSERT_TRUE(std::holds_alternative<Committed>((*op).replace(meta_key, encodePoolMeta(foreign), got->etag, Retry::once())));
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent event) { events->push(std::move(event)); });
 
     EXPECT_FALSE(store->tryRemountOnce());
     EXPECT_EQ(store->lifecycle(), PoolLifecycle::VanishedReplaced);
     EXPECT_TRUE(store->isVanished());
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::INVALID_STATE, [&] { store->throwIfLifecycleTerminal(); });
+
+    /// A later attempt on the vanished pool does nothing and says so.
+    EXPECT_FALSE(store->tryRemountOnce());
+    const std::vector<CasEvent> remounts = events->typed(CasLogEventType::MountRemount);
+    ASSERT_EQ(remounts.size(), 2u);
+    EXPECT_EQ(remounts[0].status, CasEventStatus::Conflict);
+    EXPECT_EQ(remounts[0].reason, CasReasonCode::PoolReplaced);
+    EXPECT_TRUE(remounts[0].error.starts_with("pool_identity_probe: ")) << remounts[0].error;
+    EXPECT_EQ(remounts[1].status, CasEventStatus::Skipped);
+    EXPECT_EQ(remounts[1].reason, CasReasonCode::PoolVanished);
 }
 
-/// (c) [B6] trap: `_pool_meta` present, pool_id + blob_header_len match, but `algos_used` differs → NOT a
+/// A replaced `_pool_meta` found while a FORGET has published its intent is not settled as `Vanished(replaced)`:
+/// FORGET's own terminal transition owns the reason. The row says so.
+TEST(CASLifecycleCondition, ForeignPoolIdDuringAForgetIsSkippedAsForgetInProgress)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = DB::Cas::tests::openPoolForTest(backend);
+    const String meta_key = store->layout().poolMetaKey();
+    DB::Cas::tests::OperationForTest op(*backend);
+    const auto got = (*op).read(meta_key, Retry::once());
+    ASSERT_TRUE(got.has_value());
+    PoolMeta foreign = decodePoolMeta(got->bytes);
+    foreign.pool_id = foreign.pool_id + DB::UInt128(1);
+    ASSERT_TRUE(std::holds_alternative<Committed>((*op).replace(meta_key, encodePoolMeta(foreign), got->etag, Retry::once())));
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent event) { events->push(std::move(event)); });
+    store->publishVanishedIntentForTest();
+
+    EXPECT_FALSE(store->tryRemountOnce());
+
+    EXPECT_NE(store->lifecycle(), PoolLifecycle::VanishedReplaced) << "FORGET, not the remount, settles the terminal state";
+    const std::vector<CasEvent> remounts = events->typed(CasLogEventType::MountRemount);
+    ASSERT_EQ(remounts.size(), 1u);
+    EXPECT_EQ(remounts[0].status, CasEventStatus::Skipped);
+    EXPECT_EQ(remounts[0].reason, CasReasonCode::ForgetInProgress);
+    EXPECT_EQ(remounts[0].error_code, 0);
+}
+
+/// (c) trap: `_pool_meta` present, pool_id + blob_header_len match, but `algos_used` differs → NOT a
 /// replacement (`algos_used` is legally mutable); the existing recovery proceeds and the pool returns to
 /// `Live`.
 TEST(CASLifecycleCondition, PoolMetaAlgosUsedDifferIsNotReplacementRecoveryProceeds)
@@ -209,7 +264,7 @@ TEST(CASLifecycleCondition, PoolMetaAlgosUsedDifferIsNotReplacementRecoveryProce
     const auto got = (*op).read(meta_key, Retry::once());
     ASSERT_TRUE(got.has_value());
     PoolMeta mutated = decodePoolMeta(got->bytes);
-    /// pool_id + blob_header_len UNCHANGED; only `algos_used` gains a member (a mutable field, [B6]).
+    /// pool_id + blob_header_len UNCHANGED; only `algos_used` gains a member (a mutable field).
     const auto extra = static_cast<uint8_t>(BlobHashAlgo::XXH3_128);
     ASSERT_FALSE(std::binary_search(mutated.algos_used.begin(), mutated.algos_used.end(), extra));
     mutated.algos_used.push_back(extra);

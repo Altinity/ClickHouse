@@ -2,6 +2,7 @@
 
 #include "config.h"
 
+#include <Disks/tests/cas_scoped_test_directory.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedSettings.h>
@@ -15,6 +16,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPoolMetaFormat.h>
@@ -71,6 +73,28 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
+namespace DB::Cas::tests
+{
+
+/// Call first inside a death statement. A dying child is dumped through the kernel's core handler even with a
+/// zero core limit when `core_pattern` is a pipe; a non-dumpable child skips that.
+inline void noCoreDump()
+{
+#if defined(__linux__)
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
+}
+
+}
+
+/// `EXPECT_DEATH` / `ASSERT_DEATH` whose forked child first calls `noCoreDump`; the parent is untouched.
+#define CAS_EXPECT_DEATH(statement, matcher) EXPECT_DEATH({ ::DB::Cas::tests::noCoreDump(); statement; }, matcher)
+#define CAS_ASSERT_DEATH(statement, matcher) ASSERT_DEATH({ ::DB::Cas::tests::noCoreDump(); statement; }, matcher)
+
 /// Per-TU extern declarations for the `ContentAddressedSetting` entries this header's helpers use --
 /// the established pattern for `BaseSettings`-derived classes in this codebase (see e.g.
 /// `RegisterDiskCache.cpp`'s `namespace FileCacheSetting` block): the entries are DEFINED once in
@@ -108,6 +132,24 @@ inline String tokenText(const std::optional<Etag> & token)
 
 namespace DB::Cas::tests
 {
+
+/// The `DB::Exception` code `call` throws, -1 for any other exception, 0 when it returns.
+inline int exceptionCodeOf(const std::function<void()> & call)
+{
+    try
+    {
+        call();
+    }
+    catch (const DB::Exception & e)
+    {
+        return e.code();
+    }
+    catch (...)
+    {
+        return -1;
+    }
+    return 0;
+}
 
 /// A `CasRequests` over an always-open fence, for a fixture that has a backend but no mounted pool.
 /// Every operation admitted from it holds a reference to it, so it must be named and outlive them.
@@ -305,6 +347,17 @@ private:
     std::vector<uint64_t> values;
 };
 
+/// Whether `event` is a typed event of `type` with `status`.
+inline bool isTypedEvent(const CasEvent & event, CasLogEventType type, CasEventStatus status)
+{
+    return event.event_type == type && event.status == status;
+}
+
+inline bool isTypedEvent(const CasEvent & event, CasLogEventType type)
+{
+    return event.event_type == type;
+}
+
 /// Heap-owned event log for an `event_sink`-shaped test hook: a hook that pushed into a stack-local
 /// vector would read (or write) a dead frame if a background completion outlives the test -- a `Pool`'s
 /// own detached publish can hold `shared_from_this()` past the test function's return, and its farewell
@@ -323,6 +376,16 @@ public:
     {
         std::lock_guard lock(mutex);
         return values;
+    }
+    /// The typed events of `type`, in delivery order.
+    std::vector<CasEvent> typed(CasLogEventType type) const
+    {
+        std::lock_guard lock(mutex);
+        std::vector<CasEvent> result;
+        for (const CasEvent & event : values)
+            if (event.event_type == type)
+                result.push_back(event);
+        return result;
     }
 
 private:
@@ -478,7 +541,7 @@ inline DB::ObjectStoragePtr makeLocalObjectStorageForTest()
         throw std::runtime_error("cannot create test object storage root " + root + ": " + ec.message());
 
     DB::LocalObjectStorageSettings settings("test", root, /*read_only_=*/false);
-    return std::make_shared<DB::LocalObjectStorage>(std::move(settings));
+    return ownedByDirectory(std::make_shared<DB::LocalObjectStorage>(std::move(settings)), root);
 }
 
 /// Anchor a key under an object storage's own root, for the `Mode::Native` tests.
@@ -1120,12 +1183,14 @@ inline bool runRoundsUntilAbsent(
     return blobAbsent(backend, layout, hash);
 }
 
-/// The CURRENT condemned entries for `shard`, read from the adopted fold seal's `blob_target_runs`
-///: the round no longer writes a separate retired-list object — condemned
-/// entries RIDE the source-edge run as `RunMarker::Condemned` sentinel rows at the zero-sentinel key. This reads
-/// the seal at (snap_generation, snap_attempt), opens every run for `shard`, and reconstructs the
-/// `RetiredEntry` shape (hash from the run key, the rest from the decoded `CondemnedRow`). Empty when
-/// gc/state / the seal / the runs are absent. Used by ack-floor tests to assert pending/condemn state.
+/// Returns the condemned blob entries for `shard` from the runs referenced by the fold seal selected by `<pool-prefix>/gc/state`.
+/// Condemned entries ride the source-edge run as `RunMarker::Condemned` rows at the zero-sentinel key
+/// (`source_id = 0`). The helper reads the seal at (snap_generation, snap_attempt), opens each of its
+/// `blob_target_runs` for `shard`, and builds a `RetiredEntry` with kind `Blob` from each `Condemned`
+/// record (ref, token, size, condemn_round, delete_pending, standing). The result is empty when
+/// `<pool-prefix>/gc/state` is absent, `snap_generation` is `0`, the seal is absent, or no run for `shard`
+/// contains a `Condemned` row. The helper throws `CORRUPTED_DATA` if a matching run named by the seal is
+/// absent. GC tests use the entries to assert pending and condemned state.
 inline std::vector<DB::Cas::RetiredEntry> currentRetiredSet(
     DB::Cas::Backend & backend, const DB::Cas::Layout & layout, uint64_t shard)
 {
@@ -1195,7 +1260,7 @@ inline DB::Cas::Etag displaceObjectToken(
         throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "displaceObjectToken: object {} absent", key);
 
     DB::Cas::EnvelopeHeader header =
-        DB::Cas::decodeEnvelopeHeader(got->bytes, got->bytes.size(), kind);
+        DB::Cas::decodeEnvelopeHeader(got->bytes, kind);
     /// A fresh, distinct incarnation_tag forces a distinct body so the displaced incarnation differs.
     header.incarnation_tag = header.incarnation_tag + DB::UInt128(1);
     /// Re-encode at the SAME header length the object was decoded with (the v3 pad target).
@@ -2163,6 +2228,24 @@ public:
         return InMemoryBackend::remove(key, expected_value, access);
     }
 
+    /// A conditional delete has the same per-key verb for a single key and for a batch. Keep the
+    /// request boundary in the journal, and let single-key fixtures intercept their usual remove.
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, DB::Cas::TransportAccess & access) override
+    {
+        if (removals.size() <= 1)
+            return Backend::removeManyIfTokensMatch(removals, access);
+
+        std::vector<String> keys;
+        keys.reserve(removals.size());
+        for (const auto & removal : removals)
+            keys.push_back(removal.key);
+        append(JournalVerb::Remove, std::move(keys), {});
+        for (const auto & removal : removals)
+            tick(delete_counts, delete_total, removal.key);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    }
+
     /// One `removeManyWriteOnce` call is one bulk-delete request that names every key it carried; the
     /// per-key `delete_counts` grow by one for each key named, exactly as a single-key `remove` would,
     /// so `deleteCount(key)` reads the same whichever verb deleted it.
@@ -2364,6 +2447,49 @@ private:
     uint64_t publish_total = 0;
 };
 
+/// Whether `ms` is a pause after the `n`-th clean lost race of one call: `base <= ms <= base + base / 4`, with
+/// `base = min(750, 40 * (n - 1))`, so the first is exactly 0.
+inline ::testing::AssertionResult isConflictPause(uint64_t ms, uint32_t n)
+{
+    const uint64_t base = std::min<uint64_t>(750, 40ull * (n - 1));
+    if (ms >= base && ms <= base + base / 4)
+        return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << ms << " ms is not the pause after clean loss " << n << ": expected ["
+                                         << base << ", " << base + base / 4 << "]";
+}
+
+/// The requests on `key` as one letter each (`R` read, `H` head, `W` write), with a mark labelled
+/// `pause` as `P`. Requests between a `rival{` mark and the next `}rival` mark are left out, so a test
+/// sees only its own caller's requests and where a competitor's commits fell among them.
+inline String renderOwnRequests(const CountingBackend & backend, const String & key)
+{
+    String out;
+    bool in_rival = false;
+    for (const JournalEntry & entry : backend.journal())
+    {
+        if (entry.verb == JournalVerb::Mark)
+        {
+            if (entry.detail == "rival{")
+                in_rival = true;
+            else if (entry.detail == "}rival")
+                in_rival = false;
+            else if (entry.detail == "pause" && !in_rival)
+                out += 'P';
+            continue;
+        }
+        if (in_rival || entry.keys != std::vector<String>{key})
+            continue;
+        switch (entry.verb)
+        {
+            case JournalVerb::Read: out += 'R'; break;
+            case JournalVerb::Head: out += 'H'; break;
+            case JournalVerb::Write: out += 'W'; break;
+            default: out += '?'; break;
+        }
+    }
+    return out;
+}
+
 /// Runs a hook once, on the first HEAD of one key after `armOnHead`, before that HEAD is served and with no
 /// backend lock held. A writer that commits there lands after the round's cut and before the redelete
 /// observes the blob.
@@ -2394,6 +2520,169 @@ private:
     std::mutex hook_mutex;
     String hooked_key;
     std::function<void()> on_head;
+};
+
+/// Runs a callback once, on the calling thread, before or after the first `GET` of a matching key is served, can
+/// hold one `GET` until the test releases it, and can wait until one `GET` has entered the hold or been served. Callbacks may write through the pool; each is dropped after it fires.
+class GetHookBackend : public HeadHookBackend
+{
+public:
+    void armBeforeGet(std::function<bool(const String &)> key_predicate, std::function<void()> callback)
+    {
+        std::lock_guard lock(get_hook_mutex);
+        get_hook_predicate = std::move(key_predicate);
+        get_hook_callback = std::move(callback);
+    }
+
+    /// Fires after the `GET` is served and before its answer returns, so the answer does not see what `callback`
+    /// writes. The predicate also gets whether the key was found.
+    void armAfterGet(std::function<bool(const String &, bool)> key_predicate, std::function<void()> callback)
+    {
+        std::lock_guard lock(get_hook_mutex);
+        after_get_predicate = std::move(key_predicate);
+        after_get_callback = std::move(callback);
+    }
+
+    /// Holds the first `GET` of a matching key, before it is journaled or served, until `releaseHeldGet`. A `GET`
+    /// issued from inside a callback is never held, and one that arrives after the release passes at once.
+    void holdGet(std::function<bool(const String &)> key_predicate)
+    {
+        std::lock_guard lock(get_hook_mutex);
+        hold_predicate = std::move(key_predicate);
+        hold_released = false;
+        held_thread.reset();
+    }
+
+    void releaseHeldGet()
+    {
+        std::lock_guard lock(get_hook_mutex);
+        hold_released = true;
+        hold_cv.notify_all();
+    }
+
+    /// True until a `GET` matches the predicate of `holdGet`.
+    bool holdArmed() const
+    {
+        std::lock_guard lock(get_hook_mutex);
+        return static_cast<bool>(hold_predicate);
+    }
+
+    /// The thread that issued the `GET` the hold caught, once one did; kept after the release.
+    std::optional<std::thread::id> heldGetThread() const
+    {
+        std::lock_guard lock(get_hook_mutex);
+        return held_thread;
+    }
+
+    /// Returns once a `GET` has entered the hold. The wait is bounded only to turn a hang into an error.
+    void waitForHeldGet()
+    {
+        std::unique_lock lock(get_hook_mutex);
+        if (!hold_cv.wait_for(lock, std::chrono::seconds(20), [this] { return held_thread.has_value(); }))
+            throw std::runtime_error("no GET entered the hold");
+    }
+
+    /// Watches for the first `GET` of a matching key not issued from inside a callback; `waitForWatchedGet` returns
+    /// once that `GET` has been served. The wait is bounded only to turn a hang into an error.
+    void watchGet(std::function<bool(const String &)> key_predicate)
+    {
+        std::lock_guard lock(get_hook_mutex);
+        watch_predicate = std::move(key_predicate);
+        watched_served = false;
+    }
+
+    void waitForWatchedGet()
+    {
+        std::unique_lock lock(get_hook_mutex);
+        if (!hold_cv.wait_for(lock, std::chrono::seconds(20), [this] { return watched_served; }))
+            throw std::runtime_error("the watched GET was never served");
+    }
+
+    std::optional<DB::Cas::Backend::Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        std::function<void()> fire;
+        bool held = false;
+        bool watched = false;
+        {
+            std::lock_guard lock(get_hook_mutex);
+            if (get_hook_callback && get_hook_predicate(key))
+            {
+                fire = std::move(get_hook_callback);
+                get_hook_callback = nullptr;
+                get_hook_predicate = nullptr;
+            }
+            if (!insideCallback() && hold_predicate && hold_predicate(key))
+            {
+                hold_predicate = nullptr;
+                held = true;
+                held_thread = std::this_thread::get_id();
+                hold_cv.notify_all();
+            }
+            if (!insideCallback() && watch_predicate && watch_predicate(key))
+            {
+                watch_predicate = nullptr;
+                watched = true;
+            }
+        }
+        if (fire)
+            runCallback(fire);
+        if (held)
+        {
+            std::unique_lock lock(get_hook_mutex);
+            /// The bound only turns a hang into an error.
+            if (!hold_cv.wait_for(lock, std::chrono::seconds(20), [this] { return hold_released; }))
+                throw std::runtime_error("the held GET of " + key + " was never released");
+        }
+        std::optional<DB::Cas::Backend::Raw> got = HeadHookBackend::read(key, access);
+        std::function<void()> after;
+        {
+            std::lock_guard lock(get_hook_mutex);
+            if (watched)
+            {
+                watched_served = true;
+                hold_cv.notify_all();
+            }
+            if (after_get_callback && after_get_predicate(key, got.has_value()))
+            {
+                after = std::move(after_get_callback);
+                after_get_callback = nullptr;
+                after_get_predicate = nullptr;
+            }
+        }
+        if (after)
+            runCallback(after);
+        return got;
+    }
+
+private:
+    static bool & insideCallback()
+    {
+        static thread_local bool inside = false;
+        return inside;
+    }
+
+    static void runCallback(const std::function<void()> & callback)
+    {
+        struct Restore
+        {
+            bool outer;
+            ~Restore() { GetHookBackend::insideCallback() = outer; }
+        } restore{std::exchange(GetHookBackend::insideCallback(), true)};
+        callback();
+    }
+
+    mutable std::mutex get_hook_mutex;
+    std::function<bool(const String &)> get_hook_predicate;
+    std::function<void()> get_hook_callback;
+    std::function<bool(const String &, bool)> after_get_predicate;
+    std::function<void()> after_get_callback;
+    std::function<bool(const String &)> hold_predicate;
+    bool hold_released = false;
+    std::optional<std::thread::id> held_thread;
+    std::function<bool(const String &)> watch_predicate;
+    bool watched_served = false;
+    /// Signals the entry into the hold, the release of the held `GET` and the service of the watched one.
+    std::condition_variable hold_cv;
 };
 
 /// A `CountingBackend` that reports the given token dialect instead of `emulated`.
@@ -2431,7 +2720,7 @@ private:
     Rewrite rewrite;
 };
 
-/// Appends `cut_complete` to the journal when the round emits its `fold_ref_intake` row. The row is emitted
+/// Appends `cut_complete` to the journal when the round emits its `ReadRefChanges` row. The row is emitted
 /// on the round thread at the end of intake, so every request issued later, on any thread, follows the mark.
 /// The boundary orders blob `HEAD`s, deletes and writes against the cut; intake reads (a read-ahead read
 /// nobody took) can still be journalled after it. Replaces any phase sink installed on `gc`.
@@ -2439,7 +2728,7 @@ inline void markCutComplete(DB::Cas::Gc & gc, CountingBackend & backend)
 {
     gc.setPhaseSink([&backend](const DB::Cas::GcPhaseRecord & record)
     {
-        if (record.phase == "fold_ref_intake")
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             backend.mark("cut_complete");
     });
 }
@@ -2453,9 +2742,11 @@ inline const char * roundInterleavePointName(RoundInterleavePoint point)
     switch (point)
     {
         case RoundInterleavePoint::AfterCatalogRead: return "AfterCatalogRead";
+        case RoundInterleavePoint::AfterDiscovery: return "AfterDiscovery";
         /// The name the generated test parameters and their gtest filters use.
         case RoundInterleavePoint::AfterNamespaceWalk: return "BetweenNamespaces";
         case RoundInterleavePoint::AfterIntake: return "AfterIntake";
+        case RoundInterleavePoint::AfterFoldSeal: return "AfterFoldSeal";
         case RoundInterleavePoint::AfterRequestsBeforeCommit: return "AfterRequestsBeforeCommit";
     }
     return "?";
@@ -2865,7 +3156,7 @@ inline void tombstoneOwnerForTest(DB::Cas::Backend & backend, const String & own
 /// AFTER the reaction. It bumps the fence GENERATION, exactly as a real re-arm does.
 inline void rearmMountFenceAfterAnomalyForTest(const DB::Cas::PoolPtr & store)
 {
-    store->armMountFence(DB::UInt128{0, 1}, store->liveWriterEpoch(), store->bootMsNow() + 600000);
+    store->armMountFence(store->bootMsNow() + 600000);
 }
 
 /// Delegates the FIRST matching create-shaped write to `CountingBackend` -- so the write actually
@@ -3222,6 +3513,40 @@ void expectThrowsCodeWithMessage(int expected_code, const String & expected_subs
         EXPECT_NE(e.message().find(expected_substring), String::npos)
             << "wrong branch: " << e.message();
     }
+}
+
+/// The value of `value`, or a `std::runtime_error` naming `what`. Unlike `*value` it cannot abort the binary,
+/// and unlike `ASSERT_TRUE` it works in functions that return a value and in lambdas.
+template <typename T>
+T & requireValue(std::optional<T> & value, std::string_view what)
+{
+    if (!value)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return *value;
+}
+
+template <typename T>
+const T & requireValue(const std::optional<T> & value, std::string_view what)
+{
+    if (!value)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return *value;
+}
+
+/// A reference into a temporary would dangle.
+template <typename T>
+T & requireValue(std::optional<T> &&, std::string_view) = delete;
+
+template <typename T>
+const T & requireValue(const std::optional<T> &&, std::string_view) = delete;
+
+/// `it`, or a `std::runtime_error` naming `what` when `it == end`.
+template <typename Iterator>
+Iterator requireFound(Iterator it, Iterator end, std::string_view what)
+{
+    if (it == end)
+        throw std::runtime_error(std::string("required value is empty: ") + std::string(what));
+    return it;
 }
 
 /// The message of the DB::Exception `fn` throws, after expecting EXACTLY `code`; empty if it throws none.

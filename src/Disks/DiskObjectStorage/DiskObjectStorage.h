@@ -54,8 +54,8 @@ public:
     /// Keeper metadata replicates itself; in-memory metadata is transient and has no local
     /// metadata files zero-copy could ship (see `getReplicatedFilesDescriptionForRemoteDisk`).
     /// A content-addressed pool deduplicates blobs across parts and has no per-replica unique blob
-    /// ids; the zero-copy subsystem (B1) is explicitly out of scope for M1, so advertise it as
-    /// unsupported (honest capability — B31).
+    /// ids; the zero-copy subsystem is explicitly out of scope, so advertise it as
+    /// unsupported.
     bool supportZeroCopyReplication() const override
     {
         return metadata_storage->getType() != MetadataStorageType::Keeper
@@ -152,7 +152,7 @@ public:
 
     time_t getLastChanged(const String & path) const override;
 
-    bool isRemote() const override { return true; }
+    bool isRemote() const override;
 
     void shutdown() override;
 
@@ -220,6 +220,8 @@ public:
     /// means that it does support BACKUP to this disk, but does not support INSERT into
     /// MergeTree table on this disk.
     bool isWriteOnce() const override;
+
+    bool prefersRecursiveRemoval() const override;
 
     /// Return true if the disk is "shared-compatible", i.e. does not uses local disks
     bool isSharedCompatible() const;

@@ -30,6 +30,9 @@ struct ObjectStorageControlRequest
     /// A listing that stops after the page it was asked for sets this to false: the next page is then
     /// requested only when the consumer steps past the current one. Storages without lazy paging ignore it.
     bool prefetch_next_page = true;
+    /// A metadata request that finds no object is an answer to the caller, not a request error. Only `S3ObjectStorage`
+    /// reads it. The 404 log line and `DiskS3NoSuchKeyErrors` follow `Expect404ResponseScope` instead.
+    bool missing_object_is_expected = false;
 };
 
 }

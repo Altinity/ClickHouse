@@ -3,6 +3,7 @@
 #include <pcg_random.hpp>
 #include <Common/randomSeed.h>
 
+#include <Analyzer/createUniqueAliasesIfNecessary.h>
 #include <Functions/FunctionsLogical.h>
 #include <Functions/IFunctionAdaptors.h>
 
@@ -15,6 +16,7 @@
 #include <Interpreters/ClusterProxy/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/getHeaderForProcessingStage.h>
+#include <Planner/Utils.h>
 #include <Interpreters/SelectQueryOptions.h>
 #include <Interpreters/InterpreterSelectQuery.h>
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
@@ -30,6 +32,7 @@
 #include <QueryPipeline/RemoteQueryExecutor.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Storages/IStorage.h>
+#include <Storages/removeGroupingFunctionSpecializations.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/VirtualColumnUtils.h>
 #include <Storages/buildQueryTreeForShard.h>
@@ -443,7 +446,8 @@ or (object_storage_cluster_join_mode='global')
 void IStorageCluster::updateQueryWithJoinToSendIfNeeded(
     ASTPtr & query_to_send,
     SelectQueryInfo query_info,
-    const ContextPtr & context)
+    const ContextPtr & context,
+    QueryTreeNodePtr * resolved_query_tree)
 {
     switch (context->getSettingsRef()[Setting::object_storage_cluster_join_mode])
     {
@@ -454,7 +458,7 @@ void IStorageCluster::updateQueryWithJoinToSendIfNeeded(
         if (!needsInitiatorLocalJoin(info))
             return;
 
-        rewriteQueryForInitiatorLocalJoin(query_to_send, query_info, info, context);
+        rewriteQueryForInitiatorLocalJoin(query_to_send, query_info, info, context, resolved_query_tree);
         return;
     }
     case ObjectStorageClusterJoinMode::GLOBAL:
@@ -465,7 +469,7 @@ void IStorageCluster::updateQueryWithJoinToSendIfNeeded(
             if (queryHasRightOrFullJoin(query_to_send))
             {
                 auto info = getQueryJoinInfoFromAST(query_to_send);
-                rewriteQueryForInitiatorLocalJoin(query_to_send, query_info, info, context);
+                rewriteQueryForInitiatorLocalJoin(query_to_send, query_info, info, context, resolved_query_tree);
             }
             return;
         }
@@ -725,14 +729,58 @@ void IStorageCluster::read(
     storage_snapshot->check(column_names);
 
     /// Calculate the header. This is significant, because some columns could be thrown away in some cases like query with count(*)
+    ///
+    /// The header must match what the shard returns for `query_to_send`. The shard re-analyzes that AST and
+    /// numbers `__tableN` from 1, so both cases below renumber a clone of the resolved tree and avoid a second
+    /// catalog resolution:
+    /// 1. A join stays on the initiator and `query_to_send` was rewritten: use the rewritten left-scan tree.
+    /// 2. `query_to_send` is unchanged: use the original resolved tree. `FetchColumns` plans it directly,
+    ///    and higher stages use `getHeaderForProcessingStage`.
 
     SharedHeader sample_block;
 
-    updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context);
+    /// A join kept on the initiator replaces `query_to_send` but already has a resolved left-scan tree.
+    QueryTreeNodePtr resolved_query_tree;
+    updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context, &resolved_query_tree);
 
     if (settings[Setting::allow_experimental_analyzer])
     {
-        sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
+        /// Re-analyzing the shard AST resolves a `DataLakeCatalog` table again and repeats a remote catalog lookup.
+        if (canReuseResolvedQueryTreeForHeader() && resolved_query_tree)
+        {
+            /// The rewritten left scan keeps the outer alias (`__table2` when this table is not leftmost).
+            /// A shard re-analyzes the sent AST and `createUniqueAliasesIfNecessary` restarts at `__table1`.
+            auto header_tree = resolved_query_tree->clone();
+            createUniqueAliasesIfNecessary(header_tree, context);
+            sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(
+                header_tree, context, SelectQueryOptions(processed_stage));
+        }
+        else if (canReuseResolvedQueryTreeForHeader() && query_to_send == query_info.query && query_info.query_tree)
+        {
+            /// A shard re-analyzes this query and `createUniqueAliasesIfNecessary` restarts `__tableN` at 1.
+            /// The resolved tree still has the outer alias (`__table2` when this table is not leftmost).
+            auto query_info_for_header = query_info;
+            query_info_for_header.query_tree = query_info.query_tree->clone();
+            createUniqueAliasesIfNecessary(query_info_for_header.query_tree, context);
+            /// A `SECONDARY_QUERY` is planned only to `FetchColumns`. `getHeaderForProcessingStage` then
+            /// returns snapshot names (`symbol`), while the shard interpreter returns `__table1.symbol`.
+            /// Planning the resolved tree keeps those identifiers and does not resolve the catalog again.
+            if (processed_stage == QueryProcessingStage::FetchColumns)
+                sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(
+                    query_info_for_header.query_tree, context, SelectQueryOptions(processed_stage));
+            else
+                sample_block = getHeaderForProcessingStage(column_names, storage_snapshot, query_info_for_header, context, processed_stage);
+        }
+        else if (query_to_send == query_info.query && query_info.query_tree)
+        {
+            /// The replicas re-analyze this query, so it must not name CTEs or `grouping` specializations of the initiator's query tree.
+            auto query_tree_to_send = query_info.query_tree->clone();
+            removeGroupingFunctionSpecializations(query_tree_to_send);
+            query_to_send = queryNodeToDistributedSelectQuery(query_tree_to_send);
+            sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
+        }
+        else
+            sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
     }
     else
     {
@@ -1011,12 +1059,22 @@ Pipe buildClusterFunctionRemotePipe(
 
         /// We're taking all replicas as shards,
         /// so each shard will have only one address to connect to.
+        ///
+        /// A remote shard is pinged before the pooled connection is used. `ReplicasAsShards` gives
+        /// this server's own address a real TCP pool too, and `isLocal` is how that shard is told
+        /// apart: pinging it cannot discover a dead peer. A remote peer that stopped without
+        /// closing the socket otherwise stays in the pipeline and the query waits for
+        /// `receive_timeout`. No `Pong` within `sync_request_timeout` drops that socket and opens
+        /// one new connection. The handshake on that connection is capped by `sync_request_timeout`.
+        const bool ping_pooled_connection = !shard_info.isLocal();
         auto try_results = shard_info.pool->getMany(
             timeouts,
             current_settings,
             PoolMode::GET_ONE,
             {},
-            /*skip_unavailable_endpoints=*/true);
+            /*skip_unavailable_endpoints=*/true,
+            /*priority_func=*/{},
+            ping_pooled_connection);
 
         if (try_results.empty())
             continue;
@@ -1203,7 +1261,8 @@ void IStorageCluster::rewriteQueryForInitiatorLocalJoin(
     ASTPtr & query_to_send,
     const SelectQueryInfo & query_info,
     const QueryTreeInfo & info,
-    const ContextPtr & context)
+    const ContextPtr & context,
+    QueryTreeNodePtr * resolved_query_tree)
 {
     /// Analyzer path: reuse `extractLeftTableExpression` and `buildQueryToReadColumnsFromTableExpression`
     /// (same helpers the planner uses when wrapping `IStorageCluster` in a subquery).
@@ -1244,6 +1303,9 @@ void IStorageCluster::rewriteQueryForInitiatorLocalJoin(
         auto & rewritten_query_node = rewritten_query_tree->as<QueryNode &>();
         rewritten_query_node.getPrewhere() = query_node.getPrewhere();
         rewritten_query_node.getWhere() = query_node.getWhere();
+
+        if (resolved_query_tree)
+            *resolved_query_tree = rewritten_query_tree;
 
         query_to_send = queryNodeToDistributedSelectQuery(rewritten_query_tree);
         return;

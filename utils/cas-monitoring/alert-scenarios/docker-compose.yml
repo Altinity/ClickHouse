@@ -1,0 +1,137 @@
+# Alert scenario stand: 3 ClickHouse servers on one CAS pool, a local S3-compatible store behind a
+# fault proxy, Keeper and Prometheus loading the shipped rule file unchanged. Driven by run.sh.
+name: casalert
+
+x-ch: &ch
+  image: ${CASALERT_IMAGE:-clickhouse/clickhouse-server:25.8}
+  environment: &ch-env
+    CLICKHOUSE_SKIP_USER_SETUP: "1"
+  mem_limit: ${CASALERT_MEM:-4g}
+  depends_on: &ch-deps
+    keeper1: {condition: service_started}
+    s3proxy: {condition: service_started}
+    mc: {condition: service_healthy}
+  healthcheck:
+    test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+    interval: 2s
+    timeout: 3s
+    retries: 90
+    start_period: 5s
+  ulimits:
+    nofile: {soft: 262144, hard: 262144}
+
+services:
+  store:
+    image: rustfs/rustfs:1.0.6
+    container_name: casalert-store
+    command: server --address 0.0.0.0:11121 /data
+    env_file: config/rustfs.env
+    volumes: ["store-data:/data"]
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+
+  # Fault proxy in front of the store. The data port is the S3 endpoint of the CAS disk.
+  s3proxy:
+    image: python:3.12-slim
+    container_name: casalert-s3proxy
+    command: ["python3", "/app/s3_fault_proxy.py"]
+    depends_on: [store]
+    volumes: ["./proxy:/app:ro"]
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    ports: ["127.0.0.1:24205:8474"]
+
+  # Creates the bucket, then stays up as the place to run `mc` against the store.
+  mc:
+    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    container_name: casalert-mc
+    depends_on: [store]
+    env_file: config/rustfs.env
+    entrypoint: >
+      /bin/sh -c "
+      until /usr/bin/mc alias set store http://store:11121 $$RUSTFS_ACCESS_KEY $$RUSTFS_SECRET_KEY >/dev/null; do sleep 1; done;
+      /usr/bin/mc mb --ignore-existing store/test;
+      sleep infinity"
+    healthcheck:
+      test: ["CMD", "/usr/bin/mc", "ls", "store/test"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  keeper1:
+    image: ${CASALERT_IMAGE:-clickhouse/clickhouse-server:25.8}
+    container_name: casalert-keeper1
+    tmpfs: ["/var/lib/clickhouse"]
+    entrypoint: ["/usr/bin/clickhouse", "keeper", "--config-file", "/etc/clickhouse-keeper/keeper.xml"]
+    volumes: ["./config/keeper.xml:/etc/clickhouse-keeper/keeper.xml:ro"]
+
+  # ch2 starts after ch1 is healthy and ch3 after ch2: concurrent first starts race on the pool probe.
+  ch1:
+    <<: *ch
+    container_name: casalert-ch1
+    hostname: ch1
+    volumes:
+      - ch1-data:/var/lib/clickhouse
+      - &storage ./config/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro
+      - &keeper_client ./config/keeper_client.xml:/etc/clickhouse-server/config.d/keeper_client.xml:ro
+      - &macros ./config/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro
+      - &memory ./config/memory.xml:/etc/clickhouse-server/config.d/memory.xml:ro
+      - &logs ./config/logs.xml:/etc/clickhouse-server/config.d/logs.xml:ro
+      - &prometheus_server ./config/prometheus_server.xml:/etc/clickhouse-server/config.d/prometheus_server.xml:ro
+      - &cluster ./config/cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+    environment: {<<: *ch-env, CAS_NODE_ID: node1}
+    ports: ["127.0.0.1:24201:8123"]
+
+  ch2:
+    <<: *ch
+    container_name: casalert-ch2
+    hostname: ch2
+    volumes:
+      - ch2-data:/var/lib/clickhouse
+      - *storage
+      - *keeper_client
+      - *macros
+      - *memory
+      - *logs
+      - *prometheus_server
+      - *cluster
+    environment: {<<: *ch-env, CAS_NODE_ID: node2}
+    depends_on: {<<: *ch-deps, ch1: {condition: service_healthy}}
+    ports: ["127.0.0.1:24202:8123"]
+
+  ch3:
+    <<: *ch
+    container_name: casalert-ch3
+    hostname: ch3
+    volumes:
+      - ch3-data:/var/lib/clickhouse
+      - *storage
+      - *keeper_client
+      - *macros
+      - *memory
+      - *logs
+      - *prometheus_server
+      - *cluster
+    environment: {<<: *ch-env, CAS_NODE_ID: node3}
+    depends_on: {<<: *ch-deps, ch2: {condition: service_healthy}}
+    ports: ["127.0.0.1:24203:8123"]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: casalert-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=6h
+    volumes:
+      - prom-data:/prometheus
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../alerts/cas-alerts-prometheus.yml:/etc/prometheus/rules/cas-alerts-prometheus.yml:ro
+    ports: ["127.0.0.1:24204:9090"]
+
+volumes:
+  store-data: {}
+  ch1-data: {}
+  ch2-data: {}
+  ch3-data: {}
+  prom-data: {}

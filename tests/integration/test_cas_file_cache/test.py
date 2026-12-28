@@ -115,3 +115,35 @@ def test_cache_hits_on_repeated_reads():
     assert int(node.query("SELECT count() FROM system.filesystem_cache")) > 0
 
     node.query("DROP TABLE cas_cache_metrics SYNC")
+
+
+def test_cache_disk_does_not_duplicate_the_pool():
+    # The cache disk shares the CAS disk's metadata storage. Every enumeration must show the pool
+    # once, under the CAS disk's name.
+    node = cluster.instances["node"]
+    node.query("SYSTEM CAS GC RUN 'disk_ca_s3_cache'")
+
+    for table in ["system.cas_disks", "system.cas_gc"]:
+        assert (
+            node.query(f"SELECT disk_name FROM {table} ORDER BY disk_name").strip()
+            == "disk_ca_s3"
+        ), table
+
+    slots = node.query(
+        "SELECT disk_name, count() FROM system.cas_pool_members GROUP BY disk_name, pool_id, server_root_id"
+    ).strip()
+    assert slots == "disk_ca_s3\t1", slots
+
+    # Leadership is published only after the round above; wait for the next asynchronous-metrics tick.
+    leader_metrics = node.query_with_retry(
+        "SELECT count() FROM system.asynchronous_metrics WHERE metric = 'CASGCIsLeader_disk_ca_s3'",
+        check_callback=lambda result: result.strip() == "1",
+    )
+    assert leader_metrics.strip() == "1"
+    assert (
+        node.query(
+            "SELECT groupArray(metric) FROM system.asynchronous_metrics "
+            "WHERE metric LIKE 'CAS%' AND metric LIKE '%\\_disk\\_ca\\_s3\\_cache'"
+        ).strip()
+        == "[]"
+    )

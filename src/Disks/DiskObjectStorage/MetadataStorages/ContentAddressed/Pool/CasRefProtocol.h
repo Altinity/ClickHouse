@@ -78,8 +78,9 @@ bool ckptTokenMoved(CasOperation & op, const Layout & layout, const NamespaceLif
 /// Whether a failure with this code is judged against `_ckpt` at all: only `CORRUPTED_DATA` is.
 bool failureJudgedAgainstCkpt(int error_code);
 
-/// For a failure caught while reading a chain grounded on `_ckpt` `token`: true asks the reader to restart,
-/// false to rethrow. Only `CORRUPTED_DATA` restarts, and only when `_ckpt` moved or is absent, because
+/// For a failure caught while reading a chain grounded on `_ckpt` `token`, called inside its handler: true asks the
+/// reader to restart, false to rethrow. Only `CORRUPTED_DATA` restarts, never a query's stored cause, and only when
+/// `_ckpt` moved or is absent, because
 /// cleanup may then have emptied keys the reader relied on; any other code returns false without a
 /// request. When the `_ckpt` re-read itself throws, its store error replaces the caught exception: the
 /// caller fails closed as retry-later and this attempt reports no corruption verdict.
@@ -226,6 +227,8 @@ struct DropNamespaceStats
 {
     uint64_t committed_refs = 0;
     uint64_t precommits = 0;
+    /// The catalog had no row for the namespace, or another actor removed it during the call: this call removed nothing.
+    bool already_absent = false;
 };
 
 /// Per-owner configuration passed by value to the ref ledger. It is a projection of the flat pool
@@ -763,6 +766,9 @@ struct RefChainOrigin
     bool confirm_base_after_end = true;
     /// `committed_through` of a generation 1 or 2 `_ckpt`: the chain may not end below it.
     std::optional<RefTxnId> old_frontier;
+    /// A key on this chain read absent after `ckpt_token` was sampled. The walk ends there without reading it, and a
+    /// key read absent below it, or a walk that passes it, fails as one below `old_frontier` does.
+    std::optional<RefTxnId> fixed_end;
 };
 
 enum class RefChainEnd : uint8_t
@@ -906,9 +912,11 @@ struct BoundedRefRecovery
 /// `recoverRefTableDetailedFromAuthority` with a bound for a caller inside a GC round: the chain has no
 /// stored end under generation 3 and the walk follows records appended while it runs. `may_read_next`,
 /// when set, is called after each replayed record; false stops the walk. Reads the reader had already
-/// hinted are discarded, not stopped.
+/// hinted are discarded, not stopped. `fixed_end`, when set, is `RefChainOrigin::fixed_end` of the walk
+/// from `RecoveryGrounding::walk_from`.
 BoundedRefRecovery recoverRefTableDetailedFromAuthorityBounded(
     CasOperation & op, const Layout & layout, const std::optional<CatalogEntry> & catalog_entry,
-    const std::optional<CkptSample> & ckpt, KeyReader * reader, const std::function<bool()> & may_read_next);
+    const std::optional<CkptSample> & ckpt, KeyReader * reader, const std::function<bool()> & may_read_next,
+    const std::optional<RefTxnId> & fixed_end = std::nullopt);
 
 }

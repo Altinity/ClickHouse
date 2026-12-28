@@ -382,10 +382,16 @@ struct FormatSettings
         bool filter_push_down = true;
         bool bloom_filter_push_down = true;
         size_t dictionary_filter_push_down = 1024 * 1024;
+        /// 0 disables coalescing bloom-filter reads. See `input_format_parquet_bloom_filter_coalesce_max_bytes`.
+        size_t bloom_filter_coalesce_max_bytes = 64 * 1024 * 1024;
         /// `0` sizes the initial footer read adaptively (1% of the file, clamped to [128 KiB, 2 MiB]).
         size_t footer_read_size = 0;
         bool page_filter_push_down = true;
         bool use_offset_index = true;
+        bool use_constant_column_optimization = true;
+        double prefetch_bandwidth_hide_seconds = 0;
+        UInt64 read_alignment_bytes = 0;
+        UInt64 read_alignment_min_bytes = 1048576;
 
         bool enable_json_parsing = true;
         bool preserve_order = false;
@@ -430,6 +436,7 @@ struct FormatSettings
         bool allow_geoparquet_parser = true;
         bool detect_variant_by_structure = true;
         bool spatial_filter_push_down = true;
+        bool allow_aggregate_function_states = false;
         bool write_geometadata = true;
         size_t max_dictionary_size = 1024 * 1024;
     } parquet{};

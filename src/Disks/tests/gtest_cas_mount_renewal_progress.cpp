@@ -15,18 +15,13 @@
 
 namespace ProfileEvents
 {
-extern const Event CASMountRenewalAttempts;
+extern const Event CASMountRenewalRetries;
 }
 
 using namespace DB::Cas;
 
 namespace
 {
-
-uint64_t attemptsCounter()
-{
-    return ProfileEvents::global_counters[ProfileEvents::CASMountRenewalAttempts];
-}
 
 /// Fixed boot clock and no-op sleep: every armed fault is finite, so retries end without time passing.
 struct Fixture
@@ -58,26 +53,26 @@ TEST(CASMountRenewalProgress, AttemptsAndLastErrorAreVisibleWhileTheRenewalRuns)
     const auto timeout = std::make_exception_ptr(Poco::TimeoutException("injected renewal timeout"));
     f.backend->failNextWriteWith(f.mount_key, timeout);
     f.backend->failNextWriteWith(f.mount_key, timeout);
-    const uint64_t attempts_before = attemptsCounter();
     /// Read at the third attempt, the first that reaches the store. Heap state and a raw pointer: the
     /// hook must not keep the pool alive, and it is removed before the pool's farewell write.
-    auto in_flight = std::make_shared<std::optional<std::pair<RenewalProgress, uint64_t>>>();
+    auto in_flight = std::make_shared<std::optional<RenewalProgress>>();
     Pool * pool = f.store.get();
     f.backend->onBeforeWrite(f.mount_key, [in_flight, pool]
     {
         if (!*in_flight)
-            *in_flight = std::make_pair(pool->renewalProgress(), attemptsCounter());
+            *in_flight = pool->renewalProgress();
     });
 
+    const uint64_t retries_before = ProfileEvents::global_counters[ProfileEvents::CASMountRenewalRetries];
     f.store->renewWatermarkOnce();
     f.backend->onBeforeWrite(f.mount_key, {});
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalRetries] - retries_before, 2u) << "attempts 2 and 3";
 
     ASSERT_TRUE(in_flight->has_value());
-    const auto & [seen, attempts_counted] = **in_flight;
+    const RenewalProgress & seen = **in_flight;
     EXPECT_TRUE(seen.in_progress);
     EXPECT_EQ(seen.attempts_sent, 3u);
     EXPECT_EQ(seen.last_error, "PUT " + f.mount_key + ": transport Timeout injected renewal timeout");
-    EXPECT_EQ(attempts_counted - attempts_before, 3u) << "attempts are counted as they are sent";
 
     const RenewalProgress ended = f.store->renewalProgress();
     EXPECT_FALSE(ended.in_progress);
@@ -85,6 +80,7 @@ TEST(CASMountRenewalProgress, AttemptsAndLastErrorAreVisibleWhileTheRenewalRuns)
     EXPECT_EQ(ended.last_error, seen.last_error) << "an ended renewal keeps its progress";
 
     f.store->renewWatermarkOnce();
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalRetries] - retries_before, 2u) << "a first attempt is no retry";
     const RenewalProgress next = f.store->renewalProgress();
     EXPECT_EQ(next.attempts_sent, 1u);
     EXPECT_FALSE(next.last_error.has_value()) << "the next renewal starts clean";

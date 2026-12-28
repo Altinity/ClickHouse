@@ -616,14 +616,25 @@ void MergeTreePartitionExportScheduler::tryCommit(const String & transaction_id)
         }
         else
         {
-            auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, storage.getContext());
+            /// Catalog destinations must be resolved with the settings persisted by the initiating query. The commit runs in
+            /// the background with no user session, so this context also selects the service identity of a data lake
+            /// catalog that forwards user tokens.
+            auto context = ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), descriptor_copy);
+
+            auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);
             if (!destination_storage)
                 throw Exception(ErrorCodes::UNKNOWN_TABLE, "Destination table {} not found for export commit",
                     destination_storage_id.getNameForLogs());
 
-            auto context = ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), descriptor_copy);
-
             LOG_INFO(storage.log, "ExportPartition: all parts exported for task {}, committing", transaction_id);
+
+            const auto iceberg_partition_source_block = ExportPartitionUtils::getIcebergPartitionSourceBlockForCommit(
+                descriptor_copy.iceberg_partition_source,
+                descriptor_copy.iceberg_metadata_json,
+                descriptor_copy.partition_id,
+                descriptor_copy.partNames(),
+                storage,
+                context);
 
             destination_commit_info = ExportPartitionUtils::commitExportOnDestination(
                 descriptor_copy.transaction_id,
@@ -632,9 +643,8 @@ void MergeTreePartitionExportScheduler::tryCommit(const String & transaction_id)
                 descriptor_copy.write_full_path_in_iceberg_metadata,
                 descriptor_copy.iceberg_partition_timezone,
                 exported_paths,
-                descriptor_copy.partNames(),
+                iceberg_partition_source_block,
                 destination_storage,
-                storage,
                 context);
         }
 
@@ -756,8 +766,9 @@ void MergeTreePartitionExportScheduler::load()
             TaskEntry entry;
 
             /// Re-pin every source part of a resumable task, including already-exported ones.
-            /// Unfinished parts still need to be read; Iceberg commit also derives partition
-            /// values from the original parts, so they must survive until COMPLETED/FAILED/KILLED.
+            /// Unfinished parts still need to be read. A task scheduled before the Iceberg partition source
+            /// values were stored with it still derives them from the original parts at commit, so they
+            /// must survive until COMPLETED/FAILED/KILLED.
             if (descriptor.status == MergeTreePartitionExportTask::Status::PENDING)
             {
                 for (const auto & part : descriptor.parts)

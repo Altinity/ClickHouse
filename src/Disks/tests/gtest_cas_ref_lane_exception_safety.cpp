@@ -2,14 +2,21 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Common/Exception.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 
 /// Task 1: ref-lane exception-safety. A queue leader that throws BEFORE carving its compatible batch
 /// must not leave its own enqueued item stranded in `rt->pending`. If it does, a later leader (a woken
@@ -214,4 +221,144 @@ TEST(CASRefWriterLaneExceptionSafety, PreTenureAllocFailureReleasesBaton)
         << "a pre-tenure allocation failure left the caller's item stranded in rt->pending";
     EXPECT_FALSE(store->refLeaderActiveForTest(ns))
         << "a pre-tenure allocation failure left the append-lane baton held with no live leader";
+}
+
+namespace
+{
+
+/// Ends the child without unwinding: a worker may still be blocked, and its hooks borrow the caller's locals.
+void requireInChild(bool condition, const char * what)
+{
+    if (condition)
+        return;
+    std::fprintf(stderr, "%s\n", what);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
+[[noreturn]] void removalWaitsForAWithdrawingWriter()
+{
+    /// Bounds every wait and join below: a blocked step ends the child with `SIGALRM`.
+    ::alarm(60);
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForRefLane(backend);
+    const RootNamespace ns{"srv1/reflane_pretenure_removal"};
+    /// One ref for every writer: the leader never carves a second item of the same ref into its batch.
+    const auto append = [&]
+    {
+        store->appendRefOps(ns, MutationScope::ref("ref"),
+            [](const RefTableState &) -> std::vector<RefOp> { return {}; },
+            RootMutationOrigin::Writer, RootMutationKind::Publish);
+    };
+    append();
+
+    std::mutex m;
+    std::condition_variable cv;
+    bool leader_parked = false;
+    bool release_leader = false;
+    bool park_follower = false;
+    bool follower_parked = false;
+    bool release_follower = false;
+
+    std::atomic<int> park_leader{1};
+    store->setRefPreCarveHookForTest([&]
+    {
+        if (park_leader.exchange(0) != 1)
+            return;
+        std::unique_lock lock(m);
+        leader_parked = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return release_leader; });
+    });
+    std::thread leader(append);
+    {
+        std::unique_lock lock(m);
+        cv.wait(lock, [&] { return leader_parked; });
+    }
+
+    /// A background owner is polled outside the queue mutex while the follower waits, which is where it is held.
+    std::thread follower([&]
+    {
+        const auto owner = OwnerScope::background([&]
+        {
+            std::unique_lock lock(m);
+            if (!park_follower)
+                return;
+            follower_parked = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release_follower; });
+        });
+        bool failed = false;
+        try
+        {
+            append();
+        }
+        catch (const DB::Exception &)
+        {
+            failed = true;
+        }
+        requireInChild(failed, "the follower must see its own pre-tenure failure");
+    });
+    while (store->refQueuePendingForTest(ns) < 2)
+        std::this_thread::yield();
+    {
+        std::unique_lock lock(m);
+        park_follower = true;
+        cv.wait(lock, [&] { return follower_parked; });
+        release_leader = true;
+    }
+    cv.notify_all();
+    leader.join();
+    requireInChild(store->refQueuePendingForTest(ns) == 1, "the follower's item must still be queued");
+    requireInChild(!store->refLeaderActiveForTest(ns), "the released leader still holds the lane");
+
+    std::atomic<int> tenure_fault{1};
+    store->setRefPreTenureHookForTest([&]
+    {
+        if (tenure_fault.exchange(0) == 1)
+            throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "injected pre-tenure fault");
+    });
+    auto removal = std::make_shared<std::promise<std::exception_ptr>>();
+    std::future<std::exception_ptr> removal_done = removal->get_future();
+    std::thread remover([store, ns, removal]
+    {
+        try
+        {
+            (void)store->dropNamespace(ns);
+            removal->set_value(nullptr);
+        }
+        catch (...)
+        {
+            removal->set_value(std::current_exception());
+        }
+    });
+    /// The removal closes admission and checks the drain in one critical section, so from here it is waiting.
+    while (!store->removalFlagsForTest(ns).admission_closed)
+        std::this_thread::yield();
+    {
+        std::lock_guard lock(m);
+        release_follower = true;
+    }
+    cv.notify_all();
+    follower.join();
+
+    requireInChild(
+        removal_done.wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+        "the removal still waits for a lane that is already drained");
+    remover.join();
+    requireInChild(!removal_done.get(), "the removal must complete");
+    requireInChild(!store->namespaceStillLogicallyPresent(ns), "the removed namespace is still present");
+    /// `_Exit`: the pool and the locals the hooks borrow need no teardown.
+    std::_Exit(0);
+}
+
+}
+
+/// A removal waits, untimed, until the lane drains. When the last queued writer withdraws at the pre-tenure point,
+/// that withdrawal is the drain, so it must wake the removal: no other writer is admitted to do it.
+/// It runs in a child process, because a removal that was not woken cannot be released.
+TEST(CASRefWriterLaneExitTest, PreTenureFailureOfTheLastQueuedWriterWakesAWaitingRemoval)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(removalWaitsForAWithdrawingWriter(), ::testing::ExitedWithCode(0), "");
 }

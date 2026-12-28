@@ -1,0 +1,24 @@
+t_wide_agg leftovers 0 newest_manifest_has_projection 1
+t_wide_agg projection_matches 1
+t_wide_agg check 1
+t_wide_agg several_temporary_parts 1
+t_wide_sort leftovers 0 newest_manifest_has_projection 1
+t_wide_sort projection_matches 1
+t_wide_sort check 1
+t_wide_sort several_temporary_parts 1
+t_compact_agg leftovers 0 newest_manifest_has_projection 1
+t_compact_agg projection_matches 1
+t_compact_agg check 1
+t_compact_agg several_temporary_parts 1
+t_compact_sort leftovers 0 newest_manifest_has_projection 1
+t_compact_sort projection_matches 1
+t_compact_sort check 1
+t_compact_sort several_temporary_parts 1
+t_replicated leftovers 0 newest_manifest_has_projection 1
+t_replicated projection_matches 1
+t_replicated check 1
+t_replicated several_temporary_parts 1
+t_update leftovers 0 newest_manifest_has_projection 1
+t_update projection_matches 1
+t_update check 1
+t_update several_temporary_parts 1

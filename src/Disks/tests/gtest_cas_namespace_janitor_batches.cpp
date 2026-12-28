@@ -156,13 +156,13 @@ PoolPtr openPool(std::shared_ptr<BackendT> backend, std::optional<size_t> refuse
     return Pool::open(std::move(backend), std::move(config));
 }
 
-/// One reclaiming round; returns the `namespace_cleanup` phase metrics.
+/// One reclaiming round; returns the `DeleteRemovedNamespaceObjects` phase metrics.
 std::map<String, UInt64> runRoundAndGetJanitorMetrics(Gc & gc)
 {
     std::map<String, UInt64> metrics;
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase == "namespace_cleanup")
+        if (record.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
             metrics = record.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -279,19 +279,21 @@ TEST(CASNamespaceJanitorBatches, RoundDrainsEveryPageOfDebris)
     const Layout & layout = store->layout();
     const std::vector<String> stream = seedLogs(*backend, layout, life("dead", 311), 2500);
     backend->resetCounts();
+    /// `resetCounts` leaves this one, and the open's intent probe sent a bulk delete.
+    const size_t bulk_calls_before = backend->bulkRemoveCalls();
 
     Gc gc(store, DB::UInt128{312});
     const auto metrics = runRoundAndGetJanitorMetrics(gc);
 
     EXPECT_EQ(countPresent(*backend, stream), 0u);
     /// Three pages of debris, then one empty page from the stream start ends the pass.
-    EXPECT_EQ(metrics.at("janitor_pages"), 4u);
-    EXPECT_EQ(metrics.at("janitor_deleted"), 2500u);
-    EXPECT_EQ(metrics.at("leaked"), 0u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_pages), 4u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 2500u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_leaked), 0u);
+    EXPECT_EQ(metrics.at(GcKey::delete_requests), 3u);
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 4u);
-    EXPECT_EQ(metrics.at("delete_requests"), 3u);
     /// One request per page: the in-memory store's limit is the CAS maximum.
-    EXPECT_EQ(backend->bulkRemoveCalls(), 3u);
+    EXPECT_EQ(backend->bulkRemoveCalls() - bulk_calls_before, 3u);
 }
 
 TEST(CASNamespaceJanitorBatches, RoundDrainsDebrisOnBothSidesOfTheCursor)
@@ -310,7 +312,7 @@ TEST(CASNamespaceJanitorBatches, RoundDrainsDebrisOnBothSidesOfTheCursor)
     Gc gc(store, DB::UInt128{321});
     const auto metrics = runRoundAndGetJanitorMetrics(gc);
 
-    EXPECT_EQ(metrics.at("janitor_deleted"), 2500u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 2500u);
     EXPECT_EQ(countPresent(*backend, stream), 0u) << "the pass continues from the stream start after its last page";
 }
 
@@ -327,7 +329,7 @@ TEST(CASNamespaceJanitorBatches, ListFailureAfterTheFirstPageKeepsTheCursor)
 
     Gc gc(store, DB::UInt128{323});
     const auto failed = runRoundAndGetJanitorMetrics(gc);
-    EXPECT_EQ(failed.at("janitor_deleted"), CasOperation::kCasListPageKeys);
+    EXPECT_EQ(failed.at(GcKey::removed_namespace_objects_deleted), CasOperation::kCasListPageKeys);
     EXPECT_EQ(countPresent(*backend, stream), 2500u - CasOperation::kCasListPageKeys);
     const auto state = readState(store->openRequests(), layout);
     ASSERT_EQ(state.status, GcMaintenanceReadStatus::Valid);
@@ -335,7 +337,7 @@ TEST(CASNamespaceJanitorBatches, ListFailureAfterTheFirstPageKeepsTheCursor)
 
     backend->allowed_lists = std::numeric_limits<size_t>::max();
     const auto resumed = runRoundAndGetJanitorMetrics(gc);
-    EXPECT_EQ(resumed.at("janitor_deleted"), 2500u - CasOperation::kCasListPageKeys);
+    EXPECT_EQ(resumed.at(GcKey::removed_namespace_objects_deleted), 2500u - CasOperation::kCasListPageKeys);
     EXPECT_EQ(countPresent(*backend, stream), 0u);
 }
 
@@ -350,15 +352,15 @@ TEST(CASNamespaceJanitorBatches, BudgetStopsThePassAfterThePageInProgress)
     Gc gc(store, DB::UInt128{314}, {}, [&] { return backend->clock_ms.load(); });
     const auto first = runRoundAndGetJanitorMetrics(gc);
 
-    EXPECT_EQ(first.at("janitor_pages"), 1u);
-    EXPECT_EQ(first.at("janitor_deleted"), CasOperation::kCasListPageKeys);
-    ASSERT_TRUE(first.contains("budget_exhausted"));
-    EXPECT_EQ(first.at("budget_exhausted"), 1u);
+    EXPECT_EQ(first.at(GcKey::removed_namespace_pages), 1u);
+    EXPECT_EQ(first.at(GcKey::removed_namespace_objects_deleted), CasOperation::kCasListPageKeys);
+    ASSERT_TRUE(first.contains(GcKey::is_time_budget_exhausted));
+    EXPECT_EQ(first.at(GcKey::is_time_budget_exhausted), 1u);
     EXPECT_EQ(countPresent(*backend, stream), 2500u - CasOperation::kCasListPageKeys);
 
     backend->step_ms = 0;
     const auto second = runRoundAndGetJanitorMetrics(gc);
-    EXPECT_EQ(second.at("budget_exhausted"), 0u);
+    EXPECT_EQ(second.at(GcKey::is_time_budget_exhausted), 0u);
     EXPECT_EQ(countPresent(*backend, stream), 0u) << "the next round resumes from the published cursor";
 }
 
@@ -387,9 +389,9 @@ TEST(CASNamespaceJanitorBatches, QuietPoolCostsOneListPerRound)
     Gc gc(store, DB::UInt128{315}, {}, [&] { return backend->clock_ms.load(); });
     const auto metrics = runRoundAndGetJanitorMetrics(gc);
 
-    EXPECT_EQ(metrics.at("janitor_pages"), 1u);
-    EXPECT_EQ(metrics.at("janitor_deleted"), 0u);
-    EXPECT_EQ(metrics.at("budget_exhausted"), 0u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_pages), 1u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 0u);
+    EXPECT_EQ(metrics.at(GcKey::is_time_budget_exhausted), 0u);
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 1u);
     EXPECT_EQ(countPresent(*backend, files), 1200u);
     /// The page was decided, not suppressed: its cursor is published.
@@ -405,15 +407,16 @@ TEST(CASNamespaceJanitorBatches, StoreKnownToHaveNoBatchDeleteSendsOneRequestPer
     const Layout & layout = store->layout();
     const std::vector<String> stream = seedLogs(*backend, layout, life("dead", 316), 1200);
     backend->resetCounts();
+    const size_t bulk_calls_before = backend->bulkRemoveCalls();
 
     Gc gc(store, DB::UInt128{317});
     const auto metrics = runRoundAndGetJanitorMetrics(gc);
 
     EXPECT_EQ(countPresent(*backend, stream), 0u);
-    EXPECT_EQ(metrics.at("janitor_deleted"), 1200u);
-    EXPECT_EQ(metrics.at("leaked"), 0u);
-    EXPECT_EQ(backend->bulkRemoveCalls(), 1200u);
-    EXPECT_EQ(metrics.at("delete_requests"), 1200u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 1200u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_leaked), 0u);
+    EXPECT_EQ(backend->bulkRemoveCalls() - bulk_calls_before, 1200u);
+    EXPECT_EQ(metrics.at(GcKey::delete_requests), 1200u);
 }
 
 TEST(CASNamespaceJanitorBatches, RefusedBatchGoesKeyByKeyAndLeaksOnlyTheFailedKey)
@@ -425,6 +428,8 @@ TEST(CASNamespaceJanitorBatches, RefusedBatchGoesKeyByKeyAndLeaksOnlyTheFailedKe
     const Layout & layout = store->layout();
     const std::vector<String> stream = seedLogs(*backend, layout, life("dead", 324), 1200);
     backend->failing_key = stream[1100];
+    /// The open's intent probe deleted its one key.
+    const size_t single_key_requests_before = backend->single_key_requests.load();
 
     /// The janitor's time budget reads the same virtual clock, so the spent window still ends its pass.
     Gc gc(store, DB::UInt128{325}, {}, DB::Cas::tests::VirtualRetryClock::nowFnOf(clock));
@@ -432,12 +437,12 @@ TEST(CASNamespaceJanitorBatches, RefusedBatchGoesKeyByKeyAndLeaksOnlyTheFailedKe
 
     EXPECT_EQ(countPresent(*backend, stream), 1u);
     EXPECT_TRUE(present(*backend, stream[1100]));
-    EXPECT_EQ(metrics.at("janitor_deleted"), 1199u);
-    EXPECT_EQ(metrics.at("leaked"), 1u) << "a failure late in the chunk leaks that key, not the whole chunk";
-    EXPECT_EQ(backend->single_key_requests.load(), 1199u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 1199u);
+    EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_leaked), 1u) << "a failure late in the chunk leaks that key, not the whole chunk";
+    EXPECT_EQ(backend->single_key_requests.load() - single_key_requests_before, 1199u);
     /// One refused batch per page, then one request per key.
     EXPECT_EQ(backend->refused_batches.load(), 2u);
-    EXPECT_EQ(metrics.at("delete_requests"), 1202u);
+    EXPECT_EQ(metrics.at(GcKey::delete_requests), 1202u) << "two refused batches, then one request per key";
 }
 
 TEST(CASNamespaceJanitorBatches, RefusedEnqueueLeaksTheUnscheduledJobsAndTheNextRoundDrains)
@@ -450,12 +455,12 @@ TEST(CASNamespaceJanitorBatches, RefusedEnqueueLeaksTheUnscheduledJobsAndTheNext
     /// Four one-key jobs: the first runs, the second is refused and takes the rest with it.
     Gc gc(store, DB::UInt128{319});
     const auto refused = runRoundAndGetJanitorMetrics(gc);
-    EXPECT_EQ(refused.at("janitor_deleted"), 1u);
-    EXPECT_EQ(refused.at("leaked"), 3u);
+    EXPECT_EQ(refused.at(GcKey::removed_namespace_objects_deleted), 1u);
+    EXPECT_EQ(refused.at(GcKey::removed_namespace_objects_leaked), 3u);
     EXPECT_EQ(countPresent(*backend, stream), 3u);
 
     const auto drained = runRoundAndGetJanitorMetrics(gc);
-    EXPECT_EQ(drained.at("janitor_deleted"), 3u);
-    EXPECT_EQ(drained.at("leaked"), 0u);
+    EXPECT_EQ(drained.at(GcKey::removed_namespace_objects_deleted), 3u);
+    EXPECT_EQ(drained.at(GcKey::removed_namespace_objects_leaked), 0u);
     EXPECT_EQ(countPresent(*backend, stream), 0u);
 }

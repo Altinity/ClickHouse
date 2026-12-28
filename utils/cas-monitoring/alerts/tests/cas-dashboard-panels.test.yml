@@ -1,0 +1,327 @@
+# Cases for the Prometheus panels `Unknown sums` (overview, panel 44) and
+# `Garbage arrival (estimate), bytes per second` (GC, panel 38). Run in this directory:
+#   promtool test rules cas-dashboard-panels.test.yml
+# The expressions are the panel expressions with the Grafana variables replaced. Nothing checks that they
+# still equal the JSON, and nothing here covers how Grafana colours or labels the result.
+# After a change to a panel, extract its expression again. For panel 44, from `utils/cas-monitoring`:
+#   jq -r '.. | objects | select(.id == 44 and has("targets")) | .targets[0].expr' dashboards/prom/cas-prom-overview.json \
+#     | sed -E 's/\$(namespace|chi|disk)\b/.+/g; s/\$hostname\b/.+/g; s/\$__rate_interval/5m/g'
+evaluation_interval: 1m
+tests:
+  # 44: statistics present, all sums known: 0
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '3x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+    promql_expr_test:
+      - expr: &e44_all "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0 + ((((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferences_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))))) * 0 + 1) or max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0) + 2 * ((((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwned_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlineFiles_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlineFiles_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))))) * 0 + 1) or max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0) or (((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASDiskIsLive_(.*)\")) == 1) unless on (namespace, chi, disk) max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))) * 0 + 4)"
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 0
+  # 44: statistics present, a blob figure missing: 1 (value of a row that exists today)
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '3x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 1
+  # 44: a server leads, no server shows statistics: 4
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 4
+  # 44: read-only disk, GC disabled (live, no generation, one server): 4
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 4
+  # 44: leader shows none, a follower keeps an older generation: the follower's value
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '2x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 2
+  # 44: not live on any selected server, statistics head retained: by the series
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '0x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '3x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 0
+  # 44: not live, no statistics: no row
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '0x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples: []
+  # 44: live on one selected server, not live on another, no statistics: 4
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '0x10'
+    promql_expr_test:
+      - expr: *e44_all
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 4
+  # 44: selection h1 excludes the only server that reports the generation: 4
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '3x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+    promql_expr_test:
+      - expr: &e44_h1 "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0 + ((((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferences_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))))) * 0 + 1) or max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0) + 2 * ((((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwned_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlineFiles_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlineFiles_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))) or (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) unless on (namespace, chi, disk) max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))))) * 0 + 1) or max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")) * 0) or (((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASDiskIsLive_(.*)\")) == 1) unless on (namespace, chi, disk) max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))) * 0 + 4)"
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 4
+  # 44: control for the case above, selection h1 and h1 reports: 0
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASDiskIsLive_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '3x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h1"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '2x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{namespace="ns",chi="c",hostname="h2"}'
+        values: '5x10'
+    promql_expr_test:
+      - expr: *e44_h1
+        eval_time: 5m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c",disk="cas"}'
+            value: 0
+  # 38: two disks with unequal slopes (60 and 30 B/s), deletions 10 B/s on one server: one line, 100
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_a{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_a{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+3600x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_b{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_b{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+1800x30'
+      - series: 'chi_clickhouse_event_CASBlobsDeletedBytes{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+600x30'
+    promql_expr_test:
+      - expr: &e38_all "clamp_min(sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsDeletedBytes{namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}[5m])) + on (namespace, chi) sum by (namespace, chi) (deriv((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\".+\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))[15m:1m])), 0)"
+        eval_time: 20m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c"}'
+            value: 100
+  # 38: both servers selected, h2 deletes 5 B/s and mirrors the condemned bytes: one line, 105
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_a{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_a{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+3600x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_a{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_a{namespace="ns",chi="c",hostname="h2"}'
+        values: '0+3600x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_b{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_b{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+1800x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_b{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_b{namespace="ns",chi="c",hostname="h2"}'
+        values: '0+1800x30'
+      - series: 'chi_clickhouse_event_CASBlobsDeletedBytes{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+600x30'
+      - series: 'chi_clickhouse_event_CASBlobsDeletedBytes{namespace="ns",chi="c",hostname="h2"}'
+        values: '0+300x30'
+    promql_expr_test:
+      - expr: *e38_all
+        eval_time: 20m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c"}'
+            value: 105
+  # 38: partial host selection h1: h2's deletions are not added: 100
+  - interval: 1m
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_a{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_a{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+3600x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_a{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_a{namespace="ns",chi="c",hostname="h2"}'
+        values: '0+3600x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_b{namespace="ns",chi="c",hostname="h1"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_b{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+1800x30'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas_b{namespace="ns",chi="c",hostname="h2"}'
+        values: '1x30'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas_b{namespace="ns",chi="c",hostname="h2"}'
+        values: '0+1800x30'
+      - series: 'chi_clickhouse_event_CASBlobsDeletedBytes{namespace="ns",chi="c",hostname="h1"}'
+        values: '0+600x30'
+      - series: 'chi_clickhouse_event_CASBlobsDeletedBytes{namespace="ns",chi="c",hostname="h2"}'
+        values: '0+300x30'
+    promql_expr_test:
+      - expr: &e38_h1 "clamp_min(sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsDeletedBytes{namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}[5m])) + on (namespace, chi) sum by (namespace, chi) (deriv((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.+)\",namespace=~\".+\",chi=~\".+\",hostname=~\"h1\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))[15m:1m])), 0)"
+        eval_time: 20m
+        exp_samples:
+          - labels: '{namespace="ns",chi="c"}'
+            value: 100

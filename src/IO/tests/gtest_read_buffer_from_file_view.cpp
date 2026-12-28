@@ -3,6 +3,7 @@
 #include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadBufferFromMemory.h>
+#include <IO/ReadHelpers.h>
 
 #include <cstring>
 
@@ -11,7 +12,7 @@ using namespace DB;
 namespace
 {
 
-/// How the inner buffer reacts to setReadUntilPosition - the axis that broke B115.
+/// How the inner buffer reacts to setReadUntilPosition - the axis where the view can lose its position.
 enum class InnerMode : uint8_t
 {
     /// Like local file descriptors: setReadUntilPosition is a no-op, the buffer is kept.
@@ -69,6 +70,9 @@ public:
 
     void setReadUntilEnd() override { setReadUntilPosition(data.size()); }
 
+    std::optional<size_t> readUntil() const { return read_until; }
+    size_t bytesFetched() const { return bytes_fetched; }
+
 private:
     bool nextImpl() override
     {
@@ -79,6 +83,7 @@ private:
         memcpy(internal_buffer.begin(), data.data() + file_offset, to_read);
         working_buffer = Buffer(internal_buffer.begin(), internal_buffer.begin() + to_read);
         file_offset += to_read;
+        bytes_fetched += to_read;
         return true;
     }
 
@@ -86,6 +91,7 @@ private:
     InnerMode mode;
     size_t file_offset = 0;
     std::optional<size_t> read_until;
+    size_t bytes_fetched = 0;
 };
 
 constexpr size_t kHeader = 256; /// the view's left bound (the CHCA envelope size in production)
@@ -181,11 +187,11 @@ TEST_P(ReadBufferFromFileViewTest, SeekAndRead)
     }
 }
 
-/// B115 regression. The in-order MergeTree reader adjusts the right mark (setReadUntilPosition)
+/// Regression test. The in-order MergeTree reader adjusts the right mark (setReadUntilPosition)
 /// while the consumer is mid-buffer. A remote-like inner buffer legitimately discards its working
-/// buffer on the range change; the view MUST keep reporting the consumer's position - before the
-/// fix it teleported forward by the discarded bytes, so the next seek was treated as "already
-/// there" and a stale block was re-served (duplicated + missing granules at the SQL level).
+/// buffer on the range change; the view MUST keep reporting the consumer's position - without
+/// that it teleports forward by the discarded bytes, so the next seek is treated as "already
+/// there" and a stale block is re-served (duplicated + missing granules at the SQL level).
 TEST_P(ReadBufferFromFileViewTest, SetReadUntilPositionMidBufferKeepsPosition)
 {
     const auto [chunk, mode] = GetParam();
@@ -317,6 +323,76 @@ TEST_P(ReadBufferFromFileViewTest, RandomizedOps)
         }
     }
 }
+
+/// One `nextImpl` of the inner buffer fetches up to 1 MiB, like the object-storage read buffer.
+class ReadBufferFromFileViewBoundTest : public ::testing::TestWithParam<InnerMode>
+{
+protected:
+    static constexpr size_t chunk = 1 << 20;
+    const String archive = makePayload(1000);
+    FakeInnerBuffer * inner = nullptr;
+
+    std::unique_ptr<FakeInnerBuffer> makeInner()
+    {
+        auto buffer = std::make_unique<FakeInnerBuffer>(archive, chunk, GetParam());
+        inner = buffer.get();
+        return buffer;
+    }
+};
+
+TEST_P(ReadBufferFromFileViewBoundTest, MiddleMemberRequestEndsAtMemberEnd)
+{
+    ReadBufferFromFileView view(makeInner(), "member", 100, 300);
+
+    EXPECT_EQ(inner->readUntil(), 300);
+    EXPECT_EQ(readExact(view, 200), archive.substr(100, 200));
+    EXPECT_TRUE(view.eof());
+    EXPECT_EQ(inner->bytesFetched(), 200);
+}
+
+TEST_P(ReadBufferFromFileViewBoundTest, MiddleMemberReadReturnsExactlyItsBytes)
+{
+    ReadBufferFromFileView view(makeInner(), "member", 100, 300);
+
+    String content;
+    readStringUntilEOF(content, view);
+    EXPECT_EQ(content, archive.substr(100, 200));
+    EXPECT_EQ(view.getPosition(), 200);
+}
+
+TEST_P(ReadBufferFromFileViewBoundTest, LastMemberRequestEndsAtArchiveEnd)
+{
+    ReadBufferFromFileView view(makeInner(), "member", 800, 1000);
+
+    EXPECT_EQ(inner->readUntil(), 1000);
+    String content;
+    readStringUntilEOF(content, view);
+    EXPECT_EQ(content, archive.substr(800));
+    EXPECT_EQ(inner->bytesFetched(), 200);
+}
+
+/// A member of a packed archive stored as a blob after a 256-byte header: the outer bound wins.
+TEST_P(ReadBufferFromFileViewBoundTest, NestedViewNarrowsTheInnerBound)
+{
+    auto blob = std::make_unique<ReadBufferFromFileView>(makeInner(), "blob", kHeader, archive.size());
+    ReadBufferFromFileView view(std::move(blob), "member", 100, 300);
+
+    EXPECT_EQ(inner->readUntil(), kHeader + 300);
+    String content;
+    readStringUntilEOF(content, view);
+    EXPECT_EQ(content, archive.substr(kHeader + 100, 200));
+    EXPECT_EQ(inner->bytesFetched(), 200);
+}
+
+TEST_P(ReadBufferFromFileViewBoundTest, NestedViewCannotWidenTheInnerBound)
+{
+    auto blob = std::make_unique<ReadBufferFromFileView>(makeInner(), "blob", kHeader, archive.size());
+    const size_t blob_size = archive.size() - kHeader;
+
+    EXPECT_THROW(ReadBufferFromFileView(std::move(blob), "member", 100, blob_size + 1), Exception);
+}
+
+INSTANTIATE_TEST_SUITE_P(Modes, ReadBufferFromFileViewBoundTest, ::testing::Values(InnerMode::FileLike, InnerMode::RemoteLike));
 
 INSTANTIATE_TEST_SUITE_P(
     ChunksAndModes,

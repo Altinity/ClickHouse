@@ -232,7 +232,7 @@ String encodeEnvelopeHeader(EnvelopeHeader & header, uint32_t blob_header_len,
     return out;
 }
 
-EnvelopeHeader decodeEnvelopeHeader(std::string_view head_bytes, uint64_t /*object_size*/, ObjectKind expected_kind)
+EnvelopeHeader decodeEnvelopeHeader(std::string_view head_bytes, ObjectKind expected_kind)
 {
     ReadBufferFromMemory in(head_bytes.data(), head_bytes.size());
     JsonObjectReader r(in, "blob envelope");

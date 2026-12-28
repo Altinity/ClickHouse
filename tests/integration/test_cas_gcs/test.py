@@ -320,16 +320,6 @@ def _quiesce_merges(node, table):
     raise AssertionError("merges of {} did not drain".format(table))
 
 
-def _resolve_reads(node):
-    """The engine's own count of reads it issued to settle a refused or ambiguous write."""
-    return int(
-        node.query(
-            "SELECT value FROM system.events WHERE event = 'CASRequestResolveRead'"
-        ).strip()
-        or 0
-    )
-
-
 def _next_seq():
     """The `seq` the fake's next captured request will carry, so a later slice can start here."""
     return len(_control("/_control/requests"))
@@ -1311,9 +1301,7 @@ def test_a_write_whose_response_carries_no_generation_is_settled_by_an_exact_rea
     (`_ckpt`, `_log`, manifests, the mount lease) are shared with the renewer, so a request on any
     other key cannot be causally tied to the PUT before it. The disk's GC is stopped so that only the
     explicit round writes intents, and the table's merges are stopped and drained before the drop. The
-    mode is global while it is on, so a CAS operation of the other disk can be settled during the window
-    too; the `CASRequestResolveRead` bound is `>=` for that reason. The INSERT at the end is what says
-    the disk is healthy again.
+    INSERT at the end is what says the disk is healthy again.
 
     Would fail if: the engine adopted the current incarnation from a HEAD instead of proving its own
     bytes with a GET, or if it refused an unattributed write instead of settling it.
@@ -1337,13 +1325,12 @@ def test_a_write_whose_response_carries_no_generation_is_settled_by_an_exact_rea
         node.query("DROP TABLE {} SYNC".format(table))
 
         first_new_seq = _next_seq()
-        resolve_reads_before = _resolve_reads(node)
         try:
             assert _set_omit_generation(True)["omit_generation"] is True
             # The round that folds the drop condemns; a round before it may only fold.
             confirmed = 0
             for _ in range(10):
-                confirmed += int(node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")[0]["entries_intent_confirmed"])
+                confirmed += int(node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")[0]["blobs_scheduled_for_deletion"])
                 if confirmed > 0:
                     break
         finally:
@@ -1395,9 +1382,6 @@ def test_a_write_whose_response_carries_no_generation_is_settled_by_an_exact_rea
                 put["key"], settling["method"]
             )
         )
-    assert _resolve_reads(node) - resolve_reads_before >= len(unattributed), (
-        "the engine did not account a resolve read for every unattributed write"
-    )
 
     # Restoring the mode must restore the disk, or the success above was something other than the
     # settled write.
@@ -1573,7 +1557,7 @@ def test_a_first_attempt_timeout_is_reissued_as_attempt_two():
     fuse; the engine's zero-pause reissue must show up as a second request carrying
     `clickhouse-request: ...attempt=2` — for a LIST issued directly by a GC round, and for the
     conditional create of a deletion intent by a GC round, which settles with a `GET` before its own
-    attempt 2 and counts as a `CASRequestResolveRead`.
+    attempt 2.
 
     The fuse only trips on a real transport timeout, and `content_addressed`'s
     `attempt_timeout_ms` defaults to 5000 -- a 3000 ms fake delay would sail through that budget on
@@ -1642,11 +1626,9 @@ def test_a_first_attempt_timeout_is_reissued_as_attempt_two():
         assert list1["arrival_seq"] < list2["arrival_seq"], (list1, list2)
 
         # Conditional PUT: drop the table, delay the first intent create of the round that condemns its
-        # blobs; expect a settlement GET arriving strictly between PUT(1) and its reissue PUT(2), and one
-        # settlement read counted.
+        # blobs; expect a settlement GET arriving strictly between PUT(1) and its reissue PUT(2).
         node.query("DROP TABLE fuse_probe SYNC")
         seq = _next_seq()
-        resolve_reads_before = _resolve_reads(node)
         delayed_before = _counters().get("DelayedRequest", 0)
         assert _control_post("/_control/delay?substr=blob-intents&ms=6000&method=PUT&once=1")["method"] == "PUT"
         # The round that folds the drop condemns; a round before it may only fold.
@@ -1680,7 +1662,6 @@ def test_a_first_attempt_timeout_is_reissued_as_attempt_two():
         ), puts
         settle_get = min(gets, key=lambda r: r["arrival_seq"])
         assert put1["arrival_seq"] < settle_get["arrival_seq"] < put2["arrival_seq"], (put1, settle_get, put2)
-        assert _resolve_reads(node) - resolve_reads_before >= 1
     finally:
         node.query("SYSTEM CAS GC START '{}'".format(disk))
         node.query("DROP TABLE IF EXISTS fuse_probe SYNC")

@@ -4,8 +4,13 @@
 
 #include <compare>
 #include <limits>
+#include <mutex>
 
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
+
+#include <Formats/FormatSettings.h>
+#include <IO/ReadBufferFromMemory.h>
+#include <Storages/ObjectStorage/DataLakes/Common/AvroForIcebergDeserializer.h>
 
 #include <Common/logger_useful.h>
 #include <fmt/format.h>
@@ -20,6 +25,48 @@ namespace DB::ErrorCodes
 
 namespace DB::Iceberg
 {
+
+struct ManifestFileCacheableInfo::State
+{
+    State(String bytes_, const IcebergPathFromMetadata & path_, const FormatSettings & format_settings_)
+        : path(path_)
+        , bytes(std::move(bytes_))
+        , format_settings(format_settings_)
+    {
+    }
+
+    const IcebergPathFromMetadata path;
+    /// Released once parsed.
+    String bytes;
+    std::optional<FormatSettings> format_settings;
+
+    std::once_flag parsed;
+    std::shared_ptr<AvroForIcebergDeserializer> deserializer;
+};
+
+ManifestFileCacheableInfo ManifestFileCacheableInfo::fromBytes(
+    String bytes, const IcebergPathFromMetadata & path, const FormatSettings & format_settings)
+{
+    const size_t size = bytes.size();
+    return ManifestFileCacheableInfo{std::make_shared<State>(std::move(bytes), path, format_settings), size};
+}
+
+std::shared_ptr<AvroForIcebergDeserializer> ManifestFileCacheableInfo::getDeserializer() const
+{
+    chassert(state);
+    std::call_once(
+        state->parsed,
+        [&parsed_state = *state]
+        {
+            parsed_state.deserializer = std::make_shared<AvroForIcebergDeserializer>(
+                std::make_unique<ReadBufferFromOutsideMemoryFile>(parsed_state.path.serialize(), parsed_state.bytes),
+                parsed_state.path,
+                *parsed_state.format_settings);
+            String().swap(parsed_state.bytes);
+            parsed_state.format_settings.reset();
+        });
+    return state->deserializer;
+}
 
 String FileContentTypeToString(FileContentType type)
 {
@@ -128,6 +175,20 @@ std::weak_ordering operator<=>(const ProcessedManifestFileEntryPtr & lhs, const 
 {
     return std::tie(*lhs->common_partition_specification, lhs->parsed_entry->partition_key_value, lhs->sequence_number)
         <=> std::tie(*rhs->common_partition_specification, rhs->parsed_entry->partition_key_value, rhs->sequence_number);
+}
+
+PositionDeletesByDataFile groupPositionDeletesByDataFile(const std::vector<ProcessedManifestFileEntryPtr> & position_deletes)
+{
+    PositionDeletesByDataFile result;
+    for (const auto & position_delete : position_deletes)
+    {
+        const auto & lower = position_delete->parsed_entry->lower_reference_data_file_path;
+        if (lower.has_value() && lower == position_delete->parsed_entry->upper_reference_data_file_path)
+            result.single_data_file[*lower].push_back(position_delete);
+        else
+            result.other.push_back(position_delete);
+    }
+    return result;
 }
 
 static String dumpPartitionSpecification(const PartitionSpecification & partition_specification)

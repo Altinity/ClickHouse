@@ -1,7 +1,7 @@
-3
-0 0 0
-disk	reachable	dangling	unreachable	pending_gc	awaiting_gc	unaccounted	stale_edge	corrupted_runs	chain_broken	unchecked	lifeless_keys	namespace_janitor_pending	namespace_janitor_pending_bytes	namespace_janitor_pending_lives	ref_records_walked	physical_bytes	referenced_logical_bytes	distinct_blobs	total_blob_refs	intents_listed	intent_malformed	intent_unread	pending_without_intent	pending_intent_absent	pending_token_rejected	standing_present	legacy_marker
-<disk>	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+1
+empty
+disk_name	status	first_failure_reason	is_partial	blobs_missing	manifests_missing_or_mismatched	namespaces_chain_broken	gc_runs_corrupted	keys_unparsable	intents_malformed	checks_failed	blobs_pending_without_intent	blobs_with_stale_references	namespaces_unchecked	ref_records_walked	intents_listed	intents_stored_bytes	blobs_listed_stored_bytes	blobs_reachable	blobs_reachable_stored_bytes	blobs_referenced	blob_references	blob_references_payload_bytes	blobs_unreferenced	blobs_unreferenced_scheduled_for_deletion	blobs_awaiting_fold	blobs_unaccounted	manifests_unreferenced	legacy_markers	namespace_objects_pending_cleanup	namespace_objects_pending_cleanup_stored_bytes	namespace_lives_pending_cleanup
+<disk>	Ok		0	0	0	0	0	0	0	0	0	\N	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
 fsck_non_ca_disk_rejected: 1
 fsck_requires_disk: 1
-second_forget_idempotent: vanished(forgotten)
+second_forget_idempotent: PoolForgotten

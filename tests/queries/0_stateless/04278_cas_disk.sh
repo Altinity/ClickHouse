@@ -25,7 +25,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04278',
     name = '${CLICKHOUSE_DATABASE}_04278_cas',
-    path = '${CLICKHOUSE_DATABASE}_04278_cas_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04278_cas_pool/');
 
 CREATE TABLE t_ref (a UInt64, s String, d Date)
 ENGINE = MergeTree ORDER BY a;

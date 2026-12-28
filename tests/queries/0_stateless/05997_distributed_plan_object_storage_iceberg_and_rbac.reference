@@ -1,0 +1,14 @@
+-- 1. IcebergS3 multi-file reads with distributed_plan (3 buckets)
+300	44850
+200	29900
+0	60	8850
+1	60	8910
+2	60	8970
+3	60	9030
+4	60	9090
+1	1
+-- 2. IcebergS3 with explicit iceberg_metadata_file_path (ASTSetQuery in createArgsWithAccessData)
+100	4950
+-- 3. RBAC: user with only SELECT on StorageS3 (no s3() table function grant)
+80	4760
+-- 4. Cleanup

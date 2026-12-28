@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+
+# A recreated pool can reuse manifest IDs that still occur in system.cas_log.
+run_id="${RANDOM}_${RANDOM}"
+disk="${CLICKHOUSE_DATABASE}_pf_${run_id}"
+pool="${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_TEST_UNIQUE_NAME:?}_pf_${run_id}"
+projection="PROJECTION p (SELECT k % 10, sum(v) GROUP BY k % 10)"
+table=""
+fp=""
+
+sql()
+{
+    ${CLICKHOUSE_CLIENT} --allow_repeated_settings --insert_keeper_fault_injection_probability=0 --send_logs_level=fatal --query "$1"
+}
+
+cleanup()
+{
+    if [[ -n "$fp" ]]; then
+        sql "SYSTEM DISABLE FAILPOINT $fp" || true
+    fi
+    # Never delete a pool whose server-side owner may still be running.
+    if [[ -n "$table" ]]; then
+        sql "DROP TABLE IF EXISTS $table SYNC" || return 1
+    fi
+    sql "SYSTEM CAS FORGET '$disk'" || return 1
+    rm -rf "${pool:?}"
+}
+trap cleanup EXIT
+
+fail()
+{
+    echo "$engine $phase $scenario: $*" >&2
+    exit 1
+}
+
+# Wait for an observable condition, including delayed destruction of the projection's
+# shared transaction. A query error must fail the test immediately.
+wait_for_result()
+{
+    local query=$1 result deadline=$((SECONDS + 60))
+    while true; do
+        result=$(sql "$query") || return 1
+        if [[ -n "$result" ]]; then
+            echo "$result"
+            return
+        fi
+        (( SECONDS < deadline )) || fail "timed out waiting for $query"
+        sleep 0.2
+    done
+}
+
+snapshot()
+{
+    sql "SELECT arraySort(groupArray(name)) FROM system.parts WHERE $parts AND active;
+         SELECT arraySort(groupArray(parent_name)) FROM system.projection_parts WHERE $parts AND active AND name = 'p';
+         SELECT count(), sum(k), sum(v), sum(w) FROM $table
+             SETTINGS optimize_use_projections = 0, apply_mutations_on_fly = 0"
+}
+
+# Identify this attempt by its manifest, even when a mutation has already retried.
+# RefDrop has no build_id. BuildAbort has no manifest_id.
+check_publication()
+{
+    local id=$1 expected actual deadline=$((SECONDS + 60))
+    if [[ "$phase" == before ]]; then
+        expected="BuildAbort ManifestWrite PrecommitAdd PrecommitRemove"
+    else
+        expected="ManifestWrite PrecommitAdd RefDrop RefPublish"
+    fi
+    while true; do
+        sql "SYSTEM FLUSH LOGS cas_log"
+        actual=$(sql "WITH
+                (SELECT any(build_id) FROM system.cas_log
+                 WHERE disk_name = '$disk' AND manifest_id = '$id' AND event_type = 'ManifestWrite') AS attempt
+            SELECT arrayStringConcat(arraySort(groupArray(toString(event_type))), ' ')
+            FROM system.cas_log
+            WHERE disk_name = '$disk' AND status = 'Ok' AND
+                ((manifest_id = '$id' AND
+                    (event_type IN ('PrecommitAdd', 'RefPublish', 'PrecommitRemove', 'RefDrop', 'RefMove')
+                     OR (event_type = 'ManifestWrite' AND NOT is_files_truncated
+                         AND arrayExists(x -> startsWith(x, 'p.proj/'), files.name))))
+                 OR ('$phase' = 'before' AND event_type = 'BuildAbort' AND build_id = attempt))")
+        [[ "$actual" == "$expected" ]] && return
+        (( SECONDS < deadline )) || fail "manifest $id: expected $expected, got $actual"
+        sleep 0.2
+    done
+}
+
+check_projection()
+{
+    local direct projected
+    direct=$(sql "$buckets SETTINGS optimize_use_projections = 0, apply_mutations_on_fly = 0")
+    projected=$(sql "$buckets SETTINGS optimize_use_projections = 1, force_optimize_projection = 1,
+        force_optimize_projection_name = 'p', apply_mutations_on_fly = 0")
+    [[ "$projected" == "$direct" ]] || fail "projection mismatch: $projected vs $direct"
+}
+
+# Pull the replication log and wait for all local queue entries to finish.
+# log_pointer must not advance on a failed INSERT or a retry of an existing entry.
+sync_replica()
+{
+    sql "SET receive_timeout = 60; SYSTEM SYNC REPLICA $table STRICT;
+         SELECT throwIf(count() != 0) FROM system.replication_queue WHERE $parts" >/dev/null
+}
+
+replica_pointer()
+{
+    sql "SELECT log_pointer FROM system.replicas WHERE $parts AND NOT is_readonly"
+}
+
+# The queue entry disappears on success. Match the local retry by table UUID,
+# source parts and result name, excluding earlier tables with the same name.
+check_retry()
+{
+    local event=$1 target=$2 sources=$3 mutation_id=$4
+    sql "SYSTEM FLUSH LOGS part_log;
+         SELECT throwIf(groupArray(name) != ['$target'])
+         FROM system.parts WHERE $parts AND active;
+         SELECT throwIf(countIf(event_type = '${event}Start') < 2
+                     OR countIf(event_type = '$event' AND error = 0
+                         AND ('$mutation_id' = '' OR has(mutation_ids, '$mutation_id'))) != 1)
+         FROM system.part_log
+         WHERE $parts AND table_uuid = (SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '$table')
+           AND part_name = '$target' AND arraySort(merged_from) = $sources" >/dev/null
+}
+
+run_case()
+{
+    # Ordinary databases use a zero table UUID. Keep part_log rows from
+    # different cases apart even when the input and output part names match.
+    table="t_projection_failure_${run_id}_${phase}_$scenario"
+    local insert="INSERT INTO $table SELECT number, number, number FROM numbers(10000)"
+    local append="INSERT INTO $table SELECT number, number, number FROM numbers(10000, 10000)"
+    local parts="database = currentDatabase() AND table = '$table'"
+    local buckets="SELECT k % 10 AS bucket, sum(v) FROM $table GROUP BY bucket ORDER BY bucket"
+    local definition=", $projection" op old_state error mutation_id=""
+    local n=10000 count=1 dv=0 dw=0
+    local storage=$engine queue_type="" event="" node="" target="" pointer="" queue_row retry_settings=""
+    if [[ "$engine" == ReplicatedMergeTree ]]; then
+        storage="ReplicatedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/${run_id}_${phase}_$scenario', 'r1')"
+        retry_settings=", max_postpone_time_for_failed_replicated_merges_ms = 1000, max_postpone_time_for_failed_mutations_ms = 1000"
+    fi
+    [[ "$scenario" != merge_rebuild ]] || definition=""
+    sql "CREATE TABLE $table (k UInt64, v UInt64, w UInt64 $definition)
+         ENGINE = $storage ORDER BY k
+         SETTINGS disk = disk(type = object_storage, object_storage_type = local, metadata_type = cas,
+                    cas_unsafe_remount_no_delay = 1, cas_server_root_id = '$disk', name = '$disk',
+                    path = '$pool/', cas_gc_enabled = 0),
+                  min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0,
+                  min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0,
+                  materialize_projections_on_merge = 1, max_bytes_to_merge_at_max_space_in_pool = 1$retry_settings"
+    if [[ "$scenario" != insert_empty ]]; then
+        sql "$insert"
+    fi
+    case "$scenario" in
+        insert_empty) op=$insert ;;
+        insert_existing) op=$append; n=20000; count=2 ;;
+        merge|merge_rebuild)
+            sql "$append"
+            # The merge selector requires identical projection sets on both sources.
+            if [[ "$scenario" == merge_rebuild ]]; then
+                sql "ALTER TABLE $table ADD $projection SETTINGS alter_sync = 1"
+            fi
+            n=20000
+            op="OPTIMIZE TABLE $table FINAL SETTINGS optimize_throw_if_noop = 1"
+            if [[ "$engine" == ReplicatedMergeTree ]]; then
+                op+=", alter_sync = 0"
+                queue_type=MERGE_PARTS
+                event=MergeParts
+            fi ;;
+        mutation_link|mutation_rebuild)
+            local col=w
+            if [[ "$scenario" == mutation_rebuild ]]; then col=v; dv=$n; else dw=$n; fi
+            op="ALTER TABLE $table UPDATE $col = $col + 1 WHERE 1
+                SETTINGS mutations_sync = 0, alter_update_mode = 'heavy'"
+            if [[ "$engine" == ReplicatedMergeTree ]]; then
+                queue_type=MUTATE_PART
+                event=MutatePart
+            fi ;;
+    esac
+
+    # A projection must already exist on each source except when the merge builds it for the first time.
+    local sources=1
+    if [[ "$scenario" == insert_empty ]]; then sources=0; fi
+    if [[ "$scenario" == merge* ]]; then sources=2; fi
+    local projections=$sources
+    if [[ "$scenario" == merge_rebuild ]]; then projections=0; fi
+    sql "SELECT throwIf(count() != $sources) FROM system.parts WHERE $parts AND active;
+         SELECT throwIf(count() != $projections) FROM system.projection_parts WHERE $parts AND active AND name = 'p'" >/dev/null
+    if [[ "$engine" == ReplicatedMergeTree ]]; then
+        sync_replica
+        pointer=$(replica_pointer)
+        [[ -n "$pointer" ]] || fail "replica not ready"
+    fi
+    old_state=$(snapshot)
+    local source_names=${old_state%%$'\n'*}
+    fp="cas_fail_${phase}_part_promote"
+    sql "SYSTEM ENABLE FAILPOINT $fp"
+    if [[ -n "$queue_type" || "$scenario" == mutation_* ]]; then
+        # Keep the fault armed while observing the failed background task.
+        sql "$op"
+        if [[ "$scenario" == mutation_* ]]; then
+            error=$(wait_for_result "SELECT mutation_id, latest_fail_reason FROM system.mutations
+                WHERE $parts AND NOT is_done AND latest_fail_error_code_name = 'FAULT_INJECTED'
+                  AND position(latest_fail_reason, '$fp') > 0")
+            mutation_id=${error%%$'\t'*}
+        fi
+        if [[ -n "$queue_type" ]]; then
+            queue_row=$(wait_for_result "SELECT node_name, new_part_name, last_exception FROM system.replication_queue
+                WHERE $parts AND type = '$queue_type' AND arraySort(parts_to_merge) = $source_names
+                  AND num_tries > 0 AND position(last_exception, '$fp manifest=') > 0")
+            IFS=$'\t' read -r node target error <<< "$queue_row"
+            pointer=$(replica_pointer)
+            [[ -n "$node" && -n "$target" && -n "$pointer" ]] || fail "invalid queue entry: $queue_row"
+        fi
+    else
+        if error=$(sql "$op" 2>&1); then fail "expected $fp"; fi
+        [[ "$error" == *FAULT_INJECTED* ]] || fail "$error"
+        if [[ "$engine" == ReplicatedMergeTree ]]; then
+            sync_replica
+            [[ $(replica_pointer) == "$pointer" ]] || fail "failed INSERT advanced log_pointer"
+        fi
+    fi
+    [[ "$error" =~ $fp[[:space:]]manifest=([0-9]+:[0-9]+:[0-9]+) ]] || fail "$error"
+    check_publication "${BASH_REMATCH[1]}"
+    local current_state
+    current_state=$(snapshot)
+    [[ "$current_state" == "$old_state" ]] || fail "state changed from $old_state to $current_state"
+
+    if (( projections )); then check_projection; fi
+
+    if [[ -n "$node" ]]; then
+        sql "SELECT throwIf(count() != 1) FROM system.replication_queue
+             WHERE $parts AND node_name = '$node' AND new_part_name = '$target'" >/dev/null
+    fi
+    sql "SYSTEM DISABLE FAILPOINT $fp"
+    fp=""
+    # Only synchronous failures need a new SQL command. Reuse the queued work otherwise.
+    if [[ -z "$node" && -z "$mutation_id" ]]; then sql "$op"; fi
+    if [[ "$engine" == ReplicatedMergeTree ]]; then
+        sync_replica
+        if [[ -n "$node" ]]; then
+            [[ $(replica_pointer) == "$pointer" ]] || fail "new log entry while retrying $node"
+            check_retry "$event" "$target" "$source_names" "$mutation_id"
+        fi
+    fi
+    if [[ -n "$mutation_id" ]]; then
+        wait_for_result "SELECT 1 FROM system.mutations WHERE $parts AND mutation_id = '$mutation_id' AND is_done" >/dev/null
+    fi
+
+    local total=$((n * (n - 1) / 2))
+    sql "SELECT throwIf(count() != $count) FROM system.parts WHERE $parts AND active;
+         SELECT throwIf(uniqExact(parent_name) != $count OR min(rows) = 0 OR max(is_broken) != 0)
+            FROM system.projection_parts WHERE $parts AND name = 'p' AND active;
+         SELECT throwIf(count() != $n OR sum(k) != $total OR sum(v) != $total + $dv OR sum(w) != $total + $dw)
+            FROM $table SETTINGS optimize_use_projections = 0, apply_mutations_on_fly = 0" >/dev/null
+    check_projection
+    sql "DROP TABLE $table SYNC"
+    table=""
+    echo "$phase $scenario OK"
+}
+
+run_matrix()
+{
+    local engine=$1 phase scenario
+    # A swallowed LOGICAL_ERROR in a cleanup path must also fail this test.
+    sql "SELECT throwIf((SELECT value FROM system.server_settings WHERE name = 'abort_on_logical_error') != '1',
+        'Expected abort_on_logical_error=1')" >/dev/null
+    for phase in before after; do
+        for scenario in insert_empty insert_existing merge merge_rebuild mutation_link mutation_rebuild; do
+            run_case
+        done
+    done
+}

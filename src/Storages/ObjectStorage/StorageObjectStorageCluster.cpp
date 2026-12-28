@@ -12,6 +12,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/ObjectStorage/DataLakes/DataLakeStorageSettings.h>
 #include <Storages/ObjectStorage/DataLakes/IDataLakeMetadata.h>
 #include <TableFunctions/TableFunctionFactory.h>
 
@@ -53,6 +54,12 @@ namespace Setting
     extern const SettingsInt64 delta_lake_snapshot_start_version;
     extern const SettingsInt64 delta_lake_snapshot_end_version;
     extern const SettingsUInt64 lock_object_storage_task_distribution_ms;
+    extern const SettingsBool allow_aggregate_function_states_in_open_formats;
+}
+
+namespace DataLakeStorageSetting
+{
+    extern const DataLakeStorageSettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
 namespace ErrorCodes
@@ -126,6 +133,7 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
         cluster_name_, table_id_, getLogger(fmt::format("{}({})", configuration_->getEngineName(), table_id_.table_name)))
     , configuration{configuration_}
     , object_storage(object_storage_)
+    , is_datalake_catalog_table(is_datalake_query)
 {
     configuration->initPartitionStrategy(partition_by, columns_in_table_or_function_definition, context_);
     configuration->check(context_);
@@ -191,7 +199,7 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
 
     std::string sample_path;
     if (need_resolve_columns_or_format)
-        resolveSchemaAndFormat(columns, object_storage, configuration, {}, sample_path, context_);
+        resolveSchemaAndFormat(columns, object_storage, configuration, format_settings_, sample_path, context_);
     else
         validateSupportedColumns(columns, *configuration);
 
@@ -341,6 +349,17 @@ std::optional<UInt64> StorageObjectStorageCluster::totalBytes(ContextPtr query_c
     return configuration->totalBytes(query_context);
 }
 
+std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorageCluster::getIdentityPartitionFiles(
+    const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
+{
+    /// The initiator's `pure_storage` reads the snapshot once. Shards are not asked.
+    /// `pure_storage` itself returns nullopt when `distributed_processing` is set.
+    /// `storage_metadata` is the cluster snapshot pinned at analysis. `pure_storage` shares this configuration.
+    if (pure_storage)
+        return pure_storage->getIdentityPartitionFiles(storage_metadata, required_columns, query_context);
+    return std::nullopt;
+}
+
 bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr & query, ContextPtr context, bool make_cluster_function)
 {
     // Change table engine on table function for distributed request
@@ -432,6 +451,28 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
     function_ast->name = table_function_name;
 
     function_ast->arguments = configuration->createArgsWithAccessData();
+
+    /// The `SETTINGS` of the query sent to the other nodes, added if it has none.
+    auto select_query_settings = [&]() -> SettingsChanges &
+    {
+        if (!select_query->settings())
+        {
+            auto settings_ast = make_intrusive<ASTSetQuery>();
+            settings_ast->is_standalone = false;
+            select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(settings_ast));
+        }
+        return select_query->settings()->as<ASTSetQuery &>().changes;
+    };
+
+    /// The table function on the other nodes is passed the table's `allow_aggregate_function_states_in_open_formats` only
+    /// when it is enabled, and takes the query's value otherwise, so the query has to carry a disabled one.
+    if (configuration->isDataLakeConfiguration() && context->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats])
+    {
+        const auto & table_allow
+            = configuration->getDataLakeSettings()[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats];
+        if (table_allow.changed && !table_allow.value)
+            select_query_settings().setSetting("allow_aggregate_function_states_in_open_formats", false);
+    }
     function_ast->children.push_back(function_ast->arguments);
     function_ast->setAlias(table_alias);
 
@@ -458,19 +499,7 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
 
     /// Inject OSC into SELECT SETTINGS (query setting, not a table-function argument).
     /// On the pure remote-initiator path this preserves ENGINE OSC so the remote can distribute or fall back.
-    auto settings = select_query->settings();
-    if (settings)
-    {
-        auto & settings_ast = settings->as<ASTSetQuery &>();
-        settings_ast.changes.insertSetting("object_storage_cluster", cluster_name);
-    }
-    else
-    {
-        auto settings_ast_ptr = make_intrusive<ASTSetQuery>();
-        settings_ast_ptr->is_standalone = false;
-        settings_ast_ptr->changes.setSetting("object_storage_cluster", cluster_name);
-        select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(settings_ast_ptr));
-    }
+    select_query_settings().insertSetting("object_storage_cluster", cluster_name);
 
     return true;
 }
@@ -1268,6 +1297,25 @@ IStorage::ImportResult StorageObjectStorageCluster::import(
         iceberg_metadata_json_string,
         format_settings_,
         context);
+}
+
+StorageMetadataHandle StorageObjectStorageCluster::getExportDestinationMetadata(
+    const std::optional<std::string> & iceberg_metadata_json,
+    ContextPtr context) const
+{
+    if (pure_storage)
+        return pure_storage->getExportDestinationMetadata(iceberg_metadata_json, context);
+    return IStorageCluster::getExportDestinationMetadata(iceberg_metadata_json, context);
+}
+
+void StorageObjectStorageCluster::checkExportDestinationUnchanged(
+    const std::optional<std::string> & iceberg_metadata_json,
+    ContextPtr context) const
+{
+    if (pure_storage)
+        pure_storage->checkExportDestinationUnchanged(iceberg_metadata_json, context);
+    else
+        IStorageCluster::checkExportDestinationUnchanged(iceberg_metadata_json, context);
 }
 
 IStorage::ExportPartitionCommitInfo StorageObjectStorageCluster::commitExportPartitionTransaction(

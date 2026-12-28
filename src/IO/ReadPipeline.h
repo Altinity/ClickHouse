@@ -4,6 +4,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Interpreters/FileCache/FileCacheKey.h>
 #include <Interpreters/FileCache/FileCacheOriginInfo.h>
+#include <IO/ReadBufferFromFileView.h>
 #include <IO/ReadSettings.h>
 #include <Common/Logger.h>
 #include <Common/VectorWithMemoryTracking.h>
@@ -161,6 +162,11 @@ public:
     /// read from the encryption header. It must return the decryption key.
     void needDecryption(String path, size_t buffer_size, KeyFinderFunc key_finder);
 
+    /// The end of the first range the caller will read, in the coordinates of the decrypted file. The decryption
+    /// stage reads the header before the caller sets its range, so it bounds the source with this position first:
+    /// otherwise the source request starts unbounded and is reopened when the caller sets the range.
+    void setInitialReadUntilPosition(size_t position) { initial_read_until_position = position; }
+
     /// Let the `ReaderExecutor` path reuse held source connections, bounded by this limit. When it is
     /// not set, the executor uses the stateless one-shot path.
     void needLongConnectionLimit(std::shared_ptr<LongConnectionLimit> limit);
@@ -171,13 +177,19 @@ public:
     void needEncryptionHeaderCache(std::shared_ptr<EncryptionHeaderCache> cache) { encryption_header_cache = std::move(cache); }
 
     /// -- File view stage --
+    /// Builds the file-view stage's buffer in place of the default `ReadBufferFromFileView`. Receives the chain
+    /// below the view and the name and bounds given to `needFileView`; returns a view over `impl`.
+    using FileViewFactory = std::function<std::unique_ptr<ReadBufferFromFileView>(
+        std::unique_ptr<ReadBufferFromFileBase> impl, const String & file_name, size_t left_bound, size_t right_bound)>;
+
     /// Exposes ONLY the byte window [left_bound, right_bound) of the underlying chain as a
     /// standalone file named `file_name` (ReadBufferFromFileView). Used by content-addressed
     /// blob reads, where a logical file is a payload window inside a shared blob (the blob's
     /// envelope header occupies [0, left_bound)). Sits outside async prefetch — the window's
     /// seeks and right bounds are translated and forwarded down the standard chain — but
-    /// inside decryption, which operates on logical-file bytes.
-    void needFileView(String file_name, size_t left_bound, size_t right_bound);
+    /// inside decryption, which operates on logical-file bytes. The optional `factory` lets a caller
+    /// supply a `ReadBufferFromFileView` subclass.
+    void needFileView(String file_name, size_t left_bound, size_t right_bound, FileViewFactory factory = {});
 
     /// -- Build the final ReadBuffer chain --
     /// Uses the ReadSettings stored in the source stage.
@@ -236,6 +248,7 @@ private:
         String file_name;
         size_t left_bound = 0;
         size_t right_bound = 0;
+        FileViewFactory factory;
     };
 
 
@@ -252,6 +265,7 @@ private:
     std::optional<DistributedCacheStage> distributed_cache;
     std::optional<AsyncPrefetchStage> async_prefetch;
     VectorWithMemoryTracking<DecryptionStage> decryption_stages;
+    std::optional<size_t> initial_read_until_position;
     /// Global encryption-header cache for the executor; null unless a random-object-key disk set it.
     std::shared_ptr<EncryptionHeaderCache> encryption_header_cache;
     std::optional<FileViewStage> file_view;

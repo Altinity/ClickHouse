@@ -96,13 +96,13 @@ ManifestRef publishedManifest(const RefTxnId & id, uint64_t build_sequence)
 
 /// One round plus everything a verdict in this file is allowed to rest on: the report (which carries
 /// the anomaly list), the two intake phase rows (which carry the hold count and the one remaining
-/// whole-round ref abort), and the gate's own verdict off `fold_reduce` (read, not recomputed, so a test
+/// whole-round ref abort), and the gate's own verdict off `ReduceBlobReferences` (read, not recomputed, so a test
 /// cannot agree with a wrong formula just as readily as with the right one).
 struct RoundEvidence
 {
     RoundReport report;
-    std::map<String, UInt64> intake;   /// `fold_ref_intake`
-    std::map<String, UInt64> group;    /// `fold_ref_group`
+    std::map<String, UInt64> intake;   /// `ReadRefChanges`
+    std::map<String, UInt64> group;    /// `GroupRefObjects`
     bool saw_fold = false;
     bool frontier_complete = false;
     bool suppress_destructive = false;
@@ -113,21 +113,20 @@ RoundEvidence runRoundCapturing(Gc & gc, UniversePolicy policy)
     RoundEvidence evidence;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             evidence.intake = rec.metrics;
-        else if (rec.phase == "fold_ref_group")
+        else if (rec.phase == gcPhaseName(GcPhase::GroupRefObjects))
             evidence.group = rec.metrics;
-        else if (rec.phase == "fold_reduce")
+        else if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
         {
             evidence.saw_fold = true;
-            if (const auto it = rec.metrics.find("frontier_complete"); it != rec.metrics.end())
+            if (const auto it = rec.metrics.find(GcKey::is_frontier_complete); it != rec.metrics.end())
                 evidence.frontier_complete = it->second != 0;
-            if (const auto it = rec.metrics.find("suppress_destructive"); it != rec.metrics.end())
-                evidence.suppress_destructive = it->second != 0;
         }
     });
     evidence.report = gc.runRegularRound({}, /*allow_steal*/ true, policy);
     gc.setPhaseSink({});
+    evidence.suppress_destructive = evidence.report.deletion_suppressed;
     return evidence;
 }
 
@@ -140,12 +139,11 @@ void expectNoAnomalies(const RoundEvidence & evidence, const char * where)
     EXPECT_TRUE(evidence.report.anomalies.empty())
         << where << ": the round recorded " << evidence.report.anomalies.size()
         << " anomaly/anomalies; a hidden-but-durable contiguous id is a NON-EVENT";
-    ASSERT_FALSE(evidence.intake.empty()) << where << ": no `fold_ref_intake` row was emitted";
-    EXPECT_EQ(evidence.intake.at("tables_held"), 0u)
+    ASSERT_FALSE(evidence.intake.empty()) << where << ": no `ReadRefChanges` row was emitted";
+    EXPECT_EQ(evidence.report.namespaces_held, 0u)
         << where << ": a namespace was HELD -- the walk mistook an omitted-but-durable record for a gap";
-    EXPECT_EQ(evidence.intake.at("ref_folding_aborted"), 0u) << where;
-    ASSERT_FALSE(evidence.group.empty()) << where << ": no `fold_ref_group` row was emitted";
-    EXPECT_EQ(evidence.group.at("ref_folding_aborted"), 0u) << where;
+    ASSERT_FALSE(evidence.group.empty()) << where << ": no `GroupRefObjects` row was emitted";
+    EXPECT_EQ(evidence.group.at(GcKey::is_ref_folding_aborted), 0u) << where;
 }
 
 /// The pool's view of a table, rendered so a failing comparison prints something a human can read.
@@ -237,8 +235,8 @@ TEST(CASListLiarEndToEnd, TheHiddenMiddleOfTheStreamFoldsThroughUnnoticed)
             << "blob " << i << " lost its owner edge: its record was skipped because the store hid it";
 
     expectNoAnomalies(evidence, "hidden middle");
-    EXPECT_EQ(evidence.intake.at("logs_applied"), 5u) << "all five records are APPLIED, not three";
-    EXPECT_EQ(evidence.intake.at("logs_accounted"), evidence.intake.at("logs_applied"))
+    EXPECT_EQ(evidence.intake.at(GcKey::ref_logs_applied), 5u) << "all five records are APPLIED, not three";
+    EXPECT_EQ(evidence.intake.at(GcKey::ref_logs_accounted), evidence.intake.at(GcKey::ref_logs_applied))
         << "probe B1: the arithmetic cut the cursors claim must equal what the walk applied";
 }
 
@@ -595,7 +593,7 @@ TEST(CASListLiarEndToEnd, FsckArithmeticStreamAuditIsUnmovedByAHiddenMiddle)
         << "fsck must not manufacture a finding out of an omitted-but-durable record";
     EXPECT_EQ(under_lie.chain_broken, 0u)
         << "a record the listing hid is NOT a broken chain: the walk reads it by exact key";
-    EXPECT_EQ(under_lie.dangling, 0u);
+    EXPECT_EQ(under_lie.dangling(), 0u);
     EXPECT_EQ(under_lie.ref_records_walked, truth.ref_records_walked)
         << "the arithmetic walk must read the SAME number of records under the lie";
 

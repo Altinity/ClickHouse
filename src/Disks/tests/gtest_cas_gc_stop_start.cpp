@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -94,7 +95,7 @@ std::shared_ptr<ContentAddressedMetadataStorage> openGcStorage()
     auto storage = std::make_shared<ContentAddressedMetadataStorage>(
         Cas::tests::makeLocalObjectStorageForTest(), "pool", "srv1", "", nullptr, settings);
     storage->startup();
-    return storage;
+    return DB::Cas::tests::ownedByDirectory(std::move(storage), scratch);
 }
 
 void commitOnePart(ContentAddressedMetadataStorage & storage)
@@ -141,16 +142,16 @@ public:
         const bool ok = cv.wait_for(lock, timeout, [&]
         {
             for (size_t i = from; i < records.size(); ++i)
-                if (records[i].event_type == GcRoundLogRecord::EventType::Finish
-                    && records[i].outcome == GcRoundLogRecord::Outcome::Success)
+                if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish
+                    && records[i].status == GcRoundLogRecord::Status::Ok)
                     return true;
             return false;
         });
         if (!ok)
             return std::nullopt;
         for (size_t i = from; i < records.size(); ++i)
-            if (records[i].event_type == GcRoundLogRecord::EventType::Finish
-                && records[i].outcome == GcRoundLogRecord::Outcome::Success)
+            if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish
+                && records[i].status == GcRoundLogRecord::Status::Ok)
                 return records[i];
         return std::nullopt;
     }
@@ -170,10 +171,10 @@ constexpr std::chrono::milliseconds kRoundWait{60000};
 constexpr std::chrono::milliseconds kSelfExitWait{15000};
 
 /// A bounded OBSERVATION window (not a sleep-to-fix-a-race) for the "stays stopped across recovery" test:
-/// comfortably above the 1s pacing interval so a running scheduler would have filled it with several
-/// rounds, yet short enough to keep the negative assertion cheap. Its meaning is anchored by a positive
-/// control (an explicit START right after DOES produce a round through the same sink).
-constexpr std::chrono::milliseconds kStayStoppedWindow{3000};
+/// above the 1s pacing interval, so a running scheduler would have ticked inside it, yet short enough to
+/// keep the negative assertion cheap. Its meaning is anchored by a positive control (an explicit START
+/// right after DOES produce a round through the same sink).
+constexpr std::chrono::milliseconds kStayStoppedWindow{1500};
 
 }
 
@@ -186,12 +187,13 @@ constexpr std::chrono::milliseconds kStayStoppedWindow{3000};
 TEST(CASGCStopStart, SchedulerSelfExitsOnNaturalVanished)
 {
     auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend);
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
 
     RoundLogSink sink;
-    /// 1s interval: the loop ticks ~1s; the cv wait below (never a sleep) synchronizes on real records.
+    /// A round is requested at once; the cv wait below (never a sleep) synchronizes on real records.
     CasGcScheduler sched(store, std::chrono::seconds(1), "CasGcSelfExitTest", "ca-disk", sink.logger());
     sched.start();
+    sched.requestRoundSoon();
 
     /// Prove the loop is genuinely RUNNING first: a background round must land and acquire the lease.
     ASSERT_TRUE(sink.waitForSuccessFinish(/*from=*/0, kRoundWait).has_value())
@@ -200,6 +202,7 @@ TEST(CASGCStopStart, SchedulerSelfExitsOnNaturalVanished)
     /// A natural terminal transition (forced here via the seam; in production `VanishedReplaced` and
     /// `IdentityLost` arrive identically, WITHOUT anyone calling stop() on this scheduler).
     store->setLifecycleForTest(PoolLifecycle::VanishedForgotten);
+    sched.requestRoundSoon();
 
     ASSERT_TRUE(sched.waitForTerminalSelfExitForTest(kSelfExitWait))
         << "both the pacing and heartbeat loops must self-exit once the pool is Vanished";
@@ -207,7 +210,7 @@ TEST(CASGCStopStart, SchedulerSelfExitsOnNaturalVanished)
     /// No further round-log rows appear after the self-exit: both loops have returned, so capture the
     /// count, reap them with stop() (a hang/double-terminate here would fail the test), and assert stable.
     const size_t count_at_exit = sink.mark();
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(sink.mark(), count_at_exit) << "a self-exited pacing loop must emit no further round records";
     EXPECT_FALSE(sched.gcHealth().is_leader);
 }
@@ -219,21 +222,23 @@ TEST(CASGCStopStart, SchedulerSelfExitsOnNaturalVanished)
 TEST(CASGCStopStart, SchedulerSelfExitsOnIdentityLost)
 {
     auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend);
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
 
     RoundLogSink sink;
     CasGcScheduler sched(store, std::chrono::seconds(1), "CasGcIdentityLostTest", "ca-disk", sink.logger());
     sched.start();
+    sched.requestRoundSoon();
 
     ASSERT_TRUE(sink.waitForSuccessFinish(/*from=*/0, kRoundWait).has_value());
 
     store->setLifecycleForTest(PoolLifecycle::IdentityLost);
+    sched.requestRoundSoon();
 
     ASSERT_TRUE(sched.waitForTerminalSelfExitForTest(kSelfExitWait))
         << "IdentityLost is terminal (rev.8): both the pacing and heartbeat loops must self-exit";
 
     const size_t count_at_exit = sink.mark();
-    sched.stop();
+    sched.stop("test");
     EXPECT_EQ(sink.mark(), count_at_exit) << "a self-exited pacing loop must emit no further round records";
     EXPECT_FALSE(sched.gcHealth().is_leader) << "a self-exited scheduler must report it no longer leads";
 }
@@ -245,18 +250,20 @@ TEST(CASGCStopStart, SchedulerSelfExitsOnIdentityLost)
 TEST(CASGCStopStart, StopAndDestroyCleanAfterSelfExit)
 {
     auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend);
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
     {
         RoundLogSink sink;
         CasGcScheduler sched(store, std::chrono::seconds(1), "CasGcSelfExitCleanupTest", "ca-disk", sink.logger());
         sched.start();
+        sched.requestRoundSoon();
         ASSERT_TRUE(sink.waitForSuccessFinish(/*from=*/0, kRoundWait).has_value());
 
         store->setLifecycleForTest(PoolLifecycle::VanishedReplaced);
+        sched.requestRoundSoon();
         ASSERT_TRUE(sched.waitForTerminalSelfExitForTest(kSelfExitWait));
 
-        EXPECT_NO_THROW(sched.stop()) << "stop() must cleanly join the self-exited threads";
-        EXPECT_NO_THROW(sched.stop()) << "a second stop() after self-exit is a safe no-op";
+        EXPECT_NO_THROW(sched.stop("test")) << "stop() must cleanly join the self-exited threads";
+        EXPECT_NO_THROW(sched.stop("test")) << "a second stop() after self-exit is a safe no-op";
         /// Destruction at scope exit runs stop() a third time — also clean (test completing proves it).
     }
     SUCCEED();
@@ -280,7 +287,7 @@ TEST(CASGCStopStart, StopJoinsWorkersAndClearsLeadershipHint)
     ASSERT_TRUE(sched.gcHealth().is_leader) << "leadership must be true BEFORE stop for the clear to prove anything";
     ASSERT_TRUE(sched.isQuiescent()) << "the manual round completed; nothing is in flight";
 
-    sched.stop();   /// joins loop + heartbeat threads (the test completing without hanging proves the join)
+    sched.stop("test");   /// joins loop + heartbeat threads (the test completing without hanging proves the join)
 
     EXPECT_TRUE(sched.isQuiescent()) << "no GC round may be in flight after stop joined the workers";
     EXPECT_FALSE(sched.gcHealth().is_leader)
@@ -295,15 +302,15 @@ TEST(CASGCStopStart, StopJoinsWorkersAndClearsLeadershipHint)
 TEST(CASGCStopStart, StartAfterStopResumesBackgroundRoundsWithSameGcId)
 {
     auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend);
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
 
     RoundLogSink sink;
-    /// 1s interval: the background loop's first round fires ~1s after start(); the cv wait (not a sleep)
-    /// synchronizes on the actual Finish record.
+    /// Each start() requests a round at once; the cv wait (not a sleep) synchronizes on the actual Finish record.
     CasGcScheduler sched(store, std::chrono::seconds(1), "CasGcStopStartTest", "ca-disk", sink.logger());
 
     /// First run: background rounds start and one acquires the lease.
     sched.start();
+    sched.requestRoundSoon();
     const auto first = sink.waitForSuccessFinish(/*from=*/0, kRoundWait);
     ASSERT_TRUE(first.has_value()) << "the background scheduler must run a round and acquire the lease after start()";
     EXPECT_TRUE(sched.gcHealth().is_leader) << "leadership is held after the first background round";
@@ -311,20 +318,21 @@ TEST(CASGCStopStart, StartAfterStopResumesBackgroundRoundsWithSameGcId)
     EXPECT_FALSE(gc_id_before.empty());
 
     /// Stop: leadership hint cleared, threads joined.
-    sched.stop();
+    sched.stop("test");
     EXPECT_FALSE(sched.gcHealth().is_leader) << "stop clears the leadership hint";
     const size_t after_stop = sink.mark();
 
     /// Restart the SAME instance: a NEW background round must land, re-acquiring the lease, and it must
     /// carry the SAME gc_id (proving the instance -- and its lease observer -- survived the restart).
     sched.start();
+    sched.requestRoundSoon();
     const auto second = sink.waitForSuccessFinish(/*from=*/after_stop, kRoundWait);
     ASSERT_TRUE(second.has_value()) << "background rounds must resume after START (start() is re-enterable post-join)";
     EXPECT_EQ(second->gc_id, gc_id_before) << "the restarted scheduler must preserve its gc_id (same instance)";
     EXPECT_TRUE(sched.gcHealth().is_leader)
         << "leadership is re-entered via the restarted round's normal lease acquisition";
 
-    sched.stop();
+    sched.stop("test");
 }
 
 /// (c) STOP and START are both idempotent: a second STOP on an already-stopped scheduler is a safe no-op,
@@ -338,8 +346,8 @@ TEST(CASGCStopStart, StopAndStartAreIdempotent)
     sched.start();
     EXPECT_NO_THROW(sched.start()) << "a second START on a running scheduler is a no-op";
 
-    sched.stop();
-    EXPECT_NO_THROW(sched.stop()) << "a second STOP on a stopped scheduler is a safe no-op";
+    sched.stop("test");
+    EXPECT_NO_THROW(sched.stop("test")) << "a second STOP on a stopped scheduler is a safe no-op";
     EXPECT_TRUE(sched.isQuiescent());
     EXPECT_FALSE(sched.gcHealth().is_leader);
 
@@ -347,7 +355,7 @@ TEST(CASGCStopStart, StopAndStartAreIdempotent)
     sched.start();
     const RoundReport rep = sched.runOneRoundNow();
     EXPECT_TRUE(rep.acquired_lease) << "the restarted scheduler still runs rounds after idempotent stop/start";
-    sched.stop();
+    sched.stop("test");
 }
 
 TEST(CASGCStopStart, StopClearsLeadershipAfterManualRoundWithoutStart)
@@ -360,12 +368,13 @@ TEST(CASGCStopStart, StopClearsLeadershipAfterManualRoundWithoutStart)
     ASSERT_TRUE(report.acquired_lease);
     ASSERT_TRUE(sched.gcHealth().is_leader);
 
-    sched.stop();
+    sched.stop("test");
     EXPECT_FALSE(sched.gcHealth().is_leader);
 }
 
 TEST(CASGCStopStart, StartFailureRollsBackAndCanBeRetried)
 {
+    CAS_SKIP_WITHOUT_FAILPOINTS();
     for (const char * failpoint :
         {FailPoints::cas_gc_scheduler_fail_before_heartbeat_worker_start,
          FailPoints::cas_gc_scheduler_fail_before_worker_start})
@@ -381,7 +390,7 @@ TEST(CASGCStopStart, StartFailureRollsBackAndCanBeRetried)
         EXPECT_TRUE(sched.isQuiescent());
 
         EXPECT_NO_THROW(sched.start());
-        sched.stop();
+        sched.stop("test");
         EXPECT_TRUE(sched.isQuiescent());
     }
 }
@@ -504,7 +513,7 @@ TEST(CASGCStopStart, RequestRoundSoonConcurrentWithStopStartDoesNotRace)
         begin.wait();
         for (size_t i = 0; i < 1000; ++i)
         {
-            sched.stop();
+            sched.stop("test");
             sched.start();
         }
     });
@@ -515,7 +524,7 @@ TEST(CASGCStopStart, RequestRoundSoonConcurrentWithStopStartDoesNotRace)
     requester.get();
     lifecycle.get();
 
-    sched.stop();
+    sched.stop("test");
     EXPECT_FALSE(sched.gcHealth().is_leader);
 }
 
@@ -524,26 +533,27 @@ TEST(CASGCStopStart, RequestRoundSoonConcurrentWithStopStartDoesNotRace)
 /// and NOTHING restarts the GC scheduler. Recovery is a Pool-internal operation with no reference to the
 /// scheduler; only an explicit START (`SYSTEM CAS GC START`) resumes it. We prove the scheduler
 /// was genuinely running+leading first, STOP it, drive a real transient→Live recovery on the pool, then show
-/// it stays stopped across a bounded observation window (a running 1s-paced scheduler would have produced
-/// several rounds), and finally that an explicit START — the ONLY resumption path — brings rounds back on the
-/// SAME instance (`gc_id` preserved). The positive control makes the negative meaningful: the sink IS live.
+/// it stays stopped across a bounded observation window (a running scheduler would have ticked inside it), and
+/// finally that an explicit START — the ONLY resumption path — brings rounds back on the SAME instance
+/// (`gc_id` preserved). The positive control makes the negative meaningful: the sink IS live.
 TEST(CASGCStopStart, OperatorStopPersistsAcrossTransientRecovery)
 {
     auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend);
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
 
     RoundLogSink sink;
-    /// 1s interval so a RUNNING scheduler would pace rounds within the observation window below.
+    /// A RUNNING scheduler ticks within the observation window below.
     CasGcScheduler sched(store, std::chrono::seconds(1), "CasGcStopPersistTest", "ca-disk", sink.logger());
 
     /// The operator has GC running and leading.
     sched.start();
+    sched.requestRoundSoon();
     ASSERT_TRUE(sink.waitForSuccessFinish(/*from=*/0, kRoundWait).has_value())
         << "the scheduler must be pacing rounds and leading before the operator stops it";
     ASSERT_TRUE(sched.gcHealth().is_leader);
 
     /// The operator STOPs GC (stop-in-place: threads joined, leadership hint cleared).
-    sched.stop();
+    sched.stop("test");
     ASSERT_FALSE(sched.gcHealth().is_leader);
     const size_t after_stop = sink.mark();
 
@@ -556,18 +566,21 @@ TEST(CASGCStopStart, OperatorStopPersistsAcrossTransientRecovery)
     ASSERT_EQ(store->lifecycle(), PoolLifecycle::Live) << "the pool must auto-recover to Live";
 
     /// The operator's STOP persists: recovery restarted NOTHING. The scheduler is still not leading and
-    /// still quiescent, and NO background round appears across a window a running scheduler would have
-    /// filled many times over.
+    /// still quiescent, and NO background round appears across a window a running scheduler
+    /// would have ticked inside.
     EXPECT_FALSE(sched.gcHealth().is_leader);
     EXPECT_TRUE(sched.isQuiescent());
+    /// A no-op unless a worker is running: a wrongly restarted one would round at once.
+    sched.requestRoundSoon();
     EXPECT_FALSE(sink.waitForSuccessFinish(after_stop, kStayStoppedWindow).has_value())
         << "a self-remount recovery must NOT restart an operator-STOPped GC scheduler";
 
     /// Positive control: only an explicit START resumes rounds, on the SAME instance (gc_id preserved).
     /// This also proves the sink WOULD have caught a round, so the negative above is meaningful.
     sched.start();
+    sched.requestRoundSoon();
     const auto resumed = sink.waitForSuccessFinish(after_stop, kRoundWait);
     ASSERT_TRUE(resumed.has_value()) << "an explicit START must resume background rounds after the recovery";
     EXPECT_TRUE(sched.gcHealth().is_leader);
-    sched.stop();
+    sched.stop("test");
 }

@@ -1,12 +1,18 @@
 #include "cas_test_helpers.h"
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasDecommission.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
+#include <Disks/tests/cas_killable_query.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ThreadStatus.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
+#include <Interpreters/ContentAddressedLog.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -14,6 +20,8 @@
 #include <functional>
 #include <mutex>
 #include <limits>
+#include <map>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -23,7 +31,7 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASRemountFailed;
+    extern const Event CASMountRemountsFailed;
 }
 
 namespace DB::ErrorCodes
@@ -31,6 +39,8 @@ namespace DB::ErrorCodes
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
+    extern const int NETWORK_ERROR;
+    extern const int QUERY_WAS_CANCELLED;
 }
 
 using namespace DB;
@@ -401,11 +411,12 @@ protected:
 
     /// The run's clock and retry sleep, and the admin's lease, on `clock`. The closures own the clock: the
     /// admin's renewer may outlive the call that installed them.
-    DecommissionReport runOnClock(const String & admin, const std::shared_ptr<FakeClock> & clock, PoolConfig config = {})
+    DecommissionReport runOnClock(
+        const String & admin, const std::shared_ptr<FakeClock> & clock, PoolConfig config = {}, CasEventSink sink = {})
     {
         config.pool_prefix = "p";
         config.server_root_id = admin;
-        return decommissionPoolMember(victim_backend, std::move(config), "victim", /*sink=*/{}, /*request_gc_round=*/{},
+        return decommissionPoolMember(victim_backend, std::move(config), "victim", std::move(sink), /*request_gc_round=*/{},
             [clock] { return clock->nowFn()(); }, [clock](uint64_t ms) { clock->sleepFn()(ms); });
     }
 
@@ -457,6 +468,20 @@ protected:
     void tombstoneOwner() const { tombstoneOwnerForTest(*victim_backend, layout.ownerKey("victim")); }
 };
 
+namespace
+{
+
+/// The report as `SYSTEM CAS DROP POOL MEMBER` and `cas-drop-member` show it, by column name.
+std::map<String, std::vector<String>> shownColumns(const DecommissionReport & report)
+{
+    std::map<String, std::vector<String>> shown;
+    for (const auto & [name, value] : reportKeyValues<DecommissionReport>(decommissionReportFields(), report))
+        shown[name].push_back(value);
+    return shown;
+}
+
+}
+
 TEST_F(CASDecommission, RefusesLiveMember)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -468,8 +493,8 @@ TEST_F(CASDecommission, RefusesLiveMember)
     });
 }
 
-/// The refusal names the state a hard-killed member has to reach. `expired` in `system.cas_mounts` is
-/// wall-clock arithmetic; the claim trusts only a terminal slot (`terminated` or `fenced`), and an
+/// The refusal names the state a hard-killed member has to reach. `Expired` in `system.cas_pool_members` is
+/// wall-clock arithmetic; the claim trusts only a terminal slot (`Terminated` or `Fenced`), and an
 /// expired, unfenced lease takes exactly the branch an unexpired one takes here.
 TEST_F(CASDecommission, NoWaitRefusalNamesTheTerminalStates)
 {
@@ -485,8 +510,8 @@ TEST_F(CASDecommission, NoWaitRefusalNamesTheTerminalStates)
     {
         EXPECT_EQ(e.code(), ErrorCodes::ABORTED);
         EXPECT_NE(e.message().find("alive or contended"), String::npos) << e.message();
-        EXPECT_NE(e.message().find("state = 'terminated'"), String::npos) << e.message();
-        EXPECT_NE(e.message().find("state = 'fenced'"), String::npos) << e.message();
+        EXPECT_NE(e.message().find("state = 'Terminated'"), String::npos) << e.message();
+        EXPECT_NE(e.message().find("state = 'Fenced'"), String::npos) << e.message();
         EXPECT_NE(e.message().find("GC round"), String::npos) << e.message();
     }
 }
@@ -505,6 +530,21 @@ TEST_F(CASDecommission, ClaimsDeadMemberAndBumpsEpoch)
     EXPECT_GT(admin->writerEpoch(), victim_epoch);
     /// The admin store IS the victim server root now (impersonation).
     EXPECT_EQ(admin->poolConfig().server_root_id, "victim");
+}
+
+/// The calling disk passes its own counted backend; wrapping it again would count each request of the admin plane twice.
+TEST_F(CASDecommission, OpenForDecommissionDoesNotWrapACountedBackendAgain)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    BackendPtr counted;
+    {
+        auto victim = openVictim(backend);
+        counted = victim->poolBackendPtr();
+    }
+
+    auto admin = Pool::openForDecommission(counted, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim");
+    ASSERT_TRUE(admin != nullptr);
+    EXPECT_EQ(admin->poolBackendPtr().get(), counted.get());
 }
 
 TEST_F(CASDecommission, AlwaysRenewsAdminClaimEvenWhenHostDiskIsObserveOnly)
@@ -754,6 +794,13 @@ TEST_F(CASDecommission, ErasesAllVictimNamespaces)
     EXPECT_TRUE(report.warnings.empty());
     EXPECT_TRUE(report.member_retired);
     EXPECT_EQ(report.namespaces_pending_gc, 2u);
+    const auto shown = shownColumns(report);
+    EXPECT_EQ(shown.at("status"), std::vector<String>{"Ok"});
+    EXPECT_EQ(shown.at("server_root_id"), std::vector<String>{"victim"});
+    EXPECT_EQ(shown.at("namespaces_removed"), std::vector<String>{"2"});
+    EXPECT_EQ(shown.at("refs_removed"), std::vector<String>{"3"});
+    EXPECT_EQ(shown.at("precommits_removed"), std::vector<String>{"1"});
+    EXPECT_EQ(shown.count("warnings"), 0u);
     drainCompletedNamespaceRemovals(backend);
     const auto rerun = run("admin2");
     EXPECT_TRUE(rerun.warnings.empty());
@@ -784,7 +831,7 @@ TEST_F(CASDecommission, CountsRealisticEpochPrecommit)
     EXPECT_EQ(report.edge_deltas_emitted, 2u);
 }
 
-TEST_F(CASDecommission, EmitsMemberDecommissionEvents)
+TEST_F(CASDecommission, EmitsPoolMemberRemoveEvents)
 {
     auto backend = startVictim(std::make_shared<InMemoryBackend>(), oneTable);
 
@@ -794,19 +841,94 @@ TEST_F(CASDecommission, EmitsMemberDecommissionEvents)
 
     std::vector<CasEvent> member_events;
     for (const auto & e : seen)
-        if (e.type == CasEventType::MemberDecommission)
+        if (isTypedEvent(e, CasLogEventType::PoolMemberRemoveStart) || isTypedEvent(e, CasLogEventType::NamespaceRemove)
+            || isTypedEvent(e, CasLogEventType::PoolMemberRemove))
             member_events.push_back(e);
 
     ASSERT_EQ(member_events.size(), 3u);
-    EXPECT_EQ(member_events[0].outcome, "begin");
-    EXPECT_EQ(member_events[1].outcome, "namespace_removed");
-    EXPECT_EQ(member_events[1].detail.at("namespace"), "victim/db/t1");
-    EXPECT_EQ(member_events[1].detail.at("committed"), "1");
-    EXPECT_EQ(member_events[1].detail.at("precommits"), "0");
-    EXPECT_EQ(member_events[2].outcome, "end");
-    EXPECT_EQ(member_events[2].detail.at("namespaces_removed"), "1");
-    EXPECT_EQ(member_events[2].detail.at("member_retired"), "1");
-    EXPECT_EQ(member_events[2].detail.at("owner_life"), "2");
+    const CasEvent & start = member_events[0];
+    EXPECT_TRUE(isTypedEvent(start, CasLogEventType::PoolMemberRemoveStart, CasEventStatus::Ok));
+    EXPECT_EQ(start.server_root_id, "victim");
+    EXPECT_GT(start.writer_epoch, 0u);
+
+    const CasEvent & removed = member_events[1];
+    EXPECT_TRUE(isTypedEvent(removed, CasLogEventType::NamespaceRemove, CasEventStatus::Ok));
+    EXPECT_EQ(removed.namespace_, "victim/db/t1");
+    EXPECT_EQ(removed.server_root_id, "victim");
+    EXPECT_EQ(removed.namespace_life_id.size(), 32u) << removed.namespace_life_id;
+    EXPECT_EQ(removed.writer_epoch, start.writer_epoch);
+
+    const CasEvent & end = member_events[2];
+    EXPECT_TRUE(isTypedEvent(end, CasLogEventType::PoolMemberRemove, CasEventStatus::Ok));
+    EXPECT_EQ(end.reason, CasReasonCode::None);
+    EXPECT_EQ(end.server_root_id, "victim");
+    EXPECT_EQ(end.writer_epoch, start.writer_epoch);
+    EXPECT_EQ(end.error_code, 0);
+    EXPECT_TRUE(end.error.empty()) << end.error;
+}
+
+/// Rows of a decommission reach the host's log under the removed member's `server_root_id`, converted the way the
+/// server converts them: an empty id would be filled with the host's own.
+TEST_F(CASDecommission, EveryRowIsAttributedToTheRemovedMemberAfterTheServerConversion)
+{
+    auto backend = startVictim(std::make_shared<InMemoryBackend>(), oneTable);
+    auto rows = std::make_shared<std::vector<std::pair<CasLogEventType, String>>>();
+    auto mutex = std::make_shared<std::mutex>();
+    CasEventSink host_sink(
+        [rows, mutex](CasEvent event)
+        {
+            const CasLogEventType type = event.event_type;
+            const auto element = ContentAddressedLogElement::fromEvent(std::move(event), "host", std::numeric_limits<size_t>::max());
+            std::lock_guard lock(*mutex);
+            rows->emplace_back(type, element.event.server_root_id);
+        });
+
+    (void)decommissionPoolMember(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim", host_sink);
+
+    std::lock_guard lock(*mutex);
+    size_t starts = 0;
+    size_t ends = 0;
+    for (const auto & [type, id] : *rows)
+    {
+        EXPECT_EQ(id, "victim") << "event type " << static_cast<int>(type);
+        starts += type == CasLogEventType::PoolMemberRemoveStart;
+        ends += type == CasLogEventType::PoolMemberRemove;
+    }
+    EXPECT_EQ(starts, 1u);
+    EXPECT_EQ(ends, 1u);
+    EXPECT_GT(std::count_if(rows->begin(), rows->end(), [](const auto & row) { return row.first == CasLogEventType::MountClaim; }), 0)
+        << "the admin claim of the removed member's slot is logged";
+}
+
+/// A sink that throws on every event, at the start row, the namespace rows and the end row, leaves the removal
+/// as it is without a sink: same report, same owner, same slot.
+TEST_F(CASDecommission, ThrowingSinkDoesNotChangeTheRemoval)
+{
+    startVictim(std::make_shared<InMemoryBackend>(), oneTable);
+    const auto plain = run("admin");
+    const OwnerObject plain_owner = owner();
+    const bool plain_slot_present = exists(layout.mountKey("victim"));
+    ASSERT_TRUE(plain.member_retired);
+
+    startVictim(std::make_shared<InMemoryBackend>(), oneTable);
+    std::atomic<size_t> attempts = 0;
+    DecommissionReport throwing;
+    EXPECT_NO_THROW(
+        throwing = decommissionPoolMember(victim_backend, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim",
+            CasEventSink([&attempts](CasEvent)
+            {
+                ++attempts;
+                throw std::runtime_error("sink down");
+            })));
+
+    EXPECT_GT(attempts.load(), 0u);
+    EXPECT_TRUE(throwing.member_retired);
+    EXPECT_EQ(throwing.namespaces_removed, plain.namespaces_removed);
+    EXPECT_EQ(throwing.edge_deltas_emitted, plain.edge_deltas_emitted);
+    EXPECT_EQ(throwing.warnings, plain.warnings);
+    EXPECT_EQ(shownColumns(throwing).at("status"), shownColumns(plain).at("status"));
+    expectOwner(plain_owner.owner_life, plain_owner.retired_at_ms.has_value(), plain_owner.retirement_verified);
+    EXPECT_EQ(exists(layout.mountKey("victim")), plain_slot_present);
 }
 
 /// The staging and mountpoint drains empty their prefixes even when the manifest-debris drain retains.
@@ -834,9 +956,11 @@ TEST_F(CASDecommission, DrainsDebrisStagingAndRoots)
 TEST_F(CASDecommission, RetainsDebrisWhoseEpochSealIsUnconsumed)
 {
     String debris_key;
-    startVictim(std::make_shared<InMemoryBackend>(), [&](Pool & victim) { debris_key = oneTableWithDebris(victim); });
+    auto backend = startVictim(std::make_shared<InMemoryBackend>(), [&](Pool & victim) { debris_key = oneTableWithDebris(victim); });
 
-    const auto report = run("admin");
+    auto events = std::make_shared<SharedEventLog>();
+    const auto report = decommissionPoolMember(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim",
+        [events](CasEvent e) { events->push(std::move(e)); });
 
     EXPECT_EQ(report.manifest_debris_removed, 0u);
     EXPECT_TRUE(exists(debris_key));
@@ -844,6 +968,18 @@ TEST_F(CASDecommission, RetainsDebrisWhoseEpochSealIsUnconsumed)
     EXPECT_NE(report.warnings.front().find(debris_key), String::npos) << report.warnings.front();
     EXPECT_FALSE(report.member_retired);
     expectOwner(2, true, false);
+
+    const auto shown = shownColumns(report);
+    EXPECT_EQ(shown.at("status"), std::vector<String>{"RetirementUnverified"});
+    EXPECT_EQ(shown.at("warnings"), report.warnings);
+    EXPECT_EQ(shown.at("manifests_deleted"), std::vector<String>{"0"});
+
+    const std::vector<CasEvent> ends = events->typed(CasLogEventType::PoolMemberRemove);
+    ASSERT_EQ(ends.size(), 1u);
+    EXPECT_EQ(ends[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(ends[0].reason, CasReasonCode::RetirementUnverified);
+    EXPECT_EQ(ends[0].error_code, 0);
+    EXPECT_EQ(ends[0].error, report.warnings.front());
 }
 
 /// A per-object failure in the staging or roots drain, a throw or a `Mismatch`, is a warning and the rest of
@@ -1352,6 +1488,26 @@ TEST_F(CASDecommission, StopsWhenTheOwnerUuidChanged)
     EXPECT_TRUE(exists("p/roots/victim/loose_file")) << "nothing was drained";
 }
 
+/// The tombstone write refuses: the start row still gets its end row, `Failed` with the refusal's code.
+TEST_F(CASDecommission, RefusedTombstoneWriteStillEmitsTheEndRow)
+{
+    auto backend = startVictim(std::make_shared<SwapOwnerBeforeTombstoneBackend>());
+    backend->arm();
+    auto events = std::make_shared<SharedEventLog>();
+
+    expectThrowsCode(ErrorCodes::ABORTED, [&]
+    {
+        (void)decommissionPoolMember(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim",
+            [events](CasEvent e) { events->push(std::move(e)); });
+    });
+
+    ASSERT_EQ(events->typed(CasLogEventType::PoolMemberRemoveStart).size(), 1u);
+    const std::vector<CasEvent> ends = events->typed(CasLogEventType::PoolMemberRemove);
+    ASSERT_EQ(ends.size(), 1u);
+    EXPECT_EQ(ends[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(ends[0].error_code, ErrorCodes::ABORTED);
+}
+
 /// An absent counter is refused, whether or not an owner is left, and never re-created; nothing is written.
 TEST_F(CASDecommission, AbsentCounterIsRefused)
 {
@@ -1607,6 +1763,249 @@ TEST_F(CASDecommission, ResumesOverItsOwnTombstone)
         EXPECT_TRUE(rerun.member_retired);
         expectOwner(die_at == DieAt::AfterMark ? 5 : 4, true, true);
         EXPECT_FALSE(exists("p/roots/victim/loose_file"));
+    }
+}
+
+namespace
+{
+
+/// Runs `on_first_staging_delete` before the first delete under the victim's staging prefix, and counts the
+/// listings of each prefix.
+class StopOnFirstStagingDeleteBackend : public InMemoryBackend
+{
+public:
+    using InMemoryBackend::list;
+
+    std::function<void()> on_first_staging_delete;
+
+    size_t listingsOf(const String & prefix) const
+    {
+        std::lock_guard lock(mutex);
+        return static_cast<size_t>(std::count(listed_prefixes.begin(), listed_prefixes.end(), prefix));
+    }
+
+    RawListPage list(const String & prefix, const String & cursor, size_t limit, TransportAccess & access) override
+    {
+        {
+            std::lock_guard lock(mutex);
+            listed_prefixes.push_back(prefix);
+        }
+        return InMemoryBackend::list(prefix, cursor, limit, access);
+    }
+
+    RawRemoval remove(const String & key, const String & expected_value, TransportAccess & access) override
+    {
+        if (on_first_staging_delete && key.starts_with("p/staging/victim/"))
+            std::exchange(on_first_staging_delete, {})();
+        return InMemoryBackend::remove(key, expected_value, access);
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::vector<String> listed_prefixes;
+};
+
+}
+
+/// A decommission whose owner stops during the staging drain deletes nothing more and lists no further prefix:
+/// the stop ends the run instead of becoming a warning per remaining object.
+TEST_F(CASDecommission, OwnerStopDuringTheDrainEndsTheRun)
+{
+    auto backend = startVictim(std::make_shared<StopOnFirstStagingDeleteBackend>());
+    seed("p/staging/victim/a_first.tmp");
+    seed("p/staging/victim/b_second.tmp");
+    seed("p/roots/victim/c_third");
+    std::atomic<bool> stopped = false;
+    size_t roots_listings_at_stop = 0;
+    backend->on_first_staging_delete = [&]
+    {
+        roots_listings_at_stop = backend->listingsOf("p/roots/victim/");
+        stopped = true;
+    };
+
+    {
+        const auto owner = OwnerScope::background([&stopped]
+        {
+            if (stopped)
+                throw Exception(ErrorCodes::ABORTED, "background owner stopped");
+        });
+        expectThrowsCode(ErrorCodes::ABORTED, [&] { (void)run("admin"); });
+    }
+
+    ASSERT_TRUE(stopped) << "premise: the drain reached the staging prefix";
+    EXPECT_FALSE(exists("p/staging/victim/a_first.tmp")) << "the delete the stop landed in";
+    EXPECT_TRUE(exists("p/staging/victim/b_second.tmp"));
+    EXPECT_TRUE(exists("p/roots/victim/c_third"));
+    EXPECT_EQ(backend->listingsOf("p/roots/victim/"), roots_listings_at_stop) << "the stopped drain listed the roots";
+}
+
+/// A killed query ends the key drain at the next key with its own error, and a delete that failed after the kill ends
+/// it with that delete's error, not with a warning: the next staging key and the roots stay.
+TEST_F(CASDecommission, KilledQueryEndsTheKeyDrainAtTheNextKey)
+{
+    for (const bool delete_fails : {false, true})
+    {
+        SCOPED_TRACE(delete_fails ? "the delete fails after the kill" : "the delete succeeds after the kill");
+        auto backend = startVictim(std::make_shared<StopOnFirstStagingDeleteBackend>());
+        seed("p/staging/victim/a_first.tmp");
+        seed("p/staging/victim/b_second.tmp");
+        seed("p/roots/victim/c_third");
+        size_t roots_listings_at_kill = 0;
+        int code = 0;
+        String message;
+        std::thread killed([&]
+        {
+            std::optional<DB::ThreadStatus> thread_status;
+            thread_status.emplace();
+            CasKillableQuery query(getContext().context);
+            backend->on_first_staging_delete = [&]
+            {
+                roots_listings_at_kill = backend->listingsOf("p/roots/victim/");
+                query.kill();
+                if (delete_fails)
+                    throw Exception(ErrorCodes::NETWORK_ERROR, "injected staging delete failure");
+            };
+            try
+            {
+                (void)run("admin");
+            }
+            catch (const Exception & e)
+            {
+                code = e.code();
+                message = e.message();
+            }
+        });
+        killed.join();
+
+        EXPECT_EQ(code, delete_fails ? ErrorCodes::NETWORK_ERROR : ErrorCodes::QUERY_WAS_CANCELLED) << message;
+        EXPECT_EQ(exists("p/staging/victim/a_first.tmp"), delete_fails) << "the delete the kill landed in";
+        EXPECT_TRUE(exists("p/staging/victim/b_second.tmp")) << "the drain deleted a key after the kill";
+        EXPECT_TRUE(exists("p/roots/victim/c_third"));
+        EXPECT_EQ(backend->listingsOf("p/roots/victim/"), roots_listings_at_kill) << "the killed drain listed the roots";
+    }
+}
+
+namespace
+{
+
+/// Runs `on_list` once, before the first listing whose prefix `matches` accepts, and records every listed prefix.
+class HookFirstListingBackend : public InMemoryBackend
+{
+public:
+    using InMemoryBackend::list;
+
+    std::function<bool(const String &)> matches;
+    std::function<void()> on_list;
+    /// When set, a page holds at most this many keys, as a store with a small `list_object_keys_size` answers.
+    size_t page_cap = 0;
+
+    size_t listingsOf(const String & prefix) const
+    {
+        std::lock_guard lock(mutex);
+        return static_cast<size_t>(std::count(listed_prefixes.begin(), listed_prefixes.end(), prefix));
+    }
+
+    RawListPage list(const String & prefix, const String & cursor, size_t limit, TransportAccess & access) override
+    {
+        std::function<void()> hook;
+        {
+            std::lock_guard lock(mutex);
+            listed_prefixes.push_back(prefix);
+            if (on_list && matches && matches(prefix))
+                hook = std::exchange(on_list, {});
+        }
+        if (hook)
+            hook();
+        return InMemoryBackend::list(prefix, cursor, page_cap ? std::min(limit, page_cap) : limit, access);
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::vector<String> listed_prefixes;
+};
+
+/// Staged manifests of one build no ref names: several keys in one manifest group of `ns_str`. Returns their keys.
+std::vector<String> seedOrphanManifestGroup(Pool & victim, const String & ns_str, uint32_t keys)
+{
+    std::vector<String> out;
+    for (uint32_t ordinal = 1; ordinal <= keys; ++ordinal)
+    {
+        const ManifestRef ref{.writer_epoch = victim.writerEpoch(), .build_sequence = 99, .manifest_ordinal = ordinal};
+        const ManifestId id = writeManifestRaw(*victim.poolBackendPtr(), victim.layout(), RootNamespace(ns_str), ref, {});
+        out.push_back(victim.layout().manifestKey(id));
+    }
+    return out;
+}
+
+}
+
+/// A killed query ends the drain at the next scan head with its own error: before the first namespace, at the
+/// next page of the manifest listing, or at the next key of a group that holds several. The tombstone stays, and a rerun resumes.
+TEST_F(CASDecommission, KilledQueryEndsTheDrainAtTheNextScanHead)
+{
+    enum class KillAt : uint8_t { BeforeTheRun, DebrisListing, GroupListing };
+    for (const KillAt kill_at : {KillAt::BeforeTheRun, KillAt::DebrisListing, KillAt::GroupListing})
+    {
+        SCOPED_TRACE(kill_at == KillAt::BeforeTheRun ? "before the run"
+                     : kill_at == KillAt::DebrisListing ? "at the debris listing" : "at the group's key listing");
+        std::vector<String> group_keys;
+        auto backend = startVictim(std::make_shared<HookFirstListingBackend>(), [&](Pool & victim)
+        {
+            oneTable(victim);
+            group_keys = seedOrphanManifestGroup(victim, "victim/db/t1", 3);
+        });
+        const String group_prefix = group_keys.front().substr(0, group_keys.front().rfind('/') + 1);
+        const String debris_prefix = layout.casManifestsServerPrefix("victim");
+
+        int code = 0;
+        size_t listings_at_kill = 0;
+        std::thread killed([&]
+        {
+            std::optional<DB::ThreadStatus> thread_status;
+            thread_status.emplace();
+            CasKillableQuery query(getContext().context);
+            if (kill_at == KillAt::BeforeTheRun)
+                query.kill();
+            else
+            {
+                if (kill_at == KillAt::DebrisListing)
+                    backend->page_cap = 1;
+                const String watched = kill_at == KillAt::DebrisListing ? debris_prefix : group_prefix;
+                backend->matches = [watched](const String & prefix) { return prefix == watched; };
+                backend->on_list = [&query, &listings_at_kill, watched, &backend]
+                {
+                    listings_at_kill = backend->listingsOf(watched);
+                    query.kill();
+                };
+            }
+            try
+            {
+                (void)run("admin");
+            }
+            catch (const Exception & e)
+            {
+                code = e.code();
+            }
+        });
+        killed.join();
+
+        EXPECT_EQ(code, ErrorCodes::QUERY_WAS_CANCELLED);
+        EXPECT_EQ(backend->listingsOf("p/staging/victim/"), 0u) << "the stopped drain went on to the staging area";
+        OperationForTest op(*victim_backend);
+        const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(*op, layout);
+        ASSERT_EQ(catalog.catalog.entries.size(), 1u);
+        EXPECT_EQ(catalog.catalog.entries.front().state, kill_at == KillAt::BeforeTheRun ? NsState::Live : NsState::Removing);
+        EXPECT_EQ(backend->listingsOf(group_prefix), kill_at == KillAt::GroupListing ? 1u : 0u);
+        if (kill_at == KillAt::DebrisListing)
+        {
+            ASSERT_GT(listings_at_kill, 0u) << "premise: the kill landed in the debris listing";
+            EXPECT_EQ(backend->listingsOf(debris_prefix), listings_at_kill) << "the killed listing requested another page";
+        }
+        expectOwner(2, true, false);
+
+        const auto rerun = run("admin");
+        EXPECT_EQ(rerun.namespaces_removed + rerun.namespaces_already_removed, 1u);
+        EXPECT_GT(backend->listingsOf("p/staging/victim/"), 0u) << "the rerun drained the staging area";
     }
 }
 
@@ -1904,10 +2303,29 @@ TEST_F(CASDecommission, FenceLossOnAListPageStillRunsTheConfirm)
     backend->clock = clock;
     backend->jump_ms = 31'000;
 
-    EXPECT_THROW(runOnClock("a1", clock), DB::Exception);
+    auto events = std::make_shared<SharedEventLog>();
+    std::optional<int> thrown;
+    try
+    {
+        runOnClock("a1", clock, {}, [events](CasEvent e) { events->push(std::move(e)); });
+    }
+    catch (const DB::Exception & e)
+    {
+        thrown = e.code();
+    }
 
+    ASSERT_TRUE(thrown.has_value());
     ASSERT_TRUE(backend->fired());
     expectOwner(2, true, false);   /// the exception exit confirmed and kept the tombstone: the drain had started
+
+    /// The exception exit writes the end row too.
+    const std::vector<CasEvent> ends = events->typed(CasLogEventType::PoolMemberRemove);
+    ASSERT_EQ(ends.size(), 1u);
+    EXPECT_EQ(ends[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(ends[0].reason, CasReasonCode::None);
+    EXPECT_EQ(ends[0].error_code, *thrown);
+    EXPECT_FALSE(ends[0].error.empty());
+    EXPECT_EQ(ends[0].server_root_id, "victim");
 }
 
 /// GC fences the admin right after it dropped a namespace, and its lease deadline passes. The run stops with that
@@ -1928,8 +2346,7 @@ TEST_F(CASDecommission, FenceAfterANamespaceDropKeepsTheTombstone)
         report = decommissionPoolMember(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "a1"}, "victim",
             [&](const CasEvent & e)
             {
-                if (e.type != CasEventType::MemberDecommission || e.outcome != "namespace_removed"
-                    || std::exchange(fenced, true))
+                if (!isTypedEvent(e, CasLogEventType::NamespaceRemove) || std::exchange(fenced, true))
                     return;
                 fenceSlot();
                 clock->now += 31'000;   /// past the default 30 s TTL: the admin sends nothing more
@@ -2033,13 +2450,13 @@ TEST_F(CASDecommission, FailedRemountStillRunsTheConfirm)
         fenced = true;
         fenceSlot();
     };
-    const uint64_t remount_failures_before = ProfileEvents::global_counters[ProfileEvents::CASRemountFailed];
+    const uint64_t remount_failures_before = ProfileEvents::global_counters[ProfileEvents::CASMountRemountsFailed];
 
     const auto report = run("a1", realTimeConfig());
 
     ASSERT_TRUE(fenced);
     EXPECT_FALSE(report.member_retired);
-    EXPECT_GT(ProfileEvents::global_counters[ProfileEvents::CASRemountFailed], remount_failures_before)
+    EXPECT_GT(ProfileEvents::global_counters[ProfileEvents::CASMountRemountsFailed], remount_failures_before)
         << "the admin's self-remount ran and failed";
     expectOwner(2, true, false);   /// kept: the claim was lost during the drain
     EXPECT_FALSE(exists("p/roots/victim/a")) << "the delete that tripped the fence landed";
@@ -2454,25 +2871,26 @@ TEST(CASRejoin, NewUuidReclaimsTheOldLifesFarewell)
     PoolConfig config = victimConfig(UInt128(77));
     config.event_sink = [events](CasEvent e)
     {
-        if (e.type == CasEventType::MountClaim && e.outcome.starts_with("rejoin"))
+        if (isTypedEvent(e, CasLogEventType::MountClaim)
+            && (e.reason == CasReasonCode::MemberRejoined || e.reason == CasReasonCode::OwnerRetired))
             events->push_back(std::move(e));
     };
     auto rejoined = Pool::open(backend, config);
 
     ASSERT_EQ(events->size(), 2u) << "one event per rejoin write";
-    EXPECT_EQ((*events)[0].outcome, "rejoin_mount_rewrite");
-    EXPECT_EQ((*events)[1].outcome, "rejoin_owner");
+    EXPECT_EQ((*events)[0].reason, CasReasonCode::MemberRejoined);
+    EXPECT_EQ((*events)[1].reason, CasReasonCode::OwnerRetired);
     for (const CasEvent & e : *events)
     {
-        EXPECT_EQ(e.detail.at("retired_uuid"), u128ToHex(victim_uuid));
-        EXPECT_EQ(e.detail.at("retired_life"), std::to_string(retired_life));
-        EXPECT_EQ(e.detail.at("server_uuid"), u128ToHex(UInt128(77)));
-        EXPECT_EQ(e.detail.at("owner_life"), std::to_string(retired_life + 1));
+        EXPECT_EQ(e.status, CasEventStatus::Ok);
+        EXPECT_EQ(e.server_root_id, "victim");
+        EXPECT_EQ(e.writer_epoch, 0u) << "the rejoin runs before an epoch is allocated";
     }
 
     const OwnerObject owner = readOwner(*backend, layout, "victim");
     EXPECT_EQ(owner.server_uuid, UInt128(77));
     EXPECT_FALSE(owner.retired_at_ms.has_value());
+    EXPECT_EQ(owner.owner_life, retired_life + 1);
     const MountLease slot = readSlot(*backend, layout, "victim");
     EXPECT_EQ(slot.server_uuid, UInt128(77));
     EXPECT_GT(slot.writer_epoch, farewell.writer_epoch);

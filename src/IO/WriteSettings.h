@@ -61,6 +61,12 @@ struct WriteSettings
     std::string object_storage_write_if_none_match;
     std::string object_storage_write_if_match;
 
+    /// The caller handles a failed condition of this write. `WriteBufferFromS3` still throws, but the conditional
+    /// `PutObject` or `CompleteMultipartUpload` declares a 412 `PreconditionFailed`, and for an `If-Match` write a 404
+    /// `NoSuchKey`, so no S3 error counter and no `system.errors` entry counts them. Every other answer counts.
+    /// The 404 log line follows `Expect404ResponseScope` instead.
+    bool object_storage_write_condition_failure_is_expected = false;
+
     /// Store a file of at most this many bytes inline in its metadata instead of uploading a blob.
     /// 0 disables. Honored only by metadata storages that support inline data.
     size_t inline_file_max_bytes = 0;

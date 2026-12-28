@@ -170,6 +170,10 @@ If I provided a URL with the CI report, logs, or examples, include it in the com
 
 When creating or updating a pull request, use `.github/PULL_REQUEST_TEMPLATE.md` as the PR body template. The body should contain: a short description of the change and motivation, then the Changelog category (leave one from the list), then the Changelog entry. Do not invent a custom "## Summary" or "## Test plan" structure — follow the template exactly. The "Bug Fix" category should be used only for real bug fixes, while for fixing CI reports you can use the "CI Fix or improvement" category. Include the URL to CI report I provided if any. If the PR is about a CI failure, search for the corresponding open issues and provide a link in the PR description.
 
+Log your actions in `tmp/model-actions/<branch>.md`, where `<branch>` is the git branch name with `/` replaced by `-`. Only append. Per meaningful step, write one brief entry: date, exact model name, role (development, testing, or review), and what was done; for testing, what was run and the result; for review, the verdict.
+
+When opening a pull request, summarize this file per model in the `### AI usage` section of the template. This is optional for backports and forward ports.
+
 Link related pull requests and issues explicitly, using full GitHub URLs, one relationship per line:
 - When a pull request fixes an issue, put `Closes: <full link to the issue>` on its own line in the pull request description. GitHub renders this as `Closes: #<number>` and closes the issue automatically when the pull request is merged into the default branch (auto-close only fires when targeting the default branch).
 - When an issue was caused by a pull request (a regression), put `Caused by: <full link to the pull request>` on its own line in the issue.

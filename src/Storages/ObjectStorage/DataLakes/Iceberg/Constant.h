@@ -73,6 +73,9 @@ DEFINE_ICEBERG_FIELD(file_path);
 DEFINE_ICEBERG_FIELD(file_format);
 DEFINE_ICEBERG_FIELD(file_size_in_bytes);
 DEFINE_ICEBERG_FIELD(sort_order_id);
+DEFINE_ICEBERG_FIELD(referenced_data_file);
+DEFINE_ICEBERG_FIELD(content_offset);
+DEFINE_ICEBERG_FIELD(content_size_in_bytes);
 DEFINE_ICEBERG_FIELD(refs);
 DEFINE_ICEBERG_FIELD(branch);
 DEFINE_ICEBERG_FIELD(tag);
@@ -86,6 +89,10 @@ DEFINE_ICEBERG_FIELD(file_sequence_number);
 DEFINE_ICEBERG_FIELD(snapshot_id);
 DEFINE_ICEBERG_FIELD(statistics);
 DEFINE_ICEBERG_FIELD(properties);
+
+/// Table property that holds the Iceberg name mapping: names of the columns of data files without field ids -> field ids.
+constexpr const char * name_mapping_property = "schema.name-mapping.default";
+
 DEFINE_ICEBERG_FIELD(owner);
 DEFINE_ICEBERG_FIELD(column_sizes);
 DEFINE_ICEBERG_FIELD(value_counts);
@@ -126,6 +133,7 @@ DEFINE_ICEBERG_FIELD_ALIAS(element_required, element-required);
 DEFINE_ICEBERG_FIELD_ALIAS(key_id, key-id);
 DEFINE_ICEBERG_FIELD_ALIAS(value_id, value-id);
 DEFINE_ICEBERG_FIELD_ALIAS(value_required, value-required);
+DEFINE_ICEBERG_FIELD_ALIAS(initial_default, initial-default);
 DEFINE_ICEBERG_FIELD_ALIAS(last_partition_id, last-partition-id);
 DEFINE_ICEBERG_FIELD_ALIAS(order_id, order-id);
 DEFINE_ICEBERG_FIELD_ALIAS(default_sort_order_id, default-sort-order-id);
@@ -181,6 +189,7 @@ DEFINE_ICEBERG_FIELD_ALIAS(ref_min_snapshots_to_keep, min-snapshots-to-keep);
 DEFINE_ICEBERG_FIELD_ALIAS(ref_max_snapshot_age_ms, max-snapshot-age-ms);
 DEFINE_ICEBERG_FIELD_ALIAS(ref_max_ref_age_ms, max-ref-age-ms);
 DEFINE_ICEBERG_FIELD_ALIAS(clickhouse_export_partition_transaction_id, clickhouse.export-partition-transaction-id);
+DEFINE_ICEBERG_FIELD_ALIAS(clickhouse_type, clickhouse.type);
 /// These are compound fields like `data_file.file_path`, we use prefix 'c_' to distinguish them.
 DEFINE_ICEBERG_FIELD_COMPOUND(data_file, file_path);
 DEFINE_ICEBERG_FIELD_COMPOUND(data_file, file_format);

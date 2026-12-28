@@ -25,6 +25,8 @@
 #include <expected>
 #include <optional>
 #include <list>
+#include <utility>
+#include <vector>
 
 
 namespace DB
@@ -80,6 +82,14 @@ class IObjectStorage;
 using ObjectStoragePtr = std::shared_ptr<IObjectStorage>;
 
 class ActionsDAG;
+
+/// One live data file whose identity-partition values and `record_count` are known exactly.
+/// A null Field is SQL NULL. A column that is absent is not an identity partition of this file.
+struct IdentityPartitionFile
+{
+    std::vector<std::pair<String, Field>> identity_values;
+    UInt64 record_count = 0;
+};
 
 /** Storage. Describes the table. Responsible for
   * - storage of the table data;
@@ -567,6 +577,29 @@ It is currently only implemented in StorageObjectStorage.
       throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Import is not implemented for storage {}", getName());
     }
 
+    /// The metadata an export to this storage is validated and executed against.
+    /// `iceberg_metadata_json` is the destination table metadata that was validated when the export was scheduled
+    /// and is stored in the export manifest. A data lake destination checks its in-memory columns against it, so that
+    /// the scheduling node and every replica that runs the export use the same destination types, whatever state the
+    /// in-memory columns of the destination table on that node are in. Other storages ignore it and use their
+    /// in-memory metadata.
+    virtual StorageMetadataHandle getExportDestinationMetadata(
+        const std::optional<std::string> & /* iceberg_metadata_json */,
+        ContextPtr context) const
+    {
+        return getInMemoryMetadataPtr(context, false);
+    }
+
+    /// Throws if the destination table changed its schema or partition spec after the export was scheduled, that is, if
+    /// they no longer are the ones of `iceberg_metadata_json`, the table metadata the export was validated against.
+    /// It lets an export task fail before it reads or writes anything. The commit repeats the same check. Storages
+    /// without such a metadata ignore it.
+    virtual void checkExportDestinationUnchanged(
+        const std::optional<std::string> & /* iceberg_metadata_json */,
+        ContextPtr /* context */) const
+    {
+    }
+
     struct IcebergCommitExportPartitionArguments
     {
       std::string metadata_json_string;
@@ -878,6 +911,14 @@ It is currently only implemented in StorageObjectStorage.
 
     /// Same as above but also take partition predicate into account.
     virtual std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG &, ContextPtr) const { return {}; }
+
+    /// Live data files with identity partition values and `record_count`.
+    /// `storage_metadata` is the snapshot pinned at analysis. The files must come from that
+    /// state, not from a newer commit. `required_columns` are the schema column names that must
+    /// be present as identity partition columns (used to reject early before walking manifests).
+    /// nullopt means the storage cannot answer exactly, so the caller must scan.
+    virtual std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
+        const StorageMetadataPtr & /*storage_metadata*/, const Names & /*required_columns*/, ContextPtr) const { return {}; }
 
     /// Aggregated `(num_rows, num_defaults)` for `column_name` across all visible parts,
     /// taken from per-part `SerializationInfo`. Returns nullopt when the storage cannot

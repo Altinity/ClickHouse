@@ -26,7 +26,8 @@ namespace
         const String & key,
         const String & version_id,
         ObjectStorageRequestMode request_mode = ObjectStorageRequestMode::Default,
-        size_t attempt_seed = 0)
+        size_t attempt_seed = 0,
+        bool missing_object_is_expected = false)
     {
         ProfileEvents::increment(ProfileEvents::S3HeadObject);
         if (client.isClientForDisk())
@@ -41,6 +42,7 @@ namespace
             req.SetVersionId(version_id);
 
         req.setNativeConditional(request_mode == ObjectStorageRequestMode::NativeConditional);
+        req.setExpectedAnswers({.missing_key = missing_object_is_expected});
 
         if (attempt_seed != 0)
             S3::setClickHouseAttemptNumber(req, attempt_seed);
@@ -76,9 +78,10 @@ namespace
         bool with_metadata,
         bool with_tags,
         ObjectStorageRequestMode request_mode = ObjectStorageRequestMode::Default,
-        size_t attempt_seed = 0)
+        size_t attempt_seed = 0,
+        bool missing_object_is_expected = false)
     {
-        auto outcome = headObject(client, bucket, key, version_id, request_mode, attempt_seed);
+        auto outcome = headObject(client, bucket, key, version_id, request_mode, attempt_seed, missing_object_is_expected);
         if (!outcome.IsSuccess())
             return {std::nullopt, outcome.GetError()};
 
@@ -152,11 +155,13 @@ ObjectInfo getObjectInfoIfExists(
     bool with_metadata,
     bool with_tags,
     ObjectStorageRequestMode request_mode,
-    size_t attempt_seed)
+    size_t attempt_seed,
+    bool missing_object_is_expected)
 {
     Expect404ResponseScope scope; // 404 is not an error
 
-    auto [object_info, error] = tryGetObjectInfo(client, bucket, key, version_id, with_metadata, with_tags, request_mode, attempt_seed);
+    auto [object_info, error] = tryGetObjectInfo(
+        client, bucket, key, version_id, with_metadata, with_tags, request_mode, attempt_seed, missing_object_is_expected);
     if (object_info)
         return *object_info;
 

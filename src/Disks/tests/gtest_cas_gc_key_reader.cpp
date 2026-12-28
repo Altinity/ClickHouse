@@ -6,25 +6,17 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasKeyReader.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/CurrentMetrics.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 
 /// A reader hands a sequential walk its next object and lets the walk say which keys it will want
 /// (hint) and which hinted keys it will never take (discard). The inline reader ignores hints; the
-/// read-ahead reader turns them into worker requests and counts a discarded one as wasted at once.
+/// read-ahead reader turns them into worker requests.
 
 namespace CurrentMetrics
 {
     extern const Metric LocalThread;
     extern const Metric LocalThreadActive;
     extern const Metric LocalThreadScheduled;
-}
-
-namespace ProfileEvents
-{
-    extern const Event CASGCReadAheadWasted;
-    extern const Event CASGCReadAheadHit;
-    extern const Event CASGCReadAheadMiss;
 }
 
 using namespace DB::Cas;
@@ -48,14 +40,9 @@ struct Rig
     }
 };
 
-uint64_t wasted()
-{
-    return ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
 }
 
-}
-
-TEST(CASGCKeyReader, DiscardCountsWastedAtOnceAndALaterTakeReadsInline)
+TEST(CASGCKeyReader, DiscardDropsTheRequestAndALaterTakeReadsInline)
 {
     Rig rig;
     rig.put("k1", "one");
@@ -63,12 +50,10 @@ TEST(CASGCKeyReader, DiscardCountsWastedAtOnceAndALaterTakeReadsInline)
     ReadAheadKeyReader reader(reads);
     rig.backend->resetCounts();
 
-    const uint64_t wasted_before = wasted();
     reader.hint("k1");
     EXPECT_EQ(reader.pending(), 1u);
     reader.discard("k1");
     EXPECT_EQ(reader.pending(), 0u);
-    EXPECT_EQ(wasted() - wasted_before, 1u);
 
     const auto got = reader.take("k1");
     ASSERT_TRUE(got.has_value());
@@ -81,9 +66,7 @@ TEST(CASGCKeyReader, DiscardOfAnUnhintedKeyIsANoOp)
     Rig rig;
     GcReadAhead reads(rig.op, rig.requests, rig.pool, 4);
     ReadAheadKeyReader reader(reads);
-    const uint64_t wasted_before = wasted();
     reader.discard("never-hinted");
-    EXPECT_EQ(wasted() - wasted_before, 0u);
     EXPECT_EQ(reader.pending(), 0u);
 }
 

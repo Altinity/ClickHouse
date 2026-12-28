@@ -35,6 +35,12 @@ To show all possible error codes, including ones which were not triggered, set s
 Counters for some errors may increase during successful query execution. It's not recommended to use this table for server monitoring purposes unless you are sure that corresponding error can not be a false positive.
 </Note>
 
+<Note>
+`value` counts occurrences, not failed operations. An error that is caught and retried successfully, such as an `S3_ERROR` on an S3 read that succeeds on a later attempt, is still counted. Several different causes can share one error code, and `last_error_message` only shows the most recent one, so it can differ between replicas for the same counter.
+
+To tell causes apart, use the more specific profile events in [system.events](/reference/system-tables/events), for example `ReadBufferFromS3RequestsErrors`, `S3ReadRequestsThrottling` and `S3SingleAttemptRetryConsultations` for S3 reads and retries, and the [`cas_requests_total`](/antalya/metrics-and-events#cas-requests-total) dimensional metric for lost compare-and-swap races on CAS storage (`outcome` is `exists` or `conflict`).
+</Note>
+
 ## Example {#example}
 
 ```sql title="Query"

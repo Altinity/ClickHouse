@@ -75,6 +75,9 @@ def get_spark(log_dir=None):
             "spark.sql.catalog.spark_catalog.warehouse",
             "/var/lib/clickhouse/user_files/test_storage_delta",
         )
+        .config(
+            "spark.databricks.delta.clusteredTable.enableClusteringTablePreview", "true"
+        )
         .config("spark.driver.memory", "2g")
         .config("spark.executor.memory", "2g")
         .config("spark.databricks.delta.writeChecksumFile.enabled", "false")
@@ -676,6 +679,18 @@ def test_checkpoint(started_cluster, use_delta_kernel, storage_type):
             "UNION ALL SELECT number, toString(number + 1) FROM numbers(10, 15) "
             ") ORDER BY 1"
         ).strip()
+    )
+
+    # The legacy metadata reader reads the checkpoint twice, once for the schema and once for the
+    # data. With `input_format_allow_seeks = 0` the schema pass cannot seek to the footer, so it
+    # streams the whole file and leaves its buffer at EOF; the data pass has to open its own.
+    assert (
+        int(
+            instance.query(
+                f"SELECT count() FROM {TABLE_NAME} SETTINGS input_format_allow_seeks = 0"
+            )
+        )
+        == 20
     )
 
 
@@ -4831,6 +4846,135 @@ deltaLake{suffix}({cluster}
     # (not 3 because third deleted row is inside a different partition and represents a single row inside it)
     assert node.contains_in_log("Row indexes size 2 for file")
 
+    # A bare `count()` is eligible for the trivial-count optimization, which answers from the
+    # `numRecords` statistics of the surviving files: 4 here, because the deletion vector removes
+    # 2 more rows that those statistics still include. The assertions above use `ORDER BY all`,
+    # which resolves to `count()` and so makes `applyTrivialCountIfPossible` see the aggregate
+    # twice and decline, which is why they never exercised this path.
+    trivial_count_step = "ReadFromPreparedSource (Optimized trivial count)"
+
+    count_query_id = f"test_dv_count_{table_name}"
+    assert 2 == int(
+        node.query(
+            f"SELECT count() FROM {delta_function}", query_id=count_query_id
+        ).strip()
+    )
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function}"
+    )
+    # That count went through the metadata-only stats scan, one of the two places the row counts
+    # are accumulated.
+    node.query("SYSTEM FLUSH LOGS")
+    assert 1 == int(
+        node.query(
+            f"SELECT count() FROM system.text_log WHERE query_id = '{count_query_id}' "
+            "AND message LIKE '%Updated statistics for snapshot version%'"
+        )
+    )
+
+    # Version 1 is the overwrite that precedes the DELETE, so that snapshot carries no deletion
+    # vector and the optimization still applies to it. This is the positive control for the pinned
+    # path: without it, the assertions below would also hold if the optimization had been disabled
+    # for every Delta table rather than declined for the files that carry a vector.
+    assert 5 == int(
+        node.query(
+            f"SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 1"
+        ).strip()
+    )
+    assert trivial_count_step in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 1"
+    )
+
+    # A commit after the DELETE, so the version that carries the vector becomes an older snapshot
+    # and the counts below cannot be served by whatever the latest version happens to be.
+    df_appended = spark.createDataFrame(data=[(3, "z", "z")], schema=schema)
+    df_appended.write.format("delta").partitionBy("a").mode("append").save(path)
+    upload_directory(minio_client, bucket, path, "")
+
+    # The vector stays on the surviving file across later commits, so the newest version is
+    # over-counted too: 3 rows survive, while the statistics of its files still add up to 5.
+    assert 3 == int(node.query(f"SELECT count() FROM {delta_function}").strip())
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function}"
+    )
+    # Version 2 is the DELETE itself. Reading it counts 2, the number of rows that version has,
+    # rather than the 4 its file statistics record.
+    assert 2 == int(
+        node.query(
+            f"SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 2"
+        ).strip()
+    )
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 2"
+    )
+
+    if on_cluster:
+        return
+
+    # Scanning a table before counting it makes the scan callback publish the statistics, which is
+    # the other place the row counts are accumulated: `getSnapshotStats` caches, and the callback
+    # only fills an empty cache, so whichever query runs first decides which of the two sites is
+    # exercised.
+    engine_table = table_name + "_engine"
+    node.query(f"DROP TABLE IF EXISTS {engine_table}")
+    node.query(
+        f"CREATE TABLE {engine_table} ENGINE=DeltaLake(s3, filename = '{table_name}/', "
+        f"format=Parquet, url = 'http://minio1:9001/{bucket}/')"
+    )
+    scan_query_id = f"test_dv_scan_{table_name}"
+    node.query(f"SELECT * FROM {engine_table} FORMAT Null", query_id=scan_query_id)
+    node.query("SYSTEM FLUSH LOGS")
+    assert 1 == int(
+        node.query(
+            f"SELECT count() FROM system.text_log WHERE query_id = '{scan_query_id}' "
+            "AND message LIKE '%Updated statistics from data files iterator for snapshot version%'"
+        )
+    )
+
+    assert 3 == int(node.query(f"SELECT count() FROM {engine_table}").strip())
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {engine_table}"
+    )
+
+    # Positive control: a table with no deletion vector keeps the optimization, so the arms
+    # above distinguish "declined for this file" from "disabled for every Delta table".
+    plain_table = randomize_table_name("test_dv_plain")
+    write_delta_from_df(
+        spark, generate_data(spark, 0, 5), f"/{plain_table}", mode="overwrite"
+    )
+    upload_directory(minio_client, bucket, f"/{plain_table}", "")
+    create_delta_table(node, "s3", plain_table, started_cluster)
+    assert 5 == int(node.query(f"SELECT count() FROM {plain_table}").strip())
+    assert trivial_count_step in node.query(
+        f"EXPLAIN SELECT count() FROM {plain_table}"
+    )
+
+    # The control above counts before it scans, so its row count comes from the metadata-only stats
+    # scan. Reading the same data through a table that is scanned first covers the other site in
+    # the direction where it must still report a number, which the deletion-vector assertions above
+    # cannot check: they only require it to report nothing.
+    plain_scanned = plain_table + "_scanned"
+    node.query(f"DROP TABLE IF EXISTS {plain_scanned}")
+    node.query(
+        f"CREATE TABLE {plain_scanned} ENGINE=DeltaLake(s3, filename = '{plain_table}/', "
+        f"format=Parquet, url = 'http://minio1:9001/{bucket}/')"
+    )
+    plain_scan_query_id = f"test_dv_plain_scan_{table_name}"
+    node.query(
+        f"SELECT * FROM {plain_scanned} FORMAT Null", query_id=plain_scan_query_id
+    )
+    node.query("SYSTEM FLUSH LOGS")
+    assert 1 == int(
+        node.query(
+            f"SELECT count() FROM system.text_log WHERE query_id = '{plain_scan_query_id}' "
+            "AND message LIKE '%Updated statistics from data files iterator for snapshot version%'"
+        )
+    )
+    assert 5 == int(node.query(f"SELECT count() FROM {plain_scanned}").strip())
+    assert trivial_count_step in node.query(
+        f"EXPLAIN SELECT count() FROM {plain_scanned}"
+    )
+
 
 @pytest.mark.parametrize("cluster", [False, True])
 def test_partition_columns_jumbled(started_cluster, cluster):
@@ -6145,3 +6289,370 @@ def test_delta_kernel_retry_on_stale_token_via_catalog_callback(started_cluster)
         f"Expected the catalog-callback retry log line to fire for query {retry_query_id}, "
         f"found {retry_hits} hits — the stale-token retry path was not exercised."
     )
+
+
+def test_liquid_clustering(started_cluster):
+    """Test reading a Delta Lake table that uses liquid clustering.
+
+    Creates a table with CLUSTER BY via Spark SQL, writes data, runs OPTIMIZE,
+    then reads it from ClickHouse via the delta-kernel-rs path.  Liquid
+    clustering tables require the `v2Checkpoint` and `domainMetadata` reader
+    features, which are only supported by the delta-kernel-rs path.
+    """
+    instance = started_cluster.instances["node1"]
+    spark = started_cluster.spark_session
+    TABLE_NAME = randomize_table_name("test_liquid_clustering")
+
+    # Create a liquid-clustered Delta table via Spark SQL.
+    # delta-spark 3.3.0 supports CLUSTER BY.
+    delta_path = f"/{TABLE_NAME}"
+    spark.sql(f"""
+        CREATE TABLE delta.`{delta_path}` (a INT, b STRING)
+        USING DELTA CLUSTER BY (a, b)
+    """)
+    spark.sql(f"""
+        INSERT INTO delta.`{delta_path}`
+        SELECT id as a, CAST(id + 1 AS STRING) as b FROM range(100)
+    """)
+    spark.sql(f"OPTIMIZE delta.`{delta_path}`")
+
+    files = default_upload_directory(
+        started_cluster,
+        "s3",
+        delta_path,
+        "",
+    )
+    assert len(files) > 0
+
+    create_delta_table(instance, "s3", TABLE_NAME, started_cluster)
+
+    # Verify row count and data.
+    assert int(instance.query(f"SELECT count() FROM {TABLE_NAME}")) == 100
+    assert instance.query(f"SELECT * FROM {TABLE_NAME} ORDER BY a") == instance.query(
+        "SELECT number as a, toString(number + 1) as b FROM numbers(100)"
+    )
+
+    # Verify predicate pushdown on the clustering column.
+    result = instance.query(f"SELECT a FROM {TABLE_NAME} WHERE a = 42")
+    assert result.strip() == "42"
+
+    # Verify aggregation works.
+    assert int(instance.query(f"SELECT sum(a) FROM {TABLE_NAME}")) == sum(range(100))
+
+
+def optimize_into_small_files(spark, delta_path):
+    """Run OPTIMIZE so that a small dataset is split into several files.
+
+    OPTIMIZE targets ~1GB cubes/files by default, which would pack a small
+    dataset into a single file and leave nothing to skip. The size targets are
+    shrunk only for this OPTIMIZE and then unset, because the Spark session is
+    shared by all tests in the module.
+    """
+    small_file_conf = {
+        "spark.databricks.delta.optimize.maxFileSize": "10240",
+        "spark.databricks.delta.optimize.clustering.mergeStrategy.minCubeSize.targetCubeSize": "10240",
+        "spark.databricks.delta.optimize.clustering.mergeStrategy.minCubeSize.threshold": "1024",
+    }
+    try:
+        for key, value in small_file_conf.items():
+            spark.conf.set(key, value)
+        spark.sql(f"OPTIMIZE delta.`{delta_path}`")
+    finally:
+        for key in small_file_conf:
+            spark.conf.unset(key)
+
+
+def test_liquid_clustering_data_skipping(started_cluster):
+    """Verify that filtering on a clustering column skips files at the kernel level.
+
+    Creates a liquid-clustered Delta table with multiple batches so that OPTIMIZE
+    produces several output files, then checks that a point-lookup on the
+    clustering column reads fewer files than a full scan.
+    """
+    instance = started_cluster.instances["node1"]
+    spark = started_cluster.spark_session
+    TABLE_NAME = randomize_table_name("test_liquid_clustering_ds")
+
+    delta_path = f"/{TABLE_NAME}"
+    spark.sql(f"""
+        CREATE TABLE delta.`{delta_path}` (a INT, b STRING)
+        USING DELTA CLUSTER BY (a, b)
+    """)
+
+    # Insert multiple batches to produce several files after OPTIMIZE.
+    for i in range(5):
+        spark.sql(f"""
+            INSERT INTO delta.`{delta_path}`
+            SELECT id + {i * 1000} as a, CAST(id + {i * 1000} AS STRING) as b
+            FROM range(1000)
+        """)
+    optimize_into_small_files(spark, delta_path)
+
+    files = default_upload_directory(started_cluster, "s3", delta_path, "")
+    assert len(files) > 0
+
+    create_delta_table(instance, "s3", TABLE_NAME, started_cluster)
+
+    total_rows = int(instance.query(f"SELECT count() FROM {TABLE_NAME}"))
+    assert total_rows == 5000
+
+    # Full scan — note the total scanned files.
+    full_scan_id = f"{TABLE_NAME}_full_scan"
+    instance.query(
+        f"SELECT count() FROM {TABLE_NAME} SETTINGS optimize_trivial_count_query = 0",
+        query_id=full_scan_id,
+    )
+    instance.query("SYSTEM FLUSH LOGS")
+    full_scan_files = int(
+        instance.query(
+            f"SELECT ProfileEvents['DeltaLakeScannedFiles'] "
+            f"FROM system.query_log WHERE query_id = '{full_scan_id}' AND type = 'QueryFinish'"
+        ).strip()
+    )
+
+    # Point query on the clustering column — should scan fewer files.
+    point_query_id = f"{TABLE_NAME}_point_query"
+    result = instance.query(
+        f"SELECT a FROM {TABLE_NAME} WHERE a = 42", query_id=point_query_id
+    )
+    assert result.strip() == "42"
+    instance.query("SYSTEM FLUSH LOGS")
+    point_scan_files = int(
+        instance.query(
+            f"SELECT ProfileEvents['DeltaLakeScannedFiles'] "
+            f"FROM system.query_log WHERE query_id = '{point_query_id}' AND type = 'QueryFinish'"
+        ).strip()
+    )
+
+    assert point_scan_files < full_scan_files, (
+        f"Expected clustering to enable file skipping: point query scanned {point_scan_files} files "
+        f"but full scan scanned {full_scan_files} files"
+    )
+
+
+def test_liquid_clustering_predicate_fallback(started_cluster):
+    """Verify that the clustering-column predicate fallback replaces the scan after
+    the full predicate translation throws, that it skips files, and that it is never
+    stricter than the full filter.
+    """
+    instance = started_cluster.instances["node1"]
+    spark = started_cluster.spark_session
+    TABLE_NAME = randomize_table_name("test_liquid_clustering_fb")
+
+    delta_path = f"/{TABLE_NAME}"
+    spark.sql(f"""
+        CREATE TABLE delta.`{delta_path}` (a INT, b STRING, c STRING)
+        USING DELTA CLUSTER BY (a, b)
+    """)
+
+    for i in range(5):
+        spark.sql(f"""
+            INSERT INTO delta.`{delta_path}`
+            SELECT id + {i * 1000} as a,
+                   CAST(id + {i * 1000} AS STRING) as b,
+                   CAST(id + {i * 1000} + 1 AS STRING) as c
+            FROM range(1000)
+        """)
+    # Several files are needed so that the fallback predicate has files to skip.
+    optimize_into_small_files(spark, delta_path)
+
+    files = default_upload_directory(started_cluster, "s3", delta_path, "")
+    assert len(files) > 0
+
+    create_delta_table(instance, "s3", TABLE_NAME, started_cluster)
+
+    # `cityHash64(c) != 0` cannot be translated to a delta-kernel predicate. Without an
+    # exception it becomes Unknown inside `AND`, the original scan still prunes on `a = 42`,
+    # and no fallback scan is built.
+    noop_query_id = f"{TABLE_NAME}_no_fallback"
+    result = instance.query(
+        f"SELECT a FROM {TABLE_NAME} WHERE a = 42 AND cityHash64(c) != 0",
+        query_id=noop_query_id,
+    )
+    assert result.strip() == "42"
+
+    # A translation exception makes the fallback scan replace the original one.
+    fallback_query_id = f"{TABLE_NAME}_fallback"
+    instance.query("SYSTEM ENABLE FAILPOINT delta_kernel_fail_literal_visitor")
+    try:
+        result = instance.query(
+            f"SELECT a FROM {TABLE_NAME} WHERE a = 42 AND cityHash64(c) != 0",
+            query_id=fallback_query_id,
+        )
+    finally:
+        instance.query("SYSTEM DISABLE FAILPOINT delta_kernel_fail_literal_visitor")
+    assert result.strip() == "42"
+
+    # The fallback predicate must never be stricter than the full filter. The clustering
+    # conjuncts `a >= 42` and `a <= 4043` are top-level `AND` atoms next to the non-clustering
+    # `NOT startsWith(c, '43')`; only the clustering conjuncts may be pushed.
+    range_query = (
+        f"SELECT count(), sum(a) FROM {TABLE_NAME} "
+        f"WHERE a >= 42 AND a <= 4043 AND NOT startsWith(c, '43')"
+    )
+    expected = instance.query(f"{range_query} SETTINGS delta_lake_enable_engine_predicate = 0")
+    range_query_id = f"{TABLE_NAME}_fallback_range"
+    instance.query("SYSTEM ENABLE FAILPOINT delta_kernel_fail_literal_visitor")
+    try:
+        result = instance.query(range_query, query_id=range_query_id)
+    finally:
+        instance.query("SYSTEM DISABLE FAILPOINT delta_kernel_fail_literal_visitor")
+    assert result == expected
+
+    # Full scan as the baseline for file skipping.
+    full_scan_id = f"{TABLE_NAME}_full_scan"
+    instance.query(
+        f"SELECT count() FROM {TABLE_NAME} SETTINGS optimize_trivial_count_query = 0",
+        query_id=full_scan_id,
+    )
+
+    instance.query("SYSTEM FLUSH LOGS")
+
+    def profile_event(query_id, event):
+        return int(
+            instance.query(
+                f"SELECT ProfileEvents['{event}'] "
+                f"FROM system.query_log WHERE query_id = '{query_id}' AND type = 'QueryFinish'"
+            ).strip()
+        )
+
+    assert profile_event(noop_query_id, "DeltaLakeClusteringPredicateFallbacks") == 0
+    assert profile_event(fallback_query_id, "DeltaLakeClusteringPredicateFallbacks") >= 1, (
+        "Expected the clustering predicate fallback to fire after a translation exception"
+    )
+    assert profile_event(range_query_id, "DeltaLakeClusteringPredicateFallbacks") >= 1, (
+        "Expected the clustering predicate fallback to fire for the range query"
+    )
+
+    # The fallback scan must actually prune files, not just be counted.
+    full_scan_files = profile_event(full_scan_id, "DeltaLakeScannedFiles")
+    fallback_scan_files = profile_event(fallback_query_id, "DeltaLakeScannedFiles")
+    assert fallback_scan_files < full_scan_files, (
+        f"Expected the fallback predicate to enable file skipping: fallback query scanned "
+        f"{fallback_scan_files} files but full scan scanned {full_scan_files} files"
+    )
+    range_scan_files = profile_event(range_query_id, "DeltaLakeScannedFiles")
+    assert range_scan_files < full_scan_files, (
+        f"Expected the range fallback predicate to enable file skipping: range query scanned "
+        f"{range_scan_files} files but full scan scanned {full_scan_files} files"
+    )
+
+
+def test_clustering_metadata_stale_token_retry_keeps_snapshot_version(started_cluster):
+    """A stale-credentials retry while reading the clustering metadata must stay on the
+    table version the query already resolved.
+
+    The clustering metadata is read only after the full predicate translation throws, so
+    `delta_kernel_fail_literal_visitor` forces that. The query is paused after its snapshot
+    version is resolved and before the clustering metadata is read. A newer version V+1 is
+    committed while it is paused, then the read fails once with `ExpiredToken` and the scan
+    state is rebuilt. If the rebuild resolved "latest" again, the query would list V+1's
+    files and return the row added by V+1.
+    """
+    instance = started_cluster.instances["node1"]
+    spark = started_cluster.spark_session
+    TABLE_NAME = randomize_table_name("test_clustering_stale_token_pin")
+
+    delta_path = f"/{TABLE_NAME}"
+    spark.sql(f"""
+        CREATE TABLE delta.`{delta_path}` (a INT, b STRING, c STRING)
+        USING DELTA CLUSTER BY (a)
+    """)
+    spark.sql(f"""
+        INSERT INTO delta.`{delta_path}`
+        SELECT id AS a, CAST(id AS STRING) AS b, CAST(id AS STRING) AS c FROM range(100)
+    """)
+
+    default_upload_directory(started_cluster, "s3", delta_path, "")
+    create_delta_table(instance, "s3", TABLE_NAME, started_cluster)
+
+    pause = "delta_kernel_pause_before_clustering_read"
+    stale = "delta_kernel_force_stale_token_error_on_clustering_read"
+    query_id = f"{TABLE_NAME}_retry"
+    instance.query("SYSTEM ENABLE FAILPOINT object_storage_force_refresh_callback_success")
+    instance.query("SYSTEM ENABLE FAILPOINT delta_kernel_fail_literal_visitor")
+    instance.query(f"SYSTEM ENABLE FAILPOINT {stale}")
+    instance.query(f"SYSTEM ENABLE FAILPOINT {pause}")
+    try:
+        request = instance.get_query_request(
+            f"SELECT a FROM {TABLE_NAME} WHERE a = 42 ORDER BY a",
+            query_id=query_id,
+        )
+        instance.query(f"SYSTEM WAIT FAILPOINT {pause} PAUSE")
+
+        # Commit V+1 with one more row matching the filter while the query is paused.
+        spark.sql(f"""
+            INSERT INTO delta.`{delta_path}`
+            SELECT 42 AS a, 'new' AS b, 'new' AS c
+        """)
+        default_upload_directory(started_cluster, "s3", delta_path, "")
+
+        instance.query(f"SYSTEM NOTIFY FAILPOINT {pause}")
+        result = request.get_answer()
+    finally:
+        instance.query(f"SYSTEM DISABLE FAILPOINT {pause}")
+        instance.query(f"SYSTEM DISABLE FAILPOINT {stale}")
+        instance.query("SYSTEM DISABLE FAILPOINT delta_kernel_fail_literal_visitor")
+        instance.query("SYSTEM DISABLE FAILPOINT object_storage_force_refresh_callback_success")
+
+    # Only V's row. Two rows would mean the retry moved the query to V+1.
+    assert result.split() == ["42"], f"Retry moved the query to a newer table version: {result!r}"
+
+    instance.query("SYSTEM FLUSH LOGS")
+    retry_hits = int(instance.query(
+        "SELECT count() FROM system.text_log "
+        f"WHERE query_id = '{query_id}' "
+        "  AND message ILIKE '%stale credentials during scan iteration; rebuilding%'"
+    ).strip())
+    assert retry_hits >= 1, (
+        f"Expected the stale-token retry of the clustering metadata read to fire for query {query_id}, "
+        f"found {retry_hits} hits"
+    )
+
+
+def test_clustering_metadata_not_read_for_non_clustered_table(started_cluster):
+    """On a table without the `clustering` table feature the clustering metadata must not be
+    read, even when the clustering predicate fallback would be used.
+
+    The full predicate translation is forced to throw, and the clustering metadata read is
+    forced to fail with `ExpiredToken`. No credentials refresh is available, so the query
+    would fail if the read happened.
+    """
+    instance = started_cluster.instances["node1"]
+    spark = started_cluster.spark_session
+    TABLE_NAME = randomize_table_name("test_clustering_not_read")
+
+    delta_path = f"/{TABLE_NAME}"
+    spark.sql(f"""
+        CREATE TABLE delta.`{delta_path}` (a INT, b STRING)
+        USING DELTA
+    """)
+    spark.sql(f"""
+        INSERT INTO delta.`{delta_path}`
+        SELECT id AS a, CAST(id AS STRING) AS b FROM range(100)
+    """)
+
+    default_upload_directory(started_cluster, "s3", delta_path, "")
+    create_delta_table(instance, "s3", TABLE_NAME, started_cluster)
+
+    stale = "delta_kernel_force_stale_token_error_on_clustering_read"
+    query_id = f"{TABLE_NAME}_query"
+    instance.query("SYSTEM ENABLE FAILPOINT delta_kernel_fail_literal_visitor")
+    instance.query(f"SYSTEM ENABLE FAILPOINT {stale}")
+    try:
+        result = instance.query(
+            f"SELECT a FROM {TABLE_NAME} WHERE a = 42",
+            query_id=query_id,
+        )
+    finally:
+        instance.query(f"SYSTEM DISABLE FAILPOINT {stale}")
+        instance.query("SYSTEM DISABLE FAILPOINT delta_kernel_fail_literal_visitor")
+
+    assert result.strip() == "42"
+
+    instance.query("SYSTEM FLUSH LOGS")
+    fallbacks = int(instance.query(
+        "SELECT ProfileEvents['DeltaLakeClusteringPredicateFallbacks'] "
+        f"FROM system.query_log WHERE query_id = '{query_id}' AND type = 'QueryFinish'"
+    ).strip())
+    assert fallbacks == 0

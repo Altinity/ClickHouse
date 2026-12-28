@@ -1,4 +1,6 @@
 #pragma once
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 #include <base/types.h>
 #include <cstdint>
 #include <functional>
@@ -49,9 +51,23 @@ struct MigratePoolReport
     bool floor_raised = false;              /// M8 sent the write that raised the floor to 4
     uint64_t legacy_markers_deleted = 0;    /// M9
     uint64_t legacy_markers_changed = 0;    /// M9: replaced between their `HEAD` and the delete, and left
+    uint64_t legacy_markers_absent = 0;     /// M9: no longer there when the removal reached them
     bool migrated = false;                  /// the floor is 4, raised by this run or an earlier one
     bool completed = false;                 /// migrated, and the marker removal ran to its end
+    bool dry_run = false;
 };
+
+/// The `reason_code` of a run that returned, reported by name.
+enum class MigratePoolReasonCode : int8_t
+{
+    None = 0,
+    DryRun = 1,
+    MarkersKept = 2,   /// migrated; `--keep-markers` left the legacy markers
+};
+
+/// `Skipped` for a dry run, else `Ok`: a run that cannot migrate the pool throws instead of returning.
+CasEventStatus migratePoolStatus(const MigratePoolReport & report);
+MigratePoolReasonCode migratePoolReasonCode(const MigratePoolReport & report);
 
 /// Converts a stopped pool from blob markers to deletion intents (`clickhouse-disks cas-migrate-pool`): steps M1 to
 /// M8, each idempotent, so a run that stops anywhere is completed by a rerun with the same options. `pool` comes
@@ -62,7 +78,10 @@ struct MigratePoolReport
 MigratePoolReport migratePool(Pool & pool, const MigratePoolOptions & options,
                               const std::function<void(std::string_view)> & progress);
 
-/// The summary line of `cas-migrate-pool`: every count of `report` as `<field>=<value>`, in field order, without a
+/// Every field of the `cas-migrate-pool` summary line, in print order.
+std::span<const ReportField<MigratePoolReport>> migratePoolReportFields();
+
+/// The summary line of `cas-migrate-pool`: the fields of `migratePoolReportFields` as `<field>=<value>`, without a
 /// trailing newline.
 String formatMigratePoolSummary(const MigratePoolReport & report);
 

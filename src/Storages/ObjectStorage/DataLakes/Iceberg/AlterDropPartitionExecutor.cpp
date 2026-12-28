@@ -267,21 +267,15 @@ DataTypes resolvePartitionTypes(
     return partitioner.getResultTypes();
 }
 
-struct ManifestRewriteResult
-{
-    Int32 surviving_entries = 0;
-    Int64 surviving_rows = 0;
-    Int64 removed_entries = 0;
-    Int64 min_sequence_number = 0;
-};
+}
 
-/// Copy a manifest file without the entries whose `data_file.file_path` is in excluded_file_paths
 ManifestRewriteResult rewriteManifestFileExcludingFiles(
     ReadBuffer & source,
     const std::unordered_set<String> & excluded_file_paths,
     Int64 inherited_sequence_number,
     Int64 inherited_snapshot_id,
-    WriteBuffer & out)
+    WriteBuffer & out,
+    const std::unordered_set<String> & excluded_deletion_vector_data_files)
 {
     auto input_stream = std::make_unique<AvroInputStreamReadBufferAdapter>(source);
     auto reader_base = std::make_unique<avro::DataFileReaderBase>(std::move(input_stream), MAX_AVRO_SCHEMA_DEPTH);
@@ -314,7 +308,18 @@ ManifestRewriteResult rewriteManifestFileExcludingFiles(
         if (entry.field(f_status).value<Int32>() == static_cast<Int32>(ManifestEntryStatus::DELETED))
             continue;
 
-        if (excluded_file_paths.contains(data_file.field(f_file_path).value<std::string>()))
+        /// A deletion vector shares its Puffin `file_path` with other vectors, so it is excluded by the data file it references.
+        auto is_excluded_deletion_vector = [&]
+        {
+            if (excluded_deletion_vector_data_files.empty() || !data_file.hasField(f_referenced_data_file)
+                || !data_file.hasField(f_content_offset) || data_file.field(f_content_offset).type() == avro::AVRO_NULL)
+                return false;
+            const auto & referenced_data_file = data_file.field(f_referenced_data_file);
+            return referenced_data_file.type() == avro::AVRO_STRING
+                && excluded_deletion_vector_data_files.contains(referenced_data_file.value<std::string>());
+        };
+
+        if (excluded_file_paths.contains(data_file.field(f_file_path).value<std::string>()) || is_excluded_deletion_vector())
         {
             ++result.removed_entries;
             continue;
@@ -353,8 +358,6 @@ ManifestRewriteResult rewriteManifestFileExcludingFiles(
 
     result.min_sequence_number = result.surviving_entries > 0 ? min_sequence_number : inherited_sequence_number;
     return result;
-}
-
 }
 
 AlterDropPartitionExecutor::AlterDropPartitionExecutor(

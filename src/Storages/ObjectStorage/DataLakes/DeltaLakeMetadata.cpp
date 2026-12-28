@@ -68,6 +68,7 @@ namespace ErrorCodes
 namespace Setting
 {
     extern const SettingsBool allow_delta_kernel_rs;
+    extern const SettingsBool delta_lake_reload_schema_for_consistency;
     extern const SettingsInt64 delta_lake_snapshot_version;
     extern const SettingsInt64 delta_lake_snapshot_start_version;
     extern const SettingsInt64 delta_lake_snapshot_end_version;
@@ -529,14 +530,28 @@ struct DeltaLakeMetadataImpl
         LOG_TRACE(log, "Using checkpoint file: {}", checkpoint_path.string());
 
         auto read_settings = context->getReadSettings();
+        /// The checkpoint is a Parquet file: skip the generic from-start prefetch, the reader seeks
+        /// to the footer at the tail first, unless seeks are disabled.
+        read_settings.remote_fs_settings.random_access
+            = FormatFactory::instance().checkIfFormatIsRandomAccessInput("Parquet", context);
         RelativePathWithMetadata object_info(checkpoint_path);
-        auto buf = createReadBuffer(object_info, object_storage, context, log);
         auto format_settings = getFormatSettings(context);
 
         /// Force nullable, because this parquet file for some reason does not have nullable
         /// in parquet file metadata while the type are in fact nullable.
         format_settings.schema_inference_make_columns_nullable = true;
-        auto columns = NativeParquetSchemaReader(*buf, format_settings).readSchema();
+
+        /// The schema pass gets its own buffer: with `input_format_allow_seeks = 0` the reader
+        /// cannot seek to the footer, so it streams the whole file and leaves the buffer at EOF,
+        /// and the data pass below would then find no `PAR1` magic left to read. Opening the object
+        /// again costs no extra HEAD: `createReadBuffer` memoises the metadata into `object_info`.
+        NamesAndTypesList columns;
+        {
+            auto schema_buf = createReadBuffer(object_info, object_storage, context, log, read_settings);
+            columns = NativeParquetSchemaReader(*schema_buf, format_settings).readSchema();
+        }
+
+        auto buf = createReadBuffer(object_info, object_storage, context, log, read_settings);
 
         /// Read only columns that we need.
         auto filter_column_names = NameSet{"add", "metaData"};
@@ -693,6 +708,14 @@ DeltaLakeMetadata::DeltaLakeMetadata(ObjectStoragePtr object_storage_, StorageOb
 
     LOG_TRACE(impl.log, "Found {} data files, {} partition files, schema: {}",
              data_files.size(), partition_columns.size(), schema.toString());
+}
+
+DeltaLakeMetadata::DeltaLakeMetadata(ObjectStoragePtr object_storage_, const DeltaLakeNativeTableStateSnapshot & state)
+    : data_files(state.data_files)
+    , schema(state.schema)
+    , partition_columns(state.partition_columns)
+    , object_storage(object_storage_)
+{
 }
 
 static bool isDeltaKernelEnabled(ContextPtr context, ObjectStorageType storage_type)
@@ -853,13 +876,70 @@ Field DeltaLakeMetadata::getFieldValue(const String & value, DataTypePtr data_ty
     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported DeltaLake type for {}", check_type->getColumnType());
 }
 
+DataLakeMetadataPtr DeltaLakeMetadata::createFromTableStateSnapshot(
+    ObjectStoragePtr object_storage,
+    StorageObjectStorageConfigurationWeakPtr configuration,
+    ContextPtr local_context,
+    const DataLakeTableStateSnapshot & state)
+{
+    if (const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state))
+        return std::make_unique<DeltaLakeMetadata>(object_storage, *native_state);
+
+#if USE_DELTA_KERNEL_RS
+    if (std::holds_alternative<DeltaLake::TableStateSnapshot>(state))
+    {
+        if (!isDeltaKernelEnabled(local_context, configuration.lock()->getType()))
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Pinned DeltaKernel table state cannot be used when DeltaKernel is disabled");
+        return nullptr;
+    }
+#else
+    UNUSED(configuration, local_context);
+#endif
+
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected DataLake table state snapshot type for DeltaLake");
+}
+
+std::optional<DataLakeTableStateSnapshot> DeltaLakeMetadata::getTableStateSnapshot(ContextPtr) const
+{
+    DeltaLakeNativeTableStateSnapshot state;
+    state.data_files = data_files;
+    state.schema = schema;
+    state.partition_columns = partition_columns;
+    return DataLakeTableStateSnapshot{std::move(state)};
+}
+
+std::unique_ptr<StorageInMemoryMetadata> DeltaLakeMetadata::buildStorageMetadataFromState(
+    const DataLakeTableStateSnapshot & state, ContextPtr) const
+{
+    const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state);
+    if (!native_state)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected native DeltaLake table state snapshot");
+
+    auto result = std::make_unique<StorageInMemoryMetadata>();
+    result->setColumns(ColumnsDescription{native_state->schema});
+    result->setDataLakeTableState(state);
+    return result;
+}
+
+bool DeltaLakeMetadata::shouldReloadSchemaForConsistency(ContextPtr context) const
+{
+    return context->getSettingsRef()[Setting::delta_lake_reload_schema_for_consistency];
+}
+
 ObjectIterator DeltaLakeMetadata::iterate(
     const ActionsDAG * filter_dag,
     FileProgressCallback callback,
     size_t /* list_batch_size */,
-    StorageMetadataPtr /*storage_metadata_snapshot*/,
+    StorageMetadataPtr storage_metadata_snapshot,
     ContextPtr /*context*/) const
 {
+    if (storage_metadata_snapshot && storage_metadata_snapshot->datalake_table_state.has_value())
+    {
+        if (const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&*storage_metadata_snapshot->datalake_table_state))
+            return createKeysIterator(Strings(native_state->data_files), object_storage, callback);
+    }
     return createKeysIterator(getDataFiles(filter_dag), object_storage, callback);
 }
 

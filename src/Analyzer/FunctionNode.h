@@ -204,6 +204,9 @@ public:
             wrap_with_nullable = true;
     }
 
+    /// Whether `convertToNullable` was called, also when the result type cannot be `Nullable` and did not change.
+    bool isConvertedToNullable() const { return wrap_with_nullable; }
+
     /// Get settings changes passed to table function
     const SettingsChanges & getSettingsChanges() const
     {

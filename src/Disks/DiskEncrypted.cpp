@@ -2,6 +2,7 @@
 
 #if USE_SSL
 #include <Disks/DiskFactory.h>
+#include <Disks/loadLocalDiskConfig.h>
 #include <IO/ReadPipeline.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/Cache/EncryptionHeaderCache.h>
@@ -16,9 +17,13 @@
 #include <boost/algorithm/hex.hpp>
 #include <Common/quoteString.h>
 #include <Common/typeid_cast.h>
+
 #if CLICKHOUSE_CLOUD
 #include <Core/KMS.h>
 #endif
+
+#include <algorithm>
+#include <filesystem>
 
 
 namespace DB
@@ -188,19 +193,35 @@ namespace
         return parseAlgorithmFromString(config.getString(path));
     }
 
+    void checkCustomDiskPathIsInsideWrappedDisk(const String & path)
+    {
+        std::filesystem::path fs_path(path);
+        if (fs_path.is_absolute() || std::ranges::any_of(fs_path, [](const auto & component) { return component == ".."; }))
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Path of the encrypted custom disk must be relative to the wrapped disk and must not contain `..`, but got {}",
+                quoteString(path));
+    }
+
     /// Reads the name of a wrapped disk & the path on the wrapped disk and then finds that disk in a disk map.
     void getDiskAndPathFromConfig(const Poco::Util::AbstractConfiguration & config, const String & config_prefix, const DisksMap & map,
                                   DiskPtr & out_disk, String & out_path)
     {
-        String disk_name = config.getString(config_prefix + ".disk", "");
+        const auto disk_name = config.getString(config_prefix + ".disk", "");
         if (disk_name.empty())
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS, "Name of the wrapped disk must not be empty. Encrypted disk is a wrapper over another disk");
 
-        auto disk_it = map.find(disk_name);
+        const auto disk_it = map.find(disk_name);
         if (disk_it == map.end())
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS, "The wrapped disk must have been announced earlier. No disk with name {}", disk_name);
+
+        if (disk_it->second->isContentAddressed())
+            throw Exception(
+                ErrorCodes::NOT_IMPLEMENTED,
+                "Encrypted disk cannot wrap a content-addressed disk ({}). Use server-side encryption of the object storage instead",
+                disk_name);
 
         out_disk = disk_it->second;
 
@@ -532,11 +553,24 @@ void registerDiskEncrypted(DiskFactory & factory, bool global_skip_access_check)
         const String & name,
         const Poco::Util::AbstractConfiguration & config,
         const String & config_prefix,
-        ContextPtr,
+        ContextPtr context,
         const DisksMap & map,
-        bool, bool) -> DiskPtr
+        bool attach,
+        bool custom_disk) -> DiskPtr
     {
         bool skip_access_check = global_skip_access_check || config.getBool(config_prefix + ".skip_access_check", false);
+
+        if (custom_disk && !attach)
+        {
+            DiskPtr wrapped_disk;
+            String path;
+            getDiskAndPathFromConfig(config, config_prefix, map, wrapped_disk, path);
+
+            checkCustomDiskPathIsInsideWrappedDisk(path);
+            if (!wrapped_disk->isRemote())
+                checkCustomLocalDiskPath(wrapped_disk->getPath() + path, context);
+        }
+
         DiskPtr disk = std::make_shared<DiskEncrypted>(name, config, config_prefix, map);
         disk->startup(skip_access_check);
         return disk;

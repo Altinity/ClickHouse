@@ -50,7 +50,8 @@ public:
     /// Removes the current OBJECT incarnation of one of a life's files, if any (the object incarnation,
     /// not the namespace incarnation, which `life` fixes). A concurrent replacement is never removed
     /// accidentally: the underlying `removeCurrent` re-heads and retries against the new incarnation.
-    void removeNamespaceFile(const NamespaceLifeId & life, const String & name);
+    /// False when the file was absent when the call started.
+    bool removeNamespaceFile(const NamespaceLifeId & life, const String & name);
 
     /// Stores raw bytes for a loose mountpoint file at the path-derived object key. The key is
     /// validated and constructed by `Layout`; this method applies the same conditional overwrite
@@ -66,9 +67,10 @@ public:
     /// attempting to read a directory as an object.
     bool mountpointObjectExists(const String & key);
 
-    /// Removes the current path-mirrored mountpoint-object incarnation, if present, using
-    /// `removeCurrent`'s re-head-and-retry so a concurrent rewrite remains intact.
-    void removeMountpointObject(const String & key);
+    /// Removes the current path-mirrored mountpoint-object incarnation, if present, using `removeCurrent`'s
+    /// re-head-and-retry: a concurrent rewrite is removed at its new incarnation. False when the object was absent
+    /// when the call started.
+    bool removeMountpointObject(const String & key);
 
 private:
     /// Creates or conditionally replaces one raw object. The write always sends `bytes` regardless of
@@ -80,10 +82,11 @@ private:
     /// Reads one raw object by its complete backend key and returns `nullopt` when it is absent.
     std::optional<String> casGetObject(const String & full_key);
 
-    /// Removes one raw object at its current incarnation. Absence is a successful no-op; a concurrent
-    /// replacement is retried against the freshly observed incarnation, and an exhausted retry is
-    /// propagated as an exception.
-    void casRemoveObject(const String & full_key);
+    /// Removes one raw object at its current incarnation. False only when its first `HEAD` found nothing: an object
+    /// that was there and is gone after the delete (a reissued delete whose answer was lost, a concurrent remover)
+    /// counts as removed. A concurrent replacement is retried against the freshly observed incarnation, and an
+    /// exhausted retry is propagated as an exception.
+    bool casRemoveObject(const String & full_key);
 
     CasRequests & requests;
     const Layout & layout;

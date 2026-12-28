@@ -269,6 +269,39 @@ TEST(CASBootstrapOrdering, ResidualWithoutMetaFailsTypedWithZeroWrites)
     EXPECT_FALSE(readPresent(*backend, kPoolMetaKey)) << "a fresh _pool_meta must NOT have been minted";
 }
 
+namespace
+{
+/// A `RecordingBackend` that reports a chosen token dialect.
+class DialectRecordingBackend : public RecordingBackend
+{
+public:
+    explicit DialectRecordingBackend(Dialect dialect_) : dialect_value(dialect_) {}
+    Dialect dialect() const override { return dialect_value; }
+
+private:
+    Dialect dialect_value;
+};
+}
+
+/// Only a local pool writes publication temporaries under `_tmp/`, so only the emulated dialect ignores them; on a native
+/// store a prefix holding nothing else is residual data, refused with zero writes.
+TEST(CASBootstrapOrdering, PublicationTempOnlyPrefixBootstrapsOnlyInTheEmulatedDialect)
+{
+    const String temporary = Layout{kPrefix}.publicationTempPrefix() + "aa00.publish-1.tmp";
+
+    auto emulated = std::make_shared<DialectRecordingBackend>(Dialect::Emulated);
+    seedObject(*emulated, temporary, "x");
+    ASSERT_NO_THROW(Pool::open(emulated, makeConfig())) << "positive control: a local pool ignores its temporaries";
+
+    auto native = std::make_shared<DialectRecordingBackend>(Dialect::ETag);
+    seedObject(*native, temporary, "x");
+    native->clearLog();
+    expectThrowsCodeContaining(DB::ErrorCodes::INVALID_STATE, "refusing to bootstrap over residual data",
+                               [&] { Pool::open(native, makeConfig()); });
+    EXPECT_EQ(native->writeCount(), 0u) << "the refusal must perform zero writes";
+    EXPECT_FALSE(readPresent(*native, kPoolMetaKey)) << "a fresh _pool_meta must NOT have been minted";
+}
+
 /// The engine's attempt number reaches the transport even through the bootstrap's own residual LIST.
 /// A backend that fails only the FIRST attempt of every LIST
 /// (as the adaptive-timeout fuse would) must still let the residual check succeed on attempt 2 -- if

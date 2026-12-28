@@ -13,7 +13,7 @@
 #include <optional>
 #include <string>
 
-/// Task 9 (rev.7 spec §1 "empty-proof rule" [B3]): the last silent-empty-load killer. On a PRE-TERMINAL
+/// The empty-proof rule: the last silent-empty-load killer. On a PRE-TERMINAL
 /// (Live) or READ-ONLY pool, an enumeration about to answer EMPTY at a table root must first CONFIRM the
 /// pool identity object (`_pool_meta`) exists with an AUTHORITATIVE, UNCACHED probe -- because "empty" at a
 /// table root is exactly what a silently-erased backing looks like, and a read-only pool has no
@@ -75,6 +75,8 @@ struct ReadOnlyMount
 {
     std::shared_ptr<ContentAddressedMetadataStorage> ro;
     std::string root;
+    /// Owns `root`: the directory is removed when the last owner of this storage goes.
+    DB::ObjectStoragePtr backing;
 };
 
 /// Delete ONLY the physical `_pool_meta` object under `root`, leaving the container directory and every
@@ -133,7 +135,7 @@ ReadOnlyMount openReadOnlyOverBootstrappedBacking()
     auto ro = std::make_shared<ContentAddressedMetadataStorage>(
         ro_os, "pool", "srv1", "", nullptr, settings);
     ro->startup();
-    return {std::move(ro), root};
+    return {std::move(ro), root, std::move(rw_os)};
 }
 
 }

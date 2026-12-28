@@ -56,6 +56,7 @@
 #include <Storages/ObjectStorage/Utils.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ExternalPathResolver.h>
 #include <Storages/VirtualColumnUtils.h>
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/operators.hpp>
 #include <Common/FailPoint.h>
 #include <Poco/String.h>
@@ -74,8 +75,6 @@
 #include <Common/ProfileEvents.h>
 #include <Core/SettingsEnums.h>
 #include <Core/Field.h>
-#include <DataTypes/DataTypeLowCardinality.h>
-#include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -810,6 +809,12 @@ Chunk StorageObjectStorageSource::generate()
 
             FailPointInjection::pauseFailPoint(FailPoints::object_storage_source_pause_before_virtual_columns);
 
+            /// `_headers` is added along with the other virtual columns, in the order they are requested in,
+            /// which is the order of the columns in the header of the source.
+            std::optional<Map> http_response_headers;
+            if (read_from_format_info.requested_virtual_columns.contains("_headers"))
+                http_response_headers = tryGetHeadersFromReadBuffer(reader.readBuffer()).value_or(objectAttributesToMap(object_metadata->attributes));
+
             VirtualColumnUtils::addRequestedFileLikeStorageVirtualsToChunk(
                 chunk,
                 read_from_format_info.requested_virtual_columns,
@@ -831,6 +836,7 @@ Chunk StorageObjectStorageSource::generate()
                     .first_row_id = first_row_id,
                     .materialized_row_ids = materialized_row_ids,
                     .materialized_last_updated_sequence_numbers = materialized_last_updated_sequence_numbers,
+                    .http_response_headers = http_response_headers ? &*http_response_headers : nullptr,
                 },
                 read_context,
                 format_settings);
@@ -843,19 +849,6 @@ Chunk StorageObjectStorageSource::generate()
                 chunk.addColumn(constant_column.first,
                     constant_column.second.name_and_type.type->createColumnConst(
                         chunk.getNumRows(), constant_column.second.value));
-            }
-
-            if (read_from_format_info.requested_virtual_columns.contains("_headers"))
-            {
-                auto type = std::make_shared<DataTypeMap>(
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()),
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()));
-
-                const Map headers = tryGetHeadersFromReadBuffer(reader.readBuffer()).value_or(objectAttributesToMap(object_metadata->attributes));
-
-                chunk.addColumn(type->createColumnConst(
-                    chunk.getNumRows(),
-                    headers)->convertToFullColumnIfConst());
             }
 
             if (lazy_row_index_registry)
@@ -1158,7 +1151,26 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
             ObjectStoragePtr storage_to_use = object_info->getResolvedStorage(object_storage);
 
-            if (query_settings.ignore_non_existent_file)
+            /// Parquet and ORC locate their footer from the size, so a wrong size fails the read instead of dropping rows.
+            const auto size_from_table = object_info->getFileSizeHint();
+            const auto file_format = object_info->getFileFormat().value_or(configuration->format);
+            const bool use_size_from_table = configuration->dataFilesAreImmutable()
+                && storage_id.uuid != UUIDHelpers::Nil
+                && size_from_table
+                && (boost::iequals(file_format, "Parquet") || boost::iequals(file_format, "ORC"))
+                && !with_tags
+                && !read_from_format_info.requested_virtual_columns.contains("_etag")
+                && !read_from_format_info.requested_virtual_columns.contains("_time")
+                && !query_settings.ignore_non_existent_file;
+
+            if (use_size_from_table)
+            {
+                object_info->setObjectMetadata(ObjectMetadata::fromTableRecords(
+                    size_from_table,
+                    fmt::format("immutable:{}:{}:{}:{}", toString(storage_id.uuid), storage_id.database_name,
+                                configuration->getDataSourceDescription(), *size_from_table)));
+            }
+            else if (query_settings.ignore_non_existent_file)
             {
                 auto metadata = storage_to_use->tryGetObjectMetadata(metadata_object, with_tags);
                 if (!metadata)
@@ -1377,6 +1389,11 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                             || (format_filter_info->row_level_filter && column_name == format_filter_info->row_level_filter->column_name)))
                         continue;
 
+                    /// A column absent from the file reads as its Iceberg `initial-default`, not as NULL.
+                    if (format_filter_info && format_filter_info->column_mapper
+                        && format_filter_info->column_mapper->getIcebergInitialDefault(column_name))
+                        continue;
+
                     /// Column is nullable and absent in file
                     constant_columns_with_values[column.second.first] =
                         ConstColumnWithValue{
@@ -1465,8 +1482,14 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         {
             ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
             compression_method = chooseCompressionMethod(object_info->getFileName(), configuration->compression_method);
+            ReadSettings read_settings = context_->getReadSettings();
+            /// A from-start read-ahead is wasted on a reader that seeks straight to a footer at the
+            /// tail, but it is exactly what a reader that cannot seek consumes.
+            read_settings.remote_fs_settings.random_access
+                = FormatFactory::instance().checkIfFormatIsRandomAccessInput(format_name, context_, format_settings);
             read_buf = createReadBuffer(
-                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log, std::nullopt, !headers_requested);
+                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log,
+                read_settings, !headers_requested);
         }
 
         Block initial_header = read_from_format_info.format_header;
@@ -1483,9 +1506,15 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             schema_changed = true;
         }
         std::vector<std::pair<String, Field>> identity_partition_columns;
+        /// The name mapping of the file is that of the metadata version it was listed from. On a replica of a cluster
+        /// function, the column mapper of the query can have the mapping of another version.
+        bool file_has_name_mapping = false;
 #if USE_AVRO
         if (const auto * iceberg_info = dynamic_cast<const IcebergDataObjectInfo *>(object_info.get()))
+        {
             identity_partition_columns = iceberg_info->info.identity_partition_columns;
+            file_has_name_mapping = iceberg_info->name_mapping.has_value() && *iceberg_info->name_mapping;
+        }
 #endif
 
         for (const auto & column_name : row_lineage_columns)
@@ -1592,19 +1621,38 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 }
             }
 
+            /// An identity partition value of the file, even NULL, comes before the `initial-default` of the column: the
+            /// mapper of the schema of the file has the defaults of the fields absent from that schema only.
+            ColumnMapperPtr column_mapper = format_filter_info->column_mapper;
+            if (column_mapper
+                && (file_has_name_mapping || column_mapper->getNameMapping()
+                    || std::any_of(
+                        identity_partition_columns.begin(),
+                        identity_partition_columns.end(),
+                        [&](const auto & column) { return column_mapper->getIcebergInitialDefault(column.first) != nullptr; })))
+            {
+                if (auto per_file_mapper = configuration->getColumnMapperForObject(object_info))
+                    column_mapper = per_file_mapper;
+            }
+
             if (!format_supports_prewhere)
                 return std::make_shared<FormatFilterInfo>(
                     format_filter_info->filter_actions_dag,
                     format_filter_info->context.lock(),
-                    format_filter_info->column_mapper,
+                    column_mapper,
                     nullptr, nullptr);
 
-            if (filters_substituted)
-                return std::make_shared<FormatFilterInfo>(
+            if (filters_substituted || column_mapper != format_filter_info->column_mapper)
+            {
+                auto result = std::make_shared<FormatFilterInfo>(
                     format_filter_info->filter_actions_dag,
                     format_filter_info->context.lock(),
-                    format_filter_info->column_mapper,
+                    column_mapper,
                     row_level_filter, prewhere_info);
+                if (column_mapper != format_filter_info->column_mapper)
+                    result->current_schema_column_mapper = format_filter_info->column_mapper;
+                return result;
+            }
 
             return format_filter_info;
         }();
@@ -1669,7 +1717,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         InputFormatPtr input_format;
         if (context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
             && (Poco::toLower(format_name) == "parquet")
-            && object_info->getObjectMetadata()->isEtagUsableAsCacheKey())
+            && object_info->getObjectMetadata()->getContentCacheToken().has_value())
         {
             std::optional<RelativePathWithMetadata> object_with_metadata = object_info->relative_path_with_metadata;
             if (object_info->isArchive())
@@ -1988,7 +2036,7 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     {
         object_info.metadata = object_storage->getObjectMetadata(object_info, /*with_tags=*/ false);
     }
-    else if (!object_info.metadata->is_fetched && validate_etag_on_read)
+    else if (!object_info.metadata->is_fetched && !object_info.metadata->is_from_table_records && validate_etag_on_read)
     {
         /// Refresh the cluster function's skip_object_metadata placeholder to obtain its size + ETag for
         /// read-time validation (it carries no tags, so the with_tags=false HEAD drops nothing). A real fetch
@@ -1996,7 +2044,15 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
         object_info.metadata = object_storage->getObjectMetadata(object_info, /*with_tags=*/ false);
     }
 
-    if (use_page_cache && !object_info.metadata->isEtagUsableAsCacheKey())
+    /// A cache serves bytes without a request with this reader's credentials, so it needs an identity scoped to them.
+    if (object_info.metadata->is_from_table_records
+        && (((use_filesystem_cache || use_page_cache) && !object_info.metadata->getContentCacheToken())
+            || (use_distributed_cache && !object_info.metadata->isEtagUsableAsCacheKey())))
+    {
+        object_info.metadata = object_storage->getObjectMetadata(object_info, /*with_tags=*/ false);
+    }
+
+    if (use_page_cache && !object_info.metadata->getContentCacheToken())
     {
         LOG_WARNING(log, "Cannot use page cache, etag is missing or not a strong content identifier");
         use_page_cache = false;
@@ -2025,8 +2081,13 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     // Create a read buffer that will prefetch the first ~1 MB of the file.
     // When reading lots of tiny files, this prefetching almost doubles the throughput.
     // For bigger files, parallel reading is more useful.
-    const bool object_too_small = is_size_known
-        && object_size <= 2 * context_->getSettingsRef()[Setting::max_download_buffer_size];
+    // For formats with random access (Parquet), we need footer to understand what we should read.
+    // So, it disabled for random access formats, if prefetch doesn't reach footer. (file size > 1MB)
+
+    const size_t prefetch_size_limit = modified_read_settings.remote_fs_settings.random_access
+        ? modified_read_settings.remote_fs_settings.buffer_size
+        : 2 * context_->getSettingsRef()[Setting::max_download_buffer_size];
+    const bool object_too_small = is_size_known && object_size <= prefetch_size_limit;
     const bool use_prefetch = object_too_small
         && modified_read_settings.remote_fs_settings.method == RemoteFSReadMethod::threadpool
         && modified_read_settings.remote_fs_settings.prefetch;
@@ -2059,9 +2120,9 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     /// `system.distributed_cache_log.filename`). Use the object path so the DC log
     /// shows a useful name rather than an empty string.
     /// The size is used by the object storage as the right bound of the read, so it must come from a
-    /// real listing or HEAD: the skip_object_metadata placeholder is default-constructed, and its
+    /// real listing or HEAD, or from table records: the skip_object_metadata placeholder is default-constructed, and its
     /// `size_bytes == 0` would otherwise read every non-empty object as empty.
-    const auto stored_object_size = is_size_known && object_info.metadata->is_fetched
+    const auto stored_object_size = is_size_known && (object_info.metadata->is_fetched || object_info.metadata->is_from_table_records)
         ? object_size
         : StoredObject::UnknownSize;
     StoredObject stored_object(object_info.getPath(), object_info.getPath(), stored_object_size, object_info.read_source_index);
@@ -2079,7 +2140,8 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     if (use_filesystem_cache)
     {
         chassert(object_info.metadata.has_value());
-        if (!object_info.metadata->isEtagUsableAsCacheKey())
+        const auto content_token = object_info.metadata->getContentCacheToken();
+        if (!content_token)
         {
             LOG_WARNING(log, "Cannot use filesystem cache, etag is missing or not a strong content identifier");
         }
@@ -2088,7 +2150,7 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
             SipHash hash;
             hash.update(getObjectStorageHash(*object_storage));
             hash.update(object_info.getPath());
-            hash.update(object_info.metadata->etag);
+            hash.update(*content_token);
 
             auto cache_key = FileCacheKey::fromKey(hash.get128());
             auto cache = FileCacheFactory::instance().get(filesystem_cache_name);
@@ -2102,10 +2164,10 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
 
             LOG_TRACE(
                 log,
-                "Using filesystem cache `{}` (path: {}, etag: {}, hash: {})",
+                "Using filesystem cache `{}` (path: {}, version: {}, hash: {})",
                 filesystem_cache_name,
                 object_info.getPath(),
-                object_info.metadata->etag,
+                *content_token,
                 toString(hash.get128()));
         }
     }
@@ -2123,7 +2185,7 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     {
         pipeline.needMemoryCache(
             getPageCachePathForObjectStorage(object_info, object_storage),
-            "etag:" + object_info.metadata->etag,
+            "etag:" + *object_info.metadata->getContentCacheToken(),
             modified_read_settings.page_cache_settings);
     }
 

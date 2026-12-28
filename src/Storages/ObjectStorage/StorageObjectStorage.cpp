@@ -1,4 +1,8 @@
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
+#include "config.h"
+#if USE_AVRO
+#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
+#endif
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 
 #include <Common/CurrentThread.h>
@@ -596,6 +600,34 @@ std::optional<UInt64> StorageObjectStorage::totalBytes(ContextPtr query_context)
     return configuration->totalBytes(query_context);
 }
 
+std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorage::getIdentityPartitionFiles(
+    const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
+{
+#if USE_AVRO
+    /// A replica with `distributed_processing` sees only its own tasks. Answering from the whole
+    /// snapshot here would count every shard's rows on every shard.
+    if (distributed_processing || !configuration->isIcebergConfiguration())
+        return std::nullopt;
+
+    /// Analysis pinned `datalake_table_state`. `configuration->update` would load a newer commit
+    /// and disagree with the column types of this query. A missing pin scans, and the read path pins one snapshot.
+    if (!storage_metadata || !storage_metadata->datalake_table_state.has_value())
+        return std::nullopt;
+
+    configuration->lazyInitializeIfNeeded(object_storage, query_context);
+
+    auto iceberg = std::dynamic_pointer_cast<IcebergMetadata>(configuration->getExternalMetadata());
+    if (!iceberg)
+        return std::nullopt;
+    return iceberg->getDataFileIdentityPartitions(storage_metadata, required_columns, query_context);
+#else
+    (void)storage_metadata;
+    (void)required_columns;
+    (void)query_context;
+    return std::nullopt;
+#endif
+}
+
 void StorageObjectStorage::read(
     QueryPlan & query_plan,
     const Names & column_names,
@@ -852,6 +884,37 @@ bool StorageObjectStorage::optimize(
     return configuration->optimize(object_storage, metadata_snapshot, context, format_settings, catalog, getStorageID());
 }
 
+StorageMetadataHandle StorageObjectStorage::getExportDestinationMetadata(
+    const std::optional<std::string> & iceberg_metadata_json,
+    ContextPtr local_context) const
+{
+    auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
+
+    if (!isDataLake() || !iceberg_metadata_json || iceberg_metadata_json->empty())
+        return metadata_snapshot;
+
+    /// The columns of the table in memory are the ones it was declared with until a query reloads them from the Iceberg
+    /// schema, so they differ between the nodes that run one export. `INSERT` always reloads them. An export takes them
+    /// from the table metadata it was validated against instead: the scheduling node and every replica end up with the
+    /// same destination types.
+    configuration->lazyInitializeIfNeeded(object_storage, local_context);
+    auto export_metadata = std::make_shared<StorageInMemoryMetadata>(*metadata_snapshot);
+    export_metadata->setColumns(ColumnsDescription{
+        configuration->getExternalMetadata()->getExportDestinationColumns(*iceberg_metadata_json, local_context)});
+    return export_metadata;
+}
+
+void StorageObjectStorage::checkExportDestinationUnchanged(
+    const std::optional<std::string> & iceberg_metadata_json,
+    ContextPtr local_context) const
+{
+    if (!isDataLake() || !iceberg_metadata_json || iceberg_metadata_json->empty())
+        return;
+
+    configuration->lazyInitializeIfNeeded(object_storage, local_context);
+    configuration->getExternalMetadata()->checkExportDestinationUnchanged(*iceberg_metadata_json, local_context);
+}
+
 bool StorageObjectStorage::supportsImport(ContextPtr local_context) const
 {
     if (isDataLake())
@@ -880,16 +943,21 @@ IStorage::ImportResult StorageObjectStorage::import(
     const std::optional<FormatSettings> & format_settings_,
     ContextPtr local_context)
 {
+    /// The export brings its own format settings, but the table's own `allow_aggregate_function_states_in_open_formats` decides over them.
+    auto import_format_settings = format_settings_ ? format_settings_ : format_settings;
+    if (format_settings_ && format_settings)
+        import_format_settings->parquet.allow_aggregate_function_states = format_settings->parquet.allow_aggregate_function_states;
+
     if (isDataLake())
     {
         configuration->lazyInitializeIfNeeded(object_storage, local_context);
-        auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
+        auto metadata_snapshot = getExportDestinationMetadata(iceberg_metadata_json_string, local_context);
         return ImportResult::createSink(configuration->getExternalMetadata()->import(
             catalog,
             new_file_path_callback,
             std::make_shared<const Block>(metadata_snapshot->getSampleBlock()),
             *iceberg_metadata_json_string,
-            format_settings_ ? format_settings_ : format_settings,
+            import_format_settings,
             local_context));
     }
 
@@ -952,7 +1020,7 @@ IStorage::ImportResult StorageObjectStorage::import(
         max_rows_per_file,
         /* overwrite_existing_data_files= */ file_already_exists_policy != MergeTreePartExportFileAlreadyExistsPolicy::error,
         new_file_path_callback,
-        format_settings_ ? format_settings_ : format_settings,
+        import_format_settings,
         std::make_shared<const Block>(metadata_snapshot->getSampleBlock()),
         local_context));
 }
@@ -979,7 +1047,7 @@ IStorage::ExportPartitionCommitInfo StorageObjectStorage::commitExportPartitionT
         const auto partition_spec_id   = iceberg_metadata->getValue<Int64>(Iceberg::f_default_spec_id);
 
         configuration->lazyInitializeIfNeeded(object_storage, local_context);
-        auto metadata_snapshot = getInMemoryMetadataPtr(local_context, false);
+        auto metadata_snapshot = getExportDestinationMetadata(iceberg_commit_export_partition_arguments.metadata_json_string, local_context);
         return configuration->getExternalMetadata()->commitExportPartitionTransaction(
             catalog,
             storage_id,

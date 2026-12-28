@@ -25,6 +25,18 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
+ObjectMetadata ObjectMetadata::fromTableRecords(std::optional<UInt64> size, String immutable_content_id)
+{
+    ObjectMetadata metadata;
+    metadata.size_bytes = size.value_or(0);
+    metadata.is_size_known = size.has_value();
+    metadata.is_fetched = false;
+    metadata.is_from_table_records = true;
+    metadata.is_last_modified_known = false;
+    metadata.immutable_content_id = std::move(immutable_content_id);
+    return metadata;
+}
+
 bool IObjectStorage::existsOrHasAnyChild(const std::string & path) const
 {
     RelativePathsWithMetadata files;
@@ -65,6 +77,17 @@ ObjectStorageIteratorPtr IObjectStorage::iterate(
     listObjects(path_prefix, files, max_keys);
 
     return std::make_shared<ObjectStorageIteratorFromList>(std::move(files));
+}
+
+std::vector<ConditionalBatchRemoveResult> IObjectStorage::removeObjectsIfTokensMatch(
+    std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request)
+{
+    if (objects.size() > 1)
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "Conditional batch object removal is not implemented for {} object storage", getName());
+    if (objects.empty())
+        return {};
+    return {removeObjectIfTokenMatches(objects.front().object, objects.front().expected_token, request)};
 }
 
 ObjectStorageIteratorPtr IObjectStorage::iterate(

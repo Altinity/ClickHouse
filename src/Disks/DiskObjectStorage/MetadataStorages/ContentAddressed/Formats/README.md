@@ -14,6 +14,16 @@ trailer, followed by a banner-framed raw payload zone for inline file bytes.
 
 **Rule:** any change to a persisted format lands in the SAME commit as its row here.
 
+## Compatibility policy
+
+Starting with release 26.8:
+
+- **Later releases read older pools.** A pool written by 26.8 or a later release can be opened by every later release. Formats may evolve, but only in increments that keep older objects readable.
+- **Offline migration is the exception.** In rare cases an upgrade may require an offline migration of the pool. Such a release documents the migration and ships the tool for it.
+- **Downgrade stays possible.** A release that starts to write a format an older release cannot read must also be able to keep writing the older format, selected by a setting (a format version setting of the disk, or the `compatibility` setting). The new format is written only after the operator opts in.
+
+The same text heads `CasFormat.h`.
+
 ## Bucket map
 
 | Key (under the pool prefix) | Object | Codec | Writer |
@@ -27,15 +37,25 @@ trailer, followed by a banner-framed raw payload zone for inline file bytes.
 | `cas/manifests/<ns>/<epoch-hex>-<seq-hex>/<ordinal>.zst` | part manifest (`namespace`, `payload_digest`; entry `path`, `place`, `size`) | `CasPartManifestFormat` | part build |
 | blob keys (`CasLayout::blobKey`) | blob envelope (`type`, `v`, `tag`, `build`, `time_ms`, `creator`, `op`, `chver`, `ref`) + payload | `CasBlobEnvelopeFormat` | uploads |
 | blob-meta keys (`CasLayout::blobMetaKey`) | legacy marker (`state`, `condemn_round`, `size`) | `CasBlobMetaFormat` | no writer; read by `cas-migrate-pool` and `cas-inspect`; `cas-fsck` lists the keys and reads none |
-| `gc/state`, `gc/hb` | GC state (`round`, `gc_shards`, `snap_generation`, `snap_pruned_through`, `snap_attempt`, `manifest_sweep_cursor`, `lease_owner`, `lease_seq`) / heartbeat (`owner`, `hb_seq`) | `CasGcStateFormat` | GC |
+| `gc/state`, `gc/hb` | GC state (`round`, `gc_shards`, `snap_generation`, `snap_pruned_through`, `snap_attempt`, `manifest_sweep_cursor`, `orphan_manifest_sweep_completed_at_ms`, `intent_sweep_cursor`, `lease_owner`, `lease_seq`) / heartbeat (`owner`, `hb_seq`) | `CasGcStateFormat` | GC |
 | `gc/maintenance_state` | leak-only namespace-janitor cursor (`janitor_cursor`) | `CasGcMaintenanceStateFormat` | future janitor |
 | `gc/gen/<g>/attempt/<a>/outcomes/…​.zst` | outcome log (`kind`, `outcome`) | `CasGcOutcomesFormat` (`.zst`) | GC |
 | `gc/gen/<g>/attempt/<a>/fold_seal` | fold seal (deterministic; `generation`/`parent_generation`, `kind`: `ref_life`/`blob_run`/`condemned`) | `CasFoldSealFormat` | GC |
+| `gc/gen/<g>/attempt/<a>/fold_stats.zst` | advisory pool statistics of one fold (head line: identity `generation`/`attempt`/`seal_checksum`, `round`, `written_at_ms`, `gc_id`, `server_root_id` and optional counts, among them `oldest_removing_round` (absent in older objects, read as unknown; skipped by older readers); one `shard` line per GC shard; `head_end`; empty life section closed by `n`) | `CasFoldStatsFormat` (`.zst`) | GC |
 | `gc/gen/<g>/…​/runs` | GC source-edge record-stream runs (`ref`, `src`, `mark`; condemned: `pending`, `size`, `condemn_round`, `confirmed`) | `CasRecordStreamFormat` | GC |
 | `gc/server-roots/<srid>/{owner,epoch,mount}` | server-root singletons (`server_uuid`, optional `retired_at_ms`, optional `owner_life` (u64 decimal string; absent in 26.6.4 bodies, read as 0; additive, no `v` bump), optional `retirement_verified` (bool; absent = false); `next_writer_epoch`, optional `allocation_nonce` (32 lowercase hex, drawn once per allocation decision; absent in 26.6.4 bodies, which still decode; additive ordinary key, no `v` bump); `server_uuid`, `writer_epoch`, `hostname`, `pid`, `started_at_ms`, `seq`, `expires_at_ms`, `min_active_build_sequence`, `gc_fenced`, `write_attempt_id`) | `CasServerRootFormats` | mount |
 | `roots/…` | raw passthrough (verbatim) | — (never interpreted) | upper layers |
 
 ## Codec table
+
+The manifest sweep schedule uses the existing `manifest_sweep_cursor` and one new UTC millisecond
+timestamp, `orphan_manifest_sweep_completed_at_ms`, encoded as a decimal string. A nonempty cursor
+means that a traversal is in progress across rounds and leaders; an empty cursor means that no
+traversal is in progress. A zero completion timestamp means unknown or never recorded, so an empty
+cursor permits a traversal on the next ordinary fold. Legacy state without the timestamp reads it
+as zero. The completion timestamp is sampled near the `gc/state` commit and changes only when an accepted page
+reaches EOF. It does not mean that all later manifest body deletions succeeded. A zero LIST budget
+disables the sweep without clearing the cursor or completion timestamp.
 
 Authoritative per-format traits (type string, family, compression policy, caps) live
 in `CasFormat.cpp` (`TRAITS`), asserted complete by `gtest_cas_text_format.cpp`.

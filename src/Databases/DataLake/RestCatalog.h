@@ -49,6 +49,8 @@ struct TokenForwardingConfig
     String requested_token_type;
     bool forward_actor_token = false;
     UInt64 user_token_cache_ttl = 0;
+    /// Background work without a user session may use the service credential (`catalog_credential`).
+    bool background_service_identity = true;
 
     bool exchangeEnabled() const { return forward_user_token && !token_exchange_uri.empty(); }
 };
@@ -137,6 +139,7 @@ public:
         Int32 previous_schema_id,
         Int32 new_last_column_id,
         Poco::JSON::Object::Ptr metadata,
+        Poco::JSON::Object::Ptr previous_properties,
         const DB::ForwardedAuthTokenPtr & auth_token) const override;
 
     bool isTransactional() const override { return true; }
@@ -152,6 +155,12 @@ public:
         const DB::StorageID & storage_id, const TableMetadata & table_metadata, const DB::ForwardedAuthTokenPtr & auth_token) override;
 
     void onTokenForwardingDisabled() const override { user_token_cache.clear(); }
+
+    /// A catalog that forwards user tokens has a service identity for background work only if the database
+    /// did not turn off `oauth_background_service_identity` and holds `catalog_credential`.
+    bool hasServiceIdentity() const override;
+
+    bool forwardsUserTokens() const override { return token_forwarding.forward_user_token; }
 
     void loadConfigIfNeeded(const DB::ForwardedAuthTokenPtr & auth_token) const override;
 
@@ -378,7 +387,7 @@ protected:
     String getForwardedToken(
         const CatalogState & catalog_state, UInt64 generation, const DB::ForwardedAuthTokenPtr & auth_token, bool update_token) const;
 
-    bool shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status) const;
+    bool shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status, const DB::ForwardedAuthTokenPtr & auth_token) const;
 
     void validateAuthHeaders(const DB::HTTPHeaderEntry & header) const;
 
@@ -608,14 +617,16 @@ protected:
 /// Builds the JSON body for a schema-update commit via the Iceberg REST catalog.
 /// Includes an assert-current-schema-id requirement (when previous_schema_id >= 0),
 /// schema deduplication against existing schemas in metadata, and last-column-id
-/// propagation when adding a new schema.
+/// propagation when adding a new schema, and property changes since `previous_properties`.
+/// No schema update is sent when `new_schema` is the schema `previous_schema_id`.
 Poco::JSON::Object::Ptr buildUpdateSchemaRequestBody(
     const String & namespace_name,
     const String & table_name,
     Poco::JSON::Object::Ptr metadata,
     Poco::JSON::Object::Ptr new_schema,
     Int32 previous_schema_id,
-    Int32 new_last_column_id);
+    Int32 new_last_column_id,
+    Poco::JSON::Object::Ptr previous_properties = nullptr);
 
 /// Builds the JSON body that commits `new_snapshot` (and sets `properties_to_set` in the same commit)
 /// via the Iceberg REST catalog.

@@ -9,6 +9,7 @@
 # filter only drives row-group/page pruning, not row-level filtering. Rows for
 # other data files survived inside surviving row groups and broke the streaming
 # merge invariant that positions arrive in ascending order per delete source.
+# ClickHouse writes one delete file per data file since #129159.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -29,8 +30,7 @@ ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query \
 ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query \
     "INSERT INTO ${TABLE} SELECT number, char(number + ascii('a')) FROM numbers(10, 10)"
 
-# Two deletes; each delete touches both data files, producing one delete file
-# per ALTER with rows that reference both data files.
+# Two deletes, each touching both data files.
 ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query \
     "ALTER TABLE ${TABLE} DELETE WHERE a % 2 = 0"
 ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query \

@@ -1,0 +1,13 @@
+writable: 1
+members: 1
+dead slots: 0
+check mount leases: 1
+write admission: 1
+fenced: 1
+fence log: 0
+recipe: 0
+gc leader: 1
+backlog: 1
+Live	0	0
+1	Live	0
+1	1

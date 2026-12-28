@@ -1,5 +1,5 @@
 ---
-description: 'A minimal content-addressed storage disk config and the first CREATE TABLE, INSERT, and SELECT against it, executed live before publication.'
+description: 'Install a content-addressed storage (CAS) disk and create the first table in copy-paste steps, each with the expected output.'
 sidebar_label: 'Quick start'
 sidebar_position: 2
 slug: /antalya/cas/quick-start
@@ -9,11 +9,23 @@ doc_type: 'guide'
 
 # Quick start {#quick-start}
 
-## The disk config {#disk-config}
+This page runs `CAS` on one server with a pool on a local folder and a policy with the `CAS` disk alone. It is a trial layout, not for production.
+The production layout is a local hot disk plus a `CAS` cold volume on S3, for `ReplicatedMergeTree` tables: [two servers, one bucket](/antalya/cas/two-servers). [One server](/antalya/cas/two-servers#one-server) with plain `MergeTree` is possible, but [not generally available](/antalya/cas#what-it-is-for). To plan it: [plan a deployment](/antalya/cas/deployment).
 
-A `CAS` disk is an `object_storage` disk with `metadata_type` set to `cas` and an explicit,
-per-server `cas_server_root_id`. This example uses the `local` object-storage backend so it needs
-nothing beyond a `ClickHouse` binary — no bucket, no credentials:
+## Before you start {#before-you-start}
+
+- You need an Altinity Antalya build of ClickHouse. Other builds do not have `CAS`. Check: `SELECT version()` ends with `.altinityantalya`.
+- Create the pool folder, owned by the `clickhouse` user:
+
+```bash
+sudo install -d -o clickhouse -g clickhouse /var/lib/clickhouse/cas_pool/
+```
+
+## Step 1. Add the disk and the policy {#add-disk}
+
+**Do not share this folder between servers, not even over NFS.** Two servers can break the pool silently, and the startup checks do not notice. The local backend emulates conditional writes inside one server process. See [local object storage](/antalya/cas/configuration#local-single-process).
+
+Save this as `/etc/clickhouse-server/config.d/cas.xml`:
 
 ```xml
 <clickhouse>
@@ -24,20 +36,14 @@ nothing beyond a `ClickHouse` binary — no bucket, no credentials:
                 <object_storage_type>local</object_storage_type>
                 <metadata_type>cas</metadata_type>
                 <cas_server_root_id>quickstart-demo</cas_server_root_id>
-                <path>cas_pool/</path>
+                <path>/var/lib/clickhouse/cas_pool/</path>
             </cas>
-            <cas_cache>
-                <type>cache</type>
-                <disk>cas</disk>
-                <path>cas_cache/</path>
-                <max_size>10Gi</max_size>
-            </cas_cache>
         </disks>
         <policies>
             <cas>
                 <volumes>
                     <main>
-                        <disk>cas_cache</disk>
+                        <disk>cas</disk>
                     </main>
                 </volumes>
             </cas>
@@ -46,40 +52,51 @@ nothing beyond a `ClickHouse` binary — no bucket, no credentials:
 </clickhouse>
 ```
 
-The `cas_cache` disk layers a local filesystem cache over `cas`: it absorbs repeated reads of the
-same blob while `cas` stays the source of truth, and the policy's volume points at the cached disk
-— see [configuration](/antalya/cas/configuration#disk-config) for the sizing note.
+What each `CAS` key does:
 
-`cas_server_root_id` must be unique per server sharing a pool. On a single, non-replicated server a
-literal string, as above, is enough; on a replicated cluster where every replica shares one config,
-`<cas_server_root_id>{replica}</cas_server_root_id>` expands through the same macro substitution an `s3`
-disk's `endpoint` already uses, giving each replica a distinct subtree from one template.
+| Key | Meaning |
+|---|---|
+| `metadata_type` = `cas` | Makes this object-storage disk a `CAS` disk. |
+| `cas_server_root_id` | The server id: the name of this server in the pool. Required. Unique per server. Never change it. |
+| `path` | The pool folder. Use an absolute path with a trailing slash. The pool objects are under `<path>ca/`. |
 
-**S3 endpoint variant.** Swap `object_storage_type` to `s3` and add the usual object-storage
-connection keys, plus `http_keep_alive_timeout` and `http_keep_alive_max_requests` — see
-[recommended keep-alive settings](/antalya/cas/configuration#recommended-keep-alive-settings) for
-why; nothing else in this config changes:
+A server id has 1 to 255 bytes, no `/`, and is not `.`, `..`, `_files` or `_manifests`. A bad value fails with `BAD_ARGUMENTS`.
 
-```xml
-<cas>
-    <type>object_storage</type>
-    <object_storage_type>s3</object_storage_type>
-    <metadata_type>cas</metadata_type>
-    <cas_server_root_id>quickstart-demo</cas_server_root_id>
-    <endpoint>https://bucket.s3.amazonaws.com/cas/</endpoint>
-    <access_key_id>...</access_key_id>
-    <secret_access_key>...</secret_access_key>
-    <http_keep_alive_timeout>30</http_keep_alive_timeout>
-    <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
-</cas>
+**Keep `/var/lib/clickhouse/uuid` across restarts. Never copy it to another server.** A server that loses it is refused under its old `cas_server_root_id`.
+
+## Step 2. Restart the server {#restart}
+
+```bash
+sudo systemctl restart clickhouse-server
 ```
 
-`cas_cache` is unaffected by this swap — it wraps `disk cas` regardless of which object-storage
-backend `cas` itself uses. See [bucket requirements](/antalya/cas/bucket-requirements) for what the
-target bucket needs to support, and [configuration](/antalya/cas/configuration) for the full
-settings surface.
+Check: `clickhouse-client -q "SELECT 1"` answers. If the server does not start, read `/var/log/clickhouse-server/clickhouse-server.err.log`. Without `cas_server_root_id`, it logs `NO_ELEMENTS_IN_CONFIG` (code 139) and this message:
 
-## First table {#first-table}
+```text
+Expected `cas_server_root_id` in config for a content-addressed disk
+```
+
+## Step 3. Check the disk {#check-disk}
+
+```sql
+SELECT disk_name, state, is_read_only, write_admission_remaining_milliseconds > 0 AS can_write
+FROM system.cas_disks;
+```
+
+Expected output:
+
+```text
+   ┌─disk_name─┬─state─┬─is_read_only─┬─can_write─┐
+1. │ cas       │ Live  │            0 │         1 │
+   └───────────┴───────┴──────────────┴───────────┘
+```
+
+- `Live` means the disk is open and not paused. A read-only disk is also `Live`: `is_read_only` tells you.
+- Any other `state` means a problem. `state_detail` says why. See [health checks](/antalya/cas/operations/health).
+
+## Step 4. Create a table and insert rows {#create-table}
+
+A `CAS` table is an ordinary `MergeTree` table with the `cas` storage policy.
 
 ```sql
 CREATE TABLE events (event_date Date, event_id UInt64, payload String)
@@ -91,6 +108,8 @@ INSERT INTO events VALUES ('2026-08-04', 1, 'hello'), ('2026-08-04', 2, 'world')
 SELECT * FROM events ORDER BY event_id;
 ```
 
+Expected output:
+
 ```text
    ┌─event_date─┬─event_id─┬─payload─┐
 1. │ 2026-08-04 │        1 │ hello   │
@@ -98,51 +117,64 @@ SELECT * FROM events ORDER BY event_id;
    └────────────┴──────────┴─────────┘
 ```
 
-An ordinary `MergeTree` table on a `CAS` disk. `INSERT`, `SELECT`, merges, and mutations all work
-exactly as on any other `MergeTree` — the content-addressing is invisible at the SQL surface.
-
-## Checking the mount {#checking-the-mount}
+## Step 5. Check that the part is on `CAS` {#check-part}
 
 ```sql
-SELECT disk, server_root_id, state, is_leader FROM system.cas_mounts;
+SELECT name, disk_name, part_type, part_storage_type
+FROM system.parts
+WHERE database = currentDatabase() AND table = 'events' AND active;
 ```
+
+Expected output:
 
 ```text
-Row 1:
-──────
-disk:           cas
-server_root_id: quickstart-demo
-state:          live
-is_leader:      0
-
-Row 2:
-──────
-disk:           cas_cache
-server_root_id: quickstart-demo
-state:          live
-is_leader:      0
+   ┌─name──────┬─disk_name─┬─part_type─┬─part_storage_type─┐
+1. │ all_1_1_0 │ cas       │ Compact   │ Full              │
+   └───────────┴───────────┴───────────┴───────────────────┘
 ```
 
-`system.cas_mounts` shows every server currently sharing this pool, not just the local one. With a
-cache layered in front, the same mount shows up **twice** — once under each configured disk name
-(`cas` and `cas_cache`), both reporting the one underlying `server_root_id` — because the table
-lists a row per configured disk, not per mount; this is the one visible change the cache layer adds
-to this page's output. `is_leader` is `0` on both rows because `GC` leader election is asynchronous
-and had not yet run at query time on this freshly mounted disk — see
-[mounts and leases](/antalya/cas/architecture/mounts-and-leases) for the full column reference and
-[garbage collection](/antalya/cas/architecture/garbage-collection) for leadership.
+## Step 6. Check the garbage collector {#check-gc}
+
+Wait one minute after the server start.
+
+```sql
+SELECT disk_name, state, is_leader, last_round_status FROM system.cas_gc;
+```
+
+Expected output on a single server:
+
+```text
+   ┌─disk_name─┬─state─┬─is_leader─┬─last_round_status─┐
+1. │ cas       │ Idle  │         1 │ Ok                │
+   └───────────┴───────┴───────────┴───────────────────┘
+```
+
+- `Running` instead of `Idle` is also fine: a round runs now.
+- `TooFewChanges` instead of `Ok` is also fine: the round had little to do.
+- Right after the start, `state` is `Follower`, `is_leader` is `0`, and `last_round_status` is `NULL`. That is fine: the first round runs within about one minute.
+- On a pool of several servers, one server is the leader. The others show `Follower` and `NotLeader`.
+- Any other `last_round_status`: see [health checks](/antalya/cas/operations/health).
+
+## Step 7. Clean up {#clean-up}
+
+```sql
+DROP TABLE events SYNC;
+```
+
+The table disappears at once. The space comes back after later `GC` rounds, one round every `cas_gc_interval_sec` (60 seconds by default). See [what is in the bucket](/antalya/cas/bucket-layout#who-deletes).
+
+To remove the trial, stop the server, delete `/etc/clickhouse-server/config.d/cas.xml` and `/var/lib/clickhouse/cas_pool/`, then start the server.
 
 ## What just happened {#what-happened}
 
-The `INSERT` wrote two part files as content-addressed blobs, a part manifest listing them, and a
-ref pointing the part name at that manifest — the only mutable object the write touched. On a
-second replica sharing this same pool, inserting or fetching the identical content publishes a ref
-without re-uploading a single byte; see
-[garbage collection](/antalya/cas/architecture/garbage-collection) for how a dropped part's blobs
-get reclaimed once nothing references them anymore.
+The `INSERT` stored each large file of the part as a blob in the pool, wrote a manifest that lists the part files, and published the part. A blob whose bytes already exist in the pool is reused, not stored again. See [insert](/antalya/cas/how-it-works#insert).
 
-This exact cache-layered configuration and SQL were run against a live server before publication:
-`CREATE TABLE`, `INSERT`, `SELECT`, and the `system.cas_mounts` query above all completed with zero
-errors, with the two-row `system.cas_mounts` output shown above captured from that run. The
-`INSERT`/`SELECT` output is unaffected by the cache — the one visible difference the cache layer
-adds anywhere on this page is that second `system.cas_mounts` row.
+To see which servers use the pool, query `system.cas_pool_members`. The columns are in the [system table page](/operations/system-tables/cas_pool_members).
+
+Garbage collection deletes the blobs that no part uses any more; see [garbage collection](/antalya/cas/how-it-works#garbage-collection).
+
+## Next steps {#next}
+
+- Build the supported layout, two replicas with a `CAS` cold tier on S3: [two servers, one bucket](/antalya/cas/two-servers).
+- Check a running disk: [health checks](/antalya/cas/operations/health).
+- Read how it works: [how CAS works](/antalya/cas/how-it-works).

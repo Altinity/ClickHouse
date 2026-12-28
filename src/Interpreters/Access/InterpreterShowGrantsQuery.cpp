@@ -188,11 +188,12 @@ std::vector<AccessEntityPtr> InterpreterShowGrantsQuery::getEntities() const
     std::vector<AccessEntityPtr> entities;
     for (const auto & id : ids)
     {
-        auto entity = access_control.tryRead(id);
+        bool is_current_user = (id == access->getUserID());
+        /// The current user is taken from the access, which also has the roles given to this session only.
+        AccessEntityPtr entity = is_current_user ? current_user : access_control.tryRead(id);
         if (!entity)
             continue;
 
-        bool is_current_user = (id == access->getUserID());
         bool is_enabled_or_granted_role = entity->isTypeOf<Role>()
             && (current_user->granted_roles.isGranted(id) || roles_info->enabled_roles.contains(id));
 

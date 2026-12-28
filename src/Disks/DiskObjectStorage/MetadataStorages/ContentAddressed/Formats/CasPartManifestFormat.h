@@ -88,6 +88,18 @@ struct PartManifest
     bool operator==(const PartManifest &) const = default;
 };
 
+/// Approximate bytes retained in memory for one decoded manifest (fixed object overhead plus
+/// per-entry path and inline-byte storage). Shared by `CasManifestReader`'s decode cache and
+/// `PartFolderView::estimatedBytes()` so a retained part-folder view charges for the decoded
+/// manifest it keeps alive even when `Resolved::manifest_size` is 0.
+inline size_t decodedPartManifestWeight(const PartManifest & m)
+{
+    size_t bytes = 256;
+    for (const auto & e : m.entries)
+        bytes += e.path.size() + e.inline_bytes.size() + 96;
+    return bytes;
+}
+
 /// Deterministic, streaming-capable encode. Entries are written in canonical path order (the encoder
 /// sorts them). A bad or duplicate entry path, which no writer builds, throws `LOGICAL_ERROR`; a line
 /// over the line cap, which an oversized legal input can produce, throws `LIMIT_EXCEEDED`. Byte output

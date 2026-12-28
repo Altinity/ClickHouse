@@ -6,8 +6,7 @@ namespace DB::Cas
 {
 
 /// The reader over the GC's read-ahead: a hint is a worker request, a take is the worker's result
-/// (or an inline read for a key nobody hinted), and a discard drops a hinted key and counts it as
-/// wasted at once.
+/// (or an inline read for a key nobody hinted), and a discard drops a hinted key.
 class ReadAheadKeyReader final : public KeyReader
 {
 public:

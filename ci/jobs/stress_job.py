@@ -157,6 +157,13 @@ def get_additional_envs(info, check_name: str) -> List[str]:
     if "s3" in check_name:
         result.append("USE_S3_STORAGE_FOR_MERGE_TREE=1")
 
+    if "tsan" in check_name:
+        # NOTE (carlosfelipeor): 06069 triggers a TSan data race (STID 4084-33cb) that aborts the server;
+        # remove the skip once ClickHouse#140567 is backported. Stress ignores `no-tsan` tags, so skip it here.
+        result.append(
+            "SKIP_TESTS_OPTION='--skip 06069_backup_async_partition_subquery_after_http_request'"
+        )
+
     result.append(
         f"STRESS_GLOBAL_TIME_LIMIT={'3600' if is_extended_run() else '1200'}"
     )

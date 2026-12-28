@@ -1,0 +1,5 @@
+MergeTree merge OK
+MergeTree mutation OK
+ReplicatedMergeTree merge OK
+ReplicatedMergeTree mutation OK
+ReplicatedMergeTree retry OK

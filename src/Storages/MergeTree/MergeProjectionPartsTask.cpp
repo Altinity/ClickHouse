@@ -120,6 +120,12 @@ bool MergeProjectionPartsTask::executeStep()
 
         next_level_parts.push_back(executeHere(tmp_part_merge_task));
 
+        /// Content-addressed disk: the part destructor removes through the disk in another transaction, which has none of
+        /// this transaction's staged files and cannot report a failure, so remove them here.
+        if (new_data_part->getDataPartStorage().isContentAddressed())
+            for (const auto & part : selected_parts)
+                part->getDataPartStorage().removeRecursive();
+
         if (parent_merge_list_element)
         {
             parent_merge_list_element->current_projection_parts_merging.store(0, std::memory_order_relaxed);

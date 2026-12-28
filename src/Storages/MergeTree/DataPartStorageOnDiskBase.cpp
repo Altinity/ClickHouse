@@ -28,6 +28,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataPartChecksum.h>
 #include <Storages/MergeTree/MergeTreeIndicesSerialization.h>
+#include <Common/ThreadStatus.h>
 #include <Common/formatReadable.h>
 #include <Common/logger_useful.h>
 
@@ -921,6 +922,10 @@ MutableDataPartStoragePtr DataPartStorageOnDiskBase::clonePart(
         }
         catch (...)
         {
+            /// The copy may have failed because the move was cancelled, and the cancelled group is still
+            /// attached: the removal must keep the retries of its own requests.
+            ThreadStatus::QueryCancellationBlocker cancellation_blocker;
+
             /// It's safe to remove it recursively (even with zero-copy-replication)
             /// because we've just did full copy through copyDirectoryContent
             LOG_WARNING(log, "Removing directory {} after failed attempt to move a data part", path_to_clone);
@@ -1222,9 +1227,9 @@ void DataPartStorageOnDiskBase::clearDirectory(
     /// Sometimes we add something to checksums.files before actually writing checksums and columns on disk.
     /// Also sometimes we write checksums.txt and columns.txt in arbitrary order, so this check becomes complex...
     bool incomplete_temporary_part = is_temp && (!disk->existsFile(fs::path(dir) / "checksums.txt") || !disk->existsFile(fs::path(dir) / "columns.txt"));
-    if (checksums.empty() || incomplete_temporary_part)
+    if (checksums.empty() || incomplete_temporary_part || disk->prefersRecursiveRemoval())
     {
-        /// If the part is not completely written, we cannot use fast path by listing files.
+        /// The fast path by listing files cannot be used for an incomplete part and is not faster on this disk.
         try
         {
             disk->removeSharedRecursive(fs::path(dir) / "", !can_remove_shared_data, names_not_to_remove);

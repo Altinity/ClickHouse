@@ -72,6 +72,7 @@ std::span<const FormatChangePoint> changePoints(FormatId id)
         case FormatId::ServerEpoch:
         case FormatId::BlobMeta:
         case FormatId::GcHeartbeat:
+        case FormatId::FoldStats:
             return BASELINE;
     }
     throw Exception(ErrorCodes::LOGICAL_ERROR, "CasFormat: unknown FormatId {}", static_cast<int>(id));
@@ -160,6 +161,7 @@ constexpr FormatTraits TRAITS[] =
     {FormatId::PartManifest, "cas_part_manifest", TextFamily::PayloadHybrid, CompressionPolicy::Always,    256 * kMiB, 64 * kKiB},
     {FormatId::RunFile,      "cas_run",           TextFamily::RecordStream,  CompressionPolicy::PinnedRaw, 0,          4 * kKiB},
     {FormatId::FoldSeal,     "cas_fold_seal",     TextFamily::Control,       CompressionPolicy::PinnedRaw, 256 * kMiB, 64 * kKiB},
+    {FormatId::FoldStats,    "cas_fold_stats",    TextFamily::Control,       CompressionPolicy::Always,    256 * kMiB, 64 * kKiB},
     {FormatId::GcState,      "cas_gc_state",      TextFamily::Control,       CompressionPolicy::Never,     1 * kMiB,   64 * kKiB},
     {FormatId::GcHeartbeat,  "cas_gc_hb",         TextFamily::Control,       CompressionPolicy::Never,     1 * kMiB,   64 * kKiB},
     {FormatId::GcOutcomes,   "cas_gc_outcomes",   TextFamily::Control,       CompressionPolicy::Always,    256 * kMiB, 64 * kKiB},

@@ -18,7 +18,6 @@ namespace MergeTreeSetting
 
 namespace ErrorCodes
 {
-    extern const int ABORTED;
     extern const int DIRECTORY_ALREADY_EXISTS;
 }
 
@@ -220,13 +219,13 @@ bool MergeTreePartsMover::selectPartsForMove(
     return false;
 }
 
-MergeTreePartsMover::TemporaryClonedPart MergeTreePartsMover::clonePart(const MergeTreeMoveEntry & moving_part, const ReadSettings & read_settings, const WriteSettings & write_settings) const
+MergeTreePartsMover::TemporaryClonedPart MergeTreePartsMover::clonePart(
+    const MergeTreeMoveEntry & moving_part,
+    const ReadSettings & read_settings,
+    const WriteSettings & write_settings,
+    const ThrowIfQueryCanceledPredicate & throw_if_cancelled) const
 {
-    auto cancellation_hook = [&my_moves_blocker = moves_blocker]()
-    {
-        if (my_moves_blocker.isCancelled())
-            throw Exception(ErrorCodes::ABORTED, "Cancelled moving parts.");
-    };
+    auto cancellation_hook = [throw_if_cancelled]() { throw_if_cancelled(); };
     cancellation_hook();
 
     auto settings = data->getSettings();
@@ -238,6 +237,10 @@ MergeTreePartsMover::TemporaryClonedPart MergeTreePartsMover::clonePart(const Me
 
     MutableDataPartStoragePtr cloned_part_storage;
     bool preserve_blobs = false;
+
+    /// From the moment the clone exists until the part object owns it (`is_temp` and the removal policy),
+    /// a stop must not fail a request and leave a directory that nothing removes.
+    std::optional<ThreadStatus::QueryCancellationBlocker> ownership_handoff_blocker;
     if (disk->supportZeroCopyReplication() && (*settings)[MergeTreeSetting::allow_remote_fs_zero_copy_replication])
     {
         /// Try zero-copy replication and fallback to default copy if it's not possible
@@ -264,6 +267,7 @@ MergeTreePartsMover::TemporaryClonedPart MergeTreePartsMover::clonePart(const Me
 
         if (zero_copy_part)
         {
+            ownership_handoff_blocker.emplace();
             /// FIXME for some reason we cannot just use this part, we have to re-create it through MergeTreeDataPartBuilder
             preserve_blobs = true;
             zero_copy_part->is_temp = false;    /// Do not remove it in dtor
@@ -274,11 +278,13 @@ MergeTreePartsMover::TemporaryClonedPart MergeTreePartsMover::clonePart(const Me
             LOG_INFO(log, "Part {} was not fetched, we are the first who move it to another disk, so we will copy it", part->name);
             cloned_part_storage = part->getDataPartStorage().clonePart(
                 path_to_clone, part->getDataPartStorage().getPartDirectory(), disk, read_settings, write_settings, log, cancellation_hook);
+            ownership_handoff_blocker.emplace();
         }
     }
     else
     {
         cloned_part_storage = part->makeCloneOnDisk(disk, MergeTreeData::MOVING_DIR_NAME, read_settings, write_settings, cancellation_hook);
+        ownership_handoff_blocker.emplace();
     }
 
     MergeTreeDataPartBuilder builder(*data, part->name, cloned_part_storage, getReadSettings(), PartDirIntent::OpenExisting);
@@ -296,6 +302,7 @@ MergeTreePartsMover::TemporaryClonedPart MergeTreePartsMover::clonePart(const Me
         else
             cloned_part.part->remove_tmp_policy = IMergeTreeDataPart::BlobsRemovalPolicyForTemporaryParts::REMOVE_BLOBS;
     }
+    ownership_handoff_blocker.reset();
     cloned_part.part->loadColumnsChecksumsIndexes(true, true);
     cloned_part.part->version->loadAndUpdateMetadata();
     cloned_part.part->modification_time = cloned_part.part->getDataPartStorage().getLastModified().epochTime();
@@ -325,12 +332,11 @@ catch (...)
     throw;
 }
 
-void MergeTreePartsMover::swapClonedPart(TemporaryClonedPart & cloned_part) const
+void MergeTreePartsMover::swapClonedPart(TemporaryClonedPart & cloned_part, const ThrowIfQueryCanceledPredicate & throw_if_cancelled) const
 {
     /// Used to get some stuck parts in the moving directory by stopping moves while pause is active
     FailPointInjection::pauseFailPoint(FailPoints::stop_moving_part_before_swap_with_active);
-    if (moves_blocker.isCancelled())
-        throw Exception(ErrorCodes::ABORTED, "Cancelled moving parts.");
+    throw_if_cancelled();
 
     /// `getActiveContainingPart` and `swapActivePart` are called under the same lock
     /// to prevent part becoming inactive between calls

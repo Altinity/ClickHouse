@@ -22,7 +22,35 @@
                 <s3_retry_attempts>7</s3_retry_attempts>
                 <s3_max_single_read_retries>3</s3_max_single_read_retries>
                 <header>X-Cas-Test: 1</header>
+                <!-- No background GC round, so GC adds no blob request to what a test counts. -->
+                <cas_gc_interval_sec>86400</cas_gc_interval_sec>
             </disk_cas_s3>
+            <!-- A pool of its own, so `test_blob_requests_per_insert` controls every GC round that touches it. -->
+            <disk_cas_s3_requests>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <http_keep_alive_timeout>30</http_keep_alive_timeout>
+                <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
+                <cas_server_root_id>itest-content-addressed-s3-requests</cas_server_root_id>
+                <endpoint>http://rustfs1:11121/test/cas_requests/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_gc_interval_sec>86400</cas_gc_interval_sec>
+            </disk_cas_s3_requests>
+            <!-- A pool of its own: `test_missing_blob_is_reported` deletes one of its objects. -->
+            <disk_cas_s3_blob_lost>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <http_keep_alive_timeout>30</http_keep_alive_timeout>
+                <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
+                <cas_server_root_id>itest-content-addressed-s3-blob-lost</cas_server_root_id>
+                <endpoint>http://rustfs1:11121/test/cas_blob_lost/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_gc_interval_sec>86400</cas_gc_interval_sec>
+            </disk_cas_s3_blob_lost>
         </disks>
         <policies>
             <cas_s3>
@@ -32,6 +60,20 @@
                     </main>
                 </volumes>
             </cas_s3>
+            <cas_s3_requests>
+                <volumes>
+                    <main>
+                        <disk>disk_cas_s3_requests</disk>
+                    </main>
+                </volumes>
+            </cas_s3_requests>
+            <cas_s3_blob_lost>
+                <volumes>
+                    <main>
+                        <disk>disk_cas_s3_blob_lost</disk>
+                    </main>
+                </volumes>
+            </cas_s3_blob_lost>
         </policies>
     </storage_configuration>
 </clickhouse>

@@ -31,6 +31,7 @@
 #include <Core/Settings.h>
 
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <utility>
 
@@ -79,7 +80,8 @@ ObjectStoragePtr ObjectStorageFactory::create(
     const Poco::Util::AbstractConfiguration & config,
     const std::string & config_prefix,
     const ContextPtr & context,
-    bool skip_access_check,
+    bool run_access_check,
+    bool run_local_paths_check,
     RemoteHostFilterCheck remote_host_filter_check) const
 {
     std::string type;
@@ -100,7 +102,7 @@ ObjectStoragePtr ObjectStorageFactory::create(
                         "ObjectStorageFactory: unknown object storage type: {}", type);
     }
 
-    return it->second(name, config, config_prefix, context, skip_access_check, remote_host_filter_check);
+    return it->second(name, config, config_prefix, context, run_access_check, run_local_paths_check, remote_host_filter_check);
 }
 
 /// A custom disk with an endpoint that remote_url_allow_hosts does not allow: a log line per disk
@@ -117,8 +119,13 @@ ObjectStoragePtr ObjectStorageFactory::create(
         disk_name, endpoint, allow_list_entry);
 
     /// system.warnings keeps one message per type, so the message lists all disks seen so far.
-    /// No lock: disk creation runs under storage_policies_mutex in Context::getOrCreateDisk.
-    static std::set<std::string> disks;
+    /// `Context::getOrCreateDisk` runs the creators of different disks in parallel without
+    /// `storage_policies_mutex`, for example when tables are loaded at server start. The lock is held
+    /// until the message is stored, so a message built from fewer disks cannot replace a newer one.
+    static std::mutex disks_mutex;
+    static std::set<std::string> disks TSA_GUARDED_BY(disks_mutex);
+
+    std::lock_guard lock(disks_mutex);
     disks.insert(fmt::format("`{}` -> `{}`", disk_name, endpoint));
     global_context->addOrUpdateWarningMessage(
         Context::WarningType::CUSTOM_DISK_NOT_ALLOWED_BY_REMOTE_URL_ALLOW_HOSTS,
@@ -176,7 +183,8 @@ static void registerS3ObjectStorage(ObjectStorageFactory & factory)
         const Poco::Util::AbstractConfiguration & config,
         const std::string & config_prefix,
         const ContextPtr & context,
-        bool /* skip_access_check */,
+        bool /* run_access_check */,
+        bool /* run_local_paths_check */,
         RemoteHostFilterCheck remote_host_filter_check) -> ObjectStoragePtr
     {
         auto s3_capabilities = getCapabilitiesFromConfig(config, config_prefix);
@@ -220,7 +228,8 @@ static void registerHDFSObjectStorage(ObjectStorageFactory & factory)
            const Poco::Util::AbstractConfiguration & config,
            const std::string & config_prefix,
            const ContextPtr & context,
-           bool /* skip_access_check */,
+           bool /* run_access_check */,
+           bool /* run_local_paths_check */,
            RemoteHostFilterCheck /* remote_host_filter_check */) -> ObjectStoragePtr
         {
             auto uri = context->getMacros()->expand(config.getString(config_prefix + ".endpoint"));
@@ -244,7 +253,8 @@ static void registerAzureObjectStorage(ObjectStorageFactory & factory)
         const Poco::Util::AbstractConfiguration & config,
         const std::string & config_prefix,
         const ContextPtr & context,
-        bool /* skip_access_check */,
+        bool /* run_access_check */,
+        bool /* run_local_paths_check */,
         RemoteHostFilterCheck remote_host_filter_check) -> ObjectStoragePtr
     {
         auto azure_settings = AzureBlobStorage::getRequestSettings(config, config_prefix, context->getSettingsRef());
@@ -303,7 +313,8 @@ static void registerWebObjectStorage(ObjectStorageFactory & factory)
         const Poco::Util::AbstractConfiguration & config,
         const std::string & config_prefix,
         const ContextPtr & context,
-        bool /* skip_access_check */,
+        bool /* run_access_check */,
+        bool /* run_local_paths_check */,
         RemoteHostFilterCheck /* remote_host_filter_check */) -> ObjectStoragePtr
     {
         auto uri = context->getMacros()->expand(config.getString(config_prefix + ".endpoint"));
@@ -331,12 +342,16 @@ static void registerLocalObjectStorage(ObjectStorageFactory & factory)
         const Poco::Util::AbstractConfiguration & config,
         const std::string & config_prefix,
         const ContextPtr & context,
-        bool /* skip_access_check */,
+        bool /* run_access_check */,
+        bool run_local_paths_check,
         RemoteHostFilterCheck /* remote_host_filter_check */) -> ObjectStoragePtr
     {
         String object_key_prefix;
         UInt64 keep_free_space_bytes = 0;
         loadDiskLocalConfig(name, config, config_prefix, context, object_key_prefix, keep_free_space_bytes);
+
+        if (run_local_paths_check)
+            checkCustomLocalDiskPath(object_key_prefix, context);
 
         /// keys are mapped to the fs, object_key_prefix is a directory also
         fs::create_directories(object_key_prefix);
