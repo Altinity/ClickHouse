@@ -35,8 +35,11 @@ SETTINGS disk = disk(
     name = '${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection',
     path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection_pool/',
     cas_gc_enabled = 1,
-    cas_gc_interval_sec = 1),
+    cas_gc_interval_sec = 100000),
     old_parts_lifetime = 1;
+-- ^ The interval is long enough that no background round runs: only \`SYSTEM CAS GC RUN\` runs a round. A
+--   background round flushed to the log in the middle of the correlator query below could be visible to its
+--   subquery but not to its outer read.
 
 -- Two distinct inserts => distinct blobs (not deduped away), then TRUNCATE drops every ref so the
 -- blobs/trees become unreferenced GC fodder.
