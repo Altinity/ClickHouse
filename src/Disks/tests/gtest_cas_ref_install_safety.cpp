@@ -377,6 +377,53 @@ TEST(CASRefInstallSafety, PreAttemptRefusalDoesNotWedgeTheLane)
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
 }
 
+TEST(CASRefInstallSafety, PreAttemptExceptionDoesNotLetTheNextWriterApplyTheDrop)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    const RootNamespace ns{"srv1/unsent_drop"};
+    bool injected = false;
+    auto store = openPoolFenceControlled(backend);
+    publishEmptyPart(store, ns, "x");
+    publishEmptyPart(store, ns, "y");
+    const auto writes_before = backend->writeTotal();
+    const auto tail_before = store->tailSinceSnapshotCountForTest(ns);
+    ASSERT_GT(writes_before, 0u);
+
+    /// `bindPolicy` reads the clock after the ledger has saved the drop but before the first
+    /// write attempt. Unlike a lost reply, a throw here leaves nothing for a later writer to resolve.
+    store->setCasRequestNowFnForTest([&injected, &ns, pool = store.get()]() -> uint64_t
+    {
+        if (!injected && pool->laneStateForTest(ns) == RefLaneState::Writing)
+        {
+            injected = true;
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected before the first ref-log write");
+        }
+        return 0;
+    });
+
+    try
+    {
+        store->dropRef(ns, "x");
+        FAIL() << "the injected exception did not reach the caller";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED);
+        EXPECT_EQ(e.message(), "injected before the first ref-log write");
+    }
+    ASSERT_TRUE(injected);
+    ASSERT_EQ(backend->writeTotal(), writes_before);
+    EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
+    EXPECT_TRUE(store->wedgedKeyForTest(ns).empty());
+    ASSERT_TRUE(store->resolveRef(ns, "x").has_value());
+
+    /// An unrelated drop in the same namespace must never publish the rejected drop of `x`.
+    ASSERT_NO_THROW(store->dropRef(ns, "y"));
+    EXPECT_TRUE(store->resolveRef(ns, "x").has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 1);
+}
+
 /// Task 18, the same pair on the WEDGE-RESOLUTION path -- the negative half.
 ///
 /// One flush does both things: it resolves an outstanding wedge over a genuinely durable object (the
