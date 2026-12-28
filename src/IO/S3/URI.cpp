@@ -272,7 +272,6 @@ bool URI::tryInitVirtualHostedStyle(bool is_using_aws_private_link_interface, bo
     return true;
 }
 
-<<<<<<< HEAD
 bool URI::checkRemoteHostFilter(const RemoteHostFilter & filter, bool throw_on_error) const
 {
     Poco::URI endpoint_uri(endpoint);
@@ -282,11 +281,6 @@ bool URI::checkRemoteHostFilter(const RemoteHostFilter & filter, bool throw_on_e
     return filter.checkURL(uri, throw_on_error);
 }
 
-void URI::addRegionToURI(std::string_view region)
-{
-    if (auto pos = endpoint.find(".amazonaws.com"); pos != std::string::npos)
-        endpoint = fmt::format("{}.{}{}", std::string_view(endpoint).substr(0, pos), region, std::string_view(endpoint).substr(pos));
-=======
 bool URI::isAWSRegion(std::string_view region)
 {
     /// List from https://docs.aws.amazon.com/general/latest/gr/s3.html
@@ -336,7 +330,7 @@ bool URI::isAWSRegion(std::string_view region)
     return regions.contains(region);
 }
 
-void URI::addRegionToURI(const std::string &region)
+void URI::addRegionToURI(std::string_view region)
 {
     if (auto pos = endpoint.find(".amazonaws.com"); pos != std::string::npos)
     {
@@ -351,9 +345,8 @@ void URI::addRegionToURI(const std::string &region)
             if (isAWSRegion(endpoint_region))
                 return;
         }
-        endpoint = endpoint.substr(0, pos) + "." + region + endpoint.substr(pos);
+        endpoint = fmt::format("{}.{}{}", std::string_view(endpoint).substr(0, pos), region, std::string_view(endpoint).substr(pos));
     }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 void URI::validateBucket(const String & bucket, const Poco::URI & uri)

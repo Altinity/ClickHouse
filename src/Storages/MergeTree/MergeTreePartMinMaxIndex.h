@@ -16,6 +16,7 @@ class Block;
 class IDataPartStorage;
 class IDataType;
 class IMergeTreeDataPart;
+class MergeTreeData;
 class ReadBuffer;
 class WriteBuffer;
 class WriteBufferFromFileBase;
@@ -85,6 +86,8 @@ public:
     static String getFileColumnName(const String & column_name, const MergeTreeSettingsPtr & storage_settings_, const IDataPartStorage & data_part_storage);
     /// For Load
     static String getFileColumnName(const String & column_name, const Checksums & checksums_);
+
+    Block getBlock(const MergeTreeData & data) const;
 };
 
 using MergeTreePartMinMaxIndexPtr = std::shared_ptr<MergeTreePartMinMaxIndex>;

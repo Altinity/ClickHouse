@@ -14,11 +14,11 @@ extern const Event ObjectStorageListObjectsCachePrefixMatchHits;
 namespace DB
 {
 
-template <typename Key, typename Mapped, typename HashFunction, typename WeightFunction, typename IsStaleFunction>
-class ObjectStorageListObjectsCachePolicy : public TTLCachePolicy<Key, Mapped, HashFunction, WeightFunction, IsStaleFunction>
+template <typename Key, typename Mapped, typename HashFunction, typename WeightFunction, typename IsStaleFunction, typename IsAccessibleFunction>
+class ObjectStorageListObjectsCachePolicy : public TTLCachePolicy<Key, Mapped, HashFunction, WeightFunction, IsStaleFunction, IsAccessibleFunction>
 {
 public:
-    using BasePolicy = TTLCachePolicy<Key, Mapped, HashFunction, WeightFunction, IsStaleFunction>;
+    using BasePolicy = TTLCachePolicy<Key, Mapped, HashFunction, WeightFunction, IsStaleFunction, IsAccessibleFunction>;
     using typename BasePolicy::MappedPtr;
     using typename BasePolicy::KeyMapped;
     using BasePolicy::cache;
@@ -34,7 +34,7 @@ public:
         {
             if (!IsStaleFunction()(it->first))
             {
-                return std::make_optional<KeyMapped>({it->first, it->second});
+                return std::make_optional<KeyMapped>({it->first, it->second.mapped});
             }
             // found a stale entry, remove it but don't return. We still want to perform the prefix matching search
             BasePolicy::remove(it->first);
@@ -42,7 +42,7 @@ public:
 
         if (const auto it = findBestMatchingPrefixAndRemoveExpiredEntries(key); it != cache.end())
         {
-            return std::make_optional<KeyMapped>({it->first, it->second});
+            return std::make_optional<KeyMapped>({it->first, it->second.mapped});
         }
 
         return std::nullopt;
@@ -135,7 +135,7 @@ size_t ObjectStorageListObjectsCache::WeightFunction::operator()(const Value & v
 }
 
 ObjectStorageListObjectsCache::ObjectStorageListObjectsCache()
-    : cache(std::make_unique<ObjectStorageListObjectsCachePolicy<Key, Value, KeyHasher, WeightFunction, IsStale>>())
+    : cache(std::make_unique<ObjectStorageListObjectsCachePolicy<Key, Value, KeyHasher, WeightFunction, IsStale, IsAccessible>>())
 {
 }
 

@@ -75,11 +75,6 @@ MultipleFileWriter::MultipleFileWriter(
     std::function<void(const std::string &)> new_file_path_callback_)
     : max_data_file_num_rows(max_data_file_num_rows_)
     , max_data_file_num_bytes(max_data_file_num_bytes_)
-<<<<<<< HEAD
-=======
-    , schema(schema_)
-    , aggregate_stats(schema_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     , column_mapper(Iceberg::createColumnMapperFromFields(schema_))
     , required_field_ids(DataFileStatistics::getRequiredFieldIds(schema_))
     , filename_generator(filename_generator_)
@@ -152,11 +147,6 @@ void MultipleFileWriter::consume(const Chunk & chunk)
     output_format->write(sample_block->cloneWithColumns(chunk.getColumns()));
     output_format->flush();
     *current_file_num_rows += chunk.getNumRows();
-<<<<<<< HEAD
-=======
-    *current_file_num_bytes += chunk.bytes();
-    aggregate_stats.update(chunk);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     current_file_stats->update(chunk);
 }
 
@@ -204,7 +194,7 @@ std::vector<IcebergDataFileEntry> MultipleFileWriter::getDataFileEntries() const
             statistics = *completed_file_stats[i];
 
         entries.emplace_back(
-            path_resolver.resolve(data_file_names[i]),
+            path_resolver->resolve(data_file_names[i]),
             static_cast<Int64>(data_file_row_counts[i]),
             static_cast<Int64>(data_file_byte_counts[i]),
             std::move(statistics));

@@ -48,12 +48,9 @@
 #include <Common/ThreadPool_fwd.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MergeTree/PatchParts/PatchPartIndex.h>
-<<<<<<< HEAD
 #include <Storages/MergeTree/UniqueKey/DeleteBitmapSnapshot.h>
-=======
 #include <Storages/MergeTree/MergeTreePartExportStatus.h>
 #include <Storages/MergeTree/MergeTreePartExportManifest.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #include <boost/multi_index_container.hpp>
 #include <boost/multi_index/ordered_index.hpp>
@@ -1953,11 +1950,8 @@ protected:
     friend class VersionMetadataOnKeeper; // for access to log
     friend class MutationsState; // for access to log
     friend class UniqueKeyDenseIndexOps; // for access to log + data_parts_by_info
-<<<<<<< HEAD
     friend class DeleteBitmapStore; // for access to outdated_data_parts_loading_finished
-=======
     friend class ExportPartTask;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     bool require_part_metadata;
 
@@ -2032,15 +2026,11 @@ public:
     size_t getColumnsDescriptionsCacheSize() const;
 
 protected:
-<<<<<<< HEAD
     /// The table's unique-key write surface: partition locks, the delete-bitmap store, and the
     /// commit protocol that uses them. Null on a table without a unique key, and constructed once
     /// in the constructor rather than on first use -- every caller already sits behind
     /// `hasUniqueKey()`, so there is nothing for a lazy path to protect.
     std::unique_ptr<UniqueKeyTxnManager> unique_key_txn_manager;
-=======
-    void startBackgroundMoves();
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// Engine-specific methods
     BrokenPartCallback broken_part_callback;
@@ -2641,7 +2631,6 @@ private:
 
     bool canUsePolymorphicParts(const MergeTreeSettings & settings, String & out_reason) const;
 
-<<<<<<< HEAD
     virtual void startBackgroundMovesIfNeeded() = 0;
 
     /// Whether the started background workers may modify the table. `StorageMergeTree` keeps it unset
@@ -2663,8 +2652,6 @@ private:
     /// Re-arm period of an asynchronous part loader that woke up while the workers are disabled.
     static constexpr size_t DISABLED_PARTS_LOADING_RETRY_MS = 1000;
 
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     bool allow_nullable_key = false;
 
     void addPartContributionToDataVolume(const DataPartPtr & part);

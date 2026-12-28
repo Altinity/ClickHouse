@@ -197,6 +197,18 @@ void registerSystemCommandsActionLocks(SystemCommandFactory & factory)
     register_start_stop(Type::STOP_MERGES, Type::START_MERGES, ActionLocks::PartsMerge);
     register_start_stop(Type::STOP_TTL_MERGES, Type::START_TTL_MERGES, ActionLocks::PartsTTLMerge);
     register_start_stop(Type::STOP_MOVES, Type::START_MOVES, ActionLocks::PartsMove);
+    factory.registerCommand(Type::STOP_SWARM_MODE, globalAccessOnCluster(AccessType::SYSTEM_SWARM), [](ASTSystemQuery &, SystemCommandContext & context)
+    {
+        if (context.getContext()->stopSwarmMode())
+            context.getContext()->unregisterInAutodiscoveryClusters();
+        return BlockIO{};
+    });
+    factory.registerCommand(Type::START_SWARM_MODE, globalAccessOnCluster(AccessType::SYSTEM_SWARM), [](ASTSystemQuery &, SystemCommandContext & context)
+    {
+        if (context.getContext()->startSwarmMode())
+            context.getContext()->registerInAutodiscoveryClusters();
+        return BlockIO{};
+    });
     register_start_stop(Type::STOP_FETCHES, Type::START_FETCHES, ActionLocks::PartsFetch);
     register_start_stop(Type::STOP_REPLICATED_SENDS, Type::START_REPLICATED_SENDS, ActionLocks::PartsSend);
     register_start_stop(Type::STOP_REPLICATION_QUEUES, Type::START_REPLICATION_QUEUES, ActionLocks::ReplicationQueue);

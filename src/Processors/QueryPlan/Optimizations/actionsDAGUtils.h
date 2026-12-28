@@ -131,7 +131,7 @@ MatchedTrees::Matches matchTrees(
 struct PossiblyMonotonicChain
 {
     const ActionsDAG::Node * input_node = nullptr;
-    std::vector<size_t> non_const_arg_pos;
+    VectorWithMemoryTracking<size_t> non_const_arg_pos;
     bool changes_order = false;
     bool is_strict = true;
 };

@@ -116,6 +116,7 @@
 #include <Planner/PlannerCorrelatedSubqueries.h>
 #include <Planner/PlannerJoins.h>
 #include <Planner/PlannerJoinsLogical.h>
+#include <Planner/PlannerSteps.h>
 #include <Planner/PlannerUncorrelatedSubqueries.h>
 #include <Planner/PlannerActionsVisitor.h>
 #include <Planner/Utils.h>
@@ -464,9 +465,6 @@ void checkAccessRightsForSubquery(const QueryTreeNodePtr & subquery_node, const 
     }
 }
 
-<<<<<<< HEAD
-bool shouldIgnoreQuota(const TableNode & table_node)
-=======
 /// Same restrictions as JOIN filter pushdown (`canPrefilterJoinSide`).
 bool joinTreePreservesRowsForTable(const QueryTreeNodePtr & join_tree, const QueryTreeNodePtr & table)
 {
@@ -552,8 +550,7 @@ void tryAddClusterWrapFilter(QueryPlan & query_plan, const TableExpressionData &
     source->SourceStepWithFilterBase::applyFilters();
 }
 
-bool shouldIgnoreQuotaAndLimits(const TableNode & table_node)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+bool shouldIgnoreQuota(const TableNode & table_node)
 {
     const auto & storage_id = table_node.getStorageID();
     if (!storage_id.hasDatabase())
@@ -2283,20 +2280,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
         }
 
         auto columns = table_expression_data.getColumns();
-<<<<<<< HEAD
-        table_expression = buildSubqueryToReadColumnsFromTableExpression(columns, table_expression, query_context);
-
-        /** Once wrapped, this table is read by the nested planner, so keep its `PREWHERE` with that read.
-          * Drop it from the outer query and from this table's initiator actions: otherwise
-          * `appendSetsFromActionsDAG` still treats the original `IN` sets as useful, and they
-          * stay not-ready after the nested planner built a separate copy.
-          */
-        if (query_prewhere && table_expression_data.getPrewhereFilterActions())
-        {
-            table_expression->as<QueryNode &>().getPrewhere() = query_prewhere->clone();
-            query_prewhere = {};
-            table_expression_data.resetPrewhereFilterActions();
-=======
         table_expression = buildSubqueryToReadColumnsFromTableExpression(columns, original_table_expression, query_context);
 
         /// Wrap is planned as `SELECT cols FROM icebergCluster` with no JOIN. Copy left-only
@@ -2323,7 +2306,18 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                 if (auto pred = copy_left_only(parent_query->getPrewhere()))
                     wrap_query.getPrewhere() = std::move(pred);
             }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        }
+
+        /** Once wrapped, this table is read by the nested planner, so keep its `PREWHERE` with that read.
+          * Drop it from the outer query and from this table's initiator actions: otherwise
+          * `appendSetsFromActionsDAG` still treats the original `IN` sets as useful, and they
+          * stay not-ready after the nested planner built a separate copy.
+          */
+        if (query_prewhere && table_expression_data.getPrewhereFilterActions())
+        {
+            table_expression->as<QueryNode &>().getPrewhere() = query_prewhere->clone();
+            query_prewhere = {};
+            table_expression_data.resetPrewhereFilterActions();
         }
     }
 
@@ -2671,10 +2665,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
 
                     table_expression_data.setRowLevelFilterActions(row_policy_filter_info->actions.clone());
 
-<<<<<<< HEAD
-                    const bool can_push_down_filter = canPushDownRowPolicyFilter(
-                        *storage, storage_snapshot->metadata->getColumns(), row_policy_filter_info->actions.getRequiredColumnsNames());
-=======
                     /// The filter is built against this table's schema, but read() hands it to wrapper
                     /// storages' children (Merge, Buffer), which re-derive it against their own types.
                     /// Push it down only if every column it consumes is in the PREWHERE contract.
@@ -2699,7 +2689,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                             }
                         }
                     }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
                     /// A logical plan (a serialized query plan or a parallel replicas plan) reads through a
                     /// placeholder `ReadFromTableStep`, which cannot carry `row_level_filter`: the node that
@@ -3675,9 +3664,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
             else
                 subquery_planner_context = planner_context->getGlobalPlannerContext();
 
-<<<<<<< HEAD
-            auto subquery_options = select_query_options.subquery();
-
             /// When `parallel_replicas_for_queries_with_multiple_tables` is disabled, the outer query
             /// has already turned off parallel replicas in the planner context (see `buildJoinTreeQueryPlan`).
             /// A subquery is planned by an independent `Planner` using its own context, so this decision
@@ -3690,8 +3676,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                 disableParallelReplicasForSubqueries(table_expression);
             }
 
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             Planner subquery_planner(table_expression, subquery_options, subquery_planner_context);
             /// Propagate storage limits to subquery
             subquery_planner.addStorageLimits(*select_query_info.storage_limits);

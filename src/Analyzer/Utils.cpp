@@ -58,13 +58,10 @@
 #include <Storages/StorageView.h>
 
 #include <Interpreters/Context.h>
-<<<<<<< HEAD
 #include <Interpreters/DatabaseCatalog.h>
 #include <TableFunctions/ITableFunction.h>
 #include <Interpreters/castColumn.h>
-=======
 #include <Interpreters/misc.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #include <Analyzer/ArrayJoinNode.h>
 #include <Analyzer/ColumnNode.h>
@@ -81,11 +78,8 @@
 
 #include <Analyzer/Resolve/IdentifierResolveScope.h>
 
-<<<<<<< HEAD
 #include <algorithm>
-=======
 #include <functional>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <ranges>
 
 namespace DB
@@ -1572,7 +1566,7 @@ bool walkOrdinaryFunctions(const QueryTreeNodePtr & node, KeepFunction && keep_f
 
         if (const auto * function = current->as<FunctionNode>())
         {
-            if (!function->isOrdinaryFunction())
+            if (!function->isOrdinaryCall())
                 return false;
             auto function_base = function->getFunction();
             if (!function_base || !keep_function(function_base))
@@ -1609,15 +1603,6 @@ void filterConjunctions(
     const ContextPtr & context)
 {
     auto * function = expression->as<FunctionNode>();
-<<<<<<< HEAD
-=======
-    if (!function)
-    {
-        if (!keep(expression))
-            expression = {};
-        return;
-    }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// Anything that is not an `and` conjunction is kept or dropped as a whole, bare
     /// columns and constants included: a column whose source is not `table_expression`

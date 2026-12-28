@@ -116,6 +116,9 @@ public:
 
     virtual void validateUseToCreateTable() const {}
 
+    /// Whether this table function may be used to create a table (`CREATE TABLE ... AS f(...)`).
+    virtual bool canBeUsedToCreateTable() const { return true; }
+
     /// Like `canBeUsedToCreateTable`, for a table function that may be used to create a table only under some settings of
     /// the query. Throws if it may not. Called with the arguments parsed, see `setReplayedDefinition`.
     virtual void checkCanBeUsedToCreateTable(const ContextPtr & /* context */) const {}

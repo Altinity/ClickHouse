@@ -43,17 +43,10 @@ protected:
         ColumnsDescription cached_columns,
         bool is_insert_query) const override;
 
-<<<<<<< HEAD
     [[nodiscard]] const char * getStorageEngineName() const override { return Definition::storage_engine_name; }
     [[nodiscard]] const char * getNonClusteredStorageEngineName() const override { return Definition::non_clustered_storage_engine_name; }
-    [[nodiscard]] bool hasStaticStructure() const override { return Base::getConfiguration(getQueryOrGlobalContext())->structure != "auto"; }
-    [[nodiscard]] bool needStructureHint() const override { return Base::getConfiguration(getQueryOrGlobalContext())->structure == "auto"; }
-=======
-    const char * getStorageEngineName() const override { return Definition::storage_engine_name; }
-    const char * getNonClusteredStorageEngineName() const override { return Definition::non_clustered_storage_engine_name; }
-    bool hasStaticStructure() const override { return Base::getConfiguration(getQueryOrGlobalContext())->getStructure() != "auto"; }
-    bool needStructureHint() const override { return Base::getConfiguration(getQueryOrGlobalContext())->getStructure() == "auto"; }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    [[nodiscard]] bool hasStaticStructure() const override { return Base::getConfiguration(getQueryOrGlobalContext())->getStructure() != "auto"; }
+    [[nodiscard]] bool needStructureHint() const override { return Base::getConfiguration(getQueryOrGlobalContext())->getStructure() == "auto"; }
     void setStructureHint(const ColumnsDescription & structure_hint_) override { Base::structure_hint = structure_hint_; }
 };
 

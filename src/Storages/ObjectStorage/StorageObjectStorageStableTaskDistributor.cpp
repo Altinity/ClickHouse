@@ -48,13 +48,10 @@ StorageObjectStorageStableTaskDistributor::StorageObjectStorageStableTaskDistrib
     std::shared_ptr<IObjectIterator> iterator_,
     std::vector<std::string> && ids_of_nodes_,
     bool send_over_whole_archive_,
-<<<<<<< HEAD
+    uint64_t lock_object_storage_task_distribution_ms_,
+    bool iceberg_read_optimization_enabled_,
     std::chrono::milliseconds wait_for_owner_,
     QueryStatusPtr query_status_)
-=======
-    uint64_t lock_object_storage_task_distribution_ms_,
-    bool iceberg_read_optimization_enabled_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     : iterator(std::move(iterator_))
     , send_over_whole_archive(send_over_whole_archive_)
     , wait_for_owner(wait_for_owner_)
@@ -62,12 +59,9 @@ StorageObjectStorageStableTaskDistributor::StorageObjectStorageStableTaskDistrib
     , connection_to_files(ids_of_nodes_.size())
     , remaining_bytes(ids_of_nodes_.size(), 0)
     , ids_of_nodes(std::move(ids_of_nodes_))
-<<<<<<< HEAD
     , replica_seen(ids_of_nodes.size(), false)
     , replica_finished(ids_of_nodes.size(), false)
-=======
     , lock_object_storage_task_distribution_us(lock_object_storage_task_distribution_ms_ * 1000)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     , iterator_exhausted(false)
     , iceberg_read_optimization_enabled(iceberg_read_optimization_enabled_)
 {
@@ -103,11 +97,8 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getNextTask(size_t numb
     if (!file)
         file = getMatchingFileFromIterator(number_of_current_replica);
     // 3. Process unprocessed files if iterator is exhausted
-<<<<<<< HEAD
-    return getAnyUnprocessedFile(number_of_current_replica, stop_waiting);
-=======
     if (!file)
-        file = getAnyUnprocessedFile(number_of_current_replica);
+        file = getAnyUnprocessedFile(number_of_current_replica, stop_waiting);
 
     if (file)
     {
@@ -117,7 +108,8 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getNextTask(size_t numb
         { // It is possible that replica was lost after check in the begining of the method
             auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
             auto file_replica_idx = getReplicaForFile(file_identifier);
-            unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
+            if (unprocessed_files.emplace(file_identifier, file).second)
+                remaining_bytes[file_replica_idx] += getTaskWeight(file);
             connection_to_files[file_replica_idx].push_back(file);
         }
         else
@@ -125,7 +117,6 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getNextTask(size_t numb
     }
 
     return file;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 size_t StorageObjectStorageStableTaskDistributor::getReplicaForFile(const String & file_path)
@@ -182,12 +173,16 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getPreQueuedFile(size_t
 
     auto next_file = takeQueuedFile(number_of_current_replica);
     if (next_file)
+    {
         LOG_TRACE(
             log,
             "Assigning pre-queued file {} to replica {}",
             getSchedulingIdentifier(next_file, send_over_whole_archive),
             number_of_current_replica
         );
+
+        ProfileEvents::increment(ProfileEvents::ObjectStorageClusterSentToMatchedReplica);
+    }
 
     return next_file;
 }
@@ -207,18 +202,6 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::takeQueuedFile(size_t r
 
         remaining_bytes[replica] -= getTaskWeight(it->second);
         unprocessed_files.erase(it);
-<<<<<<< HEAD
-=======
-
-        LOG_TRACE(
-            log,
-            "Assigning pre-queued file {} to replica {}",
-            file_identifier,
-            number_of_current_replica
-        );
-
-        ProfileEvents::increment(ProfileEvents::ObjectStorageClusterSentToMatchedReplica);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         return next_file;
     }
 
@@ -265,9 +248,6 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getMatchingFileFromIter
             placement_identifier = object_info->getIdentifier(/*include_file_bucket_info=*/ false);
         }
 
-<<<<<<< HEAD
-        size_t file_replica_idx = getReplicaForFile(placement_identifier);
-=======
         if (iceberg_read_optimization_enabled)
         {
             auto file_meta_info = object_info->relative_path_with_metadata.getFileMetaInfo();
@@ -283,10 +263,10 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getMatchingFileFromIter
 
         {
             std::lock_guard lock(mutex);
-            file_replica_idx = getReplicaForFile(file_identifier);
+            file_replica_idx = getReplicaForFile(placement_identifier);
         }
 
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+
         if (file_replica_idx == number_of_current_replica)
         {
             LOG_TRACE(
@@ -308,12 +288,8 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getMatchingFileFromIter
         // Queue file for its assigned replica
         {
             std::lock_guard lock(mutex);
-<<<<<<< HEAD
             if (unprocessed_files.emplace(file_identifier, object_info).second)
                 remaining_bytes[file_replica_idx] += getTaskWeight(object_info);
-=======
-            unprocessed_files.emplace(file_identifier, std::make_pair(object_info, file_replica_idx));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             connection_to_files[file_replica_idx].push_back(object_info);
         }
     }
@@ -323,72 +299,21 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getMatchingFileFromIter
 
 ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getAnyUnprocessedFile(size_t number_of_current_replica, const std::atomic_bool * stop_waiting)
 {
-<<<<<<< HEAD
-    std::unique_lock lock(mutex);
-=======
-    /// Limit time of node activity to keep task in queue
+    /// A replica that did not ask for tasks for `lock_object_storage_task_distribution_ms` may lose its queued files.
     Poco::Timestamp activity_limit;
-    Poco::Timestamp oldest_activity;
     if (lock_object_storage_task_distribution_us > 0)
         activity_limit -= lock_object_storage_task_distribution_us;
 
-    std::lock_guard lock(mutex);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    std::unique_lock lock(mutex);
 
     if (!stealing_allowed_since)
     {
-<<<<<<< HEAD
         /// Saturates instead of overflowing: the deadline is never earlier than requested.
         const auto now = std::chrono::steady_clock::now();
         if (wait_for_owner < std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now))
             stealing_allowed_since = now + wait_for_owner;
         else
             stealing_allowed_since = std::chrono::steady_clock::time_point::max();
-=======
-        auto it = unprocessed_files.begin();
-
-        while (it != unprocessed_files.end())
-        {
-            auto number_of_matched_replica = it->second.second;
-            auto last_activity = last_node_activity.find(number_of_matched_replica);
-            if (lock_object_storage_task_distribution_us <= 0 // file deferring is turned off
-                || it->second.second == number_of_current_replica // file is matching with current replica
-                || last_activity == last_node_activity.end() // msut never be happen, last_activity is filled for each replica on start
-                || activity_limit > last_activity->second) // matched replica did not ask for a new files for a while
-            {
-                auto next_file = it->second.first;
-                unprocessed_files.erase(it);
-
-                auto file_path = getSchedulingIdentifier(next_file, send_over_whole_archive);
-                LOG_TRACE(
-                    log,
-                    "Iterator exhausted. Assigning unprocessed file {} to replica {} from matched replica {}",
-                    file_path,
-                    number_of_current_replica,
-                    number_of_matched_replica
-                );
-
-                ProfileEvents::increment(ProfileEvents::ObjectStorageClusterSentToNonMatchedReplica);
-                return next_file;
-            }
-
-            oldest_activity = std::min(oldest_activity, last_activity->second);
-            ++it;
-        }
-
-        LOG_TRACE(
-            log,
-            "No unprocessed file for replica {}, need to retry after {} us",
-            number_of_current_replica,
-            oldest_activity - activity_limit
-        );
-
-        /// All unprocessed files owned by alive replicas with recenlty activity
-        /// Need to retry after (oldest_activity - activity_limit) microseconds
-        RelativePathWithMetadata::CommandInTaskResponse response;
-        response.setRetryAfterUs(oldest_activity - activity_limit);
-        return std::make_shared<ObjectInfo>(response.toString());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     /// Every file is assigned to a replica by rendezvous hashing, so that the same file is read by the same replica
@@ -426,6 +351,7 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getAnyUnprocessedFile(s
                 getSchedulingIdentifier(next_file, send_over_whole_archive),
                 number_of_current_replica);
 
+            ProfileEvents::increment(ProfileEvents::ObjectStorageClusterSentToMatchedReplica);
             return next_file;
         }
 
@@ -457,7 +383,12 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getAnyUnprocessedFile(s
                 /// More than twice the average of the other replicas. There are at least two replicas here,
                 /// because the current replica doesn't have queued files.
                 UInt128 bytes = remaining_bytes[replica];
-                can_take = bytes * (remaining_bytes.size() - 1) > (total_remaining_bytes - bytes) * 2;
+                const auto last_activity = last_node_activity.find(replica);
+                /// The replica did not ask for new files for a while.
+                const bool inactive = lock_object_storage_task_distribution_us > 0
+                    && last_activity != last_node_activity.end()
+                    && activity_limit > last_activity->second;
+                can_take = inactive || bytes * (remaining_bytes.size() - 1) > (total_remaining_bytes - bytes) * 2;
             }
 
             if (can_take && (!owner || remaining_bytes[replica] > remaining_bytes[*owner]))
@@ -477,6 +408,7 @@ ObjectInfoPtr StorageObjectStorageStableTaskDistributor::getAnyUnprocessedFile(s
                 *owner,
                 number_of_current_replica);
 
+            ProfileEvents::increment(ProfileEvents::ObjectStorageClusterSentToNonMatchedReplica);
             return next_file;
         }
 
@@ -522,11 +454,14 @@ void StorageObjectStorageStableTaskDistributor::rescheduleTasksFromReplica(size_
 
     auto files = std::move(processed_file_list_ptr->second);
     replica_to_files_to_be_processed.erase(number_of_current_replica);
+    /// The lost replica will not ask for tasks again, so its queued files can be taken by the others.
+    replica_finished[number_of_current_replica] = true;
     for (const auto & file : files)
     {
         auto file_identifier = getSchedulingIdentifier(file, send_over_whole_archive);
         auto file_replica_idx = getReplicaForFile(file_identifier);
-        unprocessed_files.emplace(file_identifier, std::make_pair(file, file_replica_idx));
+        if (unprocessed_files.emplace(file_identifier, file).second)
+            remaining_bytes[file_replica_idx] += getTaskWeight(file);
         connection_to_files[file_replica_idx].push_back(file);
     }
 }

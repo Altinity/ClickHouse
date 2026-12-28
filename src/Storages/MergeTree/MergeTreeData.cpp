@@ -77,11 +77,8 @@
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/TemporaryFileOnDisk.h>
 #include <Disks/createVolume.h>
-<<<<<<< HEAD
 #include <Disks/supportWritingWithAppend.h>
-=======
 #include <Formats/FormatFactory.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <IO/Operators.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
@@ -195,13 +192,10 @@
 #include <base/sleep.h>
 #include <Common/Jemalloc.h>
 #include <Common/JemallocMergeTreeArena.h>
-<<<<<<< HEAD
 #include <Common/LocalDate.h>
 #include <Common/LocalDateTime.h>
 #include <Common/MapWithMemoryTracking.h>
-=======
 #include <Common/MemoryTracker.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Common/ProfileEventsScope.h>
 #include <Common/SharedLockGuard.h>
 #include <Common/StackTrace.h>
@@ -291,16 +285,12 @@ namespace ProfileEvents
     extern const Event LoadedDataPartsMicroseconds;
     extern const Event RestorePartsSkippedFiles;
     extern const Event RestorePartsSkippedBytes;
-<<<<<<< HEAD
     extern const Event LoadedStatistics;
-=======
-    extern const Event LoadedStatisticsMicroseconds;
     extern const Event PartsExports;
     extern const Event PartsExportTotalMilliseconds;
     extern const Event PartsExportFailures;
     extern const Event PartsExportDuplicated;
     extern const Event ExportPartsRejectedByMemoryLimit;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace CurrentMetrics
@@ -360,9 +350,6 @@ namespace Setting
     extern const SettingsBool use_partition_pruning;
     extern const SettingsBool optimize_mutations_with_partition_pruning;
     extern const SettingsBool use_constant_folding_in_index_analysis;
-<<<<<<< HEAD
-=======
-    extern const SettingsBool use_skip_indexes;
     extern const SettingsBool allow_experimental_export_merge_tree_part;
     extern const SettingsUInt64 min_bytes_to_use_direct_io;
     extern const SettingsMergeTreePartExportFileAlreadyExistsPolicy export_merge_tree_part_file_already_exists_policy;
@@ -371,7 +358,6 @@ namespace Setting
     extern const SettingsBool export_merge_tree_part_throw_on_pending_mutations;
     extern const SettingsBool export_merge_tree_part_throw_on_pending_patch_parts;
     extern const SettingsBool allow_insert_into_iceberg;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace MergeTreeSetting
@@ -560,18 +546,15 @@ namespace ErrorCodes
     extern const int TOO_LARGE_LIGHTWEIGHT_UPDATES;
     extern const int FAULT_INJECTED;
     extern const int TABLE_IS_PERMANENTLY_READ_ONLY;
-<<<<<<< HEAD
     extern const int TABLE_SIZE_LIMIT_EXCEEDED;
     extern const int ILLEGAL_PROJECTION;
     extern const int CANNOT_WRITE_TO_FILE_DESCRIPTOR;
     extern const int CANNOT_READ_FROM_FILE_DESCRIPTOR;
     extern const int INFINITE_LOOP;
     extern const int CANNOT_UPDATE_COLUMN;
-=======
     extern const int UNKNOWN_TABLE;
     extern const int FILE_ALREADY_EXISTS;
     extern const int PENDING_MUTATIONS_NOT_ALLOWED;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace FailPoints
@@ -8464,7 +8447,6 @@ void MergeTreeData::changeSettings(
     auto runtime_overrides = getRuntimeSettingsOverrides();
     if (new_settings || runtime_overrides)
     {
-<<<<<<< HEAD
         bool has_storage_policy_changed = false;
 
         auto new_changes = new_settings ? new_settings->as<const ASTSetQuery &>().changes : SettingsChanges{};
@@ -8473,9 +8455,6 @@ void MergeTreeData::changeSettings(
         /// They go last, because the definition can repeat a setting and the last value wins.
         if (runtime_overrides)
             new_changes.insert(new_changes.end(), runtime_overrides->begin(), runtime_overrides->end());
-=======
-        auto new_changes = new_settings->as<const ASTSetQuery &>().changes;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         MergeTreeSettings::resolveDiskSetting(new_changes, getContext(), /*is_loading_from_existing_metadata=*/true);
 
         StoragePolicyPtr new_storage_policy = nullptr;
@@ -8517,16 +8496,12 @@ void MergeTreeData::changeSettings(
                         disk->createDirectories(relative_data_path);
                         disk->createDirectories(pathToGenericString(fs::path(relative_data_path) / DETACHED_DIR_NAME));
                     }
-<<<<<<< HEAD
                     /// FIXME: current update in config reload is done asynchronously, so we can't guarantee that it will
                     /// initialize new disks before they are actually used
                     /// so we can't use disks reliably without some kind of authoritative initialization model
                     /// but this issue is relatively rare
 
                     has_storage_policy_changed = true;
-=======
-                    /// FIXME how would that be done while reloading configuration???
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
                 }
             }
         }
@@ -8566,15 +8541,8 @@ void MergeTreeData::changeSettings(
 
         setInMemoryMetadata(new_metadata);
 
-<<<<<<< HEAD
         if (has_storage_policy_changed)
             startBackgroundMovesIfNeeded();
-=======
-        if (has_refresh_statistics_interval_changed)
-        {
-            startStatisticsCache();
-        }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 }
 
@@ -16241,11 +16209,6 @@ bool MergeTreeData::canUsePolymorphicParts() const
 {
     String unused;
     return canUsePolymorphicParts(*getSettings(), unused);
-}
-
-void MergeTreeData::startBackgroundMoves()
-{
-    background_moves_assignee.start();
 }
 
 void MergeTreeData::checkDropOrRenameCommandDoesntAffectInProgressMutations(

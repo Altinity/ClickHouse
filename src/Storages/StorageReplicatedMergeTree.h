@@ -1005,6 +1005,8 @@ private:
 
     MutationsSnapshotPtr getMutationsSnapshot(const IMutationsSnapshot::Params & params) const override;
 
+    void startBackgroundMovesIfNeeded() override;
+
     /// Attaches restored parts to the storage.
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
 

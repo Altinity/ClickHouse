@@ -51,6 +51,11 @@ public:
         bool operator()(const Key & key) const;
     };
 
+    struct IsAccessible
+    {
+        bool operator()(const Key & key, const Key & entry_key) const { return key.user_id == entry_key.user_id; }
+    };
+
     struct WeightFunction
     {
         size_t operator()(const Value & value) const;

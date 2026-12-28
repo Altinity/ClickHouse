@@ -461,15 +461,10 @@ SELECT * FROM icebergS3Cluster('cluster_simple', 'http://test.s3.amazonaws.com/c
             .syntax = "icebergS3Cluster(cluster, url, [, NOSIGN | access_key_id, secret_access_key, [session_token]], format, [,compression])",
             .category = FunctionDocumentation::Category::TableFunction
         },
-<<<<<<< HEAD
         DataLake::withSecretSettings(s3TableFunctionSecretArguments(true)),
         {.allow_readonly = false, .named_collection_argument = 1}
     );
-#endif
-=======
-        {.allow_readonly = false});
 #   endif
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #   if USE_AZURE_BLOB_STORAGE
     factory.registerFunction<TableFunctionIcebergAzureCluster>(
@@ -478,15 +473,10 @@ SELECT * FROM icebergS3Cluster('cluster_simple', 'http://test.s3.amazonaws.com/c
             .syntax = "icebergAzureCluster(cluster, connection_string|storage_account_url, container_name, blobpath, [account_name, account_key, format, compression])",
             .category = FunctionDocumentation::Category::TableFunction
         },
-<<<<<<< HEAD
         DataLake::withSecretSettings(azureTableFunctionSecretArguments(true)),
         {.allow_readonly = false, .named_collection_argument = 1}
     );
-#endif
-=======
-        {.allow_readonly = false});
 #   endif
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #   if USE_HDFS
     factory.registerFunction<TableFunctionIcebergHDFSCluster>(
@@ -495,15 +485,10 @@ SELECT * FROM icebergS3Cluster('cluster_simple', 'http://test.s3.amazonaws.com/c
             .syntax = "icebergHDFSCluster(cluster, uri, [format], [structure], [compression_method])",
             .category = FunctionDocumentation::Category::TableFunction
         },
-<<<<<<< HEAD
         DataLake::withSecretSettings(hdfsSecretArguments()),
         {.allow_readonly = false, .named_collection_argument = 1}
     );
-#endif
-=======
-        {.allow_readonly = false});
 #   endif
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 void registerTableFunctionPaimonCluster(TableFunctionFactory & factory);

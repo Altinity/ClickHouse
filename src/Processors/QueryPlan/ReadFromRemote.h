@@ -54,12 +54,8 @@ public:
     void describeDistributedPipeline(FormatSettings & settings, bool distributed) override;
 
     void enableMemoryBoundMerging();
-<<<<<<< HEAD
     void enforceAggregationInOrder(const SortDescription & sort_description, bool use_explicit_sorting);
-=======
-    void enforceAggregationInOrder(const SortDescription & sort_description);
     void setIsRemoteFunction(bool is_remote_function_ = true) { is_remote_function = is_remote_function_; }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     bool hasSerializedPlan() const;
 
@@ -87,11 +83,8 @@ private:
     const String shard_scope_identity;
     UnavailableShardTrackerPtr unavailable_shard_tracker;
     std::optional<GetPriorityForLoadBalancing> priority_func_factory;
-<<<<<<< HEAD
     bool allow_reading_shard_from_several_replicas = false;
-=======
     bool is_remote_function = false;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// An EXPLAIN runs extra executors of its own, whose skips are not the query's: it passes no tracker.
     Pipes addPipes(

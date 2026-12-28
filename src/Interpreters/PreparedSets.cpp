@@ -408,10 +408,11 @@ std::unique_ptr<QueryPlan> FutureSetFromSubquery::build(
     const SizeLimits & network_transfer_limits, const PreparedSetsCachePtr & prepared_sets_cache, bool recoverable_build)
 {
     std::lock_guard lock(mutex);
-    return build_unsafe(network_transfer_limits, prepared_sets_cache);
+    return build_unsafe(network_transfer_limits, prepared_sets_cache, recoverable_build);
 }
 
-std::unique_ptr<QueryPlan> FutureSetFromSubquery::build_unsafe(const SizeLimits & network_transfer_limits, const PreparedSetsCachePtr & prepared_sets_cache)
+std::unique_ptr<QueryPlan> FutureSetFromSubquery::build_unsafe(
+    const SizeLimits & network_transfer_limits, const PreparedSetsCachePtr & prepared_sets_cache, bool recoverable_build)
 {
     if (set_and_key->set->isCreated())
         return nullptr;
@@ -489,11 +490,7 @@ void FutureSetFromSubquery::buildSetInplace(const ContextPtr & context, const st
         prepared_sets_cache = nullptr;
     }
 
-<<<<<<< HEAD
-    auto plan = build(network_transfer_limits, prepared_sets_cache, /*recoverable_build=*/false);
-=======
-    auto plan = build_unsafe(network_transfer_limits, prepared_sets_cache);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    auto plan = build_unsafe(network_transfer_limits, prepared_sets_cache, /*recoverable_build=*/false);
 
     if (!plan)
         return;
@@ -533,18 +530,12 @@ SetPtr FutureSetFromSubquery::buildOrderedSetInplace(const ContextPtr & context)
     if (!context->getSettingsRef()[Setting::use_index_for_in_with_subqueries])
         return nullptr;
 
-<<<<<<< HEAD
     /// Concurrent index analyses may share this set through cloned filter DAGs, and the build mutates
     /// `set_and_key->set` and `source`. A mutex and not `callOnce` because this build may stop without
     /// creating the set (e.g. a subquery timeout with `overflow_mode = 'break'`) and then be retried.
-    std::lock_guard lock(inplace_build_mutex);
-
-    if (auto set = get())
-=======
     std::lock_guard lock(mutex);
 
     if (auto set = get_unsafe())
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     {
         if (set->hasExplicitSetElements())
             return set;
@@ -699,11 +690,7 @@ SetPtr FutureSetFromSubquery::buildOrderedSetInplace(const ContextPtr & context)
         /// `CreatingSetStep` to the canonical `set_and_key` (as this code always did). On a silent failure
         /// `source` is gone, so the deferred build cannot rebuild — exactly the previous behavior; the set
         /// is never reused with partial rows, because the deferred build throws "Not-ready Set" instead.
-<<<<<<< HEAD
-        plan = build(network_transfer_limits, prepared_sets_cache, /*recoverable_build=*/false);
-=======
-        plan = build_unsafe(network_transfer_limits, prepared_sets_cache);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        plan = build_unsafe(network_transfer_limits, prepared_sets_cache, /*recoverable_build=*/false);
         if (!plan)
             return nullptr;
 

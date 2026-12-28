@@ -22,7 +22,6 @@ struct IcebergDataSnapshot
     std::optional<size_t> total_bytes;
     std::optional<size_t> total_position_delete_rows;
     std::optional<size_t> total_equality_delete_rows;
-<<<<<<< HEAD
     /// Opaque incremental refreshable-MV cursor from the snapshot summary (`clickhouse.refresh-cursor`), as stored.
     std::optional<String> refresh_cursor;
     Poco::JSON::Array::Ptr partition_specs;
@@ -34,10 +33,8 @@ struct IcebergDataSnapshot
     IcebergSchemaProcessor::LegacySchemaScopePtr legacy_schema_scope;
     /// The table property `schema.name-mapping.default` of the same `metadata.json`; null when absent.
     DB::IcebergNameMappingPtr name_mapping;
-=======
     std::optional<String> partition_key;
     std::optional<String> sorting_key;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     [[nodiscard]] std::optional<size_t> getTotalRows() const
     {

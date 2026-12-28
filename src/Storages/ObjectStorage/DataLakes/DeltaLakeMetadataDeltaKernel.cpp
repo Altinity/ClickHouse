@@ -849,7 +849,7 @@ SinkToStoragePtr DeltaLakeMetadataDeltaKernel::write(
     /// ORC and Avro read any mapper as Iceberg metadata, so only Parquet may be handed one.
     const auto & timestamp_ntz_paths = delta_transaction->getTimestampNtzPaths();
     FormatFilterInfoPtr format_filter_info;
-    if (!timestamp_ntz_paths.empty() && boost::iequals(configuration->format, "Parquet"))
+    if (!timestamp_ntz_paths.empty() && boost::iequals(configuration->getFormat(), "Parquet"))
     {
         auto column_mapper = std::make_shared<ColumnMapper>();
         column_mapper->setLocalTimestampPaths(ColumnMapper::Paths(timestamp_ntz_paths.begin(), timestamp_ntz_paths.end()));
@@ -864,14 +864,9 @@ SinkToStoragePtr DeltaLakeMetadataDeltaKernel::write(
             context,
             sample_block,
             format_settings,
-<<<<<<< HEAD
             format_filter_info,
-            configuration->format,
-            configuration->compression_method);
-=======
             configuration->getFormat(),
             configuration->getCompressionMethod());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     return std::make_shared<DeltaLakePartitionedSink>(
@@ -882,14 +877,9 @@ SinkToStoragePtr DeltaLakeMetadataDeltaKernel::write(
         context,
         sample_block,
         format_settings,
-<<<<<<< HEAD
         format_filter_info,
-        configuration->format,
-        configuration->compression_method);
-=======
         configuration->getFormat(),
         configuration->getCompressionMethod());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace

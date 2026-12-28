@@ -47,12 +47,7 @@ public:
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected table function name: {}", table_function->name);
     }
 
-<<<<<<< HEAD
-    [[nodiscard]] bool canBeUsedToCreateTable() const override { return false; }
     [[nodiscard]] bool isClusterFunction() const override { return true; }
-=======
-    bool isClusterFunction() const override { return true; }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     void validateUseToCreateTable() const override
     {

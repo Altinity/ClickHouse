@@ -28,14 +28,9 @@ namespace ErrorCodes
 RemoteQueryExecutorReadContext::RemoteQueryExecutorReadContext(
     RemoteQueryExecutor & executor_,
     bool suspend_when_query_sent_,
-<<<<<<< HEAD
     bool read_packet_type_separately_,
     OpenTelemetry::TracingContextOnThread fragment_trace_context_)
     : AsyncTaskExecutor(std::make_unique<Task>(*this), "RemoteQueryExecutorReadContext", std::move(fragment_trace_context_))
-=======
-    bool read_packet_type_separately_)
-    : AsyncTaskExecutor(std::make_unique<Task>(*this), "RemoteQueryExecutorReadContext")
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     , executor(executor_)
     , suspend_when_query_sent(suspend_when_query_sent_)
     , read_packet_type_separately(read_packet_type_separately_)

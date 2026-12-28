@@ -20,11 +20,8 @@
 #include <optional>
 #include <Databases/DataLake/StorageCredentials.h>
 #include <Storages/MergeTree/BackgroundJobsAssignee.h>
-<<<<<<< HEAD
 #include <Common/SharedMutex.h>
-=======
 #include <Storages/ObjectStorage/ObjectStorageFilePathGenerator.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 namespace DB
 {
@@ -87,20 +84,12 @@ public:
 
         std::string path;
 
-<<<<<<< HEAD
         [[nodiscard]] bool hasPartitionWildcard() const;
         [[nodiscard]] bool hasSchemaHashWildcard() const;
         [[nodiscard]] bool hasGlobsIgnorePlaceholders() const;
+        [[nodiscard]] bool hasExportFilenameWildcard() const;
         [[nodiscard]] bool hasGlobs() const;
         [[nodiscard]] std::string cutGlobs(bool supports_partial_prefix) const;
-=======
-        bool hasPartitionWildcard() const;
-        bool hasSchemaHashWildcard() const;
-        bool hasGlobsIgnorePlaceholders() const;
-        bool hasExportFilenameWildcard() const;
-        bool hasGlobs() const;
-        std::string cutGlobs(bool supports_partial_prefix) const;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     };
 
     using Paths = std::vector<Path>;
@@ -131,18 +120,12 @@ public:
     /// The URI that source grant filters are matched against; empty when only the whole-source grant applies.
     [[nodiscard]] virtual String getRawURI() const = 0;
 
-<<<<<<< HEAD
     /// The function returns the URI of the object at `write_path` in the form the source access check uses, so that a
     /// write to a path computed at write time is checked against the same filtered grants. An empty string means that
     /// only an unfiltered grant allows the write, e.g. when the raw URI does not end with the raw path.
     [[nodiscard]] virtual String getURIForAccessCheck(const String & write_path) const;
 
-    [[nodiscard]] const Path & getPathForRead() const;
-    // Path used for writing, it should not be globbed and might contain a partition key
-    [[nodiscard]] Path getPathForWrite(const std::string & partition_id = "") const;
-=======
-    virtual const Path & getPathForRead() const;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    [[nodiscard]] virtual const Path & getPathForRead() const;
 
     // Path used for writing, it should not be globbed and might contain a partition key
     virtual Path getPathForWrite(const std::string & partition_id = "") const;
@@ -160,11 +143,11 @@ public:
      */
     /// The list is shared by every query on the table, so access goes through these wrappers.
     /// Returned by value: a reference into the list would outlive the lock that protects it.
-    Paths getPaths() const;
-    void setPaths(const Paths & paths);
+    virtual Paths getPaths() const;
+    virtual void setPaths(const Paths & paths);
     /// Appends to the current list, not to a copy taken earlier, so a concurrent append is not lost.
     /// A path that is already listed is not added again.
-    void addPath(const Path & path);
+    virtual void addPath(const Path & path);
 
     [[nodiscard]] virtual String getDataSourceDescription() const = 0;
     [[nodiscard]] virtual String getNamespace() const = 0;
@@ -177,19 +160,11 @@ public:
     virtual void addStructureAndFormatToArgsIfNeeded(
         ASTs & args, const String & structure_, const String & format_, ContextPtr context, bool with_structure) = 0;
 
-<<<<<<< HEAD
-    [[nodiscard]] bool isNamespaceWithGlobs() const;
+    [[nodiscard]] virtual bool isNamespaceWithGlobs() const;
 
     [[nodiscard]] virtual bool isArchive() const { return false; }
-    [[nodiscard]] bool isPathInArchiveWithGlobs() const;
+    [[nodiscard]] virtual bool isPathInArchiveWithGlobs() const;
     [[nodiscard]] virtual std::string getPathInArchive() const;
-=======
-    virtual bool isNamespaceWithGlobs() const;
-
-    virtual bool isArchive() const { return false; }
-    virtual bool isPathInArchiveWithGlobs() const;
-    virtual std::string getPathInArchive() const;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     virtual void check(ContextPtr context);
     virtual void validateNamespace(const String & /* name */) const {}
@@ -206,9 +181,9 @@ public:
     /// Set by an Iceberg or Delta Lake table function that only a filtered source grant allows, before the metadata is built.
     /// It checks the grant for a path in the storage, or for a URI in another bucket.
     using SourceAccessCheck = std::function<void(const String & path, bool is_uri)>;
-    void setSourceAccessCheck(SourceAccessCheck check) { source_access_check = std::move(check); }
-    [[nodiscard]] const SourceAccessCheck & getSourceAccessCheck() const { return source_access_check; }
-    [[nodiscard]] bool isSourceAccessFiltered() const { return static_cast<bool>(source_access_check); }
+    virtual void setSourceAccessCheck(SourceAccessCheck check) { source_access_check = std::move(check); }
+    [[nodiscard]] virtual const SourceAccessCheck & getSourceAccessCheck() const { return source_access_check; }
+    [[nodiscard]] virtual bool isSourceAccessFiltered() const { return static_cast<bool>(source_access_check); }
 
     [[nodiscard]] virtual bool supportsTotalRows(ContextPtr, ObjectStorageType) const { return false; }
     virtual std::optional<size_t> totalRows(ContextPtr, const std::optional<DataLakeTableStateSnapshot> &) { return {}; }
@@ -377,12 +352,11 @@ public:
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method getDataLakeSettings() is not implemented for configuration type {}", getTypeName());
     }
 
-<<<<<<< HEAD
     virtual void setDataLakeSettings(ContextPtr /*context*/, DataLakeStorageSettingsPtr /*new_settings*/)
     {
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method setDataLakeSettings() is not implemented for configuration type {}", getTypeName());
     }
-=======
+
     /// Create arguments for table function with path and access parameters
     virtual ASTPtr createArgsWithAccessData() const
     {
@@ -425,9 +399,6 @@ public:
     }
 
     virtual void assertInitialized() const;
-
-    virtual ColumnMapperPtr getColumnMapperForObject(ObjectInfoPtr /**/) const { return nullptr; }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     [[nodiscard]] virtual ColumnMapperPtr getColumnMapperForObject(ObjectInfoPtr /**/) const { return nullptr; }
 
@@ -589,11 +560,9 @@ private:
     // When using `partition_strategy=hive`, a recursive reading pattern will be appended `'table_root/**.parquet'
     Path read_path;
 
-<<<<<<< HEAD
     SourceAccessCheck source_access_check;
-=======
+
     std::shared_ptr<ObjectStorageFilePathGenerator> file_path_generator;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 using StorageObjectStorageConfigurationPtr = std::shared_ptr<StorageObjectStorageConfiguration>;

@@ -2,6 +2,7 @@
 #include <Core/Range.h>
 #include <DataTypes/IDataType.h>
 #include <IO/Operators.h>
+#include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/ReadBufferFromString.h>
 #include <Common/FieldVisitorToString.h>

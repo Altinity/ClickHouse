@@ -51,11 +51,8 @@ namespace ErrorCodes
 {
     extern const int ACCESS_DENIED;
     extern const int NOT_IMPLEMENTED;
-<<<<<<< HEAD
     extern const int NOTHING_TO_KILL;
-=======
     extern const int SUPPORT_IS_DISABLED;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 
@@ -427,7 +424,7 @@ BlockIO InterpreterKillQueryQuery::execute()
         const ColumnString & tx_col = typeid_cast<const ColumnString &>(*exports_block.getByName("transaction_id").column);
 
         auto header = exports_block.cloneEmpty();
-        header.insert(0, {ColumnString::create(), std::make_shared<DataTypeString>(), "kill_status"});
+        header.insert(0, {ColumnString::create(), make_intrusive<DataTypeString>(), "kill_status"});
 
         MutableColumns res_columns = header.cloneEmptyColumns();
         AccessRightsElements required_access_rights;
@@ -462,7 +459,7 @@ BlockIO InterpreterKillQueryQuery::execute()
 
                     required_access_rights = InterpreterAlterQuery::getRequiredAccessForCommand(
                         alter_command, table_id.database_name, table_id.table_name,
-                        InterpreterAlterQuery::isRowExistsLightweightDeleteMarker(storage, getContext()));
+                        InterpreterAlterQuery::getRowExistsColumnKind(storage, getContext()), getContext());
                     if (!access->isGranted(required_access_rights))
                     {
                         access_denied = true;
@@ -719,7 +716,6 @@ AccessRightsElements InterpreterKillQueryQuery::getRequiredAccessForDDLOnCluster
 {
     const auto & query = query_ptr->as<ASTKillQueryQuery &>();
     AccessRightsElements required_access;
-<<<<<<< HEAD
     /// This switch has no `default:`, so a new Type has to be mapped here to compile.
     switch (query.type)
     {
@@ -744,23 +740,11 @@ AccessRightsElements InterpreterKillQueryQuery::getRequiredAccessForDDLOnCluster
             required_access.emplace_back(AccessType::KILL_TRANSACTION);
             required_access.emplace_back(AccessType::SELECT, DatabaseCatalog::SYSTEM_DATABASE, "transactions");
             break;
+        /// todo arthur think about this
+        case ASTKillQueryQuery::Type::ExportPartition:
+            required_access.emplace_back(AccessType::ALTER_EXPORT_PARTITION);
+            break;
     }
-=======
-    if (query.type == ASTKillQueryQuery::Type::Query)
-        required_access.emplace_back(AccessType::KILL_QUERY);
-    else if (query.type == ASTKillQueryQuery::Type::Mutation)
-        required_access.emplace_back(
-                AccessType::ALTER_UPDATE
-                | AccessType::ALTER_DELETE
-                | AccessType::ALTER_MATERIALIZE_INDEX
-                | AccessType::ALTER_MATERIALIZE_COLUMN
-                | AccessType::ALTER_MATERIALIZE_TTL
-                | AccessType::ALTER_REWRITE_PARTS
-            );
-    /// todo arthur think about this
-    else if (query.type == ASTKillQueryQuery::Type::ExportPartition)
-        required_access.emplace_back(AccessType::ALTER_EXPORT_PARTITION);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     return required_access;
 }
 

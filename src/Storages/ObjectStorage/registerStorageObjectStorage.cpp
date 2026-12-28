@@ -61,37 +61,6 @@ namespace
 // LocalObjectStorage is only supported for Iceberg Datalake operations where Avro format is required. For regular file access, use FileStorage instead.
 #if USE_AWS_S3 || USE_AZURE_BLOB_STORAGE || USE_HDFS || USE_AVRO
 
-<<<<<<< HEAD
-bool hasClusterVariant(std::string_view engine_name)
-{
-    static constexpr std::string_view engines[] = {
-        AzureClusterDefinition::non_clustered_storage_engine_name,
-        S3ClusterDefinition::non_clustered_storage_engine_name,
-        HDFSClusterDefinition::non_clustered_storage_engine_name,
-        IcebergClusterDefinition::non_clustered_storage_engine_name,
-        IcebergS3ClusterDefinition::non_clustered_storage_engine_name,
-        IcebergAzureClusterDefinition::non_clustered_storage_engine_name,
-        IcebergHDFSClusterDefinition::non_clustered_storage_engine_name,
-        IcebergLocalClusterDefinition::non_clustered_storage_engine_name,
-        DeltaLakeClusterDefinition::non_clustered_storage_engine_name,
-        DeltaLakeS3ClusterDefinition::non_clustered_storage_engine_name,
-        DeltaLakeAzureClusterDefinition::non_clustered_storage_engine_name,
-        HudiClusterDefinition::non_clustered_storage_engine_name,
-        PaimonClusterDefinition::non_clustered_storage_engine_name,
-        PaimonS3ClusterDefinition::non_clustered_storage_engine_name,
-        PaimonAzureClusterDefinition::non_clustered_storage_engine_name,
-        PaimonHDFSClusterDefinition::non_clustered_storage_engine_name,
-    };
-    return std::ranges::find(engines, engine_name) != std::end(engines);
-}
-
-std::shared_ptr<StorageObjectStorage>
-createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObjectStorageConfigurationPtr configuration)
-{
-    const auto context = args.getLocalContext();
-    configuration->is_replayed_definition = isReplayedTableDefinition(args.mode, args.query, context);
-    StorageObjectStorageConfiguration::initialize(*configuration, args.engine_args, context, false, &args.table_id);
-=======
 StoragePtr
 createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObjectStorageConfigurationPtr configuration)
 {
@@ -105,8 +74,30 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
             cluster_name = value->safeGet<std::string>();
     }
 
+    configuration->is_replayed_definition = isReplayedTableDefinition(args.mode, args.query, context);
+
+    /// The user-query credential restriction is NOT relaxed when loading from existing metadata: a table whose
+    /// definition resolves to server-managed credentials (e.g. a named collection later re-bound to
+    /// `use_environment_credentials = 1`, or a server `<s3>` `role_arn` added afterwards) must not silently
+    /// regain the server identity on restart, since a user `CREATE`/`ATTACH` of the same definition would be
+    /// refused. Flagging the load lets `getClient` downgrade such a table to an anonymous client (so the server
+    /// still starts and the table is merely inaccessible) instead of escalating, controlled by the server
+    /// setting `s3_load_table_anonymously_if_credentials_restricted`.
+    configuration->is_loading_from_existing_metadata = isLoadingFromExistingMetadata(args.mode);
+
+    /// Only a user-issued `CREATE` may apply the `file_like_engine_default_partition_strategy`
+    /// default; ATTACH / startup / RESTORE / replicated-DDL replay must load pre-existing
+    /// `{_partition_id}` tables as wildcard (see `initPartitionStrategy`).
+    configuration->is_create_query = args.mode == LoadingStrictnessLevel::CREATE;
+
+#if CLICKHOUSE_CLOUD
+    /// The tables of the system log pipeline must never abort the startup when server-managed credentials are
+    /// restricted. The catalog builds the current ones with the server credentials.
+    if (SharedSystemDatabase::isPipelineTable(args.table_id))
+        configuration->force_anonymous_load_fallback = true;
+#endif
+
     configuration->initialize(args.engine_args, context, false, &args.table_id);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     // Format settings come from the server's settings, as for `File` and `URL`, plus the SETTINGS clause. Not from the
     // session: the definition does not keep them, so the table would read differently once it is attached again, e.g.
@@ -139,33 +130,8 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
     Settings settings_copy = args.getLocalContext()->getSettingsCopy();
     context_copy->setSettings(settings_copy);
 
-    /// The user-query credential restriction is NOT relaxed when loading from existing metadata: a table whose
-    /// definition resolves to server-managed credentials (e.g. a named collection later re-bound to
-    /// `use_environment_credentials = 1`, or a server `<s3>` `role_arn` added afterwards) must not silently
-    /// regain the server identity on restart, since a user `CREATE`/`ATTACH` of the same definition would be
-    /// refused. Flagging the load lets `getClient` downgrade such a table to an anonymous client (so the server
-    /// still starts and the table is merely inaccessible) instead of escalating, controlled by the server
-    /// setting `s3_load_table_anonymously_if_credentials_restricted`.
-    configuration->is_loading_from_existing_metadata = isLoadingFromExistingMetadata(args.mode);
-
-    /// Only a user-issued `CREATE` may apply the `file_like_engine_default_partition_strategy`
-    /// default; ATTACH / startup / RESTORE / replicated-DDL replay must load pre-existing
-    /// `{_partition_id}` tables as wildcard (see `initPartitionStrategy`).
-    configuration->is_create_query = args.mode == LoadingStrictnessLevel::CREATE;
-
-#if CLICKHOUSE_CLOUD
-    /// The tables of the system log pipeline must never abort the startup when server-managed credentials are
-    /// restricted. The catalog builds the current ones with the server credentials.
-    if (SharedSystemDatabase::isPipelineTable(args.table_id))
-        configuration->force_anonymous_load_fallback = true;
-#endif
-
-<<<<<<< HEAD
-    auto storage = std::make_shared<StorageObjectStorage>(
-=======
-    return std::make_shared<StorageObjectStorageCluster>(
+    auto storage = std::make_shared<StorageObjectStorageCluster>(
         cluster_name,
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         configuration,
         // We only want to perform write actions (e.g. create a container in Azure) when the table is being created,
         // and we want to avoid it when we load the table after a server restart.
@@ -181,11 +147,9 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
         args.mode,
         configuration->getCatalog(context, args.table_id),
         args.query.if_not_exists,
-<<<<<<< HEAD
-        /* is_datalake_query*/ false,
-        /* distributed_processing */ false,
-        partition_by,
-        order_by);
+        /* is_datalake_query */ false,
+        /* is_table_function */ false,
+        /* lazy_init */ false);
 
     if (configuration->isDataLakeConfiguration() && args.storage_def->settings)
     {
@@ -195,15 +159,7 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
         storage->setInMemoryMetadata(metadata);
     }
 
-    if (hasClusterVariant(args.engine_name))
-        storage->setHasClusterVariant();
-
     return storage;
-=======
-        /* is_datalake_query */ false,
-        /* is_table_function */ false,
-        /* lazy_init */ false);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 #endif

@@ -472,20 +472,7 @@ static MatchedTrees::Matches matchTreesImpl(
 }
 
 
-<<<<<<< HEAD
-struct PossiblyMonotonicChain
-{
-    const ActionsDAG::Node * input_node = nullptr;
-    VectorWithMemoryTracking<size_t> non_const_arg_pos;
-    bool changes_order = false;
-    bool is_strict = true;
-};
-
-/// Build a chain of functions which may be monotonic.
-static PossiblyMonotonicChain buildPossiblyMonitinicChain(const ActionsDAG::Node * node)
-=======
 PossiblyMonotonicChain buildPossiblyMonotonicChain(const ActionsDAG::Node * node)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     VectorWithMemoryTracking<size_t> chain;
 
@@ -538,7 +525,6 @@ PossiblyMonotonicChain buildPossiblyMonotonicChain(const ActionsDAG::Node * node
     return {node, std::move(chain)};
 }
 
-<<<<<<< HEAD
 /// NULL and NaN are sorted at one end of the stream (see `nulls_direction`), and they stay there only if
 /// the function keeps them NULL and NaN. A function whose result cannot be NULL or NaN while its argument
 /// can (for example `sign`, which returns 1 for NaN, or `toInt64`) turns them into ordinary values at that
@@ -575,11 +561,7 @@ static bool canOverflowAtMinimum(const DataTypePtr & argument_type, const DataTy
         && result->getSizeOfValueInMemory() <= argument->getSizeOfValueInMemory();
 }
 
-/// Check whether all the function in chain are monotonic
-static bool isMonotonicChain(const ActionsDAG::Node * node, PossiblyMonotonicChain & chain)
-=======
 bool isMonotonicChain(const ActionsDAG::Node * node, PossiblyMonotonicChain & chain)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     auto it = chain.non_const_arg_pos.begin();
     while (node != chain.input_node)
@@ -663,14 +645,10 @@ void applyActionsToSortDescription(
         if (output == output_to_skip)
             continue;
 
-<<<<<<< HEAD
         /// An output that is not computed from a sort column (a constant, a function of several columns or of
         /// a column the input is not sorted by) says nothing about the sort columns, so it is skipped. Stopping
         /// here instead would keep the order only when the sort columns happen to lead the list of outputs.
-        auto chain = buildPossiblyMonitinicChain(output);
-=======
         auto chain = buildPossiblyMonotonicChain(output);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         if (!chain.input_node)
             continue;
 

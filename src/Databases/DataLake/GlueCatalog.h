@@ -132,14 +132,10 @@ private:
     std::shared_ptr<Aws::Auth::AWSCredentialsProvider> credentials_provider;
     std::string region;
     CatalogSettings settings;
-<<<<<<< HEAD
     DB::SecretString table_engine_definition;
-=======
-    DB::ASTPtr table_engine_definition;
     std::unordered_set<std::string> allowed_namespaces;
 
     bool isNamespaceAllowed(const std::string & namespace_) const;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     [[nodiscard]] DataLake::ICatalog::Namespaces getDatabases(const std::string & prefix, size_t limit = 0) const;
     [[nodiscard]] CatalogTables getTablesForDatabase(const std::string & db_name, size_t limit = 0) const;

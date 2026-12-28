@@ -63,31 +63,7 @@ String DataSourceDescription::name() const
         case DataSourceType::RAM:
             return "memory";
         case DataSourceType::ObjectStorage:
-<<<<<<< HEAD
-        {
-            switch (object_storage_type)
-            {
-                case ObjectStorageType::S3:
-                    return "s3";
-                case ObjectStorageType::GCS:
-                    return "gcs";
-                case ObjectStorageType::HDFS:
-                    return "hdfs";
-                case ObjectStorageType::Azure:
-                    return "azure_blob_storage";
-                case ObjectStorageType::Local:
-                    return "local_blob_storage";
-                case ObjectStorageType::Web:
-                    return "web";
-                case ObjectStorageType::None:
-                    return "none";
-                case ObjectStorageType::Max:
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected object storage type: Max");
-            }
-        }
-=======
             return DB::toString(object_storage_type);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 }
 
@@ -97,20 +73,21 @@ String DataSourceDescription::toString() const
                        name(), description, is_encrypted, is_cached, zookeeper_name);
 }
 
-<<<<<<< HEAD
 bool isDiskObjectStorage(std::shared_ptr<const IDisk> disk)
 {
     while (auto delegate_disk = disk->getDelegateDiskIfExists())
         disk = delegate_disk;
 
     return std::dynamic_pointer_cast<const DiskObjectStorage>(disk) != nullptr;
+}
 
-=======
 ObjectStorageType objectStorageTypeFromString(const std::string & type)
 {
     auto check_type = Poco::toLower(type);
     if (check_type == "s3")
         return ObjectStorageType::S3;
+    if (check_type == "gcs")
+        return ObjectStorageType::GCS;
     if (check_type == "hdfs")
         return ObjectStorageType::HDFS;
     if (check_type == "azure_blob_storage" || check_type == "azure")
@@ -132,6 +109,8 @@ std::string toString(ObjectStorageType type)
     {
         case ObjectStorageType::S3:
             return "s3";
+        case ObjectStorageType::GCS:
+            return "gcs";
         case ObjectStorageType::HDFS:
             return "hdfs";
         case ObjectStorageType::Azure:
@@ -145,7 +124,6 @@ std::string toString(ObjectStorageType type)
         case ObjectStorageType::Max:
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected object storage type: Max");
     }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 }

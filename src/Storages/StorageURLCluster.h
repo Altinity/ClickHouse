@@ -37,12 +37,9 @@ private:
         ASTPtr & query,
         const StorageSnapshotPtr & storage_snapshot,
         const ContextPtr & context,
-<<<<<<< HEAD
         const String & target_cluster_name,
-        bool add_structure_and_format) override;
-=======
+        bool add_structure_and_format,
         bool /*make_cluster_function*/) override;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     String uri;
     String format_name;

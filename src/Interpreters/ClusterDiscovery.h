@@ -143,6 +143,7 @@ private:
         String username;
         String password;
         String cluster_secret;
+        UInt16 port = 0;
         bool secure = false;
         size_t shard_id = 0;
         bool observer = false;

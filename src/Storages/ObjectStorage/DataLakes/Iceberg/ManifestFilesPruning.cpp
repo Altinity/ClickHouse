@@ -9,6 +9,8 @@
 #include <Common/DateLUTImpl.h>
 #include <Common/DateLUT.h>
 #include <Core/DecimalFunctions.h>
+#include <Core/Settings.h>
+#include <Interpreters/Context.h>
 #include <base/arithmeticOverflow.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesDecimal.h>
@@ -30,6 +32,11 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 
 using namespace DB;
+
+namespace DB::Setting
+{
+    extern const SettingsTimezone iceberg_partition_timezone;
+}
 
 namespace DB::Iceberg
 {
@@ -264,7 +271,7 @@ PartitionKeyFromSpec buildPartitionKeyFromSpec(
         auto transform_name = partition_specification_field->getValue<String>(f_partition_transform);
         auto partition_name = partition_specification_field->getValue<String>(f_partition_name);
         result.partition_specification.emplace_back(source_id, transform_name, partition_name, static_cast<Int32>(i));
-        auto partition_ast = getASTFromTransform(transform_name, numeric_column_name);
+        auto partition_ast = getASTFromTransform(transform_name, numeric_column_name, context->getSettingsRef()[Setting::iceberg_partition_timezone]);
         /// Unsupported partition key expression
         if (partition_ast == nullptr)
             continue;
@@ -291,7 +298,7 @@ std::vector<Int32TruncateWraparound> getInt32TruncateWraparounds(
     std::vector<Int32TruncateWraparound> result;
     for (const auto & field : partition_specification)
     {
-        const auto transform = parseTransformAndArgument(field.transform_name);
+        const auto transform = parseTransformAndArgument(field.transform_name, /* time_zone */ "");
         if (!transform || transform->transform_name != "icebergTruncate" || !transform->argument || field.tuple_index < 0)
             continue;
         const size_t width = *transform->argument;

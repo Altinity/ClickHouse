@@ -1036,55 +1036,6 @@ std::optional<QueryProcessingStage::Enum> StorageDistributed::getOptimizedQueryP
 namespace
 {
 
-<<<<<<< HEAD
-class RewriteInToGlobalInVisitor : public InDepthQueryTreeVisitorWithContext<RewriteInToGlobalInVisitor>
-{
-public:
-    using Base = InDepthQueryTreeVisitorWithContext<RewriteInToGlobalInVisitor>;
-    using Base::Base;
-
-    void enterImpl(QueryTreeNodePtr & node)
-    {
-        if (auto * function_node = node->as<FunctionNode>(); function_node && isNameOfLocalInFunction(function_node->getFunctionName()))
-        {
-            auto * query = function_node->getArguments().getNodes()[1]->as<QueryNode>();
-            if (!query)
-                return;
-            bool no_replace = true;
-            for (const auto & table_node : extractTableExpressions(query->getJoinTreeNodeTyped(), false, true))
-            {
-                const StorageDistributed * storage_distributed = nullptr;
-                if (const TableNode * table_node_typed = table_node->as<TableNode>())
-                    storage_distributed = typeid_cast<const StorageDistributed *>(table_node_typed->getStorage().get());
-                else if (const TableFunctionNode * table_function_node_typed = table_node->as<TableFunctionNode>())
-                    storage_distributed = typeid_cast<const StorageDistributed *>(table_function_node_typed->getStorage().get());
-
-                if (!storage_distributed)
-                {
-                    no_replace = false;
-                    break;
-                }
-            }
-            if (no_replace)
-                return;
-
-            /// A single `IN` node is reached once per referencing parent, so the rewrite must be in place.
-            resolveOrdinaryFunctionNodeByName(
-                *function_node, getGlobalInFunctionNameForLocalInFunctionName(function_node->getFunctionName()), getContext());
-        }
-    }
-
-    static bool needChildVisit(QueryTreeNodePtr & parent, QueryTreeNodePtr &)
-    {
-        if (auto * function_node = parent->as<FunctionNode>(); function_node && function_node->getFunctionName().starts_with("global"))
-            return false;
-
-        return true;
-    }
-};
-
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 bool rewriteJoinToGlobalJoinIfNeeded(QueryTreeNodePtr join_tree)
 {
     bool rewrite = false;

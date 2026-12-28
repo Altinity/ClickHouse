@@ -21,13 +21,9 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/PositionDeleteTransform.h>
 #include <base/find_symbols.h>
 #include <Common/assert_cast.h>
-<<<<<<< HEAD
+#include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/logger_useful.h>
 #include <Common/typeid_cast.h>
-=======
-#include <Common/ElapsedTimeProfileEventIncrement.h>
-#include <Poco/String.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 namespace DB::ErrorCodes
 {

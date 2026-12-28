@@ -69,7 +69,7 @@ std::optional<ColumnsDescription> ReadBufferIterator::tryGetColumnsFromCache(
     /// The cache key does not include the compression method, and a cache hit never opens the object.
     /// Under an explicit `compression_method` the same object can decode differently (or fail), so schemas
     /// are only cached and reused when the codec follows from the path, same as row counts.
-    if (!query_settings.schema_inference_use_cache || !isCompressionMethodHintAuto(configuration->compression_method))
+    if (!query_settings.schema_inference_use_cache || !isCompressionMethodHintAuto(configuration->getCompressionMethod()))
         return std::nullopt;
 
     for (auto it = begin; it < end; ++it)
@@ -142,14 +142,14 @@ std::optional<ColumnsDescription> ReadBufferIterator::tryGetColumnsFromCache(
 void ReadBufferIterator::setNumRowsToLastFile(size_t num_rows)
 {
     /// Same as `StorageObjectStorageSource::addNumRowsToCache`: the key does not include the compression method.
-    if (query_settings.schema_inference_use_cache && isCompressionMethodHintAuto(configuration->compression_method))
+    if (query_settings.schema_inference_use_cache && isCompressionMethodHintAuto(configuration->getCompressionMethod()))
         schema_cache.addNumRows(getKeyForSchemaCache(*current_object_info, *format), num_rows);
 }
 
 void ReadBufferIterator::setSchemaToLastFile(const ColumnsDescription & columns)
 {
     /// See `tryGetColumnsFromCache`.
-    if (query_settings.schema_inference_use_cache && isCompressionMethodHintAuto(configuration->compression_method))
+    if (query_settings.schema_inference_use_cache && isCompressionMethodHintAuto(configuration->getCompressionMethod()))
         schema_cache.addColumns(getKeyForSchemaCache(*current_object_info, *format), columns);
 }
 
@@ -177,7 +177,7 @@ std::unique_ptr<ReadBuffer> ReadBufferIterator::recreateLastReadBuffer()
     else
         impl = createReadBuffer(current_object_info->relative_path_with_metadata, object_storage, context, getLogger("ReadBufferIterator"));
 
-    const auto compression_method = chooseCompressionMethod(current_object_info->getFileName(), configuration->compression_method);
+    const auto compression_method = chooseCompressionMethod(current_object_info->getFileName(), configuration->getCompressionMethod());
     const auto & settings_ref = context->getSettingsRef();
     const auto zstd_window = static_cast<int>(settings_ref[Setting::zstd_window_log_max]);
 
@@ -295,14 +295,8 @@ ReadBufferIterator::Data ReadBufferIterator::next()
         using ObjectInfoInArchive = StorageObjectStorageSource::ArchiveIterator::ObjectInfoInArchive;
         if (const auto * object_info_in_archive = dynamic_cast<const ObjectInfoInArchive *>(current_object_info.get()))
         {
-<<<<<<< HEAD
-            compression_method = chooseCompressionMethod(filename, configuration->compression_method);
-            read_buf = object_info_in_archive->readFile();
-=======
             compression_method = chooseCompressionMethod(filename, configuration->getCompressionMethod());
-            const auto & archive_reader = object_info_in_archive->archive_reader;
-            read_buf = archive_reader->readFile(object_info_in_archive->path_in_archive, /*throw_on_not_found=*/true);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+            read_buf = object_info_in_archive->readFile();
         }
         else
         {

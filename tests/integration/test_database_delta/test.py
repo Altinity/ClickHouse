@@ -1096,7 +1096,6 @@ SETTINGS warehouse = 'unity', catalog_type = 'unity', vended_credentials = false
     assert row == "1\thello varchar\thello char"
 
 
-<<<<<<< HEAD
 def test_create_delta_table_writes_initial_log(started_cluster):
     """
     Issue #103155, point 3 (kernel create-table FFI): CREATE TABLE against a
@@ -1767,7 +1766,8 @@ def test_register_existing_delta_table_rejects_char_varchar(started_cluster, use
             f"DROP DATABASE IF EXISTS {db_name}",
             settings={"allow_database_unity_catalog": 1},
         )
-=======
+
+
 def test_namespace_filter(started_cluster):
     node = started_cluster.instances["node1"]
 
@@ -1805,4 +1805,3 @@ def test_namespace_filter(started_cluster):
 
     assert node.query(f"SELECT count() FROM {CATALOG_NAME}.`{namespace_prefix}alpha.{table_name}`") == "0\n"
     assert "is filtered by `namespaces` database parameter." in node.query_and_get_error(f"SELECT count() FROM {CATALOG_NAME}.`{namespace_prefix}bravo.{table_name}`")
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)

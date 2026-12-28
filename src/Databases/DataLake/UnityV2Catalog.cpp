@@ -584,15 +584,17 @@ Poco::JSON::Object::Ptr UnityV2Catalog::removeSnapshots(
 void UnityV2Catalog::getTableMetadata(
     const std::string & namespace_name,
     const std::string & table_name,
+    DB::ContextPtr context_,
     TableMetadata & result) const
 {
-    if (!tryGetTableMetadata(namespace_name, table_name, result))
+    if (!tryGetTableMetadata(namespace_name, table_name, context_, result))
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "No response from Unity catalog");
 }
 
 bool UnityV2Catalog::tryGetTableMetadata(
     const std::string & schema_name,
     const std::string & table_name,
+    DB::ContextPtr context_,
     TableMetadata & result) const
 {
     auto full_table_name = fmt::format("{}.{}.{}", warehouse, schema_name, table_name);
@@ -638,7 +640,7 @@ bool UnityV2Catalog::tryGetTableMetadata(
             /// Covers `getIcebergRestCatalog`: the `RestCatalog` constructor fetches `/v1/config`.
             return requestWithRetry([&](bool force_refresh)
             {
-                return getIcebergRestCatalog(force_refresh)->tryGetTableMetadata(schema_name, table_name, result);
+                return getIcebergRestCatalog(force_refresh)->tryGetTableMetadata(schema_name, table_name, context_, result);
             });
         }
         catch (...)
@@ -925,6 +927,7 @@ std::shared_ptr<RestCatalog> UnityV2Catalog::getIcebergRestCatalog(bool force_re
         /* oauth_server_use_request_body= */ false,
         /// Unity namespaces are single-level schemas. Only matters for namespace listing, which this catalog never does.
         /* flat_namespaces= */ true,
+        /* namespaces= */ "*",
         getContext(),
         snapshot_loading_mode);
 

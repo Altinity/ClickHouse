@@ -73,15 +73,12 @@
 #include <Storages/ObjectStorage/StorageObjectStorageSource.h>
 #include <Storages/ObjectStorage/Utils.h>
 
-<<<<<<< HEAD
 #if USE_AWS_S3
 #include <IO/S3Common.h>
 #include <IO/S3/getObjectInfo.h>
 #endif
 
-=======
 #include <Common/ElapsedTimeProfileEventIncrement.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 using namespace DB;
 
@@ -121,7 +118,6 @@ extern const SettingsString iceberg_metadata_compression_method;
 namespace ProfileEvents
 {
     extern const Event IcebergVersionHintUsed;
-<<<<<<< HEAD
     extern const Event IcebergVersionHintReadMicroseconds;
     extern const Event IcebergMetadataJSONReads;
     extern const Event IcebergMetadataJSONReadMicroseconds;
@@ -129,10 +125,8 @@ namespace ProfileEvents
     extern const Event IcebergMetadataJSONParsedBytes;
     extern const Event IcebergMetadataJSONParseMicroseconds;
     extern const Event IcebergMetadataJSONValidations;
-=======
     extern const Event IcebergJsonFileParsing;
     extern const Event IcebergJsonFileParsingMicroseconds;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace DB::Setting
@@ -275,11 +269,7 @@ std::optional<Int32> tryGetMetadataFileVersion(const String & file_name)
     return version;
 }
 
-<<<<<<< HEAD
 MetadataFileWithInfo getMetadataFileAndVersion(const std::string & path)
-=======
-Iceberg::MetadataFileWithInfo getMetadataFileAndVersion(const std::string & path)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     String file_name = std::filesystem::path(path).filename();
     if (isTemporaryMetadataFile(file_name))
@@ -823,29 +813,16 @@ std::optional<TransformAndArgument> parseTransformAndArgument(const String & tra
         time_zone_opt = time_zone;
 
     if (transform_name == "year" || transform_name == "years")
-<<<<<<< HEAD
-        return TransformAndArgument{"icebergYear", std::nullopt};
+        return TransformAndArgument{"icebergYear", std::nullopt, time_zone_opt};
 
     if (transform_name == "month" || transform_name == "months")
-        return TransformAndArgument{"icebergMonth", std::nullopt};
+        return TransformAndArgument{"icebergMonth", std::nullopt, time_zone_opt};
 
     if (transform_name == "day" || transform_name == "date" || transform_name == "days" || transform_name == "dates")
-        return TransformAndArgument{"icebergDay", std::nullopt};
+        return TransformAndArgument{"icebergDay", std::nullopt, time_zone_opt};
 
     if (transform_name == "hour" || transform_name == "hours")
-        return TransformAndArgument{"icebergHour", std::nullopt};
-=======
-        return TransformAndArgument{"toYearNumSinceEpoch", std::nullopt, time_zone_opt};
-
-    if (transform_name == "month" || transform_name == "months")
-        return TransformAndArgument{"toMonthNumSinceEpoch", std::nullopt, time_zone_opt};
-
-    if (transform_name == "day" || transform_name == "date" || transform_name == "days" || transform_name == "dates")
-        return TransformAndArgument{"toRelativeDayNum", std::nullopt, time_zone_opt};
-
-    if (transform_name == "hour" || transform_name == "hours")
-        return TransformAndArgument{"toRelativeHourNum", std::nullopt, time_zone_opt};
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        return TransformAndArgument{"icebergHour", std::nullopt, time_zone_opt};
 
     if (transform_name == "identity")
         return TransformAndArgument{"identity", std::nullopt, std::nullopt};
@@ -1309,49 +1286,11 @@ Poco::JSON::Object::Ptr getMetadataJSONObject(
     CompressionMethod compression_method,
     const std::optional<String> & table_uuid)
 {
-<<<<<<< HEAD
-    return getMetadataJSONObjectImpl(
-        metadata_file_path, object_storage, metadata_cache, local_context, log, compression_method, table_uuid, /* validate = */ true);
-=======
-    auto create_fn = [&]()
-    {
-        ObjectInfo object_info(metadata_file_path);
-
-        auto read_settings = local_context->getReadSettings();
-        /// Do not utilize filesystem cache if more precise cache enabled
-        if (metadata_cache)
-            read_settings.enable_filesystem_cache = false;
-
-        auto source_buf = createReadBuffer(object_info.relative_path_with_metadata, object_storage, local_context, log, read_settings);
-
-        std::unique_ptr<ReadBuffer> buf;
-        if (compression_method != CompressionMethod::None)
-            /// Iceberg metadata snappy is always the Hadoop block format (`SnappyMode::Basic`); the
-            /// write path in `writeMessageToFile` pins the same mode. The wire format cannot be
-            /// inferred from the `.snappy.metadata.json` suffix, so both sides must agree statically.
-            buf = wrapReadBufferWithCompressionMethod(std::move(source_buf), compression_method, /*zstd_window_log_max=*/ 0, SnappyMode::Basic);
-        else
-            buf = std::move(source_buf);
-
-        String json_str;
-        readJSONObjectPossiblyInvalid(json_str, *buf);
-        return json_str;
-    };
-
     ProfileEvents::increment(ProfileEvents::IcebergJsonFileParsing);
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::IcebergJsonFileParsingMicroseconds);
 
-    String metadata_json_str;
-    if (metadata_cache && table_uuid.has_value())
-        metadata_json_str = metadata_cache->getOrSetTableMetadata(
-            IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path), create_fn);
-    else
-        metadata_json_str = create_fn();
-
-    Poco::JSON::Parser parser; /// For some reason base/base/JSON.h can not parse this json file
-    Poco::Dynamic::Var json = parser.parse(metadata_json_str);
-    return json.extract<Poco::JSON::Object::Ptr>();
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    return getMetadataJSONObjectImpl(
+        metadata_file_path, object_storage, metadata_cache, local_context, log, compression_method, table_uuid, /* validate = */ true);
 }
 
 IcebergMetadataFilesCacheCellPtr getMetadataJSONManagedObject(
@@ -1372,7 +1311,6 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
 {
     switch (type->getTypeId())
     {
-<<<<<<< HEAD
         case TypeIndex::UInt8:
             if (isBool(type))
                 return {Iceberg::f_boolean, true};
@@ -1380,11 +1318,6 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
         case TypeIndex::Int8:
         case TypeIndex::Int16:
         case TypeIndex::UInt16:
-=======
-        case TypeIndex::UInt16:
-        case TypeIndex::Int16:
-        case TypeIndex::UInt32:
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         case TypeIndex::Int32:
             /// Iceberg has no 8- or 16-bit integers.
             return {"int", true};
@@ -2691,12 +2624,13 @@ MetadataFileWithInfo getLatestOrExplicitMetadataFileAndVersion(
     }
 }
 
-CatalogMetadataFilePath getCatalogMetadataFilePath(const std::shared_ptr<DataLake::ICatalog> & catalog, const String & table_identifier)
+CatalogMetadataFilePath getCatalogMetadataFilePath(
+    const std::shared_ptr<DataLake::ICatalog> & catalog, const String & table_identifier, const ContextPtr & local_context)
 {
     DataLake::TableMetadata table_metadata;
     table_metadata.withDataLakeSpecificProperties().withLocation();
     const auto & [namespace_name, table_name] = DataLake::parseTableName(table_identifier);
-    catalog->getTableMetadata(namespace_name, table_name, table_metadata);
+    catalog->getTableMetadata(namespace_name, table_name, local_context, table_metadata);
 
     auto specific_properties = table_metadata.getDataLakeSpecificProperties();
     if (!specific_properties.has_value() || specific_properties->iceberg_metadata_file_location.empty())
@@ -2735,26 +2669,10 @@ MetadataFileWithInfo getLatestMetadataFileAndVersionWithCatalog(
             table_uuid,
             known_compression_method,
             /* force_fetch_latest_metadata */ true,
-<<<<<<< HEAD
             ignore_metadata_pointer_overrides,
             check_access);
-=======
-            ignore_explicit_metadata_file_path);
 
-    DataLake::TableMetadata table_metadata;
-    table_metadata.withDataLakeSpecificProperties().withLocation();
-    const auto & [namespace_name, table_name] = DataLake::parseTableName(table_identifier);
-    catalog->getTableMetadata(namespace_name, table_name, local_context, table_metadata);
-
-    auto specific_properties = table_metadata.getDataLakeSpecificProperties();
-    if (!specific_properties.has_value() || specific_properties->iceberg_metadata_file_location.empty())
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "Catalog did not return a metadata file location for table '{}.{}'",
-            namespace_name, table_name);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
-
-    const auto catalog_metadata_file = getCatalogMetadataFilePath(catalog, table_identifier);
+    const auto catalog_metadata_file = getCatalogMetadataFilePath(catalog, table_identifier, local_context);
     DataLakeStorageSettings effective_settings = data_lake_settings;
     effective_settings[DataLakeStorageSetting::iceberg_metadata_file_path] = catalog_metadata_file.path;
 
@@ -2839,7 +2757,7 @@ Poco::JSON::Array::Ptr getDefaultSortOrderFields(const Poco::JSON::Object::Ptr &
     // (required only from V2); an unsorted table uses the no-op order-id 0.
     // Treat their absence as "no sort order" rather than dereferencing a missing field.
     if (!metadata_object->has(f_default_sort_order_id) || !metadata_object->has(f_sort_orders))
-        return KeyDescription{};
+        return nullptr;
     auto sort_order_id = metadata_object->getValue<Int64>(f_default_sort_order_id);
     Poco::JSON::Array::Ptr sort_orders = metadata_object->getArray(f_sort_orders);
 
@@ -2916,41 +2834,8 @@ KeyDescription getSortingKeyDescriptionFromMetadata(Poco::JSON::Object::Ptr meta
         std::optional<TransformAndArgument> clickhouse_transform_name;
         try
         {
-<<<<<<< HEAD
-            clickhouse_transform_name = parseTransformAndArgument(iceberg_transform_name);
-=======
-            auto field = fields->getObject(field_index);
-            auto source_id = field->getValue<Int64>(f_source_id);
-            auto column_name = source_id_to_column_name[source_id];
-            int direction = field->getValue<String>(f_direction) == "asc" ? 1 : -1;
-            auto iceberg_transform_name = field->getValue<String>(f_transform);
-            auto clickhouse_transform_name = parseTransformAndArgument(iceberg_transform_name,
+            clickhouse_transform_name = parseTransformAndArgument(iceberg_transform_name,
                 local_context->getSettingsRef()[Setting::iceberg_partition_timezone]);
-            /// Quote the column name so identifiers with special characters (e.g. `@timestamp`)
-            /// produce a parseable ORDER BY clause.
-            auto quoted_column_name = backQuoteIfNeed(column_name);
-            String full_argument;
-            if (clickhouse_transform_name->transform_name != "identity")
-            {
-                full_argument = clickhouse_transform_name->transform_name + "(";
-                if (clickhouse_transform_name->argument)
-                {
-                    full_argument += std::to_string(*clickhouse_transform_name->argument) +  ", ";
-                }
-                full_argument += quoted_column_name;
-                if (clickhouse_transform_name->time_zone)
-                    full_argument += ", '" + *clickhouse_transform_name->time_zone + "'";
-                full_argument += ")";
-            }
-            else
-            {
-                full_argument = quoted_column_name;
-            }
-            if (direction == 1)
-                order_by_str += fmt::format("{} ASC,", full_argument);
-            else
-                order_by_str += fmt::format("{} DESC,", full_argument);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         }
         catch (const Exception & e)
         {
@@ -2974,7 +2859,10 @@ KeyDescription getSortingKeyDescriptionFromMetadata(Poco::JSON::Object::Ptr meta
             {
                 full_argument += std::to_string(*clickhouse_transform_name->argument) +  ", ";
             }
-            full_argument += quoted_column_name + ")";
+            full_argument += quoted_column_name;
+            if (clickhouse_transform_name->time_zone)
+                full_argument += ", '" + *clickhouse_transform_name->time_zone + "'";
+            full_argument += ")";
         }
         else
         {

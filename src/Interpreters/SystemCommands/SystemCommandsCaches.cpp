@@ -16,6 +16,7 @@
 #include <Interpreters/JIT/CompiledExpressionCache.h>
 #include <Processors/Sources/SourceFromSingleChunk.h>
 #include <QueryPipeline/QueryPipeline.h>
+#include <Storages/Cache/ObjectStorageListObjectsCache.h>
 #include <Storages/ColumnsDescription.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/ObjectStorage/Azure/Configuration.h>
@@ -410,6 +411,11 @@ void registerSystemCommandsCaches(SystemCommandFactory & factory)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The server was compiled without the support for AWS S3");
     });
 #endif
+
+    factory.registerSimpleCommand(Type::DROP_OBJECT_STORAGE_LIST_OBJECTS_CACHE, AccessType::SYSTEM_DROP_OBJECT_STORAGE_LIST_OBJECTS_CACHE, [](ASTSystemQuery &, SystemCommandContext &)
+    {
+        ObjectStorageListObjectsCache::instance().clear();
+    });
 
     factory.registerSimpleCommand(Type::CLEAR_FILESYSTEM_CACHE, AccessType::SYSTEM_DROP_FILESYSTEM_CACHE, [](ASTSystemQuery & query, [[maybe_unused]] SystemCommandContext & context)
     {

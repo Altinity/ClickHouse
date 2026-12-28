@@ -60,7 +60,6 @@ public:
 
     const String & getClusterName() const { return cluster_name; }
 
-<<<<<<< HEAD
     /// The existing table that the replicas read by its name, if this storage reads such a table.
     virtual std::optional<QualifiedTableName> getTableReadOnReplicas() const { return {}; }
 
@@ -93,16 +92,19 @@ public:
     /// (`use_structure_from_insertion_table_in_table_functions`), which carries the `DEFAULT` expressions for the
     /// fields missing in the files. The structure added for a `SELECT` carries only the `DEFAULT`s a node can evaluate
     /// from it, so adding it would make the nodes fill the other fields with the default values of their types.
+    ///
+    /// `make_cluster_function` tells whether to convert the table function into its `*Cluster` variant. It is false when
+    /// the query is sent to a remote initiator, which makes the cluster query itself.
     virtual void updateQueryToSendIfNeeded(
         ASTPtr & /*query*/,
         const StorageSnapshotPtr & /*storage_snapshot*/,
         const ContextPtr & /*context*/,
         const String & /*target_cluster_name*/,
-        bool /*add_structure_and_format*/) {}
-=======
+        bool /*add_structure_and_format*/,
+        bool /*make_cluster_function*/ = true) {}
+
     const String & getOriginalClusterName() const { return cluster_name; }
     virtual String getClusterName(ContextPtr /* context */) const { return getOriginalClusterName(); }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 protected:
     /// Without a cluster secret the workers record the rows their input formats skip (`input_format_record_errors_file_path`)
@@ -110,15 +112,7 @@ protected:
     static void checkWriteAccessIfErrorsAreRecorded(const ContextPtr & context);
 
     virtual void updateBeforeRead(const ContextPtr &) {}
-<<<<<<< HEAD
-=======
-    virtual void updateQueryToSendIfNeeded(
-        ASTPtr & /*query*/,
-        const StorageSnapshotPtr & /*storage_snapshot*/,
-        const ContextPtr & /*context*/,
-        bool /*make_cluster_function*/) {}
     void updateQueryWithJoinToSendIfNeeded(ASTPtr & query_to_send, SelectQueryInfo query_info, const ContextPtr & context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     virtual void updateConfigurationIfNeeded(ContextPtr /* context */) {}
 

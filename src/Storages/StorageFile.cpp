@@ -4472,19 +4472,12 @@ public:
         const auto file_path_generator = std::make_shared<ObjectStorageWildcardFilePathGenerator>(path);
         std::string filepath = file_path_generator->getPathForWrite(partition_id);
 
-<<<<<<< HEAD
         /// A partition id is data-derived and may contain `..`, so both checks have to precede the
         /// first filesystem side effect.
-        validatePartitionKey(filepath, true);
+        PartitionedSink::validatePartitionKey(filepath, true);
         checkCreationIsAllowedResolvingDotDot(context, context->getUserFilesPath(), filepath, /*can_be_directory=*/ true);
 
         fs::create_directories(pathFromString(filepath).parent_path());
-=======
-        fs::create_directories(fs::path(filepath).parent_path());
-
-        PartitionedSink::validatePartitionKey(filepath, true);
-        checkCreationIsAllowed(context, context->getUserFilesPath(), filepath, /*can_be_directory=*/ true);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         return std::make_shared<StorageFileSink>(
             metadata_snapshot,
             table_name_for_log,

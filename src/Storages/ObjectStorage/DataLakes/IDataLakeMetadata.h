@@ -4,11 +4,8 @@
 #include <boost/noncopyable.hpp>
 #include <fmt/format.h>
 
-<<<<<<< HEAD
 #include <Common/SettingsChanges.h>
-=======
 #include <Core/Field.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Core/NamesAndTypes.h>
 #include <Core/Types.h>
 #include <Core/Range.h>
@@ -262,7 +259,6 @@ public:
         throwNotImplemented("write");
     }
 
-<<<<<<< HEAD
     /// See `IStorage::beginWrite`. nullptr if the sinks from `write` finish their part of the insert themselves.
     virtual StorageWriteSessionPtr beginWrite(
         SharedHeader /*sample_block*/,
@@ -277,7 +273,6 @@ public:
         return nullptr;
     }
 
-=======
     virtual bool supportsImport(ContextPtr) const
     {
         return false;
@@ -309,7 +304,6 @@ public:
             throwNotImplemented("commitExportPartitionTransaction");
         }
 
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     virtual bool optimize(
         const StorageMetadataPtr & /*metadata_snapshot*/,
         ContextPtr /*context*/,

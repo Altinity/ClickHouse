@@ -224,14 +224,10 @@ protected:
             std::unique_ptr<ReadBuffer> read_buf_,
             std::shared_ptr<ISource> source_,
             std::unique_ptr<QueryPipeline> pipeline_,
-<<<<<<< HEAD
-            std::unique_ptr<PullingPipelineExecutor> reader_);
-        /// Reads `input_format` directly, without a pipeline.
-        ReaderHolder(ObjectInfoPtr object_info_, InputFormatPtr input_format_, NamesAndTypesList columns_to_extract_);
-=======
             std::unique_ptr<PullingPipelineExecutor> reader_,
             std::map<size_t, ConstColumnWithValue> && constant_columns_with_values_);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        /// Reads `input_format` directly, without a pipeline.
+        ReaderHolder(ObjectInfoPtr object_info_, InputFormatPtr input_format_, NamesAndTypesList columns_to_extract_);
 
         ReaderHolder() = default;
         ReaderHolder(ReaderHolder && other) noexcept { *this = std::move(other); }
@@ -258,13 +254,10 @@ protected:
         std::shared_ptr<ISource> source;
         std::unique_ptr<QueryPipeline> pipeline;
         std::unique_ptr<PullingPipelineExecutor> reader;
-<<<<<<< HEAD
         NamesAndTypesList columns_to_extract;
-=======
 
     public:
         std::map<size_t, ConstColumnWithValue> constant_columns_with_values;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     };
 
     ReaderHolder reader;
@@ -364,27 +357,25 @@ public:
 
     using ConfigurationPtr = std::shared_ptr<StorageObjectStorageConfiguration>;
 
+    /// `cached_iterator_` is the iterator over the objects of a previous listing taken from the list objects cache,
+    /// `list_cache_` stores the listing in the cache when it is finished.
     GlobIterator(
-        const ObjectStorageIteratorPtr & object_storage_iterator_,
+        ObjectStoragePtr object_storage_,
         ConfigurationPtr configuration_,
         const ActionsDAG::Node * predicate,
         const NamesAndTypesList & virtual_columns_,
         const NamesAndTypesList & hive_columns_,
         ContextPtr context_,
         ObjectInfos * read_keys_,
-<<<<<<< HEAD
         size_t list_object_keys_size,
         size_t list_object_parallelism,
         bool throw_on_zero_files_match_,
         bool skip_hidden_files_,
         bool with_tags,
         std::function<void(FileProgress)> file_progress_callback_ = {},
-        const std::optional<FormatSettings> & format_settings_ = std::nullopt);
-=======
-        bool throw_on_zero_files_match_,
-        std::function<void(FileProgress)> file_progress_callback_ = {},
-        std::unique_ptr<ListObjectsCacheWithKey> list_cache_ = nullptr);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        const std::optional<FormatSettings> & format_settings_ = std::nullopt,
+        std::unique_ptr<ListObjectsCacheWithKey> list_cache_ = nullptr,
+        ObjectStorageIteratorPtr cached_iterator_ = nullptr);
 
     ~GlobIterator() override = default;
 
@@ -397,6 +388,7 @@ private:
     void createFilterAST(const String & any_key);
     void fillBufferForKey(const std::string & uri_key);
 
+    const ObjectStoragePtr object_storage;
     ObjectStorageIteratorPtr object_storage_iterator;
     const StorageObjectStorageConfigurationPtr configuration;
     const NamesAndTypesList virtual_columns;

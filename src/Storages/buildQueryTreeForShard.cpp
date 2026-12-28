@@ -297,7 +297,6 @@ public:
     using Base = InDepthQueryTreeVisitorWithContext<DistributedProductModeRewriteInJoinVisitor>;
     using Base::Base;
 
-<<<<<<< HEAD
     /// `enforce_distributed_product_mode` is false when the visitor is only asked what shipping would
     /// do, rather than driving it. `distributed_product_mode = 'deny'` - the default - makes a local
     /// IN/JOIN over a distributed table an error, which is a policy the real shipping path has to
@@ -305,16 +304,14 @@ public:
     /// A denied query ships nothing, so it also materializes nothing, which is the answer the
     /// prediction wants.
     explicit DistributedProductModeRewriteInJoinVisitor(
-        const ContextPtr & context_, bool allow_global_join_for_right_table_, bool enforce_distributed_product_mode_ = true)
-        : Base(context_)
-        , allow_global_join_for_right_table(allow_global_join_for_right_table_)
-        , enforce_distributed_product_mode(enforce_distributed_product_mode_)
-=======
-    explicit DistributedProductModeRewriteInJoinVisitor(const ContextPtr & context_, bool allow_global_join_for_right_table_, bool find_cross_join_)
+        const ContextPtr & context_,
+        bool allow_global_join_for_right_table_,
+        bool find_cross_join_,
+        bool enforce_distributed_product_mode_ = true)
         : Base(context_)
         , allow_global_join_for_right_table(allow_global_join_for_right_table_)
         , find_cross_join(find_cross_join_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        , enforce_distributed_product_mode(enforce_distributed_product_mode_)
     {}
 
     struct InFunctionOrJoin
@@ -484,12 +481,9 @@ private:
     IQueryTreeNode::ReplacementMap replacement_map;
     std::vector<InFunctionOrJoin> global_in_or_join_nodes;
     bool allow_global_join_for_right_table = false;
-<<<<<<< HEAD
-    bool enforce_distributed_product_mode = true;
-=======
 
     bool find_cross_join = false;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    bool enforce_distributed_product_mode = true;
 };
 
 /** Replaces large constant values with `__getScalar` function calls to avoid
@@ -979,7 +973,6 @@ void inlineAliasColumns(QueryTreeNodePtr & query_tree_to_modify)
     inlineAliasColumnsImpl(query_tree_to_modify);
 }
 
-<<<<<<< HEAD
 bool shippingQueryMaterializesSubqueries(const QueryTreeNodePtr & query_tree, const ContextPtr & context)
 {
     /// Fixed rather than a parameter: this predicts the parallel-replicas path, and both of its
@@ -997,19 +990,17 @@ bool shippingQueryMaterializesSubqueries(const QueryTreeNodePtr & query_tree, co
     /// without it a plain `JOIN` that ships as a `GLOBAL JOIN` goes unnoticed. Then ask the visitor
     /// `buildQueryTreeForShard` itself uses to decide what to ship.
     rewriteJoinToGlobalJoin(query_tree_copy, context);
-    DistributedProductModeRewriteInJoinVisitor visitor(context, allow_global_join_for_right_table, /*enforce_distributed_product_mode*/ false);
+    DistributedProductModeRewriteInJoinVisitor visitor(
+        context, allow_global_join_for_right_table, /*find_cross_join*/ false, /*enforce_distributed_product_mode*/ false);
     visitor.visit(query_tree_copy);
     return !visitor.getGlobalInOrJoinNodes().empty();
 }
 
-QueryTreeNodePtr buildQueryTreeForShard(const PlannerContextPtr & planner_context, QueryTreeNodePtr query_tree_to_modify, bool allow_global_join_for_right_table)
-=======
 QueryTreeNodePtr buildQueryTreeForShard(
     const PlannerContextPtr & planner_context,
     QueryTreeNodePtr query_tree_to_modify,
     bool allow_global_join_for_right_table,
     bool find_cross_join)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     CollectColumnSourceToColumnsVisitor collect_column_source_to_columns_visitor;
     collect_column_source_to_columns_visitor.visit(query_tree_to_modify);
@@ -1378,10 +1369,9 @@ public:
                     return;
             }
 
-            auto result_function = std::make_shared<FunctionNode>(getGlobalInFunctionNameForLocalInFunctionName(function_node->getFunctionName()));
-            result_function->getArguments().getNodes() = std::move(function_node->getArguments().getNodes());
-            resolveOrdinaryFunctionNodeByName(*result_function, result_function->getFunctionName(), getContext());
-            node = result_function;
+            /// A single `IN` node is reached once per referencing parent, so the rewrite must be in place.
+            resolveOrdinaryFunctionNodeByName(
+                *function_node, getGlobalInFunctionNameForLocalInFunctionName(function_node->getFunctionName()), getContext());
         }
     }
 

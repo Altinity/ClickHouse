@@ -83,11 +83,7 @@ std::vector<std::string_view> splitTypeArguments(std::string_view type_str)
     return args;
 }
 
-<<<<<<< HEAD
-DB::DataTypePtr getType(std::string_view type_name, bool nullable, const String & prefix)
-=======
-DB::DataTypePtr getType(const String & type_name, bool nullable, DB::ContextPtr context, const String & prefix)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+DB::DataTypePtr getType(std::string_view type_name, bool nullable, DB::ContextPtr context, const String & prefix)
 {
     /// Catalog controls nesting depth of this type string.
     checkStackSize();
@@ -99,14 +95,9 @@ DB::DataTypePtr getType(const String & type_name, bool nullable, DB::ContextPtr 
     /// the writer that registered the table used.
     if ((name.starts_with("array<") || name.starts_with("list<")) && name.ends_with(">"))
     {
-<<<<<<< HEAD
         const size_t open = name.find('<');
         std::string_view inner = name.substr(open + 1, name.size() - open - 2);
-        return make_intrusive<DB::DataTypeArray>(getType(inner, nullable));
-=======
-        String inner = name.substr(6, name.size() - 7);
-        return std::make_shared<DB::DataTypeArray>(getType(inner, nullable, context));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        return make_intrusive<DB::DataTypeArray>(getType(inner, nullable, context));
     }
 
     if (name.starts_with("map<") && name.ends_with(">"))
@@ -117,11 +108,7 @@ DB::DataTypePtr getType(const String & type_name, bool nullable, DB::ContextPtr 
         if (args.size() != 2)
             throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Invalid data type {}", type_name);
 
-<<<<<<< HEAD
-        return make_intrusive<DB::DataTypeMap>(getType(args[0], false), getType(args[1], nullable));
-=======
-        return std::make_shared<DB::DataTypeMap>(getType(args[0], false, context), getType(args[1], nullable, context));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        return make_intrusive<DB::DataTypeMap>(getType(args[0], false, context), getType(args[1], nullable, context));
     }
 
     if (name.starts_with("struct<") && name.ends_with(">"))
@@ -148,7 +135,6 @@ DB::DataTypePtr getType(const String & type_name, bool nullable, DB::ContextPtr 
         return make_intrusive<DB::DataTypeTuple>(field_types, field_names);
     }
 
-<<<<<<< HEAD
     auto type = DB::Iceberg::IcebergSchemaProcessor::getSimpleType(String(name));
     return nullable ? DB::makeNullable(type) : type;
 }
@@ -250,10 +236,6 @@ std::optional<std::pair<std::string, std::string>> tryParseTableName(const std::
     auto table_name = name.substr(pos + 1);
     auto namespace_name = name.substr(0, pos);
     return std::make_pair(namespace_name, table_name);
-=======
-    return nullable ? DB::makeNullable(DB::Iceberg::IcebergSchemaProcessor::getSimpleType(name, context))
-                    : DB::Iceberg::IcebergSchemaProcessor::getSimpleType(name, context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 std::pair<std::string, std::string> parseTableName(const std::string & name)

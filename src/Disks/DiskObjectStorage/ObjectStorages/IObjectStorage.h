@@ -301,19 +301,14 @@ struct RelativePathWithMetadata
         /// with how direct `url` reads use the URL path component.
         return last_component(std::string(stripQueryAndFragment(relative_path)));
     }
-<<<<<<< HEAD
     [[nodiscard]] std::string getPath() const { return relative_path; }
     [[nodiscard]] std::string getPathForGlobMatching() const { return path_for_glob_matching.value_or(relative_path); }
-=======
-    std::string getPath() const { return relative_path; }
-    std::string getPathForGlobMatching() const { return path_for_glob_matching.value_or(relative_path); }
 
     void setFileMetaInfo(std::optional<DataFileMetaInfoPtr> file_meta_info_ ) { file_meta_info = file_meta_info_; }
     std::optional<DataFileMetaInfoPtr> getFileMetaInfo() const { return file_meta_info; }
 
     const CommandInTaskResponse & getCommand() const { return command; }
     std::string getFileNameWithoutExtension() const { return std::filesystem::path(relative_path).stem(); }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 struct ObjectKeyWithMetadata
@@ -702,7 +697,8 @@ public:
     /// Returns nullptr for non-decorator types, meaning this storage is already the base.
     virtual ObjectStoragePtr getUnderlying() { return nullptr; }
 
-<<<<<<< HEAD
+    virtual bool supportsListObjectsCache() { return false; }
+
     /// Creates a private copy of this object storage: same settings and an equivalent client, but
     /// no shared mutable state, so `applyNewSettings` on the copy cannot affect the original.
     /// Decorators (e.g. `CachedObjectStorage`) clone the wrapped storage and keep sharing the
@@ -731,9 +727,6 @@ private:
         String write_resource_name;
     };
     std::shared_ptr<IOSchedulingResourceNames> io_scheduling_resource_names = std::make_shared<IOSchedulingResourceNames>();
-=======
-    virtual bool supportsListObjectsCache() { return false; }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 using ObjectStoragePtr = std::shared_ptr<IObjectStorage>;

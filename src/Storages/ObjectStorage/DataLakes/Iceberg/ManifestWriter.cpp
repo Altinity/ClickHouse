@@ -281,9 +281,6 @@ bool canWritePartitionValue(const Field & value)
     }
 }
 
-namespace
-{
-
 /// Retains only the bounds that can be serialized. A field left out is simply absent from the
 /// manifest bounds map, which readers treat as "bound unknown" for that column.
 std::vector<std::pair<size_t, Field>> filterWritableStatistics(
@@ -300,8 +297,6 @@ std::vector<std::pair<size_t, Field>> filterWritableStatistics(
             writable.emplace_back(field_id, stat);
     }
     return writable;
-}
-
 }
 
 static void extendSchemaForPartitions(

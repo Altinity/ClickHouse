@@ -11671,7 +11671,6 @@ The number of rows is the right-side rows of an earlier run of the same join, if
         {"26.6", 1000, 1000, "Added new setting to control maximum limit value that allows to use query plan for lazy join indexing optimization. If zero, there is no limit"}) \
     DECLARE(UInt64, query_plan_min_columns_for_join_lazy_indexing, 3, R"(
 Control the minimum number of payload columns from the left side required for enabling lazy indexing optimization in JOIN. 0 means the optimization is disabled.
-<<<<<<< HEAD
 )", 0, \
         {"26.6", 0, 3, "Control the minimum number of payload columns from the left side required for enabling lazy indexing optimization in JOIN"}) \
     DECLARE_WITH_ALIAS(Bool, enable_json_lazy_type_hints, false, R"(
@@ -11697,8 +11696,6 @@ Minimum estimated ratio of join output rows to build-side rows to enable transfo
 Minimum estimated size of a build-side `String` column, the estimated number of rows multiplied by the average value size from statistics, to store it in the hash join row store. 0 means `String` columns are not stored in the row store.
 )", 0, \
         {"26.11", 0, 8_MiB, "New setting to control the minimum estimated size of a build-side `String` column to store it in the hash join row store."}) \
-=======
-)", 0) \
     DECLARE(Timezone, iceberg_timezone_for_timestamptz, "UTC", R"(
 Timezone for Iceberg timestamptz field.
 
@@ -11787,7 +11784,6 @@ Possible values:
 - `strict` (default) - the source and destination must have the same number of columns. A mismatch in either direction throws `NUMBER_OF_COLUMNS_DOESNT_MATCH`.
 - `ignore_extra_source_columns_by_position` - the source may have more columns than the destination. The extra trailing source columns (by position) are dropped and not exported. The destination having more columns than the source is still rejected in this mode.
 )", 0) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     \
     /* ####################################################### */ \
     /* AI function settings */ \
@@ -12230,7 +12226,6 @@ SET dialect = 'clickhouse_json';
         {"26.8", false, false, "New setting to enable the `clickhouse_json` value of the `dialect` setting, which interprets queries as JSON ASTs (the output of `parseQueryToJSON`) instead of SQL text."}) \
     DECLARE(String, polyglot_dialect, "", R"(
 Source SQL dialect for the polyglot transpiler (e.g. 'sqlite', 'mysql', 'postgresql', 'snowflake', 'duckdb').
-<<<<<<< HEAD
 )", EXPERIMENTAL, \
         {"26.3", "", "", "New setting to specify the source SQL dialect for the polyglot transpiler."}) \
     DECLARE(Bool, enable_logsql_dialect, false, R"(
@@ -12294,11 +12289,6 @@ An explicit `SETTINGS` clause in the query still takes precedence.
 Allow creating a new DeltaLake table using delta-kernel-rs or registering an existing one into a catalog. Creating a partitioned table (`PARTITION BY`) is not supported yet. In a `DataLakeCatalog` database the table is registered with its Delta schema, so declared ClickHouse types that map to a wider Delta type (e.g. `UInt8` -> `short`, `FixedString(N)` -> `string`) are read back as the Delta-mapped type rather than the declared one.
 )", EXPERIMENTAL | FEATURE_GATE, \
         {"26.9", false, false, "New setting: allow creating a new DeltaLake table using delta-kernel-rs or registering an existing one into a catalog."}) \
-=======
-)", EXPERIMENTAL) \
-    DECLARE(Bool, enable_adaptive_memory_spill_scheduler, false, R"(
-Trigger processor to spill data into external storage adpatively. grace join is supported at present.
-)", EXPERIMENTAL) \
     DECLARE(String, object_storage_cluster, "", R"(
 Cluster to make distributed requests to object storages with alternative syntax.
 )", EXPERIMENTAL) \
@@ -12308,10 +12298,6 @@ Possible values:
 - Positive integer.
 - 0 — All hosts in cluster.
 )", EXPERIMENTAL) \
-    DECLARE_WITH_ALIAS(Bool, allow_delta_kernel_rs, true, R"(
-Allow the `delta-kernel-rs` implementation for reading Delta Lake tables.
-)", BETA, allow_experimental_delta_kernel_rs) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     DECLARE_WITH_ALIAS(Bool, allow_insert_into_iceberg, false, R"(
 Allow to execute `insert` queries into iceberg.
 )", BETA | FEATURE_GATE, allow_experimental_insert_into_iceberg, \
@@ -12370,16 +12356,12 @@ Write full paths (including s3://) into iceberg metadata files. Tables created i
         {"25.8", false, false, "New setting."}) \
     DECLARE(String, iceberg_metadata_compression_method, "", R"(
 Method to compress `.metadata.json` file.
-<<<<<<< HEAD
 An empty string lets the catalog choose the codec when it writes the first metadata file. Set `none` to request uncompressed metadata.
 )", EXPERIMENTAL, \
         {"25.8", "", "", "New setting"}) \
-=======
-)", EXPERIMENTAL) \
     DECLARE(Bool, use_object_storage_list_objects_cache, false, R"(
 Cache the list of objects returned by list objects calls in object storage
 )", EXPERIMENTAL) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     DECLARE(Bool, make_distributed_plan, false, R"(
 Make distributed query plan.
 
@@ -12429,11 +12411,8 @@ How many stateless workers will be used to execute this query. Zero disables sta
         {"26.6", 0, 0, "New experimental setting for how many stateless workers to lease for a distributed query. Zero disables leasing."}) \
     DECLARE(UInt64, distributed_plan_workers_provisioning_timeout_ms, 10000, R"(
 Total wall-clock time, in milliseconds, a query may spend provisioning stateless workers before execution: leasing them from the discovery service and verifying they are reachable. The query blocks up to this budget for the leased workers to become ready; when it elapses the query proceeds with the workers verified so far, or fails if none became available. Zero waits only for the initial lease-and-verify pass (no retries).
-<<<<<<< HEAD
 )", PRIVATE_PREVIEW, \
         {"26.8", 0, 10000, "New setting bounding how long a query waits for leased stateless workers to become reachable before execution; `compatibility` below 26.8 restores the previous no-wait behavior."}) \
-=======
-)", EXPERIMENTAL) \
     DECLARE(UInt64, lock_object_storage_task_distribution_ms, 500, R"(
 In object storage distribution queries do not distribute tasks on non-prefetched nodes until prefetched node is active.
 Determines how long the free executor node (one that finished processing all of it assigned tasks) should wait before "stealing" tasks from queue of currently busy executor nodes.
@@ -12447,7 +12426,6 @@ Having this `>0` helps with cache reuse and might improve overall query time.
 Because busy node might have warmed-up caches for this specific task, while free node needs to fetch lots of data from S3.
 Which might take longer than just waiting for the busy node and generate extra traffic.
 )", EXPERIMENTAL) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     DECLARE(String, distributed_plan_force_exchange_kind, "", R"(
 Force specified kind of Exchange operators between distributed query stages.
 
@@ -12655,21 +12633,10 @@ Use hash table size statistics collected from previous executions to size the JO
         {"26.7", false, true, "Use hash table size statistics collected from previous executions to size the JOIN runtime filter. When disabled, fall back to the fixed `join_runtime_bloom_filter_bytes`."}) \
     DECLARE(Bool, rewrite_in_to_join, false, R"(
 Rewrite expressions like 'x IN subquery' to JOIN. This might be useful for optimizing the whole query with join reordering.
-<<<<<<< HEAD
 
 The subquery then becomes part of the query plan like a joined table: the `IN` takes no part in primary key analysis and in reading in order, and the order of rows is not preserved.
 )", EXPERIMENTAL, \
         {"25.10", false, false, "New experimental setting"}) \
-    \
-    /** timeSeries* aggregate functions (private preview). */ \
-    DECLARE_WITH_ALIAS(Bool, enable_time_series_aggregate_functions, false, R"(
-Enables the `timeSeries*` aggregate functions for Prometheus-like time series resampling, rate, and delta calculation.
-)", PRIVATE_PREVIEW | FEATURE_GATE, SETTING_ALIASES(allow_experimental_time_series_aggregate_functions, allow_experimental_ts_to_grid_aggregate_function), \
-        {"26.9", false, false, "The `timeSeries*` aggregate functions were moved to the private preview tier. Added an alias for setting `allow_experimental_time_series_aggregate_functions`."}, \
-        {"25.6", false, false, "New setting to enable experimental timeSeries* aggregate functions. At the time the setting was named `allow_experimental_time_series_aggregate_functions`, which is now an alias of it."}, \
-        {"25.1", false, false, "Cloud only. At the time the setting was named `allow_experimental_ts_to_grid_aggregate_function`, which is now an alias of it."}) \
-=======
-)", EXPERIMENTAL) \
     DECLARE(Bool, object_storage_remote_initiator, false, R"(
 Execute request to object storage as remote on one of object_storage_cluster nodes.
 )", EXPERIMENTAL) \
@@ -12680,14 +12647,16 @@ Cluster to choose remote initiator, when `object_storage_remote_initiator` is tr
 Allow Iceberg read optimization based on Iceberg metadata.
 )", EXPERIMENTAL) \
     \
-    /** Experimental timeSeries* aggregate functions. */ \
-    DECLARE_WITH_ALIAS(Bool, allow_experimental_time_series_aggregate_functions, false, R"(
-Experimental timeSeries* aggregate functions for Prometheus-like timeseries resampling, rate, delta calculation.
-)", EXPERIMENTAL, allow_experimental_ts_to_grid_aggregate_function) \
+    /** timeSeries* aggregate functions (private preview). */ \
+    DECLARE_WITH_ALIAS(Bool, enable_time_series_aggregate_functions, false, R"(
+Enables the `timeSeries*` aggregate functions for Prometheus-like time series resampling, rate, and delta calculation.
+)", PRIVATE_PREVIEW | FEATURE_GATE, SETTING_ALIASES(allow_experimental_time_series_aggregate_functions, allow_experimental_ts_to_grid_aggregate_function), \
+        {"26.9", false, false, "The `timeSeries*` aggregate functions were moved to the private preview tier. Added an alias for setting `allow_experimental_time_series_aggregate_functions`."}, \
+        {"25.6", false, false, "New setting to enable experimental timeSeries* aggregate functions. At the time the setting was named `allow_experimental_time_series_aggregate_functions`, which is now an alias of it."}, \
+        {"25.1", false, false, "Cloud only. At the time the setting was named `allow_experimental_ts_to_grid_aggregate_function`, which is now an alias of it."}) \
     DECLARE(Bool, allow_experimental_export_merge_tree_part, true, R"(
 Experimental export merge tree part.
 )", EXPERIMENTAL) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     \
     DECLARE(String, promql_database, "", R"(
 Specifies the database name used by the 'promql' dialect. Empty string means the current database.
@@ -12854,7 +12823,8 @@ grouping lanes on the device as there are readers, up to eight.
 
 #define OBSOLETE_SETTINGS(M, ALIAS) \
     /** Obsolete settings which are kept around for compatibility reasons. They have no effect anymore. */ \
-<<<<<<< HEAD
+    MAKE_OBSOLETE(M, UInt64, export_merge_tree_partition_manifest_ttl, 86400) \
+    MAKE_OBSOLETE(M, UInt64, export_merge_tree_partition_max_retries, 3) \
     MAKE_OBSOLETE(M, UInt64, iceberg_compaction_max_rows_in_data_file, std::numeric_limits<UInt64>::max(), \
         {"26.11", std::numeric_limits<UInt64>::max(), std::numeric_limits<UInt64>::max(), "Obsolete: a compaction merge of Iceberg data files writes one output file, without a limit on its size."}) \
     MAKE_OBSOLETE(M, UInt64, iceberg_compaction_max_bytes_in_data_file, 512_MiB, \
@@ -12895,15 +12865,6 @@ grouping lanes on the device as there are readers, up to eight.
         {"25.4", false, false, "New setting"}) \
     MAKE_OBSOLETE(M, Bool, update_insert_deduplication_token_in_dependent_materialized_views, 0, \
         {"24.1", false, false, "Allow to update insert deduplication token with table identifier during insert in dependent materialized views"}) \
-=======
-    MAKE_OBSOLETE(M, Bool, distributed_cache_use_clients_cache_for_write, false) \
-    MAKE_OBSOLETE(M, UInt64, export_merge_tree_partition_manifest_ttl, 86400) \
-    MAKE_OBSOLETE(M, UInt64, export_merge_tree_partition_max_retries, 3) \
-    MAKE_OBSOLETE(M, Bool, allow_experimental_query_deduplication, false) \
-    MAKE_OBSOLETE(M, Bool, allow_experimental_ai_functions, false) \
-    MAKE_OBSOLETE(M, Bool, query_condition_cache_store_conditions_as_plaintext, false) \
-    MAKE_OBSOLETE(M, Bool, update_insert_deduplication_token_in_dependent_materialized_views, 0) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     MAKE_OBSOLETE(M, UInt64, max_memory_usage_for_all_queries, 0) \
     MAKE_OBSOLETE(M, UInt64, multiple_joins_rewriter_version, 0) \
     MAKE_OBSOLETE(M, Bool, enable_debug_queries, false) \
@@ -13088,7 +13049,6 @@ grouping lanes on the device as there are readers, up to eight.
         {"24.8", true, false, "Use JSON type alias to create new JSON type"}) \
     MAKE_OBSOLETE(M, Bool, describe_extend_object_types, false) \
     MAKE_OBSOLETE(M, Bool, allow_experimental_object_type, false) \
-<<<<<<< HEAD
     MAKE_OBSOLETE(M, BoolAuto, insert_select_deduplicate, Field{"auto"}, \
         {"25.12", Field{"auto"}, Field{"auto"}, "New setting"}) \
     MAKE_OBSOLETE(M, Bool, use_text_index_dictionary_cache, false, \
@@ -13153,15 +13113,8 @@ grouping lanes on the device as there are readers, up to eight.
         {"26.5", false, false, "New setting to allow `from_zk` substitutions in dynamic disk configuration (the `disk()` function). Disabled by default."}) \
     MAKE_OBSOLETE(M, Bool, ai_function_allow_insecure_endpoint, false, \
         {"26.12", false, false, "Obsolete setting: replaced by the named collection key `allow_insecure_endpoint`."}, \
-        {"26.8", true, false, "AI functions now reject insecure (http) endpoints to remote hosts by default."})
-=======
-    MAKE_OBSOLETE(M, BoolAuto, insert_select_deduplicate, Field{"auto"}) \
-    MAKE_OBSOLETE(M, Bool, use_text_index_dictionary_cache, false) \
-    MAKE_OBSOLETE(M, Bool, query_plan_use_logical_join_step, true) \
-    MAKE_OBSOLETE(M, Bool, query_plan_use_new_logical_join_step, true) \
-    MAKE_OBSOLETE(M, UInt64, cloud_mode_database_engine, 1) \
+        {"26.8", true, false, "AI functions now reject insecure (http) endpoints to remote hosts by default."}) \
     MAKE_OBSOLETE(M, Bool, allow_retries_in_cluster_requests, false)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     /** The section above is for obsolete settings. Do not add anything there. */
 #endif /// __CLION_IDE__
 

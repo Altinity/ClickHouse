@@ -181,15 +181,9 @@ void StorageObjectStorageConfiguration::initialize(
     std::string disk_name;
     if (isDataLakeConfiguration())
     {
-<<<<<<< HEAD
-        const auto storage_settings = configuration_to_initialize.getDataLakeSettings();
+        const auto storage_settings = getDataLakeSettings();
         disk_name = (*storage_settings)[DataLakeStorageSetting::disk].changed
             ? (*storage_settings)[DataLakeStorageSetting::disk].value
-=======
-        const auto & storage_settings = getDataLakeSettings();
-        disk_name = storage_settings[DataLakeStorageSetting::disk].changed
-            ? storage_settings[DataLakeStorageSetting::disk].value
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             : "";
     }
     if (engine_args.empty() && table_id)
@@ -201,30 +195,23 @@ void StorageObjectStorageConfiguration::initialize(
                 "table location, while `disk` requires a path relative to its own root. "
                 "Specify the path in the table engine arguments explicitly");
 
-        engine_args = configuration_to_initialize.completeEngineArgsFromCatalog(*table_id, local_context);
+        engine_args = completeEngineArgsFromCatalog(*table_id, local_context);
     }
 
     if (!disk_name.empty())
-<<<<<<< HEAD
-        configuration_to_initialize.fromDisk(disk_name, engine_args, local_context, with_table_structure);
+        fromDisk(disk_name, engine_args, local_context, with_table_structure);
     else if (auto named_collection = tryGetNamedCollectionWithOverrides(
                  engine_args,
                  local_context,
-                 configuration_to_initialize.getSecretArgumentsSpec(),
+                 getSecretArgumentsSpec(),
                  true,
                  nullptr,
                  table_id,
                  /* settings= */ nullptr,
-                 configuration_to_initialize.is_replayed_definition))
-    {
-        configuration_to_initialize.fromNamedCollection(*named_collection, local_context);
-        configuration_to_initialize.named_collection_name = *getNamedCollectionName(engine_args);
-=======
-        fromDisk(disk_name, engine_args, local_context, with_table_structure);
-    else if (auto named_collection = tryGetNamedCollectionWithOverrides(engine_args, local_context, true, nullptr, table_id))
+                 is_replayed_definition))
     {
         fromNamedCollection(*named_collection, local_context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        named_collection_name = *getNamedCollectionName(engine_args);
 
         /// A base-URL setting (e.g. `s3_base`) rewrote a relative URL coming from the named
         /// collection. Materialize the resolved URL back into the engine args as a `url='...'`
@@ -234,15 +221,11 @@ void StorageObjectStorageConfiguration::initialize(
         /// out of the persisted arguments.
         if (!url_overridden_by_base_setting.empty())
             StorageURL::overrideURLInEngineArgs(
-<<<<<<< HEAD
                 engine_args,
-                configuration_to_initialize.url_overridden_by_base_setting,
+                url_overridden_by_base_setting,
                 local_context,
                 /*skip_userinfo=*/ true,
-                configuration_to_initialize.is_replayed_definition);
-=======
-                engine_args, url_overridden_by_base_setting, local_context, /*skip_userinfo=*/ true);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+                is_replayed_definition);
     }
     else
         fromAST(engine_args, local_context, with_table_structure);

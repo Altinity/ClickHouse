@@ -892,15 +892,13 @@ struct ContextSharedPart : boost::noncopyable
     mutable ThrottlerPtr distributed_cache_read_throttler;  /// A server-wide throttler for distributed cache read
     mutable ThrottlerPtr distributed_cache_write_throttler; /// A server-wide throttler for distributed cache write
 
-<<<<<<< HEAD
     /// The remote throttler passed as the parent of the distributed cache throttler above.
     /// Recorded because a Throttler exposes no way to read its parent back, and `setParent` is not
     /// thread safe, so a published throttler concurrent queries may be using cannot be re-parented.
     mutable ThrottlerPtr distributed_cache_read_throttler_parent;
     mutable ThrottlerPtr distributed_cache_write_throttler_parent;
-=======
+
     mutable ThrottlerPtr exports_throttler;                 /// A server-wide throttler for exports
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     MultiVersion<Macros> macros;                            /// Substitutions extracted from config.
     std::unique_ptr<DDLWorker> ddl_worker TSA_GUARDED_BY(mutex); /// Process ddl commands from zk.
@@ -1650,7 +1648,9 @@ struct ContextSharedPart : boost::noncopyable
         if (auto bandwidth = server_settings[ServerSetting::max_merges_bandwidth_for_server])
             merges_throttler = std::make_shared<Throttler>(bandwidth, ProfileEvents::MergesThrottlerBytes, ProfileEvents::MergesThrottlerSleepMicroseconds);
 
-<<<<<<< HEAD
+        if (auto bandwidth = server_settings[ServerSetting::max_exports_bandwidth_for_server])
+            exports_throttler = std::make_shared<Throttler>(bandwidth, ProfileEvents::ExportsThrottlerBytes, ProfileEvents::ExportsThrottlerSleepMicroseconds);
+
         // Distributed cache client throttling.
         // Note that distributed cache throttlers are inherited from remote throttlers because they are socket-level throttlers and use server bandwidth
         if (auto bandwidth = server_settings[ServerSetting::max_distributed_cache_read_bandwidth_for_server])
@@ -1668,10 +1668,6 @@ struct ContextSharedPart : boost::noncopyable
         }
         else
             distributed_cache_write_throttler = remote_write_throttler;
-=======
-        if (auto bandwidth = server_settings[ServerSetting::max_exports_bandwidth_for_server])
-            exports_throttler = std::make_shared<Throttler>(bandwidth, ProfileEvents::ExportsThrottlerBytes, ProfileEvents::ExportsThrottlerSleepMicroseconds);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 };
 
@@ -4874,7 +4870,7 @@ void Context::makeQueryContextForMutate(const MergeTreeSettings & merge_tree_set
 void Context::makeQueryContextForExportPart()
 {
     makeQueryContext();
-    classifier.reset(); // It is assumed that there are no active queries running using this classifier, otherwise this will lead to crashes
+    // makeQueryContext resets the scheduling group (and its classifier), nothing more to reset here
     // Export part operations don't have a specific workload setting, so we leave the default workload
 }
 
@@ -8372,7 +8368,6 @@ std::shared_ptr<Cluster> Context::getCluster(const std::string & cluster_name) c
     throw Exception(ErrorCodes::CLUSTER_DOESNT_EXIST, "Requested cluster '{}' not found", cluster_name);
 }
 
-<<<<<<< HEAD
 
 std::shared_ptr<Cluster> Context::getCluster(const std::string & cluster_name, bool treat_local_port_as_remote) const
 {
@@ -8410,9 +8405,6 @@ std::shared_ptr<Cluster> Context::getCluster(const std::string & cluster_name, b
     throw Exception(ErrorCodes::CLUSTER_DOESNT_EXIST, "Requested cluster '{}' not found", cluster_name);
 }
 
-
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 std::shared_ptr<Cluster> Context::tryGetCluster(const std::string & cluster_name) const
 {
     std::shared_ptr<Cluster> res = nullptr;
@@ -8528,13 +8520,6 @@ void Context::setClustersConfig(const ConfigurationPtr & config, bool enable_dis
     bool clusters_changed = false;
     {
         std::lock_guard lock(shared->clusters_mutex);
-<<<<<<< HEAD
-        if (enable_discovery && !shared->cluster_discovery)
-        {
-            shared->cluster_discovery = std::make_unique<ClusterDiscovery>(*config, getGlobalContext(), getMacros());
-        }
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
         /// Do not update clusters if this part of config wasn't changed.
         /// Note: clusters_config must be checked for null separately from clusters, because
@@ -8551,8 +8536,8 @@ void Context::setClustersConfig(const ConfigurationPtr & config, bool enable_dis
             = shared->clusters && shared->clusters_config
             && isSameConfiguration(*config, *shared->clusters_config, config_name);
 
-        const bool discovery_enabled
-            = ConfigHelper::getBool(*config, "allow_experimental_cluster_discovery") && enable_discovery;
+        /// `allow_experimental_cluster_discovery` is obsolete in this version: discovery is always allowed.
+        const bool discovery_enabled = enable_discovery;
 
         /// Validate discovery before creating the object or committing Clusters so a bad reload
         /// cannot leave clusters_config advanced while discovery stays on the previous view.
@@ -9587,13 +9572,11 @@ void Context::shutdown() TSA_NO_THREAD_SAFETY_ANALYSIS
     shared->shutdown();
 }
 
-<<<<<<< HEAD
 bool Context::isShutdownCalled() const
 {
     return shared->shutdown_called;
 }
 
-=======
 bool Context::stopSwarmMode()
 {
     bool expected_is_enabled = true;
@@ -9618,7 +9601,6 @@ bool Context::isSwarmModeEnabled() const
 {
     return shared->swarm_mode_enabled;
 }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 Context::ApplicationType Context::getApplicationType() const
 {

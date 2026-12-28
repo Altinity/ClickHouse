@@ -17,12 +17,8 @@ import pytz
 from avro.datafile import DataFileReader, DataFileWriter
 from avro.io import DatumReader, DatumWriter
 from pyiceberg.catalog import load_catalog
-<<<<<<< HEAD
 from pyiceberg.exceptions import NamespaceAlreadyExistsError
-from pyiceberg.partitioning import PartitionField, PartitionSpec
-=======
 from pyiceberg.partitioning import PartitionField, PartitionSpec, UNPARTITIONED_PARTITION_SPEC
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import SortField, SortOrder
 from pyiceberg.transforms import DayTransform, IdentityTransform
@@ -41,11 +37,8 @@ from helpers.cluster import ClickHouseCluster
 from helpers.config_cluster import minio_secret_key, minio_access_key
 from helpers.client import QueryRuntimeException
 from helpers.s3_tools import get_file_contents, list_s3_objects
-<<<<<<< HEAD
 from helpers.resource_soak import QueryLog, ResourceSampler, soak_iterations
-=======
 from helpers.test_tools import TSV
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 BASE_URL = "http://rest:8181/v1"
 
@@ -1005,7 +998,6 @@ def test_timestamps(started_cluster):
     assert node.query(f"SHOW CREATE TABLE {CATALOG_NAME}.`{root_namespace}.{table_name}`") == f"CREATE TABLE {CATALOG_NAME}.`{root_namespace}.{table_name}`\\n(\\n    `timestamp` Nullable(DateTime64(6)),\\n    `timestamptz` Nullable(DateTime64(6, \\'UTC\\'))\\n)\\nENGINE = Iceberg(\\'http://minio1:9001/warehouse-rest/data/\\', \\'minio\\', \\'[HIDDEN]\\')\n"
     assert node.query(f"SELECT * FROM {CATALOG_NAME}.`{root_namespace}.{table_name}`") == "2024-01-01 12:00:00.000000\t2024-01-01 12:00:00.000000\n"
 
-<<<<<<< HEAD
     berlin_catalog = f"{CATALOG_NAME}_berlin"
     create_clickhouse_iceberg_database(
         started_cluster,
@@ -1025,7 +1017,7 @@ def test_timestamps(started_cluster):
         f"SELECT count() FROM {berlin_table} WHERE timestamptz = '2024-01-01 13:00:00'"
     ) == "1\n"
     node.query(f"DROP DATABASE {berlin_catalog}")
-=======
+
     # Berlin - UTC+1 at winter
     # Istanbul - UTC+3 at winter
 
@@ -1071,7 +1063,6 @@ def test_timestamps(started_cluster):
     assert node.query(f"SELECT timezoneOf(timestamptz) FROM {CATALOG_NAME}.`{root_namespace}.{table_name}` LIMIT 1") == "UTC\n"
     assert node.query(f"SELECT timezoneOf(timestamptz) FROM {CATALOG_NAME}.`{root_namespace}.{table_name}` LIMIT 1 SETTINGS iceberg_timezone_for_timestamptz='UTC'") == "UTC\n"
     assert node.query(f"SELECT timezoneOf(timestamptz) FROM {CATALOG_NAME}.`{root_namespace}.{table_name}` LIMIT 1 SETTINGS iceberg_timezone_for_timestamptz='Europe/Berlin'") == "Europe/Berlin\n"
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 
 def test_insert(started_cluster):
@@ -3316,7 +3307,6 @@ def test_iceberg_file_progress_callback(started_cluster):
     )
 
 
-<<<<<<< HEAD
 def test_namespace_two_part_name_resolution(started_cluster):
     """
     A two-part name `X.T` in a table expression is read as table `T` of database `X`; the
@@ -4445,7 +4435,8 @@ def test_namespace_postgresql_wire(started_cluster):
         if conn is not None:
             conn.close()
         node.query(f"DROP USER IF EXISTS {user}")
-=======
+
+
 def test_namespace_filter(started_cluster):
     node = started_cluster.instances["node1"]
 
@@ -4662,7 +4653,6 @@ def _test_cluster_joins(started_cluster, join_mode):
     )
 
     assert res == "Jack\tBlack\nJack\tSilver\nJohn\tBlack\nJohn\tSilver\n"
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 
 def test_alter_database_settings_not_supported(started_cluster):

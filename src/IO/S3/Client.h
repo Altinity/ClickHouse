@@ -308,11 +308,7 @@ private:
 
     void updateURIForBucket(std::string_view bucket, S3::URI new_uri) const;
     std::optional<S3::URI> getURIFromError(const Aws::S3::S3Error & error) const;
-<<<<<<< HEAD
-    std::optional<Aws::S3::S3Error> updateURIForBucketForHead(std::string_view bucket) const;
-=======
-    std::optional<Aws::S3::S3Error> updateURIForBucketForHead(const std::string & bucket, const std::string & key) const;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    std::optional<Aws::S3::S3Error> updateURIForBucketForHead(std::string_view bucket, const Aws::String & key) const;
 
     Model::HeadObjectOutcome headObjectInternal(HeadObjectRequest & request) const;
 

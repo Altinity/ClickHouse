@@ -46,13 +46,9 @@ class ICatalog;
 namespace DB::Iceberg
 {
 
-<<<<<<< HEAD
 /// The Iceberg timestamps are UTC instants: the reference implementation reads and writes ORC with `useUTCTimestamp`,
 /// so the ORC time zones of the query do not apply.
 void useUTCForORCTimestamps(FormatSettings & settings);
-=======
-Iceberg::MetadataFileWithInfo getMetadataFileAndVersion(const std::string & path);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 void writeMessageToFile(
     const String & data,
@@ -154,7 +150,7 @@ struct TransformAndArgument
     std::optional<String> time_zone;
 };
 
-std::optional<TransformAndArgument> parseTransformAndArgument(const String & transform_name_src, const String & time_zone);
+std::optional<TransformAndArgument> parseTransformAndArgument(const String & transform_name_src, const String & time_zone = "");
 
 /// Maps a `PARTITION BY` alias of an Iceberg date transform (e.g. `toRelativeDayNum`) to its `iceberg*` function.
 String normalizeIcebergTransformFunctionName(const String & function_name);
@@ -267,7 +263,8 @@ struct CatalogMetadataFilePath
     String path;
 };
 
-CatalogMetadataFilePath getCatalogMetadataFilePath(const std::shared_ptr<DataLake::ICatalog> & catalog, const String & table_identifier);
+CatalogMetadataFilePath getCatalogMetadataFilePath(
+    const std::shared_ptr<DataLake::ICatalog> & catalog, const String & table_identifier, const ContextPtr & local_context);
 
 MetadataFileWithInfo getLatestMetadataFileAndVersionWithCatalog(
     const ObjectStoragePtr & object_storage,
@@ -311,19 +308,14 @@ bool isDefaultSortOrderOrderedAsInIceberg(const Poco::JSON::Object::Ptr & metada
 
 /// If `sort_description` is set, it receives the order over the key columns `sortBlockByKeyDescription` appends, NULLs placed per `null-order`.
 KeyDescription getSortingKeyDescriptionFromMetadata(
-<<<<<<< HEAD
     Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context, SortDescription * sort_description = nullptr);
-/// Sorts the block by the key `sort_description`, appending computed key columns under names no block column has; `result_sort_description` is pointed at the sort columns.
-void sortBlockByKeyDescription(Block & block, const KeyDescription & sort_description, SortDescription & result_sort_description, ContextPtr context);
-=======
-    Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context);
 /// Returns Iceberg/Spark-style display string for sort order, e.g. "id desc, hour(ts) asc".
 std::optional<String> getSortingKeyDisplayStringFromMetadata(
     Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema);
 std::optional<String> getPartitionKeyStringFromMetadata(
     Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context);
-void sortBlockByKeyDescription(Block & block, const KeyDescription & sort_description, ContextPtr context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+/// Sorts the block by the key `sort_description`, appending computed key columns under names no block column has; `result_sort_description` is pointed at the sort columns.
+void sortBlockByKeyDescription(Block & block, const KeyDescription & sort_description, SortDescription & result_sort_description, ContextPtr context);
 
 void forEachAvroEntry(
     const String & filename,

@@ -121,12 +121,9 @@ void StorageFileCluster::updateQueryToSendIfNeeded(
     DB::ASTPtr & query,
     const StorageSnapshotPtr & storage_snapshot,
     const DB::ContextPtr & context,
-<<<<<<< HEAD
     const String & target_cluster_name,
-    bool add_structure_and_format)
-=======
+    bool add_structure_and_format,
     bool /*make_cluster_function*/)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     auto * table_function = extractTableFunctionFromSelectQuery(query);
     if (!table_function)
@@ -162,14 +159,16 @@ public:
         const NamesAndTypesList & virtual_columns,
         const NamesAndTypesList & hive_partition_columns_to_read_from_file_path,
         const ContextPtr & context,
-        bool distributed_processing = false)
+        bool distributed_processing = false,
+        const String & path_in_archive = {})
         : iterator(files
             , archive_info
             , predicate
             , virtual_columns
             , hive_partition_columns_to_read_from_file_path
             , context
-            , distributed_processing) {}
+            , distributed_processing
+            , path_in_archive) {}
 
     ~FileTaskIterator() override = default;
 
@@ -193,35 +192,17 @@ RemoteQueryExecutor::Extension StorageFileCluster::getTaskIteratorExtension(
     checkWriteAccessIfFilesAreRenamed(context);
     checkWriteAccessIfErrorsAreRecorded(context);
 
-<<<<<<< HEAD
     /// A task is a whole archive: the worker reads the entries of it that match the path.
-    auto iterator = std::make_shared<StorageFileSource::FilesIterator>(
+    auto callback = std::make_shared<FileTaskIterator>(
         paths,
         archive_info,
         predicate,
         metadata->virtuals.getSampleBlock(VirtualsKind::All, VirtualsMaterializationPlace::Reader).getNamesAndTypesList(),
-        hive_partition_columns_to_read_from_file_path,
+        getHivePartitionColumnsWithoutVirtuals(metadata),
         context,
         /* distributed_processing = */ false,
-        archive_info && archive_info->isSingleFileRead() ? archive_info->path_in_archive : String{});
-    auto next_callback = [iter = std::move(iterator)](size_t, const std::atomic_bool &) mutable -> ClusterFunctionReadTaskResponsePtr
-    {
-        auto file = iter->next();
-        if (file.empty())
-            return std::make_shared<ClusterFunctionReadTaskResponse>();
-        return std::make_shared<ClusterFunctionReadTaskResponse>(std::move(file));
-    };
-    auto callback = std::make_shared<TaskIterator>(std::move(next_callback));
-=======
-    auto callback = std::make_shared<FileTaskIterator>(
-        paths,
-        std::nullopt,
-        predicate,
-        metadata->virtuals.getSampleBlock(VirtualsKind::All, VirtualsMaterializationPlace::Reader).getNamesAndTypesList(),
-        getHivePartitionColumnsWithoutVirtuals(metadata),
-        context
+        archive_info && archive_info->isSingleFileRead() ? archive_info->path_in_archive : String{}
     );
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     return RemoteQueryExecutor::Extension{.task_iterator = std::move(callback)};
 }
 

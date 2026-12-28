@@ -115,12 +115,8 @@ namespace DatabaseDataLakeSetting
     extern const DatabaseDataLakeSettingsSecretString onelake_refresh_token;
     extern const DatabaseDataLakeSettingsBool onelake_use_blob_endpoint;
     extern const DatabaseDataLakeSettingsString dlf_access_key_id;
-<<<<<<< HEAD
     extern const DatabaseDataLakeSettingsSecretString dlf_access_key_secret;
-=======
-    extern const DatabaseDataLakeSettingsString dlf_access_key_secret;
     extern const DatabaseDataLakeSettingsString namespaces;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     extern const DatabaseDataLakeSettingsString google_project_id;
     extern const DatabaseDataLakeSettingsString google_service_account;
     extern const DatabaseDataLakeSettingsString google_metadata_service;
@@ -463,14 +459,10 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                 settings[DatabaseDataLakeSetting::auth_header].value,
                 settings[DatabaseDataLakeSetting::oauth_server_uri].value,
                 settings[DatabaseDataLakeSetting::oauth_server_use_request_body].value,
-<<<<<<< HEAD
                 settings[DatabaseDataLakeSetting::flat_namespaces].value,
+                settings[DatabaseDataLakeSetting::namespaces].value,
                 Context::getGlobalContextInstance(),
                 snapshot_loading_mode);
-=======
-                settings[DatabaseDataLakeSetting::namespaces].value,
-                Context::getGlobalContextInstance());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             break;
         }
         case DB::DatabaseDataLakeCatalogType::ICEBERG_DELTA_SHARING:
@@ -485,14 +477,10 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                 settings[DatabaseDataLakeSetting::auth_header].value,
                 settings[DatabaseDataLakeSetting::oauth_server_uri].value,
                 settings[DatabaseDataLakeSetting::oauth_server_use_request_body].value,
-<<<<<<< HEAD
                 settings[DatabaseDataLakeSetting::flat_namespaces].value,
+                settings[DatabaseDataLakeSetting::namespaces].value,
                 Context::getGlobalContextInstance(),
                 snapshot_loading_mode);
-=======
-                settings[DatabaseDataLakeSetting::namespaces].value,
-                Context::getGlobalContextInstance());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             break;
         }
         case DB::DatabaseDataLakeCatalogType::ICEBERG_HORIZON:
@@ -508,14 +496,10 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                 settings[DatabaseDataLakeSetting::auth_header].value,
                 settings[DatabaseDataLakeSetting::oauth_server_uri].value,
                 settings[DatabaseDataLakeSetting::oauth_server_use_request_body].value,
-<<<<<<< HEAD
                 settings[DatabaseDataLakeSetting::flat_namespaces].value,
+                settings[DatabaseDataLakeSetting::namespaces].value,
                 Context::getGlobalContextInstance(),
                 snapshot_loading_mode);
-=======
-                settings[DatabaseDataLakeSetting::namespaces].value,
-                Context::getGlobalContextInstance());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             break;
         }
         case DB::DatabaseDataLakeCatalogType::ICEBERG_ONELAKE:
@@ -536,14 +520,10 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                 onelake_auth_scope,
                 settings[DatabaseDataLakeSetting::oauth_server_uri].value,
                 settings[DatabaseDataLakeSetting::oauth_server_use_request_body].value,
-<<<<<<< HEAD
                 settings[DatabaseDataLakeSetting::flat_namespaces].value,
+                settings[DatabaseDataLakeSetting::namespaces].value,
                 Context::getGlobalContextInstance(),
                 snapshot_loading_mode);
-=======
-                settings[DatabaseDataLakeSetting::namespaces].value,
-                Context::getGlobalContextInstance());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             break;
         }
         case DB::DatabaseDataLakeCatalogType::ICEBERG_BIGLAKE:
@@ -567,11 +547,8 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                 google_adc_client_secret,
                 google_adc_refresh_token,
                 google_adc_quota_project_id,
-<<<<<<< HEAD
                 google_service_account_key,
-=======
                 settings[DatabaseDataLakeSetting::namespaces].value,
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
                 Context::getGlobalContextInstance(),
                 allow_server_credentials_in_user_queries,
                 snapshot_loading_mode);
@@ -585,6 +562,7 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                     settings[DatabaseDataLakeSetting::warehouse].value,
                     url,
                     settings[DatabaseDataLakeSetting::catalog_credential].value,
+                    settings[DatabaseDataLakeSetting::namespaces].value,
                     Context::getGlobalContextInstance());
                 break;
             }
@@ -597,16 +575,11 @@ std::shared_ptr<DataLake::ICatalog> DatabaseDataLake::createCatalog(const Databa
                 settings[DatabaseDataLakeSetting::warehouse].value,
                 url,
                 settings[DatabaseDataLakeSetting::catalog_credential].value,
-<<<<<<< HEAD
                 unity_auth_scope,
                 settings[DatabaseDataLakeSetting::auth_header].value,
                 settings[DatabaseDataLakeSetting::oauth_server_uri].value,
                 Context::getGlobalContextInstance(),
                 snapshot_loading_mode);
-=======
-                settings[DatabaseDataLakeSetting::namespaces].value,
-                Context::getGlobalContextInstance());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             break;
         }
 
@@ -1541,15 +1514,9 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
     if (with_vended_credentials)
         table_metadata = table_metadata.withStorageCredentials();
 
-<<<<<<< HEAD
-    if (!catalog->tryGetTableMetadata(namespace_name, table_name, table_metadata))
+    if (!catalog->tryGetTableMetadata(namespace_name, table_name, context_, table_metadata))
     {
         evictStatefulTable(name);
-=======
-    auto [namespace_name, table_name] = DataLake::parseTableName(name);
-
-    if (!catalog->tryGetTableMetadata(namespace_name, table_name, context_, table_metadata))
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         return nullptr;
     }
     if (ignore_if_not_iceberg && !table_metadata.isDefaultReadableTable())
@@ -1708,32 +1675,9 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
         return catalog->getCredentialsConfigurationCallback(storage_id, table_metadata);
     };
 
-<<<<<<< HEAD
-    if (can_use_parallel_replicas && !is_secondary_query && !context_->isSQLSecurityOverriddenBody())
-    {
-        auto storage_id = StorageID(getDatabaseName(), name, table_uuid);
-        auto storage_cluster = std::make_shared<StorageObjectStorageCluster>(
-            parallel_replicas_cluster_name,
-            configuration,
-            configuration->createObjectStorage(context_copy, /* is_readonly */ false, get_credentials_refresh_callback(storage_id)),
-            storage_id,
-            columns,
-            ConstraintsDescription{},
-            nullptr,
-            context_,
-            /// Use is_table_function = true,
-            /// because this table is actually stateless like a table function.
-            /* is_table_function */true,
-            getFormatSettings(context_copy),
-            catalog);
-=======
-    const auto catalog_uuid = table_metadata.getTableUUID();
-    const UUID table_uuid = catalog_uuid ? parseFromString<UUID>(*catalog_uuid) : UUIDHelpers::Nil;
-
     std::string cluster_name = configuration->isClusterSupported() ? settings[DatabaseDataLakeSetting::object_storage_cluster].value : "";
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
-    if (cluster_name.empty() && can_use_parallel_replicas && !is_secondary_query)
+    if (cluster_name.empty() && can_use_parallel_replicas && !is_secondary_query && !context_->isSQLSecurityOverriddenBody())
         cluster_name = parallel_replicas_cluster_name;
 
     auto storage_cluster = std::make_shared<StorageObjectStorageCluster>(
@@ -1752,26 +1696,15 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
         catalog,
         /* if_not_exists*/true,
         /* is_datalake_query*/true,
-<<<<<<< HEAD
-        distributed_processing,
-        /* partition_by */nullptr,
-        /* order_by */nullptr,
         /// A normal catalog table is stateless like a table function. A compaction-enabled
         /// (stateful) table is long-lived instead, so it eagerly initializes its metadata and
         /// refreshes it via update() on each access, and can run a background-compaction assignee.
         /* is_table_function */!want_stateful,
         /* lazy_init */!want_stateful);
-=======
-        /// Use is_table_function = true,
-        /// because this table is actually stateless like a table function.
-        /* is_table_function */true,
-        /* lazy_init */true);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     if (context_->hasQueryContext() && context_->getSettingsRef()[Setting::log_queries])
         context_->getQueryContext()->addQueryFactoriesInfo(Context::QueryLogFactories::Storage, storage_cluster->getName());
 
-<<<<<<< HEAD
     if (want_stateful)
     {
         StoragePtr cached_storage;
@@ -1786,13 +1719,13 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
             if (!settings_changed)
             {
                 auto [it, inserted] = stateful_tables.emplace(
-                    name, StatefulTable{result_storage, table_endpoint, table_uuid, settings_version});
+                    name, StatefulTable{storage_cluster, table_endpoint, table_uuid, settings_version});
                 if (inserted)
                 {
                     try
                     {
                         /// Only schedules the background jobs, so it does not hold the lock for long.
-                        result_storage->startup();
+                        storage_cluster->startup();
                     }
                     catch (...)
                     {
@@ -1817,11 +1750,10 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
         }
     }
 
-    return result_storage;
-=======
-    storage_cluster->startup();
+    /// A stateful table is started above, under the lock, together with caching it.
+    if (!want_stateful)
+        storage_cluster->startup();
     return storage_cluster;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 void DatabaseDataLake::createTable(
@@ -2657,7 +2589,7 @@ void registerDatabaseDataLake(DatabaseFactory & factory)
     /// right now we assume it's a S3 url
     auto secret_arguments = s3DatabaseSecretArguments();
     secret_arguments.secret_settings = DataLake::settingsToHide();
-    factory.registerDatabase("DataLakeCatalog", create_fn, std::move(secret_arguments), {
+    factory.registerDatabase("DataLakeCatalog", create_fn, secret_arguments, {
         .supports_arguments = true,
         .supports_settings = true,
         .is_external = true,
@@ -2867,10 +2799,11 @@ SELECT count() from database_name.table_name;
 )DOCS_MD",
         .syntax = "ENGINE = DataLakeCatalog('catalog_url'[, 'user', 'password']) SETTINGS catalog_type = '...'",
         .related = {}});
-    factory.registerDatabase("Iceberg", create_fn, {
+    factory.registerDatabase("Iceberg", create_fn, std::move(secret_arguments), {
         .supports_arguments = true,
         .supports_settings = true,
         .is_external = true,
+        .has_builtin_setting_fn = DatabaseDataLakeSettings::hasBuiltin,
     }, Documentation{
         .description = R"DOCS_MD(
 The `Iceberg` database engine is the legacy name of [`DataLakeCatalog`](/engines/database-engines/datalake)

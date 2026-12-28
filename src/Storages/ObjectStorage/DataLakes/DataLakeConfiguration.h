@@ -18,14 +18,10 @@
 #include <Storages/ObjectStorage/HDFS/Configuration.h>
 #include <Storages/ObjectStorage/Local/Configuration.h>
 #include <Storages/ObjectStorage/S3/Configuration.h>
-<<<<<<< HEAD
 #if USE_AWS_S3 && USE_GOOGLE_CLOUD
 #include <Storages/ObjectStorage/GCS/Configuration.h>
 #endif
-#include <Storages/ObjectStorage/StorageObjectStorage.h>
-=======
 #include <Storages/ObjectStorage/StorageObjectStorageConfiguration.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Storages/StorageFactory.h>
 #include <Storages/ColumnsDescription.h>
 #include <Formats/FormatFilterInfo.h>
@@ -72,31 +68,19 @@ namespace DataLakeStorageSetting
     extern const DataLakeStorageSettingsDatabaseDataLakeCatalogType storage_catalog_type;
     extern const DataLakeStorageSettingsString object_storage_endpoint;
     extern const DataLakeStorageSettingsString storage_aws_access_key_id;
-<<<<<<< HEAD
     extern const DataLakeStorageSettingsSecretString storage_aws_secret_access_key;
-=======
-    extern const DataLakeStorageSettingsString storage_aws_secret_access_key;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     extern const DataLakeStorageSettingsString storage_region;
     extern const DataLakeStorageSettingsString storage_aws_role_arn;
     extern const DataLakeStorageSettingsString storage_aws_role_session_name;
     extern const DataLakeStorageSettingsString storage_catalog_url;
     extern const DataLakeStorageSettingsString storage_warehouse;
-<<<<<<< HEAD
     extern const DataLakeStorageSettingsSecretString storage_catalog_credential;
 
     extern const DataLakeStorageSettingsString storage_auth_scope;
     extern const DataLakeStorageSettingsSecretString storage_auth_header;
     extern const DataLakeStorageSettingsString storage_oauth_server_uri;
     extern const DataLakeStorageSettingsBool storage_oauth_server_use_request_body;
-=======
-    extern const DataLakeStorageSettingsString storage_catalog_credential;
-    extern const DataLakeStorageSettingsString storage_auth_scope;
-    extern const DataLakeStorageSettingsString storage_auth_header;
-    extern const DataLakeStorageSettingsString storage_oauth_server_uri;
-    extern const DataLakeStorageSettingsBool storage_oauth_server_use_request_body;
     extern const DataLakeStorageSettingsString iceberg_metadata_file_path;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 struct FormatParserSharedResources;
@@ -612,6 +596,7 @@ public:
     {
         auto res = BaseStorageConfiguration::createArgsWithAccessData();
 
+        std::lock_guard lock(settings_mutex);
         auto iceberg_metadata_file_path = (*settings)[DataLakeStorageSetting::iceberg_metadata_file_path];
 
         if (iceberg_metadata_file_path.changed)
@@ -738,7 +723,6 @@ using StorageS3IcebergConfiguration = DataLakeConfiguration<StorageS3Configurati
 using StorageS3PaimonConfiguration = DataLakeConfiguration<StorageS3Configuration, PaimonMetadata>;
 #endif
 
-<<<<<<< HEAD
 #if USE_AWS_S3 && USE_GOOGLE_CLOUD
 /// Iceberg on a native GCS backend. Reaching it requires a `gcs` disk, which can only be created with the
 /// experimental `use_native_gcs` setting, so the feature gate is the disk's. An Iceberg table on GCS remains
@@ -746,10 +730,7 @@ using StorageS3PaimonConfiguration = DataLakeConfiguration<StorageS3Configuratio
 using StorageGCSIcebergConfiguration = DataLakeConfiguration<StorageGCSConfiguration, IcebergMetadata>;
 #endif
 
-#if USE_AZURE_BLOB_STORAGE
-=======
 #    if USE_AZURE_BLOB_STORAGE
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 using StorageAzureIcebergConfiguration = DataLakeConfiguration<StorageAzureConfiguration, IcebergMetadata>;
 using StorageAzurePaimonConfiguration = DataLakeConfiguration<StorageAzureConfiguration, PaimonMetadata>;
 #endif
@@ -780,7 +761,18 @@ public:
         const StorageID * table_id = nullptr) override
     {
         createDynamicConfiguration(engine_args, local_context);
-        getImpl().initialize(engine_args, local_context, with_table_structure, table_id);
+
+        /// The state is read through the implementation, so it is handed to it before the initialization.
+        auto & impl_ref = getImpl();
+        impl_ref.is_replayed_definition = is_replayed_definition;
+        impl_ref.arguments_from_stored_definition = arguments_from_stored_definition;
+        impl_ref.is_loading_from_existing_metadata = is_loading_from_existing_metadata;
+        impl_ref.is_create_query = is_create_query;
+        impl_ref.force_anonymous_load_fallback = force_anonymous_load_fallback;
+
+        impl_ref.initialize(engine_args, local_context, with_table_structure, table_id);
+
+        named_collection_name = impl_ref.named_collection_name;
     }
 
     ObjectStorageType getType() const override { return getImpl().getType(); }
@@ -789,19 +781,26 @@ public:
     std::string getEngineName() const override { return getImpl().getEngineName(); }
     std::string getNamespaceType() const override { return getImpl().getNamespaceType(); }
 
+    SecretArgumentsSpec getSecretArgumentsSpec() const override { return getImpl().getSecretArgumentsSpec(); }
+
     Path getRawPath() const override { return getImpl().getRawPath(); }
     void setRawPath(const Path & path) override { getImpl().setRawPath(path); }
-    const String & getRawURI() const override { return getImpl().getRawURI(); }
+    String getRawURI() const override { return getImpl().getRawURI(); }
+    String getURIForAccessCheck(const String & write_path) const override { return getImpl().getURIForAccessCheck(write_path); }
     const Path & getPathForRead() const override { return getImpl().getPathForRead(); }
     Path getPathForWrite(const std::string & partition_id) const override { return getImpl().getPathForWrite(partition_id); }
+    Path getPathForWrite(const std::string & partition_id, const std::string & filename_override) const override
+        { return getImpl().getPathForWrite(partition_id, filename_override); }
 
     void setPathForRead(const Path & path) override { getImpl().setPathForRead(path); }
 
-    const Paths & getPaths() const override { return getImpl().getPaths(); }
+    Paths getPaths() const override { return getImpl().getPaths(); }
     void setPaths(const Paths & paths) override { getImpl().setPaths(paths); }
+    void addPath(const Path & path) override { getImpl().addPath(path); }
 
     String getDataSourceDescription() const override { return getImpl().getDataSourceDescription(); }
     String getNamespace() const override { return getImpl().getNamespace(); }
+    String getDataSourceDescriptionForNamespace(const String & name) const override { return getImpl().getDataSourceDescriptionForNamespace(name); }
 
     StorageObjectStorageQuerySettings getQuerySettings(const ContextPtr & context) const override
         { return getImpl().getQuerySettings(context); }
@@ -824,9 +823,21 @@ public:
     bool isStaticConfiguration() const override { return getImpl().isStaticConfiguration(); }
 
     bool isDataLakeConfiguration() const override { return getImpl().isDataLakeConfiguration(); }
+    bool isIcebergConfiguration() const override { return getImpl().isIcebergConfiguration(); }
+    bool isDeltaLakeConfiguration() const override { return getImpl().isDeltaLakeConfiguration(); }
+
+    bool supportsFullyQualifiedPaths() const override { return getImpl().supportsFullyQualifiedPaths(); }
+
+    void setSourceAccessCheck(SourceAccessCheck check) override { getImpl().setSourceAccessCheck(std::move(check)); }
+    const SourceAccessCheck & getSourceAccessCheck() const override { return getImpl().getSourceAccessCheck(); }
+    bool isSourceAccessFiltered() const override { return getImpl().isSourceAccessFiltered(); }
 
     bool supportsTotalRows(ContextPtr context, ObjectStorageType storage_type) const override { return getImpl().supportsTotalRows(context, storage_type); }
-    std::optional<size_t> totalRows(ContextPtr context) override { return getImpl().totalRows(context); }
+    std::optional<size_t> totalRows(ContextPtr context, const std::optional<DataLakeTableStateSnapshot> & state) override
+        { return getImpl().totalRows(context, state); }
+    std::optional<MinMaxCountStatistics> getMinMaxCountStatistics(
+        const MinMaxCountColumns & columns, ContextPtr context, const std::optional<DataLakeTableStateSnapshot> & state) override
+        { return getImpl().getMinMaxCountStatistics(columns, context, state); }
     bool supportsTotalBytes(ContextPtr context, ObjectStorageType storage_type) const override { return getImpl().supportsTotalBytes(context, storage_type); }
     std::optional<size_t> totalBytes(ContextPtr context) override { return getImpl().totalBytes(context); }
     bool isDataSortedBySortingKey(StorageMetadataPtr storage_metadata, ContextPtr context) const override
@@ -922,16 +933,30 @@ public:
 
     SinkToStoragePtr write(
         SharedHeader sample_block,
+        StorageMetadataPtr metadata_snapshot,
         const StorageID & table_id,
         ObjectStoragePtr object_storage,
         const std::optional<FormatSettings> & format_settings,
         ContextPtr context,
         std::shared_ptr<DataLake::ICatalog> catalog) override
     {
-        return getImpl().write(sample_block, table_id, object_storage, format_settings, context, catalog);
+        return getImpl().write(sample_block, metadata_snapshot, table_id, object_storage, format_settings, context, catalog);
+    }
+
+    StorageWriteSessionPtr beginWrite(
+        SharedHeader sample_block,
+        StorageMetadataPtr metadata_snapshot,
+        const StorageID & table_id,
+        ObjectStoragePtr object_storage,
+        const std::optional<FormatSettings> & format_settings,
+        ContextPtr context,
+        std::shared_ptr<DataLake::ICatalog> catalog) override
+    {
+        return getImpl().beginWrite(sample_block, metadata_snapshot, table_id, object_storage, format_settings, context, catalog);
     }
 
     bool supportsDelete() const override { return getImpl().supportsDelete(); }
+    bool supportsTruncate() const override { return getImpl().supportsTruncate(); }
     void mutate(const MutationCommands & commands,
         ContextPtr context,
         StoragePtr storage_ptr,
@@ -958,7 +983,9 @@ public:
         getImpl().alter(object_storage, params, context, storage_id, catalog);
     }
 
-    const DataLakeStorageSettings & getDataLakeSettings() const override { return getImpl().getDataLakeSettings(); }
+    DataLakeStorageSettingsPtr getDataLakeSettings() const override { return getImpl().getDataLakeSettings(); }
+    void setDataLakeSettings(ContextPtr context, DataLakeStorageSettingsPtr new_settings) override
+        { getImpl().setDataLakeSettings(context, std::move(new_settings)); }
 
     ASTPtr createArgsWithAccessData() const override
     {
@@ -986,7 +1013,8 @@ public:
                 args_copy.erase(args_copy.begin());
             }
 
-            if (auto named_collection = tryGetNamedCollectionWithOverrides(args_copy, context))
+            /// Only the type is looked up here; the overrides are checked with the spec of the engine in `initialize`.
+            if (auto named_collection = tryGetNamedCollectionWithOverrides(args_copy, context, SecretArgumentsSpec{}))
             {
                 if (named_collection->has(storage_type_name))
                 {
@@ -1081,14 +1109,66 @@ public:
     std::shared_ptr<DataLake::ICatalog> getCatalog(ContextPtr context, const StorageID & table_id) const override
         { return getImpl().getCatalog(context, table_id); }
 
-    bool optimize(ObjectStoragePtr object_storage, const StorageMetadataPtr & metadata_snapshot, ContextPtr context, const std::optional<FormatSettings> & format_settings) override
-        { return getImpl().optimize(object_storage, metadata_snapshot, context, format_settings); }
+    ColumnMapperPtr getCurrentSchemaColumnMapperForFilters(StorageMetadataPtr storage_metadata_snapshot, ContextPtr context) const override
+        { return getImpl().getCurrentSchemaColumnMapperForFilters(storage_metadata_snapshot, context); }
+
+    ASTs completeEngineArgsFromCatalog(const StorageID & table_id, ContextPtr context) override
+        { return getImpl().completeEngineArgsFromCatalog(table_id, context); }
+
+    std::string getMetadataLocationURI() const override { return getImpl().getMetadataLocationURI(); }
+
+    bool optimize(
+        ObjectStoragePtr object_storage,
+        const StorageMetadataPtr & metadata_snapshot,
+        ContextPtr context,
+        const std::optional<FormatSettings> & format_settings,
+        std::shared_ptr<DataLake::ICatalog> catalog) override
+        { return getImpl().optimize(object_storage, metadata_snapshot, context, format_settings, catalog); }
+
+    void checkAlterPartitionIsPossible(ObjectStoragePtr object_storage, ContextPtr context, const PartitionCommands & commands) override
+        { getImpl().checkAlterPartitionIsPossible(object_storage, context, commands); }
+
+    Pipe alterPartition(
+        ObjectStoragePtr object_storage,
+        const PartitionCommands & commands,
+        ContextPtr context,
+        std::shared_ptr<DataLake::ICatalog> catalog,
+        StorageID storage_id) override
+        { return getImpl().alterPartition(object_storage, commands, std::move(context), catalog, std::move(storage_id)); }
+
+    void setExplicitMetadataFilePath(const String & path) override { getImpl().setExplicitMetadataFilePath(path); }
+    std::map<String, String> getExplicitRequestSettings() const override { return getImpl().getExplicitRequestSettings(); }
+    bool supportsCreateFromExistingTableInCatalog() const override { return getImpl().supportsCreateFromExistingTableInCatalog(); }
 
     bool supportsPrewhere() const override { return getImpl().supportsPrewhere(); }
+    bool supportsLazyMaterialization(StorageMetadataPtr storage_metadata_snapshot, ContextPtr context) const override
+        { return getImpl().supportsLazyMaterialization(storage_metadata_snapshot, context); }
+    std::optional<DataLakeReadEstimate>
+    estimateRead(StorageMetadataPtr storage_metadata_snapshot, const ActionsDAG * filter, const Names & column_names, ContextPtr context) const override
+        { return getImpl().estimateRead(storage_metadata_snapshot, filter, column_names, context); }
+    bool dataFilesAreImmutable() const override { return getImpl().dataFilesAreImmutable(); }
 
     void drop(ContextPtr context) override { getImpl().drop(context); }
 
+    bool isBackgroundExecutable() const override { return getImpl().isBackgroundExecutable(); }
+    bool scheduleDataProcessingJob(BackgroundJobsAssignee & assignee, StorageObjectStorage & storage_object_storage) override
+        { return getImpl().scheduleDataProcessingJob(assignee, storage_object_storage); }
+    void finishAllBackgroundJobs() override { getImpl().finishAllBackgroundJobs(); }
+    Int32 getBiasBackoffSeconds() const override { return getImpl().getBiasBackoffSeconds(); }
+
+    bool isClusterSupported() const override { return getImpl().isClusterSupported(); }
+
 protected:
+    /// The list of paths is kept by the implementation, see `getPaths`.
+    const Paths & getPathsImpl() const override TSA_REQUIRES_SHARED(paths_mutex)
+    {
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The paths of a dynamic DataLake storage are kept by its implementation");
+    }
+    void setPathsImpl(const Paths &) override TSA_REQUIRES(paths_mutex)
+    {
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The paths of a dynamic DataLake storage are kept by its implementation");
+    }
+
     void createDynamicConfiguration(ASTs & args, ContextPtr context)
     {
         ObjectStorageType type = extractDynamicStorageType(args, context, nullptr, false);
@@ -1153,11 +1233,7 @@ using StorageS3DeltaLakeConfiguration = DataLakeConfiguration<StorageS3Configura
 using StorageAzureDeltaLakeConfiguration = DataLakeConfiguration<StorageAzureConfiguration, DeltaLakeMetadataDeltaKernel>;
 #endif
 
-<<<<<<< HEAD
-using StorageLocalDeltaLakeConfiguration = DataLakeConfiguration<StorageLocalConfiguration, DeltaLakeMetadataDeltaKernel>;
-=======
-using StorageLocalDeltaLakeConfiguration = DataLakeConfiguration<StorageLocalConfiguration, DeltaLakeMetadata, /* is_cluster_supported */ false>;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+using StorageLocalDeltaLakeConfiguration = DataLakeConfiguration<StorageLocalConfiguration, DeltaLakeMetadataDeltaKernel, /* is_cluster_supported */ false>;
 
 #endif
 

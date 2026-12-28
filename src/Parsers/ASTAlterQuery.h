@@ -212,13 +212,11 @@ public:
 
     bool first = false;         /// option for ADD_COLUMN, MODIFY_COLUMN
 
-<<<<<<< HEAD
     bool on_local_group = false; /// for `MODIFY SETTING ... ON LOCAL GROUP`
-=======
+
     /// To distinguish REPLACE and ATTACH PARTITION partition FROM db.table.
     /// Grouped with the flags above to fit in their padding.
     bool replace = true;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DataDestinationType move_destination_type{}; /// option for MOVE PART/PARTITION
 

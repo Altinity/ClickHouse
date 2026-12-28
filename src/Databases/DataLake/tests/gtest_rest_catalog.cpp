@@ -652,6 +652,7 @@ std::shared_ptr<RestCatalog> makeRestCatalog(
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         snapshot_loading_mode);
 }
@@ -666,7 +667,7 @@ bool loadTableRequestsReferencedSnapshots(CatalogShape shape, DB::DatabaseDataLa
     auto catalog = makeRestCatalog(server, context, snapshot_loading_mode);
 
     auto metadata = TableMetadata().withLocation();
-    EXPECT_TRUE(catalog->tryGetTableMetadata("namespace", "snapshots_table", metadata));
+    EXPECT_TRUE(catalog->tryGetTableMetadata("namespace", "snapshots_table", context, metadata));
     EXPECT_EQ(counters.load_table_refs.load() + counters.load_table_without_snapshots_param.load(), 1u);
     return counters.load_table_refs.load() == 1;
 }
@@ -695,14 +696,10 @@ bool restCatalogEmpty(CatalogShape shape, bool flat_namespaces = false)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         flat_namespaces,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     return catalog.empty();
 }
@@ -722,6 +719,7 @@ DataLake::ICatalog::Namespaces restCatalogNamespaces(CatalogShape shape, bool fl
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
         flat_namespaces,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
 
@@ -742,14 +740,10 @@ bool deltaSharingCatalogEmpty(CatalogShape shape)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     return catalog.empty();
 }
@@ -797,6 +791,7 @@ TEST(RestCatalog, RejectedClientCredentialsReportTheOAuthError)
             /* oauth_server_uri */"",
             /* oauth_server_use_request_body */true,
             /* flat_namespaces */false,
+            /* namespaces */"*",
             context,
             DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
         FAIL() << "expected the rejected client credentials to fail the catalog construction";
@@ -876,14 +871,10 @@ TEST(RestCatalog, TryGetTableMetadataDistinguishesMissingTableFromOtherErrors)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     auto existing = TableMetadata().withLocation();
     EXPECT_TRUE(catalog.tryGetTableMetadata("namespace", "table_a", context, existing));
@@ -919,14 +910,10 @@ TEST(RestCatalog, TryGetTableMetadataAuthErrorPropagates)
         /* auth_scope */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     TableMetadata metadata;
     try
@@ -952,7 +939,7 @@ TEST(RestCatalog, LoadTableSendsNoSnapshotsParameterByDefault)
     auto catalog = makeRestCatalog(server, context);
 
     auto metadata = TableMetadata().withLocation();
-    EXPECT_TRUE(catalog->tryGetTableMetadata("namespace", "snapshots_table", metadata));
+    EXPECT_TRUE(catalog->tryGetTableMetadata("namespace", "snapshots_table", context, metadata));
     EXPECT_EQ(metadata.getLocation(), "s3://bucket/snapshots_table");
     EXPECT_EQ(counters.load_table_without_snapshots_param.load(), 1u);
     EXPECT_EQ(counters.load_table_refs.load(), 0u);
@@ -967,7 +954,7 @@ TEST(RestCatalog, LoadTableRequestsReferencedSnapshotsWhenConfigured)
     auto catalog = makeRestCatalog(server, context, DB::DatabaseDataLakeSnapshotLoadingMode::REFS);
 
     auto metadata = TableMetadata().withLocation().withDataLakeSpecificProperties();
-    EXPECT_TRUE(catalog->tryGetTableMetadata("namespace", "snapshots_table", metadata));
+    EXPECT_TRUE(catalog->tryGetTableMetadata("namespace", "snapshots_table", context, metadata));
     EXPECT_EQ(metadata.getLocation(), "s3://bucket/snapshots_table");
     const auto properties = metadata.getDataLakeSpecificProperties();
     ASSERT_TRUE(properties.has_value());
@@ -1070,6 +1057,7 @@ TEST(RestCatalog, WritesFollowTheUriOverride)
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
 
@@ -1106,17 +1094,18 @@ TEST(RestCatalog, TryGetTableMetadataChecksTheSchemas)
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
 
     auto valid = TableMetadata().withSchema();
-    EXPECT_TRUE(catalog.tryGetTableMetadata("namespace", "valid_schema_table", valid));
+    EXPECT_TRUE(catalog.tryGetTableMetadata("namespace", "valid_schema_table", context, valid));
     EXPECT_EQ(valid.getSchema().toNamesAndTypesDescription(), "`a` Int64");
 
     auto invalid = TableMetadata().withSchema();
     try
     {
-        catalog.tryGetTableMetadata("namespace", "invalid_schema_table", invalid);
+        catalog.tryGetTableMetadata("namespace", "invalid_schema_table", context, invalid);
         FAIL() << "expected ICEBERG_SPECIFICATION_VIOLATION";
     }
     catch (const DB::Exception & e)
@@ -1394,7 +1383,7 @@ TEST(RestCatalog, NamedTableInVanishedNamespaceStillReportedAbsent)
     auto catalog = makeRestCatalog(server, context);
 
     TableMetadata metadata;
-    EXPECT_FALSE(catalog->tryGetTableMetadata("doomed", "t", metadata));
+    EXPECT_FALSE(catalog->tryGetTableMetadata("doomed", "t", context, metadata));
     EXPECT_FALSE(catalog->existsTable("doomed", "t"));
 }
 
@@ -1412,14 +1401,10 @@ TEST(RestCatalog, ApplySettingsChangesWithoutAuthenticationRejected)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DB::SettingsChanges changes;
     changes.emplace_back("catalog_credential", "id:secret");
@@ -1440,14 +1425,10 @@ TEST(RestCatalog, ApplySettingsChangesCredentialMode)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     EXPECT_EQ(catalog.getStateSnapshot()->client_id, "client-1");
 
@@ -1488,14 +1469,10 @@ TEST(RestCatalog, ApplySettingsChangesAuthHeaderMode)
         /* auth_header */"Authorization: Bearer token-1",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DB::SettingsChanges changes;
     changes.emplace_back("auth_header", "Authorization: Bearer token-2");
@@ -1527,14 +1504,10 @@ TEST(RestCatalog, OneLakeApplySettingsChangesBearerMode)
         /* auth_scope */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */false,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     const auto snapshot_before = catalog.getStateSnapshot();
     EXPECT_EQ(snapshot_before->tenant_id, "tenant-1");
@@ -1594,14 +1567,10 @@ TEST(RestCatalog, OneLakeRejectsMalformedBearerToken)
                 /* auth_scope */ "",
                 /* oauth_server_uri */ "",
                 /* oauth_server_use_request_body */ false,
-<<<<<<< HEAD
                 /* flat_namespaces */ false,
+                /* namespaces */"*",
                 context,
                 DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-                /* namespaces */"*",
-                context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         },
         DB::ErrorCodes::BAD_ARGUMENTS);
 }
@@ -1641,14 +1610,10 @@ TEST(RestCatalog, OneLakeRefreshTokenTransparentRenewal)
         /* auth_scope */"https://storage.azure.com/.default",
         /* oauth_server_uri */server.getUrl() + "/token",
         /* oauth_server_use_request_body */true,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     const auto requests_after_construction = server.tokenRequests();
     EXPECT_GE(requests_after_construction, 1u);
@@ -1688,6 +1653,7 @@ TEST(RestCatalog, OneLakeClientCredentialsTokenTransparentRenewal)
         /* oauth_server_uri */server.getUrl() + "/token",
         /* oauth_server_use_request_body */true,
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
 
@@ -1719,14 +1685,10 @@ TEST(RestCatalog, OneLakeRefreshTokenExpiredThrowsWithAlterHint)
             /* auth_scope */"https://storage.azure.com/.default",
             /* oauth_server_uri */server.getUrl() + "/token",
             /* oauth_server_use_request_body */true,
-<<<<<<< HEAD
             /* flat_namespaces */false,
+            /* namespaces */"*",
             context,
             DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-            /* namespaces */"*",
-            context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         /// ADD_FAILURE (rather than FAIL) does not return from the test, so the
         /// profile event check below is reached on every path; FAIL would make
         /// `failures_before` a dead store on the no-throw path for clang-tidy.
@@ -1760,14 +1722,10 @@ TEST(RestCatalog, OneLakeApplySettingsChangesRefreshMode)
         /* auth_scope */"https://storage.azure.com/.default",
         /* oauth_server_uri */server.getUrl() + "/token",
         /* oauth_server_use_request_body */true,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DB::SettingsChanges changes;
     changes.emplace_back("onelake_refresh_token", "another-good-refresh");
@@ -1820,14 +1778,10 @@ TEST(RestCatalog, HorizonCatalogAuthenticatesWithBarePAT)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */true,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     EXPECT_EQ(catalog.getCatalogType(), DB::DatabaseDataLakeCatalogType::ICEBERG_HORIZON);
     EXPECT_TRUE(catalog.getStateSnapshot()->client_id.empty());
@@ -1858,14 +1812,10 @@ TEST(RestCatalog, HorizonCatalogRequiresCredentialOrAuthHeader)
                 /* auth_header */"",
                 /* oauth_server_uri */"",
                 /* oauth_server_use_request_body */true,
-<<<<<<< HEAD
                 /* flat_namespaces */false,
+                /* namespaces */"*",
                 context,
                 DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-                /* namespaces */"*",
-                context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         },
         DB::ErrorCodes::BAD_ARGUMENTS);
 }
@@ -1884,14 +1834,10 @@ TEST(RestCatalog, HorizonApplySettingsChangesBarePAT)
         /* auth_header */"",
         /* oauth_server_uri */"",
         /* oauth_server_use_request_body */true,
-<<<<<<< HEAD
         /* flat_namespaces */false,
+        /* namespaces */"*",
         context,
         DB::DatabaseDataLakeSnapshotLoadingMode::AUTO);
-=======
-        /* namespaces */"*",
-        context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DB::SettingsChanges changes;
     changes.emplace_back("catalog_credential", "pat-two");

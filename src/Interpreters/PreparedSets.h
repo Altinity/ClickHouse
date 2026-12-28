@@ -261,7 +261,8 @@ private:
     SetPtr get_unsafe() const;
     std::unique_ptr<QueryPlan> build_unsafe(
         const SizeLimits & network_transfer_limits,
-        const PreparedSetsCachePtr & prepared_sets_cache);
+        const PreparedSetsCachePtr & prepared_sets_cache,
+        bool recoverable_build);
 
     Hash hash;
     ASTPtr ast;
@@ -280,12 +281,9 @@ private:
     /// plan, which its callers would silently take for "nothing left to build".
     std::exception_ptr in_place_build_failure;
 
-<<<<<<< HEAD
-    /// Serializes `buildOrderedSetInplace`; see the rationale at its lock site.
-    std::mutex inplace_build_mutex;
-=======
+    /// Serializes the methods that read or mutate `set_and_key` and `source`, in particular `buildOrderedSetInplace`;
+    /// see the rationale at its lock site.
     mutable std::mutex mutex;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 using FutureSetFromSubqueryPtr = std::shared_ptr<FutureSetFromSubquery>;

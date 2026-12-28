@@ -346,8 +346,7 @@ public:
         return res;
     }
 
-<<<<<<< HEAD
-private:
+protected:
     struct Cell
     {
         MappedPtr mapped;
@@ -361,6 +360,7 @@ private:
 
     using Cache = std::unordered_map<Key, Cell, HashFunction>;
     Cache cache;
+private:
 
     /// Additionally index the entries sorted by their expiry time (`Key::expires_at`).
     /// This allows to find stale entries faster than iterating `cache`.
@@ -380,15 +380,6 @@ private:
     LRUIndex lru_index;
     UserLRUIndex user_lru_index;
     UInt64 lru_clock = 0;
-=======
-protected:
-    using Cache = std::unordered_map<Key, MappedPtr, HashFunction>;
-    Cache cache;
-private:
-    /// TODO To speed up removal of stale entries, we could also add another container sorted on expiry times which maps keys to iterators
-    /// into the cache. To insert an entry, add it to the cache + add the iterator to the sorted container. To remove stale entries, do a
-    /// binary search on the sorted container and erase all left of the found key.
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     size_t size_in_bytes = 0;
     size_t max_size_in_bytes;

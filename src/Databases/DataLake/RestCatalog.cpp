@@ -76,11 +76,8 @@ namespace DB::ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int FAULT_INJECTED;
     extern const int ACCESS_DENIED;
-<<<<<<< HEAD
     extern const int TABLE_ALREADY_EXISTS;
-=======
     extern const int CATALOG_NAMESPACE_DISABLED;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace DB::Setting
@@ -296,14 +293,10 @@ RestCatalog::RestCatalog(
     std::string_view auth_header_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
-<<<<<<< HEAD
     bool flat_namespaces_,
+    const std::string & namespaces_,
     DB::ContextPtr context_,
     DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_)
-=======
-    const std::string & namespaces_,
-    DB::ContextPtr context_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     : ICatalog(warehouse_)
     , DB::WithContext(context_)
     , base_url(correctAPIURI(base_url_))
@@ -311,12 +304,9 @@ RestCatalog::RestCatalog(
     , auth_scope(auth_scope_)
     , oauth_server_uri(oauth_server_uri_)
     , oauth_server_use_request_body(oauth_server_use_request_body_)
-<<<<<<< HEAD
     , flat_namespaces(flat_namespaces_)
     , snapshot_loading_mode(snapshot_loading_mode_)
-=======
     , allowed_namespaces(namespaces_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     CatalogState initial_state;
     if (!catalog_credential_.empty())
@@ -343,14 +333,10 @@ RestCatalog::RestCatalog(
     const std::string & auth_scope_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
-<<<<<<< HEAD
     bool flat_namespaces_,
+    const std::string & namespaces_,
     DB::ContextPtr context_,
     DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_)
-=======
-    const std::string & namespaces_,
-    DB::ContextPtr context_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     : ICatalog(warehouse_)
     , DB::WithContext(context_)
     , base_url(correctAPIURI(base_url_))
@@ -358,12 +344,9 @@ RestCatalog::RestCatalog(
     , auth_scope(auth_scope_)
     , oauth_server_uri(oauth_server_uri_)
     , oauth_server_use_request_body(oauth_server_use_request_body_)
-<<<<<<< HEAD
     , flat_namespaces(flat_namespaces_)
     , snapshot_loading_mode(snapshot_loading_mode_)
-=======
     , allowed_namespaces(namespaces_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
 }
 
@@ -503,18 +486,13 @@ OneLakeCatalog::OneLakeCatalog(
     const std::string & auth_scope_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
-<<<<<<< HEAD
     bool flat_namespaces_,
+    const std::string & namespaces_,
     DB::ContextPtr context_,
     DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_)
     : RestCatalog(
-        warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, flat_namespaces_, context_,
+        warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, flat_namespaces_, namespaces_, context_,
         snapshot_loading_mode_)
-=======
-    const std::string & namespaces_,
-    DB::ContextPtr context_)
-    : RestCatalog(warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, namespaces_, context_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     CatalogState initial_state;
     initial_state.tenant_id = onelake_tenant_id;
@@ -832,18 +810,13 @@ HorizonCatalog::HorizonCatalog(
     std::string_view auth_header_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
-<<<<<<< HEAD
     bool flat_namespaces_,
+    const std::string & namespaces_,
     DB::ContextPtr context_,
     DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_)
     : RestCatalog(
-        warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, flat_namespaces_, context_,
+        warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, flat_namespaces_, namespaces_, context_,
         snapshot_loading_mode_)
-=======
-    const std::string & namespaces_,
-    DB::ContextPtr context_)
-    : RestCatalog(warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, namespaces_, context_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     CatalogState initial_state;
     if (!catalog_credential_.empty())
@@ -1130,18 +1103,12 @@ BigLakeCatalog::BigLakeCatalog(
     std::string_view google_adc_client_secret_,
     std::string_view google_adc_refresh_token_,
     const std::string & google_adc_quota_project_id_,
-<<<<<<< HEAD
     std::string_view google_service_account_key_,
+    const std::string & namespaces_,
     DB::ContextPtr context_,
     bool allow_server_credentials_in_user_queries_,
     DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_)
-    : RestCatalog(warehouse_, base_url_, "", "", false, /* flat_namespaces */false, context_, snapshot_loading_mode_)
-=======
-    const std::string & namespaces_,
-    DB::ContextPtr context_,
-    bool allow_server_credentials_in_user_queries_)
-    : RestCatalog(warehouse_, base_url_, "", "", false, namespaces_, context_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    : RestCatalog(warehouse_, base_url_, "", "", false, /* flat_namespaces */false, namespaces_, context_, snapshot_loading_mode_)
     , google_project_id(google_project_id_)
     , google_service_account(google_service_account_)
     , google_metadata_service(google_metadata_service_)
@@ -1517,17 +1484,15 @@ void RestCatalog::getNamespacesRecursive(
             }
         }
 
-<<<<<<< HEAD
         if (!hasFlatNamespaces())
-            getNamespacesRecursive(current_namespace, result, stop_condition, func);
-=======
-        if (allowed_namespaces.isNamespaceAllowed(current_namespace, /*nested*/ true))
-            getNamespacesRecursive(current_namespace, result, stop_condition, func);
-        else
         {
-            LOG_DEBUG(log, "Nested namespaces in namespace {} are filtered", current_namespace);
+            if (allowed_namespaces.isNamespaceAllowed(current_namespace, /*nested*/ true))
+                getNamespacesRecursive(current_namespace, result, stop_condition, func);
+            else
+            {
+                LOG_DEBUG(log, "Nested namespaces in namespace {} are filtered", current_namespace);
+            }
         }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 }
 
@@ -1939,7 +1904,7 @@ void RestCatalog::getTableMetadata(
 bool RestCatalog::getTableMetadataImpl(
     const std::string & namespace_name,
     const std::string & table_name,
-    DB::ContextPtr context_,
+    DB::ContextPtr /* context_ */,
     TableMetadata & result) const
 {
     LOG_DEBUG(log, "Checking table {} in namespace {}", table_name, namespace_name);
@@ -2005,16 +1970,10 @@ bool RestCatalog::getTableMetadataImpl(
     if (result.requiresSchema())
     {
         const bool allow_geo_parser
-<<<<<<< HEAD
             = getContext()->getSettingsRef()[DB::Setting::allow_geo_types_in_iceberg].value;
         auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(allow_geo_parser);
         DB::Iceberg::IcebergSchemaProcessor::checkTableSchemas(*metadata_object);
         auto id = DB::IcebergMetadata::parseTableSchema(metadata_object, schema_processor);
-=======
-            = getContext()->getSettingsRef()[DB::Setting::allow_experimental_geo_types_in_iceberg].value;
-        auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(context_, allow_geo_parser);
-        auto id = DB::IcebergMetadata::parseTableSchema(metadata_object, schema_processor, context_, log);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         auto schema = schema_processor.getClickHouseTableSchemaById(id);
         result.setSchema(*schema);
     }
@@ -2142,7 +2101,7 @@ std::optional<std::string> RestCatalog::getNamespaceLocation(const std::string &
 {
     if (!allowed_namespaces.isNamespaceAllowed(namespace_name, /*nested*/ false))
         throw DB::Exception(DB::ErrorCodes::CATALOG_NAMESPACE_DISABLED,
-            "Failed to create table {}, namespace {} is filtered by `namespaces` database parameter", table_name, namespace_name);
+            "Namespace {} is filtered by `namespaces` database parameter", namespace_name);
 
     const auto state_snapshot = state.get();
     const std::string endpoint = std::filesystem::path(NAMESPACES_ENDPOINT) / encodeNamespaceForURI(namespace_name);
@@ -2247,7 +2206,7 @@ void RestCatalog::createTable(const String & namespace_name, const String & tabl
         {
             TableMetadata existing_table;
             existing_table.withDataLakeSpecificProperties();
-            const bool exists = tryGetTableMetadata(namespace_name, table_name, existing_table);
+            const bool exists = tryGetTableMetadata(namespace_name, table_name, getContext(), existing_table);
             const auto existing_properties = existing_table.getDataLakeSpecificProperties();
             const std::string registered_metadata_path
                 = existing_properties ? existing_properties->iceberg_metadata_file_location : std::string{};

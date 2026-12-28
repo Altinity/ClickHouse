@@ -71,7 +71,7 @@ public:
 
     /// The concrete data format resolved for this table (after schema/format inference).
     /// Used by the unified `URL` engine to persist the delegate's inferred format.
-    String getFormatName() const { return configuration->format; }
+    String getFormatName() const { return configuration->getFormat(); }
 
     void read(
         QueryPlan & query_plan,
@@ -218,7 +218,7 @@ public:
     void updateExternalDynamicMetadataIfExists(ContextPtr query_context) override;
 
     /// Valid once a deferred hive partitioning sample path has been resolved.
-    const NamesAndTypesList & getHivePartitionColumns() const { return hive_partition_columns_to_read_from_file_path; }
+    const NamesAndTypesList & getHivePartitionColumns() const { return hive_partitioning_columns.get()->hive_partition_columns_to_read_from_file_path; }
 
     std::shared_ptr<IDataLakeMetadata> getExternalMetadata(ContextPtr query_context);
 

@@ -43,64 +43,8 @@ public:
 
     std::string getName() const override;
 
-<<<<<<< HEAD
     std::optional<QualifiedTableName> getTableReadOnReplicas() const override;
 
-    SinkToStoragePtr write(
-        const ASTPtr & query,
-        const StorageMetadataPtr & metadata_snapshot,
-        ContextPtr context,
-        bool async_insert) override;
-
-    StorageWriteSessionPtr beginWrite(
-        const ASTPtr & query,
-        const StorageMetadataPtr & metadata_snapshot,
-        ContextPtr context,
-        bool async_insert) override;
-
-    bool isDataLake() const override { return configuration->isDataLakeConfiguration(); }
-
-    bool isObjectStorage() const override { return true; }
-
-    bool supportsParallelInsert() const override;
-
-    bool supportsDelete() const override;
-
-    bool supportsTruncate() const override;
-
-    void truncate(
-        const ASTPtr & query,
-        const StorageMetadataPtr & metadata_snapshot,
-        ContextPtr local_context,
-        TableExclusiveLockHolder &) override;
-
-    bool optimize(
-        const ASTPtr & query,
-        const StorageMetadataPtr & metadata_snapshot,
-        const ASTPtr & partition,
-        bool final,
-        bool deduplicate,
-        const Names & deduplicate_by_columns,
-        bool cleanup,
-        ContextPtr context) override;
-
-    void mutate(const MutationCommands & commands, ContextPtr context) override;
-    void checkMutationIsPossible(const MutationCommands & commands, const Settings & settings) const override;
-
-    void alter(const AlterCommands & params, ContextPtr context, AlterLockHolder & alter_lock_holder, DDLGuardPtr & ddl_guard) override;
-    void checkAlterIsPossible(const AlterCommands & commands, ContextPtr context) const override;
-
-    Pipe alterPartition(const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr context) override;
-    void checkAlterPartitionIsPossible(
-        const PartitionCommands & commands,
-        const StorageMetadataPtr & metadata_snapshot,
-        const Settings & settings,
-        ContextPtr context) const override;
-
-    Pipe executeCommand(const String & command_name, const ASTPtr & args, ContextPtr context) override;
-
-    void drop() override;
-=======
     bool supportsImport(ContextPtr context) const override;
 
     SinkToStoragePtr import(
@@ -120,7 +64,6 @@ public:
         const Strings & exported_paths,
         const IcebergCommitExportPartitionArguments & iceberg_commit_export_partition_arguments,
         ContextPtr local_context) override;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     RemoteQueryExecutor::Extension getTaskIteratorExtension(
         const ActionsDAG::Node * predicate,
@@ -139,10 +82,9 @@ public:
     std::optional<UInt64> totalRows(ContextPtr query_context) const override;
     std::optional<UInt64> totalRowsInSnapshot(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
     std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
-<<<<<<< HEAD
     std::optional<MinMaxCountStatistics>
     getMinMaxCountStatistics(const MinMaxCountColumns & columns, const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
-=======
+
     void setClusterNameInSettings(bool cluster_name_in_settings_) { cluster_name_in_settings = cluster_name_in_settings_; }
 
     String getClusterName(ContextPtr context) const override;
@@ -157,6 +99,12 @@ public:
         ContextPtr context,
         bool async_insert) override;
 
+    StorageWriteSessionPtr beginWrite(
+        const ASTPtr & query,
+        const StorageMetadataPtr & metadata_snapshot,
+        ContextPtr context,
+        bool async_insert) override;
+
     std::optional<QueryPipeline> distributedWrite(
         const ASTInsertQuery & query,
         ContextPtr context) override;
@@ -164,6 +112,8 @@ public:
     void drop() override;
 
     void dropInnerTableIfAny(bool sync, ContextPtr context) override;
+
+    bool supportsTruncate() const override;
 
     void truncate(
         const ASTPtr & query,
@@ -177,7 +127,7 @@ public:
 
     void renameInMemory(const StorageID & new_table_id) override;
 
-    void alter(const AlterCommands & params, ContextPtr context, AlterLockHolder & alter_lock_holder) override;
+    void alter(const AlterCommands & params, ContextPtr context, AlterLockHolder & alter_lock_holder, DDLGuardPtr & ddl_guard) override;
 
     void addInferredEngineArgsToCreateQuery(ASTs & args, const ContextPtr & context) const override;
 
@@ -235,7 +185,6 @@ public:
     ActionLock getActionLock(StorageActionBlockType action_type) override;
 
     void onActionLockRemove(StorageActionBlockType action_type) override;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     void updateExternalDynamicMetadataIfExists(ContextPtr query_context) override;
 
@@ -274,10 +223,8 @@ private:
         ASTPtr & query,
         const StorageSnapshotPtr & storage_snapshot,
         const ContextPtr & context,
-<<<<<<< HEAD
         const String & target_cluster_name,
-        bool add_structure_and_format) override;
-=======
+        bool add_structure_and_format,
         bool make_cluster_function) override;
 
     bool isClusterSupported() const override;
@@ -315,17 +262,14 @@ private:
     Returns true if cluster name was added to settings.
     */
     bool updateQueryForDistributedEngineIfNeeded(ASTPtr & query, ContextPtr context, bool make_cluster_function);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     const String engine_name;
     StorageObjectStorageConfigurationPtr configuration;
     const ObjectStoragePtr object_storage;
-<<<<<<< HEAD
     const std::optional<FormatSettings> format_settings;
     const std::shared_ptr<DataLake::ICatalog> catalog;
-    NamesAndTypesList hive_partition_columns_to_read_from_file_path;
+    /// The existing table that is read by this storage, if any (see the second constructor).
     const ConstStoragePtr table;
-=======
     bool cluster_name_in_settings;
 
     /// non-clustered storage to fall back on pure realisation if needed
@@ -333,7 +277,6 @@ private:
 
     /// Set only in the constructor when hive partitioning detection is deferred to the first use.
     bool hive_partitioning_sample_path_deferred = false;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 }

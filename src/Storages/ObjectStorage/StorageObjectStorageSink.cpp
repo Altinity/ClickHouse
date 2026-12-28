@@ -168,15 +168,9 @@ PartitionedStorageObjectStorageSink::PartitionedStorageObjectStorageSink(
     StorageObjectStorageConfigurationPtr configuration_,
     std::optional<FormatSettings> format_settings_,
     SharedHeader sample_block_,
-<<<<<<< HEAD
     ContextPtr context_,
     PartitionedWriteAccessCheck write_access_check_)
-    : PartitionedSink(configuration_->partition_strategy, context_, sample_block_)
-    , object_storage(object_storage_)
-=======
-    ContextPtr context_)
     : object_storage(object_storage_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     , configuration(configuration_)
     , query_settings(configuration_->getQuerySettings(context_))
     , format_settings(format_settings_)
@@ -231,16 +225,10 @@ SinkPtr PartitionedStorageObjectStorageSink::createSinkForPartition(const String
         format_settings,
         std::make_shared<Block>(configuration->getPartitionStrategy()->getFormatHeader()),
         context,
-<<<<<<< HEAD
-        configuration->format,
-        configuration->compression_method,
+        configuration->getFormat(),
+        configuration->getCompressionMethod(),
         /* format_filter_info */ nullptr,
         /* fail_if_exists */ query_settings.create_new_file_on_insert && !query_settings.truncate_on_insert);
-=======
-        configuration->getFormat(),
-        configuration->getCompressionMethod()
-    );
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 }

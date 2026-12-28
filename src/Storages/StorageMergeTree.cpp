@@ -193,12 +193,9 @@ namespace ErrorCodes
     extern const int PART_IS_TEMPORARILY_LOCKED;
     extern const int FAULT_INJECTED;
     extern const int INVALID_TRANSACTION;
-<<<<<<< HEAD
     extern const int FILE_DOESNT_EXIST;
     extern const int UNFINISHED;
-=======
     extern const int INCOMPATIBLE_COLUMNS;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace ActionLocks
@@ -328,7 +325,6 @@ void StorageMergeTree::startup()
         /// run for read-only tables: without the streaming assignee, `triggerStreamingSubscriptionEnrichment`
         /// is a no-op and a `STREAM BOUNDED` read on the table never receives its first snapshot.
         background_streaming_assignee.start();
-<<<<<<< HEAD
         /// A concurrent `shutdown()` (e.g. a `DETACH` racing with this async startup) may have already set
         /// `shutdown_called`. `shutdown()` publishes that flag before stopping the background workers, so if
         /// we observe it here — after arming — we must unwind *everything* we just armed above; otherwise a
@@ -338,11 +334,6 @@ void StorageMergeTree::startup()
         /// and the cleanup thread re-armed by this startup. All the stops below are idempotent.
         if (shutdown_called.load())
             stopAllBackgroundTasks();
-=======
-        startBackgroundMoves();
-        startOutdatedAndUnexpectedDataPartsLoadingTask();
-        startStatisticsCache();
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
     catch (...)
     {
@@ -5157,7 +5148,6 @@ MutationCounters StorageMergeTree::getMutationCounters() const
     return mutation_counters;
 }
 
-<<<<<<< HEAD
 void StorageMergeTree::startBackgroundMovesIfNeeded()
 {
     /// `changeSettings` calls this on a `storage_policy` change before the metadata commit. For a
@@ -5170,7 +5160,8 @@ void StorageMergeTree::startBackgroundMovesIfNeeded()
     if (shutdown_called.load())
         return;
 
-    if (background_workers_enabled && areBackgroundMovesNeeded())
+    /// The moves assignee also runs the part export tasks, so it is started even if no moves are needed.
+    if (background_workers_enabled)
     {
         background_moves_assignee.start();
         if (shutdown_called.load())
@@ -5201,8 +5192,8 @@ void StorageMergeTree::startBackgroundWorkers(StartedBackgroundWorkers * started
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while starting background workers");
     });
 
-    if (areBackgroundMovesNeeded())
-        started->moves = background_moves_assignee.start();
+    /// The moves assignee also runs the part export tasks, so it is started even if no moves are needed.
+    started->moves = background_moves_assignee.start();
     startOutdatedAndUnexpectedDataPartsLoadingTask();
 }
 
@@ -5267,8 +5258,6 @@ void StorageMergeTree::disableBackgroundWorkers() noexcept
     background_workers_enabled = false;
 }
 
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 std::unique_ptr<MergeTreeSettings> StorageMergeTree::getDefaultSettings() const
 {
     return std::make_unique<MergeTreeSettings>(getContext()->getMergeTreeSettings());

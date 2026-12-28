@@ -113,7 +113,6 @@ namespace ProfileEvents
     extern const Event ObjectStorageHiddenFilteredObjects;
     extern const Event ObjectStoragePredicateFilteredObjects;
     extern const Event ObjectStorageReadObjects;
-<<<<<<< HEAD
     extern const Event QueryConditionCacheHits;
     extern const Event QueryConditionCacheMisses;
     extern const Event ObjectStorageMetadataFetchedForRead;
@@ -121,10 +120,8 @@ namespace ProfileEvents
     extern const Event ObjectStorageReaderWaitMicroseconds;
     extern const Event ObjectStorageQueryConditionCacheSkippedFiles;
     extern const Event ObjectStorageQueryConditionCacheSkippedRowGroups;
-=======
     extern const Event ObjectStorageClusterProcessedTasks;
     extern const Event ObjectStorageClusterWaitingMicroseconds;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace CurrentMetrics
@@ -301,7 +298,7 @@ namespace
     bool shouldSkipHiddenFiles(const StorageObjectStorageQuerySettings & query_settings, const StorageObjectStorageConfiguration & configuration)
     {
         return query_settings.skip_hidden_files
-            || configuration.partition_strategy_type == PartitionStrategyFactory::StrategyType::HIVE;
+            || configuration.getPartitionStrategyType() == PartitionStrategyFactory::StrategyType::HIVE;
     }
 
     String getObjectStorageHash(const IObjectStorage & object_storage)
@@ -500,12 +497,9 @@ namespace Setting
     extern const SettingsBool enable_reads_from_columns_cache;
     extern const SettingsBool log_queries;
     extern const SettingsBool s3_validate_etag_on_read;
-<<<<<<< HEAD
     extern const SettingsBool azure_validate_etag_on_read;
-=======
     extern const SettingsBool use_object_storage_list_objects_cache;
     extern const SettingsBool allow_experimental_iceberg_read_optimization;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 /// Upper bound on the effective `s3_list_object_parallelism`. The setting comes straight from the user
@@ -887,8 +881,8 @@ StorageObjectStorageSource::StorageObjectStorageSource(
     if (format_filter_info && format_filter_info->condition_hash)
         query_condition_cache_table_id = QueryConditionCache::getTableIdForFileEntries(
             storage_id.uuid,
-            configuration->format,
-            configuration->compression_method,
+            configuration->getFormat(),
+            configuration->getCompressionMethod(),
             storage_snapshot->metadata->getColumns(),
             format_filter_info->column_mapper.get(),
             format_settings ? &*format_settings : nullptr);
@@ -1085,7 +1079,7 @@ std::optional<ObjectMetadata> StorageObjectStorageSource::tryMakeObjectMetadataF
 {
     /// Parquet and ORC locate their footer from the size, so a wrong size fails the read instead of dropping rows.
     const auto size_from_table = object_info.getFileSizeHint();
-    const auto file_format = object_info.getFileFormat().value_or(configuration.format);
+    const auto file_format = object_info.getFileFormat().value_or(configuration.getFormat());
     if (!configuration.dataFilesAreImmutable()
         || storage_id.uuid == UUIDHelpers::Nil
         || !size_from_table
@@ -1291,7 +1285,6 @@ std::shared_ptr<IObjectIterator> StorageObjectStorageSource::createFileIterator(
             paths = VirtualColumnUtils::extractPathValuesFromFilter(
                 filter_actions_dag, local_context, local_context->getSettingsRef()[Setting::s3_path_filter_limit]);
 
-<<<<<<< HEAD
         /// Validate that extracted paths match the glob pattern to prevent scanning unallowed data.
         /// The extracted values are `_path` column values, so they need that column's formatter
         /// inverted rather than a plain relative(). That inverse is not unique: under a non-empty
@@ -1359,19 +1352,14 @@ std::shared_ptr<IObjectIterator> StorageObjectStorageSource::createFileIterator(
         // Otherwise use the key-based iterator (even if the list is empty, indicating no scanning
         // is required).
         if (!validated_paths)
-=======
-        // If paths is nullopt, use the glob iterator to scan all matching files.
-        // If paths contains a value, validate the extracted paths and use the key-based iterator
-        // (even if the result is empty, indicating no scanning is required).
-        if (!paths)
         {
-            std::shared_ptr<IObjectStorageIterator> object_iterator = nullptr;
-            std::unique_ptr<GlobIterator::ListObjectsCacheWithKey> cache_ptr = nullptr;
+            ObjectStorageIteratorPtr cached_iterator;
+            std::unique_ptr<GlobIterator::ListObjectsCacheWithKey> cache_ptr;
 
             if (local_context->getSettingsRef()[Setting::use_object_storage_list_objects_cache] && object_storage->supportsListObjectsCache())
             {
                 auto & cache = ObjectStorageListObjectsCache::instance();
-                ObjectStorageListObjectsCache::Key cache_key {object_storage->getDescription(), configuration->getNamespace(), configuration->getRawPath().cutGlobs(configuration->supportsPartialPathPrefix()), with_tags};
+                ObjectStorageListObjectsCache::Key cache_key {object_storage->getDescription(), configuration->getNamespace(), reading_path.cutGlobs(configuration->supportsPartialPathPrefix()), with_tags};
 
                 if (auto objects_info = cache.get(cache_key, /*filter_by_prefix=*/ false))
                 {
@@ -1385,42 +1373,32 @@ std::shared_ptr<IObjectIterator> StorageObjectStorageSource::createFileIterator(
                         relative_path_with_metadata.emplace_back(std::make_shared<RelativePathWithMetadata>(object_info->getPath(), object_info->getObjectMetadata()));
                     }
 
-                    object_iterator = std::make_shared<ObjectStorageIteratorFromList>(std::move(relative_path_with_metadata));
+                    cached_iterator = std::make_shared<ObjectStorageIteratorFromList>(std::move(relative_path_with_metadata));
                 }
                 else
                 {
                     cache_ptr = std::make_unique<GlobIterator::ListObjectsCacheWithKey>(cache, cache_key);
-                    object_iterator = object_storage->iterate(configuration->getRawPath().cutGlobs(configuration->supportsPartialPathPrefix()), query_settings.list_object_keys_size, with_tags, std::nullopt);
                 }
             }
-            else
-            {
-                object_iterator = object_storage->iterate(configuration->getRawPath().cutGlobs(configuration->supportsPartialPathPrefix()), query_settings.list_object_keys_size, with_tags, std::nullopt);
-            }
-            
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+
             iterator = std::make_unique<GlobIterator>(
-                object_iterator,
+                object_storage,
                 configuration,
                 path_filter_predicate,
                 virtual_columns,
                 hive_columns,
                 local_context,
                 is_archive ? nullptr : read_keys,
-<<<<<<< HEAD
                 query_settings.list_object_keys_size,
                 query_settings.list_object_parallelism,
                 query_settings.throw_on_zero_files_match,
                 shouldSkipHiddenFiles(query_settings, *configuration),
                 with_tags,
                 file_progress_callback,
-                format_settings);
-=======
-                query_settings.throw_on_zero_files_match,
-                file_progress_callback,
-                std::move(cache_ptr));
+                format_settings,
+                std::move(cache_ptr),
+                std::move(cached_iterator));
         }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         else
         {
             /// The validated keys stand in for a listing: a listing never yields a key that does not exist,
@@ -1608,7 +1586,7 @@ Chunk StorageObjectStorageSource::generate()
             /// file and therefore carries no row lineage columns.
             if (const auto lineage_columns = reader.getInputFormat()
                     ? getMaterializedRowLineageColumns(
-                          *object_info, read_from_format_info, object_info->getFileFormat().value_or(configuration->format))
+                          *object_info, read_from_format_info, object_info->getFileFormat().value_or(configuration->getFormat()))
                     : Names{};
                 !lineage_columns.empty())
             {
@@ -1693,8 +1671,6 @@ Chunk StorageObjectStorageSource::generate()
                 read_context,
                 format_settings);
 
-<<<<<<< HEAD
-=======
             /// Not empty when allow_experimental_iceberg_read_optimization=true
             /// and some columns were removed from read list as columns with constant values.
             /// Restore data for these columns.
@@ -1705,20 +1681,7 @@ Chunk StorageObjectStorageSource::generate()
                         chunk.getNumRows(), constant_column.second.value));
             }
 
-            if (read_from_format_info.requested_virtual_columns.contains("_headers"))
-            {
-                auto type = std::make_shared<DataTypeMap>(
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()),
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()));
 
-                const Map headers = tryGetHeadersFromReadBuffer(reader.readBuffer()).value_or(objectAttributesToMap(object_metadata->attributes));
-
-                chunk.addColumn(type->createColumnConst(
-                    chunk.getNumRows(),
-                    headers)->convertToFullColumnIfConst());
-            }
-
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             if (lazy_row_index_registry)
             {
                 /// Lazy materialization: append the `__global_row_index` column, which combines the
@@ -1736,7 +1699,7 @@ Chunk StorageObjectStorageSource::generate()
                         "Lazy materialization requires physical row numbers from the format reader, "
                         "but file {} (format {}) does not provide them. "
                         "Disable the query_plan_optimize_lazy_materialization_for_object_storage setting to read such data.",
-                        object_info->getPath(), object_info->getFileFormat().value_or(configuration->format));
+                        object_info->getPath(), object_info->getFileFormat().value_or(configuration->getFormat()));
 
                 const auto & applied_filter = row_numbers_info->applied_filter;
                 size_t num_indices = applied_filter.has_value() ? applied_filter->size() : num_rows;
@@ -1938,7 +1901,7 @@ void StorageObjectStorageSource::addNumRowsToCache(const ObjectInfo & object_inf
     /// The cache key does not include the compression method. Under an explicit `compression_method` the
     /// same object can decode differently (or fail) through another definition with a different codec,
     /// so only row counts read with the codec derived from the path are cached.
-    if (!isCompressionMethodHintAuto(configuration->compression_method))
+    if (!isCompressionMethodHintAuto(configuration->getCompressionMethod()))
         return;
 
     if (!canUseNumRowsFromSchemaCache(format_settings, read_context))
@@ -2017,7 +1980,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         /// Only the Parquet and Vortex readers consume the filter, and a data lake table can also contain
         /// files of other formats (e.g. ORC in Iceberg). Such a file is read as without TopN, so it keeps
         /// using the query condition cache.
-        const auto file_format = object->getFileFormat().value_or(configuration->format);
+        const auto file_format = object->getFileFormat().value_or(configuration->getFormat());
         if (!boost::iequals(file_format, "Parquet") && !boost::iequals(file_format, "Vortex"))
             return false;
         if (object->data_lake_metadata && object->data_lake_metadata->schema_transform)
@@ -2232,20 +2195,14 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         break;
     }
 
-<<<<<<< HEAD
+    ProfileEvents::increment(ProfileEvents::ObjectStorageClusterProcessedTasks);
+
     std::unique_ptr<ReadBuffer> read_buf; /// Destroyed last: `builder` and `source` hold the input format reading it.
     QueryPipelineBuilder builder;
     std::shared_ptr<ISource> source;
+    std::optional<Int64> rows_count_from_metadata;
 
     Names row_lineage_columns;
-=======
-    ProfileEvents::increment(ProfileEvents::ObjectStorageClusterProcessedTasks);
-
-    QueryPipelineBuilder builder;
-    std::shared_ptr<ISource> source;
-    std::unique_ptr<ReadBuffer> read_buf;
-    std::optional<Int64> rows_count_from_metadata;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     auto try_get_num_rows_from_cache = [&]() -> std::optional<size_t>
     {
@@ -2263,7 +2220,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         /// the object. It is only valid when the codec follows from the path (see `addNumRowsToCache`), so an
         /// explicit `compression_method` (including a misspelled one on a table loaded by `ATTACH`, where it is
         /// not rejected) always reads the object as the actual read would.
-        if (!isCompressionMethodHintAuto(configuration->compression_method))
+        if (!isCompressionMethodHintAuto(configuration->getCompressionMethod()))
             return std::nullopt;
 
         if (!canUseNumRowsFromSchemaCache(format_settings, context_))
@@ -2305,12 +2262,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
     /// response. Skip the shortcut when `_headers` is requested so the real `GET` headers are used.
     const bool headers_requested = responseHeadersRequested(*configuration, read_from_format_info);
 
-<<<<<<< HEAD
-    std::optional<size_t> num_rows_from_cache
-        = need_only_count && !headers_requested && !object_info->file_bucket_info
-            && context_->getSettingsRef()[Setting::use_cache_for_count_from_files]
-        ? try_get_num_rows_from_cache() : std::nullopt;
-=======
     /// List of columns with constant value in current file, and values
     std::map<size_t, ConstColumnWithValue> constant_columns_with_values;
     std::unordered_set<String> constant_columns;
@@ -2443,30 +2394,18 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             if (requested_columns_copy.size() + constant_columns.size() != original_columns)
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't remove constant columns for file {} correct, fallback to read. Founded constant columns: [{}]",
                     object_info->getPath(), constant_columns);
+            /// Row-level deletes need real row values, see `need_only_count` above.
             if (requested_columns_copy.empty()
-                && (!format_filter_info || (!format_filter_info->row_level_filter && !format_filter_info->prewhere_info)))
+                && (!format_filter_info || (!format_filter_info->row_level_filter && !format_filter_info->prewhere_info))
+                && !hasAttachedDeletes(*object_info))
                 need_only_count = true;
         }
     }
 
-    /// Equality-delete FilterTransform evaluates predicates against column values, but need_only_count
-    /// emits default-filled chunks — so disable the fast path for equality deletes only.
-    /// Position deletes and deletion vectors filter by row index (preserved on synthetic chunks);
-    /// DeletionVectorTransform adjusts const count chunks via roaring range cardinality, and Parquet
-    /// needOnlyCount reads footer/row-group metadata only (including bucketed reads). Count-from-files
-    /// cache stays separately fail-closed in canUseCountFromFilesCache.
-#if USE_AVRO
-    const bool effective_need_only_count = need_only_count && !hasIcebergEqualityDeletes(object_info);
-#else
-    const bool effective_need_only_count = need_only_count;
-#endif
-
-    const bool can_use_count_cache = effective_need_only_count && !headers_requested
-        && context_->getSettingsRef()[Setting::use_cache_for_count_from_files]
-        && canUseCountFromFilesCache(object_info);
-
-    std::optional<size_t> num_rows_from_cache = can_use_count_cache ? try_get_num_rows_from_cache() : std::nullopt;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    std::optional<size_t> num_rows_from_cache
+        = need_only_count && !headers_requested && !object_info->file_bucket_info
+            && context_->getSettingsRef()[Setting::use_cache_for_count_from_files]
+        ? try_get_num_rows_from_cache() : std::nullopt;
 
     if (num_rows_from_cache)
     {
@@ -2482,13 +2421,9 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         for (const auto & [name, type] : names_and_types)
             columns.emplace_back(type->createColumn(), type, name);
         builder.init(Pipe(std::make_shared<ConstChunkGenerator>(
-<<<<<<< HEAD
             std::make_shared<const Block>(columns), *num_rows_from_cache, count_in_one_chunk ? *num_rows_from_cache : max_block_size)));
-=======
-                              std::make_shared<const Block>(columns), *num_rows_from_cache, max_block_size)));
         if (!constant_columns.empty())
             configuration->addDeleteTransformers(object_info, builder, format_settings, parser_shared_resources, context_);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
     else
     {
@@ -2500,7 +2435,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         CompressionMethod compression_method = {};
         auto open_object = [&]
         {
-<<<<<<< HEAD
             if (input_format_does_not_read_file)
             {
                 /// `One` produces a single row per object without consuming the underlying `ReadBuffer`.
@@ -2510,13 +2444,13 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             else if (const auto * object_info_in_archive = dynamic_cast<const ArchiveIterator::ObjectInfoInArchive *>(object_info.get()))
             {
                 ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
-                compression_method = chooseCompressionMethod(configuration->getPathInArchive(), configuration->compression_method);
+                compression_method = chooseCompressionMethod(configuration->getPathInArchive(), configuration->getCompressionMethod());
                 read_buf = object_info_in_archive->readFile();
             }
             else
             {
                 ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
-                compression_method = chooseCompressionMethod(object_info->getFileName(), configuration->compression_method);
+                compression_method = chooseCompressionMethod(object_info->getFileName(), configuration->getCompressionMethod());
                 ReadSettings read_settings = context_->getReadSettings();
                 /// A from-start read-ahead is wasted on a reader that seeks straight to a footer at the
                 /// tail, but it is exactly what a reader that cannot seek consumes.
@@ -2532,7 +2466,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         const auto & settings = context_->getSettingsRef();
         const auto & object_metadata = object_info->relative_path_with_metadata.metadata;
         const bool may_read_from_caches_only = Poco::toLower(format_name) == "parquet" && !object_info->isArchive()
-            && chooseCompressionMethod(object_info->getFileName(), configuration->compression_method) == CompressionMethod::None
+            && chooseCompressionMethod(object_info->getFileName(), configuration->getCompressionMethod()) == CompressionMethod::None
             && settings[Setting::use_parquet_metadata_cache] && settings[Setting::use_columns_cache]
             && settings[Setting::enable_reads_from_columns_cache] && object_metadata && object_metadata->getContentCacheToken()
             && !need_only_count && !headers_requested && !initial_schema && !hasAttachedDeletes(*object_info)
@@ -2544,26 +2478,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             && getCredentialsIdentityForPageCache(*object_storage).has_value();
         if (!may_read_from_caches_only)
             open_object();
-=======
-            /// `One` produces a single row per object without consuming the underlying `ReadBuffer`.
-            read_buf = std::make_unique<EmptyReadBuffer>();
-            compression_method = CompressionMethod::None;
-        }
-        else if (const auto * object_info_in_archive = dynamic_cast<const ArchiveIterator::ObjectInfoInArchive *>(object_info.get()))
-        {
-            ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
-            compression_method = chooseCompressionMethod(configuration->getPathInArchive(), configuration->getCompressionMethod());
-            const auto & archive_reader = object_info_in_archive->archive_reader;
-            read_buf = archive_reader->readFile(object_info_in_archive->path_in_archive, /*throw_on_not_found=*/true);
-        }
-        else
-        {
-            ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
-            compression_method = chooseCompressionMethod(object_info->getFileName(), configuration->compression_method);
-            read_buf = createReadBuffer(
-                object_info->relative_path_with_metadata, object_storage, context_, log, std::nullopt, !headers_requested);
-        }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
         Block initial_header = read_from_format_info.format_header;
         bool schema_changed = false;
@@ -3293,17 +3207,13 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
     /// Add ExtractColumnsTransform to extract requested columns/subcolumns
     /// from chunk read by IInputFormat.
-    NamesAndTypesList columns_to_extract = read_from_format_info.requested_columns;
+    NamesAndTypesList columns_to_extract = requested_columns_copy;
     for (const auto & column_name : row_lineage_columns)
         columns_to_extract.emplace_back(column_name, rowLineageColumnType());
 
     builder.addSimpleTransform([&](const SharedHeader & header)
     {
-<<<<<<< HEAD
         return std::make_shared<ExtractColumnsTransform>(header, columns_to_extract);
-=======
-        return std::make_shared<ExtractColumnsTransform>(header, requested_columns_copy);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     });
 
     auto pipeline = std::make_unique<QueryPipeline>(QueryPipelineBuilder::getPipeline(std::move(builder)));
@@ -3312,20 +3222,16 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
     ProfileEvents::increment(ProfileEvents::EngineFileLikeReadFiles);
 
-<<<<<<< HEAD
-    ReaderHolder result(object_info, std::move(read_buf), std::move(source), std::move(pipeline), std::move(current_reader));
-    result.use_top_k_query_condition_cache_key = use_top_k_query_condition_cache_key;
-    result.skipped_row_groups_by_top_k_entry = skipped_row_groups_by_top_k_entry;
-    return result;
-=======
-    return ReaderHolder(
+    ReaderHolder result(
         object_info,
         std::move(read_buf),
         std::move(source),
         std::move(pipeline),
         std::move(current_reader),
         std::move(constant_columns_with_values));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    result.use_top_k_query_condition_cache_key = use_top_k_query_condition_cache_key;
+    result.skipped_row_groups_by_top_k_entry = skipped_row_groups_by_top_k_entry;
+    return result;
 }
 
 std::future<StorageObjectStorageSource::ReaderHolder> StorageObjectStorageSource::createReaderAsync()
@@ -3709,28 +3615,25 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
 }
 
 StorageObjectStorageSource::GlobIterator::GlobIterator(
-    const ObjectStorageIteratorPtr & object_storage_iterator_,
+    ObjectStoragePtr object_storage_,
     ConfigurationPtr configuration_,
     const ActionsDAG::Node * predicate,
     const NamesAndTypesList & virtual_columns_,
     const NamesAndTypesList & hive_columns_,
     ContextPtr context_,
     ObjectInfos * read_keys_,
-<<<<<<< HEAD
     size_t list_object_keys_size,
     size_t list_object_parallelism,
     bool throw_on_zero_files_match_,
     bool skip_hidden_files_,
     bool with_tags,
     std::function<void(FileProgress)> file_progress_callback_,
-    const std::optional<FormatSettings> & format_settings_)
-=======
-    bool throw_on_zero_files_match_,
-    std::function<void(FileProgress)> file_progress_callback_,
-    std::unique_ptr<ListObjectsCacheWithKey> list_cache_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    const std::optional<FormatSettings> & format_settings_,
+    std::unique_ptr<ListObjectsCacheWithKey> list_cache_,
+    ObjectStorageIteratorPtr cached_iterator_)
     : WithContext(context_)
-    , object_storage_iterator(object_storage_iterator_)
+    , object_storage(object_storage_)
+    , object_storage_iterator(std::move(cached_iterator_))
     , configuration(configuration_)
     , virtual_columns(virtual_columns_)
     , hive_columns(hive_columns_)
@@ -3750,11 +3653,8 @@ StorageObjectStorageSource::GlobIterator::GlobIterator(
         const auto & key_with_globs = reading_path;
         const auto key_prefix = reading_path.cutGlobs(configuration->supportsPartialPathPrefix());
 
-<<<<<<< HEAD
         hidden_check_prefix_size = getHiddenCheckOffset(key_with_globs.path);
 
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         matcher = std::make_unique<re2::RE2>(makeRegexpPatternFromGlobs(key_with_globs.path));
         if (!matcher->ok())
         {
@@ -3787,7 +3687,9 @@ StorageObjectStorageSource::GlobIterator::GlobIterator(
             list_object_keys_size ? list_object_keys_size : object_storage->getListObjectsDefaultPageSize(),
             MAX_LIST_OBJECT_KEYS_SIZE);
 
-        if (parallelism > 1
+        /// The listing is already known when it comes from the list objects cache.
+        if (!object_storage_iterator
+            && parallelism > 1
             && !globPathHasRecursiveWildcard(key_with_globs.path)
             && !globSelectorSpansPathComponents(key_with_globs.path))
         {
@@ -3814,7 +3716,11 @@ StorageObjectStorageSource::GlobIterator::GlobIterator(
                 });
         }
 
-        if (listing_start_prefix.has_value())
+        if (object_storage_iterator)
+        {
+            /// Served from the list objects cache.
+        }
+        else if (listing_start_prefix.has_value())
         {
             LOG_DEBUG(
                 log,
@@ -4282,13 +4188,10 @@ StorageObjectStorageSource::ReaderHolder::operator=(ReaderHolder && other) noexc
     source = std::move(other.source);
     read_buf = std::move(other.read_buf);
     object_info = std::move(other.object_info);
-<<<<<<< HEAD
     columns_to_extract = std::move(other.columns_to_extract);
     use_top_k_query_condition_cache_key = other.use_top_k_query_condition_cache_key;
     skipped_row_groups_by_top_k_entry = other.skipped_row_groups_by_top_k_entry;
-=======
     constant_columns_with_values = std::move(other.constant_columns_with_values);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     return *this;
 }
 

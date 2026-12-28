@@ -673,7 +673,6 @@
     M(780, SW_SERVER_NO_WORKERS_AVAILABLE) \
     M(781, AI_PROVIDER_RESPONSE_TRUNCATED) \
     M(782, AI_PROVIDER_RESPONSE_INCOMPLETE) \
-<<<<<<< HEAD
     M(783, SSH_AGENT_ERROR) \
     M(784, OBJECT_STORAGE_QUEUE_POST_PROCESSING_FAILED) \
     M(785, NOTHING_TO_KILL) \
@@ -681,9 +680,7 @@
     M(787, UNKNOWN_DISTRIBUTED_ASYNC_INSERT_FORMAT_VERSION) \
     M(788, CANNOT_CONNECT_PULSAR) \
     M(789, KAFKA_ERROR) \
-=======
-    M(783, CATALOG_NAMESPACE_DISABLED) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    M(790, CATALOG_NAMESPACE_DISABLED) \
 \
     M(900, DISTRIBUTED_CACHE_ERROR) \
     M(901, CANNOT_USE_DISTRIBUTED_CACHE) \
@@ -714,7 +711,6 @@
     M(1013, AMBIGUOUS_HANDLER) \
     M(1014, TRANSACTION_ROLLBACK_PARTIAL_FAILURE) \
     M(1015, FILE_CHANGED_DURING_READ) \
-<<<<<<< HEAD
     M(1016, TABLE_SIZE_LIMIT_EXCEEDED) \
     M(1017, ASYNC_INSERT_FLUSH_TIMEOUT) \
     M(1018, EXCHANGE_PEER_DISCONNECTED) \
@@ -731,13 +727,10 @@
     M(1029, ICEBERG_COMMIT_STATE_UNKNOWN) \
     M(1030, PROMETHEUS_REMOTE_WRITE_TIMEOUT) \
     M(1031, BACKUP_METADATA_MISMATCH) \
+    M(1032, PENDING_MUTATIONS_NOT_ALLOWED) \
+    M(1033, EXPORT_PARTITION_ALREADY_EXPORTED) \
+    M(1034, PARTITION_EXPORT_FAILED) \
     /* Error codes do not have to be contiguous, they only have to be unique - this is checked by a `static_assert` below. */
-=======
-    M(1016, PENDING_MUTATIONS_NOT_ALLOWED) \
-    M(1017, EXPORT_PARTITION_ALREADY_EXPORTED) \
-    M(1018, PARTITION_EXPORT_FAILED) \
-    /* See END */
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #ifdef APPLY_FOR_EXTERNAL_ERROR_CODES
 #define APPLY_FOR_ERROR_CODES(M) APPLY_FOR_BUILTIN_ERROR_CODES(M) APPLY_FOR_EXTERNAL_ERROR_CODES(M)
@@ -766,31 +759,10 @@ constexpr size_t COUNT = []
     return result;
 }();
 
-<<<<<<< HEAD
 /// Error codes in the order of their declaration.
 constexpr std::array<ErrorCode, COUNT> declared_codes{
 #define M(VALUE, NAME) VALUE,
     APPLY_FOR_ERROR_CODES(M)
-=======
-    constexpr ErrorCode END = 1018;
-
-#if !defined(CLICKHOUSE_PARSER_MINIMAL_BUILD)
-    /** One `ErrorPairHolder` per error code, each holding two `Error` structs - the last message,
-      * format string, query id and captured stack trace, local and remote - plus a mutex. That is
-      * around 150 KB of data for the whole table, which the server wants for `system.errors` but a
-      * standalone build of the parser has nothing to do with: the names above are all it needs.
-      */
-    ErrorPairHolder values[END + 1]{};
-#endif
-
-    struct ErrorCodesNames
-    {
-        std::string_view names[END + 1];
-        ErrorCodesNames()
-        {
-#define M(VALUE, NAME) names[VALUE] = std::string_view(#NAME);
-            APPLY_FOR_ERROR_CODES(M)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #undef M
 };
 

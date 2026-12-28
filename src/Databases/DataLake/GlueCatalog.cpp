@@ -245,15 +245,11 @@ DataLake::ICatalog::Namespaces GlueCatalog::getDatabases(const std::string & pre
             LOG_TEST(log, "Success getting databases for prefix '{}', total dbs {}", prefix, dbs.size());
             for (const auto & db : dbs)
             {
-                const auto & db_name = db.GetName();
+                const std::string db_name(db.GetName().data(), db.GetName().size());
                 if (!isNamespaceAllowed(db_name) || !db_name.starts_with(prefix))
                     continue;
-<<<<<<< HEAD
-                result.emplace_back(db_name);
-=======
 
-                result.push_back(db_name);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+                result.emplace_back(db_name);
                 if (limit != 0 && result.size() >= limit)
                     break;
             }
@@ -501,11 +497,7 @@ bool GlueCatalog::tryGetTableMetadata(
                 if (column_type == "timestamp_nano")
                     column_type = DB::Iceberg::f_timestamp_ns;
 
-<<<<<<< HEAD
-                schema.push_back({String(column.GetName()), getType(column_type, can_be_nullable)});
-=======
-                schema.push_back({column.GetName(), getType(column_type, can_be_nullable, getContext())});
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+                schema.push_back({String(column.GetName()), getType(column_type, can_be_nullable, getContext())});
             }
             result.setSchema(schema);
         }

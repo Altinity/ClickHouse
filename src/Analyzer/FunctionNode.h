@@ -214,10 +214,9 @@ public:
             wrap_with_nullable = true;
     }
 
-<<<<<<< HEAD
     /// Whether `convertToNullable` was called, also when the result type cannot be `Nullable` and did not change.
     [[nodiscard]] bool isConvertedToNullable() const { return wrap_with_nullable; }
-=======
+
     /// Get settings changes passed to table function
     const SettingsChanges & getSettingsChanges() const
     {
@@ -229,7 +228,6 @@ public:
     {
         settings_changes = std::move(settings_changes_);
     }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     void dumpTreeImpl(WriteBuffer & buffer, FormatState & format_state, size_t indent) const override;
 

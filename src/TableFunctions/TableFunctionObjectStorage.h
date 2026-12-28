@@ -39,13 +39,9 @@ public:
 
     String getName() const override { return name; }
 
-<<<<<<< HEAD
     String getUsedNamedCollectionName() const override { return configuration ? configuration->named_collection_name : String{}; }
 
-    bool hasStaticStructure() const override { return configuration->structure != "auto"; }
-=======
     bool hasStaticStructure() const override { return configuration->getStructure() != "auto"; }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     bool needStructureHint() const override { return configuration->getStructure() == "auto"; }
 
@@ -64,13 +60,9 @@ public:
 
     virtual void parseArgumentsImpl(ASTs & args, const ContextPtr & context)
     {
-<<<<<<< HEAD
         auto configuration_to_initialize = getConfiguration(context);
         configuration_to_initialize->arguments_from_stored_definition = arguments_from_stored_definition;
-        StorageObjectStorageConfiguration::initialize(*configuration_to_initialize, args, context, true);
-=======
-        getConfiguration(context)->initialize(args, context, true);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        configuration_to_initialize->initialize(args, context, true);
     }
 
     static void updateStructureAndFormatArgumentsIfNeeded(

@@ -63,11 +63,8 @@ public:
         CLEAR_FORMAT_SCHEMA_CACHE,
         CLEAR_AVRO_SCHEMA_CACHE,
         CLEAR_S3_CLIENT_CACHE,
-<<<<<<< HEAD
         CLEAR_TIME_SERIES_CACHES,
-=======
         DROP_OBJECT_STORAGE_LIST_OBJECTS_CACHE,
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         STOP_LISTEN,
         START_LISTEN,
         RESTART_REPLICAS,

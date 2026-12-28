@@ -11,12 +11,8 @@ namespace DataLake
 {
 
 static constexpr auto DATABASE_ENGINE_NAME = "DataLakeCatalog";
-<<<<<<< HEAD
-static constexpr std::string_view FILE_PATH_PREFIX = "file://";
-=======
 static constexpr auto DATABASE_ALIAS_NAME = "Iceberg";
-static constexpr std::string_view FILE_PATH_PREFIX = "file:/";
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+static constexpr std::string_view FILE_PATH_PREFIX = "file://";
 
 /// Some catalogs (Unity or Glue) may store not only Iceberg/DeltaLake tables but other kinds of "tables"
 /// as simple files or some in-memory tables, or even DataLake tables but in some private storages.

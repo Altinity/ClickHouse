@@ -199,12 +199,8 @@ namespace DB
     M(DISK_OBJECT_STORAGE_COPY, "DiskObjStCopy") \
     M(DISK_OBJECT_STORAGE_WRITE_BLOB, "DiskObjStWrBlob") \
     M(DISTRIBUTED_CACHE, "DistribCache") \
-<<<<<<< HEAD
-    M(DISTRIBUTED_CACHE_DROP, "DropDistCache")
-=======
     M(DISTRIBUTED_CACHE_DROP, "DropDistCache") \
-    M(EXPORT_PART, "ExportPart") \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    M(EXPORT_PART, "ExportPart")
 
 
 enum class ThreadName : uint8_t

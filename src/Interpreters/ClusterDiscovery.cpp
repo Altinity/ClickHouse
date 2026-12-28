@@ -252,7 +252,6 @@ ClusterDiscovery::ParsedDiscoveryConfig ClusterDiscovery::parseDiscoveryConfig(
         String zk_root = zkutil::extractZooKeeperPath(zk_name_and_root, true);
         String zk_name = zkutil::extractZooKeeperName(zk_name_and_root);
 
-<<<<<<< HEAD
         /// Advertise the port peers must actually dial: with `secure` enabled that is `tcp_port_secure`, not `tcp_port`.
         /// Observers do not register themselves, so they only need client-side TLS and no local secure listener.
         bool is_secure_connection = config.getBool(cluster_config_prefix + ".secure", false);
@@ -266,24 +265,6 @@ ClusterDiscovery::ParsedDiscoveryConfig ClusterDiscovery::parseDiscoveryConfig(
             advertised_port = *secure_port;
         }
 
-        clusters_info.emplace(
-            key,
-            ClusterInfo(
-                /* name_= */ key,
-                /* zk_name_= */ zk_name,
-                /* zk_root_= */ zk_root,
-                /* host_name= */ config.getString(cluster_config_prefix + ".my_hostname", getFQDNOrHostName()),
-                /* username= */ config.getString(cluster_config_prefix + ".user", context->getUserName()),
-                /* password= */ password,
-                /* cluster_secret= */ cluster_secret,
-                /* port= */ advertised_port,
-                /* secure= */ is_secure_connection,
-                /* shard_id= */ config.getUInt(cluster_config_prefix + ".shard", 0),
-                /* observer_mode= */ is_observer,
-                /* invisible= */ ConfigHelper::getBool(config, cluster_config_prefix + ".invisible")
-            )
-        );
-=======
         result.static_clusters.push_back(ParsedStaticDiscovery{
             .name = key,
             .zk_name = zk_name,
@@ -292,12 +273,12 @@ ClusterDiscovery::ParsedDiscoveryConfig ClusterDiscovery::parseDiscoveryConfig(
             .username = config.getString(cluster_config_prefix + ".user", context->getUserName()),
             .password = password,
             .cluster_secret = cluster_secret,
-            .secure = config.getBool(cluster_config_prefix + ".secure", false),
+            .port = advertised_port,
+            .secure = is_secure_connection,
             .shard_id = config.getUInt(cluster_config_prefix + ".shard", 0),
             .observer = is_observer,
             .invisible = ConfigHelper::getBool(config, cluster_config_prefix + ".invisible"),
         });
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     return result;
@@ -369,7 +350,7 @@ void ClusterDiscovery::addStaticCluster(ParsedStaticDiscovery && parsed)
             /* username= */ parsed.username,
             /* password= */ parsed.password,
             /* cluster_secret= */ parsed.cluster_secret,
-            /* port= */ context->getTCPPort(),
+            /* port= */ parsed.port,
             /* secure= */ parsed.secure,
             /* shard_id= */ parsed.shard_id,
             /* observer_mode= */ parsed.observer,
@@ -459,7 +440,7 @@ bool ClusterDiscovery::updateStaticClusterFields(ClusterInfo & info, const Parse
         || info.cluster_secret != parsed.cluster_secret
         || info.is_secure_connection != parsed.secure;
 
-    String expected_address = parsed.host_name + ":" + toString(context->getTCPPort());
+    String expected_address = parsed.host_name + ":" + toString(parsed.port);
     bool registration_changed
         = info.current_node_is_observer != parsed.observer
         || info.current_node.shard_id != parsed.shard_id
@@ -1052,7 +1033,7 @@ bool ClusterDiscovery::unregisterFromZk(const String & zk_name, const String & z
         });
 
         auto zk = context->getDefaultOrAuxiliaryZooKeeper(zk_name);
-        String node_path = getShardsListPath(zk_root) / current_node_name;
+        String node_path = zkutil::joinZooKeeperPath(getShardsListPath(zk_root), current_node_name);
         auto code = zk->tryRemove(node_path);
         if (code != Coordination::Error::ZOK && code != Coordination::Error::ZNONODE)
         {
@@ -1117,7 +1098,7 @@ void ClusterDiscovery::unregisterFromZk(zkutil::ZooKeeperPtr & zk, ClusterInfo &
     if (info.current_node_is_observer)
         return;
 
-    String node_path = getShardsListPath(info.zk_root) / current_node_name;
+    String node_path = zkutil::joinZooKeeperPath(getShardsListPath(info.zk_root), current_node_name);
     LOG_DEBUG(log, "Removing current node {} from cluster {}", current_node_name, info.name);
 
     zk->remove(node_path);

@@ -20,26 +20,9 @@
 #include <Databases/DataLake/UnityCatalogUtils.h>
 #include <fmt/ranges.h>
 
-<<<<<<< HEAD
-=======
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
 
-namespace ProfileEvents
-{
-    extern const Event DataLakeUnityCatalogGetTables;
-    extern const Event DataLakeUnityCatalogGetTablesMicroseconds;
-    extern const Event DataLakeUnityCatalogGetTable;
-    extern const Event DataLakeUnityCatalogGetTableMicroseconds;
-    extern const Event DataLakeUnityCatalogGetTableMetadata;
-    extern const Event DataLakeUnityCatalogGetTableMetadataMicroseconds;
-    extern const Event DataLakeUnityCatalogGetCredentials;
-    extern const Event DataLakeUnityCatalogGetCredentialsMicroseconds;
-    extern const Event DataLakeUnityCatalogGetSchemas;
-    extern const Event DataLakeUnityCatalogGetSchemasMicroseconds;
-}
-
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 namespace DB::ErrorCodes
 {
     extern const int DATALAKE_DATABASE_ERROR;
@@ -574,19 +557,14 @@ DataLake::ICatalog::Namespaces UnityCatalog::getSchemas(const std::string & base
                 if (!schemas_object)
                     throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Cannot parse result");
 
-<<<<<<< HEAD
                 for (size_t i = 0; i < schemas_object->size(); ++i)
                 {
                     auto schema_info = schemas_object->get(static_cast<int>(i)).extract<Poco::JSON::Object::Ptr>();
                     if (!isUnitySchemaOfCatalog(schema_info, warehouse))
                         continue;
                     UnityCatalogFullSchemaName schema_name = parseFullSchemaName(schema_info->get("full_name").extract<String>());
-=======
-                if (isNamespaceAllowed(schema_name.schema_name) && schema_name.schema_name.starts_with(base_prefix))
-                    schemas.push_back(schema_name.schema_name);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
-                    if (schema_name.schema_name.starts_with(base_prefix))
+                    if (isNamespaceAllowed(schema_name.schema_name) && schema_name.schema_name.starts_with(base_prefix))
                         schemas.push_back(schema_name.schema_name);
 
                     if (limit && schemas.size() > limit)
@@ -630,12 +608,8 @@ DataLake::ICatalog::Namespaces UnityCatalog::getSchemas(const std::string & base
 UnityCatalog::UnityCatalog(
     const std::string & catalog_,
     const std::string & base_url_,
-<<<<<<< HEAD
     std::string_view catalog_credential_,
-=======
-    const std::string & catalog_credential_,
     const std::string & namespaces_,
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     DB::ContextPtr context_)
     : ICatalog(catalog_)
     , DB::WithContext(context_)

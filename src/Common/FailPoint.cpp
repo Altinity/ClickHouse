@@ -358,10 +358,8 @@ namespace DB
     PAUSEABLE_ONCE(hudi_pause_in_listing_data_files) \
     PAUSEABLE_ONCE(hudi_pause_after_listing_timeline) \
     REGULAR(storage_cluster_read_sleep) \
-<<<<<<< HEAD
     REGULAR(s3_slow_response) \
     REGULAR(local_object_storage_slow_response) \
-=======
     ONCE(iceberg_writes_non_retry_cleanup) \
     ONCE(iceberg_writes_post_publish_throw) \
     ONCE(iceberg_export_after_commit_before_zk_completed) \
@@ -370,7 +368,6 @@ namespace DB
     REGULAR(export_partition_processed_paths_sync_fail) \
     REGULAR(export_part_non_retryable_throw) \
     REGULAR(export_part_retryable_throw) \
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     ONCE(backup_add_empty_memory_table) \
     ONCE(backup_from_snapshot_fail_after_batch) \
     ONCE(backup_from_snapshot_fail_after_lock_file_creation) \

@@ -34,7 +34,6 @@
 #include <Storages/IStorage.h>
 #include <Storages/removeGroupingFunctionSpecializations.h>
 #include <Storages/SelectQueryInfo.h>
-<<<<<<< HEAD
 #include <Storages/StorageFile.h>
 #include <Columns/ColumnConst.h>
 #include <Columns/ColumnSet.h>
@@ -46,7 +45,6 @@
 #include <Interpreters/SetSerialization.h>
 #include <IO/WriteBufferFromString.h>
 #include <Common/Base64.h>
-=======
 #include <Storages/VirtualColumnUtils.h>
 #include <Storages/buildQueryTreeForShard.h>
 #include <Storages/StorageDistributed.h>
@@ -62,7 +60,6 @@
 #include <Analyzer/JoinNode.h>
 #include <Analyzer/InDepthQueryTreeVisitor.h>
 #include <Analyzer/Utils.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #include <Common/ProfileEvents.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
@@ -85,19 +82,16 @@ namespace Setting
     extern const SettingsBool async_query_sending_for_remote;
     extern const SettingsBool async_socket_for_remote;
     extern const SettingsBool skip_unavailable_shards;
-<<<<<<< HEAD
+    extern const SettingsBool allow_experimental_analyzer;
     extern const SettingsString cluster_table_function_pushed_down_filter;
     extern const SettingsBool parallel_replicas_local_plan;
     extern const SettingsString cluster_for_parallel_replicas;
     extern const SettingsNonZeroUInt64 max_parallel_replicas;
     extern const SettingsString input_format_record_errors_file_path;
-=======
-    extern const SettingsNonZeroUInt64 max_parallel_replicas;
     extern const SettingsUInt64 object_storage_max_nodes;
     extern const SettingsBool object_storage_remote_initiator;
     extern const SettingsString object_storage_remote_initiator_cluster;
     extern const SettingsObjectStorageClusterJoinMode object_storage_cluster_join_mode;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace ErrorCodes
@@ -118,7 +112,14 @@ IStorageCluster::IStorageCluster(
 {
 }
 
-<<<<<<< HEAD
+void ReadFromCluster::describeActions(FormatSettings & format_settings) const
+{
+    SourceStepWithFilter::describeActions(format_settings);
+    if (query_to_send)
+        format_settings.out << format_settings.detail_prefix << "Query: "
+                            << format({.ctx = getContext(), .query = *query_to_send}) << '\n';
+}
+
 namespace
 {
 
@@ -168,17 +169,7 @@ String serializeFilterForReplicas(const ActionsDAG::Node & predicate, const Unor
     filter->serialize(out, ActionsDAGSerializationVersion(0), registry);
     QueryPlan::serializeReadySets(registry, out);
     return base64Encode(out.str());
-=======
-void ReadFromCluster::describeActions(FormatSettings & format_settings) const
-{
-    SourceStepWithFilter::describeActions(format_settings);
-    if (query_to_send)
-        format_settings.out << format_settings.detail_prefix << "Query: "
-                            << format({.ctx = getContext(), .query = *query_to_send}) << '\n';
 }
-
-namespace
-{
 
 /// Independent filter DAGs (wrap `WHERE`, then a later pushed FilterStep) cannot
 /// be `merge`d: that wires the second DAG through the first's boolean output.
@@ -206,7 +197,6 @@ ActionsDAG andListingFilterDAGs(ActionsDAG first, ActionsDAG second)
     first.getOutputs() = {&and_node};
     first.removeUnusedActions();
     return first;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 }
@@ -229,7 +219,6 @@ void ReadFromCluster::applyFilters(ActionDAGNodes added_filter_nodes)
             andListingFilterDAGs(listing_filter_dag->clone(), filter_actions_dag->clone()));
     }
 
-<<<<<<< HEAD
     pushed_down_filter.clear();
     const auto * select = query_to_send->as<ASTSelectQuery>();
     /// Only then is the header the select list: otherwise it holds the aggregation keys and states,
@@ -256,10 +245,7 @@ void ReadFromCluster::applyFilters(ActionDAGNodes added_filter_nodes)
             pushed_down_filter = serializeFilterForReplicas(*filter_actions_dag->getOutputs().at(0), replica_columns);
     }
 
-    createExtension(predicate);
-=======
     VirtualColumnUtils::buildSetsForDAGExcludingGlobalIn(*listing_filter_dag, getContext());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 void ReadFromCluster::createExtension()
@@ -550,7 +536,15 @@ void IStorageCluster::read(
 
     auto cluster_name_from_settings = getClusterName(context);
     const auto & settings = context->getSettingsRef();
-    ASTPtr query_to_send = query_info.query;
+
+    /// The replicas re-analyze this query, so it must not name CTEs or `grouping` specializations of the initiator's query tree.
+    auto make_query_to_send = [&]
+    {
+        auto query_tree_to_send = query_info.query_tree->clone();
+        removeGroupingFunctionSpecializations(query_tree_to_send);
+        return queryNodeToDistributedSelectQuery(query_tree_to_send);
+    };
+    ASTPtr query_to_send;
 
     if (cluster_name_from_settings.empty())
     {
@@ -564,8 +558,15 @@ void IStorageCluster::read(
             /// rewrite query to execute `remote('remote_host', s3(...))`
             /// remote_host can execute query itself or make on-cluster query depends on own `object_storage_cluster` setting
             updateConfigurationIfNeeded(context);
+            query_to_send = make_query_to_send();
             updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context);
-            updateQueryToSendIfNeeded(query_to_send, storage_snapshot, context, /*make_cluster_function*/ false);
+            updateQueryToSendIfNeeded(
+                query_to_send,
+                storage_snapshot,
+                context,
+                remote_initiator_cluster_name,
+                /*add_structure_and_format=*/true,
+                /*make_cluster_function*/ false);
 
             auto remote_initiator_cluster = getClusterImpl(context, remote_initiator_cluster_name);
             auto storage_and_context = convertToRemote(remote_initiator_cluster, context, remote_initiator_cluster_name, query_to_send);
@@ -588,11 +589,9 @@ void IStorageCluster::read(
     /// Calculate the header. This is significant, because some columns could be thrown away in some cases like query with count(*)
 
     SharedHeader sample_block;
-<<<<<<< HEAD
-    /// The replicas re-analyze this query, so it must not name CTEs or `grouping` specializations of the initiator's query tree.
-    auto query_tree_to_send = query_info.query_tree->clone();
-    removeGroupingFunctionSpecializations(query_tree_to_send);
-    ASTPtr query_to_send = queryNodeToDistributedSelectQuery(query_tree_to_send);
+    query_to_send = make_query_to_send();
+
+    updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context);
 
     /// The query is printed from the resolved query tree: read its table names as written.
     sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(
@@ -600,24 +599,14 @@ void IStorageCluster::read(
         context,
         SelectQueryOptions(processed_stage).positionalArgumentsAlreadyResolved().allowCompoundTableIdentifierQualification(false));
 
-    /// The nodes that will run the query are the nodes of this storage's own cluster.
-    updateQueryToSendIfNeeded(query_to_send, storage_snapshot, context, getClusterName(), /*add_structure_and_format=*/true);
-=======
-
-    updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context);
-
-    if (settings[Setting::allow_experimental_analyzer])
-    {
-        sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
-    }
-    else
-    {
-        auto interpreter = InterpreterSelectQuery(query_to_send, context, SelectQueryOptions(processed_stage).analyze());
-        sample_block = interpreter.getSampleBlock();
-        query_to_send = interpreter.getQueryInfo().query->clone();
-    }
-
-    updateQueryToSendIfNeeded(query_to_send, storage_snapshot, context, /*make_cluster_function*/ true);
+    /// The nodes that will run the query are the nodes of the cluster that is chosen for this query.
+    updateQueryToSendIfNeeded(
+        query_to_send,
+        storage_snapshot,
+        context,
+        cluster_name_from_settings,
+        /*add_structure_and_format=*/true,
+        /*make_cluster_function*/ true);
 
     /// In case the current node is not supposed to initiate the clustered query
     /// Sends this query to a remote initiator using the `remote` table function
@@ -643,7 +632,6 @@ void IStorageCluster::read(
     }
 
     auto cluster = getClusterImpl(context, cluster_name_from_settings, isObjectStorage() ? settings[Setting::object_storage_max_nodes] : 0);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     RestoreQualifiedNamesVisitor::Data data;
     data.distributed_table = DatabaseAndTableWithAlias(*getTableExpression(query_to_send->as<ASTSelectQuery &>(), 0));

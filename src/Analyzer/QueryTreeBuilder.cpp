@@ -833,44 +833,14 @@ QueryTreeNodePtr QueryTreeBuilder::buildExpression(const ASTPtr & expression, co
 
             if (function->arguments)
             {
-<<<<<<< HEAD
                 const auto & function_arguments_list = function->arguments->as<ASTExpressionList>()->children;
                 for (const auto & argument : function_arguments_list)
-                    function_node->getArguments().getNodes().push_back(buildExpression(argument, context));
-=======
-                auto function_node = std::make_shared<FunctionNode>(function->name);
-                function_node->setNullsAction(function->getNullsAction());
-                function_node->markAsOperator(function->isOperator());
-
-                if (function->parameters)
                 {
-                    const auto & function_parameters_list = function->parameters->as<ASTExpressionList>()->children;
-                    for (const auto & argument : function_parameters_list)
-                        function_node->getParameters().getNodes().push_back(buildExpression(argument, context));
-                }
-
-                if (function->arguments)
-                {
-                    const auto & function_arguments_list = function->arguments->as<ASTExpressionList>()->children;
-                    for (const auto & argument : function_arguments_list)
-                    {
-                        if (const auto * ast_set = argument->as<ASTSetQuery>())
-                            function_node->setSettingsChanges(ast_set->changes);
-                        else
-                            function_node->getArguments().getNodes().push_back(buildExpression(argument, context));
-                    }
-                }
-
-                if (function->isWindowFunction())
-                {
-                    if (function->window_definition)
-                        function_node->getWindowNode() = buildWindow(function->window_definition, context);
+                    if (const auto * ast_set = argument->as<ASTSetQuery>())
+                        function_node->setSettingsChanges(ast_set->changes);
                     else
-                        function_node->getWindowNode() = std::make_shared<IdentifierNode>(Identifier(function->window_name));
+                        function_node->getArguments().getNodes().push_back(buildExpression(argument, context));
                 }
-
-                result = std::move(function_node);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             }
 
             if (function->isWindowFunction())

@@ -40,10 +40,6 @@ class RemoteQueryExecutorReadContext;
 
 class ParallelReplicasReadingCoordinator;
 
-<<<<<<< HEAD
-/// Takes the number of the replica and a flag that becomes true when the replica's query executor is cancelled or finished.
-using TaskIterator = std::function<ClusterFunctionReadTaskResponsePtr(size_t, const std::atomic_bool &)>;
-=======
 namespace ErrorCodes
 {
     extern const int NOT_IMPLEMENTED;
@@ -58,9 +54,17 @@ public:
     {
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method rescheduleTasksFromReplica is not implemented");
     }
-    virtual ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica) const = 0;
+    /// Takes the number of the replica and a flag that becomes true when the replica's query executor is cancelled or finished.
+    /// An iterator that does not wait for tasks overrides only the overload without the flag.
+    virtual ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, const std::atomic_bool & /* stop_waiting */) const
+    {
+        return (*this)(number_of_current_replica);
+    }
+    virtual ClusterFunctionReadTaskResponsePtr operator()(size_t /* number_of_current_replica */) const
+    {
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method operator() is not implemented");
+    }
 };
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 /// This class allows one to launch queries on remote replicas of one shard and get results
 class RemoteQueryExecutor
@@ -267,28 +271,23 @@ public:
 
     void setDistributedFanout(size_t total_connections) { distributed_fanout = total_connections; }
 
-<<<<<<< HEAD
-    /// The header is the structure of the result of the remote query: the blocks received are adapted to it,
-    /// and a header with no columns means a result whose rows carry no values. A caller that does not know
-    /// the structure passes no header (`nullptr`) and gets the blocks as the remote server sends them.
-=======
     void setRemoteFunction(bool is_remote_function_ = true) { is_remote_function = is_remote_function_; }
 
     void setShardCount(UInt32 shard_count_) { shard_count = shard_count_; }
 
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    /// The header is the structure of the result of the remote query: the blocks received are adapted to it,
+    /// and a header with no columns means a result whose rows carry no values. A caller that does not know
+    /// the structure passes no header (`nullptr`) and gets the blocks as the remote server sends them.
     const Block & getHeader() const { return *header; }
     const SharedHeader & getSharedHeader() const { return header; }
 
     IConnections & getConnections() { return *connections; }
 
-<<<<<<< HEAD
     /// The skip decision on its own; `needToSkipUnavailableShard` also reports it.
     bool shouldSkipUnavailableShard() const;
-=======
+
     bool skipUnavailableShards() const;
 
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     bool needToSkipUnavailableShard();
 
     /// Reports a skipped shard to `unavailable_shard_tracker` (if any), enforcing the

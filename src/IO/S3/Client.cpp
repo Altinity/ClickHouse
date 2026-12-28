@@ -1287,12 +1287,8 @@ std::optional<S3::URI> Client::getURIFromError(const Aws::S3::S3Error & error) c
 }
 
 // Do a list request because head requests don't have body in response
-<<<<<<< HEAD
-std::optional<Aws::S3::S3Error> Client::updateURIForBucketForHead(std::string_view bucket) const
-=======
 // S3 Tables don't support ListObjects, so made dirty workaroung - changed on GetObject
-std::optional<Aws::S3::S3Error> Client::updateURIForBucketForHead(const std::string & bucket, const std::string & key) const
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+std::optional<Aws::S3::S3Error> Client::updateURIForBucketForHead(std::string_view bucket, const Aws::String & key) const
 {
     GetObjectRequest req;
     req.SetBucket(bucket);

@@ -75,7 +75,6 @@ private:
     const String table_path;
     const String format;
 
-<<<<<<< HEAD
     /** One metadata object is shared by the queries that run on the table (see
       * `DataLakeConfiguration::update`), and this list is filled on first use, so every access to it
       * is synchronized. Listing the data files of a table takes a listing of the object storage, and
@@ -86,13 +85,9 @@ private:
     mutable Strings data_files TSA_GUARDED_BY(data_files_mutex);
 
     Strings getDataFilesImpl(const ContextPtr & local_context) const;
-    Strings getDataFiles(const ActionsDAG * filter_dag, const ContextPtr & local_context) const;
+    Strings getDataFiles(const ContextPtr & local_context) const;
     /// The listed data files, or an empty list when nothing has listed them yet.
     Strings getDataFilesIfListed() const;
-=======
-    Strings getDataFilesImpl() const;
-    Strings getDataFiles() const;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 }

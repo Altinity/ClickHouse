@@ -19,12 +19,9 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
 #include <Interpreters/DatabaseCatalog.h>
-<<<<<<< HEAD
 #include <Interpreters/RenameColumnVisitor.h>
 #include <Storages/AlterCommands.h>
-=======
 #include <Interpreters/castColumn.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/FilterStep.h>
@@ -93,11 +90,8 @@ namespace ErrorCodes
     extern const int INCORRECT_DATA;
     extern const int BAD_ARGUMENTS;
     extern const int ACCESS_DENIED;
-<<<<<<< HEAD
     extern const int CANNOT_COMPILE_REGEXP;
-=======
     extern const int FILE_ALREADY_EXISTS;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace FailPoints
@@ -220,7 +214,7 @@ StorageObjectStorage::StorageObjectStorage(
     bool is_datalake_query,
     bool distributed_processing_,
     ASTPtr partition_by_,
-    ASTPtr /*order_by_*/,
+    ASTPtr order_by_,
     bool is_table_function_,
     bool lazy_init,
     bool updated_configuration,
@@ -246,19 +240,7 @@ StorageObjectStorage::StorageObjectStorage(
 
     /// Validate the configuration (RemoteHostFilter / HTTPHeaderFilter / format) before any remote access.
     configuration->check(context);
-<<<<<<< HEAD
-
-    /// A columnless CREATE in a catalog database must still reach `create(...)` for engines that can attach
-    /// and register an existing table (its schema read from storage); others keep requiring explicit columns.
-    const bool columnless_catalog_create = columns_in_table_or_function_definition.empty() && catalog
-        && configuration->supportsCreateFromExistingTableInCatalog();
-    const bool creating_new_storage = !is_table_function && !is_datalake_query && mode == LoadingStrictnessLevel::CREATE
-        && (!columns_in_table_or_function_definition.empty() || columnless_catalog_create);
-
-    const bool need_resolve_columns_or_format = columns_in_table_or_function_definition.empty() || (configuration->format == "auto");
-=======
     const bool need_resolve_columns_or_format = columns_in_table_or_function_definition.empty() || (configuration->getFormat() == "auto");
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     const bool need_resolve_sample_path = context->getSettingsRef()[Setting::use_hive_partitioning]
         && !configuration->getPartitionStrategy()
         && !configuration->isDataLakeConfiguration();
@@ -281,17 +263,7 @@ StorageObjectStorage::StorageObjectStorage(
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Delta lake CDF is allowed only for deltaLake table function");
     }
 
-<<<<<<< HEAD
-    if (creating_new_storage)
-    {
-        LOG_DEBUG(log, "Creating new storage{}", columns_in_table_or_function_definition.empty() ? "" : " with specified columns");
-        configuration->create(
-            object_storage, context, columns_in_table_or_function_definition, partition_by_, order_by_, if_not_exists_, catalog, storage_id);
-    }
-
-    bool updated_configuration = false;
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    /// A new storage is created by `StorageObjectStorageCluster`, which then passes `updated_configuration`.
     try
     {
         if (!do_lazy_init && !updated_configuration)
@@ -349,7 +321,7 @@ StorageObjectStorage::StorageObjectStorage(
     hive_partitioning_sample_path_deferred = !is_table_function && need_resolve_sample_path && !need_resolve_columns_or_format;
 
     if (updated_configuration && sample_path.empty() && need_resolve_sample_path
-        && !hive_partitioning_sample_path_deferred && !configuration->partition_strategy)
+        && !hive_partitioning_sample_path_deferred && !configuration->getPartitionStrategy())
     {
         try
         {
@@ -388,14 +360,10 @@ StorageObjectStorage::StorageObjectStorage(
             sample_path);
     }
 
-<<<<<<< HEAD
     hive_partitioning_columns.set(std::make_unique<const HivePartitioningColumns>(
         HivePartitioningColumns{std::move(hive_partition_columns), std::move(file_columns)}));
 
-    bool format_supports_prewhere = FormatFactory::instance().checkIfFormatSupportsPrewhere(configuration->format, context, format_settings);
-=======
     bool format_supports_prewhere = FormatFactory::instance().checkIfFormatSupportsPrewhere(configuration->getFormat(), context, format_settings);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// TODO: Known problems with datalake prewhere:
     ///  * If the iceberg table went through schema evolution, columns read from file may need to
@@ -468,7 +436,7 @@ VirtualColumnsDescription StorageObjectStorage::createVirtualColumns(
         columns,
         context,
         format_settings,
-        configuration->partition_strategy_type,
+        configuration->getPartitionStrategyType(),
         sample_path);
 
     if (configuration->getType() == ObjectStorageType::Web && !columns.has("_headers"))
@@ -497,11 +465,10 @@ bool StorageObjectStorage::prefersLargeBlocks() const
 
 bool StorageObjectStorage::parallelizeOutputAfterReading(ContextPtr context) const
 {
-<<<<<<< HEAD
     /// The files of a data lake snapshot can have other formats than the one new files are written in.
     if (configuration->isDataLakeConfiguration())
         return FormatFactory::instance().checkParallelizeOutputAfterReadingForAnyFormat(context, format_settings);
-    return FormatFactory::instance().checkParallelizeOutputAfterReading(configuration->format, context, format_settings);
+    return FormatFactory::instance().checkParallelizeOutputAfterReading(configuration->getFormat(), context, format_settings);
 }
 
 size_t StorageObjectStorage::getMaxReadStreams(size_t num_streams, ContextPtr)
@@ -514,9 +481,6 @@ size_t StorageObjectStorage::getMaxReadStreams(size_t num_streams, ContextPtr)
 
     /// A static list of keys: the read creates at most one source per key.
     return std::min(num_streams, std::max(1uz, configuration->getPaths().size()));
-=======
-    return FormatFactory::instance().checkParallelizeOutputAfterReading(configuration->getFormat(), context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 bool StorageObjectStorage::supportsSubsetOfColumns(const ContextPtr & context) const
@@ -735,16 +699,12 @@ void StorageObjectStorage::updateExternalDynamicMetadataIfExists(ContextPtr quer
         new_metadata.columns,
         query_context,
         format_settings,
-<<<<<<< HEAD
-        configuration->partition_strategy_type));
+        configuration->getPartitionStrategyType()));
 
     std::lock_guard lock(settings_changes_mutex);
     auto latest_metadata = getInMemoryMetadataPtr(query_context, false);
     metadata_with_virtuals.settings_changes = latest_metadata->settings_changes;
     setInMemoryMetadata(metadata_with_virtuals);
-=======
-        configuration->getPartitionStrategyType())));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 
@@ -846,7 +806,7 @@ StoragePtr StorageObjectStorage::getStorageForParallelReplicasRead(const Storage
     if (getStorageID().database_name == DatabaseCatalog::SYSTEM_DATABASE)
         return nullptr;
 
-    if (configuration->partition_strategy && configuration->partition_strategy_type != PartitionStrategyFactory::StrategyType::HIVE)
+    if (configuration->getPartitionStrategy() && configuration->getPartitionStrategyType() != PartitionStrategyFactory::StrategyType::HIVE)
         return nullptr;
 
     if (settings[Setting::delta_lake_snapshot_start_version] != -1 || settings[Setting::delta_lake_snapshot_end_version] != -1)
@@ -951,7 +911,7 @@ void StorageObjectStorage::read(
             {
                 if (auto rebuilt = configuration->buildStorageMetadataFromState(*state, local_context))
                     pinned = rebuilt->withVirtuals(VirtualColumnUtils::getVirtualsForFileLikeStorage(
-                        rebuilt->columns, local_context, format_settings, configuration->partition_strategy_type));
+                        rebuilt->columns, local_context, format_settings, configuration->getPartitionStrategyType()));
             }
 
             storage_snapshot = std::make_shared<StorageSnapshot>(
@@ -1166,13 +1126,9 @@ SinkToStoragePtr StorageObjectStorage::createSink(
 
     if (configuration->getPartitionStrategy())
     {
-<<<<<<< HEAD
-        return std::make_shared<PartitionedStorageObjectStorageSink>(
+        auto sink_creator = std::make_shared<PartitionedStorageObjectStorageSink>(
             object_storage, configuration, format_settings, sample_block, local_context, write_access_check);
-=======
-        auto sink_creator = std::make_shared<PartitionedStorageObjectStorageSink>(object_storage, configuration, format_settings, sample_block, local_context);
         return std::make_shared<PartitionedSink>(configuration->getPartitionStrategy(), sink_creator, local_context, sample_block);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     const auto paths = configuration->getPaths();
@@ -1203,9 +1159,8 @@ SinkToStoragePtr StorageObjectStorage::createSink(
         format_settings,
         sample_block,
         local_context,
-<<<<<<< HEAD
-        configuration->format,
-        configuration->compression_method,
+        configuration->getFormat(),
+        configuration->getCompressionMethod(),
         /* format_filter_info */ nullptr,
         /* fail_if_exists */ settings.create_new_file_on_insert && !settings.truncate_on_insert);
 }
@@ -1220,10 +1175,6 @@ void StorageObjectStorage::checkOptimizeModifiers(const ASTPtr & partition, bool
 
     if (cleanup)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "CLEANUP cannot be specified when optimizing table of type {}", engine_name);
-=======
-        configuration->getFormat(),
-        configuration->getCompressionMethod());
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 bool StorageObjectStorage::optimize(
@@ -1571,14 +1522,14 @@ bool hasPartitionStrategyArgument(const ASTs & args)
 
 void StorageObjectStorage::addInferredEngineArgsToCreateQuery(ASTs & args, const ContextPtr & context) const
 {
-    configuration->addStructureAndFormatToArgsIfNeeded(args, "", configuration->format, context, /*with_structure=*/false);
+    configuration->addStructureAndFormatToArgsIfNeeded(args, "", configuration->getFormat(), context, /*with_structure=*/false);
 
     /// On `ATTACH`, `RESTORE` or replicated-DDL replay the strategy was derived from the stored definition, and
     /// every later load derives it the same way, so the definition is kept as it is (`RESTORE` compares it
     /// with the one in the backup).
     if (configuration->is_create_query
         && configuration->partition_strategy_was_inferred
-        && configuration->partition_strategy_type == PartitionStrategyFactory::StrategyType::NONE
+        && configuration->getPartitionStrategyType() == PartitionStrategyFactory::StrategyType::NONE
         && !configuration->getRawPath().hasGlobsIgnorePlaceholders()
         && !hasPartitionStrategyArgument(args))
     {

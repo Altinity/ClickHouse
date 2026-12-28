@@ -143,11 +143,8 @@ class WriteBuffer;
     M(CLASS_NAME, FileLikeEngineDefaultPartitionStrategy) \
     M(CLASS_NAME, UniqueKeyProbeImplementation) \
     M(CLASS_NAME, SkipUnavailableShardsMode) \
-<<<<<<< HEAD
-    M(CLASS_NAME, VortexCompression)
-=======
+    M(CLASS_NAME, VortexCompression) \
     M(CLASS_NAME, ExportPartitionAllOnError)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 
 COMMON_SETTINGS_SUPPORTED_TYPES(Settings, DECLARE_SETTING_TRAIT)

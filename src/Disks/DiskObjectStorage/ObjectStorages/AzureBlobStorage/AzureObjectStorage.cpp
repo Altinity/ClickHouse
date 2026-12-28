@@ -29,13 +29,10 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/AzureBlobStorage/AzureBlobStorageCommon.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIteratorAsync.h>
 #include <Interpreters/Context.h>
-<<<<<<< HEAD
+#include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/RemoteHostFilter.h>
 
 #include <Poco/URI.h>
-=======
-#include <Common/ElapsedTimeProfileEventIncrement.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 
 namespace CurrentMetrics

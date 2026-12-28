@@ -1,8 +1,6 @@
 #include <Storages/ObjectStorage/DataLakes/IDataLakeMetadata.h>
 #include <Storages/ObjectStorage/StorageObjectStorageSource.h>
-<<<<<<< HEAD
 #include <Storages/ObjectStorage/Utils.h>
-=======
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergFieldParseHelpers.h>
 #include <Core/TypeId.h>
@@ -10,7 +8,6 @@
 #include <IO/WriteHelpers.h>
 #include <Core/Field.h>
 #include <Common/logger_useful.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 namespace DB
 {

@@ -86,13 +86,10 @@ public:
 
     String getName() const override { return function_name; }
 
-<<<<<<< HEAD
     /// A `Join` table is local to the server that holds it and is not kept in sync with anything, so
     /// the same call answers differently on another node. The overload resolver says so already, but
     /// whoever asks the built function - a predicate on its way to a shard, an index analysis - asks
     /// this one, and `IFunctionBase` answers `true` by default. `dictGet` overrides it here as well.
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     bool isDeterministic() const override { return false; }
 
     bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }

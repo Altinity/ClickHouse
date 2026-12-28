@@ -97,14 +97,7 @@ void StorageSystemIcebergHistory::fillData(
     if (!access->isGranted(AccessType::SHOW_TABLES))
         return;
 
-<<<<<<< HEAD
     auto log = getLogger("SystemIcebergHistory");
-=======
-    auto add_history_record = [&](const String & database_name, const String & table_name, StorageObjectStorageCluster * object_storage)
-    {
-        if (!access->isGranted(AccessType::SHOW_TABLES, database_name, table_name))
-            return;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     auto try_add_history_record = [&](const String & database_name, const String & table_name, StoragePtr & storage)
     {
@@ -120,12 +113,29 @@ void StorageSystemIcebergHistory::fillData(
                 // Table was dropped while acquiring the lock, skipping table
                 return;
 
-            auto * object_storage = castStorage<StorageObjectStorage>(storage, DeferredTable::Skip).get();
+            /// Object storage tables created by the storage factory are `StorageObjectStorageCluster`,
+            /// while some code paths still produce a plain `StorageObjectStorage`. Handle both.
+            auto object_storage = castStorage<StorageObjectStorage>(storage, DeferredTable::Skip);
+            auto object_storage_cluster = castStorage<StorageObjectStorageCluster>(storage, DeferredTable::Skip);
 
-            if (!object_storage || !object_storage->isIcebergStorage())
+            if (object_storage)
+            {
+                if (!object_storage->isIcebergStorage())
+                    return;
+            }
+            else if (object_storage_cluster)
+            {
+                if (!object_storage_cluster->isIcebergStorage())
+                    return;
+            }
+            else
+            {
                 return;
+            }
 
-            if (auto iceberg_metadata = std::dynamic_pointer_cast<IcebergMetadata>(object_storage->getExternalMetadata(context_copy));
+            auto external_metadata = object_storage ? object_storage->getExternalMetadata(context_copy)
+                                                    : object_storage_cluster->getExternalMetadata(context_copy);
+            if (auto iceberg_metadata = std::dynamic_pointer_cast<IcebergMetadata>(external_metadata);
                 iceberg_metadata)
             {
                 iceberg_history_items = iceberg_metadata->getHistory(context_copy);
@@ -234,17 +244,7 @@ void StorageSystemIcebergHistory::fillData(
 
         StoragePtr storage;
 
-<<<<<<< HEAD
         try
-=======
-        TableLockHolder lock
-            = storage->tryLockForShare(context_copy->getCurrentQueryId(), context_copy->getSettingsRef()[Setting::lock_acquire_timeout]);
-        if (!lock)
-            // Table was dropped while acquiring the lock, skipping table
-            continue;
-
-        if (auto * object_storage_table = dynamic_cast<StorageObjectStorageCluster *>(storage.get()))
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         {
             storage = database->tryGetTable(table_name, context_copy);
             if (!storage)

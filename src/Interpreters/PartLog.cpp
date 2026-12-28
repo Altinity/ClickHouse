@@ -136,7 +136,6 @@ ColumnsDescription PartLogElement::getColumnsDescription()
 
         {"duration_ms", make_intrusive<DataTypeUInt64>(), "Duration of this operation."},
 
-<<<<<<< HEAD
         {"database", make_intrusive<DataTypeString>(), "Name of the database the data part is in."},
         {"table", make_intrusive<DataTypeString>(), "Name of the table the data part is in."},
         {"table_uuid", make_intrusive<DataTypeUUID>(), "UUID of the table the data part belongs to."},
@@ -147,19 +146,7 @@ ColumnsDescription PartLogElement::getColumnsDescription()
         {"part_storage_type", make_intrusive<DataTypeString>(), "The type of `DataPartStorage`. Possible values: `Packed` - most part files are stored in a single archive (projections and a few service files such as `txn_version.txt` are written separately), `Full` - each file is stored separately."},
         {"disk_name", make_intrusive<DataTypeString>(), "The disk name data part lies on."},
         {"path_on_disk", make_intrusive<DataTypeString>(), "Absolute path to the folder with data part files."},
-=======
-        {"database", std::make_shared<DataTypeString>(), "Name of the database the data part is in."},
-        {"table", std::make_shared<DataTypeString>(), "Name of the table the data part is in."},
-        {"table_uuid", std::make_shared<DataTypeUUID>(), "UUID of the table the data part belongs to."},
-        {"part_name", std::make_shared<DataTypeString>(), "Name of the data part."},
-        {"partition_id", std::make_shared<DataTypeString>(), "ID of the partition that the data part was inserted to. The column takes the `all` value if the partitioning is by `tuple()`."},
-        {"partition", std::make_shared<DataTypeString>(), "The partition name."},
-        {"part_type", std::make_shared<DataTypeString>(), "The type of the part. Possible values: Wide and Compact."},
-        {"part_storage_type", std::make_shared<DataTypeString>(), "The type of `DataPartStorage`. Possible values: `Packed` - most part files are stored in a single archive (projections and a few service files such as `txn_version.txt` are written separately), `Full` - each file is stored separately."},
-        {"disk_name", std::make_shared<DataTypeString>(), "The disk name data part lies on."},
-        {"path_on_disk", std::make_shared<DataTypeString>(), "Absolute path to the folder with data part files."},
-        {"remote_file_paths", std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()), "In case of an export operation to remote storages, the file paths a given export generated"},
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        {"remote_file_paths", make_intrusive<DataTypeArray>(make_intrusive<DataTypeString>()), "In case of an export operation to remote storages, the file paths a given export generated"},
 
         {"rows", make_intrusive<DataTypeUInt64>(), "The number of rows in the data part."},
         {"size_in_bytes", make_intrusive<DataTypeUInt64>(), "Size of the data part on disk in bytes."},

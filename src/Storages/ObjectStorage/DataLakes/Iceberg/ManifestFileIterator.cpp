@@ -7,11 +7,8 @@
 #include <optional>
 #include <unordered_set>
 
-<<<<<<< HEAD
 #include <base/arithmeticOverflow.h>
 
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Interpreters/Context.h>
 #include <Interpreters/IcebergMetadataLog.h>
 
@@ -51,11 +48,6 @@ namespace DB::Setting
     extern const SettingsBool iceberg_tolerate_conflicting_manifest_schemas;
 }
 
-namespace DB::Setting
-{
-    extern const SettingsTimezone iceberg_partition_timezone;
-}
-
 namespace ProfileEvents
 {
 extern const Event IcebergPartitionPrunedFiles;
@@ -68,7 +60,6 @@ namespace DB::Iceberg
 
 using namespace DB;
 
-<<<<<<< HEAD
 namespace
 {
     struct DeclaredRowLineageBounds
@@ -390,8 +381,6 @@ std::optional<std::pair<DB::Field, DB::Field>> getDataFileColumnBounds(
     return std::pair{std::move(bounds->declared_lower), std::move(bounds->declared_upper)};
 }
 
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 const std::vector<ProcessedManifestFileEntryPtr> &
 ManifestFileIterator::ManifestFileEntriesHandle::getFilesWithoutDeleted(FileContentType content_type) const
 {
@@ -520,12 +509,9 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
     IcebergSchemaProcessor::LegacySchemaScopePtr legacy_schema_scope_,
     IcebergNameMappingPtr name_mapping_)
 {
-<<<<<<< HEAD
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::IcebergManifestFileIteratorCreateMicroseconds);
 
-=======
     auto dump_metadata = [&]()->String { return manifest_file_deserializer_->getMetadataContent(); };
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     insertRowToLogTable(
         context_,
         dump_metadata,
@@ -557,7 +543,6 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
 
     Poco::JSON::Parser parser;
 
-<<<<<<< HEAD
     Poco::JSON::Array::Ptr partition_specification;
     std::vector<std::optional<size_t>> partition_value_positions;
     size_t partition_record_fields_count = 0;
@@ -579,63 +564,6 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
                 partition_spec_id_);
         partition_value_positions = getPartitionValuePositions(
             *manifest_file_deserializer_, partition_specification, path_to_manifest_file_, partition_spec_id_, partition_record_fields_count);
-=======
-    auto partition_spec_json_string = manifest_file_deserializer_->tryGetAvroMetadataValue("partition-spec");
-    if (!partition_spec_json_string.has_value())
-        throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION, "No partition-spec in iceberg manifest file");
-
-    Poco::Dynamic::Var partition_spec_json = parser.parse(*partition_spec_json_string);
-    const Poco::JSON::Array::Ptr & partition_specification = partition_spec_json.extract<Poco::JSON::Array::Ptr>();
-
-    DB::NamesAndTypesList partition_columns_description;
-    std::unordered_set<String> partition_columns_seen;
-    auto partition_key_ast = make_intrusive<ASTFunction>();
-    partition_key_ast->name = "tuple";
-    partition_key_ast->arguments = make_intrusive<DB::ASTExpressionList>();
-    partition_key_ast->children.push_back(partition_key_ast->arguments);
-
-    auto schema_json_string = manifest_file_deserializer_->tryGetAvroMetadataValue(f_schema);
-    if (!schema_json_string.has_value())
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "Cannot read Iceberg table: manifest file '{}' doesn't have field '{}' in its metadata",
-            path_to_manifest_file_,
-            f_schema);
-
-    Poco::Dynamic::Var json = parser.parse(*schema_json_string);
-    const Poco::JSON::Object::Ptr & schema_object = json.extract<Poco::JSON::Object::Ptr>();
-    Int32 manifest_schema_id = schema_object->getValue<int>(f_schema_id);
-
-    schema_processor.addIcebergTableSchema(schema_object, context_);
-
-    PartitionSpecification partition_spec_vec;
-    for (size_t i = 0; i != partition_specification->size(); ++i)
-    {
-        auto partition_specification_field = partition_specification->getObject(static_cast<UInt32>(i));
-
-        auto source_id = partition_specification_field->getValue<Int32>(f_source_id);
-        /// NOTE: tricky part to support RENAME column in partition key. Instead of some name
-        /// we use column internal number as it's name.
-        auto numeric_column_name = DB::backQuote(DB::toString(source_id));
-        std::optional<DB::NameAndTypePair> manifest_file_column_characteristics
-            = schema_processor.tryGetFieldCharacteristics(manifest_schema_id, source_id);
-        if (!manifest_file_column_characteristics.has_value())
-            continue;
-        auto transform_name = partition_specification_field->getValue<String>(f_partition_transform);
-        auto partition_name = partition_specification_field->getValue<String>(f_partition_name);
-        partition_spec_vec.emplace_back(source_id, transform_name, partition_name, static_cast<Int32>(i));
-        auto partition_ast = getASTFromTransform(transform_name, numeric_column_name, context_->getSettingsRef()[Setting::iceberg_partition_timezone]);
-        /// Unsupported partition key expression
-        if (partition_ast == nullptr)
-            continue;
-
-        partition_key_ast->as<ASTFunction>()->arguments->children.emplace_back(std::move(partition_ast));
-        /// One source column may back several partition fields (e.g. hours(ts) and identity ts).
-        /// The tuple key AST keeps one child per field, but getKeyFromAST resolves identifiers
-        /// against these input columns, which must contain each source column at most once.
-        if (partition_columns_seen.insert(numeric_column_name).second)
-            partition_columns_description.emplace_back(numeric_column_name, removeNullable(manifest_file_column_characteristics->type));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     auto schema_json_string = manifest_file_deserializer_->tryGetAvroMetadataValue(f_schema);

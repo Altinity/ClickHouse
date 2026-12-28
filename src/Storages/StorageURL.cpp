@@ -1608,13 +1608,9 @@ void StorageURLSink::cancelBuffers()
         write_buf->cancel();
 }
 
-<<<<<<< HEAD
 namespace
 {
-class PartitionedStorageURLSink : public PartitionedSink
-=======
 class PartitionedStorageURLSink : public PartitionedSink::SinkCreator
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
 public:
     PartitionedStorageURLSink(
@@ -1627,14 +1623,9 @@ public:
         const ConnectionTimeouts & timeouts_,
         const CompressionMethod compression_method_,
         const HTTPHeaderEntries & headers_,
-<<<<<<< HEAD
         const String & http_method_,
         PartitionedWriteAccessCheck write_access_check_)
-        : PartitionedSink(partition_strategy_, context_, std::make_shared<const Block>(sample_block_))
-=======
-        const String & http_method_)
         : partition_strategy(partition_strategy_)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         , uri(uri_)
         , format(format_)
         , format_settings(format_settings_)
@@ -2536,14 +2527,10 @@ SinkToStoragePtr IStorageURLBase::write(const ASTPtr & query, const StorageMetad
             getHTTPTimeouts(context),
             compression_method,
             headers,
-<<<<<<< HEAD
             write_method,
             getPartitionedWriteAccessCheck());
-=======
-            http_method);
 
         return std::make_shared<PartitionedSink>(partition_strategy, sink_creator, context, std::make_shared<const Block>(metadata_snapshot->getSampleBlock()));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     return std::make_shared<StorageURLSink>(
@@ -3783,14 +3770,9 @@ void registerStorageURL(StorageFactory & factory)
                 object_storage_args.push_back(engine_arg->clone());
             StorageURL::overrideURLInEngineArgs(object_storage_args, config.url, context, /*skip_userinfo=*/ false, is_replayed_definition);
 
-<<<<<<< HEAD
             auto configuration = std::make_shared<StorageWebConfiguration>(tableEngineURLCaller());
             configuration->is_replayed_definition = is_replayed_definition;
-            StorageObjectStorageConfiguration::initialize(*configuration, object_storage_args, context, /* with_table_structure */ false);
-=======
-            auto configuration = std::make_shared<StorageWebConfiguration>();
             configuration->initialize(object_storage_args, context, /* with_table_structure */ false);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
             /// Same contract as `createStorageObjectStorage`: only a user-issued `CREATE` applies the
             /// `file_like_engine_default_partition_strategy` default; ATTACH / startup / RESTORE must

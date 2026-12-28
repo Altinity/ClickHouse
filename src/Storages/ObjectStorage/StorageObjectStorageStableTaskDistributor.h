@@ -33,13 +33,10 @@ public:
         std::shared_ptr<IObjectIterator> iterator_,
         std::vector<std::string> && ids_of_nodes_,
         bool send_over_whole_archive_,
-<<<<<<< HEAD
+        uint64_t lock_object_storage_task_distribution_ms_ = 0,
+        bool iceberg_read_optimization_enabled_ = false,
         std::chrono::milliseconds wait_for_owner_ = std::chrono::milliseconds(0),
         QueryStatusPtr query_status_ = nullptr);
-=======
-        uint64_t lock_object_storage_task_distribution_ms_,
-        bool iceberg_read_optimization_enabled_);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     ObjectInfoPtr getNextTask(size_t number_of_current_replica, const std::atomic_bool * stop_waiting = nullptr);
 
@@ -62,14 +59,10 @@ private:
     const QueryStatusPtr query_status;
 
     std::vector<std::vector<ObjectInfoPtr>> connection_to_files;
-<<<<<<< HEAD
     std::unordered_map<std::string, ObjectInfoPtr> unprocessed_files;
     /// Archives already handed out or queued when archives are sent as a whole.
     UnorderedSetWithMemoryTracking<String> scheduled_archives;
     std::vector<size_t> remaining_bytes;
-=======
-    std::unordered_map<std::string, std::pair<ObjectInfoPtr, size_t>> unprocessed_files;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     std::vector<std::string> ids_of_nodes;
     std::vector<bool> replica_seen;

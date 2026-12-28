@@ -765,11 +765,7 @@ HudiMetadata::HudiMetadata(ObjectStoragePtr object_storage_, StorageObjectStorag
 {
 }
 
-<<<<<<< HEAD
-Strings HudiMetadata::getDataFiles(const ActionsDAG *, const ContextPtr & local_context) const
-=======
-Strings HudiMetadata::getDataFiles() const
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+Strings HudiMetadata::getDataFiles(const ContextPtr & local_context) const
 {
     std::lock_guard lock(data_files_mutex);
     if (data_files.empty())
@@ -795,11 +791,7 @@ ObjectIterator HudiMetadata::iterate(
     StorageMetadataPtr /* storage_metadata_snapshot*/,
     ContextPtr local_context) const
 {
-<<<<<<< HEAD
-    return createKeysIterator(getDataFiles(filter_dag, local_context), object_storage, callback);
-=======
-    return createKeysIterator(getDataFiles(), object_storage, callback);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    return createKeysIterator(getDataFiles(local_context), object_storage, callback);
 }
 
 }

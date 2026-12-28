@@ -677,8 +677,6 @@ static constexpr const char * manifest_entry_v2_schema = R"(
 }
 )";
 
-<<<<<<< HEAD
-
 static constexpr const char * manifest_entry_v3_schema = R"(
 {
     "type": "record",
@@ -896,7 +894,11 @@ static constexpr const char * manifest_entry_v3_schema = R"(
                 ]
             },
             "field-id": 2
-=======
+        }
+    ]
+}
+)";
+
 /// Schema for the per-data-file sidecar Avro files written alongside every data file
 /// during import/export.  The sidecar carries the row count and byte size that cannot
 /// be cheaply inferred from the data file itself without a full scan.
@@ -930,7 +932,6 @@ static constexpr const char * data_file_sidecar_schema = R"(
             "type": {"type": "array", "items": {"type": "record", "name": "ub_entry",
                 "fields": [{"name": "key", "type": "int"}, {"name": "value", "type": "bytes"}]}},
             "default": []
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         }
     ]
 }

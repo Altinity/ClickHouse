@@ -1090,13 +1090,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
                 }
 
                 got_data_from_replica = true;
-<<<<<<< HEAD
-                return ReadResult(adaptBlock(std::move(packet.block)));
-=======
                 if (extension && extension->replica_info)
                     replica_has_processed_data.insert(extension->replica_info->number_of_current_replica);
-                return ReadResult(adaptBlockStructure(packet.block, *header));
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+                return ReadResult(adaptBlock(std::move(packet.block)));
             }
             break;  /// If the block is empty - we will receive other packets before EndOfStream.
 
@@ -1726,7 +1722,6 @@ void RemoteQueryExecutor::setProfileInfoCallback(ProfileInfoCallback callback)
     profile_info_callback = std::move(callback);
 }
 
-<<<<<<< HEAD
 void RemoteQueryExecutor::setProfileEventsCallback(ProfileEventsCallback callback)
 {
     LockAndBlocker guard(was_cancelled_mutex);
@@ -1736,11 +1731,11 @@ void RemoteQueryExecutor::setProfileEventsCallback(ProfileEventsCallback callbac
 bool RemoteQueryExecutor::shouldSkipUnavailableShard() const
 {
     return context->getSettingsRef()[Setting::skip_unavailable_shards] && (0 == connections->size());
-=======
+}
+
 bool RemoteQueryExecutor::skipUnavailableShards() const
 {
     return context->getSettingsRef()[Setting::skip_unavailable_shards];
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 bool RemoteQueryExecutor::needToSkipUnavailableShard()

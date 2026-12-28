@@ -5,6 +5,7 @@
 #if USE_AVRO
 
 #include <optional>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -79,6 +80,12 @@ private:
 
 /// The Iceberg single-value serialization of `field`.
 std::vector<uint8_t> dumpFieldToBytes(const Field & field, DataTypePtr type);
+
+/// Retains only the bounds that can be serialized.
+std::vector<std::pair<size_t, Field>> filterWritableStatistics(
+    const std::vector<std::pair<size_t, Field>> & statistics,
+    const std::unordered_map<size_t, size_t> & field_id_to_column_index,
+    SharedHeader sample_block);
 
 /// Whether `Iceberg::ManifestEntry::serialize` can write the partition value. Manifests written by other engines can hold
 /// values it cannot.

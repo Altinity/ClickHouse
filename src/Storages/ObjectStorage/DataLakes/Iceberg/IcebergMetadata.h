@@ -115,15 +115,7 @@ public:
     std::shared_ptr<NamesAndTypesList> getInitialSchemaByPath(ContextPtr local_context, ObjectInfoPtr object_info) const override;
     std::shared_ptr<const ActionsDAG> getSchemaTransformer(ContextPtr local_context, ObjectInfoPtr object_info) const override;
 
-<<<<<<< HEAD
     static Int32 parseTableSchema(const Poco::JSON::Object::Ptr & metadata_object, Iceberg::IcebergSchemaProcessor & schema_processor);
-=======
-    static Int32 parseTableSchema(
-        const Poco::JSON::Object::Ptr & metadata_object,
-        Iceberg::IcebergSchemaProcessor & schema_processor,
-        ContextPtr context_,
-        LoggerPtr metadata_logger);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     bool supportsUpdate() const override { return true; }
 
@@ -348,6 +340,7 @@ private:
         const StorageID & table_id,
         const String & blob_storage_type_name,
         const String & blob_storage_namespace_name,
+        String & base_catalog_metadata_location,
         ContextPtr context);
 
     std::optional<String> getPartitionKey(ContextPtr local_context, Iceberg::TableStateSnapshot actual_table_state_snapshot) const;
@@ -362,7 +355,6 @@ private:
     BackgroundSchedulePoolTaskHolder background_metadata_prefetch_task;
     ObjectIterator prepared_iterator;
 
-<<<<<<< HEAD
     mutable std::mutex cached_latest_metadata_mutex;
     mutable std::optional<Iceberg::MetadataFileWithInfo> cached_latest_metadata TSA_GUARDED_BY(cached_latest_metadata_mutex);
 
@@ -375,10 +367,6 @@ private:
     Iceberg::MetadataFileWithInfo fetchLatestMetadata(
         const ContextPtr & context, bool force_fetch_latest_metadata, bool ignore_metadata_pointer_overrides) const;
 
-    KeyDescription getSortingKey(ContextPtr local_context, Iceberg::TableStateSnapshot actual_table_state_snapshot) const;
-
-=======
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     void backgroundMetadataPrefetcherThread();
 
     void alterPartitionDropImpl(

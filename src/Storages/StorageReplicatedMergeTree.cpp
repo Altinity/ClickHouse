@@ -81,13 +81,10 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeSink.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/ZeroCopyLock.h>
-<<<<<<< HEAD
 #include <Storages/MergeTree/extractZooKeeperPathFromReplicatedTableDef.h>
-=======
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #include <Poco/JSON/Stringifier.h>
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Storages/PartitionCommands.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageReplicatedMergeTree.h>
@@ -388,9 +385,7 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int CANNOT_FORGET_PARTITION;
     extern const int TIMEOUT_EXCEEDED;
-<<<<<<< HEAD
     extern const int ACCESS_DENIED;
-=======
     extern const int INVALID_SETTING_VALUE;
     extern const int PENDING_MUTATIONS_NOT_ALLOWED;
     extern const int EXPORT_PARTITION_ALREADY_EXPORTED;
@@ -400,7 +395,6 @@ namespace ErrorCodes
 namespace ServerSetting
 {
     extern const ServerSettingsBool allow_experimental_export_merge_tree_partition;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace ActionLocks
@@ -6462,7 +6456,7 @@ void StorageReplicatedMergeTree::startupImpl(bool from_attach_thread, const ZooK
             restarting_thread.start(true);
         });
 
-        startBackgroundMoves();
+        startBackgroundMovesIfNeeded();
 
         part_moves_between_shards_orchestrator.start();
 
@@ -12299,6 +12293,12 @@ MergeTreeData::MutationsSnapshotPtr StorageReplicatedMergeTree::getMutationsSnap
 MutationCounters StorageReplicatedMergeTree::getMutationCounters() const
 {
     return queue.getMutationCounters();
+}
+
+void StorageReplicatedMergeTree::startBackgroundMovesIfNeeded()
+{
+    /// The moves assignee also runs the part export tasks, so it is started even if no moves are needed.
+    background_moves_assignee.start();
 }
 
 std::unique_ptr<MergeTreeSettings> StorageReplicatedMergeTree::getDefaultSettings() const

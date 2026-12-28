@@ -192,13 +192,8 @@ void FunctionNode::dumpTreeImpl(WriteBuffer & buffer, FormatState & format_state
 bool FunctionNode::isEqualImpl(const IQueryTreeNode & rhs, CompareOptions /*compare_options*/) const
 {
     const auto & rhs_typed = assert_cast<const FunctionNode &>(rhs);
-<<<<<<< HEAD
-    if (function_name != rhs_typed.function_name || kind != rhs_typed.kind || nulls_action != rhs_typed.nulls_action)
-=======
-    if (function_name != rhs_typed.function_name || isAggregateFunction() != rhs_typed.isAggregateFunction()
-        || isOrdinaryFunction() != rhs_typed.isOrdinaryFunction() || isWindowFunction() != rhs_typed.isWindowFunction()
-        || nulls_action != rhs_typed.nulls_action || settings_changes != rhs_typed.settings_changes)
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    if (function_name != rhs_typed.function_name || kind != rhs_typed.kind || nulls_action != rhs_typed.nulls_action
+        || settings_changes != rhs_typed.settings_changes)
         return false;
 
     /// is_operator is ignored here because it affects only AST formatting, except for the function
@@ -234,12 +229,6 @@ void FunctionNode::updateTreeHashImpl(HashState & hash_state, CompareOptions /*c
     hash_state.update(kind == FunctionKind::WINDOW);
     hash_state.update(nulls_action);
 
-<<<<<<< HEAD
-    /// is_operator is ignored here because it affects only AST formatting, except for the function
-    /// composition operator, see `isEqualImpl`.
-    if (function_name == function_composition_name)
-        hash_state.update(is_operator);
-=======
     hash_state.update(settings_changes.size());
     for (const auto & change : settings_changes)
     {
@@ -251,8 +240,10 @@ void FunctionNode::updateTreeHashImpl(HashState & hash_state, CompareOptions /*c
         hash_state.update(value_dump);
     }
 
-    /// is_operator is ignored here because it affects only AST formatting
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+    /// is_operator is ignored here because it affects only AST formatting, except for the function
+    /// composition operator, see `isEqualImpl`.
+    if (function_name == function_composition_name)
+        hash_state.update(is_operator);
 
     if (!isResolved())
         return;

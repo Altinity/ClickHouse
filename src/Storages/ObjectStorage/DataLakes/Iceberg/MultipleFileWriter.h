@@ -79,16 +79,7 @@ public:
         return data_file_byte_counts;
     }
 
-<<<<<<< HEAD
     [[nodiscard]] const std::vector<DataFileStatisticsPtr> & getPerFileStatistics() const
-=======
-    const DataFileStatistics & getResultStatistics() const
-    {
-        return aggregate_stats;
-    }
-
-    const std::vector<DataFileStatisticsPtr> & getPerFileStatistics() const
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     {
         return completed_file_stats;
     }
@@ -101,13 +92,6 @@ public:
 private:
     UInt64 max_data_file_num_rows;
     UInt64 max_data_file_num_bytes;
-<<<<<<< HEAD
-=======
-    Poco::JSON::Array::Ptr schema;
-    DataFileStatistics aggregate_stats;   /// accumulates across all files
-    DataFileStatisticsPtr current_file_stats; /// accumulates for the current file only
-    std::vector<DataFileStatisticsPtr> completed_file_stats;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     /// Pre-built ColumnMapper for `startNewFile`. Traversing the Iceberg schema is invariant
     /// for the lifetime of the writer, so we compute the mapping once and reuse it across
     /// every rolled-over data file instead of recomputing it on each rollover.
@@ -132,11 +116,8 @@ private:
     const String& write_format;
     SharedHeader sample_block;
     UInt64 total_bytes = 0;
-<<<<<<< HEAD
     bool cancelled = false;
-=======
     std::function<void(const std::string &)> new_file_path_callback;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 #endif

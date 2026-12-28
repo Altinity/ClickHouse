@@ -866,79 +866,47 @@ protected:
 
                 auto insert_expression_or_default = [&](const ASTPtr & expression_ptr)
                 {
-<<<<<<< HEAD
                     if (can_show_columns && expression_ptr)
                         res_columns[res_index++]->insert(format({context, *expression_ptr}));
                     else
                         res_columns[res_index++]->insertDefault();
                 };
 
-                if (columns_mask[src_index++])
-                    insert_expression_or_default(metadata_snapshot ? metadata_snapshot->getPartitionKeyAST() : nullptr);
-=======
-                    bool inserted = false;
-
-                    try
-                    {
-                        // Extract from specific DataLake metadata if suitable
-                        if (auto dl_meta = tryGetDataLakeMetadata(table, context))
-                        {
-                            if (auto p = dl_meta->partitionKey(context); p.has_value())
-                            {
-                                res_columns[res_index++]->insert(*p);
-                                inserted = true;
-                            }
-                        }
-                    }
-                    catch (const Exception &)
-                    {
-                        /// Failed to get info. It's not critical, just log it.
-                        tryLogCurrentException("StorageSystemTables");
-                    }
-
-                    if (!inserted)
-                    {
-                        if (metadata_snapshot && (expression_ptr = metadata_snapshot->getPartitionKeyAST()))
-                            res_columns[res_index++]->insert(format({context, *expression_ptr}));
-                        else
-                            res_columns[res_index++]->insertDefault();
-                    }
-                }
-
-                if (columns_mask[src_index++])
+                /// Prefer the key reported by the specific DataLake metadata (if any) over the metadata of the storage.
+                auto insert_data_lake_key_or_expression = [&](auto data_lake_key_getter, const ASTPtr & expression_ptr)
                 {
-                    bool inserted = false;
-
-                    try
+                    if (can_show_columns)
                     {
-                        // Extract from specific DataLake metadata if suitable
-                        if (auto dl_meta = tryGetDataLakeMetadata(table, context))
+                        try
                         {
-                            if (auto p = dl_meta->sortingKey(context); p.has_value())
+                            if (auto dl_meta = tryGetDataLakeMetadata(table, context))
                             {
-                                res_columns[res_index++]->insert(*p);
-                                inserted = true;
+                                if (auto key = data_lake_key_getter(*dl_meta); key.has_value())
+                                {
+                                    res_columns[res_index++]->insert(*key);
+                                    return;
+                                }
                             }
                         }
-                    }
-                    catch (const Exception &)
-                    {
-                        /// Failed to get info. It's not critical, just log it.
-                        tryLogCurrentException("StorageSystemTables");
+                        catch (const Exception &)
+                        {
+                            /// Failed to get info. It's not critical, just log it.
+                            tryLogCurrentException("StorageSystemTables");
+                        }
                     }
 
-                    if (!inserted)
-                    {
-                        if (metadata_snapshot && (expression_ptr = metadata_snapshot->getSortingKey().expression_list_ast))
-                            res_columns[res_index++]->insert(format({context, *expression_ptr}));
-                        else
-                            res_columns[res_index++]->insertDefault();
-                    }
-                }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+                    insert_expression_or_default(expression_ptr);
+                };
 
                 if (columns_mask[src_index++])
-                    insert_expression_or_default(metadata_snapshot ? metadata_snapshot->getSortingKey().expression_list_ast : nullptr);
+                    insert_data_lake_key_or_expression(
+                        [&](const IDataLakeMetadata & meta) { return meta.partitionKey(context); },
+                        metadata_snapshot ? metadata_snapshot->getPartitionKeyAST() : nullptr);
+
+                if (columns_mask[src_index++])
+                    insert_data_lake_key_or_expression(
+                        [&](const IDataLakeMetadata & meta) { return meta.sortingKey(context); },
+                        metadata_snapshot ? metadata_snapshot->getSortingKey().expression_list_ast : nullptr);
 
                 if (columns_mask[src_index++])
                     insert_expression_or_default(metadata_snapshot ? metadata_snapshot->getPrimaryKey().expression_list_ast : nullptr);

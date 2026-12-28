@@ -123,7 +123,6 @@ String StorageObjectStorageCluster::getPathSample(ContextPtr context)
     auto query_settings = configuration->getQuerySettings(context);
     /// We don't want to throw an exception if there are no files with specified path.
     query_settings.throw_on_zero_files_match = false;
-<<<<<<< HEAD
     /// For an explicitly specified key, `throw_on_zero_files_match` is not enough: `KeysIterator` probes
     /// the object metadata, and that probe throws for a key that does not exist. Sampling a path is only
     /// needed to infer hive partitioning, so a missing key must leave the sample empty instead of failing
@@ -134,16 +133,6 @@ String StorageObjectStorageCluster::getPathSample(ContextPtr context)
     /// deterministic (independent of `s3_list_object_parallelism`) so hive-partitioning detection
     /// is stable.
     query_settings.list_object_parallelism = 1;
-=======
-
-    if (!configuration->isArchive())
-    {
-        const auto & path = configuration->getPathForRead();
-        if (!path.hasGlobs())
-            return path.path;
-    }
-
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     auto file_iterator = StorageObjectStorageSource::createFileIterator(
         configuration,
         query_settings,
@@ -180,7 +169,7 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
     const String & comment_,
     std::optional<FormatSettings> format_settings_,
     LoadingStrictnessLevel mode_,
-    std::shared_ptr<DataLake::ICatalog> catalog,
+    std::shared_ptr<DataLake::ICatalog> catalog_,
     bool if_not_exists,
     bool is_datalake_query,
     bool is_table_function,
@@ -189,13 +178,21 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
         cluster_name_, table_id_, getLogger(fmt::format("{}({})", configuration_->getEngineName(), table_id_.table_name)))
     , configuration{configuration_}
     , object_storage(object_storage_)
+    , format_settings(format_settings_)
     , cluster_name_in_settings(false)
 {
     configuration->initPartitionStrategy(partition_by, columns_in_table_or_function_definition, context_);
     configuration->check(context_);
 
     const bool need_resolve_columns_or_format = columns_in_table_or_function_definition.empty() || (configuration->getFormat() == "auto");
-    const bool do_lazy_init = lazy_init && !need_resolve_columns_or_format && catalog;
+    const bool need_resolve_sample_path = context_->getSettingsRef()[Setting::use_hive_partitioning]
+        && !configuration->getPartitionStrategy()
+        && !configuration->isDataLakeConfiguration();
+    const bool catalog_manages_created_location = catalog_ && catalog_->managesTableLocation() && mode_ == LoadingStrictnessLevel::CREATE;
+    const bool is_attach = expectsExistingState(mode_);
+    /// The same decision as in `StorageObjectStorage`, which gets the result in `updated_configuration`.
+    const bool do_lazy_init = (lazy_init || catalog_manages_created_location || is_attach)
+        && !need_resolve_columns_or_format && !need_resolve_sample_path;
 
     auto log = getLogger("StorageObjectStorageCluster");
 
@@ -207,11 +204,18 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Delta lake CDF is allowed only for deltaLake table function");
     }
 
-    if (!is_table_function && !columns_in_table_or_function_definition.empty() && !is_datalake_query && mode_ == LoadingStrictnessLevel::CREATE)
+    /// A columnless CREATE in a catalog database must still reach `create(...)` for engines that can attach
+    /// and register an existing table (its schema read from storage); others keep requiring explicit columns.
+    const bool columnless_catalog_create = columns_in_table_or_function_definition.empty() && catalog_
+        && configuration->supportsCreateFromExistingTableInCatalog();
+    const bool creating_new_storage = !is_table_function && !is_datalake_query && mode_ == LoadingStrictnessLevel::CREATE
+        && (!columns_in_table_or_function_definition.empty() || columnless_catalog_create);
+
+    if (creating_new_storage)
     {
-        LOG_DEBUG(log, "Creating new storage with specified columns");
+        LOG_DEBUG(log, "Creating new storage{}", columns_in_table_or_function_definition.empty() ? "" : " with specified columns");
         configuration->create(
-            object_storage, context_, columns_in_table_or_function_definition, partition_by, order_by, if_not_exists, catalog, table_id_);
+            object_storage, context_, columns_in_table_or_function_definition, partition_by, order_by, if_not_exists, catalog_, table_id_);
     }
 
     bool updated_configuration = false;
@@ -230,7 +234,14 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
     {
         // If we don't have format or schema yet, we can't ignore failed configuration update,
         // because relevant configuration is crucial for format and schema inference
-        if (mode_ <= LoadingStrictnessLevel::CREATE || need_resolve_columns_or_format)
+        if (mode_ == LoadingStrictnessLevel::CREATE || need_resolve_columns_or_format)
+        {
+            throw;
+        }
+        // A credential-restriction denial raised while rebuilding the client for the current session must not be
+        // swallowed: otherwise a restricted session would fall through to a client that an earlier opt-in session
+        // left credentialed in the shared object storage. Fail closed and propagate the denial instead.
+        if (getCurrentExceptionCode() == ErrorCodes::ACCESS_DENIED)
         {
             throw;
         }
@@ -258,10 +269,6 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
         resolveSchemaAndFormat(columns, object_storage, configuration, {}, sample_path, context_);
     else
         validateSupportedColumns(columns, *configuration);
-
-    const bool need_resolve_sample_path = context_->getSettingsRef()[Setting::use_hive_partitioning]
-        && !configuration->getPartitionStrategy()
-        && !configuration->isDataLakeConfiguration();
 
     /// Resolving the sample path requires listing the object storage. Defer it to the first use of
     /// the table, so that CREATE, ATTACH and server startup do not depend on the endpoint.
@@ -348,7 +355,7 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
         comment_,
         format_settings_,
         mode_,
-        catalog,
+        catalog_,
         if_not_exists,
         is_datalake_query,
         /* distributed_processing */can_use_distributed_iterator,
@@ -379,9 +386,10 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
     , object_storage(object_storage_)
     , format_settings(std::move(format_settings_))
     , catalog(std::move(catalog_))
-    , hive_partition_columns_to_read_from_file_path(std::move(hive_partition_columns_to_read_from_file_path_))
     , table(std::move(table_))
+    , cluster_name_in_settings(false)
 {
+    hive_partition_columns_to_read_from_file_path = std::move(hive_partition_columns_to_read_from_file_path_);
     setInMemoryMetadata(*metadata_);
 }
 
@@ -390,7 +398,6 @@ std::string StorageObjectStorageCluster::getName() const
     return configuration->getEngineName();
 }
 
-<<<<<<< HEAD
 std::optional<QualifiedTableName> StorageObjectStorageCluster::getTableReadOnReplicas() const
 {
     if (!table)
@@ -406,171 +413,6 @@ void StorageObjectStorageCluster::updateConfigurationIfNeeded(ContextPtr context
         configuration->update(object_storage, context);
 }
 
-SinkToStoragePtr StorageObjectStorageCluster::write(
-    const ASTPtr &,
-    const StorageMetadataPtr & metadata_snapshot,
-    ContextPtr local_context,
-    bool /* async_insert */)
-{
-    if (!configuration->isDataLakeConfiguration())
-        configuration->update(object_storage, local_context);
-
-    return StorageObjectStorage::createSink(
-        configuration, object_storage, getStorageID(), format_settings, catalog, metadata_snapshot, local_context,
-        getPartitionedWriteAccessCheck());
-}
-
-StorageWriteSessionPtr StorageObjectStorageCluster::beginWrite(
-    const ASTPtr & query,
-    const StorageMetadataPtr & metadata_snapshot,
-    ContextPtr local_context,
-    bool async_insert)
-{
-    if (auto session = StorageObjectStorage::createWriteSession(
-            configuration, object_storage, getStorageID(), format_settings, catalog, metadata_snapshot, local_context))
-        return session;
-    return IStorage::beginWrite(query, metadata_snapshot, local_context, async_insert);
-}
-
-bool StorageObjectStorageCluster::supportsParallelInsert() const
-{
-    if (configuration->isDataLakeConfiguration())
-        configuration->lazyInitializeIfNeeded(object_storage, CurrentThread::tryGetQueryContext());
-    return configuration->supportsParallelInsert();
-}
-
-bool StorageObjectStorageCluster::supportsDelete() const
-{
-    if (configuration->isDataLakeConfiguration())
-        configuration->lazyInitializeIfNeeded(object_storage, CurrentThread::tryGetQueryContext());
-    return configuration->supportsDelete();
-}
-
-bool StorageObjectStorageCluster::supportsTruncate() const
-{
-    return configuration->supportsTruncate();
-}
-
-void StorageObjectStorageCluster::truncate(
-    const ASTPtr & /* query */,
-    const StorageMetadataPtr & /* metadata_snapshot */,
-    ContextPtr local_context,
-    TableExclusiveLockHolder & /* table_holder */)
-{
-    if (!configuration->supportsTruncate())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Truncate is not supported by storage {}", getName());
-
-    /// The table is created lazily. Load its metadata before use.
-    configuration->update(object_storage, local_context);
-    configuration->getExternalMetadata()->truncate(local_context, catalog, getStorageID());
-}
-
-bool StorageObjectStorageCluster::optimize(
-    const ASTPtr & /*query*/,
-    const StorageMetadataPtr & metadata_snapshot,
-    const ASTPtr & partition,
-    bool /*final*/,
-    bool deduplicate,
-    const Names & /*deduplicate_by_columns*/,
-    bool cleanup,
-    ContextPtr context)
-{
-    StorageObjectStorage::checkOptimizeModifiers(partition, deduplicate, cleanup, getName());
-    return configuration->optimize(object_storage, metadata_snapshot, context, format_settings, catalog);
-}
-
-void StorageObjectStorageCluster::mutate(const MutationCommands & commands, ContextPtr context)
-{
-    updateExternalDynamicMetadataIfExists(context);
-    auto metadata_snapshot = getInMemoryMetadataPtr(context, false);
-    /// The mutation's read query has no table expression, which `IStorageCluster::read` cannot distribute, so read locally.
-    auto read_storage = std::make_shared<StorageObjectStorage>(
-        configuration,
-        object_storage,
-        context,
-        getStorageID(),
-        metadata_snapshot->getColumns(),
-        metadata_snapshot->getConstraints(),
-        /* comment */ "",
-        format_settings,
-        LoadingStrictnessLevel::CREATE,
-        catalog,
-        /* if_not_exists */ true,
-        /* is_datalake_query */ true,
-        /* distributed_processing */ false,
-        /* partition_by */ nullptr,
-        /* order_by */ nullptr,
-        /* is_table_function */ true,
-        /* lazy_init */ true);
-    configuration->mutate(commands, context, read_storage, getStorageID(), metadata_snapshot, catalog, format_settings);
-}
-
-void StorageObjectStorageCluster::checkMutationIsPossible(const MutationCommands & commands, const Settings & /*settings*/) const
-{
-    configuration->checkMutationIsPossible(object_storage, CurrentThread::tryGetQueryContext(), commands);
-}
-
-void StorageObjectStorageCluster::alter(const AlterCommands & params, ContextPtr context, AlterLockHolder & /*alter_lock_holder*/, DDLGuardPtr & /*ddl_guard*/)
-{
-    auto metadata_snapshot = getInMemoryMetadataPtr(context, false);
-    StorageInMemoryMetadata new_metadata = *metadata_snapshot;
-    params.apply(new_metadata, context);
-
-    checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), new_metadata, context);
-
-    configuration->alter(object_storage, params, context, getStorageID(), catalog);
-
-    if (catalog)
-        return;
-
-    const auto storage_id = getStorageID();
-    DatabaseCatalog::instance()
-        .getDatabase(storage_id.database_name)
-        ->alterTable(context, storage_id, new_metadata, /*validate_new_create_query=*/true);
-    setInMemoryMetadata(new_metadata);
-}
-
-void StorageObjectStorageCluster::checkAlterIsPossible(const AlterCommands & commands, ContextPtr context) const
-{
-    if (std::ranges::any_of(commands, [](const AlterCommand & command) { return command.isSettingsAlter(); }))
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "MODIFY SETTING and RESET SETTING are not supported by storage {}", getName());
-
-    configuration->checkAlterIsPossible(object_storage, context, commands);
-}
-
-Pipe StorageObjectStorageCluster::alterPartition(
-    const StorageMetadataPtr & /*metadata_snapshot*/, const PartitionCommands & commands, ContextPtr context)
-{
-    return configuration->alterPartition(object_storage, commands, std::move(context), catalog, getStorageID());
-}
-
-void StorageObjectStorageCluster::checkAlterPartitionIsPossible(
-    const PartitionCommands & commands,
-    const StorageMetadataPtr & /*metadata_snapshot*/,
-    const Settings & /*settings*/,
-    ContextPtr context) const
-{
-    configuration->checkAlterPartitionIsPossible(object_storage, context, commands);
-}
-
-Pipe StorageObjectStorageCluster::executeCommand(const String & command_name, const ASTPtr & args, ContextPtr context)
-{
-    if (!configuration->isDataLakeConfiguration())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "EXECUTE command '{}' is not supported by this storage", command_name);
-
-    configuration->update(object_storage, context);
-    auto metadata = configuration->getExternalMetadata();
-    if (!metadata)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "EXECUTE command '{}' is not supported by this storage", command_name);
-
-    return metadata->executeCommand(command_name, args, object_storage, configuration, catalog, context, getStorageID());
-}
-
-void StorageObjectStorageCluster::drop()
-{
-    StorageObjectStorage::dropTable(configuration, catalog, getStorageID());
-}
-
 std::optional<UInt64> StorageObjectStorageCluster::totalRows(ContextPtr query_context) const
 {
     return totalRowsInSnapshot(nullptr, query_context);
@@ -581,12 +423,9 @@ std::optional<UInt64> StorageObjectStorageCluster::totalRowsInSnapshot(const Sto
     if (query_context->totalsWithoutStorageAccess())
         return std::nullopt;
 
-=======
-std::optional<UInt64> StorageObjectStorageCluster::totalRows(ContextPtr query_context) const
-{
     if (pure_storage)
-        return pure_storage->totalRows(query_context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        return pure_storage->totalRowsInSnapshot(storage_snapshot, query_context);
+
     configuration->lazyInitializeIfNeeded(
         object_storage,
         query_context);
@@ -616,21 +455,18 @@ StorageObjectStorageCluster::getMinMaxCountStatistics(
 
 std::optional<UInt64> StorageObjectStorageCluster::totalBytes(ContextPtr query_context) const
 {
-<<<<<<< HEAD
     if (query_context->totalsWithoutStorageAccess())
         return std::nullopt;
 
-=======
     if (pure_storage)
         return pure_storage->totalBytes(query_context);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+
     configuration->lazyInitializeIfNeeded(
         object_storage,
         query_context);
     return configuration->totalBytes(query_context);
 }
 
-<<<<<<< HEAD
 bool StorageObjectStorageCluster::canSendToNodes(
     const StorageObjectStorageConfiguration & configuration, const ContextPtr & context, const String & cluster_name)
 {
@@ -638,7 +474,8 @@ bool StorageObjectStorageCluster::canSendToNodes(
         return true;
     const auto cluster = cluster_name.empty() ? nullptr : context->tryGetCluster(cluster_name);
     return cluster && !cluster->getSecret().empty();
-=======
+}
+
 bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr & query, ContextPtr context, bool make_cluster_function)
 {
     // Change table engine on table function for distributed request
@@ -767,27 +604,23 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
     }
 
     return true;
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 void StorageObjectStorageCluster::updateQueryToSendIfNeeded(
     ASTPtr & query,
     const DB::StorageSnapshotPtr & storage_snapshot,
     const ContextPtr & context,
-<<<<<<< HEAD
     const String & target_cluster_name,
-    bool add_structure_and_format)
+    bool add_structure_and_format,
+    bool make_cluster_function)
 {
     if (!canSendToNodes(*configuration, context, target_cluster_name))
         throw Exception(
             ErrorCodes::ACCESS_DENIED,
             "Not enough privileges. To execute this query, it's necessary to have the grant on the source without a filter: "
             "the nodes of the cluster without an interserver secret read the table as the cluster user");
-=======
-    bool make_cluster_function)
-{
+
     bool cluster_name_added_to_settings = updateQueryForDistributedEngineIfNeeded(query, context, make_cluster_function);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     auto * table_function = extractTableFunctionFromSelectQuery(query);
     if (!table_function)
@@ -804,7 +637,7 @@ void StorageObjectStorageCluster::updateQueryToSendIfNeeded(
     ASTs & args = expression_list->children;
     const auto & columns = storage_snapshot->metadata->getColumns();
     /// The `DEFAULT`s of an `'auto'` structure are the insertion table's, those of a written one are resolved against it alone.
-    const auto * insertion_columns = configuration->structure == "auto" ? context->getInsertionTableColumnsDescription().get() : nullptr;
+    const auto * insertion_columns = configuration->getStructure() == "auto" ? context->getInsertionTableColumnsDescription().get() : nullptr;
     const String structure = !add_structure_and_format ? String{}
         : configuration->isDataLakeConfiguration() ? columns.getAll().toNamesAndTypesDescription()
         : getStructureToSend(columns, insertion_columns);
@@ -833,35 +666,11 @@ void StorageObjectStorageCluster::updateQueryToSendIfNeeded(
 
     if (cluster_name_in_settings || cluster_name_added_to_settings || !endsWith(table_function->name, "Cluster"))
     {
-<<<<<<< HEAD
         if (add_structure_and_format)
-            configuration->addStructureAndFormatToArgsIfNeeded(args, structure, configuration->format, context, /*with_structure=*/true);
-=======
-        configuration->addStructureAndFormatToArgsIfNeeded(args, structure, configuration->getFormat(), context, /*with_structure=*/true);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+            configuration->addStructureAndFormatToArgsIfNeeded(args, structure, configuration->getFormat(), context, /*with_structure=*/true);
 
         if (make_cluster_function)
         {
-<<<<<<< HEAD
-            args.insert(args.begin(), make_intrusive<ASTLiteral>(target_cluster_name));
-            table_function->name = cluster_function_name;
-        }
-    }
-    else
-    {
-        /// The function is already the `*Cluster` variant, so it carries a cluster name the user wrote.
-        /// Replace it with the cluster whose nodes will actually run the query - the two differ when the
-        /// destination drives the fan-out, and those nodes reject a name their own `remote_servers` does not
-        /// define even though they take their share of the work from the initiator rather than dispatching
-        /// by it.
-        ASTPtr cluster_name_arg = args.front();
-        args.erase(args.begin());
-        if (add_structure_and_format)
-            configuration->addStructureAndFormatToArgsIfNeeded(args, structure, configuration->format, context, /*with_structure=*/true);
-        if (!target_cluster_name.empty())
-            cluster_name_arg = make_intrusive<ASTLiteral>(target_cluster_name);
-        args.insert(args.begin(), std::move(cluster_name_arg));
-=======
             /// Convert to old-stype *Cluster table function.
             /// This allows to use old clickhouse versions in cluster.
             static std::unordered_map<std::string, std::string> function_to_cluster_function = {
@@ -881,47 +690,57 @@ void StorageObjectStorageCluster::updateQueryToSendIfNeeded(
                 {"paimonAzure", "paimonAzureCluster"},
             };
 
-            auto p = function_to_cluster_function.find(table_function->name);
-            if (p == function_to_cluster_function.end())
+            std::string cluster_function_name;
+            if (auto p = function_to_cluster_function.find(table_function->name); p != function_to_cluster_function.end())
+                cluster_function_name = p->second;
+            else if (TableFunctionFactory::instance().isTableFunctionName(table_function->name + "Cluster"))
+                cluster_function_name = table_function->name + "Cluster";
+
+            /// Some table functions (e.g. `paimonLocal`, `deltaLakeLocal`) do not have a Cluster variant,
+            /// so the function is renamed only when the target function actually exists.
+            if (!cluster_function_name.empty())
             {
-                throw Exception(
-                    ErrorCodes::LOGICAL_ERROR,
-                    "Can't find cluster variant for table function {}",
-                    table_function->name);
-            }
+                table_function->name = cluster_function_name;
 
-            table_function->name = p->second;
+                /// The nodes that will run the query are the nodes of `target_cluster_name`, when the caller knows it.
+                auto cluster_name = target_cluster_name.empty() ? getClusterName(context) : target_cluster_name;
+                auto cluster_name_arg = make_intrusive<ASTLiteral>(cluster_name);
+                args.insert(args.begin(), cluster_name_arg);
 
-            auto cluster_name = getClusterName(context);
-            auto cluster_name_arg = make_intrusive<ASTLiteral>(cluster_name);
-            args.insert(args.begin(), cluster_name_arg);
+                auto * select_query = query->as<ASTSelectQuery>();
+                if (!select_query)
+                    throw Exception(
+                        ErrorCodes::LOGICAL_ERROR,
+                        "Expected SELECT query from table function {}",
+                        configuration->getEngineName());
 
-            auto * select_query = query->as<ASTSelectQuery>();
-            if (!select_query)
-                throw Exception(
-                    ErrorCodes::LOGICAL_ERROR,
-                    "Expected SELECT query from table function {}",
-                    configuration->getEngineName());
-
-            auto settings = select_query->settings();
-            if (settings)
-            {
-                auto & settings_ast = settings->as<ASTSetQuery &>();
-                if (settings_ast.changes.removeSetting("object_storage_cluster") && settings_ast.changes.empty())
+                auto settings = select_query->settings();
+                if (settings)
                 {
-                    select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, {});
+                    auto & settings_ast = settings->as<ASTSetQuery &>();
+                    if (settings_ast.changes.removeSetting("object_storage_cluster") && settings_ast.changes.empty())
+                    {
+                        select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, {});
+                    }
+                    /// No throw if not found - `object_storage_cluster` can be global setting.
                 }
-                /// No throw if not found - `object_storage_cluster` can be global setting.
             }
         }
     }
     else
-    { /// *Cluster function has cluster name as first argument. Temporary remove it before add structure and format
+    {
+        /// The function is already the `*Cluster` variant, so it carries a cluster name the user wrote.
+        /// Replace it with the cluster whose nodes will actually run the query - the two differ when the
+        /// destination drives the fan-out, and those nodes reject a name their own `remote_servers` does not
+        /// define even though they take their share of the work from the initiator rather than dispatching
+        /// by it. It is removed temporarily before the structure and format are added.
         ASTPtr cluster_name_arg = args.front();
         args.erase(args.begin());
-        configuration->addStructureAndFormatToArgsIfNeeded(args, structure, configuration->getFormat(), context, /*with_structure=*/true);
-        args.insert(args.begin(), cluster_name_arg);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        if (add_structure_and_format)
+            configuration->addStructureAndFormatToArgsIfNeeded(args, structure, configuration->getFormat(), context, /*with_structure=*/true);
+        if (!target_cluster_name.empty())
+            cluster_name_arg = make_intrusive<ASTLiteral>(target_cluster_name);
+        args.insert(args.begin(), std::move(cluster_name_arg));
     }
 
     /// Make the replicas read the table state this query iterates.
@@ -1010,13 +829,17 @@ public:
         bool send_over_whole_archive,
         uint64_t lock_object_storage_task_distribution_ms,
         ContextPtr context_,
-        bool iceberg_read_optimization_enabled)
+        bool iceberg_read_optimization_enabled,
+        std::chrono::milliseconds wait_for_owner,
+        QueryStatusPtr query_status)
         : task_distributor(
             iterator,
             std::move(ids_of_hosts),
             send_over_whole_archive,
             lock_object_storage_task_distribution_ms,
-            iceberg_read_optimization_enabled)
+            iceberg_read_optimization_enabled,
+            wait_for_owner,
+            std::move(query_status))
         , context(context_) {}
     ~TaskDistributor() override = default;
     bool supportRerunTask() const override { return true; }
@@ -1025,17 +848,23 @@ public:
         task_distributor.rescheduleTasksFromReplica(number_of_current_replica);
     }
 
-    ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica) const override
+    ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica, const std::atomic_bool & stop_waiting) const override
     {
         fiu_do_on(FailPoints::storage_cluster_read_sleep,
         {
             sleepForSeconds(10);
         });
 
-        auto task = task_distributor.getNextTask(number_of_current_replica);
+        auto task = task_distributor.getNextTask(number_of_current_replica, &stop_waiting);
         if (task)
             return std::make_shared<ClusterFunctionReadTaskResponse>(std::move(task), context);
         return std::make_shared<ClusterFunctionReadTaskResponse>();
+    }
+
+    ClusterFunctionReadTaskResponsePtr operator()(size_t number_of_current_replica) const override
+    {
+        const std::atomic_bool never_stop{false};
+        return (*this)(number_of_current_replica, never_stop);
     }
 
 private:
@@ -1073,11 +902,7 @@ RemoteQueryExecutor::Extension StorageObjectStorageCluster::getTaskIteratorExten
     {
         iterator = std::make_shared<ObjectIteratorSplitByBuckets>(
             std::move(iterator),
-<<<<<<< HEAD
             configuration,
-=======
-            configuration->getFormat(),
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             object_storage,
             local_context,
             getStorageID());
@@ -1111,28 +936,11 @@ RemoteQueryExecutor::Extension StorageObjectStorageCluster::getTaskIteratorExten
     auto callback = std::make_shared<TaskDistributor>(iterator,
         std::move(ids_of_hosts),
         /* send_over_whole_archive */!local_context->getSettingsRef()[Setting::cluster_function_process_archive_on_multiple_nodes],
-<<<<<<< HEAD
-        /* wait_for_owner */ std::chrono::milliseconds(local_context->getSettingsRef()[Setting::cluster_function_wait_for_replica_ms].totalMilliseconds()),
-        local_context->getProcessListElementSafe());
-
-    auto callback = std::make_shared<TaskIterator>(
-        [task_distributor, local_context](size_t number_of_current_replica, const std::atomic_bool & stop_waiting) mutable -> ClusterFunctionReadTaskResponsePtr
-        {
-            fiu_do_on(FailPoints::storage_cluster_read_sleep,
-            {
-                sleepForSeconds(10);
-            });
-
-            auto task = task_distributor->getNextTask(number_of_current_replica, &stop_waiting);
-            if (task)
-                return std::make_shared<ClusterFunctionReadTaskResponse>(std::move(task), local_context);
-            return std::make_shared<ClusterFunctionReadTaskResponse>();
-        });
-=======
         lock_object_storage_task_distribution_ms,
         local_context,
-        /* iceberg_read_optimization_enabled */local_context->getSettingsRef()[Setting::allow_experimental_iceberg_read_optimization]);
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+        /* iceberg_read_optimization_enabled */local_context->getSettingsRef()[Setting::allow_experimental_iceberg_read_optimization],
+        /* wait_for_owner */ std::chrono::milliseconds(local_context->getSettingsRef()[Setting::cluster_function_wait_for_replica_ms].totalMilliseconds()),
+        local_context->getProcessListElementSafe());
 
     return RemoteQueryExecutor::Extension{ .task_iterator = std::move(callback) };
 }
@@ -1149,8 +957,6 @@ void StorageObjectStorageCluster::readFallBackToPure(
 {
     pure_storage->read(query_plan, column_names, storage_snapshot, query_info, context, processed_stage, max_block_size, num_streams);
 }
-<<<<<<< HEAD
-=======
 
 bool StorageObjectStorageCluster::isClusterSupported() const
 {
@@ -1224,6 +1030,17 @@ SinkToStoragePtr StorageObjectStorageCluster::write(
     return pure_storage->write(query, metadata_snapshot, context, async_insert);
 }
 
+StorageWriteSessionPtr StorageObjectStorageCluster::beginWrite(
+    const ASTPtr & query,
+    const StorageMetadataPtr & metadata_snapshot,
+    ContextPtr context,
+    bool async_insert)
+{
+    if (pure_storage)
+        return pure_storage->beginWrite(query, metadata_snapshot, context, async_insert);
+    return IStorageCluster::beginWrite(query, metadata_snapshot, context, async_insert);
+}
+
 std::optional<QueryPipeline> StorageObjectStorageCluster::distributedWrite(
     const ASTInsertQuery & query,
     ContextPtr context)
@@ -1251,6 +1068,13 @@ void StorageObjectStorageCluster::dropInnerTableIfAny(bool sync, ContextPtr cont
         return;
     }
     IStorageCluster::dropInnerTableIfAny(sync, context);
+}
+
+bool StorageObjectStorageCluster::supportsTruncate() const
+{
+    if (pure_storage)
+        return pure_storage->supportsTruncate();
+    return IStorageCluster::supportsTruncate();
 }
 
 void StorageObjectStorageCluster::truncate(
@@ -1290,16 +1114,17 @@ void StorageObjectStorageCluster::renameInMemory(const StorageID & new_table_id)
     IStorageCluster::renameInMemory(new_table_id);
 }
 
-void StorageObjectStorageCluster::alter(const AlterCommands & params, ContextPtr context, AlterLockHolder & alter_lock_holder)
+void StorageObjectStorageCluster::alter(
+    const AlterCommands & params, ContextPtr context, AlterLockHolder & alter_lock_holder, DDLGuardPtr & ddl_guard)
 {
     if (getClusterName(context).empty())
     {
-        pure_storage->alter(params, context, alter_lock_holder);
+        pure_storage->alter(params, context, alter_lock_holder, ddl_guard);
         auto pure_metadata = pure_storage->getInMemoryMetadataPtr(context, false);
         setInMemoryMetadata(*pure_metadata);
         return;
     }
-    IStorageCluster::alter(params, context, alter_lock_holder);
+    IStorageCluster::alter(params, context, alter_lock_holder, ddl_guard);
     auto cluster_metadata = IStorageCluster::getInMemoryMetadataPtr(context, false);
     pure_storage->setInMemoryMetadata(*cluster_metadata);
 }
@@ -1639,4 +1464,3 @@ IStorage::ExportPartitionCommitInfo StorageObjectStorageCluster::commitExportPar
 }
 
 }
->>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
