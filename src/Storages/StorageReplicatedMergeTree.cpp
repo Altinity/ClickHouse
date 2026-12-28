@@ -8785,7 +8785,8 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
     /// check if entry already exists
     ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
     ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperExists);
-    const bool export_entry_exists = zookeeper->exists(partition_exports_path);
+    Coordination::Stat existing_export_stat;
+    const bool export_entry_exists = zookeeper->exists(partition_exports_path, &existing_export_stat);
     if (export_entry_exists)
     {
         LOG_INFO(log, "Export with key {} is already exported or it is being exported", export_key);
@@ -8977,6 +8978,20 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
 
     if (export_entry_exists)
     {
+        /// The validation above takes a while, so the entry we saw may have been replaced in the meantime by a
+        /// concurrent request. Do not purge an entry we have not seen, it belongs to a request that already succeeded.
+        /// The entry having disappeared is fine, there is nothing left to purge.
+        Coordination::Stat current_export_stat;
+        ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
+        ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperExists);
+        if (zookeeper->exists(partition_exports_path, &current_export_stat)
+            && current_export_stat.czxid != existing_export_stat.czxid)
+        {
+            throw Exception(ErrorCodes::EXPORT_PARTITION_ALREADY_EXPORTED,
+                "Export with key {} was created concurrently by another replica. Retry if needed",
+                export_key);
+        }
+
         LOG_INFO(log, "Overwriting export with key {}", export_key);
 
         /// Not putting in ops (same transaction) because we can't construct a "tryRemoveRecursive" request.
