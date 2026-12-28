@@ -2707,8 +2707,29 @@ def test_column_pruning(started_cluster):
     # numbers below would no longer say anything about which columns were fetched.
     footer_read_size = 64 * 1024
 
+<<<<<<< HEAD
     query_id = f"query_{TABLE_NAME}"
     assert num_rows * (num_rows - 1) // 2 == int(
+=======
+    query_id = f"query_{TABLE_NAME}_1"
+    sum = int(
+        instance.query(
+            f"SELECT sum(id) FROM {table_function} SETTINGS allow_experimental_delta_kernel_rs=0, max_read_buffer_size_remote_fs=100, remote_read_min_bytes_for_seek=1, input_format_parquet_footer_read_size={footer_read_size}",
+            query_id=query_id,
+        )
+    )
+    instance.query("SYSTEM FLUSH LOGS")
+    bytes_read = int(
+        instance.query(
+            f"SELECT ProfileEvents['ReadBufferFromS3Bytes'] FROM system.query_log WHERE query_id = '{query_id}' and type = 'QueryFinish'"
+        )
+    )
+    # Slightly different number depending on reader implementation.
+    assert 107108 <= bytes_read <= 107220
+
+    query_id = f"query_{TABLE_NAME}_2"
+    assert sum == int(
+>>>>>>> 3d0533736432 (Merge pull request #3226 from Altinity/blau/followup-7-321)
         instance.query(
             f"SELECT sum(id) FROM {table_function} SETTINGS enable_filesystem_cache=0, max_read_buffer_size_remote_fs=100, remote_read_min_bytes_for_seek=1, use_parquet_metadata_cache=0, input_format_parquet_footer_read_size={footer_read_size}",
             query_id=query_id,
@@ -2725,8 +2746,13 @@ def test_column_pruning(started_cluster):
             f"SELECT ProfileEvents['ReadBufferFromS3Bytes'] FROM system.query_log WHERE query_id = '{query_id}' and type = 'QueryFinish'"
         )
     )
+<<<<<<< HEAD
     # Metadata reading by delta-kernel is not counted in the metric.
     assert 105580 <= bytes_read <= 105689
+=======
+    # Small diff because in case of delta-kernel metadata reading is not counted in the metric.
+    assert 105568 <= bytes_read <= 105677
+>>>>>>> 3d0533736432 (Merge pull request #3226 from Altinity/blau/followup-7-321)
 
 
 def test_concurrent_reads(started_cluster):
