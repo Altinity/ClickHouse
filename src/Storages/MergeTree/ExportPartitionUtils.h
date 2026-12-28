@@ -93,6 +93,14 @@ namespace ExportPartitionUtils
         const MergeTreeData::DataPartsVector & parts,
         const String & partition_id,
         const ContextPtr & context);
+
+    /// Checks that the sort order of the destination Iceberg table in `iceberg_metadata_json` is guaranteed by the source
+    /// sorting key: a prefix of it, each element being the source one or a monotonic function of it. Throws BAD_ARGUMENTS otherwise.
+    void verifyDestinationIcebergSortOrderCompatibility(
+        const std::string & iceberg_metadata_json,
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const ContextPtr & context);
 #endif
 
     /// `getDestinationIcebergMetadataJson` for a data lake destination, `std::nullopt` for any other storage.
@@ -227,6 +235,13 @@ namespace ExportPartitionUtils
         const StorageMetadataPtr & destination_metadata,
         const MergeTreeData::DataPartsVector & parts,
         const String & partition_id,
+        const ContextPtr & context);
+
+    /// Same as `verifyDestinationIcebergSortOrderCompatibility`, for the `ORDER BY` of a plain object storage destination.
+    /// A destination without one accepts any source.
+    void verifyPlainSortOrderCompatibility(
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
         const ContextPtr & context);
 
 #if USE_AVRO
