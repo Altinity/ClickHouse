@@ -2922,13 +2922,12 @@ def test_optimize_manifest_glue_update_fails(started_cluster):
 
     For Glue the compacted metadata file is written to storage before the catalog pointer is updated.
     When Glue then rejects the update (`CONCURRENT_MODIFICATION` or `VERSION_MISMATCH`), the files of that
-    attempt stay in place, and the retry builds on the metadata Glue names, with a version above the
-    rejected file, so it does not collide with it. Glue then points to the newest metadata file.
+    attempt stay in place, and the retry builds on the metadata Glue names. Its metadata file has the same
+    version as the rejected one, but does not collide with it, because the names contain a UUID.
     https://github.com/Altinity/ClickHouse/issues/2416
     """
     import gzip
     import io
-    import re
 
     import avro.datafile
     import avro.io
@@ -2961,14 +2960,14 @@ def test_optimize_manifest_glue_update_fails(started_cluster):
         assert path_bucket == bucket, path
         return key
 
-    def metadata_versions():
-        versions = {}
-        for o in minio_client.list_objects(bucket, prefix=f"{table_name}/metadata/", recursive=True):
-            match = re.search(r"/v(\d+)[^/]*\.metadata\.json$", o.object_name)
-            if match:
-                versions[int(match.group(1))] = o.object_name
-        assert versions, f"no metadata files for {table_name}"
-        return versions
+    def metadata_files():
+        files = {
+            o.object_name
+            for o in minio_client.list_objects(bucket, prefix=f"{table_name}/metadata/", recursive=True)
+            if o.object_name.endswith(".metadata.json")
+        }
+        assert files, f"no metadata files for {table_name}"
+        return files
 
     def read_metadata(key):
         data = minio_client.get_object(bucket, key).read()
@@ -2989,7 +2988,7 @@ def test_optimize_manifest_glue_update_fails(started_cluster):
         table_info = glue_client.get_table(DatabaseName=root_namespace, Name=table_name)["Table"]
         return table_info["Parameters"]["metadata_location"]
 
-    max_version_before = max(metadata_versions())
+    files_before = metadata_files()
     snapshot_id_before = read_metadata(object_key(glue_metadata_location()))["current-snapshot-id"]
 
     optimize_settings = {
@@ -3004,11 +3003,11 @@ def test_optimize_manifest_glue_update_fails(started_cluster):
     finally:
         node.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
 
-    # The rejected attempt left its metadata file, and the retry wrote the next version, which Glue names.
-    versions = metadata_versions()
-    assert max(versions) >= max_version_before + 2, sorted(versions)
+    # The rejected attempt left its metadata file, and the retry wrote another one, which Glue names.
+    new_files = metadata_files() - files_before
+    assert len(new_files) == 2, sorted(new_files)
     glue_location = glue_metadata_location()
-    assert object_key(glue_location) == versions[max(versions)], (glue_location, sorted(versions))
+    assert object_key(glue_location) in new_files, (glue_location, sorted(new_files))
 
     metadata = read_metadata(object_key(glue_location))
     current_snapshot_id = metadata["current-snapshot-id"]
