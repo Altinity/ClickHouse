@@ -55,12 +55,15 @@ ${CLICKHOUSE_CLIENT} -q "SELECT k, allnull, mixed, allnull_s FROM t_checksums OR
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_checksums"
 
 # Check the constant path with a SELECT that reads the all-null column (count() alone reads no columns).
+# clickhouse-test randomizes use_columns_cache. With the cache, the second query could take the column from
+# the entry written by the first one, so the cache is turned off.
 echo "-- the constant path is used only with the optimization"
 for optimization in 0 1
 do
     ${CLICKHOUSE_CLIENT} --query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_select_${optimization}" -q "
       SELECT countIf(allnull IS NULL) FROM file('${DATA_FILE}', Parquet, 'k UInt64, allnull Nullable(Int64), mixed Nullable(Int64), allnull_s Nullable(String)')
-      SETTINGS input_format_parquet_verify_checksums = 0, input_format_parquet_use_constant_column_optimization = ${optimization}
+      SETTINGS input_format_parquet_verify_checksums = 0, input_format_parquet_use_constant_column_optimization = ${optimization},
+               use_columns_cache = 0
     " > /dev/null
 done
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"

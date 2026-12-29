@@ -24,19 +24,22 @@ STRUCTURE="k UInt64, c_int Int64"
 qid_verify="${CLICKHOUSE_TEST_UNIQUE_NAME}_verify"
 qid_no_verify="${CLICKHOUSE_TEST_UNIQUE_NAME}_no_verify"
 
-# Set explicitly: clickhouse-test randomizes input_format_parquet_verify_checksums.
+# Set explicitly: clickhouse-test randomizes input_format_parquet_verify_checksums and use_columns_cache.
+# With the columns cache, the second query could take `c_int` from the entry written by the first one.
 echo "-- verification enabled: the optimization does not apply"
 ${CLICKHOUSE_CLIENT} --query_id="${qid_verify}" -q "
   SELECT sum(c_int), count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
-  SETTINGS input_format_parquet_use_constant_column_optimization = 1, input_format_parquet_verify_checksums = 1
+  SETTINGS input_format_parquet_use_constant_column_optimization = 1, input_format_parquet_verify_checksums = 1,
+           use_columns_cache = 0
 "
 
 echo "-- verification disabled: the optimization applies"
 ${CLICKHOUSE_CLIENT} --query_id="${qid_no_verify}" -q "
   SELECT sum(c_int), count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
-  SETTINGS input_format_parquet_use_constant_column_optimization = 1, input_format_parquet_verify_checksums = 0
+  SETTINGS input_format_parquet_use_constant_column_optimization = 1, input_format_parquet_verify_checksums = 0,
+           use_columns_cache = 0
 "
 
 echo "-- profile events"
