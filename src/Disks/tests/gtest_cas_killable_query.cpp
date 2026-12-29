@@ -19,7 +19,7 @@ CasKillableQuery::CasKillableQuery(ContextPtr global, double max_execution_time_
     /// The process list binds the query to the group of the inserting thread, so attach first.
     entry = context->getProcessList().insert(
         /*query_=*/"", /*normalized_query_hash=*/0, /*ast=*/nullptr, context,
-        /*watch_start_nanoseconds=*/clock_gettime_ns(), /*is_internal=*/true);
+        /*watch_start_nanoseconds=*/clock_gettime_ns(CLOCK_MONOTONIC), /*is_internal=*/true);
     status = entry->getQueryStatus();
     context->setProcessListElement(status);
 }
