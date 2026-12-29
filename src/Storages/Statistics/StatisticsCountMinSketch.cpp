@@ -93,15 +93,15 @@ void StatisticsCountMinSketch::serialize(WriteBuffer & buf, StatisticsFileVersio
     const size_t sketch_size = sketch.get_serialized_size_bytes();
     writeIntBinary(static_cast<UInt64>(sketch_size), buf);
 
-    /// Stream the sketch directly into the destination buffer, avoiding an intermediate copy.
-    const size_t written = sketch.serialize_to(
-        [&buf](const void * data, size_t size) { buf.write(static_cast<const char *>(data), size); });
+    const auto bytes = sketch.serialize();
 
-    if (written != sketch_size)
+    if (bytes.size() != sketch_size)
         throw Exception(
             ErrorCodes::LOGICAL_ERROR,
             "Statistics 'countmin' serialization wrote {} bytes but declared {} bytes",
-            written, sketch_size);
+            bytes.size(), sketch_size);
+
+    buf.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 }
 
 std::optional<UInt64> StatisticsCountMinSketch::getSerializedSize(StatisticsFileVersion /*version*/) const
