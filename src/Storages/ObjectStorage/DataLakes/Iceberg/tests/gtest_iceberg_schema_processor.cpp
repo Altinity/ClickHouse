@@ -137,7 +137,7 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeDecimal)
 TEST(IcebergSchemaProcessor, GetSimpleTypeUnknown)
 {
     auto type = IcebergSchemaProcessor::getSimpleType("unknown");
-    EXPECT_EQ(type->getName(), "Nothing");
+    EXPECT_EQ(type->getName(), "Nullable(Nothing)");
 }
 
 TEST(IcebergSchemaProcessor, UnknownFieldInSchemaProducesNullableNothing)

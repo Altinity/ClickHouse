@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Columns/ColumnConst.h>
+#include <Core/Block.h>
 #include <Core/Field.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <Processors/Chunk.h>
@@ -130,9 +131,19 @@ Poco::JSON::Array::Ptr statisticsSchema()
     {
         Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
         field->set(Iceberg::f_id, id);
+        field->set(Iceberg::f_required, id == 1);
         schema->add(field);
     }
     return schema;
+}
+
+Block statisticsSampleBlock()
+{
+    Block block;
+    block.insert({type("Int64"), "id"});
+    block.insert({type("Nullable(String)"), "name"});
+    block.insert({type("Nullable(Nothing)"), "u"});
+    return block;
 }
 
 Chunk statisticsChunk()
@@ -172,6 +183,8 @@ TEST(IcebergStripNothing, ExcludedColumnsHaveNoStatistics)
     DataFileStatistics stats(statisticsSchema());
     stats.excludeColumns({false, false, true});
     stats.update(statisticsChunk());
+    /// The data file does not contain `u`, so the format writer reports no size for it.
+    stats.addColumnSizesOnDisk({{"id", 16}, {"name", 4}}, statisticsSampleBlock());
 
     const std::vector<size_t> written = {1, 2};
     EXPECT_EQ(fieldIdsOf(stats.getColumnSizes()), written);
@@ -191,6 +204,7 @@ TEST(IcebergStripNothing, StatisticsWithoutExclusionCoverEveryColumn)
 {
     DataFileStatistics stats(statisticsSchema());
     stats.update(statisticsChunk());
+    stats.addColumnSizesOnDisk({{"id", 16}, {"name", 4}, {"u", 1}}, statisticsSampleBlock());
 
     const std::vector<size_t> all = {1, 2, 3};
     EXPECT_EQ(fieldIdsOf(stats.getColumnSizes()), all);

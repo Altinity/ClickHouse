@@ -1630,8 +1630,6 @@ DataTypePtr IcebergSchemaProcessor::getSimpleType(const String & type_name_arg, 
     }
     if (type_name == f_uuid)
         return make_intrusive<DataTypeUUID>();
-    if (type_name == f_unknown)
-        return make_intrusive<DataTypeNothing>();
 
     if (type_name.starts_with("fixed[") && type_name.ends_with(']'))
     {
