@@ -116,7 +116,7 @@ do
             do
                 [ -n "$name" ] && params+=("--param_${name}=2020-01-01 00:00:00")
             done < <(grep -o -E '\{[a-z_]+:DateTime\}' <<< "$stmt" | sed -E 's/[{}]//g; s/:.*//' | sort -u)
-            if ! err=$(${CLICKHOUSE_CLIENT} --enable_analyzer=1 "${params[@]}" -q "EXPLAIN QUERY TREE $stmt" 2>&1 >/dev/null)
+            if ! err=$(${CLICKHOUSE_CLIENT} "${params[@]}" -q "EXPLAIN QUERY TREE $stmt" 2>&1 >/dev/null)
             then
                 failed[$idx]=$((failed[$idx] + 1))
                 echo "FAIL $page: $first"
