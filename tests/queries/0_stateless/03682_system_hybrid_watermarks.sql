@@ -140,9 +140,9 @@ SELECT count() FROM system.hybrid_watermarks
 WHERE database = currentDatabase() AND last_exception != '';
 
 -- =====================================================
--- 9. Temporary Hybrid tables are visible (emitted with database = '')
+-- 9. Hybrid, like Distributed, is not among the engines allowed for temporary tables
 -- =====================================================
-SELECT '--- Test 9: Temporary Hybrid table visibility';
+SELECT '--- Test 9: Temporary Hybrid tables are rejected';
 CREATE TEMPORARY TABLE tmp_hybrid
 ENGINE = Hybrid(
     remote('localhost:9000', currentDatabase(), 'local_hot'),
@@ -151,16 +151,9 @@ ENGINE = Hybrid(
         ts <= hybridParam('hybrid_watermark_hot', 'DateTime')
 )
 SETTINGS hybrid_watermark_hot = '2025-11-15'
-AS local_hot;
-
-SELECT database, table, name, value, type, last_exception
-FROM system.hybrid_watermarks
-WHERE database = '' AND table = 'tmp_hybrid'
-ORDER BY name;
+AS local_hot; -- { serverError INCORRECT_QUERY }
 
 SELECT count() FROM system.hybrid_watermarks WHERE database = '' AND table = 'tmp_hybrid';
-
-DROP TEMPORARY TABLE tmp_hybrid;
 
 -- =====================================================
 -- Cleanup

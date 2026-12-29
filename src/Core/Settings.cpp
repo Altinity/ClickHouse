@@ -11846,7 +11846,7 @@ Enables the `PCO` compression codec.
 )", BETA, \
         {"26.10", false, false, "New setting to enable the beta `PCO` compression codec."}) \
     DECLARE(Bool, allow_experimental_hybrid_table, false, R"(
-Allows creation of tables with the [Hybrid](../../engines/table-engines/special/hybrid.md) table engine.
+Allows creation of tables with the [Hybrid](/reference/engines/table-engines/special/hybrid) table engine.
 )", EXPERIMENTAL | FEATURE_GATE) \
     DECLARE(Bool, hybrid_table_auto_cast_columns, true, R"(
 Automatically cast columns to the schema defined in Hybrid tables when remote segments expose different physical types. Works only with analyzer. Enabled by default, does nothing if (experimental) Hybrid tables are disabled; disable it if it causes issues. Segment schemas are cached when the Hybrid table is created or attached; if a segment schema changes later, detach/attach or recreate the Hybrid table so the cached headers stay in sync.

@@ -23,6 +23,5 @@ t_no_params				1
 --- Test 8: Healthy after failpoint disabled
 hybrid_watermark_hot	2025-10-01	DateTime	
 0
---- Test 9: Temporary Hybrid table visibility
-	tmp_hybrid	hybrid_watermark_hot	2025-11-15	DateTime	
-1
+--- Test 9: Temporary Hybrid tables are rejected
+0

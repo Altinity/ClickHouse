@@ -27,7 +27,7 @@ The three cases are mutually exclusive for a given `(database, table)`: you neve
 
 ## Scope
 
-Covers Hybrid tables (`engine = Hybrid`) including session-local temporary tables. Temporary tables are emitted with `database = ''`, matching the `system.tables` convention.
+Covers attached Hybrid tables (`engine = Hybrid`). Temporary tables cannot use the Hybrid engine.
 
 Out of scope:
 
@@ -37,7 +37,7 @@ Out of scope:
 
 ## Access control
 
-`SHOW_TABLES` on `(database, table)` for persistent tables, identical to `system.distribution_queue`. Session-local temporary tables are only visible to their owning session and are not gated by `SHOW_TABLES`, matching `system.tables`.
+`SHOW_TABLES` on `(database, table)`, identical to `system.distribution_queue`.
 
 ## Example
 

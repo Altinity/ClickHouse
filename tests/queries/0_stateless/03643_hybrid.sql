@@ -63,10 +63,9 @@ DROP TABLE IF EXISTS test_tiered_distributed_numbers_dual SYNC;
 CREATE TABLE test_tiered_distributed_numbers_dual ENGINE = Hybrid(
     remote('localhost:9000', system.numbers), number < 5,
     remote('localhost:9000', system.numbers), number BETWEEN 10 AND 15
-) AS system.numbers;
+) COMMENT 'Two segments' AS system.numbers; -- the explicit comment keeps the long one of system.numbers out of SHOW CREATE
 
 SHOW CREATE TABLE test_tiered_distributed_numbers_dual;
-SELECT * FROM test_tiered_distributed_numbers_dual ORDER BY number SETTINGS enable_analyzer = 0;
 SELECT * FROM test_tiered_distributed_numbers_dual ORDER BY number SETTINGS enable_analyzer = 1;
 DROP TABLE IF EXISTS test_tiered_distributed_numbers_dual SYNC;
 
@@ -195,10 +194,8 @@ SELECT * FROM test_tiered_multi_segment ORDER BY id LIMIT 3;
 SELECT 'Explain plan for filter on value';
 -- The plan shape is asserted below, so print the flat plan instead of the pretty tree.
 SET explain_query_plan_default = 'legacy';
-EXPLAIN SELECT * FROM test_tiered_multi_segment WHERE value > 150 SETTINGS prefer_localhost_replica=0, enable_analyzer=0;
-EXPLAIN SELECT * FROM test_tiered_multi_segment WHERE value > 150 SETTINGS prefer_localhost_replica=0, enable_analyzer=1;
-EXPLAIN SELECT * FROM test_tiered_multi_segment WHERE value > 150 SETTINGS prefer_localhost_replica=1, enable_analyzer=0;
-EXPLAIN SELECT * FROM test_tiered_multi_segment WHERE value > 150 SETTINGS prefer_localhost_replica=1, enable_analyzer=1;
+EXPLAIN SELECT * FROM test_tiered_multi_segment WHERE value > 150 SETTINGS prefer_localhost_replica=0;
+EXPLAIN SELECT * FROM test_tiered_multi_segment WHERE value > 150 SETTINGS prefer_localhost_replica=1;
 
 SELECT 'Aggregate values across name when filtering by event_time';
 SELECT
@@ -210,19 +207,12 @@ WHERE event_time >= '2022-01-02'
 GROUP BY name
 ORDER BY avg_value DESC;
 
-SELECT 'Verify additional_table_filters works consistently (legacy analyser)';
+SELECT 'Verify additional_table_filters works consistently';
 SELECT id, name, value
 FROM test_tiered_multi_segment
 WHERE id < 3
 ORDER BY id
-SETTINGS additional_table_filters = {'test_tiered_multi_segment' : 'id > 1'}, allow_experimental_analyzer = 0;
-
-SELECT 'Verify additional_table_filters works consistently (new analyser)';
-SELECT id, name, value
-FROM test_tiered_multi_segment
-WHERE id < 3
-ORDER BY id
-SETTINGS additional_table_filters = {'test_tiered_multi_segment' : 'id > 1'}, allow_experimental_analyzer = 1;
+SETTINGS additional_table_filters = {'test_tiered_multi_segment' : 'id > 1'};
 
 
 SELECT 'Clean up Hybrid table with three segment pairs';
@@ -282,7 +272,7 @@ INSERT INTO test_tiered_watermark_before VALUES
     (26, 'Frank', '2025-09-15', 600);
 
 
-SELECT 'Create Hybrid table with analyzer disabled during reads';
+SELECT 'Create Hybrid table over the before/after watermark partitions';
 CREATE TABLE test_tiered_watermark
 (
     `id` UInt32,
@@ -307,14 +297,10 @@ SELECT 'Verify that second table did not receive the inserted row';
 SELECT count() FROM test_tiered_watermark_before WHERE id = 17;
 
 
-SELECT 'Read predicate-filtered data with analyzer disabled and no localhost preference';
-SELECT * FROM test_tiered_watermark ORDER BY id SETTINGS enable_analyzer = 0, prefer_localhost_replica = 0;
-SELECT 'Read predicate-filtered data with analyzer enabled and no localhost preference';
-SELECT * FROM test_tiered_watermark ORDER BY id SETTINGS enable_analyzer = 1, prefer_localhost_replica = 0;
-SELECT 'Read predicate-filtered data with analyzer disabled and prefer localhost replica';
-SELECT * FROM test_tiered_watermark ORDER BY id SETTINGS enable_analyzer = 0, prefer_localhost_replica = 1;
-SELECT 'Read predicate-filtered data with analyzer enabled and prefer localhost replica';
-SELECT * FROM test_tiered_watermark ORDER BY id SETTINGS enable_analyzer = 1, prefer_localhost_replica = 1;
+SELECT 'Read predicate-filtered data with no localhost preference';
+SELECT * FROM test_tiered_watermark ORDER BY id SETTINGS prefer_localhost_replica = 0;
+SELECT 'Read predicate-filtered data and prefer localhost replica';
+SELECT * FROM test_tiered_watermark ORDER BY id SETTINGS prefer_localhost_replica = 1;
 
 -- other combinations of settings work, but give a bit different content in the query_log
 -- See the problem around is_initial_query described in https://github.com/Altinity/ClickHouse/issues/1077

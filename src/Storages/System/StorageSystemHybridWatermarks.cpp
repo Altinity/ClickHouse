@@ -66,7 +66,7 @@ void StorageSystemHybridWatermarks::fillData(
         if (db.second->isExternal())
             continue;
 
-        /// Temp tables are surfaced via the session-local branch below; mirrors system.tables.
+        /// Temporary tables cannot use the Hybrid engine (see StorageFactory::checkTemporaryTableEngine).
         if (db.first == DatabaseCatalog::TEMPORARY_DATABASE)
             continue;
 
@@ -86,26 +86,6 @@ void StorageSystemHybridWatermarks::fillData(
                 continue;
 
             tables[db.first][iterator->name()] = table;
-        }
-    }
-
-    /// Session-local temporary tables, mirroring `system.tables` (see
-    /// StorageSystemTables::read(), the temporary-table branch around line 371).
-    /// They are emitted with database = "" to match `system.tables`' convention.
-    /// No SHOW_TABLES gate: externals are session-scoped and only visible to the
-    /// owning session, the same as in `system.tables`.
-    if (context->hasSessionContext())
-    {
-        for (auto & [name, storage] : context->getSessionContext()->getExternalTables())
-        {
-            if (!storage)
-                continue;
-
-            const auto * distributed = dynamic_cast<const StorageDistributed *>(storage.get());
-            if (!distributed || distributed->getName() != "Hybrid")
-                continue;
-
-            tables[""][name] = storage;
         }
     }
 

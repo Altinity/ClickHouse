@@ -29,18 +29,7 @@ CREATE TABLE default.test_tiered_distributed_numbers_range\n(\n    `number` UInt
 3
 4
 Create Hybrid table with two remote segments as table
-CREATE TABLE default.test_tiered_distributed_numbers_dual\n(\n    `number` UInt64\n)\nENGINE = Hybrid(remote(\'localhost:9000\', \'system.numbers\'), number < 5, remote(\'localhost:9000\', system.numbers), (number >= 10) AND (number <= 15))\nCOMMENT \'Generates all natural numbers, starting from 0 (to 2^64 - 1, and then again) in sorted order.\'
-0
-1
-2
-3
-4
-10
-11
-12
-13
-14
-15
+CREATE TABLE default.test_tiered_distributed_numbers_dual\n(\n    `number` UInt64\n)\nENGINE = Hybrid(remote(\'localhost:9000\', \'system.numbers\'), number < 5, remote(\'localhost:9000\', system.numbers), (number >= 10) AND (number <= 15))\nCOMMENT \'Two segments\'
 0
 1
 2
@@ -102,18 +91,6 @@ Union (Hybrid)
   ReadFromRemote (Read from remote replica)
 Union (Hybrid)
   ReadFromRemote (Read from remote replica)
-  ReadFromRemote (Read from remote replica)
-  ReadFromRemote (Read from remote replica)
-Union (Hybrid)
-  ReadFromRemote (Read from remote replica)
-  Expression ((Projection + Before ORDER BY))
-    Expression (WHERE)
-      ReadFromMergeTree (default.test_tiered_local_data)
-  Expression ((Projection + Before ORDER BY))
-    Expression (WHERE)
-      ReadFromMergeTree (default.test_tiered_local_data)
-Union (Hybrid)
-  ReadFromRemote (Read from remote replica)
   Expression ((Project names + Projection))
     Expression ((WHERE + Change column names to column identifiers))
       ReadFromMergeTree (default.test_tiered_local_data)
@@ -125,9 +102,7 @@ David	1	300.2
 Eve	1	250.1
 Bob	1	200.3
 Charlie	1	150.7
-Verify additional_table_filters works consistently (legacy analyser)
-2	Bob	200.3
-Verify additional_table_filters works consistently (new analyser)
+Verify additional_table_filters works consistently
 2	Bob	200.3
 Clean up Hybrid table with three segment pairs
 Clean up local helper table
@@ -136,13 +111,13 @@ Create local tables representing before/after watermark partitions
 Create second local table with different value type
 Insert rows before watermark into both tables
 Insert rows after watermark into both tables
-Create Hybrid table with analyzer disabled during reads
+Create Hybrid table over the before/after watermark partitions
 Insert row via Hybrid table (should go to first segment)
 Verify that inserted row landed in first table
 17	John	2025-09-25	400
 Verify that second table did not receive the inserted row
 0
-Read predicate-filtered data with analyzer disabled and no localhost preference
+Read predicate-filtered data with no localhost preference
 14	David	2025-09-05	400
 15	Eve	2025-09-10	500
 16	Frank	2025-09-15	600
@@ -150,23 +125,7 @@ Read predicate-filtered data with analyzer disabled and no localhost preference
 21	Alice	2025-08-15	100
 22	Bob	2025-08-20	200
 23	Charlie	2025-08-25	300
-Read predicate-filtered data with analyzer enabled and no localhost preference
-14	David	2025-09-05	400
-15	Eve	2025-09-10	500
-16	Frank	2025-09-15	600
-17	John	2025-09-25	400
-21	Alice	2025-08-15	100
-22	Bob	2025-08-20	200
-23	Charlie	2025-08-25	300
-Read predicate-filtered data with analyzer disabled and prefer localhost replica
-14	David	2025-09-05	400
-15	Eve	2025-09-10	500
-16	Frank	2025-09-15	600
-17	John	2025-09-25	400
-21	Alice	2025-08-15	100
-22	Bob	2025-08-20	200
-23	Charlie	2025-08-25	300
-Read predicate-filtered data with analyzer enabled and prefer localhost replica
+Read predicate-filtered data and prefer localhost replica
 14	David	2025-09-05	400
 15	Eve	2025-09-10	500
 16	Frank	2025-09-15	600

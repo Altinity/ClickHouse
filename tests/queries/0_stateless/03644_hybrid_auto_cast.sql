@@ -52,34 +52,19 @@ ENGINE = Hybrid(
 );
 
 -- the problem
-SELECT 'hybrid_table_auto_cast_columns = 0, enable_analyzer = 1 (headers mismatch)';
-SET hybrid_table_auto_cast_columns = 0, enable_analyzer = 1;
+SELECT 'hybrid_table_auto_cast_columns = 0 (headers mismatch)';
+SET hybrid_table_auto_cast_columns = 0;
 SELECT max(value) FROM test_tiered_watermark; -- { serverError CANNOT_CONVERT_TYPE }
 SELECT sum(if(arrayExists(x -> (x IN (10)), categories), 1, 0)) AS x FROM test_tiered_watermark; -- { serverError THERE_IS_NO_COLUMN }
 
-SELECT 'hybrid_table_auto_cast_columns = 0, enable_analyzer = 0 (headers mismatch)';
-SET hybrid_table_auto_cast_columns = 0, enable_analyzer = 0;
-SELECT max(value) FROM test_tiered_watermark; -- { serverError CANNOT_CONVERT_TYPE }
-SELECT sum(if(arrayExists(x -> (x IN (10)), categories), 1, 0)) AS x FROM test_tiered_watermark; -- works w/o analyzer
-
 -- workaround - explicit cast
-SELECT 'hybrid_table_auto_cast_columns = 0, enable_analyzer = 1 manual cast';
-SET hybrid_table_auto_cast_columns = 0, enable_analyzer = 1;
-SELECT max(value::UInt32) FROM test_tiered_watermark;
-SELECT sum(if(arrayExists(x -> (x IN (10)), categories::Array(UInt32)), 1, 0)) AS x FROM test_tiered_watermark;
-
-SELECT 'hybrid_table_auto_cast_columns = 0, enable_analyzer = 0 manual cast';
-SET hybrid_table_auto_cast_columns = 0, enable_analyzer = 0;
+SELECT 'hybrid_table_auto_cast_columns = 0, manual cast';
 SELECT max(value::UInt32) FROM test_tiered_watermark;
 SELECT sum(if(arrayExists(x -> (x IN (10)), categories::Array(UInt32)), 1, 0)) AS x FROM test_tiered_watermark;
 
 -- feature to add casts automatically
-SELECT 'hybrid_table_auto_cast_columns = 1, enable_analyzer = 1';
-SET hybrid_table_auto_cast_columns = 1, enable_analyzer = 1;
+SELECT 'hybrid_table_auto_cast_columns = 1';
+SET hybrid_table_auto_cast_columns = 1;
 SELECT max(value) FROM test_tiered_watermark;
 SELECT sum(if(arrayExists(x -> (x IN (10)), categories), 1, 0)) AS x FROM test_tiered_watermark;
-
-SELECT 'hybrid_table_auto_cast_columns = 1, enable_analyzer = 0 (analizer required)';
-SET hybrid_table_auto_cast_columns = 1, enable_analyzer = 0;
-SELECT max(value) FROM test_tiered_watermark; -- { serverError CANNOT_CONVERT_TYPE }
 

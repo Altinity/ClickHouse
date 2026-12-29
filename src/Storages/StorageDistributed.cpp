@@ -872,6 +872,17 @@ QueryProcessingStage::Enum StorageDistributed::chooseQueryProcessingStage(
         return std::max(to_stage, QueryProcessingStage::Complete);
     }
 
+    /// Count the additional Hybrid segments before looking at the number of nodes: when only the base
+    /// segment is pruned, there are 0 shards, but the surviving segments are still read by `read`.
+    if (!segments.empty())
+    {
+        size_t surviving_segments = segments.size();
+        for (bool is_pruned : pruning_verdict.segments_pruned)
+            if (is_pruned && surviving_segments > 0)
+                --surviving_segments;
+        nodes += surviving_segments;
+    }
+
     if (nodes == 0)
     {
         /// In case of 0 shards, the query should be processed fully on the initiator,
@@ -884,16 +895,6 @@ QueryProcessingStage::Enum StorageDistributed::chooseQueryProcessingStage(
     /// since the parent query need to aggregate the results after.
     if (to_stage == QueryProcessingStage::WithMergeableState)
         return QueryProcessingStage::WithMergeableState;
-
-    // TODO: check logic
-    if (!segments.empty())
-    {
-        size_t surviving_segments = segments.size();
-        for (bool is_pruned : pruning_verdict.segments_pruned)
-            if (is_pruned && surviving_segments > 0)
-                --surviving_segments;
-        nodes += surviving_segments;
-    }
 
     /// If there is only one node, the query can be fully processed by the
     /// shard, initiator will work as a proxy only.
