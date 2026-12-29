@@ -35,4 +35,20 @@ TEST(IcebergPartitionValue, BoolCarrierIsCanonical)
     EXPECT_EQ(int_value.safeGet<Int64>(), 1);
 }
 
+/// A `time` partition value decodes to `Int64` from a plain Avro `long` and to `Time64(6)` from a `time-micros` one.
+TEST(IcebergPartitionValue, TimeCarrierIsCanonical)
+{
+    for (const auto * type_name : {"Time64(6)", "Nullable(Time64(6))"})
+    {
+        SCOPED_TRACE(type_name);
+        const auto type = DataTypeFactory::instance().get(type_name);
+
+        const Int64 micros = 61200000000;
+        const Field from_long = Iceberg::normalizePartitionValue(Field(micros), type);
+        const Field from_time_micros = Iceberg::normalizePartitionValue(DecimalField<Decimal64>(micros, 6), type);
+        EXPECT_EQ(from_long.getType(), Field::Types::Decimal64);
+        EXPECT_TRUE(from_long == from_time_micros);
+    }
+}
+
 #endif

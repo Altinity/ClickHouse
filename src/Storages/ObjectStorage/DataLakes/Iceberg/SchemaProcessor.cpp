@@ -611,7 +611,8 @@ Field parseIcebergDefaultValue(
             auto micros = parseIcebergTime(text);
             if (!micros)
                 throwInvalidDefault(value, iceberg_type, field_name);
-            return Field(*micros);
+            /// `getSimpleType` maps `time` to `Time64(6)`, whose ticks are microseconds.
+            return DecimalField<Time64>(Time64(*micros), assert_cast<const DataTypeTime64 &>(*nested_type).getScale());
         }
         if (type_name == f_timestamp || type_name == f_timestamptz || type_name == f_timestamp_ns || type_name == f_timestamptz_ns)
         {

@@ -3027,6 +3027,11 @@ Field normalizePartitionValue(const Field & value, const DataTypePtr & type)
     if (value.getType() == Field::Types::Int64 && WhichDataType(value_type).isDateTime64())
         return DecimalField<Decimal64>(value.safeGet<Int64>(), getDecimalScale(*value_type));
 
+    /// A manifest may declare a `time` partition value as a plain `long` without the `time-micros` logical type.
+    /// The column is `Time64(6)`, whose ticks are the same microseconds.
+    if (value.getType() == Field::Types::Int64 && WhichDataType(value_type).isTime64())
+        return DecimalField<Decimal64>(value.safeGet<Int64>(), getDecimalScale(*value_type));
+
     /// ClickHouse used to write a `boolean` partition value as an Avro `int`.
     if (value.getType() == Field::Types::Int64 && isBool(value_type))
         return Field(static_cast<UInt64>(value.safeGet<Int64>() != 0));
