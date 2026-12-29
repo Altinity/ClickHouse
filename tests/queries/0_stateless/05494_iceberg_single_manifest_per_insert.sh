@@ -89,12 +89,13 @@ ${CLICKHOUSE_CLIENT} --query "
 echo "--- rows read back"
 ${CLICKHOUSE_CLIENT} --query "SELECT p, count(), sum(toInt64(v)) FROM ${TABLE} GROUP BY p ORDER BY p"
 
+# Scan the table: `count` answered from the manifest's partition values never prunes data files.
 echo "--- partition pruning on the shared manifest"
 ${CLICKHOUSE_CLIENT} --query "
     SELECT count() FROM ${TABLE} WHERE p = 11
-        SETTINGS use_iceberg_partition_pruning = 1, log_comment = '${CLICKHOUSE_DATABASE}_prune_shared';
+        SETTINGS use_iceberg_partition_pruning = 1, allow_experimental_iceberg_read_optimization = 0, log_comment = '${CLICKHOUSE_DATABASE}_prune_shared';
     SELECT count() FROM ${TABLE} WHERE p = 99
-        SETTINGS use_iceberg_partition_pruning = 1, log_comment = '${CLICKHOUSE_DATABASE}_prune_shared';
+        SETTINGS use_iceberg_partition_pruning = 1, allow_experimental_iceberg_read_optimization = 0, log_comment = '${CLICKHOUSE_DATABASE}_prune_shared';
     SYSTEM FLUSH LOGS query_log;"
 ${CLICKHOUSE_CLIENT} --query "
     SELECT ProfileEvents['IcebergPartitionPrunedFiles']

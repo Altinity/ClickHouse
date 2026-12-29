@@ -392,7 +392,7 @@ exercise "icebergS3Cluster" "icebergS3Cluster('test_cluster_two_shards_localhost
 
 create_table "${ICEBERG_TABLE}" "Iceberg('${ICEBERG_URL}', 'test', 'testtest')"
 exercise "Iceberg" "${ICEBERG_TABLE}"
-exercise "iceberg" "iceberg('${ICEBERG_URL}', 'test', 'testtest', storage_type = 's3')"
+exercise "iceberg" "iceberg('${ICEBERG_URL}', 'test', 'testtest')"
 
 # Renaming an identity partition column and reusing the old name for a new column must not
 # read old partition values under the reused name; the renamed column still uses metadata.
