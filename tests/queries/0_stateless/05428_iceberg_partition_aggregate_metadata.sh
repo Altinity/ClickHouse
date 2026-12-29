@@ -70,6 +70,9 @@ create_table()
     fi
 }
 
+# `optimize_trivial_min_max_query` answers an unfiltered `min` / `max` from the manifest column bounds
+# before the identity partition shortcut is tried, also for non-partition columns. It is off in this
+# test, so that the identity partition shortcut is what answers, or declines to answer.
 run()
 {
     local tag=$1
@@ -79,6 +82,7 @@ SETTINGS
     log_comment = '${tag}',
     log_queries = 1,
     optimize_trivial_count_query = 1,
+    optimize_trivial_min_max_query = 0,
     use_iceberg_metadata_files_cache = 0,
     use_iceberg_partition_pruning = 1,
     enable_parallel_replicas = 0"
@@ -333,7 +337,8 @@ ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
     ORDER BY event_time_microseconds DESC
     LIMIT 1"
 
-# `allow_experimental_iceberg_read_optimization = 0` must scan. Unfiltered `count()` stays on trivial count.
+# `allow_experimental_iceberg_read_optimization = 0` must scan. Unfiltered `count()` stays on trivial count,
+# and unfiltered `min` / `max` have their own setting, `optimize_trivial_min_max_query`.
 echo "read_optimization_off"
 ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
     SELECT max(d) FROM ${LOCAL_TABLE}
@@ -342,6 +347,7 @@ ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
         log_queries = 1,
         allow_experimental_iceberg_read_optimization = 0,
         optimize_trivial_count_query = 1,
+        optimize_trivial_min_max_query = 0,
         use_iceberg_metadata_files_cache = 0,
         enable_parallel_replicas = 0"
 ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS query_log"
@@ -416,7 +422,7 @@ ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query "
 
 ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
     SELECT max(p), count() FROM ${RENAME_TABLE}
-    SETTINGS use_iceberg_metadata_files_cache = 0, enable_parallel_replicas = 0"
+    SETTINGS optimize_trivial_min_max_query = 0, use_iceberg_metadata_files_cache = 0, enable_parallel_replicas = 0"
 ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
     SELECT count() FROM ${RENAME_TABLE} WHERE p = 1
     SETTINGS use_iceberg_metadata_files_cache = 0, enable_parallel_replicas = 0"
@@ -425,6 +431,7 @@ ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
     SETTINGS
         log_comment = '${PREFIX}_renamed_partition_metadata',
         log_queries = 1,
+        optimize_trivial_min_max_query = 0,
         use_iceberg_metadata_files_cache = 0,
         enable_parallel_replicas = 0"
 ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS query_log"
