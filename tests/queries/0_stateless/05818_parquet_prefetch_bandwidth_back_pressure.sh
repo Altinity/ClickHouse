@@ -57,4 +57,11 @@ ${CLICKHOUSE_CLIENT} -q "
   FROM system.query_log
   WHERE event_date >= yesterday() AND event_time >= now() - 600
     AND query_id = '${CLICKHOUSE_TEST_UNIQUE_NAME}_tiny' AND type = 'QueryFinish' AND current_database = currentDatabase();
+  SELECT 'less read-ahead', count() = 2 AND
+         sumIf(ProfileEvents['ParquetColumnDataReadAheadRowGroups'], endsWith(query_id, '_tiny')) * 2
+         < sumIf(ProfileEvents['ParquetColumnDataReadAheadRowGroups'], endsWith(query_id, '_off'))
+  FROM system.query_log
+  WHERE event_date >= yesterday() AND event_time >= now() - 600
+    AND query_id IN ('${CLICKHOUSE_TEST_UNIQUE_NAME}_off', '${CLICKHOUSE_TEST_UNIQUE_NAME}_tiny')
+    AND type = 'QueryFinish' AND current_database = currentDatabase();
 "
