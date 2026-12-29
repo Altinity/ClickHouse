@@ -54,7 +54,7 @@ echo "generous memory budget: the dictionary filter prunes row group 1, only 200
 run 4000000000 "select count() from file('${DATA_FILE}', Parquet) where category = '!a'"
 
 echo "watermark between the floored and the exact value-set footprint: pruning must be skipped, all 40000 rows are read"
-run 6615000 "select count() from file('${DATA_FILE}', Parquet) where category = '!a'"
+run 13230000 "select count() from file('${DATA_FILE}', Parquet) where category = '!a'"
 
 echo "extreme memory budget (1 byte): pruning is skipped, result is still correct"
 run 1 "select count() from file('${DATA_FILE}', Parquet) where category = '!a'"
@@ -62,5 +62,5 @@ run 1 "select count() from file('${DATA_FILE}', Parquet) where category = '!a'"
 echo "results are identical regardless of the memory budget, including across row groups"
 diff \
     <(${CH} --input_format_parquet_memory_high_watermark=4000000000 --query="select category, count(), sum(n) from file('${DATA_FILE}', Parquet) where category in ('!a', '!b', 'aaf', '45d') group by category order by category") \
-    <(${CH} --input_format_parquet_memory_high_watermark=6615000 --query="select category, count(), sum(n) from file('${DATA_FILE}', Parquet) where category in ('!a', '!b', 'aaf', '45d') group by category order by category") \
+    <(${CH} --input_format_parquet_memory_high_watermark=13230000 --query="select category, count(), sum(n) from file('${DATA_FILE}', Parquet) where category in ('!a', '!b', 'aaf', '45d') group by category order by category") \
     && echo "OK"
