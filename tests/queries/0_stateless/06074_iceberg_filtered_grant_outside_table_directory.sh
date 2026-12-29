@@ -258,7 +258,8 @@ m = json.load(open(src))
 m['location'] = m['location'].replace('$USER_DIR/secret', '$USER_DIR/mine/escape')
 json.dump(m, open('$USER_DIR/mine/escape/metadata/v1.metadata.json', 'w'))"
 as_user -q "SELECT s FROM icebergLocal('$USER_DIR/mine/escape/')"
-run -q "SELECT s FROM icebergLocal('$USER_DIR/mine/escape/')"
+# A local file outside the table directory is not dispatched to other replicas, so the table is read without parallel replicas.
+run --enable_parallel_replicas 0 -q "SELECT s FROM icebergLocal('$USER_DIR/mine/escape/')"
 echo '-- local, the path of the table without the trailing slash'
 # `%41` is a part of the local path, not an escape.
 $CLICKHOUSE_CLIENT --allow_insert_into_iceberg 1 -q "
