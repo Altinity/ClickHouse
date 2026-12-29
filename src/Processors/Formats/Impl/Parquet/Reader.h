@@ -910,6 +910,11 @@ private:
     struct DictionaryLookup;
 
     void getHyperrectangleForRowGroup(size_t row_group_idx, Hyperrectangle & hyperrectangle, bool only_spatial_bbox = false) const;
+    /// Whether the key condition cannot be true for any row of the row group. For a nullable column whose NULLs
+    /// cannot satisfy it, only the non-null bounds matter. They are not stored in `hyperrectangle`, whose
+    /// other users (e.g. `filterPassesAllRows`) need ranges that account for the NULLs.
+    /// For a column whose NULLs can satisfy it, makes the range in `hyperrectangle` infinite.
+    bool keyConditionRulesOutRowGroup(size_t row_group_idx, Hyperrectangle & hyperrectangle) const;
     /// Whether all four `covering.bbox` columns of `spatial_key_conditions[spatial_key_condition_idx]`
     /// report a known `null_count` of zero in this row group. Spatial pruning (both row-group and
     /// page level) is only allowed then: a NULL in any bbox column means the row's spatial extent is
