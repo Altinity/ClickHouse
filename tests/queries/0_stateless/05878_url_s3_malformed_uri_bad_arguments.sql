@@ -36,7 +36,7 @@ CREATE TABLE t_azure_queue_move (a String) ENGINE = AzureQueue('http://127.0.0.1
     after_processing_move_connection_string = 'http://[::1/m?sv=1&sig=x'; -- { serverError BAD_ARGUMENTS }
 CREATE TABLE t_hive (a String) ENGINE = Hive('thrift://[::1/x', 'db', 't') PARTITION BY tuple(); -- { serverError BAD_ARGUMENTS }
 
-SET allow_database_iceberg = 1, allow_database_glue_catalog = 1, allow_database_unity_catalog = 1, enable_database_paimon_rest_catalog = 1;
+SET allow_database_iceberg = 1, allow_database_glue_catalog = 1, allow_database_unity_catalog = 1, enable_database_paimon_rest_catalog = 1, allow_experimental_database_s3_tables = 1;
 CREATE DATABASE {CLICKHOUSE_DATABASE_1:Identifier} ENGINE = DataLakeCatalog('http://[::1/x')
     SETTINGS catalog_type = 'rest', warehouse = 'w'; -- { serverError BAD_ARGUMENTS }
 CREATE DATABASE {CLICKHOUSE_DATABASE_1:Identifier} ENGINE = DataLakeCatalog('http://127.0.0.1:1/x')
