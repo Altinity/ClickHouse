@@ -115,14 +115,11 @@ for v2 in 0 1; do
 
     echo "-- a schema without a storage location cannot hold such a table"
     ${CLICKHOUSE_CLIENT} ${DELTA_SETTINGS} --query "CREATE TABLE ${db}.\`bare.t\` (id Int32) ENGINE = DeltaLakeLocal" 2>&1 \
-        | grep -o -m1 -E 'cannot tell where table|POCO_EXCEPTION'
+        | grep -o -m1 -E 'requires `default_base_location` or `storage_endpoint`|POCO_EXCEPTION'
 
-    # The old implementation holds Delta tables only, so it chooses the Delta engine of the storage.
-    # The new one holds Delta and Iceberg tables and does not choose a format for a new table.
+    # A table without an engine is created only in catalogs of Iceberg tables. Unity needs an explicit engine.
     echo "-- a table without an engine"
     ${CLICKHOUSE_CLIENT} ${DELTA_SETTINGS} --query "CREATE TABLE ${db}.\`ns.noengine_${v2}\` (id Int32)" 2>&1 \
-        | grep -o -m1 -E 'Specify the table engine explicitly|POCO_EXCEPTION'
+        | grep -o -m1 -E 'CREATE TABLE without a table engine is not implemented|POCO_EXCEPTION'
     ${CLICKHOUSE_CLIENT} --query "EXISTS TABLE ${db}.\`ns.noengine_${v2}\`"
-    ${CLICKHOUSE_CLIENT} ${DELTA_SETTINGS} --query "SHOW CREATE TABLE ${db}.\`ns.noengine_${v2}\` FORMAT TSVRaw" 2>&1 \
-        | grep -o -m1 -E 'ENGINE = [A-Za-z]+|CANNOT_GET_CREATE_TABLE_QUERY'
 done

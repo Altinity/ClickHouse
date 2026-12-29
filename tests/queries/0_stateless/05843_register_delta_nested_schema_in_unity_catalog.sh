@@ -108,7 +108,7 @@ ${CLICKHOUSE_CLIENT} --query "
         m Map(String, Nullable(Int64)),
         s Tuple(x Int32, y Array(String))
     )
-    ENGINE = DeltaLakeLocal('${CLICKHOUSE_USER_FILES_UNIQUE}', Parquet);
+    ENGINE = DeltaLakeLocal('${CLICKHOUSE_USER_FILES_UNIQUE}');
 "
 
 # Each printed type is the round trip of one registered descriptor: a wrong `containsNull` flips the

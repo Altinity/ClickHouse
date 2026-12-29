@@ -146,7 +146,7 @@ ${CLICKHOUSE_CLIENT} --allow_database_iceberg=1 --query "CREATE DATABASE ${DB}_a
 echo "-- listed tables"
 ${CLICKHOUSE_CLIENT} --query "SHOW TABLES FROM ${DB}" | sort
 
-echo "-- the storage endpoint of a table is the setting of the database, or else the endpoint of the region"
+echo "-- a table is shown without an engine, because the catalog assigns its location"
 for db in "${DB}" "${DB}_aws"; do
     ${CLICKHOUSE_CLIENT} --query "SHOW CREATE TABLE ${db}.\`ns1.t_iam\` FORMAT TSVRaw" | sed -e "s/${DB}/db/" -e "s/:${PORT}/:PORT/"
 done
@@ -162,9 +162,9 @@ mock_log storage_requests "storage request"
 echo "-- a drop that keeps the data is refused"
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE ${DB}.\`ns2.t_drop\`" 2>&1 | grep -o -m1 'SUPPORT_IS_DISABLED'
 
-echo "-- a drop with the data; a table that is gone at that moment counts as dropped; other refusals are errors"
+echo "-- a drop with the data; with IF EXISTS a table that is gone at that moment counts as dropped; other refusals are errors"
 for name in t_drop t_gone t_locked; do
-    error=$(${CLICKHOUSE_CLIENT} --iceberg_delete_data_on_drop=1 --query "DROP TABLE ${DB}.\`ns2.${name}\`" 2>&1 \
+    error=$(${CLICKHOUSE_CLIENT} --data_lake_delete_data_on_drop=1 --query "DROP TABLE IF EXISTS ${DB}.\`ns2.${name}\`" 2>&1 \
         | grep -o -m1 'Failed to drop table')
     echo "${name}: ${error:-dropped}"
 done
