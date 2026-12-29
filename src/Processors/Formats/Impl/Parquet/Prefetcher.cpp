@@ -275,6 +275,7 @@ void Prefetcher::startPrefetch(const VectorWithMemoryTracking<PrefetchHandle *> 
         {
             size_t memory_usage = static_cast<size_t>(static_cast<double>(req->length) * task->memory_amplification);
             handle->memory = MemoryUsageToken(memory_usage, diff);
+            diff->column_data_prefetched += ssize_t(handle->memory.sizeInStage(ReadStage::ColumnData));
         }
     }
 }
@@ -336,6 +337,7 @@ std::optional<size_t> Prefetcher::startPrefetchWithinLimit(
             chassert(req->state.load(std::memory_order_relaxed) == RequestState::State::HasTask);
             size_t memory_usage = static_cast<size_t>(static_cast<double>(req->length) * req->task->memory_amplification);
             handle->memory = MemoryUsageToken(memory_usage, diff);
+            diff->column_data_prefetched += ssize_t(handle->memory.sizeInStage(ReadStage::ColumnData));
             charged += memory_usage;
         }
 
@@ -890,7 +892,10 @@ void PrefetchHandle::reset(MemoryUsageDiff * diff)
         return;
 
     if (diff)
+    {
+        diff->column_data_prefetched -= ssize_t(memory.sizeInStage(ReadStage::ColumnData));
         memory.reset(diff);
+    }
 
     if (request->state.exchange(RequestState::State::Cancelled) == RequestState::State::HasTask)
         Prefetcher::decreaseTaskRefcount(request->task, 1);

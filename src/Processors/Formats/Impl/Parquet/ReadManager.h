@@ -168,6 +168,9 @@ private:
     VectorWithMemoryTracking<size_t> column_data_read_ahead_run_slots;
     /// Slots held by all row groups.
     std::atomic<size_t> column_data_read_ahead_count {0};
+    /// Compressed column data whose read was queued and that was not released after decoding yet: the part of the ColumnData
+    /// stage's memory_usage that is not decoded output. Compared with columnDataReadAheadBytesLimit.
+    std::atomic<size_t> column_data_prefetched_bytes {0};
 
     void scheduleTask(Task task, bool is_first_in_group, MemoryUsageDiff & diff, VectorWithMemoryTracking<Task> & out_tasks);
     /// The estimated memory of the output of the primitive column `column_idx` in the row subgroup.
@@ -185,6 +188,9 @@ private:
     void runBatchOfTasks(const VectorWithMemoryTracking<Task> & tasks) noexcept;
     void scheduleTasksIfNeeded(ReadStage stage_idx);
     void readAheadColumnData();
+    /// Read back-pressure (input_format_parquet_prefetch_bandwidth_hide_seconds): read-ahead starts no more reads once
+    /// column_data_prefetched_bytes reaches this. Nullopt if disabled.
+    std::optional<double> columnDataReadAheadBytesLimit() const;
     void addColumnDataPrefetches(const Task & task, VectorWithMemoryTracking<PrefetchHandle *> & out);
     void finishRowGroupStage(size_t row_group_idx, ReadStage stage, MemoryUsageDiff & diff);
     void finishRowSubgroupStage(size_t row_group_idx, size_t row_subgroup_idx, ReadStage stage, size_t step_idx, MemoryUsageDiff & diff);

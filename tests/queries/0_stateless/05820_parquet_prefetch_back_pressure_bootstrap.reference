@@ -3,5 +3,5 @@
 -- long target: same result
 124999750000	10434925257862044929	500000
 -- the initial prefetch burst is bounded while the throughput is unknown
-1
+1	1
 1

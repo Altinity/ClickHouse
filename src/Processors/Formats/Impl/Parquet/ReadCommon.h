@@ -162,6 +162,8 @@ struct MemoryUsageDiff
 {
     ReadStage cur_stage;
     std::array<ssize_t, size_t(ReadStage::Deallocated)> by_stage {};
+    /// The part of by_stage[ColumnData] charged for prefetched (compressed) file ranges, i.e. without the decoded output.
+    ssize_t column_data_prefetched = 0;
     /// Bit mask saying which ReadStage-s may have new tasks that can be scheduled to thread pool.
     UInt64 stages_to_schedule = 0;
     bool finalized = false;
@@ -223,6 +225,9 @@ public:
     }
 
     explicit operator bool() const { return alloc_stage != ReadStage::Deallocated; }
+
+    /// The size if the memory is attributed to `stage`, otherwise 0.
+    size_t sizeInStage(ReadStage stage) const { return alloc_stage == stage ? val : 0; }
 
     void reset(MemoryUsageDiff * diff)
     {
