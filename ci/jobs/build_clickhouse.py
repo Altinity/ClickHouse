@@ -89,14 +89,17 @@ def run_shell(name, command, **kwargs):
 
 
 def check_ppc64le_patches(build_root):
-    asm_path = os.path.join(build_root, "contrib/libunwind-cmake/UnwindRegistersSave.S")
+    # The ppc64le VSX register save fix is part of contrib/llvm-project itself now,
+    # so the unpatched libunwind source must contain it and must be the build input.
+    libunwind_asm = "contrib/llvm-project/libunwind/src/UnwindRegistersSave.S"
+    asm_path = os.path.join(current_directory, libunwind_asm)
     ninja_path = os.path.join(build_root, "build.ninja")
 
     try:
         with open(asm_path, encoding="utf-8") as asm_file:
             asm = asm_file.read()
     except OSError as error:
-        print(f"Could not read patched libunwind source {asm_path}: {error}")
+        print(f"Could not read libunwind source {asm_path}: {error}")
         return False
 
     restored = (
@@ -105,12 +108,11 @@ def check_ppc64le_patches(build_root):
         "  xxswapd n, n            ;\\"
     )
     if restored not in asm:
-        print(f"ppc64le libunwind patch was not applied to {asm_path}")
+        print(f"ppc64le libunwind VSX register save fix is missing in {asm_path}")
         return False
 
     # CMAKE_CXX_FLAGS in CMakeCache.txt stays empty. The real flags are on the ninja FLAGS lines.
     frame_flag = "-Wframe-larger-than=131072"
-    patched_asm = "contrib/libunwind-cmake/UnwindRegistersSave.S"
     found_frame = False
     found_asm = False
     found_altivec = False
@@ -118,11 +120,11 @@ def check_ppc64le_patches(build_root):
     try:
         with open(ninja_path, encoding="utf-8", errors="replace") as ninja:
             for line in ninja:
-                if "FLAGS" not in line and patched_asm not in line:
+                if "FLAGS" not in line and libunwind_asm not in line:
                     continue
                 if not found_frame and frame_flag in line:
                     found_frame = True
-                if not found_asm and patched_asm in line:
+                if not found_asm and libunwind_asm in line:
                     found_asm = True
                 if "FLAGS" in line:
                     if "-maltivec" in line and (
@@ -144,7 +146,7 @@ def check_ppc64le_patches(build_root):
         print(f"{frame_flag} is not in {ninja_path}")
         return False
     if not found_asm:
-        print(f"{patched_asm} is not a build input in {ninja_path}")
+        print(f"{libunwind_asm} is not a build input in {ninja_path}")
         return False
     print("ppc64le patches are present")
     return True
