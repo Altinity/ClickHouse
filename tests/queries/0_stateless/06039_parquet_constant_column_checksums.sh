@@ -21,14 +21,15 @@ ${CLICKHOUSE_CLIENT} -q "
 
 STRUCTURE="k UInt64, c_int Int64"
 
-qid_default="${CLICKHOUSE_TEST_UNIQUE_NAME}_default"
+qid_verify="${CLICKHOUSE_TEST_UNIQUE_NAME}_verify"
 qid_no_verify="${CLICKHOUSE_TEST_UNIQUE_NAME}_no_verify"
 
-echo "-- default settings: checksums are verified, so the optimization does not apply"
-${CLICKHOUSE_CLIENT} --query_id="${qid_default}" -q "
+# Set explicitly: clickhouse-test randomizes input_format_parquet_verify_checksums.
+echo "-- verification enabled: the optimization does not apply"
+${CLICKHOUSE_CLIENT} --query_id="${qid_verify}" -q "
   SELECT sum(c_int), count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
-  SETTINGS input_format_parquet_use_constant_column_optimization = 1
+  SETTINGS input_format_parquet_use_constant_column_optimization = 1, input_format_parquet_verify_checksums = 1
 "
 
 echo "-- verification disabled: the optimization applies"
@@ -44,7 +45,7 @@ ${CLICKHOUSE_CLIENT} -q "
   SELECT ProfileEvents['ParquetConstantColumnChunks'] = 0
   FROM system.query_log
   WHERE event_date >= yesterday() AND event_time >= now() - 600
-    AND query_id = '${qid_default}' AND type = 'QueryFinish' AND current_database = currentDatabase();
+    AND query_id = '${qid_verify}' AND type = 'QueryFinish' AND current_database = currentDatabase();
   SELECT ProfileEvents['ParquetConstantColumnChunks'] > 0
   FROM system.query_log
   WHERE event_date >= yesterday() AND event_time >= now() - 600
