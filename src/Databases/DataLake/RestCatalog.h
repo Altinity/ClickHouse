@@ -70,12 +70,8 @@ public:
 
     std::optional<StorageType> getStorageType() const override;
 
-<<<<<<< HEAD
-=======
     String getDefaultBaseLocation() const override;
-    std::string getStorageEndpoint() const override;
 
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
     DB::DatabaseDataLakeCatalogType getCatalogType() const override
     {
         return DB::DatabaseDataLakeCatalogType::ICEBERG_REST;

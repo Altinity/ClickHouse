@@ -5,13 +5,9 @@
 #include <Core/SettingsEnums.h>
 #include <Common/SettingsChanges.h>
 #include <Common/SecretString.h>
-<<<<<<< HEAD
-#include <Interpreters/StorageID.h>
-=======
 #include <IO/CompressionMethod.h>
 #include <Parsers/IAST_fwd.h>
-#include <Parsers/StorageID.h>
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
+#include <Interpreters/StorageID.h>
 #include <Databases/DataLake/StorageCredentials.h>
 #include <Storages/ObjectStorage/StorageObjectStorageSettings.h>
 #include <Databases/DataLake/DatabaseDataLakeStorageType.h>
@@ -294,14 +290,9 @@ public:
     /// E.g. one of S3, Azure, Local, HDFS.
     [[nodiscard]] virtual std::optional<StorageType> getStorageType() const = 0;
 
-<<<<<<< HEAD
-=======
     /// Catalog-wide base location for new tables, e.g. `s3://warehouse/data`. Empty if unknown.
     [[nodiscard]] virtual String getDefaultBaseLocation() const { return ""; }
-    /// The S3 endpoint that the catalog sets for all its tables, empty if it sets none.
-    [[nodiscard]] virtual std::string getStorageEndpoint() const { return ""; }
 
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
     [[nodiscard]] virtual std::optional<std::string> getDefaultTableLocation(
         const std::string & namespace_name,
         const std::string & table_name) const;

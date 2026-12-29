@@ -1340,21 +1340,12 @@ std::optional<StorageType> RestCatalog::getStorageType() const
     return parseStorageTypeFromLocation(state_snapshot->config.default_base_location);
 }
 
-<<<<<<< HEAD
-DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
-=======
 String RestCatalog::getDefaultBaseLocation() const
 {
     return state.get()->config.default_base_location;
 }
 
-std::string RestCatalog::getStorageEndpoint() const
-{
-    return state.get()->config.storage_endpoint;
-}
-
-std::unique_ptr<DB::ReadBuffer> RestCatalog::createReadBuffer(
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
+DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     const CatalogState & catalog_state,
     const std::string & endpoint,
     const Poco::URI::QueryParameters & params,

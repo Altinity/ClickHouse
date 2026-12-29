@@ -1165,13 +1165,13 @@ String DatabaseDataLake::getNewTableLocation(
         /// HDFS and local storage take the reopened location verbatim, see `getStorageEndpointForTable`.
         if (storage_type == DatabaseDataLakeStorageType::HDFS || storage_type == DatabaseDataLakeStorageType::Local)
         {
-            String reopened_location = getStorageEndpointForTable(*catalog, table_metadata);
+            String reopened_location = getStorageEndpointForTable(table_metadata);
             while (reopened_location.ends_with('/'))
                 reopened_location.pop_back();
             return reopened_location;
         }
 
-        const Poco::URI reopened_uri(getStorageEndpointForTable(*catalog, table_metadata));
+        const Poco::URI reopened_uri(getStorageEndpointForTable(table_metadata));
         String path = reopened_uri.getPath();
         while (path.starts_with('/'))
             path.erase(0, 1);
@@ -3055,12 +3055,8 @@ The following settings are supported:
 | `use_unity_catalog_v2`  | For `catalog_type = 'unity'`: use the new implementation, which serves both Delta Lake and Iceberg tables. Default: `true`. Set it on `CREATE`, or change it for an existing database with `ALTER DATABASE ... MODIFY SETTING`. |
 | `auth_header`           | Custom HTTP header for authentication with the catalog service                          |
 | `auth_scope`            | OAuth2 scope for authentication (if using OAuth)                                        |
-<<<<<<< HEAD
 | `storage_endpoint`      | Endpoint URL for the underlying storage                                                 |
-=======
-| `storage_endpoint`      | Endpoint URL for the underlying storage. If it is not set, an S3 table uses the endpoint that the catalog vends with the table (with `vended_credentials`), or else the `s3.endpoint` from the `overrides` or `defaults` of the Iceberg REST catalog configuration. |
 | `default_base_location` | Base URI for new tables when the catalog does not report `default-base-location`. New tables are placed under `<default_base_location>/<namespace>/<table>` (e.g. `s3://warehouse/data`) |
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
 | `oauth_server_uri`      | URI of the OAuth2 authorization server for authentication                               |
 | `vended_credentials`    | Boolean indicating whether to use vended credentials from the catalog (supports AWS S3 and Azure ADLS Gen2) |
 | `aws_access_key_id`     | AWS access key ID for S3/Glue access (if not using vended credentials)                  |

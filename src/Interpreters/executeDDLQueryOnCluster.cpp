@@ -56,19 +56,13 @@ namespace ServerSetting
 
 namespace ErrorCodes
 {
-<<<<<<< HEAD
-=======
 extern const int ACCESS_DENIED;
-extern const int CLUSTER_DOESNT_EXIST;
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
 extern const int NOT_IMPLEMENTED;
 extern const int QUERY_IS_PROHIBITED;
 extern const int LOGICAL_ERROR;
 }
 
 
-<<<<<<< HEAD
-=======
 /// Adds the databases of the tables an `Alias` chain starting at `table` forwards to.
 /// Each target must be visible to the user before it is resolved, so the result does not disclose a hidden table.
 static void addAliasTargetDatabases(StoragePtr table, std::vector<String> & target_databases, const ContextPtr & context)
@@ -136,57 +130,6 @@ void checkQueryDatabasesSupportOnClusterDDL(const ASTPtr & query_ptr, const Stri
 }
 
 
-std::optional<String> tryExpandReadableMacros(const String & str, const ContextPtr & context)
-{
-    if (!str.contains('{'))
-        return str;
-
-    auto access = context->getAccess();
-    auto row_policy_filter = access->getRowPolicyFilter(DatabaseCatalog::SYSTEM_DATABASE, "macros", RowPolicyFilterType::SELECT_FILTER);
-    if (row_policy_filter && !row_policy_filter->isAlwaysTrue())
-        return {};
-
-    auto macros = context->getMacros();
-    if (access->isSelectGrantedWithoutPublicSystemTables("macros", {"macro", "substitution"}))
-        return macros->expand(str);
-
-    auto public_macros = macros->getMacroMap();
-    std::erase_if(public_macros, [&](const auto & macro) { return !macros->isPublic(macro.first); });
-
-    Macros::MacroExpansionInfo info;
-    info.ignore_unknown = true;
-    auto expanded = Macros(std::move(public_macros)).expand(str, info);
-    if (info.has_unknown)
-        return {};
-    return expanded;
-}
-
-
-ClusterPtr getClusterExpandingMacros(String & cluster_name, const ContextPtr & context)
-{
-    String expanded;
-    try
-    {
-        expanded = context->getMacros()->expand(cluster_name);
-    }
-    catch (const Exception & e)
-    {
-        /// The error can contain the value of a macro. If the user can read it, this throws the same error.
-        tryExpandReadableMacros(cluster_name, context);
-        throw Exception(e.code(), "Cannot expand the macros in the cluster name '{}'", cluster_name);
-    }
-
-    auto cluster = context->tryGetCluster(expanded);
-    if (!cluster)
-        throw Exception(ErrorCodes::CLUSTER_DOESNT_EXIST, "Requested cluster '{}' not found",
-            tryExpandReadableMacros(cluster_name, context).value_or(cluster_name));
-
-    cluster_name = std::move(expanded);
-    return cluster;
-}
-
-
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
 bool isSupportedAlterTypeForOnClusterDDLQuery(int type)
 {
     chassert(type != ASTAlterCommand::NO_TYPE);

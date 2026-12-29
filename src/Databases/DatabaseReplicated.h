@@ -92,13 +92,7 @@ public:
     String getEngineName() const override { return "Replicated"; }
 
     /// If current query is initial, then the following methods add metadata updating ZooKeeper operations to current ZooKeeperMetadataTransaction.
-<<<<<<< HEAD
-    void dropTable(ContextPtr, const String & table_name, bool sync) override;
-=======
     void dropTable(ContextPtr, const String & table_name, bool sync, bool if_exists) override;
-    /// A DROP must also update the metadata and the digest in Keeper, which needs the storage.
-    ASTPtr tryGetCreateQueryOfTableFailedToLoad(const String & /*name*/) const override { return nullptr; }
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
     void renameTable(ContextPtr context, const String & table_name, IDatabase & to_database,
                      const String & to_table_name, bool exchange, bool dictionary) override;
     void detachTablePermanently(ContextPtr context, const String & table_name) override;

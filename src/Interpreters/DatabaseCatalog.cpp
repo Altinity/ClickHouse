@@ -1783,42 +1783,6 @@ void DatabaseCatalog::enqueueDroppedTableCleanup(
                                             ". Will remove metadata and " + data_path +
                                             ". Garbage may be left in ZooKeeper.");
             }
-<<<<<<< HEAD
-=======
-
-            /// If the `DROP TABLE` query requested to delete the data, `dropTableFinally` restores that decision
-            /// from the marker next to the dropped metadata.
-            /// Fail close: if the storage object could not be materialized but the
-            /// metadata declares `leader_election = 1`, the table's data lives on
-            /// shared object storage owned by another node. `removeRecursive` here
-            /// would delete data the live leader still owns. Skip per-disk cleanup
-            /// instead — leaking the metadata file is preferable to destroying
-            /// shared data on a transient load failure.
-            if (!table && create->storage && create->storage->settings)
-            {
-                /// The last occurrence of the setting: a definition may state it several times, and the last
-                /// one is the value that the table had.
-                const Field * value = nullptr;
-                for (const auto & change : create->storage->settings->changes)
-                    if (change.name == "leader_election")
-                        value = &change.value;
-
-                if (value)
-                {
-                    try
-                    {
-                        skip_disk_cleanup = !value->isNull() && applyVisitor(FieldVisitorConvertToNumber<bool>(), *value);
-                    }
-                    catch (...) /// Ok: fail close on any parse error
-                    {
-                        /// Treat an unparsable `leader_election` value as fail close: we
-                        /// cannot prove the table is local, so do not risk a destructive
-                        /// `removeRecursive` against shared object storage.
-                        skip_disk_cleanup = true;
-                    }
-                }
-            }
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
         }
         else
         {

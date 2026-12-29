@@ -85,11 +85,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int ACCESS_DENIED;
     extern const int CANNOT_COMPILE_REGEXP;
-<<<<<<< HEAD
-=======
-    extern const int CANNOT_DETECT_FORMAT;
     extern const int FILE_DOESNT_EXIST;
->>>>>>> 056dbd5d2525 (Merge 564ee73de29a64509c6fdc013f760b508829360b into dc798493df4fcd61e9c13a697366dfb1f3fdb331)
 }
 
 namespace FailPoints
