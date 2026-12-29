@@ -91,12 +91,10 @@ Union (Hybrid)
   ReadFromRemote (Read from remote replica)
 Union (Hybrid)
   ReadFromRemote (Read from remote replica)
-  Expression ((Project names + Projection))
-    Expression ((WHERE + Change column names to column identifiers))
-      ReadFromMergeTree (default.test_tiered_local_data)
-  Expression ((Project names + Projection))
-    Expression ((WHERE + Change column names to column identifiers))
-      ReadFromMergeTree (default.test_tiered_local_data)
+  Expression (((Project names + Projection) + (WHERE + Change column names to column identifiers)))
+    ReadFromMergeTree (default.test_tiered_local_data)
+  Expression (((Project names + Projection) + (WHERE + Change column names to column identifiers)))
+    ReadFromMergeTree (default.test_tiered_local_data)
 Aggregate values across name when filtering by event_time
 David	1	300.2
 Eve	1	250.1

@@ -18,14 +18,12 @@ Expression ((Project names + Projection))
   MergingAggregated
     Union (Hybrid)
       Aggregating
-        Expression (Before GROUP BY)
-          Expression ((WHERE + Change column names to column identifiers))
-            ReadFromMergeTree (default.local_hot)
+        Expression ((Before GROUP BY + (WHERE + Change column names to column identifiers)))
+          ReadFromMergeTree (default.local_hot)
       MergingAggregated
         Aggregating
-          Expression (Before GROUP BY)
-            Expression ((WHERE + Change column names to column identifiers))
-              ReadFromMergeTree (default.local_cold)
+          Expression ((Before GROUP BY + (WHERE + Change column names to column identifiers)))
+            ReadFromMergeTree (default.local_cold)
 -- Test 2: Cold (additional) segment pruned via range contradiction — only base remains.
 -- The surviving rows must be the two hot rows; the cold rows must not leak through.
 SELECT * FROM pruning_t WHERE ts > '2025-10-01' ORDER BY ts;
@@ -80,9 +78,8 @@ SELECT * FROM pruning_or WHERE (value = 1 OR value = 2) AND ts > '2025-10-01' OR
 EXPLAIN SELECT count() FROM pruning_or WHERE (value = 1 OR value = 2) AND ts > '2025-10-01';
 Expression ((Project names + Projection))
   Aggregating
-    Expression (Before GROUP BY)
-      Expression ((WHERE + Change column names to column identifiers))
-        ReadFromMergeTree (default.local_hot)
+    Expression ((Before GROUP BY + (WHERE + Change column names to column identifiers)))
+      ReadFromMergeTree (default.local_hot)
 -- Test 8: JOIN — pruner conservatively skips, both segments planned. EXPLAIN is omitted
 -- because JOIN-side ordering depends on randomized settings the test harness cycles
 -- through (e.g. query_plan_join_swap_table); we verify by projecting the joined columns.
