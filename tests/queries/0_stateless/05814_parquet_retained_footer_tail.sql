@@ -4,6 +4,8 @@
 -- of reading them again. This test checks that the retained tail is used when the footer fits into the tail read and
 -- is not used when it does not, and that the results are the same either way.
 -- Every query reads its own copy of the file, because a cached footer would skip reading the footer at all.
+-- With `parallelize_output_from_storages` a single local file with several row groups is split between several readers.
+-- They get the footer that was parsed for the split, so they do not read (and retain) the tail. Hence it is disabled.
 
 insert into function file(currentDatabase() || '_src_05814.parquet')
     select number as x, toString(number) as s from numbers(100000)
@@ -24,17 +26,17 @@ insert into function file(currentDatabase() || '_d_05814.parquet') select * from
 
 -- Reads without a filter use the Offset Index.
 select count(), sum(x), min(s), max(s) from file(currentDatabase() || '_a_05814.parquet', Parquet, 'x UInt64, s String')
-    settings storage_file_read_method = 'pread', log_comment = '05814_default';
+    settings parallelize_output_from_storages = 0, storage_file_read_method = 'pread', log_comment = '05814_default';
 -- Page filter push-down uses the Column Index too.
 select count(), sum(x) from file(currentDatabase() || '_b_05814.parquet', Parquet, 'x UInt64, s String')
     where x between 70000 and 70100
-    settings storage_file_read_method = 'pread', input_format_parquet_page_filter_push_down = 1, log_comment = '05814_filter';
+    settings parallelize_output_from_storages = 0, storage_file_read_method = 'pread', input_format_parquet_page_filter_push_down = 1, log_comment = '05814_filter';
 -- The tail covers 16 bytes only: the footer needs the second read, nothing is retained.
 select count(), sum(x), min(s), max(s) from file(currentDatabase() || '_c_05814.parquet', Parquet, 'x UInt64, s String')
-    settings storage_file_read_method = 'pread', input_format_parquet_footer_read_size = 16, log_comment = '05814_small_tail';
+    settings parallelize_output_from_storages = 0, storage_file_read_method = 'pread', input_format_parquet_footer_read_size = 16, log_comment = '05814_small_tail';
 select count(), sum(x) from file(currentDatabase() || '_d_05814.parquet', Parquet, 'x UInt64, s String')
     where x between 70000 and 70100
-    settings storage_file_read_method = 'pread', input_format_parquet_page_filter_push_down = 1,
+    settings parallelize_output_from_storages = 0, storage_file_read_method = 'pread', input_format_parquet_page_filter_push_down = 1,
              input_format_parquet_footer_read_size = 16, log_comment = '05814_small_tail_filter';
 
 system flush logs query_log;
