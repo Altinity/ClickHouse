@@ -1790,10 +1790,6 @@ void alter(
         }
         setFormatVersion1SchemaAndPartitionSpec(metadata);
 
-        metadata_json_generator.appendMetadataLog(
-            persistent_table_components.path_resolver.reverseResolve(metadata_path),
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-
         const auto new_schema_id = metadata->getValue<Int32>(Iceberg::f_current_schema_id);
         Poco::JSON::Object::Ptr new_schema;
         auto schemas = metadata->getArray(Iceberg::f_schemas);
@@ -1819,11 +1815,8 @@ void alter(
             metadata->getValue<Int64>(Iceberg::f_last_updated_ms),
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         metadata->set(Iceberg::f_last_updated_ms, commit_timestamp);
-        appendToMetadataLog(
-            metadata,
-            metadata_info.path.serialize(),
-            commit_timestamp,
-            context->getSettingsRef()[Setting::iceberg_metadata_previous_versions_max]);
+        metadata_json_generator.appendMetadataLog(
+            persistent_table_components.path_resolver.reverseResolve(metadata_path), commit_timestamp);
 
         std::string json_representation = stringifyJSON(metadata, 4);
 
