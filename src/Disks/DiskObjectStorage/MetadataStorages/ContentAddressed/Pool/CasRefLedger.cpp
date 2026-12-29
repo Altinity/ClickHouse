@@ -13,6 +13,7 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/logger_useful.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
@@ -30,6 +31,11 @@
 
 namespace DB
 {
+namespace FailPoints
+{
+    extern const char cas_fail_before_ref_move_write[];
+}
+
 namespace ErrorCodes
 {
     extern const int ABORTED;
@@ -38,6 +44,7 @@ namespace ErrorCodes
     extern const int INVALID_STATE;
     extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
+    extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NETWORK_ERROR;
     extern const int S3_ERROR;
     extern const int POCO_EXCEPTION;
@@ -4506,6 +4513,16 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
     std::optional<WriteResult> written;
     try
     {
+        /// Fail after the lane owns the serialized Move, before any request can leave the process.
+        /// A one-shot fault must not be consumed by the preceding precommit or promote.
+        if (chunk_survivors.size() == 1 && chunk_survivors.front()->kind == RootMutationKind::Move)
+        {
+            fiu_do_on(FailPoints::cas_fail_before_ref_move_write,
+            {
+                throw Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "cas_fail_before_ref_move_write: {}",
+                    chunk_survivors.front()->scope.namesForLog());
+            });
+        }
         written = op.create(active_attempt.key, active_attempt.bytes, Retry::standard());
     }
     catch (...)
