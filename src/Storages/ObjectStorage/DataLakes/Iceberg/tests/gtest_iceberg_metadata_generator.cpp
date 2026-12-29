@@ -10,6 +10,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
+#include <DataTypes/DataTypeVariant.h>
 #include <IO/CompressionMethod.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/FileNamesGenerator.h>
@@ -529,6 +530,12 @@ TEST(IcebergMetadataGenerator, DropColumnRejectsIfInPartitionSpec)
     metadata->set(f_default_spec_id, static_cast<Int64>(1));
 
     expectDropRejected(metadata, "x");
+
+    /// A `void` partition field needs no source column, so it does not block the drop.
+    pf->set("transform", "void");
+    MetadataGenerator gen(metadata, std::nullopt);
+    gen.generateDropColumnMetadata("x");
+    EXPECT_TRUE(gen.isDropColumnApplied("x"));
 }
 
 
@@ -756,11 +763,11 @@ TEST(IcebergMetadataGenerator, ModifyColumnAppliedDistinguishesNullability)
 
 TEST(IcebergMetadataGenerator, ModifyColumnAppliedRecognisesTypesIcebergCannotDistinguish)
 {
-    /// The case this predicate exists for: a catalog applied Int32 -> UInt64 but reported
-    /// the commit as failed. Iceberg records Int64 and UInt64 alike as `long`, so a retry
+    /// The case this predicate exists for: a catalog applied Int32 -> UInt32 but reported
+    /// the commit as failed. Iceberg records Int64 and UInt32 alike as `long`, so a retry
     /// must recognise the change as already present instead of reporting a failure.
     auto metadata = makeMetadataWithField("x", "long", /* required */ true);
-    EXPECT_TRUE(MetadataGenerator(metadata, std::nullopt).isModifyColumnApplied("x", make_intrusive<DataTypeUInt64>()));
+    EXPECT_TRUE(MetadataGenerator(metadata, std::nullopt).isModifyColumnApplied("x", make_intrusive<DataTypeUInt32>()));
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnAppliedFalseForColumnNotInSchema)
@@ -771,16 +778,28 @@ TEST(IcebergMetadataGenerator, ModifyColumnAppliedFalseForColumnNotInSchema)
 
 TEST(IcebergMetadataGenerator, ModifyColumnRejectsIndistinguishablePrimitiveType)
 {
-    /// Int32 and UInt32 are both Iceberg `int`, so the requested change is unrecordable.
+    /// Int32 and UInt16 are both Iceberg `int`, so the requested change is unrecordable.
     auto metadata = makeMetadataWithField("x", "int", /* required */ true);
-    expectModifyRejected(metadata, "x", make_intrusive<DataTypeUInt32>());
+    expectModifyRejected(metadata, "x", make_intrusive<DataTypeUInt16>());
+}
+
+TEST(IcebergMetadataGenerator, ModifyColumnVariantNeedsNoSchemaChange)
+{
+    /// Every set of variants is the same Iceberg `variant`, which holds values of any type.
+    auto metadata = makeMetadataWithField("v", "variant", /* required */ false);
+    metadata->set(f_format_version, 3);
+    const auto before = readSchemaState(metadata);
+
+    auto type = make_intrusive<DataTypeVariant>(DataTypes{make_intrusive<DataTypeInt64>(), make_intrusive<DataTypeString>()});
+    EXPECT_FALSE(MetadataGenerator(metadata, std::nullopt).generateModifyColumnMetadata("v", type, getContext().context));
+    expectSchemaUnchanged(metadata, before);
 }
 
 TEST(IcebergMetadataGenerator, ModifyColumnRejectsIndistinguishableComplexType)
 {
-    /// Same for a nested type: Tuple(a Int32) and Tuple(a UInt32) are one Iceberg struct.
+    /// Same for a nested type: Tuple(a Int32) and Tuple(a UInt16) are one Iceberg struct.
     auto metadata = makeMetadataWithField("t", makeStructType("a", "int", 2), /* required */ true, /* last_column_id */ 2);
-    auto requested = make_intrusive<DataTypeTuple>(DataTypes{make_intrusive<DataTypeUInt32>()}, Names{"a"});
+    auto requested = make_intrusive<DataTypeTuple>(DataTypes{make_intrusive<DataTypeUInt16>()}, Names{"a"});
     expectModifyRejected(metadata, "t", requested);
 }
 

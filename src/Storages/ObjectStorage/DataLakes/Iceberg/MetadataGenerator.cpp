@@ -13,6 +13,7 @@
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Stringifier.h>
 #include <Poco/JSON/Parser.h>
+#include <Poco/String.h>
 
 #include <Common/randomSeed.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -768,6 +769,9 @@ void MetadataGenerator::generateDropColumnMetadata(const String & column_name)
             for (UInt32 j = 0; j < spec_fields->size(); ++j)
             {
                 auto pf = spec_fields->getObject(j);
+                /// Format version 1 keeps a removed partition field as `void`, which needs no source column.
+                if (Poco::toLower(pf->optValue<String>(Iceberg::f_transform, "")) == "void")
+                    continue;
                 if (pf->has(Iceberg::f_source_id) && pf->getValue<Int32>(Iceberg::f_source_id) == dropped_field_id)
                     throw Exception(
                         ErrorCodes::BAD_ARGUMENTS,
@@ -838,6 +842,10 @@ bool MetadataGenerator::generateModifyColumnMetadata(const String & column_name,
                 auto existing_iceberg_type = current_field->get(Iceberg::f_type);
                 if (existing_iceberg_type.isString())
                 {
+                    /// An Iceberg `variant` holds values of any type, so another set of variants needs no schema change.
+                    if (existing_iceberg_type.extract<String>() == Iceberg::f_variant)
+                        return false;
+
                     auto reconstructed_ch_type = Iceberg::IcebergSchemaProcessor::getSimpleType(
                         existing_iceberg_type.extract<String>(),
                         context->getSettingsRef()[Setting::allow_geo_types_in_iceberg]);
