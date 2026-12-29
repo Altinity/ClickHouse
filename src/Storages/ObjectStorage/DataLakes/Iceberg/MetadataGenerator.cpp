@@ -185,6 +185,23 @@ static void addMetadataLogEntry(Poco::JSON::Object::Ptr metadata_object, const S
     metadata_object->getArray(Iceberg::f_metadata_log)->add(new_metadata_item);
 }
 
+void addPreviousFileToMetadataLog(Poco::JSON::Object::Ptr metadata_object, const Iceberg::IcebergPathFromMetadata & previous_metadata_file_path)
+{
+    /// Some writers, including the commits here that add no snapshot, log the metadata file they write,
+    /// so the previous file may already be the last entry.
+    const String & previous_metadata_file = previous_metadata_file_path.serialize();
+    if (metadata_object->has(Iceberg::f_metadata_log))
+    {
+        const auto metadata_log = metadata_object->getArray(Iceberg::f_metadata_log);
+        if (metadata_log && metadata_log->size() > 0
+            && metadata_log->getObject(static_cast<UInt32>(metadata_log->size() - 1))->getValue<String>(Iceberg::f_metadata_file)
+                == previous_metadata_file)
+            return;
+    }
+    /// The entry of the previous file records when that file was written.
+    addMetadataLogEntry(metadata_object, previous_metadata_file, metadata_object->getValue<Int64>(Iceberg::f_last_updated_ms));
+}
+
 void appendToMetadataLog(Poco::JSON::Object::Ptr metadata_object, const String & metadata_file, Int64 timestamp, std::optional<UInt64> max_entries)
 {
     addMetadataLogEntry(metadata_object, metadata_file, timestamp);
@@ -300,8 +317,8 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
     auto ms = duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
     Int64 timestamp = user_defined_timestamp.value_or(ms.count());
     new_snapshot->set(Iceberg::f_timestamp_ms, timestamp);
-    /// The `metadata-log` entry of the previous file records when that file was written.
-    const Int64 previous_last_updated_ms = metadata_object->getValue<Int64>(Iceberg::f_last_updated_ms);
+    if (!previous_metadata_file_path.empty())
+        addPreviousFileToMetadataLog(metadata_object, previous_metadata_file_path);
     metadata_object->set(Iceberg::f_last_updated_ms, timestamp);
 
     auto parent_snapshot = getParentSnapshot(parent_snapshot_id);
@@ -404,22 +421,6 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
     else
         metadata_object->getObject(Iceberg::f_refs)->getObject(Iceberg::f_main)->set(Iceberg::f_metadata_snapshot_id, snapshot_id);
 
-    if (!previous_metadata_file_path.empty())
-    {
-        /// Some writers, including the commits here that add no snapshot, log the metadata file they write,
-        /// so the previous file may already be the last entry.
-        const String & previous_metadata_file = previous_metadata_file_path.serialize();
-        bool already_logged = false;
-        if (metadata_object->has(Iceberg::f_metadata_log))
-        {
-            const auto metadata_log = metadata_object->getArray(Iceberg::f_metadata_log);
-            if (metadata_log && metadata_log->size() > 0)
-                already_logged = metadata_log->getObject(static_cast<UInt32>(metadata_log->size() - 1))->getValue<String>(Iceberg::f_metadata_file)
-                    == previous_metadata_file;
-        }
-        if (!already_logged)
-            addMetadataLogEntry(metadata_object, previous_metadata_file, previous_last_updated_ms);
-    }
     /// The log holds only the previous metadata files. It is trimmed even if nothing was added: the limit may
     /// have been lowered since the commit that logged the previous file.
     trimMetadataLog(metadata_object, metadata_previous_versions_max, /* logs_written_file */ false);

@@ -49,7 +49,7 @@ SELECT 'limit 1', * FROM latest_metadata_log;
 SELECT groupArray(id) FROM (SELECT id FROM t ORDER BY id);
 SELECT count() FROM system.iceberg_history WHERE database = currentDatabase() AND table = 't';
 
--- Commits without a new snapshot honor the limit too. They log the metadata file they write.
+-- Commits without a new snapshot honor the limit too. They log the metadata file they replace and the one they write.
 ALTER TABLE t ADD COLUMN extra Nullable(Int64);
 SELECT 'alter', * FROM latest_metadata_log;
 

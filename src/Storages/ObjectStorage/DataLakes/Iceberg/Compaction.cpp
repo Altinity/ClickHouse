@@ -1321,6 +1321,8 @@ void compactIcebergManifests(
             return;
         }
 
+        addPreviousFileToMetadataLog(metadata_object, persistent_table_components.path_resolver.reverseResolve(metadata_file_path));
+
         if (writeConsolidatedManifestFile(
                 metadata_version,
                 metadata_object,

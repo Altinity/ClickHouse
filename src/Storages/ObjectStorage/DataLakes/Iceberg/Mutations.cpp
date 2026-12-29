@@ -1818,6 +1818,7 @@ void alter(
         const Int64 commit_timestamp = std::max<Int64>(
             metadata->getValue<Int64>(Iceberg::f_last_updated_ms),
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        addPreviousFileToMetadataLog(metadata, persistent_table_components.path_resolver.reverseResolve(metadata_path));
         metadata->set(Iceberg::f_last_updated_ms, commit_timestamp);
         appendToMetadataLog(
             metadata,

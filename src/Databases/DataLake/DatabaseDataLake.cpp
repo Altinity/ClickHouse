@@ -3176,13 +3176,13 @@ with dots.
 
 An Iceberg table in a `DataLakeCatalog` database can be created directly from ClickHouse.
 
-:::note
+<Note>
 `CREATE TABLE` and `DROP TABLE` require a catalog that can perform catalog mutations. They are supported
 for Iceberg REST catalogs (including OneLake, BigLake, and Delta Sharing) and for the AWS Glue catalog.
 Other catalog types (Hive Metastore, Paimon REST) reject these statements. A Unity catalog stores Delta
 tables, which are created with an explicit `DeltaLake` table engine (see below) and cannot be dropped
 through the catalog.
-:::
+</Note>
 
 The location of a newly created table comes from `default_base_location` (a full `s3://bucket/prefix`) when
 set, otherwise the bucket is derived from `storage_endpoint`. With `storage_uri_style = 'virtual_hosted'` the
@@ -3262,7 +3262,7 @@ DROP TABLE catalog_db.`namespace.table_name`
 SETTINGS data_lake_delete_data_on_drop = 1
 ```
 
-:::note
+<Note>
 Whether data files are actually deleted depends on the catalog itself.
 The `purgeRequested` flag is sent to the catalog, but the catalog may choose to ignore it.
 
@@ -3273,7 +3273,7 @@ Some catalogs support only one of the two modes:
 - S3 Tables (`catalog_type = 's3tables'`): a table cannot be dropped without deleting its data.
   `DROP TABLE` without `data_lake_delete_data_on_drop = 1` is rejected. With the setting enabled, both
   the table and its data are permanently deleted.
-:::
+</Note>
 
 ## Examples {#examples}
 
