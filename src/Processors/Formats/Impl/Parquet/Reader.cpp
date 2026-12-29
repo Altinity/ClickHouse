@@ -2021,14 +2021,16 @@ void Reader::initializePrefetches()
         for (size_t column_idx = 0; column_idx < primitive_columns.size(); ++column_idx)
         {
             ColumnChunk & column = row_group.columns[column_idx];
-            if (column.is_constant)
-                continue; // constant column: no pages, dictionary, indexes, or bloom filter needed
+            /// With `filter_push_down` the filter was already checked against the statistics of the row group. For a constant
+            /// column they are exact, so its bloom filter, dictionary and column index can't prune anything more.
+            if (column.is_constant && options.format.parquet.filter_push_down)
+                continue;
 
             /// The data pages of a column served from the columns cache are not read. Its bloom filter,
             /// dictionary filter and column index are still used, as they prune row groups and pages
             /// for the other columns too: the dictionary page is read only for the dictionary filter.
-            /// The same holds for a column that is skipped together with the filter.
-            const bool data_not_read = column.served_from_cache || isSkippedWithFilter(row_group, column_idx);
+            /// The same holds for a constant column and for a column that is skipped together with the filter.
+            const bool data_not_read = column.served_from_cache || column.is_constant || isSkippedWithFilter(row_group, column_idx);
 
             /// Dictionary page.
             size_t dict_page_length = 0;
@@ -5795,7 +5797,8 @@ void Reader::initColumnsCache()
                 {
                     ColumnChunk & column = row_group.columns[i];
                     estimated_bytes_to_write += size_t(std::max<Int64>(0, column.meta->meta_data.total_uncompressed_size));
-                    column.decode_dictionary_early = decodedSizeIsUnknown(column, primitive_columns[i]);
+                    /// The dictionary of a constant column is not read.
+                    column.decode_dictionary_early = !column.is_constant && decodedSizeIsUnknown(column, primitive_columns[i]);
                 }
             }
         }

@@ -1146,6 +1146,8 @@ void ReadManager::addColumnDataPrefetches(const Task & task, VectorWithMemoryTra
     if (row_subgroup.filter.rows_pass == 0)
         return;
     ColumnChunk & column = row_group.columns.at(task.column_idx);
+    if (column.is_constant)
+        return; // the value comes from the statistics
     reader.determinePagesToPrefetch(column, row_subgroup, row_group, out);
 
     /// Side note: would be nice to avoid reading the dictionary if all dictionary-encoded
@@ -1402,7 +1404,7 @@ void ReadManager::runTask(Task task, bool last_in_batch, MemoryUsageDiff & diff)
                 RowSubgroup & row_subgroup = row_group.subgroups.at(task.row_subgroup_idx);
                 if (row_subgroup.filter.rows_pass == 0)
                     break;
-                if (!column.dictionary.isInitialized() && column.dictionary_page_prefetch)
+                if (!column.is_constant && !column.dictionary.isInitialized() && column.dictionary_page_prefetch)
                 {
                     if (!reader.decodeDictionaryPage(column, column_info))
                     {

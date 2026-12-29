@@ -1,0 +1,24 @@
+-- column index: without and with the optimization
+100	14950
+100	14950
+100	14950
+100	14950
+100	4950
+100	4950
+100	4950
+100	4950
+-- bloom filter
+100	14950
+100	14950
+100	4950
+100	4950
+-- dictionary filter
+100	14950
+100	14950
+100	4950
+100	4950
+-- columns cache, a constant dictionary-encoded string without size statistics
+hello	50
+world	50
+hello	50
+world	50
