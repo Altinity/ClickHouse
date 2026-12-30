@@ -238,6 +238,7 @@ private:
     /// What the client sent in the addendum. A client below `DBMS_MIN_REVISION_WITH_QUERY_PLAN_SERIALIZATION_RANGE` sends
     /// nothing, and its maximum version is not known.
     QueryPlanSerializationCapabilities client_query_plan_serialization_capabilities = QueryPlanSerializationCapabilities::legacyPeer(0);
+    UInt64 client_antalya_protocol_version = 0;
     String proto_send_chunked_cl = "notchunked";
     String proto_recv_chunked_cl = "notchunked";
     String quota_key;

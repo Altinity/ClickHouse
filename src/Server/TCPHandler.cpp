@@ -12,6 +12,7 @@
 #include <Compression/CompressedWriteBuffer.h>
 #include <Compression/CompressionFactory.h>
 #include <Compression/chooseNetworkCompressionCodec.h>
+#include <Core/AntalyaProtocol.h>
 #include <Core/Block.h>
 #include <Core/NativeProtocolHandshake.h>
 #include <Core/ProtocolDefines.h>
@@ -2324,6 +2325,7 @@ void TCPHandler::receiveHello()
 
     NativeProtocolHandshake::readClientHello(
         *in, client_name, client_version_major, client_version_minor, client_tcp_protocol_version, default_database, user, password);
+    client_antalya_protocol_version = AntalyaProtocol::parseMarker(client_name);
 
     /// An empty user name means the default session user: the `default_session_user`
     /// server setting, possibly overridden for this listener in the `protocols` section.
@@ -2526,7 +2528,7 @@ void TCPHandler::receiveAddendum()
 void TCPHandler::sendHello()
 {
     writeVarUInt(Protocol::Server::Hello, *out);
-    writeStringBinary(VERSION_NAME, *out);
+    writeStringBinary(AntalyaProtocol::appendMarker(VERSION_NAME), *out);
     writeVarUInt(VERSION_MAJOR, *out);
     writeVarUInt(VERSION_MINOR, *out);
     writeVarUInt(DBMS_TCP_PROTOCOL_VERSION, *out);
