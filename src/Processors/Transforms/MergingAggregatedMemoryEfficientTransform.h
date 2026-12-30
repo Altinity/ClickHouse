@@ -2,6 +2,8 @@
 
 #include <Core/SortDescription.h>
 #include <Interpreters/Aggregator.h>
+#include <Interpreters/Context_fwd.h>
+#include <Interpreters/TemporaryDataOnDisk.h>
 #include <Processors/Chunk.h>
 #include <Processors/IProcessor.h>
 #include <Processors/ISimpleTransform.h>
@@ -9,8 +11,12 @@
 #include <Processors/Transforms/AggregatingTransform.h>
 #include <Common/HashTable/HashSet.h>
 
+#include <atomic>
+#include <map>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace DB
 {
@@ -66,7 +72,7 @@ namespace DB
 class GroupingAggregatedTransform final : public IProcessor
 {
 public:
-    GroupingAggregatedTransform(const Block & header_, size_t num_inputs_, AggregatingTransformParamsPtr params_);
+    GroupingAggregatedTransform(const Block & header_, size_t num_inputs_, AggregatingTransformParamsPtr params_, bool allow_repeated_buckets_ = false);
     String getName() const override { return "GroupingAggregatedTransform"; }
 
 protected:
@@ -76,6 +82,7 @@ protected:
 private:
     size_t num_inputs;
     AggregatingTransformParamsPtr params;
+    bool allow_repeated_buckets = false;
 
     std::vector<Int32> last_bucket_number; /// Last bucket read from each input.
 
@@ -88,6 +95,8 @@ private:
     Chunks single_level_chunks;
     Int32 current_bucket = 0; /// Currently processing bucket.
     Int32 next_bucket_to_push = 0; /// Always <= current_bucket.
+    /// Set when a repeated bucket pass restarts numbering on the same input.
+    std::optional<Int32> repeated_bucket_rewind;
     bool has_two_level = false;
 
     bool all_inputs_finished = false;
@@ -177,6 +186,47 @@ struct ChunksToMerge : public ChunkInfoCloneable<ChunksToMerge>
     std::vector<Int32> out_of_order_buckets; // buckets with smaller id-s which still can be pushed after this one
 };
 
+/// Holds merged bucket states until a swarm aggregation read, including an unread-file retry,
+/// has finished. A retry can push the same bucket again; those states are merged before output.
+class MergingRepeatedAggregationBucketsTransform final : public IProcessor
+{
+public:
+    MergingRepeatedAggregationBucketsTransform(
+        SharedHeader input_header_,
+        SharedHeader output_header_,
+        AggregatingTransformParamsPtr params_,
+        bool final_,
+        ContextPtr context_);
+    String getName() const override { return "MergingRepeatedAggregationBucketsTransform"; }
+    Status prepare() override;
+    void work() override;
+
+private:
+    SharedHeader input_header;
+    AggregatingTransformParamsPtr params;
+    bool final;
+    ContextPtr context;
+    std::map<Int32, Chunk> buckets;
+    std::map<Int32, std::unique_ptr<TemporaryBlockStreamHolder>> spilled_buckets;
+    std::optional<Chunk> overflow_chunk;
+    size_t retained_bytes = 0;
+    bool input_finished = false;
+    bool output_finished = false;
+    std::vector<Int32> emit_order;
+    size_t next_emit = 0;
+    /// Chunks pulled in `prepare` and merged in `work`.
+    Chunks pending_chunks;
+    /// Bucket prepared by `work` and pushed by the next `prepare`.
+    std::optional<Chunk> output_chunk;
+
+    void absorb(Chunk chunk);
+    Chunk mergeBucketChunks(Chunk left, Chunk right, Int32 bucket, bool is_overflows, bool finalize);
+    void spillIfNeeded();
+    void prepareEmitOrder();
+    Chunk restoreSpilledBucket(Int32 bucket);
+    Chunk finalizeBucket(Chunk chunk, Int32 bucket, bool is_overflows);
+};
+
 class Pipe;
 
 /// Adds processors to pipe which performs memory efficient merging of partially aggregated data from several sources.
@@ -184,6 +234,9 @@ void addMergingAggregatedMemoryEfficientTransform(
     Pipe & pipe,
     AggregatingTransformParamsPtr params,
     size_t num_merging_processors,
-    bool should_produce_results_in_order_of_bucket_number);
+    bool should_produce_results_in_order_of_bucket_number,
+    bool merge_repeated_buckets = false,
+    ContextPtr context = nullptr,
+    bool final = true);
 }
 

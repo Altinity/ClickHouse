@@ -96,7 +96,12 @@ public:
     void dropTotalsAndExtremes();
 
     void addMergingAggregatedMemoryEfficientTransform(
-        AggregatingTransformParamsPtr params, size_t num_merging_processors, bool should_produce_results_in_order_of_bucket_number);
+        AggregatingTransformParamsPtr params,
+        size_t num_merging_processors,
+        bool should_produce_results_in_order_of_bucket_number,
+        bool merge_repeated_buckets = false,
+        ContextPtr context = nullptr,
+        bool final = true);
 
     /// Changes the number of output ports if needed. Adds ResizeTransform.
     void resize(size_t num_streams, bool strict = false, UInt64 min_outstreams_per_resize_after_split = 0);

@@ -2,6 +2,7 @@
 
 #include <Core/Block.h>
 #include <IO/Progress.h>
+#include <Interpreters/Context_fwd.h>
 #include <Interpreters/ExpressionActionsSettings.h>
 
 #include <cstddef>
@@ -25,6 +26,7 @@ struct BuildQueryPipelineSettings
 {
     explicit BuildQueryPipelineSettings(ContextPtr from);
 
+    ContextPtr context;
     bool enable_multiple_filters_transforms_for_and_chain;
 
     ExpressionActionsSettings actions_settings;

@@ -237,6 +237,9 @@ public:
     void applyFilters(ActionDAGNodes added_filter_nodes) override;
     void describeActions(FormatSettings & format_settings) const override;
 
+    /// A swarm aggregation read can append another bucket pass after an unread-file retry.
+    bool needsSwarmAggregationRetryMerge() const;
+
     ReadFromCluster(
         const Names & column_names_,
         const SelectQueryInfo & query_info_,
@@ -293,6 +296,9 @@ public:
 
     /// The context sent to workers.
     ContextPtr createRemoteContext() const;
+
+    /// A swarm aggregation read can append another bucket pass after an unread-file retry.
+    bool needsSwarmAggregationRetryMerge() const;
 
     ReadFromClusterQuery(
         SharedHeader output_header_,

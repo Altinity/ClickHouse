@@ -43,6 +43,10 @@ public:
     bool isGroupingSets() const { return !grouping_sets_params.empty(); }
     const auto & getGroupingSetsParamsList() const { return grouping_sets_params; }
 
+    /// Set when a descendant swarm read can append another bucket pass after an unread-file retry.
+    void setSwarmAggregationRetryMerge(bool value) { swarm_aggregation_retry_merge = value; }
+    bool getSwarmAggregationRetryMerge() const { return swarm_aggregation_retry_merge; }
+
     void serializeSettings(QueryPlanSerializationSettings & settings, UInt64 version) const override;
     void serialize(Serialization & ctx) const override;
     bool isSerializable() const override { return true; }
@@ -66,6 +70,7 @@ private:
     /// These settings are used to determine if we should resize pipeline to 1 at the end.
     const bool should_produce_results_in_order_of_bucket_number;
     const bool memory_bound_merging_of_aggregation_results_enabled;
+    bool swarm_aggregation_retry_merge = false;
 };
 
 }

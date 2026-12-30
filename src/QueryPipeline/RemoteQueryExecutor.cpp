@@ -76,6 +76,9 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
     extern const int NETWORK_ERROR;
+    extern const int SOCKET_TIMEOUT;
+    extern const int CANNOT_WRITE_TO_SOCKET;
+    extern const int ALL_CONNECTION_TRIES_FAILED;
     extern const int ACCESS_DENIED;
 }
 
@@ -84,6 +87,15 @@ namespace FailPoints
     extern const char remote_query_executor_cancel_before_send[];
     extern const char remote_query_executor_receive_packet_pause[];
     extern const char remote_query_executor_finish_drain_pause[];
+    extern const char remote_query_executor_receive_pause[];
+    extern const char remote_query_executor_send_query_pause[];
+    extern const char cluster_function_read_task_response_send_pause[];
+    extern const char remote_query_executor_pause_after_replica_report[];
+    extern const char remote_query_executor_pause_before_replica_finish[];
+    extern const char remote_query_executor_pause_after_retry_claim[];
+    extern const char remote_query_executor_pause_after_retry_send_failure[];
+    extern const char remote_query_executor_lose_connection_before_data[];
+    extern const char remote_query_executor_fail_retry_send[];
 }
 
 ThrottlerPtr getThrottler(const ContextPtr & context)
@@ -108,6 +120,23 @@ ThrottlerPtr getThrottler(const ContextPtr & context)
         throttler = user_level_throttler;
 
     return throttler;
+}
+
+std::vector<IConnectionPool::Entry> ClusterReplicaEndpoints::getOneConnection(
+    const ConnectionPoolWithFailoverPtr & pool,
+    const Context & context,
+    bool is_local)
+{
+    const Settings & current_settings = context.getSettingsRef();
+    auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(current_settings);
+    return pool->getMany(
+        timeouts,
+        current_settings,
+        PoolMode::GET_ONE,
+        {},
+        /*skip_unavailable_endpoints=*/true,
+        /*priority_func=*/{},
+        /*ping_pooled_connection=*/!is_local);
 }
 
 
@@ -471,7 +500,20 @@ void RemoteQueryExecutor::sendQuery(ClientInfo::QueryKind query_kind, AsyncCallb
     sendQueryUnlocked(query_kind, async_callback);
 }
 
-void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, AsyncCallback async_callback)
+void RemoteQueryExecutor::sendRetryQuery()
+{
+    LockAndBlocker guard(was_cancelled_mutex);
+    /// Test-only transport failure while the claimed retry replica is being sent the query.
+    fiu_do_on(FailPoints::remote_query_executor_fail_retry_send, {
+        throw Exception(
+            ErrorCodes::NETWORK_ERROR,
+            "Fail point remote_query_executor_fail_retry_send is triggered");
+    });
+    sendQueryUnlocked(ClientInfo::QueryKind::SECONDARY_QUERY, {}, false);
+}
+
+void RemoteQueryExecutor::sendQueryUnlocked(
+    ClientInfo::QueryKind query_kind, AsyncCallback async_callback, bool cancel_when_shard_unavailable)
 {
     /// Emulate a concurrent cancel() landing right before the query is sent.
     fiu_do_on(FailPoints::remote_query_executor_cancel_before_send, { was_cancelled = true; });
@@ -502,7 +544,10 @@ void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, As
     if (isReplicaUnavailable() || needToSkipUnavailableShard())
     {
         /// To avoid sending the query again in the read(), we need to update the following flags:
-        was_cancelled = true;
+        /// A retry reconnect must not set `was_cancelled`: that flag means the query itself
+        /// was cancelled, and the retry loop would stop while another replica can still read.
+        if (cancel_when_shard_unavailable)
+            was_cancelled = true;
         finished = true;
         sent_query = true;
 
@@ -517,6 +562,12 @@ void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, As
     }
 
     established = true;
+
+    /// Park after the connection is up and before the query is sent, so a test can
+    /// kill the peer on the send path rather than the receive path.
+    fiu_do_on(FailPoints::remote_query_executor_send_query_pause, {
+        FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_send_query_pause);
+    });
 
     auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(settings);
     ClientInfo modified_client_info = context->getClientInfo();
@@ -686,6 +737,9 @@ Block RemoteQueryExecutor::readBlock()
 
 RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 {
+    if (retry_pending && !restartRetrySubquery())
+        return ReadResult(Block());
+
     if (!sent_query)
     {
         sendQuery();
@@ -704,6 +758,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 
     while (true)
     {
+        if (retry_pending && !restartRetrySubquery())
+            return ReadResult(Block());
+
         {
             LockAndBlocker lock(was_cancelled_mutex);
             if (was_cancelled)
@@ -717,6 +774,13 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
             in_receive_packet_window = true;
             FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_receive_packet_pause);
             in_receive_packet_window = false;
+        });
+
+        /// Parks every replica reader before the next packet, including the first one.
+        /// A kill while this is paused leaves unread bytes on the initiator socket, which
+        /// turns the peer close into `NETWORK_ERROR` rather than a clean EOF.
+        fiu_do_on(FailPoints::remote_query_executor_receive_pause, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_receive_pause);
         });
 
         Packet packet;
@@ -752,6 +816,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 
         auto anything = processPacket(std::move(packet));
 
+        if (retry_pending)
+            continue;
+
         if (anything.getType() == ReadResult::Type::Data || anything.getType() == ReadResult::Type::ParallelReplicasToken)
             return anything;
     }
@@ -760,6 +827,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::read()
 RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 {
 #if defined(OS_LINUX) || defined(OS_DARWIN)
+    if (retry_pending && !restartRetrySubquery())
+        return ReadResult(Block());
+
     if (!read_context)
     {
         LockAndBlocker lock(was_cancelled_mutex);
@@ -774,6 +844,25 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 
     while (true)
     {
+        /// `restartRetrySubquery` sends a new query and must not run under `was_cancelled_mutex`.
+        if (retry_pending)
+        {
+            if (!restartRetrySubquery())
+                return ReadResult(Block());
+            /// The previous read context belonged to the finished connection.
+            /// `cancel` may call `read_context->cancel` under the same mutex.
+            {
+                LockAndBlocker lock(was_cancelled_mutex);
+                if (was_cancelled)
+                    return ReadResult(Block());
+                read_context = std::make_unique<ReadContext>(
+                    *this,
+                    /*suspend_when_query_sent*/ false,
+                    read_packet_type_separately);
+            }
+            continue;
+        }
+
         LockAndBlocker lock(was_cancelled_mutex);
         if (was_cancelled)
             return ReadResult(Block());
@@ -789,6 +878,8 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 
             packet_in_progress = false;
             auto read_result = processPacket(read_context->getPacket());
+            if (retry_pending)
+                continue;
             if (read_result.getType() == ReadResult::Type::Data || read_result.getType() == ReadResult::Type::ParallelReplicasToken)
                 return read_result;
         }
@@ -818,6 +909,8 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
             return ReadResult(read_context->getFileDescriptor());
 
         auto read_result = processPacket(read_context->getPacket());
+        if (retry_pending)
+            continue;
         if (read_result.getType() == ReadResult::Type::Data || read_result.getType() == ReadResult::Type::ParallelReplicasToken)
             return read_result;
     }
@@ -828,6 +921,30 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::readAsync()
 
 RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet)
 {
+    /// Test-only: drop a retry subquery before it returns a data block, so the initiator
+    /// reschedules that replica while the query process stays alive.
+    fiu_do_on(FailPoints::remote_query_executor_lose_connection_before_data, {
+        if (unread_file_retry_active
+            && !got_data_from_replica
+            && extension
+            && extension->task_iterator
+            && extension->task_iterator->supportRerunTask()
+            && extension->replica_info)
+        {
+            if (connections)
+                connections->disconnect();
+            LOG_INFO(
+                log,
+                "Dropping retry connection before data on replica {}",
+                extension->replica_info->number_of_current_replica);
+            packet.type = Protocol::Server::ConnectionLost;
+            packet.block = {};
+            packet.exception = std::make_unique<Exception>(Exception::createRuntime(
+                ErrorCodes::NETWORK_ERROR,
+                "Fail point remote_query_executor_lose_connection_before_data is triggered"));
+        }
+    });
+
     switch (packet.type)
     {
         case Protocol::Server::MergeTreeReadTaskRequest:
@@ -876,6 +993,26 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
 
                 reportShardSkipped();
 
+                /// A swarm read assigns files to this replica. Ignoring the exception and ending
+                /// the stream would leave that replica marked running, so the unread-file check
+                /// would never run and the query could succeed with those files unread.
+                if (extension && extension->task_iterator && extension->task_iterator->supportRerunTask() && extension->replica_info)
+                {
+                    if (replica_has_processed_data.contains(extension->replica_info->number_of_current_replica))
+                    {
+                        /// Rows from this replica may already have reached the client. Rescheduling
+                        /// would replay them, and skipping the replica can leave files unread.
+                        packet.exception->rethrow();
+                    }
+
+                    finished = true;
+                    extension->task_iterator->rescheduleTasksFromReplica(extension->replica_info->number_of_current_replica);
+                    reportReplicaDone(true);
+                    if (retry_pending)
+                        return ReadResult(ReadResult::Type::Nothing);
+                    return ReadResult(Block{});
+                }
+
                 /// The server terminated the query with this exception and will not send `EndOfStream`,
                 /// so mark the executor finished to signal end of data.
                 finished = true;
@@ -889,6 +1026,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
             if (!connections->hasActiveConnections())
             {
                 finished = true;
+                reportReplicaDone(false);
+                if (retry_pending)
+                    return ReadResult(ReadResult::Type::Nothing);
                 /// TODO: Replace with Type::Finished
                 return ReadResult(Block{});
             }
@@ -956,6 +1096,9 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
                 {
                     finished = true;
                     extension->task_iterator->rescheduleTasksFromReplica(extension->replica_info->number_of_current_replica);
+                    reportReplicaDone(true);
+                    if (retry_pending)
+                        return ReadResult(ReadResult::Type::Nothing);
                     return ReadResult(Block{});
                 }
             }
@@ -972,6 +1115,209 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
     }
 
     return ReadResult(ReadResult::Type::Nothing);
+}
+
+void RemoteQueryExecutor::reportReplicaDone(bool lost)
+{
+    /// `readAsync` calls `processPacket` while holding `was_cancelled_mutex`, so this
+    /// must not call `isCancelled`. A cancelled query drains without reporting, and an
+    /// unfinished set of replicas does not run the unread-file check.
+    if (replica_finish_reported)
+        return;
+    if (!extension || !extension->task_iterator || !extension->replica_info)
+        return;
+
+    /// Test-only pause before a successful finish is reported, so a loss on another
+    /// replica can be processed first.
+    if (!lost)
+    {
+        fiu_do_on(FailPoints::remote_query_executor_pause_before_replica_finish, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_before_replica_finish);
+        });
+    }
+
+    replica_finish_reported = true;
+    unread_file_retry_active = false;
+    /// Ownership is decided under the distributor lock. A later shared-flag check would let a
+    /// second reader observe the same retry and fail the query when that retry is already claimed.
+    const bool should_retry = extension->task_iterator->replicaDone(
+        extension->replica_info->number_of_current_replica, lost);
+
+    /// Test-only pause after the finish report, so two readers can both reach this point.
+    fiu_do_on(FailPoints::remote_query_executor_pause_after_replica_report, {
+        FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_replica_report);
+    });
+
+    if (should_retry)
+    {
+        finished = false;
+        retry_pending = true;
+    }
+}
+
+bool RemoteQueryExecutor::restartRetrySubquery()
+{
+    if (!extension || !extension->task_iterator || !extension->replica_info || !extension->replica_endpoints)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot retry unread cluster files without replica endpoints");
+
+    while (true)
+    {
+        {
+            LockAndBlocker lock(was_cancelled_mutex);
+            if (was_cancelled)
+                return false;
+        }
+
+        auto retry_replica = extension->task_iterator->claimRetryReplica();
+        if (!retry_replica)
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Unread cluster files remain, but no replica was claimed for the retry");
+
+        /// Test-only pause after the retry replica is claimed and before the reconnect.
+        fiu_do_on(FailPoints::remote_query_executor_pause_after_retry_claim, {
+            FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_retry_claim);
+        });
+
+        auto abandon_claimed_replica = [&]()
+        {
+            /// Throws if unread files remain and no replica can take them.
+            return extension->task_iterator->abandonRetryReplica(*retry_replica);
+        };
+
+        if (*retry_replica >= extension->replica_endpoints->endpoints.size()
+            || !extension->replica_endpoints->endpoints[*retry_replica].pool)
+        {
+            if (!abandon_claimed_replica())
+                return false;
+            continue;
+        }
+
+        const auto & endpoint = extension->replica_endpoints->endpoints[*retry_replica];
+
+        /// `cancel` uses `read_context`, `connections`, `sent_query`, and `finished` under
+        /// `was_cancelled_mutex`. `reportReplicaDone` has already cleared `finished`, so a
+        /// concurrent cancel can reach those objects. Replace them under the same mutex, and
+        /// destroy the previous ones only after the mutex is released: their destructors can
+        /// wait for the async reader, and that reader may need this mutex.
+        std::unique_ptr<ReadContext> old_read_context;
+        std::unique_ptr<IConnections> old_connections;
+        {
+            LockAndBlocker lock(was_cancelled_mutex);
+            if (was_cancelled)
+                return false;
+
+            extension->replica_info->number_of_current_replica = *retry_replica;
+            old_read_context = std::move(read_context);
+            old_connections = std::move(connections);
+#if defined(OS_LINUX) || defined(OS_DARWIN)
+            packet_in_progress = false;
+#endif
+            sent_query = false;
+            finished = false;
+            established = false;
+            replica_finish_reported = false;
+            got_data_from_replica = false;
+            got_exception_from_replica = false;
+            replica_has_processed_data.clear();
+            retry_pending = false;
+            unread_file_retry_active = false;
+
+            create_connections = [this, pool = endpoint.pool, is_local = endpoint.is_local](AsyncCallback)
+            {
+                auto connection_entries = ClusterReplicaEndpoints::getOneConnection(pool, *context, is_local);
+                auto res = std::make_unique<MultiplexedConnections>(std::move(connection_entries), context, nullptr);
+                if (extension && extension->replica_info)
+                    res->setReplicaInfo(*extension->replica_info);
+                return res;
+            };
+        }
+
+        old_read_context.reset();
+        old_connections.reset();
+
+        bool retry_send_failed = false;
+        try
+        {
+            sendRetryQuery();
+        }
+        catch (const Exception & e)
+        {
+            /// A dead retry replica must not fail the query while another finished replica
+            /// can still read the unread files. Errors that are not a transport failure stay fatal.
+            if (e.code() != ErrorCodes::NETWORK_ERROR
+                && e.code() != ErrorCodes::ATTEMPT_TO_READ_AFTER_EOF
+                && e.code() != ErrorCodes::SOCKET_TIMEOUT
+                && e.code() != ErrorCodes::CANNOT_WRITE_TO_SOCKET
+                && e.code() != ErrorCodes::ALL_CONNECTION_TRIES_FAILED)
+                throw;
+
+            LOG_INFO(log, "Failed to send the retry query to replica {}: {}", *retry_replica, e.message());
+            retry_send_failed = true;
+        }
+
+        if (retry_send_failed)
+        {
+            {
+                LockAndBlocker lock(was_cancelled_mutex);
+                if (connections)
+                {
+                    try
+                    {
+                        connections->disconnect();
+                    }
+                    catch (...)
+                    {
+                        tryLogCurrentException(log);
+                    }
+                }
+                established = false;
+                sent_query = false;
+                /// Keep the executor unfinished while another retry can still start.
+                /// `cancelUnlocked` ignores cancellation once `finished` is set, and
+                /// `ISource::cancel` runs `onCancel` only once.
+                if (was_cancelled)
+                    return false;
+            }
+
+            /// Test-only pause after a retry send failed and before the next candidate.
+            fiu_do_on(FailPoints::remote_query_executor_pause_after_retry_send_failure, {
+                FailPointInjection::notifyPauseAndWaitForResume(FailPoints::remote_query_executor_pause_after_retry_send_failure);
+            });
+
+            {
+                LockAndBlocker lock(was_cancelled_mutex);
+                if (was_cancelled)
+                    return false;
+            }
+
+            /// The remote may have started and taken a file before the send failed.
+            /// Return those files before this replica is abandoned.
+            extension->task_iterator->rescheduleTasksFromReplica(*retry_replica);
+            if (!abandon_claimed_replica())
+                return false;
+            continue;
+        }
+
+        bool retry_sent = false;
+        {
+            LockAndBlocker lock(was_cancelled_mutex);
+            if (was_cancelled)
+                return false;
+            retry_sent = connections && connections->size() > 0 && sent_query && !finished;
+            if (retry_sent)
+                unread_file_retry_active = true;
+        }
+
+        if (retry_sent)
+        {
+            LOG_INFO(log, "Started a new secondary query on replica {} to read unread cluster files", *retry_replica);
+            return true;
+        }
+
+        if (!abandon_claimed_replica())
+            return false;
+    }
 }
 
 void RemoteQueryExecutor::processReadTaskRequest()
@@ -1007,6 +1353,11 @@ void RemoteQueryExecutor::processReadTaskRequest()
     auto response = (*extension->task_iterator)(
         extension->replica_info->number_of_current_replica,
         connections->getServerAntalyaProtocolVersion());
+    /// Park after the task is chosen and before the response is written. The worker is
+    /// waiting on this connection, so a kill here fails on send rather than receive.
+    fiu_do_on(FailPoints::cluster_function_read_task_response_send_pause, {
+        FailPointInjection::notifyPauseAndWaitForResume(FailPoints::cluster_function_read_task_response_send_pause);
+    });
     connections->sendClusterFunctionReadTaskResponse(*response);
 }
 

@@ -110,7 +110,7 @@ void MergingAggregatedStep::transformPipeline(QueryPipelineBuilder & pipeline, c
     if (memory_efficient_merge_threads == 0)
         memory_efficient_merge_threads = max_threads;
 
-    if (memoryBoundMergingWillBeUsed())
+    if (memoryBoundMergingWillBeUsed() && !swarm_aggregation_retry_merge)
     {
         if (input_headers.front()->has("__grouping_set") || !grouping_sets_params.empty())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -145,7 +145,13 @@ void MergingAggregatedStep::transformPipeline(QueryPipelineBuilder & pipeline, c
         return;
     }
 
-    if (!memory_efficient_aggregation)
+    const bool grouping_sets = input_headers.front()->has("__grouping_set") || !grouping_sets_params.empty();
+    /// The accumulating merge already keeps every chunk until the inputs finish, so a retry can
+    /// append another bucket pass without the streaming holder.
+    const bool use_memory_efficient_merge = memory_efficient_aggregation && !grouping_sets;
+    const bool hold_repeated_buckets = swarm_aggregation_retry_merge && use_memory_efficient_merge;
+
+    if (!use_memory_efficient_merge)
     {
         /// We union several sources into one, paralleling the work.
         pipeline.resize(1);
@@ -157,18 +163,23 @@ void MergingAggregatedStep::transformPipeline(QueryPipelineBuilder & pipeline, c
     }
     else
     {
-        if (input_headers.front()->has("__grouping_set") || !grouping_sets_params.empty())
-            throw Exception(ErrorCodes::LOGICAL_ERROR,
-                 "Memory efficient merging of aggregated results is not supported for grouping sets.");
         auto num_merge_threads = memory_efficient_merge_threads
                                  ? memory_efficient_merge_threads
                                  : max_threads;
 
-        auto transform_params = std::make_shared<AggregatingTransformParams>(pipeline.getSharedHeader(), std::move(params), final);
-        pipeline.addMergingAggregatedMemoryEfficientTransform(transform_params, num_merge_threads, should_produce_results_in_order_of_bucket_number);
+        /// Retry merges bucket states after the first pass, so that pass must stay unfinalized.
+        const bool merge_final = hold_repeated_buckets ? false : final;
+        auto transform_params = std::make_shared<AggregatingTransformParams>(pipeline.getSharedHeader(), params, merge_final);
+        pipeline.addMergingAggregatedMemoryEfficientTransform(
+            transform_params,
+            num_merge_threads,
+            should_produce_results_in_order_of_bucket_number || hold_repeated_buckets,
+            hold_repeated_buckets,
+            settings.context,
+            final);
     }
 
-    pipeline.resize(should_produce_results_in_order_of_bucket_number ? 1 : max_threads);
+    pipeline.resize((should_produce_results_in_order_of_bucket_number || hold_repeated_buckets) ? 1 : max_threads);
 }
 
 void MergingAggregatedStep::describeActions(FormatSettings & settings) const
@@ -218,6 +229,7 @@ QueryPlanStepPtr MergingAggregatedStep::clone() const
         memory_bound_merging_max_block_bytes,
         memory_bound_merging_of_aggregation_results_enabled);
     cloned->group_by_sort_description = group_by_sort_description;
+    cloned->swarm_aggregation_retry_merge = swarm_aggregation_retry_merge;
     return cloned;
 }
 
