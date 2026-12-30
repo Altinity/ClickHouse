@@ -5,8 +5,10 @@
 
 # A Parquet reader of a file in object storage starts reading the column data of upcoming row groups
 # before their decoding is scheduled, up to its share of max_download_threads. 02588_data.parquet has 35
-# row groups; with one stream and max_parsing_threads = 4 the reader decodes one row group's column data
-# at a time, so max_download_threads = 4 leaves room to read ahead and max_download_threads = 1 does not.
+# row groups; with one stream and max_parsing_threads = 4 the reader decodes the column data of two row
+# groups at a time (input_format_parquet_decode_thread_fraction), so max_download_threads = 4 leaves room
+# to read ahead and max_download_threads = 1 does not.
+# input_format_parquet_prefetch_memory_fraction = 0 leaves read-ahead no memory, so it reads nothing ahead (p).
 # With as many streams as max_download_threads (k: two), each reader's share is the row group it decodes, yet
 # it keeps one small row group ahead (_gaps.parquet: ~9 KB chunks of x between ~64 KB chunks of an unread
 # column), but not with max_download_threads = 1 (m). With max_parsing_threads = 8, the stream left when the
@@ -16,8 +18,9 @@
 # ~16 KB row groups, read in a few requests), since reading it alone would split that request, nor a read above
 # remote_read_min_bytes_for_seek (n: the same ~9 KB chunks over a 4 KB threshold).
 # Local files are not read ahead. The columns cache is off: the columns it serves have no column data to read.
-# With max_parsing_threads = 16 four decoders admit row groups concurrently while reading ahead.
-# Read-ahead takes at most the column data stage's share (0.2) of the memory the query may still use:
+# With max_parsing_threads = 16 seven decoders admit row groups concurrently while reading ahead.
+# Read-ahead takes at most input_format_parquet_prefetch_memory_fraction (0.6) of the column data stage's
+# share (0.2) of the memory the query may still use:
 # the ~8 MB second row group of _big.parquet is not read ahead under a 32 MB limit, but is under 1 GB.
 # Column chunks with an offset index (_pi.parquet) are not read ahead.
 # Small row groups (_small.parquet, ~2.4 KB chunks) are read ahead in requests of up to 4 x
@@ -70,14 +73,19 @@ $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM s3(s3_conn, filename = '
 $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM s3(s3_conn, filename = '${CLICKHOUSE_TEST_UNIQUE_NAME}_gaps_1.parquet', format = 'Parquet', structure = 'x UInt64') SETTINGS $settings_16, max_download_threads = 2, remote_read_min_bytes_for_seek = 32768, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_o_s3_1_stream_small_reads'"
 
 big_file="s3(s3_conn, filename = '${CLICKHOUSE_TEST_UNIQUE_NAME}_big.parquet', format = 'Parquet')"
-$CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM $big_file SETTINGS $settings, max_download_threads = 4, max_memory_usage = 32000000, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_d_s3_limit_32mb'"
-$CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM $big_file SETTINGS $settings, max_download_threads = 4, max_memory_usage = 1000000000, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_e_s3_limit_1gb'"
+# _big.parquet has only two row groups: with two decoders both are admitted to decoding at once and
+# nothing is left to read ahead, so these queries decode one row group at a time.
+$CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM $big_file SETTINGS $settings, input_format_parquet_decode_thread_fraction = 0.2, max_download_threads = 4, max_memory_usage = 32000000, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_d_s3_limit_32mb'"
+$CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM $big_file SETTINGS $settings, input_format_parquet_decode_thread_fraction = 0.2, max_download_threads = 4, max_memory_usage = 1000000000, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_e_s3_limit_1gb'"
 $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM s3(s3_conn, filename = '${CLICKHOUSE_TEST_UNIQUE_NAME}_pi.parquet', format = 'Parquet') SETTINGS $settings, max_download_threads = 4, max_memory_usage = 1000000000, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_f_s3_offset_index'"
 small_file="s3(s3_conn, filename = '${CLICKHOUSE_TEST_UNIQUE_NAME}_small.parquet', format = 'Parquet', structure = 'x UInt64, y UInt64')"
 $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x), sum(y) FROM $small_file SETTINGS $settings, max_download_threads = 4, remote_read_min_bytes_for_seek = 131072, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_h_s3_small_row_groups'"
 $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM $small_file SETTINGS $settings, max_download_threads = 4, remote_read_min_bytes_for_seek = 131072, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_i_s3_small_row_groups_one_column'"
 $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM s3(s3_conn, filename = '${CLICKHOUSE_TEST_UNIQUE_NAME}_medium.parquet', format = 'Parquet', structure = 'x UInt64') SETTINGS $settings, max_download_threads = 64, remote_read_min_bytes_for_seek = 131072, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_j_s3_medium_row_groups'"
 $CLICKHOUSE_CLIENT --query "SELECT count(), sum(x) FROM s3(s3_conn, filename = '${CLICKHOUSE_TEST_UNIQUE_NAME}_adj.parquet', format = 'Parquet', structure = 'x UInt64') SETTINGS $settings_16, max_download_threads = 2, remote_read_min_bytes_for_seek = 131072, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_l_s3_1_stream_adjacent'"
+$CLICKHOUSE_CLIENT --query "$query FROM $s3_files SETTINGS $settings, max_download_threads = 4, input_format_parquet_prefetch_memory_fraction = 0, log_comment = '${CLICKHOUSE_TEST_UNIQUE_NAME}_p_s3_no_read_ahead_memory'"
+$CLICKHOUSE_CLIENT --query "$query FROM $s3_files SETTINGS $settings, input_format_parquet_prefetch_memory_fraction = 1.5" 2>&1 | grep -o -m1 BAD_ARGUMENTS
+$CLICKHOUSE_CLIENT --query "$query FROM $s3_files SETTINGS $settings, input_format_parquet_decode_thread_fraction = -1" 2>&1 | grep -o -m1 BAD_ARGUMENTS
 
 $CLICKHOUSE_CLIENT --query "SYSTEM FLUSH LOGS query_log"
 $CLICKHOUSE_CLIENT --query "

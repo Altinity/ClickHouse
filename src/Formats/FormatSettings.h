@@ -381,8 +381,8 @@ struct FormatSettings : FormatSettingsEnums
         size_t filesystem_cache_min_column_chunk_bytes_for_page_read = 4ul << 20;
         size_t memory_low_watermark = 2ul << 20;
         size_t memory_high_watermark = 4ul << 30;
-        /// Reader scheduler knobs: share of the column-data memory budget given to compressed
-        /// read-ahead vs decode, and ColumnData's share of the parsing thread pool.
+        /// Reader scheduler knobs: share of the column-data memory budget that read-ahead may
+        /// fill, and the share of parsing threads that decode column data.
         double prefetch_memory_fraction = 0.6;
         double decode_thread_fraction = 0.375;
 

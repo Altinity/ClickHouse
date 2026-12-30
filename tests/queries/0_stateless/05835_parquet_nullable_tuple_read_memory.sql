@@ -12,9 +12,8 @@ FROM numbers(3000000) SETTINGS output_format_parquet_row_group_size = 65536, out
 -- copies when it returns a row subgroup, not when it finishes the file: here they would take 45 MB.
 -- The file layout and the block size are pinned: the reader keeps the current page of every column of every row group
 -- it has started, and smaller row subgroups or pages, uncompressed or plain-encoded data take that over the limit.
--- The stages that hold column data get 0.75 of the watermarks, so these leave them about 1.5 MB.
 SELECT count(), countIf(t IS NULL), sum(cityHash64(t))
 FROM file(currentDatabase() || '_05835.parquet', Parquet, 't Nullable(Tuple(a UInt8, b UInt8, c UInt8, d UInt8, e UInt8, f UInt8, g UInt8, h UInt8, i UInt8, j UInt8, k UInt8, l UInt8, m UInt8, n UInt8, o UInt8, p UInt8))')
-SETTINGS max_threads = 1, max_parsing_threads = 1, input_format_parquet_memory_low_watermark = '1Mi',
-    input_format_parquet_memory_high_watermark = '2Mi', input_format_parquet_max_block_size = 65409,
+SETTINGS max_threads = 1, max_parsing_threads = 1, input_format_parquet_memory_low_watermark = '4Mi',
+    input_format_parquet_memory_high_watermark = '8Mi', input_format_parquet_max_block_size = 65409,
     input_format_parquet_prefer_block_bytes = 16744704, max_memory_usage = '16Mi';
