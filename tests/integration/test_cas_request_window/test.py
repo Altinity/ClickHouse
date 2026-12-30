@@ -825,6 +825,25 @@ def _owner_transition(node, record):
     return op
 
 
+def _remaining_bindings(node, records, allowed_refs):
+    """Replay newly created bindings. A removal must consume the exact version installed earlier."""
+    live = set()
+    fields = ("kind", "ref", "epoch", "build", "ord")
+    for record in records:
+        for op in _log_ops(node, record):
+            if op["op"] != "owner_transition":
+                continue
+            if "old_ref" in op:
+                live.remove(tuple(op["old_" + k] for k in fields))
+            if "new_ref" in op:
+                ref = op["new_ref"]
+                assert ref in allowed_refs, op
+                binding = tuple(op["new_" + k] for k in fields)
+                assert binding not in live, op
+                live.add(binding)
+    return live
+
+
 def _check_merge_publication(node, records):
     precommit, promote = (_owner_transition(node, record) for record in records)
     assert "old_kind" not in precommit and precommit["new_kind"] == promote["old_kind"] == "precommit"
@@ -1026,6 +1045,121 @@ def test_merge_rollback_recovers_a_lost_drop_reply(node_stop, allow_recovery):
     assert retry[0][1] == retry[1][1] != (op["old_epoch"], op["old_build"], op["old_ord"])
 
 
+@pytest.mark.parametrize("operation", ["detach_part", "detach_partition", "drop_partition", "truncate"])
+def test_failed_empty_part_publication_preserves_sources(node_stop, operation):
+    """Stop before promoting a cover. The detached copies and earlier temporary
+    covers are durable, but the original rows must still be visible exactly once."""
+    node = node_stop
+    name = "cover_" + operation
+    _arm_rules([])
+    node.query(
+        f"CREATE TABLE {name} (id UInt64, payload String) ENGINE = MergeTree PARTITION BY intDiv(id, 10) "
+        f"ORDER BY id SETTINGS storage_policy = '{STOP_POLICY}', merge_selector_algorithm = 'Manual', "
+        "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, remove_empty_parts = 0"
+    )
+    life = _life_of(_stats()["trace"], _table_uuid(node, name))
+    for i in (11, 12, 21):
+        node.query(f"INSERT INTO {name} VALUES ({i}, 'row{i}')", settings={"async_insert": 0})
+    table = f"database = 'default' AND table = '{name}'"
+    active = (f"SELECT name, min_block_number, max_block_number, rows FROM system.parts "
+              f"WHERE {table} AND active ORDER BY name")
+    detached = f"SELECT name FROM system.detached_parts WHERE {table} ORDER BY name"
+    rows = f"SELECT id, payload FROM {name} ORDER BY id"
+    sources = node.query(active).splitlines()
+    original = "11\trow11\n12\trow12\n21\trow21\n"
+    assert node.query(rows) == original
+    first, second, neighbor = node.query(f"SELECT _part FROM {name} ORDER BY id").splitlines()
+    assert [line.split("\t")[0] for line in sources] == [first, second, neighbor]
+    targets = [first] if operation == "detach_part" else [first, second]
+    if operation == "truncate":
+        targets.append(neighbor)
+    clones = targets if operation.startswith("detach") else []
+    sql = {
+        "detach_part": f"ALTER TABLE {name} DETACH PART '{first}'",
+        "detach_partition": f"ALTER TABLE {name} DETACH PARTITION 1",
+        "drop_partition": f"ALTER TABLE {name} DROP PARTITION 1",
+        "truncate": f"TRUNCATE TABLE {name}",
+    }[operation]
+    covers = {part: part.removesuffix("_0") + "_1" for part in targets}
+    # Each clone and each empty part first precommits, then promotes. Hold the
+    # clone's promote for the concurrent ATTACH, or the second cover's precommit.
+    single = operation == "detach_part"
+    forwarded = 1 if single else 2 * (len(clones) + 1)
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    seen = len(_stats()["trace"])
+    _arm_rules([_rule("PUT", path, "forward", count=forwarded), _rule("PUT", path, "hold")])
+    fault = "cas_fail_before_part_promote"
+    request = node.get_query_request(sql, timeout=120)
+    try:
+        parked, = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+        if single:
+            # The temporary directory holder makes ATTACH skip the clone until DETACH releases it.
+            node.http_query(f"ALTER TABLE {name} ATTACH PART '{first}'", method="POST", timeout=5)
+            assert node.http_query(rows, timeout=5) == original
+        node.http_query(f"SYSTEM ENABLE FAILPOINT {fault}", method="POST", timeout=5)
+        assert control_call(cluster.proxy_url, "/parked")["parked"] == [parked]
+        control_call(cluster.proxy_url, "/release", {"id": parked["id"], "respond": "forward"})
+        error = request.get_error()
+        trace = _stats()["trace"][seen:]
+    finally:
+        control_call(cluster.proxy_url, "/config", {"reset": True})
+        node.query(f"SYSTEM DISABLE FAILPOINT {fault}")
+        if request.process.poll() is None:
+            request.get_answer_and_error()
+
+    failed = f"tmp_empty_{covers[first if single else second]}"
+    assert "FAULT_INJECTED" in error and fault in error and f"/{failed}" in error, error
+    held, = [r for r in _landed_log_records(trace, life) if r["rule"] == "hold"]
+    op = _owner_transition(node, held)
+    if single:
+        assert op["new_kind"] == "committed" and op["new_ref"] == f"detached/{first}", op
+    else:
+        assert op["new_kind"] == "precommit" and op["new_ref"] == failed, op
+    installed = [ref for ref, _, _ in _committed_installs(node, trace, life)]
+    assert installed == [f"detached/{part}" for part in clones] + ([] if single else [f"tmp_empty_{covers[first]}"])
+
+    def check_sources():
+        assert node.query(active).splitlines() == sources
+        assert node.query(detached).splitlines() == clones
+        assert node.query(rows) == original
+
+    check_sources()
+    records = _landed_log_records(trace, life)
+    allowed = {*installed, failed}
+    live = _remaining_bindings(node, records, allowed)
+    assert all(kind == "committed" and ref != failed for kind, ref, *_ in live), live
+
+    _arm_rules([])
+    start = len(_stats()["trace"])
+    node.restart_clickhouse()
+    check_sources()
+    # A successful retry must not be what eventually removes the temporary covers.
+    records += _landed_log_records(_stats()["trace"][start:], life)
+    live = _remaining_bindings(node, records, allowed)
+    assert sorted((kind, ref) for kind, ref, *_ in live) == [("committed", f"detached/{part}") for part in clones], live
+
+    # For DETACH the copies survived. Cover the originals without cloning them a second time.
+    node.query(sql.replace("DETACH", "DROP"))
+    expected = []
+    for line in sources:
+        part, low, high, _ = line.split("\t")
+        expected.append(f"{covers[part]}\t{low}\t{high}\t0" if part in covers else line)
+
+    def check_covers():
+        assert node.query(active).splitlines() == expected
+        assert node.query(detached).splitlines() == clones
+        assert node.query(rows) == "".join(line for part, line in zip((first, second, neighbor), original.splitlines(True))
+                                          if part not in covers)
+
+    check_covers()
+    node.restart_clickhouse()
+    check_covers()
+    if clones:
+        node.query(sql.replace("DETACH", "ATTACH"))
+        assert node.query(detached) == ""
+        assert node.query(rows) == original
+
+
 def _cleanup_payloads(node, trace, life, parts):
     """Identify the blob backing payload.bin for each requested committed ref."""
     namespace = _namespace_of(trace, life)
@@ -1111,6 +1245,59 @@ def test_partial_source_cleanup_preserves_shared_blob(node_stop):
     node.restart_clickhouse()
     check_result()
     assert node.query(states) == f"{result}\tActive\n"
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["active", "detached"])
+def test_drop_one_part_by_name_preserves_neighbor(node_stop, detached):
+    node = node_stop
+    name = "drop_one_by_name"
+    _arm_rules([])
+    node.query(_create_sql(name) + ", merge_selector_algorithm = 'Manual', "
+               "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
+               "old_parts_lifetime = 0, remove_empty_parts = 1, cleanup_delay_period = 1, "
+               "max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    for i in (1, 2):
+        node.query(f"INSERT INTO {name} VALUES ({i}, 'shared')", settings={"async_insert": 0})
+    victim, neighbor = node.query(f"SELECT _part FROM {name} ORDER BY id").splitlines()
+    assert victim != neighbor
+    table = f"database = 'default' AND table = '{name}'"
+    archives = f"SELECT name FROM system.detached_parts WHERE {table} ORDER BY name"
+    states = f"SELECT name, _state FROM system.parts WHERE {table}"
+    rows = f"SELECT id, payload FROM {name} ORDER BY id"
+    if detached:
+        for part in (victim, neighbor):
+            node.query(f"ALTER TABLE {name} DETACH PART '{part}'")
+        assert node.query(archives).splitlines() == sorted([victim, neighbor])
+
+    # Compare the manifests that own the files at the time of DROP, including
+    # the detached copies. Different IDs distinguish the rows sharing payload.bin.
+    trace = _stats()["trace"]
+    life = _life_of(trace, _table_uuid(node, name))
+    refs = {f"detached/{part}" if detached else part for part in (victim, neighbor)}
+    payloads = _cleanup_payloads(node, trace, life, refs)
+    assert set(payloads) == refs and len(set(payloads.values())) == 1, payloads
+    if detached:
+        node.query(f"ALTER TABLE {name} DROP DETACHED PART '{victim}' SETTINGS allow_drop_detached = 1")
+    else:
+        node.query(f"ALTER TABLE {name} DROP PART '{victim}'")
+
+    # DROP and DETACH can create empty covering parts. Wait for the originals
+    # and their covers to disappear so neither can mask a stale ref on restart.
+    expected = "" if detached else f"{neighbor}\tActive\n"
+    _wait_until(lambda: node.query(states) == expected, timeout=60, describe=lambda: node.query(states))
+
+    def check_neighbor():
+        assert node.query(states) == expected
+        assert node.query(archives).splitlines() == ([neighbor] if detached else [])
+        assert node.query(rows) == ("" if detached else "2\tshared\n")
+
+    check_neighbor()
+    node.restart_clickhouse()
+    check_neighbor()
+    if detached:
+        node.query(f"ALTER TABLE {name} ATTACH PART '{neighbor}'")
+        assert node.query(archives) == ""
+        assert node.query(rows) == "2\tshared\n"
 
 
 def _lives_with_a_committed_part(node, seen):
