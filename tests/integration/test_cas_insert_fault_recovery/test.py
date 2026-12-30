@@ -18,6 +18,10 @@ def start_cluster():
         macros={"replica": "node1"},
         with_rustfs=True,
         with_zookeeper=True,
+        # The test arms a server-wide ONCE failpoint in `DiskObjectStorageTransaction::commit`. On a remote
+        # database disk, writing the metadata of any table (e.g. a system log table created in background)
+        # goes through the same code and can consume the failpoint before the test's INSERT does.
+        with_remote_database_disk=False,
         stay_alive=True,
     )
     cluster.add_instance(
