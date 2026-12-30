@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include "config.h"
@@ -21,6 +22,7 @@ class ReadBufferFromAzureBlobStorage : public ReadBufferFromFileBase
 public:
     using ContainerClientPtr = std::shared_ptr<const AzureBlobStorage::ContainerClient>;
     using BlobClientPtr = std::unique_ptr<const AzureBlobStorage::BlobClient>;
+    using AzureClientRefreshCallback = AzureBlobStorage::ContainerClientRefreshCallback;
 
     ReadBufferFromAzureBlobStorage(
         ContainerClientPtr blob_container_client_,
@@ -30,7 +32,14 @@ public:
         size_t max_single_download_retries_,
         bool use_external_buffer_ = false,
         bool restricted_seek_ = false,
+<<<<<<< HEAD
         size_t read_until_position_ = 0);
+=======
+        size_t read_until_position_ = 0,
+        BlobStorageLogWriterPtr blob_storage_log_ = {},
+        String container_for_logging_ = {},
+        AzureClientRefreshCallback credentials_refresh_callback_ = {});
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
     off_t seek(off_t off, int whence) override;
 
@@ -63,6 +72,7 @@ private:
     void initialize(size_t attempt);
     void setMetadataFromResponse(const Azure::Storage::Blobs::Models::DownloadBlobDetails & details, size_t blob_size) const;
 
+<<<<<<< HEAD
     /// Creates the client on first use. Thread-safe.
     const AzureBlobStorage::BlobClient & getBlobClient() const;
 
@@ -75,6 +85,18 @@ private:
     ContainerClientPtr blob_container_client;
     mutable BlobClientPtr blob_client;
     mutable std::once_flag blob_client_created;
+=======
+    std::pair<ContainerClientPtr, BlobClientPtr> tryGetRefreshedClient(const Azure::Core::RequestFailedException & e) const;
+
+    /// On an auth failure, swap in refreshed credentials and retry (sequential path only, once per buffer).
+    bool tryRefreshCredentials(const Azure::Core::RequestFailedException & e);
+
+    std::unique_ptr<Azure::Core::IO::BodyStream> data_stream;
+    ContainerClientPtr blob_container_client;
+    BlobClientPtr blob_client;
+    const AzureClientRefreshCallback credentials_refresh_callback;
+    bool credentials_refreshed = false;
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
     const String path;
     size_t max_single_read_retries;

@@ -2,6 +2,7 @@
 #include <Poco/JSON/Stringifier.h>
 #include <Poco/Net/HTTPRequest.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 #include <Common/RemoteHostFilter.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
@@ -52,6 +53,15 @@
 #include <Poco/StringTokenizer.h>
 #include <Poco/Timestamp.h>
 #include <Poco/Util/AbstractConfiguration.h>
+<<<<<<< HEAD
+=======
+#include <Common/FailPoint.h>
+#include <Poco/DateTime.h>
+#include <Poco/DateTimeFormat.h>
+#include <Poco/DateTimeParser.h>
+#include <Poco/StringTokenizer.h>
+#include <Poco/Timestamp.h>
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
 
 namespace DB::ErrorCodes
@@ -64,6 +74,8 @@ namespace DB::ErrorCodes
 
 namespace ProfileEvents
 {
+    extern const Event DataLakeRestCatalogCredentialsVended;
+    extern const Event DataLakeRestCatalogCredentialsCacheHits;
     extern const Event DataLakeRestCatalogLoadConfig;
     extern const Event DataLakeRestCatalogLoadConfigMicroseconds;
     extern const Event DataLakeRestCatalogGetNamespaces;
@@ -94,6 +106,13 @@ static constexpr auto NAMESPACES_ENDPOINT = "namespaces";
 
 namespace
 {
+
+String parseTableUuid(const Poco::JSON::Object::Ptr & metadata_object)
+{
+    if (metadata_object && metadata_object->has("table-uuid"))
+        return metadata_object->get("table-uuid").extract<String>();
+    return {};
+}
 
 std::pair<std::string, std::string> parseCatalogCredential(const std::string & catalog_credential)
 {
@@ -969,11 +988,94 @@ void RestCatalog::getTableMetadata(
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "No response from iceberg catalog");
 }
 
+namespace
+{
+
+/// Effective vended-credentials config of a LoadTableResult: "config" overlaid with the
+/// "storage-credentials" entry whose prefix is the longest match of the location.
+/// Returns nullptr when the response contains neither.
+Poco::JSON::Object::Ptr effectiveVendedConfig(const Poco::JSON::Object::Ptr & load_table_result, const std::string & location)
+{
+    static constexpr auto storage_credentials_str = "storage-credentials";
+
+    Poco::JSON::Object::Ptr config_object;
+    if (load_table_result->has("config"))
+    {
+        config_object = load_table_result->getObject("config");
+        if (!config_object)
+            throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Cannot parse config result");
+    }
+
+    const auto entries
+        = load_table_result->isArray(storage_credentials_str) ? load_table_result->getArray(storage_credentials_str) : nullptr;
+
+    Poco::JSON::Object::Ptr best_config;
+    size_t best_prefix_size = 0;
+    for (size_t i = 0; entries && i < entries->size(); ++i)
+    {
+        const auto entry = entries->getObject(static_cast<unsigned>(i));
+        if (!entry)
+            continue;
+        const auto prefix_var = entry->get("prefix");
+        if (!prefix_var.isString())
+            continue;
+        const auto & prefix = prefix_var.extract<String>();
+        if (!location.starts_with(prefix))
+            continue;
+        const auto entry_config = entry->getObject("config");
+        if (!entry_config)
+            continue;
+        if (!best_config || prefix.size() > best_prefix_size)
+        {
+            best_config = entry_config;
+            best_prefix_size = prefix.size();
+        }
+    }
+
+    if (!best_config)
+        return config_object;
+    if (!config_object)
+        config_object = new Poco::JSON::Object();
+
+    Poco::JSON::Object::Ptr merged = new Poco::JSON::Object(*config_object);
+    std::vector<std::string> names;
+    best_config->getNames(names);
+
+    /// An entry that supplies any key of a credential group replaces that whole group.
+    static const std::vector<std::vector<std::string>> credential_groups = {
+        {"s3.access-key-id", "s3.secret-access-key", "s3.session-token", "s3.session-token-expires-at-ms"},
+        {"gcs.oauth2.token", "gcs.oauth2.token-expires-at"},
+    };
+    for (const auto & group : credential_groups)
+        if (std::any_of(group.begin(), group.end(), [&](const auto & key) { return best_config->has(key); }))
+            for (const auto & key : group)
+                merged->remove(key);
+
+    /// Azure SAS tokens form one group keyed by account name (adls.sas-token.<account>...).
+    static constexpr auto sas_prefix = "adls.sas-token.";
+    if (std::any_of(names.begin(), names.end(), [](const auto & name) { return name.starts_with(sas_prefix); }))
+    {
+        std::vector<std::string> base_names;
+        merged->getNames(base_names);
+        for (const auto & name : base_names)
+            if (name.starts_with(sas_prefix))
+                merged->remove(name);
+    }
+
+    for (const auto & name : names)
+        merged->set(name, best_config->get(name));
+
+    return merged;
+}
+
+}
+
 bool RestCatalog::getTableMetadataImpl(
     const std::string & namespace_name,
     const std::string & table_name,
     DB::ContextPtr context_,
-    TableMetadata & result) const
+    TableMetadata & result,
+    bool allow_credentials_cache) const
 {
     LOG_DEBUG(log, "Checking table {} in namespace {}", table_name, namespace_name);
 
@@ -989,7 +1091,12 @@ bool RestCatalog::getTableMetadataImpl(
     std::optional<VendedStorageCredentials> cached_credentials;
     if (want_credentials)
     {
+<<<<<<< HEAD
         cached_credentials = tryGetCachedCredentials(namespace_name, table_name);
+=======
+        if (allow_credentials_cache)
+            cached_credentials = tryGetCachedCredentials(namespace_name, table_name);
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
         /// Header `X-Iceberg-Access-Delegation` tells catalog to include storage credentials in LoadTableResponse.
         /// Value can be one of the two:
@@ -997,9 +1104,13 @@ bool RestCatalog::getTableMetadataImpl(
         /// 2. `remote-signing`
         /// Currently we support only the first.
         /// https://github.com/apache/iceberg/blob/3badfe0c1fcf0c0adfc7aa4a10f0b50365c48cf9/open-api/rest-catalog-open-api.yaml#L1832
+<<<<<<< HEAD
         if (cached_credentials)
             ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogCredentialsCacheHits);
         else
+=======
+        if (!cached_credentials)
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
         {
             ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogCredentialsVended);
             headers.emplace_back("X-Iceberg-Access-Delegation", "vended-credentials");
@@ -1037,6 +1148,8 @@ bool RestCatalog::getTableMetadataImpl(
     if (!metadata_object)
         throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Cannot parse result");
 
+    const std::string table_uuid = parseTableUuid(metadata_object);
+
     std::string location;
     if (result.requiresLocation())
     {
@@ -1065,16 +1178,36 @@ bool RestCatalog::getTableMetadataImpl(
     {
         if (cached_credentials)
         {
+<<<<<<< HEAD
+=======
+            /// Reuse the cached credentials only for the very same table with the very same UUID.
+            if (table_uuid.empty() || cached_credentials->table_uuid != table_uuid)
+            {
+                {
+                    std::lock_guard lock(credentials_cache_mutex);
+                    credentials_cache.erase({namespace_name, table_name});
+                }
+                return getTableMetadataImpl(namespace_name, table_name, context_, result, /* allow_credentials_cache */ false);
+            }
+            ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogCredentialsCacheHits);
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
             result.setStorageCredentials(cached_credentials->credentials);
             if (!cached_credentials->endpoint.empty())
                 result.setEndpoint(cached_credentials->endpoint);
         }
+<<<<<<< HEAD
         else if (object->has("config"))
         {
             auto config_object = object->get("config").extract<Poco::JSON::Object::Ptr>();
             if (!config_object)
                 throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Cannot parse config result");
             auto parsed = getCredentialsAndEndpoint(config_object, location);
+=======
+        else if (const auto config_object = effectiveVendedConfig(object, location))
+        {
+            auto parsed = getCredentialsAndEndpoint(config_object, location);
+            parsed.table_uuid = table_uuid;
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
             if (parsed.credentials)
             {
                 result.setStorageCredentials(parsed.credentials);
@@ -1094,8 +1227,8 @@ bool RestCatalog::getTableMetadataImpl(
         }
     }
 
-    if (metadata_object->has("table-uuid"))
-        result.setTableUUID(metadata_object->get("table-uuid").extract<String>());
+    if (!table_uuid.empty())
+        result.setTableUUID(table_uuid);
 
     return true;
 }
@@ -1318,7 +1451,35 @@ void RestCatalog::dropTable(const String & namespace_name, const String & table_
 
 namespace
 {
+<<<<<<< HEAD
 std::optional<std::chrono::system_clock::time_point> parseSasTokenExpiry(const std::string & sas_token)
+=======
+/// Parse a "...-expires-at-ms" value (ms since epoch); nullopt if absent, epoch (= don't cache)
+/// if invalid; values beyond the representable range are clamped to the maximum time point.
+std::optional<std::chrono::system_clock::time_point>
+parseExpiresAtMs(const Poco::JSON::Object::Ptr & object, const std::string & key)
+{
+    if (!object->has(key))
+        return std::nullopt;
+    try
+    {
+        static constexpr Int64 max_representable_sec
+            = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::duration::max()).count();
+        const Int64 expires_at_ms = object->get(key).convert<Int64>();
+        if (expires_at_ms <= 0)
+            return std::chrono::system_clock::time_point{};
+        if (expires_at_ms / 1000 < max_representable_sec)
+            return std::chrono::system_clock::from_time_t(static_cast<std::time_t>(expires_at_ms / 1000));
+        return std::chrono::system_clock::time_point::max();
+    }
+    catch (...) // NOLINT(bugprone-empty-catch) Ok: fail close below
+    {
+    }
+    return std::chrono::system_clock::time_point{};
+}
+
+std::chrono::system_clock::time_point parseSasTokenExpiry(const std::string & sas_token)
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 {
     std::string token = sas_token;
     if (!token.empty() && token.front() == '?')
@@ -1343,6 +1504,7 @@ std::optional<std::chrono::system_clock::time_point> parseSasTokenExpiry(const s
                 return std::chrono::system_clock::from_time_t(date_time.timestamp().epochTime());
             }
         }
+<<<<<<< HEAD
         catch (...)
         {
             return std::nullopt;
@@ -1350,6 +1512,16 @@ std::optional<std::chrono::system_clock::time_point> parseSasTokenExpiry(const s
         return std::nullopt;
     }
     return std::nullopt;
+=======
+        catch (...) // NOLINT(bugprone-empty-catch) Ok: handled by the fail-close return below
+        {
+        }
+
+        break;
+    }
+    /// Absent or unparseable 'se': do not cache.
+    return std::chrono::system_clock::time_point{};
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 }
 }
 
@@ -1360,11 +1532,30 @@ VendedStorageCredentials RestCatalog::getCredentialsAndEndpoint(Poco::JSON::Obje
     {
         case StorageType::S3:
         {
+<<<<<<< HEAD
+=======
+            static constexpr auto gcs_token_str = "gcs.oauth2.token";
+            static constexpr auto gcs_token_expires_at_str = "gcs.oauth2.token-expires-at";
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
             static constexpr auto access_key_id_str = "s3.access-key-id";
             static constexpr auto secret_access_key_str = "s3.secret-access-key";
             static constexpr auto session_token_str = "s3.session-token";
             static constexpr auto storage_endpoint_str = "s3.endpoint";
             static constexpr auto session_token_expires_at_ms_str = "s3.session-token-expires-at-ms";
+<<<<<<< HEAD
+=======
+
+            /// gs:// also maps to StorageType::S3, and the merged config may carry a warehouse-level
+            /// GCS token alongside per-table S3 keys, so select GCS by scheme, not by key presence.
+            if (location.starts_with("gs://") && object->has(gcs_token_str))
+            {
+                auto gcs_token = object->get(gcs_token_str).extract<String>();
+                LOG_DEBUG(log, "Using GCS OAuth2 token for location {}", location);
+                /// Do not cache if expiry was not parsed.
+                auto expires_at = parseExpiresAtMs(object, gcs_token_expires_at_str).value_or(std::chrono::system_clock::time_point{});
+                return {std::make_shared<GCSCredentials>(gcs_token), "", expires_at};
+            }
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
             std::string access_key_id;
             std::string secret_access_key;
@@ -1379,6 +1570,7 @@ VendedStorageCredentials RestCatalog::getCredentialsAndEndpoint(Poco::JSON::Obje
                 session_token = object->get(session_token_str).extract<String>();
             if (object->has(storage_endpoint_str))
                 storage_endpoint = object->get(storage_endpoint_str).extract<String>();
+<<<<<<< HEAD
             if (object->has(session_token_expires_at_ms_str))
             {
                 try
@@ -1396,6 +1588,12 @@ VendedStorageCredentials RestCatalog::getCredentialsAndEndpoint(Poco::JSON::Obje
                     LOG_DEBUG(log, "Failed to parse '{}' from vended credentials config", session_token_expires_at_ms_str);
                 }
             }
+=======
+            expires_at = parseExpiresAtMs(object, session_token_expires_at_ms_str);
+            /// Temporary credentials (session token) with unreported expiry must not be cached (fail close).
+            if (!expires_at.has_value() && !session_token.empty())
+                expires_at = std::chrono::system_clock::time_point{};
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
             LOG_DEBUG(log, "get tokens for location {}", location);
             return {std::make_shared<S3Credentials>(access_key_id, secret_access_key, session_token), storage_endpoint, expires_at};
@@ -1449,7 +1647,13 @@ std::optional<VendedStorageCredentials> RestCatalog::tryGetCachedCredentials(
 }
 
 void RestCatalog::cacheCredentials(
+<<<<<<< HEAD
     const std::string & namespace_name, const std::string & table_name, const VendedStorageCredentials & parsed) const
+=======
+    const std::string & namespace_name,
+    const std::string & table_name,
+    const VendedStorageCredentials & parsed) const
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 {
     const auto ttl = vended_credentials_cache_ttl.load(std::memory_order_relaxed);
     if (ttl <= std::chrono::seconds::zero())
@@ -1462,8 +1666,17 @@ void RestCatalog::cacheCredentials(
 
     /// Cap at the configured TTL so an entry never outlives the documented maximum lifetime.
     auto refresh_after = now + ttl;
+<<<<<<< HEAD
     if (parsed.expires_at && parsed.expires_at.value() < refresh_after)
         refresh_after = parsed.expires_at.value();
+=======
+    if (parsed.expires_at)
+    {
+        const auto safe_expiry = parsed.expires_at.value() - credentials_expiry_safety_window;
+        if (safe_expiry < refresh_after)
+            refresh_after = safe_expiry;
+    }
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
     if (refresh_after <= now)
         return;
 
@@ -1472,7 +1685,11 @@ void RestCatalog::cacheCredentials(
     if (credentials_cache.size() >= credentials_cache_cleanup_threshold)
         std::erase_if(credentials_cache, [&now](const auto & entry) { return now >= entry.second.expires_at.value(); });
     credentials_cache[{namespace_name, table_name}]
+<<<<<<< HEAD
         = VendedStorageCredentials{parsed.credentials, parsed.endpoint, refresh_after};
+=======
+        = VendedStorageCredentials{parsed.credentials, parsed.endpoint, refresh_after, parsed.table_uuid};
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 }
 
 ICatalog::CredentialsRefreshCallback RestCatalog::getCredentialsConfigurationCallback(const DB::StorageID & storage_id)
@@ -1507,19 +1724,28 @@ ICatalog::CredentialsRefreshCallback RestCatalog::getCredentialsConfigurationCal
         Poco::Dynamic::Var json = parser.parse(json_str);
         const Poco::JSON::Object::Ptr & object = json.extract<Poco::JSON::Object::Ptr>();
 
-        if (!object->has("config"))
-        {
-            LOG_DEBUG(log, "No 'config' in response for table {} – catalog does not support credential vending", table_name);
-            return nullptr;
-        }
+        Poco::JSON::Object::Ptr metadata_object;
+        if (object->has("metadata"))
+            metadata_object = object->get("metadata").extract<Poco::JSON::Object::Ptr>();
 
-        auto config_object = object->get("config").extract<Poco::JSON::Object::Ptr>();
+        /// Prefix matching uses the table location; metadata may live outside it with a custom `write.metadata.path`.
+        std::string location;
+        if (metadata_object && metadata_object->has("location"))
+            location = metadata_object->get("location").extract<String>();
+        else if (object->has("metadata-location"))
+            location = object->get("metadata-location").extract<String>();
+        else
+            throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Cannot read table {}, because no location in response", table_name);
+        LOG_DEBUG(log, "Location for table {}: {}", table_name, location);
+
+        const auto config_object = effectiveVendedConfig(object, location);
         if (!config_object)
         {
-            LOG_DEBUG(log, "Empty 'config' in response for table {}", table_name);
+            LOG_DEBUG(log, "No credentials in response for table {} – catalog does not support credential vending", table_name);
             return nullptr;
         }
 
+<<<<<<< HEAD
         std::string location;
         if (object->has("metadata-location"))
         {
@@ -1532,6 +1758,11 @@ ICatalog::CredentialsRefreshCallback RestCatalog::getCredentialsConfigurationCal
         }
 
         auto parsed = getCredentialsAndEndpoint(config_object, location);
+=======
+        auto parsed = getCredentialsAndEndpoint(config_object, location);
+        if (metadata_object)
+            parsed.table_uuid = parseTableUuid(metadata_object);
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
         /// Refresh the per-table cache so subsequent queries reuse these freshly vended credentials.
         cacheCredentials(namespace_name, table_name, parsed);
         return parsed.credentials;
