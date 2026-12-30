@@ -35,7 +35,7 @@
 using namespace DB::Cas;
 using DB::Cas::tests::CountingBackend;
 using DB::Cas::tests::FakeClock;
-using DB::Cas::tests::deleteCompletedRemovingForTest;
+using DB::Cas::tests::deleteConfirmedRemovingForTest;
 
 namespace ProfileEvents
 {
@@ -253,9 +253,6 @@ private:
 /// read of the fixture, so there is nothing cached for a refresh to update. Named rather than repeated
 /// inline, so a site that DOES need a refresh cannot hide among the ones that do not.
 void noAuthorityRefresh() {}
-
-/// These tests exercise the erase alone; the retirement and erase records belong to the GC drain.
-void noRetirementRecord(const NamespaceLifeId &) {}
 
 /// Seeds one object, failing the current test rather than returning a value nobody checks.
 void seedObject(CasOperation & op, const String & key, const String & bytes)
@@ -1262,7 +1259,9 @@ TEST(CASRefCatalogRemoval, DeleteCompletedRemovingRequiresExactAdoptedProofAndAd
         .state = NsState::Removing,
         .incarnation = UInt128{7},
         .removal_started_round = 13};
-    seedObject(op, layout.refCatalogKey(), encodeRefCatalog(RefCatalog{.entries = {removing}}));
+    const CatalogEntry other_removing{
+        .ns = RootNamespace{"b"}, .state = NsState::Removing, .incarnation = UInt128{9}, .removal_started_round = 13};
+    seedObject(op, layout.refCatalogKey(), encodeRefCatalog(RefCatalog{{removing, other_removing}}));
 
     CasFoldSeal held_parent;
     held_parent.ref_lives.emplace(UInt128{7}, RefLifeFoldState{
@@ -1271,51 +1270,90 @@ TEST(CASRefCatalogRemoval, DeleteCompletedRemovingRequiresExactAdoptedProofAndAd
             .last_folded_ref_id = RefTxnId{1, 2},
             .hold = RefHold{.offending_position = RefTxnId{1, 3}}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, held_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::ProofRefused);
+    auto cut = CasRefCatalog::read(op, layout);
+    const uint64_t writes_after_seed = backend->writes(layout.refCatalogKey());
+    EXPECT_FALSE(CasRefCatalog::isConfirmedRemoving(removing, held_parent));
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, held_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::NoRowsLeft);
 
     CasFoldSeal mismatched_parent;
     mismatched_parent.ref_lives.emplace(UInt128{8}, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, mismatched_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::ProofRefused);
+    EXPECT_FALSE(CasRefCatalog::isConfirmedRemoving(removing, mismatched_parent));
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, mismatched_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::NoRowsLeft);
 
     CasFoldSeal ready_parent;
-    ready_parent.ref_lives.emplace(UInt128{7}, RefLifeFoldState{
+    ready_parent.ref_lives.emplace(removing.incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
 
     CatalogEntry live = removing;
     live.state = NsState::Live;
     live.removal_started_round.reset();
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, live, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::ProofRefused);
+    EXPECT_FALSE(CasRefCatalog::isConfirmedRemoving(live, ready_parent));
     CatalogEntry creating = live;
     creating.state = NsState::Creating;
     creating.creator = CreatorFence{.server_root_id = "server", .writer_epoch = 3, .fence_generation = 4};
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, creating, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::ProofRefused);
+    EXPECT_FALSE(CasRefCatalog::isConfirmedRemoving(creating, ready_parent));
 
     /// An operation whose admission is gone erases nothing and sends nothing. It is driven at a cut an
     /// ADMITTED operation took, because a withdrawn one cannot issue the mandatory read that would
     /// take one.
     CasOperation withdrawn = requests.admit([] { return false; });
-    EXPECT_EQ(CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-                  withdrawn, layout, CasRefCatalog::read(op, layout), removing, ready_parent,
-                  noAuthorityRefresh, noRetirementRecord, noRetirementRecord),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
-    const uint64_t writes_before_erase = backend->writes(layout.refCatalogKey());
+    EXPECT_EQ(deleteConfirmedRemovingForTest(withdrawn, layout, cut, ready_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::FencedOut);
+    EXPECT_EQ(backend->writes(layout.refCatalogKey()), writes_after_seed);
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog, cut.catalog);
 
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
-    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
-    EXPECT_EQ(backend->writes(layout.refCatalogKey()), writes_before_erase + 1);
+    CasRefCatalog::CatalogDrainProgress progress;
+    EXPECT_EQ(CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, ready_parent, {}, {}, progress),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
+    EXPECT_EQ(progress.completed_erases, 1u);
+    EXPECT_EQ(progress.retired_lives,
+        (std::vector<NamespaceLifeId>{NamespaceLifeId::fromCatalogEntry(removing.ns, removing.incarnation)}));
+    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, (std::vector<CatalogEntry>{other_removing}));
+    EXPECT_EQ(backend->writes(layout.refCatalogKey()), writes_after_seed + 1);
     EXPECT_EQ(backend->listTotal(), 0u);
     EXPECT_EQ(backend->deleteTotal(), 0u);
 }
 
-TEST(CASRefCatalogRemoval, ExactDeletionRefusesChangedEntryAndAdmissionCannotCarryRemoval)
+TEST(CASRefCatalogRemoval, BatchRefusesAnAbsentOrAmbiguousLaneBase)
+{
+    for (bool absent : {false, true})
+    {
+        SCOPED_TRACE(absent);
+        auto backend = std::make_shared<WriteCountingBackend>();
+        auto requests = DB::Cas::tests::openRequestsForTest(backend);
+        auto op = requests.admit();
+        const Layout layout("race");
+        const auto key = layout.refCatalogKey();
+        const CatalogEntry a{.ns = RootNamespace{"a"}, .state = NsState::Removing,
+                             .incarnation = UInt128{1}, .removal_started_round = 0};
+        const CatalogEntry b{.ns = RootNamespace{"b"}, .state = NsState::Live, .incarnation = a.incarnation};
+        seedObject(op, key, encodeRefCatalog(RefCatalog{{a}}));
+        auto cut = CasRefCatalog::read(op, layout);
+        if (absent)
+            (void)op.remove(key, *cut.etag, Retry::once());
+        else
+            ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(key, encodeRefCatalog(RefCatalog{{a, b}}), *cut.etag, Retry::once())));
+        CasFoldSeal parent;
+        parent.ref_lives[a.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
+        CasRefCatalog::CatalogDrainProgress progress;
+        const auto writes = backend->writes(key);
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
+        {
+            (void)CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, parent, {}, {}, progress);
+        });
+        EXPECT_EQ(backend->writes(key), writes);
+        EXPECT_EQ(progress.completed_erases, 0u);
+        EXPECT_TRUE(progress.retired_lives.empty());
+    }
+}
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+TEST(CASRefCatalogRemoval, AdmissionCannotCarryRemoval)
 {
     auto backend = std::make_shared<WriteCountingBackend>();
     CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
@@ -1327,29 +1365,11 @@ TEST(CASRefCatalogRemoval, ExactDeletionRefusesChangedEntryAndAdmissionCannotCar
         .state = NsState::Removing,
         .incarnation = UInt128{7},
         .removal_started_round = 13};
-#ifndef DEBUG_OR_SANITIZER_BUILD
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::LOGICAL_ERROR,
         [&] { (void)CasRefCatalog::casAdmitEntry(op, layout, 1, removing); });
-#endif
-
-    const CatalogEntry current{
-        .ns = RootNamespace{"a"},
-        .state = NsState::Removing,
-        .incarnation = UInt128{7},
-        .removal_started_round = 14};
-    seedObject(op, "unrelated", "sentinel");
-    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(
-        layout.refCatalogKey(), encodeRefCatalog(RefCatalog{.entries = {current}}),
-        *CasRefCatalog::read(op, layout).etag, Retry::standard())));
-
-    CasFoldSeal ready_parent;
-    ready_parent.ref_lives.emplace(UInt128{7}, RefLifeFoldState{
-        .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
-        .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::EntryChanged);
-    EXPECT_EQ(CasRefCatalog::read(op, layout).catalog.entries, std::vector<CatalogEntry>{current});
+    EXPECT_TRUE(CasRefCatalog::read(op, layout).catalog.entries.empty());
 }
+#endif
 
 #if defined(DEBUG_OR_SANITIZER_BUILD)
 TEST(CASRefCatalogRemovalDeathTest, AdmissionCannotCarryRemovalAborts)
@@ -1372,14 +1392,13 @@ TEST(CASRefCatalogRemovalDeathTest, AdmissionCannotCarryRemovalAborts)
 #endif
 
 /// Mutation caught: deriving the control outcome from the resolution read would turn a stale leader's
-/// `FencedOut` into `Deleted` or `EntryChanged`. A winner that replaced the catalog under this erase
+/// `FencedOut` into `Committed` or `NoRowsLeft`. A winner that replaced the catalog under this erase
 /// cannot restore the caller's authority to continue the GC round, and the refusal stays a returned
 /// outcome rather than an exception -- the caller distinguishes "I lost the round" from "I could not
 /// talk to the store" by exactly that.
 ///
-/// An operation whose admission is gone cannot issue the resolution read either, so the result carries
-/// the cut this call was GIVEN rather than a fresh one: the erase's own effect is deliberately left
-/// unreported, because there is no admitted request left with which to learn it.
+/// An operation whose admission is gone cannot issue the resolution read either: the erase's own effect
+/// is deliberately left unreported, because there is no admitted request left with which to learn it.
 TEST(CASRefCatalogRemoval, FenceLossRemainsControlOutcomeWhenWinnerRemovesOrReplacesLife)
 {
     for (const bool replace : {false, true})
@@ -1408,12 +1427,9 @@ TEST(CASRefCatalogRemoval, FenceLossRemainsControlOutcomeWhenWinnerRemovesOrRepl
                 .incarnation = UInt128{8}};
         backend->replaceOnNextCatalogWrite(layout.refCatalogKey(), replacement);
 
-        const CasRefCatalog::CompletedRemovingDeleteResult result
-            = CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-                op, layout, CasRefCatalog::read(reader, layout), removing, ready_parent,
-                noAuthorityRefresh, noRetirementRecord, noRetirementRecord);
-
-        EXPECT_EQ(result.outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
+        EXPECT_EQ(
+            deleteConfirmedRemovingForTest(op, layout, CasRefCatalog::read(reader, layout), ready_parent, noAuthorityRefresh),
+            CasRefCatalog::ConfirmedRemovingDeleteOutcome::FencedOut);
         const RefCatalog current = CasRefCatalog::read(reader, layout).catalog;
         if (replace)
             EXPECT_EQ(current.entries, std::vector<CatalogEntry>{*replacement});
@@ -1424,7 +1440,7 @@ TEST(CASRefCatalogRemoval, FenceLossRemainsControlOutcomeWhenWinnerRemovesOrRepl
 
 /// A transient failure of the erase attempt is settled by the mandatory resolution read and reissued,
 /// never concluded from. Treating it as ordinary non-convergence would hide a real backend fault behind
-/// `ProofRefused`/`EntryChanged`; treating it as a landed erase would report a deletion nobody proved.
+/// `NoRowsLeft`; treating it as a landed erase would report a deletion nobody proved.
 TEST(CASRefCatalogRemoval, ATransientEraseFailureIsResolvedByAReadAndReissued)
 {
     auto backend = std::make_shared<WriteCountingBackend>();
@@ -1449,8 +1465,8 @@ TEST(CASRefCatalogRemoval, ATransientEraseFailureIsResolvedByAReadAndReissued)
     backend->failNextWriteWith(layout.refCatalogKey(), std::make_exception_ptr(
         Poco::TimeoutException("injected erase failure whose outcome never reached the caller")));
 
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     /// A blind reissue still performs a baseline read, a post-write read and a verification read,
     /// satisfying a bare count. The ORDER pins what a count cannot: the lost attempt's outcome is
@@ -1461,7 +1477,7 @@ TEST(CASRefCatalogRemoval, ATransientEraseFailureIsResolvedByAReadAndReissued)
     const std::vector<WriteCountingBackend::Verb> journal_since(
         full_journal.begin() + static_cast<ptrdiff_t>(journal_before), full_journal.end());
     using Verb = WriteCountingBackend::Verb;
-    EXPECT_EQ(journal_since, (std::vector<Verb>{Verb::Read, Verb::Write, Verb::Read, Verb::Write, Verb::Read}))
+    EXPECT_EQ(journal_since, (std::vector<Verb>{Verb::Read, Verb::Read, Verb::Write, Verb::Read, Verb::Write, Verb::Read}))
         << "got " << renderJournal(journal_since) << "; a baseline read, the lost attempt settled by the "
         << "engine's own resolution read BEFORE it is reissued, then the reissue settled by the loop's "
         << "mandatory resolution read -- not a blind reissue that happens to read more times";
@@ -1499,8 +1515,8 @@ TEST(CASRefCatalogRemoval, AConflictingEraseBacksOffBeforeItsRetry)
 
     refuseNextWrites(*backend, layout.refCatalogKey(), 2);
 
-    EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-        CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
     ASSERT_EQ(clock.sleeps.size(), 1u) << "the first refusal is retried at once, the second after a pause";
     EXPECT_TRUE(DB::Cas::tests::isConflictPause(clock.sleeps.front(), 2)) << "the pause after the second lost race";
     EXPECT_EQ(backend->writes(layout.refCatalogKey()), 4u)
@@ -1544,8 +1560,8 @@ TEST(CASRefCatalogRemoval, AWriterLandingDuringEveryBackoffCannotStarveTheErase)
         });
 
         refuseNextWrites(*backend, layout.refCatalogKey(), 2);
-        EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-            CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+        EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh),
+            CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
         EXPECT_EQ(clock.sleeps.size(), 1u) << "two refusals, the first retried at once, one pause, and the erase after it lands";
         EXPECT_EQ(external_writes, 1u);
 
@@ -1568,8 +1584,8 @@ TEST(CASRefCatalogRemoval, AWriterLandingDuringEveryBackoffCannotStarveTheErase)
         const uint64_t writes_after_seed = backend->writes(layout.refCatalogKey());
 
         refuseNextWrites(*backend, layout.refCatalogKey(), 2);
-        EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-            CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+        EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh),
+            CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
         EXPECT_EQ(clock.sleeps.size(), 1u);
         EXPECT_EQ(backend->writes(layout.refCatalogKey()) - writes_after_seed, 3u)
             << "the two refused erases and the erase after the pause";
@@ -1610,9 +1626,8 @@ TEST(CASRefCatalogRemoval, AConflictedEraseSendsTheNextWriteFromAReadTakenAfterT
     const size_t journal_before = backend->journalFor(layout.refCatalogKey()).size();
     refuseNextWrites(*backend, layout.refCatalogKey(), 2);
 
-    EXPECT_EQ(CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-        op, layout, snapshot, removing, ready_parent, noAuthorityRefresh, noRetirementRecord, noRetirementRecord).outcome,
-        CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, snapshot, ready_parent, noAuthorityRefresh),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     const std::vector<WriteCountingBackend::Verb> full_journal = backend->journalFor(layout.refCatalogKey());
     const std::vector<WriteCountingBackend::Verb> journal_since(
@@ -1622,22 +1637,22 @@ TEST(CASRefCatalogRemoval, AConflictedEraseSendsTheNextWriteFromAReadTakenAfterT
     const size_t pause_at = journal_sizes_at_pause.front() - journal_before;
     ASSERT_GE(pause_at, 1u);
     ASSERT_LT(pause_at + 1, journal_since.size()) << renderJournal(journal_since);
-    EXPECT_EQ(journal_since.front(), Verb::Write) << "the refused erase is sent first: " << renderJournal(journal_since);
+    EXPECT_EQ(journal_since.front(), Verb::Read) << "the lane reads before the refused erase: " << renderJournal(journal_since);
     EXPECT_EQ(journal_since[pause_at], Verb::Read)
         << "the pause is followed by the explicit catalog read: " << renderJournal(journal_since);
     EXPECT_EQ(journal_since[pause_at + 1], Verb::Write)
         << "and the next erase write comes from that read: " << renderJournal(journal_since);
 }
 
-/// The authority refresh before a retried erase runs right after the pause (none after the first refusal), before the
-/// catalog read the erase is conditioned on, so no request of its own sits between that read and the erase.
-TEST(CASRefCatalogRemoval, TheAuthorityRefreshBeforeARetriedEraseComesBeforeItsCatalogRead)
+/// Every erase attempt, the retried ones included, refreshes the authority after the lane's catalog read and before
+/// the write conditioned on that read, so an authority read before the pause or the wait for the lane never allows a write.
+TEST(CASRefCatalogRemoval, EachRetriedEraseRefreshesAuthorityAfterReadingItsLaneBase)
 {
     auto backend = std::make_shared<WriteCountingBackend>();
     DB::Cas::tests::FakeClock clock;
     CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
     requests.setNowFnForTest(clock.nowFn());
-    const Layout layout("erase-refresh-before-read");
+    const Layout layout("erase-refresh-after-read");
     std::vector<size_t> journal_sizes_at_pause;
     std::vector<size_t> journal_sizes_at_refresh;
     String timeline;
@@ -1664,35 +1679,31 @@ TEST(CASRefCatalogRemoval, TheAuthorityRefreshBeforeARetriedEraseComesBeforeItsC
     const size_t journal_before = backend->journalFor(layout.refCatalogKey()).size();
     refuseNextWrites(*backend, layout.refCatalogKey(), 2);
 
-    EXPECT_EQ(CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-        op, layout, snapshot, removing, ready_parent,
+    EXPECT_EQ(deleteConfirmedRemovingForTest(
+        op, layout, snapshot, ready_parent,
         [&]
         {
             timeline += 'F';
             journal_sizes_at_refresh.push_back(backend->journalFor(layout.refCatalogKey()).size());
-        },
-        noRetirementRecord, noRetirementRecord).outcome,
-        CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+        }),
+        CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     EXPECT_EQ(timeline, "FFPF")
         << "a refresh before the first erase, one before the second, retried at once, and one after the pause before the third";
     ASSERT_EQ(journal_sizes_at_pause.size(), 1u);
     ASSERT_EQ(journal_sizes_at_refresh.size(), 3u) << "one refresh per attempt";
-    EXPECT_EQ(journal_sizes_at_refresh.front(), journal_before) << "before the first erase";
-    EXPECT_EQ(journal_sizes_at_refresh.back(), journal_sizes_at_pause.front())
-        << "the second refresh follows the pause with no catalog request between them";
-    const std::vector<WriteCountingBackend::Verb> journal = backend->journalFor(layout.refCatalogKey());
-    const size_t refreshed_at = journal_sizes_at_refresh.back();
-    ASSERT_EQ(journal.size(), refreshed_at + 3) << renderJournal(journal);
+    EXPECT_EQ(journal_sizes_at_refresh.front(), journal_before + 1);
+    EXPECT_EQ(journal_sizes_at_refresh.back(), journal_sizes_at_pause.front() + 1);
+    const auto journal = backend->journalFor(layout.refCatalogKey());
     using Verb = WriteCountingBackend::Verb;
-    /// The retry after the first refusal is not paced, and its refresh still comes right before its catalog read.
-    const size_t first_retry_refreshed_at = journal_sizes_at_refresh[1];
-    ASSERT_LT(first_retry_refreshed_at + 1, journal.size()) << renderJournal(journal);
-    EXPECT_EQ(journal[first_retry_refreshed_at], Verb::Read) << "the first retry's catalog read: " << renderJournal(journal);
-    EXPECT_EQ(journal[first_retry_refreshed_at + 1], Verb::Write) << "and the erase on it: " << renderJournal(journal);
-    EXPECT_EQ(journal[refreshed_at], Verb::Read) << "the catalog read after the refresh: " << renderJournal(journal);
-    EXPECT_EQ(journal[refreshed_at + 1], Verb::Write) << "the erase on it: " << renderJournal(journal);
-    EXPECT_EQ(journal[refreshed_at + 2], Verb::Read) << "the read that resolves the erase: " << renderJournal(journal);
+    for (size_t refreshed_at : journal_sizes_at_refresh)
+    {
+        ASSERT_LT(refreshed_at, journal.size());
+        EXPECT_EQ(journal[refreshed_at - 1], Verb::Read);
+        EXPECT_EQ(journal[refreshed_at], Verb::Write);
+    }
+    EXPECT_EQ(journal.size(), journal_sizes_at_refresh.back() + 2);
+    EXPECT_EQ(journal.back(), Verb::Read);
 }
 
 /// A caller's liveness need not be a fact this loop can read. The GC drain's is a cached
@@ -1731,13 +1742,11 @@ TEST(CASRefCatalogRemoval, TheEraseLoopRefreshesItsLivenessBeforeEveryAttempt)
     const uint64_t writes_after_seed = backend->writes(layout.refCatalogKey());
     size_t refreshes = 0;
 
-    const CasRefCatalog::CompletedRemovingDeleteResult result
-        = CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-            op, layout, CasRefCatalog::read(reader, layout), removing, ready_parent,
-            [&] { ++refreshes; cached_authority = backend->admitted(); }, noRetirementRecord,
-            noRetirementRecord);
+    const auto outcome = deleteConfirmedRemovingForTest(
+        op, layout, CasRefCatalog::read(reader, layout), ready_parent,
+        [&] { ++refreshes; cached_authority = backend->admitted(); });
 
-    EXPECT_EQ(result.outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::FencedOut);
+    EXPECT_EQ(outcome, CasRefCatalog::ConfirmedRemovingDeleteOutcome::FencedOut);
     EXPECT_EQ(refreshes, 2u) << "once before the attempt it sent, once before the one it did not";
     EXPECT_EQ(backend->writes(layout.refCatalogKey()) - writes_after_seed, 1u)
         << "the one refused erase; the paced retry was abandoned before it reached the store";
@@ -1772,7 +1781,7 @@ TEST(CASRefCatalogRemoval, NonFenceAuthorityExceptionPropagatesBeforeEraseCas)
     const uint64_t writes_after_seed = backend->writes(layout.refCatalogKey());
 
     EXPECT_THROW(
-        deleteCompletedRemovingForTest(op, layout, removing, ready_parent,
+        deleteConfirmedRemovingForTest(op, layout, ready_parent,
             [] { throw std::runtime_error("injected authority-refresh failure before the first attempt"); }),
         std::runtime_error);
     EXPECT_EQ(backend->writes(layout.refCatalogKey()), writes_after_seed)
@@ -1811,7 +1820,7 @@ TEST(CASRefCatalogRemoval, NonFenceAuthorityExceptionPropagatesAfterARefusedEras
 
     size_t refreshes = 0;
     EXPECT_THROW(
-        deleteCompletedRemovingForTest(op, layout, removing, ready_parent, [&]
+        deleteConfirmedRemovingForTest(op, layout, ready_parent, [&]
         {
             ++refreshes;
             if (refreshes > 1)
@@ -1861,7 +1870,7 @@ TEST(CASRefCatalogRemoval, AStoreRefusalEndsTheEraseLoopInsteadOfRetryingIt)
     /// under the code the store gave, so an operator sees what the store actually said.
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::S3_ERROR, [&]
     {
-        (void)deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh);
+        (void)deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh);
     });
     EXPECT_EQ(backend->writes(layout.refCatalogKey()), writes_after_seed + 1)
         << "a refusal is terminal: the loop must not send a second erase";
@@ -1910,7 +1919,7 @@ TEST(CASRefCatalogRemoval, ACommitTheResolutionReadContradictsFailsRetryLaterIns
     String message;
     try
     {
-        (void)deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh);
+        (void)deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh);
         ADD_FAILURE() << "a commit the resolution read contradicts must not be reported as a deletion";
     }
     catch (const DB::Exception & e)
@@ -1922,6 +1931,50 @@ TEST(CASRefCatalogRemoval, ACommitTheResolutionReadContradictsFailsRetryLaterIns
     EXPECT_NE(message.find("reported committed"), String::npos) << message;
     EXPECT_NE(message.find(u128ToHex(removing.incarnation)), String::npos)
         << "the message must name the life still observed: " << message;
+}
+
+TEST(CASRefCatalogRemoval, ResolutionDetectsTheLastOldLifeOfACommittedBatch)
+{
+    auto backend = std::make_shared<WriteCountingBackend>();
+    auto requests = DB::Cas::tests::openRequestsForTest(backend);
+    auto op = requests.admit();
+    auto restorer = requests.admit();
+    const Layout layout("batch-contradicted");
+    const String key = layout.refCatalogKey();
+    const CatalogEntry a{.ns = RootNamespace{"a"}, .state = NsState::Removing, .incarnation = UInt128{1}, .removal_started_round = 0};
+    const CatalogEntry b{.ns = RootNamespace{"b"}, .state = NsState::Removing, .incarnation = UInt128{2}, .removal_started_round = 0};
+    CasFoldSeal parent;
+    for (const auto & row : {a, b})
+        parent.ref_lives[row.incarnation].cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 1}};
+    seedObject(op, key, encodeRefCatalog(RefCatalog{{a, b}}));
+    auto cut = CasRefCatalog::read(op, layout);
+    const auto writes_before = backend->writes(key);
+
+    bool restored = false;
+    backend->onWriteCommitted(key, [&]
+    {
+        backend->onWriteCommitted(key, {});
+        const auto after_erase = CasRefCatalog::read(restorer, layout);
+        ASSERT_TRUE(after_erase.catalog.entries.empty());
+        restored = std::holds_alternative<Committed>(
+            restorer.replace(key, encodeRefCatalog(RefCatalog{{b}}), *after_erase.etag, Retry::once()));
+    });
+
+    CasRefCatalog::CatalogDrainProgress progress;
+    const String contradiction = fmt::format("reported committed, but a complete resolution read still observed incarnation {}",
+        u128ToHex(b.incarnation));
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, contradiction, [&]
+    {
+        (void)CasRefCatalog::deleteConfirmedRemovingRows(op, layout, cut, parent, {}, {}, progress);
+    });
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(backend->writes(key), writes_before + 2) << "one GC write and one restore";
+    const RefCatalog remaining{{b}};
+    EXPECT_EQ(cut.catalog, remaining);
+    EXPECT_EQ(CasRefCatalog::read(restorer, layout).catalog, remaining);
+    EXPECT_EQ(progress.completed_erases, 2u);
+    EXPECT_EQ(progress.retired_lives, (std::vector<NamespaceLifeId>{
+        NamespaceLifeId::fromCatalogEntry(a.ns, a.incarnation), NamespaceLifeId::fromCatalogEntry(b.ns, b.incarnation)}));
 }
 
 /// Every erase is refused. Each request binds its own window, so the attempt cap ends the call: 100
@@ -1944,7 +1997,7 @@ TEST(CASRefCatalogRemoval, PerpetualConflictGivesUpAfterAHundredErases)
                 /// A genuine refused precondition never applies -- unlike `WriteCountingBackend::write`,
                 /// which both counts AND delegates to the real, LANDING write. Counting this attempt
                 /// through that base would apply it to storage and then lie about the outcome, which
-                /// made the erase loop's very first attempt land for real and see `Deleted` instead of
+                /// made the erase loop's very first attempt land for real and see `Committed` instead of
                 /// the perpetual conflict this backend's name promises. Count it here instead, and
                 /// return only the refusal.
                 ++refused_attempts;
@@ -1980,7 +2033,7 @@ TEST(CASRefCatalogRemoval, PerpetualConflictGivesUpAfterAHundredErases)
     String message;
     try
     {
-        (void)deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh);
+        (void)deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh);
         ADD_FAILURE() << "a permanently refused erase must not return an outcome";
     }
     catch (const DB::Exception & e)
@@ -2069,7 +2122,7 @@ TEST(CASRefCatalogRemoval, UnresolvedEraseOfAStoppedOwnerKeepsItsExit)
         {
             try
             {
-                (void)deleteCompletedRemovingForTest(op, layout, removing, readyParentForStopTests(), noAuthorityRefresh);
+                (void)deleteConfirmedRemovingForTest(op, layout, readyParentForStopTests(), noAuthorityRefresh);
             }
             catch (const DB::Exception & e)
             {
@@ -2109,7 +2162,7 @@ TEST(CASRefCatalogRemoval, StopDuringAConflictedErasesResolutionStartsNoNextDeci
         });
         DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::ABORTED, [&]
         {
-            (void)deleteCompletedRemovingForTest(op, layout, removing, readyParentForStopTests(), [&refreshes] { ++refreshes; });
+            (void)deleteConfirmedRemovingForTest(op, layout, readyParentForStopTests(), [&refreshes] { ++refreshes; });
         });
     }
     ASSERT_TRUE(stopped) << "premise: the erase conflicted and paused";
@@ -2551,10 +2604,8 @@ TEST(CASRefCatalog, AStaleHintCreateNamespaceStep1AdmitsANewIncarnation)
     ready_parent.ref_lives.emplace(observed.incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    const CatalogEntry removing{.ns = RootNamespace{"a"}, .state = NsState::Removing,
-                                .incarnation = observed.incarnation, .removal_started_round = 9};
-    ASSERT_EQ(deleteCompletedRemovingForTest(other, layout, removing, ready_parent, noAuthorityRefresh).outcome,
-              CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    ASSERT_EQ(deleteConfirmedRemovingForTest(other, layout, ready_parent, noAuthorityRefresh),
+              CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     const uint64_t reads_before = f.backend->getCount(layout.refCatalogKey());
     EXPECT_EQ(CasRefCatalog::createNamespace(pool_op, layout, 1, RootNamespace{"a"}, creator),
@@ -2583,10 +2634,8 @@ TEST(CASRefCatalog, ATrueRefusalCreateNamespaceStep1SeesASuperseder)
     ready_parent.ref_lives.emplace(observed.incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    const CatalogEntry removing{.ns = RootNamespace{"a"}, .state = NsState::Removing,
-                                .incarnation = observed.incarnation, .removal_started_round = 9};
-    ASSERT_EQ(deleteCompletedRemovingForTest(other, layout, removing, ready_parent, noAuthorityRefresh).outcome,
-              CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    ASSERT_EQ(deleteConfirmedRemovingForTest(other, layout, ready_parent, noAuthorityRefresh),
+              CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
     /// The store now carries no row for "a"; the pool's cache still holds its own stale "a" Live from
     /// the first `createNamespace` above. `createNamespace`'s own pre-check read is unconditional and
     /// always fresh, so if the rival lands its row BEFORE this call, the pre-check alone would already
@@ -2929,10 +2978,8 @@ TEST(CASRefCatalog, CreateNamespaceStep1NeverReinsertsAnErasedIncarnation)
         ready_parent.ref_lives.emplace(observed.incarnation, RefLifeFoldState{
             .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
             .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-        const CatalogEntry removing{.ns = RootNamespace{"a"}, .state = NsState::Removing,
-                                    .incarnation = observed.incarnation, .removal_started_round = 9};
-        ASSERT_EQ(deleteCompletedRemovingForTest(t.other, t.layout, removing, ready_parent, noAuthorityRefresh).outcome,
-                  CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+        ASSERT_EQ(deleteConfirmedRemovingForTest(t.other, t.layout, ready_parent, noAuthorityRefresh),
+                  CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
     };
 
     ASSERT_EQ(t.createA(), CasRefCatalog::NamespaceCreationOutcome::Live);
@@ -3102,11 +3149,8 @@ TEST(CASRefCatalog, AStaleHintAdmissionRefusalAdmitsWhenTheFreshCatalogHasRoom)
     ready_parent.ref_lives.emplace(full.entries[0].incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    const CatalogEntry removing{.ns = full.entries[0].ns, .state = NsState::Removing,
-                                .incarnation = full.entries[0].incarnation, .removal_started_round = 5};
-    ASSERT_EQ(CasRefCatalog::deleteCompletedRemovingAtSnapshot(other, layout, after_remove, removing, ready_parent,
-                  noAuthorityRefresh, noRetirementRecord, noRetirementRecord).outcome,
-              CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    ASSERT_EQ(deleteConfirmedRemovingForTest(other, layout, after_remove, ready_parent, noAuthorityRefresh),
+              CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     const CreatorFence creator{.server_root_id = "srv", .writer_epoch = 1, .fence_generation = 1};
     EXPECT_EQ(CasRefCatalog::createNamespace(pool_op, layout, gc_shards, RootNamespace{"fresh"}, creator),
@@ -3164,10 +3208,8 @@ TEST(CASRefCatalog, AStaleHintCasAdmitEntryAdmitsWhenTheStoreHasRoom)
     ready_parent.ref_lives.emplace(a.incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    const CatalogEntry removing{.ns = a.ns, .state = NsState::Removing,
-                                .incarnation = a.incarnation, .removal_started_round = 5};
-    ASSERT_EQ(deleteCompletedRemovingForTest(other, layout, removing, ready_parent, noAuthorityRefresh).outcome,
-              CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    ASSERT_EQ(deleteConfirmedRemovingForTest(other, layout, ready_parent, noAuthorityRefresh),
+              CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     const uint64_t reads_before = f.backend->getCount(layout.refCatalogKey());
     EXPECT_NO_THROW(CasRefCatalog::casAdmitEntry(pool_op, layout, 1, liveEntry("a", 2)));
@@ -3191,10 +3233,8 @@ TEST(CASRefCatalogDeathTest, AStaleHintCasAdmitEntryAdmitsWhenTheStoreHasRoomAbo
     ready_parent.ref_lives.emplace(a.incarnation, RefLifeFoldState{
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
-    const CatalogEntry removing{.ns = a.ns, .state = NsState::Removing,
-                                .incarnation = a.incarnation, .removal_started_round = 5};
-    ASSERT_EQ(deleteCompletedRemovingForTest(other, layout, removing, ready_parent, noAuthorityRefresh).outcome,
-              CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+    ASSERT_EQ(deleteConfirmedRemovingForTest(other, layout, ready_parent, noAuthorityRefresh),
+              CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
 
     /// The lane's re-render on a fresh read cannot rescue this, because constructing the
     /// `LOGICAL_ERROR` for the hint's own duplicate aborts before the reread ever happens.
@@ -3592,7 +3632,8 @@ TEST(CASRefCatalog, AFaultSettledConflictRestartsTheCleanLossCount)
         requests.setNowFnForTest(clock.nowFn());
         requests.setSleepFnForTest(clock.sleepFn());
         CasOperation op = requests.admit();
-        CasOperation writer = requests.admit();
+        auto external = DB::Cas::tests::openRequestsForTest(backend);
+        CasOperation writer = external.admit();
         const Layout layout("erase-fault-between");
         const CatalogEntry removing{
             .ns = RootNamespace{"a"},
@@ -3617,8 +3658,8 @@ TEST(CASRefCatalog, AFaultSettledConflictRestartsTheCleanLossCount)
                 backend->injectAmbiguousWrite(layout.refCatalogKey());
             inside = false;
         });
-        EXPECT_EQ(deleteCompletedRemovingForTest(op, layout, removing, ready_parent, noAuthorityRefresh),
-            CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
+        EXPECT_EQ(deleteConfirmedRemovingForTest(op, layout, ready_parent, noAuthorityRefresh),
+            CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
         EXPECT_EQ(moves, 3) << "premise: clean, fault-settled, clean";
         EXPECT_EQ(clock.sleeps.size(), 1u);
     }
@@ -3725,7 +3766,7 @@ TEST(CASRefCatalog, ASubmissionAfterAPauseReadsInsteadOfStartingFromTheCache)
             EXPECT_EQ(e.state, NsState::Removing) << e.ns.string();
 }
 
-TEST(CASRefCatalog, TheGCEraseRacesTheLaneAsItRacesEverything)
+TEST(CASRefCatalog, TheGCEraseQueuesBehindDDLAndPublishesItsCatalogToTheNextWriter)
 {
     PoolAndExternal f(std::make_shared<CountingBackend>());
     const Layout layout("p");
@@ -3748,13 +3789,11 @@ TEST(CASRefCatalog, TheGCEraseRacesTheLaneAsItRacesEverything)
         .coverage = RefCoverage{.classification = CoverageClass::Folded, .last_folded_ref_id = RefTxnId{1, 2}},
         .cleanup_evidence = RefCleanupEvidence{.remove_txn_id = RefTxnId{1, 2}}});
 
-    /// The erase runs on an open plane of the same pool while a lane holder is parked in its write:
-    /// it does not wait.
     CasRequests open_plane(f.backend, Fence::open(), f.clock.nowFn(), f.clock.sleepFn(), &f.hot_keys, DB::Cas::kDefaultRequestWindowMs);
     CasOperation erase_op = open_plane.admit();
     std::latch parked(1);
     std::latch release(1);
-    int seen = 0;
+    std::atomic<int> seen = 0;
     f.backend->onBeforeWrite(layout.refCatalogKey(), [&]
     {
         if (seen++ != 0)
@@ -3764,25 +3803,39 @@ TEST(CASRefCatalog, TheGCEraseRacesTheLaneAsItRacesEverything)
     });
     std::thread holder([&]
     {
-        CasRefCatalog::casUpdate(pool_op, layout, [](const RefCatalog & cur) { return cur; });
+        CasRefCatalog::casAdmitEntry(pool_op, layout, 1, liveEntry("b", 2));
     });
     parked.wait();
-    const auto result = CasRefCatalog::deleteCompletedRemovingAtSnapshot(
-        erase_op, layout, CasRefCatalog::read(other, layout), removing, ready_parent, noAuthorityRefresh,
-        noRetirementRecord, noRetirementRecord);
-    EXPECT_EQ(result.outcome, CasRefCatalog::CompletedRemovingDeleteOutcome::Deleted);
-    EXPECT_EQ(f.hot_keys.queueDepthForTest(layout.refCatalogKey()), 1u) << "the holder is still parked";
+    const auto cut = CasRefCatalog::read(other, layout);
+    std::exception_ptr failure;
+    std::thread gc([&]
+    {
+        try
+        {
+            EXPECT_EQ(deleteConfirmedRemovingForTest(erase_op, layout, cut, ready_parent, noAuthorityRefresh),
+                CasRefCatalog::ConfirmedRemovingDeleteOutcome::Committed);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (f.hot_keys.queueDepthForTest(layout.refCatalogKey()) != 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(f.hot_keys.queueDepthForTest(layout.refCatalogKey()), 2u);
+    EXPECT_EQ(seen.load(), 1);
     release.count_down();
     holder.join();
+    gc.join();
+    ASSERT_FALSE(failure);
     f.backend->onBeforeWrite(layout.refCatalogKey(), {});
 
-    /// The pool's next submission pays exactly one resolve read and one retry write for the erase.
-    const uint64_t reads_before = f.backend->getCount(layout.refCatalogKey());
-    const uint64_t writes_before = f.backend->writeCount(layout.refCatalogKey());
+    const auto reads = f.backend->getCount(layout.refCatalogKey());
+    const auto writes = f.backend->writeCount(layout.refCatalogKey());
     CasRefCatalog::casAdmitEntry(pool_op, layout, 1, liveEntry("c", 3));
-    EXPECT_LE(f.backend->getCount(layout.refCatalogKey()) - reads_before, 1u);
-    EXPECT_LE(f.backend->writeCount(layout.refCatalogKey()) - writes_before, 2u);
-    const uint64_t reads_after = f.backend->getCount(layout.refCatalogKey());
-    CasRefCatalog::casAdmitEntry(pool_op, layout, 1, liveEntry("d", 4));
-    EXPECT_EQ(f.backend->getCount(layout.refCatalogKey()), reads_after) << "the one after starts from the cache";
+    EXPECT_EQ(f.backend->getCount(layout.refCatalogKey()), reads);
+    EXPECT_EQ(f.backend->writeCount(layout.refCatalogKey()), writes + 1);
+    EXPECT_EQ(CasRefCatalog::read(other, layout).catalog.entries,
+        (std::vector<CatalogEntry>{liveEntry("b", 2), liveEntry("c", 3), liveEntry("keep", 1)}));
 }

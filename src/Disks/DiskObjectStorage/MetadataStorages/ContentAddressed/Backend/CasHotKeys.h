@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasWriteResult.h>
 #include <Common/CacheBase.h>
+#include <base/defines.h>
 #include <base/types.h>
 
 #include <condition_variable>
@@ -25,7 +26,7 @@ class CasOperation;
 /// key used to race every other, and each lost race cost a read, a refused write, a resolve read and a
 /// growing sleep. `submit` takes a FIFO ticket for the key, waits its turn re-checking the caller's
 /// own fence, lease and deadline, obtains a base (the cache's object, else the engine's own read),
-/// runs the caller's `decide` on it, lands the candidate through the engine's `replace` or `create`
+/// runs the caller's `decide_new_content` on it, lands the candidate through the engine's `replace` or `create`
 /// on the caller's own operation and thread, and returns the engine's result. The caller keeps the
 /// retry loop: a `Conflict` is a lost race against another server, and the caller submits again after
 /// `Retry::conflictBackoff` with `Start::Read`. Such a `Conflict` on a fresh read is returned unsettled
@@ -33,14 +34,14 @@ class CasOperation;
 ///
 /// The cache is a hint and never a source of truth: every write against it is conditional on its
 /// etag, so a stale entry costs one 412 and one resolve read, on which the hold decides and writes
-/// again at once (unless the 412 settled a transport fault); and a verdict a `decide` renders on it
+/// again at once (unless the 412 settled a transport fault); and a verdict a `decide_new_content` renders on it
 /// (a refusal by exception, or "nothing to write") is never delivered, because a refusal without a
 /// write is the one thing a 412 cannot correct -- the entry is dropped, the key is read, and the
-/// `decide` runs again on the read. Any other answer to a write decided on a hint is delivered as it
+/// `decide_new_content` runs again on the read. Any other answer to a write decided on a hint is delivered as it
 /// is: it is a fact about the store, and the caller's ordinary retry learns the rest.
 ///
 /// One instance per pool, shared by its three request planes; a `CasRequests` built without one owns
-/// a private instance with no cache. Every callback (`decide`, a `Liveness` closure, a backend hook)
+/// a private instance with no cache. Every callback (`decide_new_content`, a `Liveness` closure, a backend hook)
 /// runs with `mutex` released: the mutex is a leaf that calls nothing.
 class CasHotKeys
 {
@@ -53,25 +54,25 @@ public:
 
     /// The caller's mutation of `key`, the engine's own decide shape: the candidate bytes to write over
     /// `base`, nothing (`Declined`), or a refusal by exception. `base` is absent when the key does not
-    /// exist; a caller that refuses to bootstrap throws there. A `decide` may be run twice, and a
+    /// exist; a caller that refuses to bootstrap throws there. A `decide_new_content` may be run twice, and a
     /// later run on a fresh read is the decision that counts; it issues no write through this lane;
-    /// its reads go through `op`; it reads `base->bytes` and never `base->etag`.
+    /// the lane owns the write precondition. A Start::Read decision may retain the ETag with its read snapshot.
     using Decide = std::function<std::optional<String>(const std::optional<Object> &)>;
 
-    /// One hold on `key`: wait for the turn, obtain a base, run `decide`, one engine write, remember; a
-    /// clean `Conflict` on a cached base adds one more `decide` and write on the resolve read.
+    /// One hold on `key`: wait for the turn, obtain a base, run `decide_new_content`, one engine write, remember; a
+    /// clean `Conflict` on a cached base adds one more `decide_new_content` and write on the resolve read.
     /// The wait ends at the window of `policy`, or its earlier lease, taken at entry; the base read and
     /// the write each bind their own. Returns the engine's own result for that write, except that a clean
     /// `Conflict` on a fresh read that the caller retries (`OnLoss::SubmitAgain`, not a single attempt) is not
     /// settled and carries `NotObserved`; it
-    /// propagates a `decide`'s exception as `readModifyWrite` does, never from a cached base.
+    /// propagates a `decide_new_content`'s exception as `readModifyWrite` does, never from a cached base.
     /// `Start::Read` skips the cache: a caller that paused since its last submission must not write on a
     /// body another holder remembered during that pause.
     enum class Start : uint8_t { CacheOrRead, Read };
     /// `OnLoss::End`: the caller will not submit again after a lost race, so a refusal is settled, as under a
     /// single attempt, and the caller learns what won.
     enum class OnLoss : uint8_t { SubmitAgain, End };
-    WriteResult submit(const String & key, CasOperation & op, const Retry & policy, const Decide & decide,
+    WriteResult submit(const String & key, CasOperation & op, const Retry & policy, const Decide & decide_new_content,
                        Start start = Start::CacheOrRead, OnLoss on_loss = OnLoss::SubmitAgain);
 
     /// Items in the key's queue, the holder included; 0 for a key with no lane.
@@ -84,8 +85,8 @@ public:
     /// TEST SEAM: runs under `mutex` after the key's lane was found or created and before the item
     /// is queued; a throw here is the enqueue's allocation failing.
     std::function<void()> enter_after_lane_hook_for_test;
-    /// TEST SEAM: runs inside `remember` before the cache is filled; a throw here is the fill failing.
-    std::function<void()> cache_fill_hook_for_test;
+    /// TEST SEAM: replaces the allocation and copy of the cache-owned object.
+    std::function<Object(const String &, const Etag &)> copy_for_cache_for_test;
 
 private:
     /// One queued submission, on its caller's stack: the caller's own guard is the only thing that
@@ -116,16 +117,17 @@ private:
     };
     using Cache = CacheBase<String, Remembered, std::hash<String>, RememberedWeight>;
 
-    WriteResult hold(const String & key, CasOperation & op, const Retry & policy, const Decide & decide, Start start, OnLoss on_loss);
+    WriteResult hold(const String & key, CasOperation & op, const Retry & policy, const Decide & decide_new_content, Start start,
+                     OnLoss on_loss);
     void leave(const String & key, Item & item, bool entered_hold, uint64_t entered_ms, CasOperation & op) noexcept;
 
     std::optional<Object> cached(const String & key) const;
-    void remember(const String & key, Object object) noexcept;
+    void remember(const String & key, const String & bytes, const Etag & etag) noexcept;
     void forget(const String & key) noexcept;
 
     mutable std::mutex mutex;                        /// `mutable` for the const test seams
-    uint64_t next_ticket = 0;                        /// guarded by `mutex`; the holder's identity in the log line
-    std::unordered_map<String, Lane> lanes;          /// guarded by `mutex`
+    uint64_t next_ticket TSA_GUARDED_BY(mutex) = 0;  /// the holder's identity in the log line
+    std::unordered_map<String, Lane> lanes TSA_GUARDED_BY(mutex);
     const uint64_t cache_budget_bytes;
     /// The last known object per key. Its synchronization is its own; it is read and written with
     /// `mutex` released. Null when the budget is 0.

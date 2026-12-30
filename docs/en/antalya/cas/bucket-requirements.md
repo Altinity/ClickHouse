@@ -157,7 +157,7 @@ Status is in [supported stores](#platform-support). What you must do:
 Limits to plan for:
 
 - GCS limits writes to one object name to about one per second (Google does not publish the value). The pool catalog `cas/ref_catalog` is one name.
-- Creating a table's namespace writes the catalog twice, at `CREATE TABLE` or at the first write to the table. `DROP TABLE` writes it once, and `GC` writes it once more when it erases the row. Plan for about one catalog write per second per pool. Inserts, merges and mutations do not write it.
+- Creating a table's namespace writes the catalog twice, at `CREATE TABLE` or at the first write to the table. `DROP TABLE` writes it once. Later, `GC` erases the rows of all dropped tables that are ready for cleanup in one write. Plan for about one catalog write per second per pool. Inserts, merges and mutations do not write it.
 - Raise the write rate gradually: Google advises no faster than doubling in 20 minutes. `429`, `408` and `5xx` answers are retried.
 - GCS has no `UploadPartCopy`. A `BACKUP` to an `S3(...)` destination on the same endpoint then copies through the server, which is slower but correct. See [backup](/antalya/cas/operations/backup).
 - When the bucket is far from the server, put a `cache` disk in front of the `CAS` disk. A `CAS` disk with no `cache` disk in front pays one round trip per column file.

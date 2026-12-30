@@ -143,7 +143,7 @@ Keys ending in `_microseconds` are durations. Keys starting with `is_` are `0` o
 
 | `phase` | Key | Meaning |
 |---|---|---|
-| `ReconcileNamespaceCatalog` | `removing_rows_erased` | Catalog rows in state `Removing` erased because their removal finished. Set also when the phase throws. |
+| `ReconcileNamespaceCatalog` | `removing_rows_erased` | Catalog rows in state `Removing` this server erased because the adopted fold seal confirms their removal. A row that another leader erased first does not count. If the outcome of a write stays unknown, the value can be too high or too low by the rows of that write. Set also when the phase throws. |
 | `ReconcileNamespaceCatalog` | `creating_rows_cancelled` | Catalog rows in state `Creating` cancelled because the creator's mount lease shows it cannot finish. |
 | `CheckMountLeases` | `mounts_live` | Mount leases that renewed or are still inside the observation window, so they cannot be fenced yet. |
 | `CheckMountLeases` | `mounts_released` | Mount leases their server released cleanly. |

@@ -5,6 +5,7 @@
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/UniqueLock.h>
 #include <Common/logger_useful.h>
 #include <base/defines.h>
 
@@ -56,7 +57,7 @@ CasHotKeys::~CasHotKeys()
     chassert(lanes.empty());
 }
 
-WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retry & policy, const Decide & decide, Start start,
+WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retry & policy, const Decide & decide_new_content, Start start,
                                OnLoss on_loss)
 {
     /// The wait has its own end, taken here; each request after it binds its own window.
@@ -126,7 +127,7 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
         /// Read outside the mutex, as `leave` already does: the mutex is a leaf that calls nothing,
         /// and `now_ms` is a closure the pool injects, not a fixed clock.
         const uint64_t now = op.owner.now_ms();
-        std::unique_lock lock(mutex);
+        UniqueLock lock(mutex);
         if (leaving)
             return std::move(*leaving);   /// the lock is released before the guard erases the item
         Lane & lane = lanes.at(key);
@@ -137,10 +138,10 @@ WriteResult CasHotKeys::submit(const String & key, CasOperation & op, const Retr
             break;
         }
         /// The slice also bounds how late the waiter notices its own fence or deadline; a handover wakes it at once.
-        lane.cv.wait_for(lock, kOwnerStopSlice);
+        lane.cv.wait_for(lock.getUnderlyingLock(), kOwnerStopSlice);
     }
     ProfileEvents::increment(ProfileEvents::CASHotKeyQueueWaitMicroseconds, (op.owner.now_ms() - entered_ms) * 1000);
-    return hold(key, op, policy, decide, start, on_loss);
+    return hold(key, op, policy, decide_new_content, start, on_loss);
 }
 
 void CasHotKeys::leave(const String & key, Item & item, bool entered_hold, uint64_t entered_ms, CasOperation & op) noexcept
@@ -195,7 +196,7 @@ void CasHotKeys::leave(const String & key, Item & item, bool entered_hold, uint6
     }
 }
 
-WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry & policy, const Decide & decide, Start start,
+WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry & policy, const Decide & decide_new_content, Start start,
                              OnLoss on_loss)
 {
     /// Every write of this hold, and its base read, are one submission's: they share one record of what was sent.
@@ -236,7 +237,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     throwIfBackgroundStopped();
     try
     {
-        candidate = decide(base);
+        candidate = decide_new_content(base);
         verdict_on_hint = from_cache && !candidate;
     }
     catch (...)
@@ -244,7 +245,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
         if (!from_cache)
             throw;
         /// A stopped background owner's exception says nothing about the hint, so it is not worth a reread. A
-        /// lost admission `decide` may have thrown on goes first: the reread's own gate reports it. A killed
+        /// lost admission `decide_new_content` may have thrown on goes first: the reread's own gate reports it. A killed
         /// query rereads, as a healthy read is never refused.
         if (op.admitted())
             if (auto stop = backgroundStopRequested())
@@ -254,7 +255,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     if (verdict_on_hint)
     {
         /// A verdict rendered on a hint proves only that a hint is not a proof: the entry is dropped,
-        /// the key is read, and what the `decide` does on the read is the result. A read the caller's
+        /// the key is read, and what the `decide_new_content` does on the read is the result. A read the caller's
         /// own gate refuses is that give-up, as for any caller that cannot read.
         forget(key);
         ProfileEvents::increment(ProfileEvents::CASHotKeyCacheVerdictsReread);
@@ -262,12 +263,12 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
             return *refused;
         from_cache = false;
         throwIfBackgroundStopped();
-        candidate = decide(base);
+        candidate = decide_new_content(base);
     }
     const auto declined = [&]
     {
         if (base)
-            remember(key, *base);
+            remember(key, base->bytes, base->etag);
         return Declined{state.last_seen};
     };
     const bool retried_after_a_pause = on_loss == OnLoss::SubmitAgain && !policy.single_attempt;
@@ -305,14 +306,14 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
             base = *object;
         from_cache = false;
         throwIfBackgroundStopped();
-        candidate = decide(base);
+        candidate = decide_new_content(base);
         if (!candidate)
             return declined();
         result = write();
     }
 
     std::visit(detail::Overload{
-        [&](const Committed & committed) { remember(key, Object{*candidate, committed.etag}); },
+        [&](const Committed & committed) { remember(key, *candidate, committed.etag); },
         [&](const Conflict & conflict)
         {
             /// A caller that retries a `Conflict` pauses first, and a body read before that pause would
@@ -320,7 +321,7 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
             const bool retried = retried_after_a_pause && !conflict.observed_stop;
             const auto * object = std::get_if<Object>(&conflict.seen);
             if (object && !retried)
-                remember(key, *object);
+                remember(key, object->bytes, object->etag);
             else
                 forget(key);
         },
@@ -339,24 +340,23 @@ std::optional<Object> CasHotKeys::cached(const String & key) const
     return std::nullopt;
 }
 
-void CasHotKeys::remember(const String & key, Object object) noexcept
+void CasHotKeys::remember(const String & key, const String & bytes, const Etag & etag) noexcept
 {
     if (!cache)
         return;
     try
     {
-        if (cache_fill_hook_for_test)
-            cache_fill_hook_for_test();
         /// Computed here, where a throw (allocation, `Etag::render`) is still just a failed fill: never
         /// zero, since the key, the incarnation and the containers weigh something even when the object
         /// is empty, so the byte budget bounds the entry count as well as the bytes.
-        const size_t weight = key.size() + object.bytes.size() + object.etag.render().size() + 64;
+        const size_t weight = key.size() + bytes.size() + etag.render().size() + 64;
         /// An object above the budget is not a hint worth evicting everything else for.
         if (weight > cache_budget_bytes)
         {
             forget(key);
             return;
         }
+        Object object = copy_for_cache_for_test ? copy_for_cache_for_test(bytes, etag) : Object{bytes, etag};
         auto remembered = std::make_shared<Remembered>(Remembered{std::move(object), weight});
         cache->set(key, remembered);
     }

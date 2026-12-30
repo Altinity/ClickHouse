@@ -122,61 +122,53 @@ public:
         CasOperation & op, const Layout & layout, const CatalogEntry & observed,
         uint64_t removal_started_round, const Retry & policy = Retry::standard());
 
-    /// Outcome of the only fold-authorized catalog deletion. A refusal never writes the catalog.
-    enum class CompletedRemovingDeleteOutcome : uint8_t
+    /// Outcome of the only fold-authorized catalog deletion.
+    enum class ConfirmedRemovingDeleteOutcome : uint8_t
     {
-        Deleted,
-        ProofRefused,
-        EntryChanged,
+        Committed,
+        NoRowsLeft,
         FencedOut,
     };
 
-    struct CompletedRemovingDeleteResult
+    /// What a drain did so far. It grows while `deleteConfirmedRemovingRows` runs and stays valid after it throws.
+    struct CatalogDrainProgress
     {
-        CompletedRemovingDeleteOutcome outcome;
-        /// Present only when a mandatory fresh catalog read proves that the exact observed life is no
-        /// longer cataloged, whether this actor's erase committed or another actor removed/replaced it.
-        std::optional<NamespaceLifeId> invalidated_life;
-        /// The catalog cut this call ends on. After an attempted erase it is the mandatory resolution
-        /// read's snapshot, which the GC drain feeds directly into its next deterministic selection.
-        /// On `FencedOut` it is instead the cut the call was GIVEN: an operation whose admission is
-        /// gone cannot issue the resolution read, so the erase's own effect is left unreported. Proof
-        /// refusal performs no read at all and leaves this absent.
-        std::optional<Snapshot> catalog_snapshot;
-
-        bool operator==(CompletedRemovingDeleteOutcome expected) const { return outcome == expected; }
+        /// Lives that are gone from the catalog: the erased `Removing` rows, whoever erased or replaced them, and the
+        /// `Creating` rows the drain cancelled.
+        std::vector<NamespaceLifeId> retired_lives;
+        /// `Removing` rows this drain erased: the acknowledged erases, and the rows found absent after a write of the
+        /// same call whose outcome stayed unknown. A row found absent after refused writes only is another actor's
+        /// erase and is not counted, nor is a row that a successor of the same name replaced.
+        uint64_t completed_erases = 0;
     };
 
-    /// Exact-CAS-deletes `observed` only when it is a complete `Removing` row and the authoritative
-    /// adopted parent carries cleanup evidence, but no hold, in the row keyed by the same opaque life
-    /// id. The whole parent seal is consumed so a caller cannot separate the life id from its proof or
-    /// reduce the proof to a caller-computed boolean. `op`'s admission is checked after every fresh
-    /// catalog read and before every attempted erase. The erase is conditioned on the incarnation of
-    /// `catalog_snapshot`, and the mandatory resolution snapshot is returned in the result so a
-    /// catalog-only drain can select the next row without an intervening read.
+    /// A `Removing` row whose removal `adopted_parent` confirms: the seal has `cleanup_evidence` for the same life and no
+    /// hold. The objects of that life may still be in the store.
+    static bool isConfirmedRemoving(const CatalogEntry & entry, const CasFoldSeal & adopted_parent);
+
+    /// Erases every row that `isConfirmedRemoving` accepts in one conditional write. Each attempt runs in the hot-key
+    /// lane of `cas/ref_catalog`, where it reads the catalog and selects the batch again.
     ///
-    /// `refresh_authority` runs once before every attempt: before the first one's checks, and for each
-    /// later one right after its pause, before the catalog read that attempt is conditioned on, unless
-    /// a background owner stopped during that pause. It is not a verdict -- the verdict stays `op.admitted()` -- but that liveness may be
-    /// a cached flag its holder refreshes from a fact this loop cannot see, and one reading taken
-    /// before the first erase must not authorise the rest. A caller whose liveness needs no refresh
-    /// passes a no-op and says so.
+    /// Both callbacks run inside that lane: local DDL on the catalog waits for them, and neither may write the
+    /// catalog through it, because that write would wait for its own caller. In detail:
+    ///  - `refresh_authority` runs in every attempt, between the catalog read and the write, for a caller whose
+    ///    liveness is a cached flag. It must bound its requests by the `Retry` it receives. A refresh that cannot
+    ///    prove authority must leave `op` unadmitted; the attempt then sends nothing.
+    ///  - `before_erase` runs once per life in one call, before the first write that could erase its row. If it
+    ///    throws, that write is not sent. A later call announces the life again.
     ///
-    /// `before_erase`, when set, receives the life once, after admission is confirmed and before the
-    /// first erase is sent. It lets a caller record the retirement while the row still exists: a
-    /// record made after the erase leaves a window in which the life is gone but unrecorded. An
-    /// exception from it propagates and no erase is sent. A caller that records nothing passes an empty
-    /// function and says so.
+    /// `catalog` is replaced by the last complete catalog this call read, also when the call throws.
     ///
-    /// `erase_acknowledged`, when set, receives the life once the store acknowledged its erase, before
-    /// the resolution read: that read may throw, or the call may end `FencedOut` or `EntryChanged`, and
-    /// a caller counting completed erases must not lose this one.
-    static CompletedRemovingDeleteResult deleteCompletedRemovingAtSnapshot(
-        CasOperation & op, const Layout & layout, Snapshot catalog_snapshot,
-        const CatalogEntry & observed, const CasFoldSeal & authoritative_parent,
-        const std::function<void()> & refresh_authority,
-        const std::function<void(const NamespaceLifeId &)> & before_erase,
-        const std::function<void(const NamespaceLifeId &)> & erase_acknowledged);
+    /// Returns `Committed` when the store acknowledged the write, `NoRowsLeft` when nothing was eligible or every
+    /// selected life was gone without an acknowledgement, and `FencedOut` when `op` lost its admission. A batch sent
+    /// before the loss can still commit. Throws `NETWORK_ERROR` when the outcome of a write stays unknown, when the
+    /// batch still conflicts after `kCasMaxDecisions` attempts, or when the read after an acknowledged write still
+    /// finds an erased life. A store refusal keeps the store's own code, and an exception of a callback propagates
+    /// unchanged.
+    static ConfirmedRemovingDeleteOutcome deleteConfirmedRemovingRows(
+        CasOperation & op, const Layout & layout, Snapshot & catalog, const CasFoldSeal & adopted_parent,
+        const std::function<void(const Retry &)> & refresh_authority,
+        const std::function<void(const NamespaceLifeId &)> & before_erase, CatalogDrainProgress & progress);
 
     /// Outcome of exact stalled-creation cancellation, the only other exported deletion shape.
     enum class StalledCreatingCancelOutcome : uint8_t

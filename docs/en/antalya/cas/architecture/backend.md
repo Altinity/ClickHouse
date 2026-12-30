@@ -68,7 +68,7 @@ A write ends as one of `Committed`, `Declined`, `Conflict`, `Refused` or `GaveUp
 | Backoff after a fault | uniform in `[0, min(5000, 200 << (attempt - 1))]` ms |
 | Window of one request | `cas_request_window_ms`, counted from the start of that request |
 | Budget of one HTTP attempt | `cas_attempt_timeout_ms` |
-| Decisions of one conditional update | at most 100; then `NETWORK_ERROR`, message `did not converge after 100 decisions` |
+| Decisions of one conditional update | at most 100; then `NETWORK_ERROR`, message `did not converge after 100 decisions`. For `cas/ref_catalog` the message says `submissions`, or `attempts` when `GC` erases rows |
 | Recovery walks of a table | at most 8; the eighth failure surfaces its own error |
 | Blob publication attempts | at most 8 (`CasPartWriteTxn.cpp`); each retry publishes a fresh envelope |
 
@@ -87,7 +87,7 @@ Profile events: `CASRequestReissue` counts every retry the engine admits, includ
 `CasHotKeys` (`CasHotKeys.h`) is a per-pool write lane for a key that many writers of one server update. The ref catalog (`cas/ref_catalog`) uses it. Compare-and-swap is needed only against other servers, so the lane orders the writers inside one server:
 
 - One conditional write per key is in flight at a time. Waiters take a FIFO ticket and re-check their own fence, lease and deadline while they wait.
-- The lane caches the last object it saw per key. The cache is a hint: a stale entry costs one `412` and one read to resolve.
+- The lane caches the last object it saw per key. The cache is a hint: a stale entry costs one `412` and one read to resolve. If copying an acknowledged write into the cache runs out of memory, the lane drops the hint and still returns `Committed` to the caller.
 - A `Conflict` is a lost race against another server. The caller submits again after `Retry::conflictBackoff`, starting with a read.
 
 GCS limits repeated writes to one object name to about one per second. The catalog is the only name written often enough to meet it: twice at namespace creation and once at `DROP`. A ref-log transaction creates a new key, so it never repeats a name.
