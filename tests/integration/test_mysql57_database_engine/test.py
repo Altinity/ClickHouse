@@ -1053,8 +1053,16 @@ def test_restart_server(started_cluster):
         assert "test_table" in clickhouse_node.query("SHOW TABLES FROM test_restart")
 
         with PartitionManager() as pm:
-            pm.partition_instances(
-                clickhouse_node, mysql_node, action="REJECT --reject-with tcp-reset"
+            # Only ClickHouse opens connections here, so blocking its outgoing packets is enough.
+            # Don't add rules inside the MySQL container: its image only has the legacy iptables
+            # 1.4.21, which can't initialize the `filter` table on newer hosts (Ubuntu 26.04).
+            pm.add_rule(
+                {
+                    "instance": clickhouse_node,
+                    "destination": mysql_node.ip_address,
+                    "protocol": "tcp",
+                    "action": "REJECT --reject-with tcp-reset",
+                }
             )
             clickhouse_node.restart_clickhouse()
             clickhouse_node.query_and_get_error_with_retry(
