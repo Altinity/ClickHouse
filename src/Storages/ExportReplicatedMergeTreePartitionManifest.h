@@ -198,6 +198,11 @@ struct ExportReplicatedMergeTreePartitionManifest
     /// JSON array means a source without a partition key. Absent for a task scheduled by a version that did not store it.
     std::optional<String> iceberg_partition_source;
 
+    /// The metadata version of the source table that the export was accepted with. A replica that has not applied this
+    /// version yet validates the export against an older schema, so a schema failure on it is not deterministic and must
+    /// not fail the whole task. Absent for a task scheduled by a version that did not store it.
+    std::optional<Int32> source_metadata_version;
+
     std::string toJsonString() const
     {
         Poco::JSON::Object json;
@@ -252,6 +257,8 @@ struct ExportReplicatedMergeTreePartitionManifest
             json.set("check_destination_schema_staleness_ms", *check_destination_schema_staleness_ms);
         if (min_bytes_to_use_direct_io)
             json.set("min_bytes_to_use_direct_io", *min_bytes_to_use_direct_io);
+        if (source_metadata_version)
+            json.set("source_metadata_version", *source_metadata_version);
         std::ostringstream oss;     // STYLE_CHECK_ALLOW_STD_STRING_STREAM
         oss.exceptions(std::ios::failbit);
         Poco::JSON::Stringifier::stringify(json, oss);
@@ -373,6 +380,11 @@ struct ExportReplicatedMergeTreePartitionManifest
         if (json->has("min_bytes_to_use_direct_io"))
         {
             manifest.min_bytes_to_use_direct_io = json->getValue<UInt64>("min_bytes_to_use_direct_io");
+        }
+
+        if (json->has("source_metadata_version"))
+        {
+            manifest.source_metadata_version = json->getValue<Int32>("source_metadata_version");
         }
 
         return manifest;

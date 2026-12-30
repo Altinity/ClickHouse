@@ -2,6 +2,7 @@ import time
 import uuid
 
 from helpers.export_partition_helpers import (
+    make_rmt,
     setup_source_tables,
     skip_if_remote_database_disk_enabled,
     wait_for_exception_count,
@@ -821,6 +822,103 @@ def test_dispatch_fails_when_destination_schema_incompatible(cluster):
         )
     finally:
         node.query(f"SYSTEM START MOVES {mt_table}")
+
+
+def test_replicated_dispatch_fails_when_destination_schema_changes_after_acceptance(cluster):
+    """The destination schema changes between the moment `EXPORT PARTITION` is accepted and the moment a part is
+    dispatched. The schema validation throws synchronously while dispatching, so the task must be failed right away
+    (and the exception recorded) rather than staying PENDING until the absolute task timeout."""
+    node = cluster.instances["replica1"]
+
+    postfix = str(uuid.uuid4()).replace("-", "_")
+    mt_table = f"repl_dispatch_schema_mt_{postfix}"
+    s3_table = f"repl_dispatch_schema_s3_{postfix}"
+
+    create_tables_and_insert_data(node, mt_table, s3_table, "replica1", engine="ReplicatedMergeTree")
+
+    node.query(f"SYSTEM STOP MOVES {mt_table}")
+    try:
+        # The default task timeout is far longer than the wait below, so reaching FAILED proves the task was not
+        # left to time out.
+        node.query(f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}")
+        wait_for_export_to_start(node, mt_table, s3_table, "2020")
+
+        node.query(f"DROP TABLE {s3_table} SYNC")
+        # An extra destination column is always rejected (the source has only id and year).
+        node.query(
+            f"CREATE TABLE {s3_table} (id UInt64, year UInt16, extra String) "
+            f"ENGINE = S3(s3_conn, filename='{s3_table}', format=Parquet, partition_strategy='hive') "
+            f"PARTITION BY year"
+        )
+        node.query(f"SYSTEM START MOVES {mt_table}")
+
+        wait_for_export_status(node, mt_table, s3_table, "2020", "FAILED", timeout=60)
+
+        last_exceptions = node.query(
+            f"SELECT last_exception_per_replica FROM system.partition_exports"
+            f" WHERE source_table = '{mt_table}'"
+            f"   AND destination_table = '{s3_table}'"
+            f"   AND partition_id = '2020'"
+        ).strip()
+        assert last_exceptions not in ("", "[]"), (
+            "Expected an exception to be recorded for the schema mismatch"
+        )
+        assert node.query(f"SELECT count() FROM {s3_table} WHERE year = 2020") == "0\n"
+    finally:
+        node.query(f"SYSTEM START MOVES {mt_table}")
+
+
+def test_replicated_replica_behind_on_alter_does_not_fail_export(cluster):
+    """A replica that has not applied the ALTER the export was accepted with validates against an older source schema,
+    so its schema failure is not deterministic. It must retry instead of failing the whole task, and the export must
+    complete once it catches up."""
+    replica1 = cluster.instances["replica1"]
+    replica2 = cluster.instances["replica2"]
+
+    postfix = str(uuid.uuid4()).replace("-", "_")
+    mt_table = f"repl_behind_mt_{postfix}"
+    s3_table = f"repl_behind_s3_{postfix}"
+
+    make_rmt(replica1, mt_table, "id UInt64, year UInt16", "year", replica_name="replica1")
+    make_rmt(replica2, mt_table, "id UInt64, year UInt16", "year", replica_name="replica2")
+    replica1.query(f"INSERT INTO {mt_table} VALUES (1, 2020), (2, 2020), (3, 2020)")
+    replica2.query(f"SYSTEM SYNC REPLICA {mt_table}")
+
+    # The destination already has the column the source is about to get.
+    for replica in (replica1, replica2):
+        replica.query(
+            f"CREATE TABLE {s3_table} (id UInt64, year UInt16, extra String) "
+            f"ENGINE = S3(s3_conn, filename='{s3_table}', format=Parquet, partition_strategy='hive') "
+            f"PARTITION BY year"
+        )
+
+    try:
+        replica2.query(f"SYSTEM STOP REPLICATION QUEUES {mt_table}")
+        replica1.query(f"SYSTEM STOP MOVES {mt_table}")
+
+        # With the default `alter_sync = 1` this does not wait for replica2.
+        replica1.query(f"ALTER TABLE {mt_table} ADD COLUMN extra String")
+        assert "extra" not in replica2.query(f"SHOW CREATE TABLE {mt_table}")
+
+        replica1.query(f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {s3_table}")
+        wait_for_export_to_start(replica1, mt_table, s3_table, "2020")
+
+        # replica2 locks the parts and fails the schema validation against its outdated schema. It must only retry.
+        replica2.wait_for_log_line("NUMBER_OF_COLUMNS_DOESNT_MATCH", timeout=60)
+        time.sleep(10)
+
+        status = replica1.query(
+            f"SELECT status FROM system.partition_exports"
+            f" WHERE source_table = '{mt_table}' AND destination_table = '{s3_table}'"
+            f" AND partition_id = '2020'"
+        ).strip()
+        assert status == "PENDING", f"A replica behind on the ALTER must not fail the export, got {status!r}"
+    finally:
+        replica2.query(f"SYSTEM START REPLICATION QUEUES {mt_table}")
+        replica1.query(f"SYSTEM START MOVES {mt_table}")
+
+    wait_for_export_status(replica1, mt_table, s3_table, "2020", "COMPLETED", timeout=60)
+    assert replica1.query(f"SELECT count() FROM {s3_table} WHERE year = 2020") == "3\n"
 
 
 def test_export_task_timeout_kills_stuck_pending_task(cluster, source_engine):

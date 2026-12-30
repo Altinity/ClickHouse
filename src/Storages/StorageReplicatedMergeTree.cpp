@@ -8894,6 +8894,7 @@ void StorageReplicatedMergeTree::exportPartitionToTable(const PartitionCommand &
     manifest.ignore_extra_source_columns = query_context->getSettingsRef()[Setting::export_merge_tree_part_ignore_extra_source_columns].value;
     manifest.check_destination_schema_staleness_ms = query_context->getSettingsRef()[Setting::export_merge_tree_part_check_destination_schema_staleness_ms].value;
     manifest.min_bytes_to_use_direct_io = query_context->getSettingsRef()[Setting::min_bytes_to_use_direct_io];
+    manifest.source_metadata_version = src_snapshot->getMetadataVersion();
 
     if (dest_storage->isDataLake())
     {

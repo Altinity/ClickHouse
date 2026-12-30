@@ -227,6 +227,14 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
 
             auto context = ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), manifest);
 
+            /// A replica that has not applied the ALTER the export was accepted with yet validates against an older source
+            /// schema, so a schema failure on it says nothing about the export. Sampled before `exportPartToTable`: the
+            /// metadata version only grows, so the validation inside sees a schema at least as new as this one.
+            /// A task without the version (scheduled before it was stored) can not be proven caught up, so it is never failed here.
+            const auto local_source_metadata = storage.getInMemoryMetadataPtr(storage.getContext(), false);
+            const bool source_schema_caught_up = manifest.source_metadata_version
+                && local_source_metadata->getMetadataVersion() >= *manifest.source_metadata_version;
+
             try
             {
                 LOG_DEBUG(storage.log, "ExportPartition scheduler task: Exporting part to table");
@@ -258,13 +266,25 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
 
                 scheduled_exports_count++;
             }
-            catch (const Exception &)
+            catch (const Exception & e)
             {
                 tryLogCurrentException(__PRETTY_FUNCTION__);
+
+                /// The destination or source schema (or partitioning) can change between the moment the export is accepted
+                /// and the moment a part is dispatched. `exportPartToTable` validates it synchronously, so such a failure
+                /// never reaches the completion callback. It is deterministic, so retrying cannot help: fail the whole task
+                /// right away (and record the exception) instead of leaving it PENDING until the absolute timeout.
+                /// This also releases the lock, as part of the same multi.
+                /// A replica that is behind on the source schema only retries: the failure may not exist once it catches up.
+                if (source_schema_caught_up && ExportPartitionUtils::isNonRetryableExportError(e.code()))
+                {
+                    handlePartExportFailure(zk_part_name, fs::path(storage.zookeeper_path) / "exports" / key, zk, e, manifest);
+                }
+
                 ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRequests);
                 ProfileEvents::increment(ProfileEvents::ExportPartitionZooKeeperRemove);
                 zk->tryRemove(fs::path(storage.zookeeper_path) / "exports" / key / "locks" / zk_part_name);
-                /// Dispatch-time failure (e.g. Keeper node full). We do not arm the local
+                /// Retryable dispatch-time failure (e.g. Keeper node full). We do not arm the local
                 /// back-off here: the export never started, so the part stays immediately
                 /// eligible for this or another replica on the next tick.
             }
