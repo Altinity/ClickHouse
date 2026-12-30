@@ -510,6 +510,7 @@ PartMovesBetweenShardsOrchestrator::Entry PartMovesBetweenShardsOrchestrator::st
                 part_info.min_block = block_number;
                 part_info.max_block = block_number;
                 part_info.level = 0;
+                part_info.use_legacy_max_level = false;
                 part_info.mutation = 0;
 
                 /// Attach log entry (all replicas already fetched part)
