@@ -3,6 +3,7 @@ import logging
 import os
 import shutil
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -78,10 +79,31 @@ def started_cluster():
         cluster.shutdown()
 
 
-def check_s3_gets(cluster, node, expected_result, cluster_first, cluster_second, enable_filesystem_cache,
-                  lock_object_storage_task_distribution_ms, files=1000):
-    for host in list(cluster.instances.values()):
-        host.query("SYSTEM DROP FILESYSTEM CACHE 'raw_s3_cache'", ignore_error=True)
+def drop_filesystem_cache(cluster):
+    # Starting a client is slow under sanitizers, so do not go through the hosts one by one
+    hosts = list(cluster.instances.values())
+    with ThreadPoolExecutor(max_workers=len(hosts)) as executor:
+        list(executor.map(
+            lambda host: host.query("SYSTEM DROP FILESYSTEM CACHE 'raw_s3_cache'", ignore_error=True),
+            hosts,
+        ))
+
+
+def get_s3_gets_sum(node, cluster_name, query_ids):
+    query_ids_list = ",".join(f"'{query_id}'" for query_id in query_ids)
+    return int(node.query(
+        f"""
+        SELECT sum(ProfileEvents['S3GetObject'])
+          FROM clusterAllReplicas('{cluster_name}', system.query_log)
+          WHERE type='QueryFinish'
+            AND initial_query_id IN ({query_ids_list})
+        """,
+    ))
+
+
+def run_s3_queries(cluster, node, expected_result, cluster_first, cluster_second, enable_filesystem_cache,
+                   lock_object_storage_task_distribution_ms, files=1000):
+    drop_filesystem_cache(cluster)
 
     settings = {
         "enable_filesystem_cache": enable_filesystem_cache,
@@ -113,27 +135,7 @@ def check_s3_gets(cluster, node, expected_result, cluster_first, cluster_second,
     )
     assert result_second == expected_result
 
-    node.query(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster_first}")
-    node.query(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster_second}")
-
-    s3_get_first = node.query(
-        f"""
-        SELECT sum(ProfileEvents['S3GetObject'])
-          FROM clusterAllReplicas('{cluster_first}', system.query_log)
-          WHERE type='QueryFinish'
-            AND initial_query_id='{query_id_first}'
-        """,
-    )
-    s3_get_second = node.query(
-        f"""
-        SELECT sum(ProfileEvents['S3GetObject'])
-          FROM clusterAllReplicas('{cluster_second}', system.query_log)
-          WHERE type='QueryFinish'
-            AND initial_query_id='{query_id_second}'
-        """,
-    )
-
-    return int(s3_get_first), int(s3_get_second)
+    return query_id_first, query_id_second
 
 
 def check_s3_gets_by_hosts(cluster, node, expected_result,
@@ -174,13 +176,19 @@ def check_s3_gets_repeat(cluster, node, expected_result, cluster_first, cluster_
                          lock_object_storage_task_distribution_ms):
     # Repeat test several times to get average result
     iterations = 1 if lock_object_storage_task_distribution_ms > 0 else 10
-    s3_get_first_sum = 0
-    s3_get_second_sum = 0
+    query_ids_first = []
+    query_ids_second = []
     for _ in range(iterations):
-        (s3_get_first, s3_get_second) = check_s3_gets(cluster, node, expected_result, cluster_first, cluster_second, enable_filesystem_cache, lock_object_storage_task_distribution_ms)
-        s3_get_first_sum += s3_get_first
-        s3_get_second_sum += s3_get_second
-    return s3_get_first_sum, s3_get_second_sum
+        (query_id_first, query_id_second) = run_s3_queries(cluster, node, expected_result, cluster_first, cluster_second, enable_filesystem_cache, lock_object_storage_task_distribution_ms)
+        query_ids_first.append(query_id_first)
+        query_ids_second.append(query_id_second)
+
+    # Only the sums over all iterations matter, so flush and read the logs once:
+    # doing it in each iteration takes longer than the queries under test
+    node.query(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster_first}")
+    node.query(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster_second}")
+
+    return get_s3_gets_sum(node, cluster_first, query_ids_first), get_s3_gets_sum(node, cluster_second, query_ids_second)
 
 
 @pytest.mark.parametrize("lock_object_storage_task_distribution_ms ", [0, 30000])
