@@ -1,0 +1,5 @@
+-- decode and constant subgroups return the same sum
+786432	524288
+786432	524288
+-- constant subgroups counted
+1

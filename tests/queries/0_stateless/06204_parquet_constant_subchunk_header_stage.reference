@@ -1,0 +1,8 @@
+-- valid file, the constant-subchunk path returns the same sum
+880000	80000	40000
+-- first-subgroup hole, decode path
+read stage: ColumnData
+-- first-subgroup hole, constant-subchunk path
+read stage: ColumnDataPrefetch
+-- first-subgroup hole, constant-subchunk path, small block
+read stage: ColumnDataPrefetch

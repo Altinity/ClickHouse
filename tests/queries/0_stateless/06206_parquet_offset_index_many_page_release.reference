@@ -1,0 +1,6 @@
+-- decode, offset index on
+199990000	20000
+-- decode, offset index off
+199990000	20000
+-- constant-column path, offset index on
+199990000	20000

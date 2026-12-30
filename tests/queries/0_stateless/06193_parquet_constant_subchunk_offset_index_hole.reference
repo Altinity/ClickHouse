@@ -1,0 +1,6 @@
+-- valid file, the constant-subchunk path returns the same sum
+1500	200
+-- patched middle hole, decode path
+doesn't match offset index
+-- patched middle hole, constant-subchunk path
+doesn't match offset index
