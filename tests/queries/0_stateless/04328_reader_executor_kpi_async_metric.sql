@@ -36,6 +36,10 @@ SET use_reader_executor = 1;
 SET remote_filesystem_read_method = 'read';
 SET enable_filesystem_cache = 0;
 
+-- SYSTEM RELOAD ASYNCHRONOUS METRICS updates the metrics in this query's thread, so its warnings
+-- about the server's state (e.g. high CPU usage) would reach stderr.
+SET send_logs_level = 'error';
+
 -- Baseline tick: establishes the previous-counter snapshot (and clears first_run),
 -- so the next update measures the delta produced by the read below.
 SYSTEM RELOAD ASYNCHRONOUS METRICS;

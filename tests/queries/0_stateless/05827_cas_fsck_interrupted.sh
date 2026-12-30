@@ -33,7 +33,9 @@ ${CLICKHOUSE_CLIENT} --query "INSERT INTO t_fsck_int SELECT number FROM numbers(
 
 count_fsck_metrics()
 {
-    ${CLICKHOUSE_CLIENT} --query "SYSTEM RELOAD ASYNCHRONOUS METRICS"
+    # The reload updates the metrics in this query's thread, so a warning about the server's state, e.g. about
+    # the CAS disk of a concurrent test, would reach stderr.
+    ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=error --query "SYSTEM RELOAD ASYNCHRONOUS METRICS"
     ${CLICKHOUSE_CLIENT} --query "
         SELECT count() > 0 FROM system.asynchronous_metrics
         WHERE endsWith(metric, '_${DISK_NAME}') AND startsWith(metric, 'CASFsck')"

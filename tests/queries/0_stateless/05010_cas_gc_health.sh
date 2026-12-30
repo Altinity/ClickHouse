@@ -45,6 +45,9 @@ SELECT
     (SELECT is_leader FROM system.cas_gc WHERE disk_name = '${CLICKHOUSE_DATABASE}_05010_cas_gc_health'),
     (SELECT namespaces_wedged FROM system.cas_disks WHERE disk_name = '${CLICKHOUSE_DATABASE}_05010_cas_gc_health');
 
+-- The reload updates the metrics in this query's thread, so a warning about the server's state, e.g. about
+-- the CAS disk of a concurrent test, would reach stderr.
+SET send_logs_level = 'error';
 SYSTEM RELOAD ASYNCHRONOUS METRICS;
 
 SELECT

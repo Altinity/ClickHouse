@@ -34,16 +34,18 @@ INSERT INTO t_cas_gc_success_age_null SELECT number FROM numbers(100);
 query_age="SELECT last_success_time IS NULL, dateDiff('second', last_success_time, now()) < 60 FROM system.cas_gc WHERE disk_name = '${DISK}'"
 query_metric="SELECT count() FROM system.asynchronous_metrics WHERE metric = 'CASGCLastSuccessAgeSeconds_${DISK}'"
 
+# The reload updates the metrics in the query's thread, so a warning about the server's state, e.g. about
+# the CAS disk of a concurrent test, would reach stderr: hence `send_logs_level`.
 echo 'before the first round'
 ${CLICKHOUSE_CLIENT} -q "$query_age"
-${CLICKHOUSE_CLIENT} -q "SYSTEM RELOAD ASYNCHRONOUS METRICS"
+${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=error -q "SYSTEM RELOAD ASYNCHRONOUS METRICS"
 ${CLICKHOUSE_CLIENT} -q "$query_metric"
 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CAS GC RUN '${DISK}'" > /dev/null
 
 echo 'after the first round'
 ${CLICKHOUSE_CLIENT} -q "$query_age"
-${CLICKHOUSE_CLIENT} -q "SYSTEM RELOAD ASYNCHRONOUS METRICS"
+${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=error -q "SYSTEM RELOAD ASYNCHRONOUS METRICS"
 ${CLICKHOUSE_CLIENT} -q "$query_metric"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_cas_gc_success_age_null"
