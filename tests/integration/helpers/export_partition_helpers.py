@@ -337,19 +337,23 @@ def make_iceberg_s3(
     if_not_exists=False,
     settings=None,
     table_settings="",
+    order_by="",
 ):
     """Create an IcebergS3 table at a MinIO prefix.
 
     *url* defaults to ``http://minio1:9001/root/data/{name}/``. *table_settings* are added to its ``SETTINGS`` clause.
+    *order_by* is the sort order the table declares in its Iceberg metadata, none by default.
     """
     if url is None:
         url = f"http://minio1:9001/root/data/{name}/"
     ine = "IF NOT EXISTS " if if_not_exists else ""
+    oclause = f"ORDER BY {order_by}" if order_by else ""
     pclause = f"PARTITION BY {partition_by}" if partition_by else ""
     node.query(
         f"""
         CREATE TABLE {ine}{name} ({columns})
         ENGINE = IcebergS3('{url}', '{MINIO_USER}', '{MINIO_PASS}')
+        {oclause}
         {pclause}
         SETTINGS s3_retry_attempts = {s3_retry_attempts}{", " + table_settings if table_settings else ""}
         """,
