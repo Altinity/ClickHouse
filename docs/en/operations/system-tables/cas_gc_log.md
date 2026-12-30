@@ -117,7 +117,7 @@ A folding round runs these phases in this order. A round writes a row only for t
 | `ReduceBlobReferences` | Merges the reference changes per GC shard: condemns blobs, creates deletion intents, spares blobs, decides deletes. |
 | `WriteFoldSeal` | Writes the new fold seal. |
 | `WritePoolStatistics` | Writes the pool statistics next to the new fold seal. A failure leaves the statistics unknown and does not fail the round. |
-| `DeleteScheduledBlobs` | Deletes the bodies of blobs whose rows were `pending` in the parent state, then their deletion intents, and writes the outcome log. |
+| `DeleteScheduledBlobs` | Deletes the bodies of blobs whose rows were `pending` in the parent state, removes eligible deletion intents in concurrent batches, including intents of spared blobs, and writes the outcome log. |
 | `CommitRound` | Prunes old generations and replaces `gc/state`: the commit of the round. |
 | `ReclaimUnusedGenerations` | Deletes generations a moved run left below the retention cursor. |
 | `DeleteRemovedPartManifests` | Deletes manifests of removed parts after the commit adopted their removal. |
@@ -193,6 +193,13 @@ Keys ending in `_microseconds` are durations. Keys starting with `is_` are `0` o
 | `DeleteScheduledBlobs` | `delete_blob_keys_ceiling` | The largest request size used or tried while a hold lasts. `0` when there is no ceiling. See [blob-delete request size](/antalya/cas/configuration#gc-blob-delete-request-size). |
 | `DeleteScheduledBlobs` | `delete_blob_throttle_answers` | Delete attempts the store answered with `SlowDown`, `ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`, for the whole request or at least one key. |
 | `DeleteScheduledBlobs` | `delete_blob_wave_microseconds` | Wall time of the conditional blob deletes, summed over the shards. `0` when GC planned no blob deletes. |
+| `DeleteScheduledBlobs` | `delete_intent_requests` | Logical requests to delete intents. Includes failed requests, requests refused before reaching the backend and each single-key fallback request. |
+| `DeleteScheduledBlobs` | `delete_intent_attempts` | Calls to the storage backend, including retries and failed attempts. A backend can reject a batch without sending an HTTP request. |
+| `DeleteScheduledBlobs` | `delete_intent_keys_confirmed` | Input positions acknowledged by the backend, counted once per position. Parallel requests can confirm positions out of order. An already absent key also counts. |
+| `DeleteScheduledBlobs` | `delete_intent_keys_per_chunk` | Regular request size in keys at the end of intent cleanup. A short final batch can contain fewer keys. |
+| `DeleteScheduledBlobs` | `delete_intent_keys_ceiling` | Temporary upper bound on the request size at the end of intent cleanup. Zero when no such bound applies. |
+| `DeleteScheduledBlobs` | `delete_intent_size_reductions` | Decreases in the regular request size caused by slow responses or retryable failures. A short tail or a lower backend limit does not count. |
+| `DeleteScheduledBlobs` | `delete_intent_microseconds` | Elapsed time for the entire intent group, including retry waits, single-key fallback and waiting for workers to finish. |
 | `DeleteScheduledBlobs` | `outcome_rows_dropped` | Delete outcomes not written to the outcome log because of its size limits. |
 | `ReclaimUnusedGenerations` | `generations_reclaim_attempted` | Generations the phase started to reclaim, also one the work budget then stopped. |
 | `ReclaimUnusedGenerations` | `objects_delete_attempted` | Objects of those generations the phase tried to delete, already-absent ones included. |
@@ -227,6 +234,7 @@ Notes on the keys:
 - Per round and per family, the events `CASGCReadAheadHits`, `CASGCReadAheadMisses` and `CASGCReadAheadWasted` add `reads_ahead_used`, `reads_inline` and `reads_ahead - reads_ahead_used`.
 - The counters of `DeleteScheduledBlobs` are recorded even when the phase throws. The failure rate among sent requests is `delete_chunk_jobs_failed / delete_chunks`.
 - GC logs each change of the blob-delete request size and each end of a hold at debug level. Per shard it logs one warning with the number of requests whose unanswered keys went back to the queue, one warning when bad answers lowered the ceiling (naming the first), and one warning for the requests that failed for good (naming the first).
+- The `delete_intent_*` metrics are zero when GC skips intent cleanup or has no intents to delete. If cleanup fails, the metrics include the work done up to the failure. A lost reply can leave more intents absent from storage than `delete_intent_keys_confirmed` reports. See [deletion intent request size](/antalya/cas/configuration#gc-intent-delete-request-size).
 - `DiskS3DeleteObjects` on the `DeleteScheduledBlobs` row counts S3 requests for blob deletes and intent cleanup, retries included. `DiskS3ConditionalDeleteObjects` counts each signed conditional multi-key `DeleteObjects` attempt, also one that S3 answers with an error. A retry with one blob left uses `DeleteObject` and leaves it unchanged.
 
 ## Reading a failed round {#failed-round}

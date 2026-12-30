@@ -171,6 +171,13 @@ inline constexpr const char * delete_blob_keys_per_chunk = "delete_blob_keys_per
 inline constexpr const char * delete_blob_keys_ceiling = "delete_blob_keys_ceiling";
 inline constexpr const char * delete_blob_throttle_answers = "delete_blob_throttle_answers";
 inline constexpr const char * delete_blob_wave_microseconds = "delete_blob_wave_microseconds";
+inline constexpr const char * delete_intent_requests = "delete_intent_requests";
+inline constexpr const char * delete_intent_attempts = "delete_intent_attempts";
+inline constexpr const char * delete_intent_keys_confirmed = "delete_intent_keys_confirmed";
+inline constexpr const char * delete_intent_keys_per_chunk = "delete_intent_keys_per_chunk";
+inline constexpr const char * delete_intent_keys_ceiling = "delete_intent_keys_ceiling";
+inline constexpr const char * delete_intent_size_reductions = "delete_intent_size_reductions";
+inline constexpr const char * delete_intent_microseconds = "delete_intent_microseconds";
 inline constexpr const char * outcome_rows_dropped = "outcome_rows_dropped";
 
 inline constexpr const char * generations_reclaim_attempted = "generations_reclaim_attempted";
@@ -321,7 +328,9 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
         delete_blob_keys_per_chunk, delete_blob_keys_ceiling, delete_blob_throttle_answers,
-        delete_blob_wave_microseconds, outcome_rows_dropped};
+        delete_blob_wave_microseconds, delete_intent_requests, delete_intent_attempts, delete_intent_keys_confirmed,
+        delete_intent_keys_per_chunk, delete_intent_keys_ceiling, delete_intent_size_reductions,
+        delete_intent_microseconds, outcome_rows_dropped};
     static constexpr const char * reclaim[] = {generations_reclaim_attempted, objects_delete_attempted};
     static constexpr const char * part_manifests[] = {manifest_deletes_attempted};
     static constexpr const char * orphans[] = {
@@ -403,7 +412,9 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
         delete_blob_keys_per_chunk, delete_blob_keys_ceiling, delete_blob_throttle_answers,
-        delete_blob_wave_microseconds, outcome_rows_dropped};
+        delete_blob_wave_microseconds, delete_intent_requests, delete_intent_attempts, delete_intent_keys_confirmed,
+        delete_intent_keys_per_chunk, delete_intent_keys_ceiling, delete_intent_size_reductions,
+        delete_intent_microseconds, outcome_rows_dropped};
     static constexpr const char * commit[] = {generations_visited, retention_cursor_generation};
     static constexpr const char * reclaim[] = {
         generations_reclaim_attempted, objects_delete_attempted, is_deletion_suppressed};

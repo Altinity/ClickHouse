@@ -1,7 +1,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteCoordinator.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardBlobDeleteWave.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasManifestEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcIntentDeleteWave.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasOrphanManifestSweepSchedule.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
@@ -444,6 +445,7 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
     mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
+    intent_chunk_size = AdaptiveDeleteChunkSize(store->poolConfig().gc_bulk_delete_chunk_keys, kMaxIntentDeleteWorkers * kBulkDeleteMaxKeys);
     blob_chunk_size = AdaptiveDeleteChunkSize(
         store->poolConfig().gc_blob_delete_initial_chunk_keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `DeleteScheduledBlobs`
@@ -690,28 +692,158 @@ size_t Gc::conditionalDeleteKeysCeiling() const
     return blob_chunk_size.ceiling();
 }
 
-void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered)
+namespace
 {
-    const size_t request_keys = bulkDeleteChunkKeys();
-    for (size_t begin = 0; begin < keys.size(); begin += request_keys)
+
+struct RetiredMergeDiagnostics
+{
+    CountWithExample unconfirmed_creates;
+    CountWithExample rejected_tokens;
+    CountWithExample standing_anomalies;
+    CountWithExample undecodable_bodies;
+    CountWithExample undecodable_spares;
+
+    explicit RetiredMergeDiagnostics(const std::vector<RetiredMergeResult> & retired_merge)
     {
-        const std::vector<WriteOnceKey> chunk(keys.begin() + begin, keys.begin() + std::min(keys.size(), begin + request_keys));
-        try
+        for (const RetiredMergeResult & merge : retired_merge)
         {
-            removeChunkReportingKeys(op, chunk, Retry::standard(), [&](size_t deleted_keys)
-            {
-                if (delivered)
-                    *delivered += deleted_keys;
-            });
-        }
-        catch (Exception & e)
-        {
-            /// A refusal carries the store's text only; the round's error must name what it failed to delete.
-            addMessageUnlessQueryStoredCause(e, fmt::format("while deleting {} blob intents starting at '{}'", chunk.size(),
-                chunk.front().str()));
-            throw;
+            unconfirmed_creates.merge(merge.unconfirmed_creates);
+            rejected_tokens.merge(merge.rejected_tokens);
+            standing_anomalies.merge(merge.standing_anomalies);
+            undecodable_bodies.merge(merge.undecodable_bodies);
+            undecodable_spares.merge(merge.undecodable_spares);
         }
     }
+
+    void log(const LoggerPtr & logger) const
+    {
+        if (unconfirmed_creates.count)
+            LOG_WARNING(logger,
+                "CAS gc: {} deletion-intent creates were not confirmed this round; those blobs stay candidates and "
+                "are retried in a later round. First: {}", unconfirmed_creates.count, unconfirmed_creates.example);
+        if (rejected_tokens.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} blob observations or rows this round carry a token that names no incarnation; GC never "
+                "deletes such a body. First: `{}`", rejected_tokens.count, rejected_tokens.example);
+        if (standing_anomalies.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} standing rows observed their own token again after their body delete; carried, nothing "
+                "deleted. First: `{}`", standing_anomalies.count, standing_anomalies.example);
+        if (undecodable_bodies.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} blob bodies this round are shorter than the pool's blob envelope; GC recorded no row for "
+                "them, carried their rows and deleted nothing. First: `{}`", undecodable_bodies.count, undecodable_bodies.example);
+        if (undecodable_spares.count)
+            LOG_ERROR(logger,
+                "CAS gc: {} blob bodies of spared rows this round are shorter than the pool's blob envelope; GC dropped "
+                "their rows, kept their intents and deleted nothing. First: `{}`", undecodable_spares.count,
+                undecodable_spares.example);
+    }
+};
+
+void tryAddIntentDeleteKeyToException(Exception & e, const WriteOnceKey & first_unconfirmed_key, const LoggerPtr & logger)
+{
+    /// Keep the original failure even if formatting its context runs out of memory.
+    try
+    {
+        addMessageUnlessQueryStoredCause(e, fmt::format("while deleting blob intents starting at '{}'", first_unconfirmed_key.str()));
+    }
+    catch (...)
+    {
+        tryLogCurrentException(logger);
+    }
+}
+
+}
+
+IntentDeleteResult Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)
+{
+    if (keys.empty())
+        return {};
+
+    IntentDeleteResult result;
+    try
+    {
+        result = runIntentDeleteJobs(
+            keys, op,
+            {.pool = *io_pool,
+             .concurrency = store->poolConfig().gc_io_concurrency,
+             .controller = intent_chunk_size,
+             .get_max_keys_per_request = [this] { return bulkDeleteChunkKeys(); },
+             .mono_us_fn = mono_us_fn,
+             .attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms,
+             .logger = logger,
+             .refuse_enqueue_at_for_test = io_pool_refuse_at_for_test});
+        if (result.error && result.failed_position)
+        {
+            try
+            {
+                std::rethrow_exception(result.error);
+            }
+            catch (Exception & e)
+            {
+                tryAddIntentDeleteKeyToException(e, keys[*result.failed_position], logger);
+            }
+        }
+    }
+    catch (...)
+    {
+        result.error = std::current_exception();
+    }
+    return result;
+}
+
+IntentDeleteResult Gc::deleteIntentsOfRound(
+    CasOperation & op, const FoldResult & folded, const Layout & layout, const GcEventRound & event_round)
+{
+    const RetiredMergeDiagnostics diagnostics(folded.retired_merge);
+    IntentDeleteResult result;
+    if (!folded.suppress_destructive)
+    {
+        std::vector<WriteOnceKey> intent_deletes;
+        for (const RetiredMergeResult & merge : folded.retired_merge)
+            intent_deletes.insert(intent_deletes.end(), merge.intent_deletes.begin(), merge.intent_deletes.end());
+        /// The spares' deletes share the batch and are the tail of it from here on.
+        const size_t first_spare_delete = intent_deletes.size();
+        for (const RetiredMergeResult & merge : folded.retired_merge)
+            intent_deletes.insert(intent_deletes.end(), merge.spare_intent_deletes.begin(), merge.spare_intent_deletes.end());
+
+        result = sendIntentDeletes(op, intent_deletes);
+        /// A later range may finish even if an earlier range fails.
+        for (size_t i = 0; i < result.confirmed_by_position.size(); ++i)
+        {
+            if (!result.confirmed_by_position[i])
+                continue;
+            EventEmitter{*store}.emitContained([&](CasEvent & e)
+            {
+                const WriteOnceKey & key = intent_deletes[i];
+                classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
+                    i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
+                event_round.stamp(e);
+                if (const auto parsed = layout.parseBlobIntentKey(key.str()))
+                {
+                    e.blob_hash = blobIdOf(parsed->ref);
+                    if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
+                        e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
+                }
+                else
+                    e.object_key = key.str();
+            });
+        }
+        if (result.error)
+            return result;
+    }
+
+    try
+    {
+        diagnostics.log(logger);
+    }
+    catch (...)
+    {
+        /// The round still needs the confirmed delete statistics if logging fails.
+        result.error = std::current_exception();
+    }
+    return result;
 }
 
 void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, const Removal removal)
@@ -757,90 +889,6 @@ void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & bod
         ctx.outcomes[ctx.shard].entries.push_back(std::move(outcome));
 }
 
-BlobDeleteJobsResult Gc::runRedeleteIoJobs(
-    ThreadPool & pool, const size_t count_workers, const CasOperation & op, const Liveness & liveness,
-    const std::function<void(CasOperation &)> & job)
-{
-    BlobDeleteJobsResult result;
-    ThreadPoolCallbackRunnerLocal<void> runner(pool, ThreadName::CAS_GC_REDELETE);
-    std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<void>::Task>> handles;
-    handles.reserve(count_workers);
-
-    SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
-
-    const uint64_t admitted_generation = op.generation();
-    try
-    {
-        for (; result.scheduled + 1 < count_workers; ++result.scheduled)
-        {
-            if (io_pool_refuse_at_for_test == result.scheduled)
-            {
-                io_pool_refuse_at_for_test.reset();
-                throw Exception(
-                    ErrorCodes::CANNOT_SCHEDULE_TASK, "Injected CAS GC re-delete enqueue refusal at index {}", result.scheduled);
-            }
-            handles.emplace_back(runner.enqueueAndGiveOwnership(
-                [&job, &liveness, pool_store = store, admitted_generation, group = CurrentThread::getGroup()]
-                {
-                    throwUnlessInThreadGroup(group, "CAS GC re-delete worker");
-                    CasOperation job_op = pool_store->openRequests().resume(admitted_generation, liveness);
-                    job(job_op);
-                }));
-        }
-    }
-    catch (...)
-    {
-        result.job_schedule_error = BlobDeleteJobsResult::SchedulingFailure{result.scheduled, std::current_exception()};
-    }
-
-    std::exception_ptr inline_error;
-    if (!result.job_schedule_error || result.scheduled > 0)
-    {
-        result.ran_inline = true;
-        try
-        {
-            CasOperation job_op = store->openRequests().resume(admitted_generation, liveness);
-            job(job_op);
-        }
-        catch (...)
-        {
-            inline_error = std::current_exception();
-        }
-    }
-
-    ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles);
-    if (blob_delete_test_hooks.wave_fault_hook)
-        blob_delete_test_hooks.wave_fault_hook(BlobDeleteWaveFaultPoint::CollectJobResults);
-    for (const auto & handle : handles)
-    {
-        try
-        {
-            handle->future.get();
-        }
-        catch (...)
-        {
-            result.job_errors.push_back(std::current_exception());
-        }
-    }
-    if (inline_error)
-        result.job_errors.push_back(inline_error);
-    return result;
-}
-
-void Gc::addWaveStatsToRound(
-    RedeleteRoundContext & ctx, uint64_t elapsed_us, const BlobDeleteJobsResult & jobs, const BlobDeleteStats & stats) const
-{
-    /// The references in `stats` already update the round. Add only this shard's deltas.
-    ctx.delete_blob_wave_microseconds += elapsed_us;
-    ctx.delete_chunks += stats.chunks_assigned;
-    ctx.delete_jobs_scheduled += jobs.scheduled;
-    ctx.delete_attempt_stats.attempts_no_response += stats.attempt_stats.attempts_no_response;
-    ctx.delete_attempt_stats.keys_resent += stats.attempt_stats.keys_resent;
-    ctx.delete_attempt_stats.throttle_answers += stats.attempt_stats.throttle_answers;
-    ctx.delete_chunk_jobs_failed += stats.failed_requests;
-    ctx.delete_blob_keys_per_chunk = conditionalDeleteKeysPerChunk();
-}
-
 void Gc::redeleteBlobs(
     RedeleteRoundContext & ctx,
     const std::vector<BodyDelete> & entries,
@@ -852,53 +900,22 @@ void Gc::redeleteBlobs(
     if (entries.empty())
         return;
 
-    BlobDeleteStats stats{
-        .bodies_deleted = ctx.report.bodies_deleted,
-        .deleted = ctx.report.deleted,
-        .absent = ctx.report.absent,
-        .replaced = ctx.report.replaced,
-        .scheduling_failures = ctx.delete_chunk_job_schedule_failures,
-        .failed_blob_entries = ctx.report.body_delete_failed};
-    /// Shards run sequentially. The previous coordinator must release its trial state before the next one configures it.
-    ShardBlobDeleteCoordinator coordinator(
-        BlobDeleteDependencies{
-            .layout = layout,
-            .limit = conditionalDeleteKeyLimit(),
-            .attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms,
-            .round_number = ctx.event_round.round_number,
-            .shard = ctx.shard,
-            .logger = logger,
-            .mono_us_fn = mono_us_fn,
-            .blob_chunk_size = blob_chunk_size,
-            .blob_chunk_mutex = blob_chunk_mutex,
-            .test_hooks = blob_delete_test_hooks},
-        entries,
-        concurrency,
-        stats);
-    /// Refuse new attempts, including a retry already taken by a worker, as soon as the wave stops.
-    const Liveness is_attempt_allowed_by_wave = [&coordinator] { return !coordinator.isStopped(); };
-    BlobDeleteResult result;
-    try
-    {
-        const uint64_t wave_started_us = mono_us_fn();
-        const BlobDeleteJobsResult jobs = runRedeleteIoJobs(
-            pool, coordinator.workerCount(), op, is_attempt_allowed_by_wave,
-            [&coordinator](CasOperation & job_op) { coordinator.runWorkerLoop(job_op); });
-        const uint64_t wave_ended_us = mono_us_fn();
-        const uint64_t elapsed_us = wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
-        coordinator.snapshotJoinedStats();
-        addWaveStatsToRound(ctx, elapsed_us, jobs, stats);
-        result = std::move(coordinator).takeWaveResult(jobs);
-    }
-    catch (...)
-    {
-        /// A failure of the wave's own bookkeeping replaces a recorded delete marker or `LOGICAL_ERROR` only when it ranks
-        /// before it.
-        const auto ranked_error = coordinator.rankedRequestError();
-        if (!ranked_error || ShardBlobDeleteCoordinator::hasHigherErrorPriority(std::current_exception(), ranked_error))
-            throw;
-        std::rethrow_exception(ranked_error);
-    }
+    const BlobDeleteResult result = runBlobDeleteJobs(
+        entries, op,
+        {.wave = {
+             .layout = layout,
+             .round_number = ctx.event_round.round_number,
+             .shard = ctx.shard,
+             .logger = logger,
+             .mono_us_fn = mono_us_fn,
+             .test_hooks = blob_delete_test_hooks},
+         .pool = pool,
+         .concurrency = concurrency,
+         .controller = {.chunk_size = blob_chunk_size, .mutex = blob_chunk_mutex},
+         .get_max_keys_per_request = [this] { return conditionalDeleteKeyLimit(); },
+         .attempt_timeout_ms = store->poolConfig().cas_request_budget.attempt_timeout_ms,
+         .refuse_enqueue_at_for_test = io_pool_refuse_at_for_test},
+        ctx.blob_delete_stats);
 
     /// All workers have finished. Apply known delete outcomes in fold order before propagating a failure.
     try
@@ -911,7 +928,7 @@ void Gc::redeleteBlobs(
     catch (...)
     {
         /// The round fails either way; report the failure that ranks first, as for the requests.
-        if (!result.error || ShardBlobDeleteCoordinator::hasHigherErrorPriority(std::current_exception(), result.error))
+        if (!result.errorTakesPrecedenceOver(std::current_exception()))
             throw;
         LOG_WARNING(logger, "CAS gc: recording the answered blob deletes failed (round {}, shard {}): {}", ctx.event_round.round_number,
             ctx.shard, getCurrentExceptionMessage(false));
@@ -1228,6 +1245,20 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     ConditionalDeleteAttemptStats delete_attempt_stats;
     size_t delete_blob_keys_per_chunk = 0;
     uint64_t delete_blob_wave_microseconds = 0;
+    BlobDeleteStats blob_delete_stats{
+        .bodies_deleted = report.bodies_deleted,
+        .deleted = report.deleted,
+        .absent = report.absent,
+        .replaced = report.replaced,
+        .wave_microseconds = delete_blob_wave_microseconds,
+        .keys_per_chunk = delete_blob_keys_per_chunk,
+        .chunks = delete_chunks,
+        .jobs_scheduled = delete_jobs_scheduled,
+        .chunk_jobs_failed = delete_chunk_jobs_failed,
+        .attempts = delete_attempt_stats,
+        .scheduling_failures = delete_chunk_job_schedule_failures,
+        .failed_blob_entries = report.body_delete_failed};
+    IntentDeleteStats intent_stats;
     const auto record_redelete_job_metrics = [&]
     {
         pending_deletes_timer->metric(GcKey::blob_delete_jobs_scheduled, delete_jobs_scheduled);
@@ -1241,6 +1272,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         pending_deletes_timer->metric(GcKey::delete_blob_keys_ceiling, conditionalDeleteKeysCeiling());
         pending_deletes_timer->metric(GcKey::delete_blob_throttle_answers, delete_attempt_stats.throttle_answers);
         pending_deletes_timer->metric(GcKey::delete_blob_wave_microseconds, delete_blob_wave_microseconds);
+        pending_deletes_timer->metric(GcKey::delete_intent_requests, intent_stats.requests);
+        pending_deletes_timer->metric(GcKey::delete_intent_attempts, intent_stats.attempts);
+        pending_deletes_timer->metric(GcKey::delete_intent_keys_confirmed, intent_stats.keys_confirmed);
+        pending_deletes_timer->metric(GcKey::delete_intent_keys_per_chunk, intent_stats.keys_per_chunk);
+        pending_deletes_timer->metric(GcKey::delete_intent_keys_ceiling, intent_stats.keys_ceiling);
+        pending_deletes_timer->metric(GcKey::delete_intent_size_reductions, intent_stats.size_reductions);
+        pending_deletes_timer->metric(GcKey::delete_intent_microseconds, intent_stats.microseconds);
     };
     SCOPE_EXIT_SAFE({
         if (pending_deletes_timer)
@@ -1272,16 +1310,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             .event_round = event_round,
             .shard = shard,
             .round_work_budget = round_work_budget,
-            .report = report,
             .outcomes = outcomes,
             .outcome_tallies = outcome_tallies,
-            .delete_jobs_scheduled = delete_jobs_scheduled,
-            .delete_chunk_jobs_failed = delete_chunk_jobs_failed,
-            .delete_chunk_job_schedule_failures = delete_chunk_job_schedule_failures,
-            .delete_chunks = delete_chunks,
-            .delete_attempt_stats = delete_attempt_stats,
-            .delete_blob_keys_per_chunk = delete_blob_keys_per_chunk,
-            .delete_blob_wave_microseconds = delete_blob_wave_microseconds};
+            .blob_delete_stats = blob_delete_stats};
         redeleteBlobs(redelete_ctx, redelete_now, *io_pool, store->poolConfig().gc_io_concurrency, layout, op);
         if (!redelete_now.empty())
         {
@@ -1353,83 +1384,11 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         }
     }
 
-    /// After every body delete answered: an intent removal never shares a job with the delete of its body.
     {
-        std::vector<WriteOnceKey> intent_deletes;
-        CountWithExample unconfirmed_creates;
-        CountWithExample rejected_tokens;
-        CountWithExample standing_anomalies;
-        CountWithExample undecodable_bodies;
-        CountWithExample undecodable_spares;
-        for (const RetiredMergeResult & merge : folded.retired_merge)
-            intent_deletes.insert(intent_deletes.end(), merge.intent_deletes.begin(), merge.intent_deletes.end());
-        /// The spares' deletes share the batch and are the tail of it from here on.
-        const size_t first_spare_delete = intent_deletes.size();
-        for (const RetiredMergeResult & merge : folded.retired_merge)
-            intent_deletes.insert(intent_deletes.end(), merge.spare_intent_deletes.begin(), merge.spare_intent_deletes.end());
-        for (const RetiredMergeResult & merge : folded.retired_merge)
-        {
-            unconfirmed_creates.merge(merge.unconfirmed_creates);
-            rejected_tokens.merge(merge.rejected_tokens);
-            standing_anomalies.merge(merge.standing_anomalies);
-            undecodable_bodies.merge(merge.undecodable_bodies);
-            undecodable_spares.merge(merge.undecodable_spares);
-        }
-        if (!suppress_destructive && !intent_deletes.empty())
-        {
-            /// Rows for the chunks that were deleted are written even when a later chunk throws.
-            size_t delivered = 0;
-            const auto emit_delivered_rows = [&]
-            {
-                for (size_t i = 0; i < delivered; ++i)
-                    EventEmitter{*store}.emitContained([&](CasEvent & e)
-                    {
-                        const WriteOnceKey & key = intent_deletes[i];
-                        classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
-                            i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
-                        event_round.stamp(e);
-                        if (const auto parsed = layout.parseBlobIntentKey(key.str()))
-                        {
-                            e.blob_hash = blobIdOf(parsed->ref);
-                            if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
-                                e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
-                        }
-                        else
-                            e.object_key = key.str();
-                    });
-            };
-            try
-            {
-                sendIntentDeletes(op, intent_deletes, &delivered);
-            }
-            catch (...)
-            {
-                emit_delivered_rows();
-                throw;
-            }
-            emit_delivered_rows();
-        }
-        if (unconfirmed_creates.count)
-            LOG_WARNING(logger,
-                "CAS gc: {} deletion-intent creates were not confirmed this round; those blobs stay candidates and "
-                "are retried in a later round. First: {}", unconfirmed_creates.count, unconfirmed_creates.example);
-        if (rejected_tokens.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} blob observations or rows this round carry a token that names no incarnation; GC never "
-                "deletes such a body. First: `{}`", rejected_tokens.count, rejected_tokens.example);
-        if (standing_anomalies.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} standing rows observed their own token again after their body delete; carried, nothing "
-                "deleted. First: `{}`", standing_anomalies.count, standing_anomalies.example);
-        if (undecodable_bodies.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} blob bodies this round are shorter than the pool's blob envelope; GC recorded no row for "
-                "them, carried their rows and deleted nothing. First: `{}`", undecodable_bodies.count, undecodable_bodies.example);
-        if (undecodable_spares.count)
-            LOG_ERROR(logger,
-                "CAS gc: {} blob bodies of spared rows this round are shorter than the pool's blob envelope; GC dropped "
-                "their rows, kept their intents and deleted nothing. First: `{}`", undecodable_spares.count,
-                undecodable_spares.example);
+        /// After every body delete answered: an intent removal never shares a job with the delete of its body.
+        const auto intent_delete_result = deleteIntentsOfRound(op, folded, layout, event_round);
+        intent_stats = intent_delete_result.stats;
+        intent_delete_result.rethrowIfFailed();
     }
 
     /// Outcome logs: write-once + byte-adopt (observation-bearing HEAD tokens — never the

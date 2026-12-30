@@ -135,7 +135,7 @@ Notes on `cas_staging_backend = s3`:
 | `cas_gc_interval_sec` | `UInt64` | `60` | at least 1 | Seconds between `GC` rounds | Space should return sooner (shorter interval), or the request traffic should drop (longer) |
 | `cas_gc_snapshot_generations_to_keep` | `UInt64` | `3` | at least 2; `1` loads as `2` with a warning; `0` is refused | `GC` snapshot generations kept. To keep very many, set a large number | Rarely |
 | `cas_gc_io_concurrency` | `UInt64` | `48` | at least 1; `1 =` sequential | Threads of the `GC` request pool, per disk. `clickhouse-disks cas-migrate-pool --concurrency` defaults to it | The store answers `SlowDown`: set `16`. Or a big backlog drains too slowly |
-| `cas_gc_bulk_delete_chunk_keys` | `UInt64` | `1000` | 1 to 1000 | Most keys in one `GC` delete request | Never: `GC` also respects the store's limit |
+| `cas_gc_bulk_delete_chunk_keys` | `UInt64` | `1000` | 1 to 1000 | Most keys in one `GC` delete request, including [deletion intent requests](#gc-intent-delete-request-size) | Never: `GC` also respects the store's limit |
 | `cas_gc_blob_delete_initial_chunk_keys` | `UInt64` | `8` | 1 to 1000 | Keys per conditional blob-delete request that `GC` starts with. It adapts to the store while `GC` runs. See [blob-delete size](#gc-blob-delete-request-size) | A store where batches cost more per key than single deletes: `1` |
 | `cas_gc_blob_delete_max_keys_in_flight` | `UInt64` | `3072` | at least 1 | Keys one `GC` keeps in concurrent blob-delete requests | The store answers `SlowDown`: lower it |
 
@@ -204,6 +204,24 @@ The first server sets the hash of the pool with `cas_blob_hash`. The pool can ad
 - The phase metrics `delete_blob_keys_per_chunk`, `delete_blob_keys_ceiling` and `delete_blob_throttle_answers` of [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) show the size, its ceiling and the throttled answers.
 
 For developers: the controller is described in [garbage collection](/antalya/cas/architecture/garbage-collection).
+
+### Deletion intent request size {#gc-intent-delete-request-size}
+
+GC deletes eligible intent keys using up to four workers, including the round thread. The worker count is bounded
+by `cas_gc_io_concurrency` and the number of requests estimated for the group. The workers take keys from one queue,
+one request at a time.
+The initial request size is bounded by `cas_gc_bulk_delete_chunk_keys` and the storage limit for ordinary batch deletion.
+
+After a retryable storage failure a worker can retry with fewer keys within the same retry window. The keys left out of
+the shorter request go back to the queue, and any worker can take them. A slow successful response can lower the request
+size for subsequent work.
+With single-key deletion, workers can send concurrent requests for distinct input positions.
+If cleanup fails, GC records every confirmed position in input order, including replies from already admitted requests.
+
+The same GC instance keeps the learned request size and any temporary ceiling across successful and failed
+rounds. Each round selects eligible intent keys again. After enough successful requests, GC can try a larger
+batch within the current storage limit. The [`delete_intent_*` metrics](/operations/system-tables/cas_gc_log)
+report the regular size and ceiling at the end of the send.
 
 ### Orphan-manifest sweep schedule {#orphan-manifest-sweep-schedule}
 
