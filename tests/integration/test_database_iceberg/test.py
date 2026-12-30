@@ -194,6 +194,7 @@ def started_cluster():
             main_configs=[
                 "configs/backups.xml",
                 "configs/cluster.xml",
+                "configs/cluster_swarm.xml",
                 "configs/text_log.xml",
                 "configs/display_secrets.xml",
             ],
@@ -208,6 +209,7 @@ def started_cluster():
             main_configs=[
                 "configs/backups.xml",
                 "configs/cluster.xml",
+                "configs/cluster_swarm.xml",
                 "configs/text_log.xml",
             ],
             user_configs=[],
@@ -1818,6 +1820,82 @@ def test_object_storage_cluster_right_in_subquery_loads_rest_catalog_table_once(
         )
         == "1\n"
     )
+
+
+def test_row_policy_enforced_with_object_storage_cluster(started_cluster):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_swarm_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    users = {f"tenant_user_{suffix}_{tenant}": tenant for tenant in (1, 2)}
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_database(started_cluster, node2, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    expected = {
+        1: "1\ta\n1\tb\n",
+        2: "2\tc\n2\td\n2\te\n",
+    }
+
+    try:
+        for node in (node1, node2):
+            for user, tenant in users.items():
+                node.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+                node.query(f"GRANT SELECT ON {table} TO {user}")
+                node.query(f"GRANT S3 ON *.* TO {user}")
+                node.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+                node.query(
+                    f"CREATE ROW POLICY policy_{user} ON {table} "
+                    f"USING tenant_id = {tenant} TO {user}"
+                )
+
+        for user, tenant in users.items():
+            query = f"SELECT * FROM {table} ORDER BY value"
+
+            assert (
+                node1.query(query, user=user, password=password) == expected[tenant]
+            )
+
+            assert (
+                node1.query(
+                    query,
+                    user=user,
+                    password=password,
+                    settings={"object_storage_cluster": "cluster_swarm"},
+                )
+                == expected[tenant]
+            )
+
+            assert (
+                node1.query(
+                    f"SELECT count() FROM {table}",
+                    user=user,
+                    password=password,
+                    settings={"object_storage_cluster": "cluster_swarm"},
+                )
+                == f"{len(expected[tenant].splitlines())}\n"
+            )
+    finally:
+        for node in (node1, node2):
+            for user in users:
+                node.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+                node.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_object_storage_cluster_secondary_query_returns_shard_identifiers(started_cluster):
@@ -5084,3 +5162,572 @@ ENGINE = IcebergS3('http://minio1:9001/warehouse-rest/{ns}/', '{minio_access_key
     # The schema the first rows were written with keeps its annotation.
     assert annotations(0) == {"id": None, "s": "SimpleAggregateFunction(sum, Int64)"}
     assert node.query(f"SELECT id, s, toTypeName(s) FROM {CATALOG_NAME}.`{ns}.{tbl}`") == "1\t2\tInt64\n"
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_row_policy_not_bypassed_by_select_alias_with_object_storage_cluster(
+    started_cluster, enable_analyzer
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_alias_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        settings = {
+            "object_storage_cluster": "cluster_swarm",
+            "enable_analyzer": enable_analyzer,
+            "prefer_column_name_to_alias": 0,
+        }
+
+        assert (
+            node1.query(
+                f"SELECT 1 AS tenant_id, value FROM {table} ORDER BY value",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "1\ta\n1\tb\n"
+        )
+
+        assert (
+            node1.query(
+                f"WITH 1 AS tenant_id SELECT count() FROM {table}",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "2\n"
+        )
+
+        assert (
+            node1.query(
+                f"SELECT value AS v FROM {table} ORDER BY v",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "a\nb\n"
+        )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_row_policy_does_not_require_grant_on_policy_column_with_object_storage_cluster(
+    started_cluster,
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_column_grant_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT(value) ON {table} TO {user}")
+        node2.query(f"GRANT SELECT(value) ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        assert (
+            node1.query(
+                f"SELECT value FROM {table} ORDER BY value",
+                user=user,
+                password=password,
+            )
+            == "a\nb\n"
+        )
+
+        assert (
+            node1.query(
+                f"SELECT value FROM {table} ORDER BY value",
+                user=user,
+                password=password,
+                settings={"object_storage_cluster": "cluster_swarm"},
+            )
+            == "a\nb\n"
+        )
+
+        assert (
+            node1.query(
+                f"SELECT count() FROM {table}",
+                user=user,
+                password=password,
+                settings={"object_storage_cluster": "cluster_swarm"},
+            )
+            == "2\n"
+        )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_row_policy_applies_before_array_join_with_object_storage_cluster(
+    started_cluster, enable_analyzer
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_array_join_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        settings = {"enable_analyzer": enable_analyzer}
+        swarm_settings = {**settings, "object_storage_cluster": "cluster_swarm"}
+
+        assert (
+            node1.query(
+                f"SELECT value FROM {table} ARRAY JOIN [1, 2] AS n ORDER BY value, n",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "a\na\nb\nb\n"
+        )
+
+        for query, expected in (
+            (
+                f"SELECT value FROM {table} ARRAY JOIN [1, 2] AS n ORDER BY value, n",
+                "a\na\nb\nb\n",
+            ),
+            (f"SELECT count() FROM {table} ARRAY JOIN [1, 2] AS n", "4\n"),
+        ):
+            assert (
+                node1.query(
+                    query, user=user, password=password, settings=swarm_settings
+                )
+                == expected
+            )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_row_policy_is_applied_before_user_predicates_with_object_storage_cluster(
+    started_cluster,
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_side_channel_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        for enable_analyzer in (0, 1):
+            assert (
+                node1.query(
+                    f"SELECT value FROM {table} WHERE throwIf(tenant_id = 2) = 0 ORDER BY value",
+                    user=user,
+                    password=password,
+                    settings={
+                        "object_storage_cluster": "cluster_swarm",
+                        "enable_analyzer": enable_analyzer,
+                        "short_circuit_function_evaluation": "disable",
+                        "query_plan_optimize_prewhere": 0,
+                        "optimize_move_to_prewhere": 0,
+                        "query_plan_merge_filters": 0,
+                        "query_plan_filter_push_down": 0,
+                    },
+                )
+                == "a\nb\n"
+            )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_row_policy_not_overridden_by_additional_table_filters_with_object_storage_cluster(
+    started_cluster, enable_analyzer
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_additional_filters_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        settings = {
+            "object_storage_cluster": "cluster_swarm",
+            "enable_analyzer": enable_analyzer,
+        }
+
+        def select(query, extra_settings=None):
+            return node1.query(
+                query,
+                user=user,
+                password=password,
+                settings={**settings, **(extra_settings or {})},
+            )
+
+        select_values = f"SELECT value FROM {table} ORDER BY value"
+
+        assert (
+            select(
+                select_values,
+                {"additional_table_filters": "{'_table_function.icebergS3Cluster':'1'}"},
+            )
+            == "a\nb\n"
+        )
+
+        assert (
+            select(
+                select_values,
+                {
+                    "additional_table_filters": "{'_table_function.icebergS3Cluster':'value = \\'a\\''}"
+                },
+            )
+            == "a\n"
+        )
+
+        assert (
+            select(f"{select_values} SETTINGS additional_table_filters = {{}}")
+            == "a\nb\n"
+        )
+
+        assert (
+            select(f"{select_values} SETTINGS additional_table_filters = DEFAULT")
+            == "a\nb\n"
+        )
+
+        for clause in (
+            "additional_table_filters = {}, additional_table_filters = DEFAULT",
+            "additional_table_filters = DEFAULT, additional_table_filters = {}",
+            "additional_table_filters = {}, additional_table_filters = {}, additional_table_filters = {}",
+        ):
+            assert select(f"{select_values} SETTINGS {clause}") == "a\nb\n"
+
+        answer, error = node1.query_and_get_answer_with_error(
+            select_values,
+            user=user,
+            password=password,
+            settings={
+                **settings,
+                "additional_table_filters": "{'_table_function.icebergS3Cluster':'1) OR (1'}",
+            },
+        )
+        assert "SYNTAX_ERROR" in error
+        assert answer == ""
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "remote_initiator_settings",
+    [
+        {"object_storage_remote_initiator": 1},
+        {"object_storage_remote_initiator_cluster": "cluster_swarm"},
+    ],
+)
+def test_row_policy_fails_closed_with_object_storage_remote_initiator(
+    started_cluster, remote_initiator_settings
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_remote_initiator_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        answer, error = node1.query_and_get_answer_with_error(
+            f"SELECT * FROM {table} ORDER BY value",
+            user=user,
+            password=password,
+            settings={
+                "object_storage_cluster": "cluster_swarm",
+                **remote_initiator_settings,
+            },
+        )
+        assert "ILLEGAL_PREWHERE" in error
+        assert answer == ""
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "worker_user_settings",
+    ["readonly = 0", "readonly = 1", "additional_table_filters CONST", "additional_table_filters CHANGEABLE_IN_READONLY, readonly = 1"],
+)
+def test_row_policy_not_dropped_for_readonly_user_with_object_storage_cluster(
+    started_cluster, worker_user_settings
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_readonly_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_database(started_cluster, node2, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        for node in (node1, node2):
+            user_settings = f" SETTINGS {worker_user_settings}" if node is node2 else ""
+            node.query(f"CREATE USER {user} IDENTIFIED BY '{password}'{user_settings}")
+            node.query(f"GRANT SELECT ON {table} TO {user}")
+            node.query(f"GRANT S3 ON *.* TO {user}")
+            node.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+            node.query(
+                f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+            )
+
+        answer, error = node1.query_and_get_answer_with_error(
+            f"SELECT * FROM {table} ORDER BY value",
+            user=user,
+            password=password,
+            settings={"object_storage_cluster": "cluster_swarm"},
+        )
+        assert answer in ("", "1\ta\n1\tb\n"), answer
+        if answer == "":
+            assert error
+    finally:
+        for node in (node1, node2):
+            node.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+            node.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_row_policy_applied_on_local_fallback_of_object_storage_cluster(
+    started_cluster,
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_local_fallback_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        assert (
+            node1.query(
+                f"SELECT * FROM {table} ORDER BY value",
+                user=user,
+                password=password,
+                settings={
+                    "object_storage_cluster": "cluster_that_does_not_exist",
+                    "object_storage_cluster_fallback_to_local_if_empty": 1,
+                },
+            )
+            == "1\ta\n1\tb\n"
+        )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
