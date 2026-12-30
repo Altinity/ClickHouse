@@ -1161,6 +1161,114 @@ def test_failed_empty_part_publication_preserves_sources(node_stop, operation):
         assert node.query(rows) == original
 
 
+@pytest.mark.parametrize("failure", ["retry", "rollback", "outage"])
+def test_drop_detached_partition_retries_only_the_failed_removal(node_stop, failure):
+    """Stop the second removal after the first succeeded. The third part
+    must either be removed or returned from deleting_ for a later DROP."""
+    node = node_stop
+    name = "drop_detached_retry"
+    _arm_rules([])
+    node.query(f"CREATE TABLE {name} (id UInt64, payload String) ENGINE = MergeTree "
+               "PARTITION BY intDiv(id, 10) ORDER BY id "
+               f"SETTINGS storage_policy = '{STOP_POLICY}', merge_selector_algorithm = 'Manual', "
+               "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
+               "old_parts_lifetime = 0, remove_empty_parts = 1, cleanup_delay_period = 1, "
+               "max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    for i in (1, 2, 3, 10):
+        node.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES ({i}, 'shared')")
+    *sources, neighbor = node.query(f"SELECT _part FROM {name} ORDER BY id").splitlines()
+    assert len(set(sources)) == 3
+    node.query(f"ALTER TABLE {name} DETACH PARTITION 0")
+    where = f"database = 'default' AND table = '{name}'"
+    archived = f"SELECT name FROM system.detached_parts WHERE {where} ORDER BY name"
+    assert node.query(archived).splitlines() == sorted(sources)
+    _wait_until(lambda: node.query(f"SELECT name, _state FROM system.parts WHERE {where}") == f"{neighbor}\tActive\n",
+                timeout=60)
+
+    trace = _stats()["trace"]
+    life = _life_of(trace, _table_uuid(node, name))
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    # Let the three renames and one drop land. Reject the next PUT at the proxy
+    # and identify the operation independently from the stored retry below.
+    drop = f"ALTER TABLE {name} DROP DETACHED PARTITION 0 SETTINGS allow_drop_detached = 1"
+    forwarded = _rule("PUT", path, "forward", count=4)
+    if failure == "outage":
+        # Even the writes needed by PartsTemporaryRename::rollBackAll fail.
+        _arm(reset=True, modes=["503"], methods=["PUT"], path_substring=path,
+             trace_path_substring=path, trace_bodies=True, rules=[forwarded])
+        trace = []
+        try:
+            error = node.query_and_get_error(drop, timeout=120)
+        finally:
+            control_call(cluster.proxy_url, "/config", {"rate": 0})
+        assert "outcome is unknown" in error, error
+    elif failure == "rollback":
+        # The window in storage_conf_stop.xml is 19 s. A retry needs two
+        # 9 s envelopes. Hold only this PUT past the 1 s slack so the
+        # original call fails and every compensating request can succeed.
+        wedged = _events(node, "CASRefAppendWedged")
+        _arm_rules([forwarded, _rule("PUT", path, "hold")])
+        request = node.get_query_request(drop, timeout=120)
+        try:
+            held, = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+            _wait_until(lambda: now_mono_ms(cluster.proxy_url) - held["t_mono_ms"] > 1500, timeout=5)
+        finally:
+            for pending in control_call(cluster.proxy_url, "/parked")["parked"]:
+                control_call(cluster.proxy_url, "/release", {"id": pending["id"], "respond": "503"})
+            error = request.get_error()
+        assert "outcome is unknown" in error, error
+        assert _events(node, "CASRefAppendWedged") == wedged + 1
+    else:
+        _arm_rules([forwarded, _rule("PUT", path, "503")])
+        node.query(drop, timeout=90)
+
+    puts = [r for r in _stats()["trace"][len(trace):] if r["method"] == "PUT" and path[1] in r["path"]]
+    records = _landed_log_records(puts, life)
+    assert puts[:4] == records[:4], _brief(puts)
+    if failure == "outage":
+        assert len(records) == 4 and len(puts) > 4 and all(r["status"] == 503 for r in puts[4:]), _brief(puts)
+        moved = {_owner_transition(node, r)["new_ref"] for r in records[:3]}
+        remaining = sorted(ref.removeprefix("detached/") for ref in moved - {_cleanup_drop(node, records[3])})
+        before = node.query(archived).splitlines()
+        node.restart_clickhouse()
+        after = node.query(archived).splitlines()
+        node.query(drop)
+        retried = node.query(archived).splitlines()
+        assert node.query(f"SELECT _part, id, payload FROM {name}") == f"{neighbor}\t10\tshared\n"
+        assert before == remaining and not retried, (remaining, before, after, retried)
+        return
+
+    assert len(records) == 6 and puts[-2:] == records[-2:], _brief(puts)
+    rejected = puts[4:-2]
+    retried = records[4]
+    assert rejected and retried["body"], _brief(puts)
+    assert all(r["status"] == 503 and r["path"] == retried["path"] and r["body"] == retried["body"]
+               for r in rejected), _brief(puts)
+    moved = set()
+    for record in records[:3]:
+        op = _owner_transition(node, record)
+        assert op["old_ref"] in {f"detached/{part}" for part in sources}
+        assert op["new_ref"] == op["old_ref"].replace("detached/", "detached/deleting_")
+        moved.add(op["new_ref"])
+    removed = [_cleanup_drop(node, record) for record in records[3:5]]
+    assert len(moved) == 3 and len(set(removed)) == 2 and set(removed) <= moved
+    last, = moved - set(removed)
+    if failure == "rollback":
+        undo = _owner_transition(node, records[5])
+        assert undo["old_ref"] == last
+        assert undo["new_ref"] == last.replace("detached/deleting_", "detached/")
+        expected = [undo["new_ref"].removeprefix("detached/")]
+    else:
+        assert _cleanup_drop(node, records[5]) == last
+        expected = []
+    assert node.query(archived).splitlines() == expected
+    node.restart_clickhouse()
+    assert node.query(archived).splitlines() == expected
+    node.query(drop)
+    assert node.query(archived) == ""
+    assert node.query(f"SELECT _part, id, payload FROM {name}") == f"{neighbor}\t10\tshared\n"
+
+
 def test_cancel_restore_after_first_part_publish(node_stop):
     """Cancel after the first temporary part was published, before the last task starts."""
     node = node_stop
