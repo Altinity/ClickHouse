@@ -30,6 +30,7 @@ all listed variants (`matrix`). Both sets were run locally.
 import datetime
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -1158,6 +1159,185 @@ def test_failed_empty_part_publication_preserves_sources(node_stop, operation):
         node.query(sql.replace("DETACH", "ATTACH"))
         assert node.query(detached) == ""
         assert node.query(rows) == original
+
+
+def test_cancel_restore_after_first_part_publish(node_stop):
+    """Cancel after the first temporary part was published, before the last task starts."""
+    node = node_stop
+    source, target = "partial_restore_source", "partial_restore_target"
+    node.query(
+        f"CREATE TABLE {source} (id UInt32, payload String) ENGINE = MergeTree PARTITION BY id "
+        f"ORDER BY id SETTINGS storage_policy = '{STOP_POLICY}'"
+    )
+    node.query(f"INSERT INTO {source} SETTINGS async_insert = 0 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    sources = part_names(node, source, active_only=True)
+    assert len(sources) == 3
+    backup = f"S3('{STORE_URL}/test/backups/{_table_uuid(node, source)}', 'clickhouse', 'clickhouse')"
+    node.query(f"BACKUP TABLE {source} TO {backup}")
+    _arm_rules([])
+    node.query(f"CREATE TABLE {target} AS {source}")
+    query_id = _table_uuid(node, target)
+    life = _life_of(_stats()["trace"], query_id)
+    log_path = f"cas/ns/stream/{life}/_log/"
+    restore = f"RESTORE TABLE {source} AS {target} FROM {backup}"
+
+    # With one RESTORE worker the first two records add and promote the first
+    # part. Hold the next precommit, which can still belong to the first
+    # part if RESTORE updates its metadata before starting the next task.
+    path = [STOP_PREFIX, log_path]
+    _arm_rules([_rule("PUT", path, "forward", count=2), _rule("PUT", path, "hold")])
+    start = len(_stats()["trace"])
+    request = node.get_query_request(f"{restore} SETTINGS id = '{query_id}'", query_id=query_id, timeout=120)
+    try:
+        _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+        parked = _stats()["trace"][start:]
+        puts = [r for r in parked if r["method"] == "PUT" and log_path in r["path"]]
+        assert [(r["rule"], r["status"]) for r in puts] == [
+            ("forward", 200), ("forward", 200), ("hold", None)
+        ], _brief(puts)
+        _stop_and_release(node, query_id, log_path)
+    finally:
+        for pending in control_call(cluster.proxy_url, "/parked")["parked"]:
+            control_call(cluster.proxy_url, "/release", {"id": pending["id"]})
+        error = request.get_error()
+
+    assert "QUERY_WAS_CANCELLED" in error, error
+    assert node.query(f"SELECT status FROM system.backups WHERE id = '{query_id}'") == "RESTORE_CANCELLED\n"
+    # Decode the successful PUTs from the pre-kill snapshot directly from
+    # RustFS. The parked request cannot have contributed to this snapshot.
+    (first, identity, _), = _committed_installs(node, parked, life)
+    assert any(first.startswith(f"tmp_restore_{part}-") for part in sources), first
+    cancelled_trace = _stats()["trace"][start:]
+    records = _landed_log_records(cancelled_trace, life)
+    assert records[2]["path"] == puts[2]["path"] and records[2]["rule"] == "hold", _brief(records)
+    second = _owner_transition(node, records[2])
+    assert second["new_kind"] == "precommit" and "old_kind" not in second, second
+    assert any(second["new_ref"].startswith(f"tmp_restore_{part}-") for part in sources), second
+
+    # TemporaryFileOnDisk can itself see QUERY_WAS_CANCELLED while probing
+    # the directory. The held precommit can still replace the first
+    # manifest when writing invalidated_system_columns.txt. Only that
+    # temporary name may remain, with no outstanding precommit.
+    cancelled_installs = _committed_installs(node, cancelled_trace, life)
+    assert all(ref == first for ref, _, _ in cancelled_installs), cancelled_installs
+    versions = [mid for _, mid, _ in cancelled_installs]
+    assert versions[0] == identity and len(versions) <= 2, versions
+    prior = {first, second["new_ref"]}
+    live = _remaining_bindings(node, records, prior)
+    assert live <= {("committed", first, *versions[-1])}, live
+    assert part_names(node, target) == []
+    assert node.query(f"SELECT count() FROM {target}") == "0\n"
+
+    retry = len(_stats()["trace"])
+    node.query(restore)
+    restored = part_names(node, target, active_only=True)
+    assert len(restored) == 3
+    retry_trace = _stats()["trace"][retry:]
+    installs = _committed_installs(node, retry_trace, life)
+    temporary = {ref: mid for ref, mid, _ in installs if ref.startswith("tmp_restore_")}
+    final = [(ref, mid) for ref, mid, _ in installs if not ref.startswith("tmp_restore_")]
+    assert len(temporary) == 3 and sorted(ref for ref, _ in final) == restored, installs
+    assert sorted(temporary.values()) == sorted(mid for _, mid in final)
+    assert set(versions).isdisjoint(temporary.values()) and prior.isdisjoint(temporary)
+    allowed = prior | set(temporary) | set(restored)
+    committed = {("committed", ref, *mid) for ref, mid in final}
+    after_retry = _remaining_bindings(node, records + _landed_log_records(retry_trace, life), allowed)
+    assert committed <= after_retry <= committed | live, after_retry
+
+    def check_result():
+        assert part_names(node, target, active_only=True) == restored
+        assert node.query(f"SELECT id, payload FROM {target} ORDER BY id") == "1\ta\n2\tb\n3\tc\n"
+        assert node.query(f"CHECK TABLE {target} SETTINGS check_query_single_value_result = 1") == "1\n"
+
+    check_result()
+    # A restart must clean up even the earlier attempt's distinct UUID.
+    node.restart_clickhouse()
+    check_result()
+    recovered = _landed_log_records(_stats()["trace"][start:], life)
+    assert _remaining_bindings(node, recovered, allowed) == committed
+
+
+def test_cold_attach_after_manifest_loss(node_stop):
+    """Reject a partial ATTACH until the missing or mismatched manifest is repaired."""
+    node = node_stop
+    name = "cold_manifest_loss"
+    _arm_rules([])
+    node.query(
+        f"CREATE TABLE {name} (id UInt32, payload String) ENGINE = MergeTree PARTITION BY id "
+        f"ORDER BY id SETTINGS storage_policy = '{STOP_POLICY}', max_suspicious_broken_parts = 0"
+    )
+    uuid = _table_uuid(node, name)
+    assert uuid
+    node.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (1, 'a'), (2, 'b')")
+    parts = part_names(node, name, active_only=True)
+    assert len(parts) == 2
+
+    trace = _stats()["trace"]
+    life = _life_of(trace, uuid)
+    namespace = _namespace_of(trace, life)
+    keys = {}
+    for record in trace:
+        if record["method"] != "PUT" or record["status"] != 200 or "/cas/manifests/" not in record["path"]:
+            continue
+        header = json.loads(_stored_lines(node, record["path"])[1])
+        if header["namespace"] == namespace:
+            path = urllib.parse.unquote(urllib.parse.urlsplit(record["path"]).path)
+            assert path.startswith(STOP_PREFIX + "cas/manifests/") and uuid in path
+            keys[(header["epoch"], header["build"], header["ord"])] = path.removeprefix("/test/")
+    committed = {ref: mid for ref, mid, _ in _committed_installs(node, trace, life) if ref in parts}
+    first, second = (committed[part] for part in parts)
+    key, other_key = keys[first], keys[second]
+    assert key != other_key
+    manifest = ":".join(map(str, first))
+
+    client, bucket = cluster.rustfs_client, cluster.rustfs_bucket
+
+    def read_bytes(object_key):
+        response = client.get_object(bucket, object_key)
+        try:
+            return response.read()
+        finally:
+            response.close()
+            response.release_conn()
+
+    def write_bytes(data):
+        client.put_object(bucket, key, io.BytesIO(data), len(data))
+
+    def assert_refused(reason, detail):
+        error = node.query_and_get_error(f"ATTACH TABLE {name}", timeout=90)
+        # Loading a broken part can report the failing probe itself or the table-wide limit.
+        assert detail in error or "TOO_MANY_UNEXPECTED_DATA_PARTS" in error, error
+        assert node.query(f"EXISTS TABLE {name}") == "0\n"
+        node.query("SYSTEM FLUSH LOGS cas_log")
+        assert int(node.query(
+            "SELECT count() FROM system.cas_log WHERE disk_name = 'disk_cas_stop' "
+            f"AND position(namespace, '{uuid}') > 0 AND manifest_id = '{manifest}' "
+            f"AND event_type = 'ManifestRead' AND status = 'Failed' AND reason = '{reason}'"
+        )) > 0
+
+    original, other = read_bytes(key), read_bytes(other_key)
+    node.query(f"DETACH TABLE {name} PERMANENTLY")
+    node.restart_clickhouse()  # Evict the decoded manifests and part directory views.
+    start = len(_stats()["trace"])
+    # Simulate external loss in the disposable RustFS fixture only. Replacing
+    # a manifest in place is not a normal CAS operation. GC is off on this disk.
+    try:
+        client.remove_object(bucket, key)
+        assert_refused("ObjectAbsent", "INV-NO-DANGLE")
+        write_bytes(other)
+        assert_refused("ManifestIdMismatch", "refMatchesBody")
+    finally:
+        write_bytes(original)
+
+    node.query(f"ATTACH TABLE {name}")
+    assert part_names(node, name, active_only=True) == parts
+    assert node.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\ta\n2\tb\n"
+    assert _broken_on_start(node, name) == "0"
+    assert node.query(f"CHECK TABLE {name} SETTINGS check_query_single_value_result = 1") == "1\n"
+    # A new writer epoch can seal the previous one. Recovery must leave
+    # the part bindings unchanged, even while a manifest cannot be read.
+    records = _landed_log_records(_stats()["trace"][start:], life)
+    assert not [op for record in records for op in _log_ops(node, record) if op["op"] == "owner_transition"]
 
 
 def _cleanup_payloads(node, trace, life, parts):
