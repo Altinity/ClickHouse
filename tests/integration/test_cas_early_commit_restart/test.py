@@ -111,6 +111,36 @@ def test_crash_between_early_commit_and_rename_leaves_no_part(start_cluster):
     node.query("DROP TABLE t_restart SYNC")
 
 
+def test_unsent_insert_move_is_not_replayed_after_restart(start_cluster):
+    node = cluster.instances["node1"]
+    table = "t_unsent_move"
+    failpoint = "cas_fail_before_ref_move_write"
+    insert_settings = {"async_insert": 0}
+    node.query(f"DROP TABLE IF EXISTS {table} SYNC")
+    node.query(
+        f"CREATE TABLE {table} (a UInt64) ENGINE = MergeTree ORDER BY a "
+        "SETTINGS storage_policy = 'cas_shared', non_replicated_deduplication_window = 0"
+    )
+    try:
+        node.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+        try:
+            error = node.query_and_get_error(f"INSERT INTO {table} VALUES (1)", settings=insert_settings)
+        finally:
+            node.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+        assert "MEMORY_LIMIT_EXCEEDED" in error and failpoint in error and "tmp_insert_" in error, error
+
+        # The next append used to replay the unsent rename. The running table does not know
+        # that part, but a restart discovers it under its permanent name.
+        read_rows = f"SELECT a FROM {table} ORDER BY a"
+        assert node.query(read_rows) == ""
+        node.query(f"INSERT INTO {table} VALUES (2)", settings=insert_settings)
+        assert node.query(read_rows) == "2\n"
+        node.restart_clickhouse()
+        assert node.query(read_rows) == "2\n"
+    finally:
+        node.query(f"DROP TABLE IF EXISTS {table} SYNC")
+
+
 def test_storage_commit_does_not_hold_parts_lock(start_cluster):
     node = cluster.instances["node1"]
     node.query("DROP TABLE IF EXISTS t_lock SYNC")

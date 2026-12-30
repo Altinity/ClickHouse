@@ -8,9 +8,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartFolderAccess.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
+#include <base/scope_guard.h>
 
 #include <Poco/Exception.h>
 
@@ -107,14 +109,19 @@ using DB::Cas::tests::VirtualRetryClock;
 constexpr uint64_t FENCE_DEADLINE_HEALTHY_MS = 30000;
 constexpr uint64_t FENCE_DEADLINE_REFUSES_ATTEMPT_MS = 250;
 
-/// A legal blob-free part: stage an empty manifest, precommit, promote -- enough to drive real
-/// ref-log transactions through the append lane.
-void publishEmptyPart(const PoolPtr & s, const RootNamespace & ns, const String & ref)
+PartWriteTxnPtr beginPartWrite(const PoolPtr & store, const RootNamespace & ns, const String & ref)
 {
     PartWriteInfo info;
     info.intended_namespace = ns;
     info.intended_ref = ns.string() + "/" + ref;
-    auto build = s->beginPartWrite(info);
+    return store->beginPartWrite(info);
+}
+
+/// A legal blob-free part: stage an empty manifest, precommit, promote -- enough to drive real
+/// ref-log transactions through the append lane.
+void publishEmptyPart(const PoolPtr & store, const RootNamespace & ns, const String & ref)
+{
+    auto build = beginPartWrite(store, ns, ref);
     const ManifestId id = build->stageManifest({});
     build->precommitAdd(ns, ref, id);
     build->promote(ns, ref, build->buildId(), id);
@@ -143,6 +150,44 @@ PoolPtr openPoolFenceControlled(const std::shared_ptr<DB::Cas::InMemoryBackend> 
     /// only the budget leaves the engine reserving nothing and no pre-attempt gate to refuse.
     backend->setAttemptTimeoutMs(budget.attempt_timeout_ms);
     return Pool::open(backend, cfg);
+}
+
+/// `bindPolicy` reads the clock after the ledger saves the append but before the first PUT.
+/// Restore the clock before cleanup or the next writer can touch the same namespace.
+void expectUnsentRefLogAppend(
+    const PoolPtr & store,
+    const DB::Cas::tests::CountingBackend & backend,
+    const RootNamespace & ns,
+    const std::function<void()> & append)
+{
+    const auto writes_before = backend.writeTotal();
+    ASSERT_GT(writes_before, 0u);
+    bool injected = false;
+    SCOPE_EXIT({ store->setCasRequestNowFnForTest(store->poolConfig().boot_ms_fn); });
+    store->setCasRequestNowFnForTest([&]() -> uint64_t
+    {
+        if (!injected && store->laneStateForTest(ns) == RefLaneState::Writing)
+        {
+            injected = true;
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected before the first ref-log write");
+        }
+        return 0;
+    });
+
+    try
+    {
+        append();
+        FAIL() << "the injected exception did not reach the caller";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED);
+        EXPECT_EQ(e.message(), "injected before the first ref-log write");
+    }
+    ASSERT_TRUE(injected);
+    ASSERT_EQ(backend.writeTotal(), writes_before);
+    EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
+    EXPECT_TRUE(store->wedgedKeyForTest(ns).empty());
 }
 
 /// Runs `f`, requires it to throw the ref lane's retry-later condition, and returns the message so a
@@ -375,6 +420,141 @@ TEST(CASRefInstallSafety, PreAttemptRefusalDoesNotWedgeTheLane)
         << "the retry on the same lane must commit";
     EXPECT_FALSE(store->refLaneWedgedForTest(ns));
     EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
+}
+
+TEST(CASRefInstallSafety, PreAttemptExceptionDoesNotLetTheNextWriterApplyTheDrop)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    const RootNamespace ns{"srv1/unsent_drop"};
+    auto store = openPoolFenceControlled(backend);
+    publishEmptyPart(store, ns, "x");
+    publishEmptyPart(store, ns, "y");
+    const auto tail_before = store->tailSinceSnapshotCountForTest(ns);
+
+    expectUnsentRefLogAppend(store, *backend, ns, [&] { store->dropRef(ns, "x"); });
+    ASSERT_TRUE(store->resolveRef(ns, "x").has_value());
+
+    /// An unrelated drop in the same namespace must never publish the rejected drop of `x`.
+    ASSERT_NO_THROW(store->dropRef(ns, "y"));
+    EXPECT_TRUE(store->resolveRef(ns, "x").has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 1);
+}
+
+TEST(CASRefInstallSafety, PreAttemptExceptionDoesNotLetTheNextWriterAddThePrecommit)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    auto store = openPoolFenceControlled(backend);
+    const RootNamespace ns{"srv1/unsent_precommit"};
+    publishEmptyPart(store, ns, "y");
+    auto build = beginPartWrite(store, ns, "tmp_x");
+    const auto id = build->stageManifest({});
+    const auto tail_before = store->tailSinceSnapshotCountForTest(ns);
+
+    expectUnsentRefLogAppend(store, *backend, ns, [&] { build->precommitAdd(ns, "tmp_x", id); });
+
+    /// Check before `abandon`: its cleanup could hide a precommit replayed by the next writer.
+    ASSERT_NO_THROW(store->dropRef(ns, "y"));
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
+    EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 1);
+
+    ASSERT_NO_THROW(build->abandon());
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 1);
+}
+
+TEST(CASRefInstallSafety, PreAttemptExceptionDoesNotLetAbandonPromoteThePart)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    auto store = openPoolFenceControlled(backend);
+    const RootNamespace ns{"srv1/unsent_promote"};
+    auto build = beginPartWrite(store, ns, "tmp_x");
+    const auto id = build->stageManifest({});
+    build->precommitAdd(ns, "tmp_x", id);
+    const auto tail_before = store->tailSinceSnapshotCountForTest(ns);
+
+    expectUnsentRefLogAppend(store, *backend, ns, [&] { build->promote(ns, "tmp_x", build->buildId(), id); });
+    ASSERT_TRUE(store->livePrecommitsForTest(ns).contains({"tmp_x", id.ref}));
+
+    /// `abandon` is itself the next writer. It must remove the precommit without publishing the part.
+    ASSERT_NO_THROW(build->abandon());
+    EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+    EXPECT_FALSE(store->resolveRef(ns, "tmp_x").has_value());
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 1);
+
+    ASSERT_NO_THROW(publishEmptyPart(store, ns, "y"));
+    EXPECT_TRUE(store->resolveRef(ns, "y").has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "tmp_x").has_value());
+}
+
+TEST(CASRefInstallSafety, PreAttemptExceptionDoesNotLetTheNextWriterMoveTheRef)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    auto store = openPoolFenceControlled(backend);
+    const RootNamespace ns{"srv1/unsent_move"};
+    CachedPartFolderAccess access(store);
+    publishEmptyPart(store, ns, "tmp_x");
+    publishEmptyPart(store, ns, "y");
+    const auto source = store->resolveRef(ns, "tmp_x");
+    ASSERT_TRUE(source.has_value());
+    const auto tail_before = store->tailSinceSnapshotCountForTest(ns);
+
+    expectUnsentRefLogAppend(store, *backend, ns, [&]
+    {
+        access.moveRefExact({ns, "tmp_x"}, {ns, "x"}, source->manifest_id.ref);
+    });
+
+    /// An unrelated append must leave the same manifest bound only to the temporary name.
+    ASSERT_NO_THROW(store->dropRef(ns, "y"));
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "x").has_value());
+    const auto remaining = store->resolveRef(ns, "tmp_x");
+    ASSERT_TRUE(remaining.has_value());
+    EXPECT_EQ(remaining->manifest_id, source->manifest_id);
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 1);
+}
+
+TEST(CASRefInstallSafety, ExceptionAfterWriteAttemptPreservesTheLandedDrop)
+{
+    auto backend = std::make_shared<DB::Cas::tests::ChunkFaultBackend>();
+    auto store = openPoolFenceControlled(backend);
+    const RootNamespace ns{"srv1/landed_drop"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+    publishEmptyPart(store, ns, "x");
+    publishEmptyPart(store, ns, "y");
+    const auto tail_before = store->tailSinceSnapshotCountForTest(ns);
+
+    /// Lose the PUT reply and the verifying GET after the backend stores the drop. Throwing during
+    /// backoff makes `create` exit by exception, just like the pre-attempt case above.
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    store->setCasRetrySleepForTest([](uint64_t)
+    {
+        throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected during ref-log retry");
+    });
+    DB::Cas::tests::expectThrowsCodeWithMessage(
+        DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "outcome is unknown", [&] { store->dropRef(ns, "x"); });
+    store->setCasRetrySleepForTest({});
+
+    ASSERT_EQ(backend->fault_hits, 1);
+    ASSERT_EQ(store->laneStateForTest(ns), RefLaneState::Wedged);
+    const auto key = store->wedgedKeyForTest(ns);
+    ASSERT_FALSE(key.empty());
+    DB::Cas::tests::OperationForTest probe(backend);
+    ASSERT_TRUE((*probe).read(key, Retry::once()).has_value());
+    EXPECT_EQ(backend->putCount(key), 1u);
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before);
+    EXPECT_TRUE(store->resolveRef(ns, "x").has_value());
+
+    /// The next writer must install the durable drop of `x` exactly once before its own drop of `y`.
+    ASSERT_NO_THROW(store->dropRef(ns, "y"));
+    EXPECT_EQ(store->laneStateForTest(ns), RefLaneState::Ready);
+    EXPECT_TRUE(store->wedgedKeyForTest(ns).empty());
+    EXPECT_FALSE(store->resolveRef(ns, "x").has_value());
+    EXPECT_FALSE(store->resolveRef(ns, "y").has_value());
+    EXPECT_EQ(store->tailSinceSnapshotCountForTest(ns), tail_before + 2);
 }
 
 /// Task 18, the same pair on the WEDGE-RESOLUTION path -- the negative half.
