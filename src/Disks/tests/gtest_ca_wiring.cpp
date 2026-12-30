@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskLocal.h>
 #include <Common/ErrorCodes.h>
+#include <Common/ProfileEvents.h>
 #include <filesystem>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedExchange.h>
@@ -14,12 +15,17 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefLogFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageFactory.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/tests/gtest_global_context.h>
 #include <Core/ServerUUID.h>
 #include <Disks/DiskFactory.h>
+#include <Disks/IDiskTransaction.h>
 #include <Disks/registerDisks.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
+#include <Poco/TemporaryFile.h>
 #include <Poco/Util/XMLConfiguration.h>
 #include <sstream>
 #include <IO/ReadHelpers.h>
@@ -40,6 +46,11 @@
 namespace DB::ErrorCodes
 {
     extern const int NOT_IMPLEMENTED;
+}
+
+namespace ProfileEvents
+{
+    extern const Event CASRefRollbackBestEffortDropFailed;
 }
 
 /// Wiring tier: the ClickHouse-facing translation layer
@@ -2252,9 +2263,8 @@ namespace DB::ErrorCodes
 namespace
 {
 
-/// A LocalObjectStorage whose writeObject can be armed to throw — the single seam needed to drive a
-/// backend write failure at a chosen point. The hook runs BEFORE the write is created; throwing from
-/// it fails the put exactly as a real backend error would. Everything else delegates to the base.
+/// The on_write hook runs before a PUT. Disk tests can also lose a write reply
+/// or refuse a specific removal while other objects remain accessible.
 class FaultyLocalObjectStorage : public DB::LocalObjectStorage
 {
 public:
@@ -2271,8 +2281,68 @@ public:
     {
         if (on_write)
             on_write(object.remote_path);
-        return DB::LocalObjectStorage::writeObject(object, mode, attributes, buf_size, write_settings);
+        auto out = DB::LocalObjectStorage::writeObject(object, mode, attributes, buf_size, write_settings);
+        std::lock_guard lock(fault_mutex);
+        if (!lose_reply_prefix.empty() && object.remote_path.starts_with(lose_reply_prefix))
+        {
+            pending_write = object.remote_path;
+            lose_reply_prefix.clear();
+        }
+        return out;
     }
+
+    void loseNextWriteReplyUnder(const String & prefix)
+    {
+        std::lock_guard lock(fault_mutex);
+        lose_reply_prefix = getCommonKeyPrefix() + prefix;
+    }
+
+    std::optional<DB::ObjectMetadata> tryGetObjectMetadata(const String & path, bool with_tags) const override
+    {
+        auto meta = DB::LocalObjectStorage::tryGetObjectMetadata(path, with_tags);
+        /// emuWrite asks for the token after finalizing the file, before returning
+        /// success. Leave the bytes intact for the request engine's resolving read.
+        std::lock_guard lock(fault_mutex);
+        if (meta && !pending_write.empty() && path == pending_write)
+        {
+            lost_reply_key = path.substr(getCommonKeyPrefix().size());
+            pending_write.clear();
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected lost write reply");
+        }
+        return meta;
+    }
+
+    String lostReplyKey() const
+    {
+        std::lock_guard lock(fault_mutex);
+        return lost_reply_key;
+    }
+
+    void refuseNextRemoval(const String & key)
+    {
+        std::lock_guard lock(fault_mutex);
+        refuse_remove_path = getCommonKeyPrefix() + key;
+    }
+
+    void removeObjectIfExists(const DB::StoredObject & object) override
+    {
+        {
+            std::lock_guard lock(fault_mutex);
+            if (!refuse_remove_path.empty() && object.remote_path == refuse_remove_path)
+            {
+                refuse_remove_path.clear();
+                throw DB::Exception(DB::ErrorCodes::READONLY, "injected removal refusal for {}", object.remote_path);
+            }
+        }
+        DB::LocalObjectStorage::removeObjectIfExists(object);
+    }
+
+private:
+    mutable std::mutex fault_mutex;
+    String refuse_remove_path;
+    String lose_reply_prefix;
+    mutable String pending_write;
+    mutable String lost_reply_key;
 };
 
 /// True for a per-part manifest BODY object (<...>/cas/manifests/<namespace...>/<epoch-seq>/<NNNNNN>.zst).
@@ -3685,7 +3755,6 @@ TEST(CASWiringMount, OverlongConfiguredLeaseIsDeclaredClamped)
     EXPECT_EQ(mounts[0].lease.expires_at_ms - mounts[0].lease.started_at_ms, 600'000u);
 }
 
-/// A real disk composes the file-view stage with the plan's factory.
 class CASWiringDisk : public ::testing::Test
 {
 public:
@@ -3697,40 +3766,506 @@ public:
     }
 
     static void TearDownTestSuite() { DB::clearDiskRegistry(); }
+
+protected:
+    const String uuid = "a11a11a1-1111-4111-8111-111111111111";
+    const String table = "a11/" + uuid + "/";
+    Poco::TemporaryFile root;
+    DB::DiskPtr disk;
+    std::shared_ptr<DB::ContentAddressedMetadataStorage> storage;
+
+    void SetUp() override
+    {
+        std::filesystem::create_directories(root.path());
+        openDisk();
+    }
+
+    void TearDown() override
+    {
+        if (disk)
+            disk->shutdown();
+    }
+
+    void openDisk(const String & object_storage_type = "local")
+    {
+        std::ostringstream xml;
+        xml << "<clickhouse><disk><type>object_storage</type><object_storage_type>" << object_storage_type << "</object_storage_type>"
+            << "<metadata_type>cas</metadata_type><path>" << root.path() << "/pool/</path>"
+            << "<cas_server_root_id>srv1</cas_server_root_id><cas_scratch_path>" << root.path() << "/scratch/</cas_scratch_path>"
+            << "<cas_gc_enabled>0</cas_gc_enabled></disk></clickhouse>";
+        std::istringstream in(xml.str());
+        Poco::AutoPtr<Poco::Util::XMLConfiguration> config(new Poco::Util::XMLConfiguration(in));
+        disk = DB::DiskFactory::instance().create(
+            "ca_wiring_disk", *config, "disk", getContext().context, {}, /*attach=*/true, /*custom_disk=*/true);
+        auto * object_disk = dynamic_cast<DB::DiskObjectStorage *>(disk.get());
+        ASSERT_NE(object_disk, nullptr);
+        storage = std::dynamic_pointer_cast<DB::ContentAddressedMetadataStorage>(object_disk->getMetadataStorage());
+        ASSERT_NE(storage, nullptr);
+    }
+
+    void reopenDisk()
+    {
+        disk->shutdown();
+        storage.reset();
+        disk.reset();
+        openDisk();
+    }
+
+    void writeData(DB::IDiskTransaction & tx, const String & part, const String & bytes)
+    {
+        auto out = tx.writeFile(table + part + "/data.bin", DB::DBMS_DEFAULT_BUFFER_SIZE, DB::WriteMode::Rewrite, {});
+        out->write(bytes.data(), bytes.size());
+        out->finalize();
+    }
+
+    void writeTableFile(const String & path, const String & bytes)
+    {
+        auto out = disk->writeFile(path, DB::DBMS_DEFAULT_BUFFER_SIZE, DB::WriteMode::Rewrite);
+        out->write(bytes.data(), bytes.size());
+        out->finalize();
+    }
+
+    String readData(const String & part) const
+    {
+        auto in = disk->readFile(table + part + "/data.bin", {});
+        String bytes;
+        DB::readStringUntilEOF(bytes, *in);
+        return bytes;
+    }
+
+    std::optional<ManifestId> manifestFor(const String & part) const
+    {
+        if (auto view = storage->partAccess()->getView({storage->liveNamespace(uuid), part}, Freshness::ForceFresh))
+            return view->manifestId();
+        return std::nullopt;
+    }
 };
 
 TEST_F(CASWiringDisk, DiskObjectStorageUsesTheViewFactory)
 {
-    const auto root = std::filesystem::temp_directory_path() / ("ca_wiring_disk_" + std::to_string(::getpid()));
-    std::filesystem::remove_all(root);
-    std::filesystem::create_directories(root);
-
-    std::ostringstream xml;
-    xml << "<clickhouse><disk><type>object_storage</type><object_storage_type>local</object_storage_type>"
-        << "<metadata_type>cas</metadata_type><path>" << (root / "pool").string() << "/</path>"
-        << "<cas_server_root_id>srv1</cas_server_root_id><cas_scratch_path>" << (root / "scratch").string() << "/</cas_scratch_path>"
-        << "<cas_gc_enabled>0</cas_gc_enabled></disk></clickhouse>";
-    std::istringstream in(xml.str());
-    Poco::AutoPtr<Poco::Util::XMLConfiguration> config(new Poco::Util::XMLConfiguration(in));
-
-    auto disk = DB::DiskFactory::instance().create(
-        "ca_wiring_disk", *config, "disk", getContext().context, {}, /*attach=*/true, /*custom_disk=*/true);
-    auto * object_disk = dynamic_cast<DB::DiskObjectStorage *>(disk.get());
-    ASSERT_NE(object_disk, nullptr);
-    auto storage = std::dynamic_pointer_cast<DB::ContentAddressedMetadataStorage>(object_disk->getMetadataStorage());
-    ASSERT_NE(storage, nullptr);
-    publishWiredPart(*storage, storage->liveNamespace("a11a11a1-1111-4111-8111-111111111111"), "all_1_1_0");
+    publishWiredPart(*storage, storage->liveNamespace(uuid), "all_1_1_0");
 
     DB::ReadPipeline pipeline;
-    object_disk->prepareRead(
-        "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", DB::ReadSettings{}, std::nullopt, pipeline);
+    disk->prepareRead(table + "all_1_1_0/data.bin", DB::ReadSettings{}, std::nullopt, pipeline);
     auto buf = pipeline.build();
     EXPECT_NE(dynamic_cast<DB::Cas::CasBlobViewReadBuffer *>(buf.get()), nullptr);
     String bytes;
     DB::readStringUntilEOF(bytes, *buf);
     EXPECT_EQ(bytes, "payload-A");
+}
 
-    buf.reset();
-    disk->shutdown();
-    std::filesystem::remove_all(root);
+TEST_F(CASWiringDisk, UndoDoesNotReverseAnAppliedPartMove)
+{
+    const String src = "tmp_insert_all_1_1_0";
+    const String dst = "all_1_1_0";
+    {
+        auto tx = disk->createTransaction();
+        writeData(*tx, src, "original");
+        tx->commit();
+    }
+    const auto original = manifestFor(src);
+    ASSERT_TRUE(original);
+    ASSERT_FALSE(manifestFor(dst));
+
+    /// Moving a published part changes the ref before the wrapper commits. Its undo
+    /// must not be mistaken for a compensating rename by the caller.
+    auto check_moved = [&]
+    {
+        EXPECT_FALSE(manifestFor(src));
+        EXPECT_EQ(manifestFor(dst), original);
+        EXPECT_EQ(readData(dst), "original");
+        EXPECT_TRUE(storage->store()->livePrecommitsForTest(storage->liveNamespace(uuid)).empty());
+    };
+    {
+        auto tx = disk->createTransaction();
+        tx->moveDirectory(table + src, table + dst);
+        check_moved();
+        tx->undo();
+        check_moved();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    check_moved();
+
+    /// Restoring the name requires an explicit move by the caller.
+    auto restore = disk->createTransaction();
+    restore->moveDirectory(table + dst, table + src);
+    restore->commit();
+    EXPECT_EQ(manifestFor(src), original);
+    EXPECT_FALSE(manifestFor(dst));
+    EXPECT_EQ(readData(src), "original");
+}
+
+TEST_F(CASWiringDisk, UndoOfStagedPartDoesNotPublishOnDestruction)
+{
+    const String part = "all_1_1_0";
+    const String file = table + part + "/data.bin";
+    const String staged = "private";
+    {
+        auto tx = disk->createTransaction();
+        writeData(*tx, part, staged);
+        ASSERT_EQ(tx->tryGetInFlightFileSize(file), staged.size());
+        ASSERT_FALSE(manifestFor(part));
+
+        /// The wrapper clears its own deferred operations. The metadata transaction
+        /// still owns the staged bytes until it is destroyed.
+        tx->undo();
+        auto in = tx->tryReadFileInFlight(file, {}, std::nullopt);
+        ASSERT_NE(in, nullptr);
+        String bytes;
+        DB::readStringUntilEOF(bytes, *in);
+        EXPECT_EQ(bytes, staged);
+        EXPECT_FALSE(disk->existsFile(file));
+        EXPECT_FALSE(manifestFor(part));
+    }
+    EXPECT_FALSE(manifestFor(part));
+    EXPECT_TRUE(storage->store()->livePrecommitsForTest(storage->liveNamespace(uuid)).empty());
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    EXPECT_FALSE(manifestFor(part));
+
+    auto retry = disk->createTransaction();
+    writeData(*retry, part, "replacement");
+    retry->commit();
+    EXPECT_EQ(readData(part), "replacement");
+}
+
+TEST_F(CASWiringDisk, UndoAfterSecondRemovalFailsKeepsOtherOwnersOfSharedBlob)
+{
+    const String first = "all_1_1_0";
+    const String second = "all_2_2_0";
+    const String survivor = "all_1_2_1";
+    {
+        auto tx = disk->createTransaction();
+        writeData(*tx, first, "shared");
+        writeData(*tx, second, "other");
+        writeData(*tx, survivor, "shared");
+        tx->commit();
+    }
+    const auto first_objects = disk->getStorageObjects(table + first + "/data.bin");
+    const auto survivor_objects = disk->getStorageObjects(table + survivor + "/data.bin");
+    ASSERT_EQ(first_objects.size(), 1u);
+    ASSERT_EQ(survivor_objects.size(), 1u);
+    ASSERT_FALSE(first_objects.front().remote_path.empty());
+    ASSERT_EQ(first_objects.front().remote_path, survivor_objects.front().remote_path);
+    ASSERT_TRUE(manifestFor(first));
+    const auto second_id = manifestFor(second);
+    const auto survivor_id = manifestFor(survivor);
+    ASSERT_TRUE(second_id);
+    ASSERT_TRUE(survivor_id);
+
+    /// The first unlink is already published when admission fails for the second.
+    /// Retrying the whole cleanup must leave the surviving part's shared blob readable.
+    auto check_partial_removal = [&]
+    {
+        EXPECT_FALSE(manifestFor(first));
+        EXPECT_EQ(manifestFor(second), second_id);
+        EXPECT_EQ(readData(second), "other");
+        EXPECT_EQ(manifestFor(survivor), survivor_id);
+        EXPECT_EQ(readData(survivor), "shared");
+    };
+    {
+        auto tx = disk->createTransaction();
+        tx->removeRecursive(table + first);
+        check_partial_removal();
+        {
+            auto pool = storage->store();
+            pool->setLifecycleForTest(PoolLifecycle::TransientNotLive);
+            SCOPE_EXIT({ pool->setLifecycleForTest(PoolLifecycle::Live); });
+            DB::Cas::tests::expectThrowsCodeWithMessage(
+                DB::ErrorCodes::NETWORK_ERROR, "mount lease not held", [&] { tx->removeRecursive(table + second); });
+        }
+        tx->undo();
+        check_partial_removal();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    check_partial_removal();
+
+    auto retry = disk->createTransaction();
+    retry->removeRecursive(table + first);
+    retry->removeRecursive(table + second);
+    retry->commit();
+    EXPECT_FALSE(manifestFor(first));
+    EXPECT_FALSE(manifestFor(second));
+    EXPECT_EQ(manifestFor(survivor), survivor_id);
+    EXPECT_EQ(readData(survivor), "shared");
+}
+
+TEST_F(CASWiringDisk, FailedCommitCompensatesNewPartButNotEarlierMove)
+{
+    const String src = "tmp_insert_all_1_1_0";
+    const String dst = "all_1_1_0";
+    const String created = "all_2_2_0";
+    const String failing = "all_3_3_0";
+    {
+        auto tx = disk->createTransaction();
+        writeData(*tx, src, "original");
+        tx->commit();
+    }
+    const auto original = manifestFor(src);
+    ASSERT_TRUE(original);
+
+    /// Unlike the eager move, the new ref is created by this commit. If the next
+    /// promote fails, only the new ref is owed compensation.
+    auto check_result = [&]
+    {
+        EXPECT_FALSE(manifestFor(src));
+        EXPECT_EQ(manifestFor(dst), original);
+        EXPECT_EQ(readData(dst), "original");
+        EXPECT_FALSE(manifestFor(created));
+        EXPECT_FALSE(manifestFor(failing));
+    };
+    {
+        auto tx = disk->createTransaction();
+        tx->moveDirectory(table + src, table + dst);
+        writeData(*tx, created, "new");
+        writeData(*tx, failing, "rejected");
+        check_result();
+
+        const auto ns = storage->liveNamespace(uuid);
+        bool observed_publication = false;
+        storage->setAfterPromoteHookForTest({ns, created}, [&]
+        {
+            observed_publication = manifestFor(created).has_value();
+        });
+        storage->armPromoteFailureForTest({ns, failing});
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "test-injected promote failure", [&] { tx->commit(); });
+        ASSERT_TRUE(observed_publication);
+        check_result();
+    }
+    EXPECT_TRUE(storage->store()->livePrecommitsForTest(storage->liveNamespace(uuid)).empty());
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    check_result();
+
+    auto retry = disk->createTransaction();
+    writeData(*retry, created, "retried");
+    writeData(*retry, failing, "accepted");
+    retry->commit();
+    EXPECT_EQ(readData(created), "retried");
+    EXPECT_EQ(readData(failing), "accepted");
+    EXPECT_EQ(manifestFor(dst), original);
+}
+
+TEST_F(CASWiringDisk, FailedRollbackDropPreservesOriginalErrorAndContinuesCompensation)
+{
+    const String a = "all_1_1_0";
+    const String b = "all_2_2_0";
+    std::optional<ManifestId> a_id;
+    std::optional<ManifestId> b_id;
+    {
+        auto tx = disk->createTransaction();
+        writeData(*tx, a, "first");
+        writeData(*tx, b, "second");
+        const auto ns = storage->liveNamespace(uuid);
+        auto pool = storage->store();
+        size_t rollback_attempts = 0;
+        SCOPE_EXIT({ pool->setAppendAfterRuntimeCaptureHookForTest(nullptr); });
+
+        /// Commit and compensation both visit the (namespace, ref) snapshot in order.
+        /// Arm after B is visible so the first refusal targets the drop of A. Checking
+        /// both names distinguishes continuing to B from just retrying the drop of A.
+        storage->setAfterPromoteHookForTest({ns, b}, [&]
+        {
+            a_id = manifestFor(a);
+            b_id = manifestFor(b);
+            pool->setAppendAfterRuntimeCaptureHookForTest([&]
+            {
+                if (++rollback_attempts == 1)
+                    throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected rollback refusal");
+            });
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "injected failure after both publications");
+        });
+        const auto before = ProfileEvents::global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed];
+        DB::Cas::tests::expectThrowsCodeWithMessage(
+            DB::ErrorCodes::ABORTED, "injected failure after both publications", [&] { tx->commit(); });
+        ASSERT_TRUE(a_id);
+        ASSERT_TRUE(b_id);
+        EXPECT_EQ(rollback_attempts, 2u);
+        EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed], before + 1);
+        EXPECT_EQ(manifestFor(a), a_id);
+        EXPECT_FALSE(manifestFor(b));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    EXPECT_EQ(manifestFor(a), a_id);
+    EXPECT_FALSE(manifestFor(b));
+    EXPECT_EQ(readData(a), "first");
+
+    auto cleanup = disk->createTransaction();
+    cleanup->removeRecursive(table + a);
+    cleanup->commit();
+    EXPECT_FALSE(manifestFor(a));
+    EXPECT_FALSE(manifestFor(b));
+}
+
+TEST_F(CASWiringDisk, UndoDoesNotReverseAnAppliedMutationFileMove)
+{
+    const String src = table + "tmp_mutation_123.txt";
+    const String dst = table + "mutation_456.txt";
+    const String payload = "mutation entry";
+    writeTableFile(src, payload);
+    ASSERT_EQ(storage->tryGetInManifestBytes(src), payload);
+    ASSERT_FALSE(disk->existsFile(dst));
+
+    /// A table file is copied to its final key and the temporary key is removed
+    /// immediately. There is no staged part for the wrapper to discard on undo.
+    auto check_moved = [&]
+    {
+        EXPECT_FALSE(disk->existsFile(src));
+        EXPECT_EQ(storage->tryGetInManifestBytes(dst), payload);
+    };
+    {
+        auto tx = disk->createTransaction();
+        tx->moveFile(src, dst);
+        check_moved();
+        tx->undo();
+        check_moved();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    check_moved();
+
+    auto retry = disk->createTransaction();
+    retry->moveFile(src, dst);
+    retry->commit();
+    check_moved();
+}
+
+TEST_F(CASWiringDisk, UndoKeepsFinalizedTableFile)
+{
+    const String file = table + "tmp_mutation_123.txt";
+    const String payload = "mutation entry";
+    {
+        auto tx = disk->createTransaction();
+        auto out = tx->writeFile(file, DB::DBMS_DEFAULT_BUFFER_SIZE, DB::WriteMode::Rewrite, {});
+        out->write(payload.data(), payload.size());
+        ASSERT_FALSE(disk->existsFile(file));
+
+        /// A table file is visible at finalize, so cleanup is the caller's responsibility.
+        out->finalize();
+        ASSERT_EQ(storage->tryGetInManifestBytes(file), payload);
+        tx->undo();
+        EXPECT_EQ(storage->tryGetInManifestBytes(file), payload);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    EXPECT_EQ(storage->tryGetInManifestBytes(file), payload);
+}
+
+/// Only the first open injects faults. Reopen uses the normal local backend on the same directory.
+class CASWiringDiskFaults : public CASWiringDisk
+{
+public:
+    static void SetUpTestSuite()
+    {
+        CASWiringDisk::SetUpTestSuite();
+        DB::ObjectStorageFactory::instance().registerObjectStorageType(
+            "cas_faulty_local",
+            [](const String & name, const Poco::Util::AbstractConfiguration & config, const String & prefix, const auto &...)
+            {
+                const auto path = config.getString(prefix + ".path");
+                std::filesystem::create_directories(path);
+                return std::make_shared<FaultyLocalObjectStorage>(DB::LocalObjectStorageSettings(name, path, /*read_only_=*/false));
+            });
+    }
+
+protected:
+    void SetUp() override
+    {
+        ASSERT_NO_FATAL_FAILURE(openDisk("cas_faulty_local"));
+        ASSERT_NE(dynamic_cast<FaultyLocalObjectStorage *>(storage->objectStorage().get()), nullptr);
+    }
+
+    FaultyLocalObjectStorage & faults() { return dynamic_cast<FaultyLocalObjectStorage &>(*storage->objectStorage()); }
+};
+
+TEST_F(CASWiringDiskFaults, RollbackResolvesLostDropReply)
+{
+    const String part = "all_1_2_1";
+    {
+        auto tx = disk->createTransaction();
+        writeData(*tx, part, "original");
+        const auto ns = storage->liveNamespace(uuid);
+        const auto pool = storage->store();
+        const auto & layout = pool->layout();
+        std::optional<ManifestId> published;
+        storage->setAfterPromoteHookForTest({ns, part}, [&]
+        {
+            published = manifestFor(part);
+            faults().loseNextWriteReplyUnder(layout.namespaceStreamPrefix(pool->namespaceLife(ns)) + "_log/");
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "injected failure after promote");
+        });
+
+        const auto before = ProfileEvents::global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed];
+        DB::Cas::tests::expectThrowsCodeWithMessage(
+            DB::ErrorCodes::ABORTED, "injected failure after promote", [&] { tx->commit(); });
+        ASSERT_TRUE(published);
+        EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefRollbackBestEffortDropFailed], before);
+        EXPECT_FALSE(pool->refLaneWedgedForTest(ns));
+        EXPECT_FALSE(manifestFor(part));
+
+        /// Prove the lost reply belonged to the compensating drop of this exact
+        /// manifest. A successful retry alone would not establish what landed.
+        const auto key = faults().lostReplyKey();
+        ASSERT_FALSE(key.empty());
+        const auto parsed = layout.parseRefObjectKey(key);
+        ASSERT_TRUE(parsed);
+        DB::Cas::tests::OperationForTest op(*pool->poolBackendPtr());
+        const auto stored = (*op).read(key, Retry::standard());
+        ASSERT_TRUE(stored);
+        const auto log = decodeRefLogTxn(openObject(FormatId::RefLog, stored->bytes), ns.string(), parsed->txn_id);
+        ASSERT_EQ(log.ops.size(), 1u);
+        const RefOwnerBinding owner{RefOwnerKind::Committed, part, published->ref};
+        EXPECT_EQ(log.ops.front(), DB::Cas::tests::ownerTransitionOp(owner, std::nullopt));
+    }
+
+    /// Reopening alone could hide a stalled writer in the current pool.
+    const String other = "all_3_3_0";
+    {
+        auto next = disk->createTransaction();
+        writeData(*next, other, "next");
+        next->commit();
+    }
+    EXPECT_FALSE(manifestFor(part));
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    EXPECT_EQ(readData(other), "next");
+    EXPECT_FALSE(manifestFor(part));
+    auto retry = disk->createTransaction();
+    writeData(*retry, part, "replacement");
+    retry->commit();
+    EXPECT_EQ(readData(part), "replacement");
+}
+
+TEST_F(CASWiringDiskFaults, MutationFileMoveCanBeRetriedAfterSourceRemovalFails)
+{
+    const String src_name = "tmp_mutation_123.txt";
+    const String src = table + src_name;
+    const String dst = table + "mutation_456.txt";
+    const String payload = "mutation entry";
+    writeTableFile(src, payload);
+    ASSERT_EQ(storage->tryGetInManifestBytes(src), payload);
+    ASSERT_FALSE(disk->existsFile(dst));
+
+    /// The destination PUT is already durable when removal of the temporary file
+    /// fails. Neither undo nor reopening the disk completes the move for the caller.
+    auto check_both_files = [&]
+    {
+        EXPECT_EQ(storage->tryGetInManifestBytes(src), payload);
+        EXPECT_EQ(storage->tryGetInManifestBytes(dst), payload);
+    };
+    {
+        auto tx = disk->createTransaction();
+        const String key = storage->store()->layout().namespaceFileKey(wiringLife(*storage), src_name);
+        faults().refuseNextRemoval(key);
+        const String refusal = "injected removal refusal for " + faults().getCommonKeyPrefix() + key;
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, refusal, [&] { tx->moveFile(src, dst); });
+        check_both_files();
+        tx->undo();
+        check_both_files();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopenDisk());
+    check_both_files();
+
+    auto retry = disk->createTransaction();
+    retry->moveFile(src, dst);
+    retry->commit();
+    EXPECT_FALSE(disk->existsFile(src));
+    EXPECT_EQ(storage->tryGetInManifestBytes(dst), payload);
 }
