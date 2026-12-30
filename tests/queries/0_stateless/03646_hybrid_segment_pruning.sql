@@ -13,6 +13,7 @@ SET query_plan_join_swap_table = 'false';     -- pin JOIN side ordering
 SET use_query_condition_cache = 0;            -- consistent EXPLAIN across runs
 SET optimize_trivial_count_query = 1;
 SET parallel_replicas_local_plan = 0;
+SET enable_parallel_replicas = 0;             -- each shard counts as max_parallel_replicas nodes, which adds a merging step
 SET session_timezone = 'UTC';                 -- pin DateTime formatting in SELECT * output
 
 DROP TABLE IF EXISTS local_hot SYNC;
