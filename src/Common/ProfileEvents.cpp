@@ -1734,6 +1734,7 @@ The server successfully detected this situation and will download merged part fr
     M(ParquetDecodingTaskBatches, "Task groups sent to a thread pool by parquet reader", ValueType::Number) \
     M(ParquetPrefetcherReadRandomRead, "The total number of reads with ReadMode::RandomRead by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetcherReadSeekAndRead, "The total number of reads with ReadMode::SeekAndRead by DB::Parquet::Prefetcher", ValueType::Number) \
+    M(ParquetPrefetcherFillRatioLimitedTasks, "The number of times DB::Parquet::Prefetcher stopped extending a coalesced read task because adding the next range would leave the wanted fraction of the task below `input_format_parquet_read_min_fill_ratio`", ValueType::Number) \
     M(ParquetPrefetcherReadEntireFile, "The total number of read with ReadMode::EntireFileIsInMemory by DB::Parquet::Prefetcher", ValueType::Number) \
     M(ParquetPrefetchBackPressureStalls, "The number of times the parquet reader held back prefetching of a row group because the compressed bytes buffered by the prefetch stage already covered input_format_parquet_prefetch_bandwidth_hide_seconds of the measured read throughput (or the initial 2 MiB while the throughput is not known yet)", ValueType::Number) \
     M(ParquetPrefetcherPartAlignedTasks, "The number of read tasks whose coalescing was cut at a read alignment boundary (input_format_parquet_read_alignment_bytes) by DB::Parquet::Prefetcher", ValueType::Number) \
