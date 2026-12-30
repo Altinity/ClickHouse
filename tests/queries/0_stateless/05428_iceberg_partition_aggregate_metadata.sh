@@ -57,11 +57,13 @@ create_table()
         ENGINE = ${engine}
         PARTITION BY d
         SETTINGS allow_experimental_iceberg_compaction = 0"
+    # Each insert thread writes its own data file per partition. With several threads, a block
+    # boundary inside a partition (`max_block_size` is randomized) adds a file, so pin one thread.
     ${CLICKHOUSE_CLIENT} --query "
         INSERT INTO ${table}
         SELECT toDate32('2026-01-01') + intDiv(number, 1000), number % 100, 0
         FROM numbers(10000)
-        SETTINGS allow_insert_into_iceberg = 1, async_insert = 0"
+        SETTINGS allow_insert_into_iceberg = 1, async_insert = 0, max_insert_threads = 1"
     local files
     files=$(data_files "${table}")
     if [ "${files}" -ne 10 ]; then
