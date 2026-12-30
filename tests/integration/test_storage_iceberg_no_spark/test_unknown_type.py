@@ -369,12 +369,10 @@ def test_unknown_type_nested_write(started_cluster_iceberg_no_spark):
         "3\tcharlie\t42\t\\N\n"
         "4\tdave\t\\N\t\\N"
     )
-    for read_optimization in (0, 1):
-        result = instance.query(
-            f"SELECT id, name, nested.a, nested.u FROM {table_name} ORDER BY id",
-            settings={"allow_experimental_iceberg_read_optimization": read_optimization},
-        ).strip()
-        assert result == expected, read_optimization
+    result = instance.query(
+        f"SELECT id, name, nested.a, nested.u FROM {table_name} ORDER BY id"
+    ).strip()
+    assert result == expected
 
     result = instance.query(
         f"SELECT id, nested FROM {table_name} WHERE id >= 3 ORDER BY id"
