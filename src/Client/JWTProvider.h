@@ -49,7 +49,12 @@ public:
     /// Implementations are responsible for handling the entire lifecycle,
     /// including initial login and subsequent refreshes.
     virtual std::string getJWT();
+    /// Whether an open connection asks for a new token, and connects again with it, before a query is sent
+    /// with a token that is about to expire or has no known expiry. Otherwise the token is only renewed on connect.
+    [[nodiscard]] virtual bool renewsTokenBeforeQuery() const { return true; }
     static Poco::Timestamp getJwtExpiry(const std::string & token);
+    /// Returns true iff `token` decodes as a JWT (distinguishes JWTs from opaque tokens).
+    static bool isJWT(const std::string & token);
 
 protected:
     [[nodiscard]] virtual std::string getAudience() const { return oauth_audience; }
