@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Access/ForwardedAuthToken.h>
+#include <Access/SessionRolesAndProfiles.h>
 #include <Core/Block.h>
 #include <Parsers/IAST_fwd.h>
 #include <Processors/Chunk.h>
@@ -90,6 +91,9 @@ public:
         String query_str_with_secrets;
         std::optional<UUID> user_id;
         std::vector<UUID> current_roles;
+        /// Roles and settings profiles given to the session only (e.g. mapped from the groups of a token).
+        /// The user entity does not have them, so the flush context must get them again. Part of the batching key.
+        SessionRolesAndProfiles session_roles_and_profiles;
         /// Client identity of the originating INSERT query (ClientInfo user names).
         /// Restored on the flush context so currentUser()/user()/authenticatedUser() and
         /// the materialized views triggered by the flush observe the inserting user instead
@@ -112,6 +116,7 @@ public:
             const ASTPtr & query_,
             const std::optional<UUID> & user_id_,
             const std::vector<UUID> & current_roles_,
+            const std::shared_ptr<const SessionRolesAndProfiles> & session_roles_and_profiles_,
             const String & current_user_,
             const String & initial_user_,
             const String & authenticated_user_,
@@ -129,7 +134,7 @@ public:
         auto toTupleCmp() const
         {
             return std::tie(
-                data_kind, query_str_with_secrets, user_id, current_roles, current_user, initial_user,
+                data_kind, query_str_with_secrets, user_id, current_roles, session_roles_and_profiles, current_user, initial_user,
                 authenticated_user, forwarded_auth_token_fingerprint, auth_initial_address, setting_changes);
         }
 

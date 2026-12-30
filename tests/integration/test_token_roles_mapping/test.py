@@ -126,3 +126,31 @@ def test_mapped_roles_belong_to_session():
         "", method="POST", params=session, data="SELECT 1", headers={"Authorization": f"Bearer {analyst_token}"}
     )
     assert "ACCESS_DENIED" in resp.text
+
+
+def test_async_insert_uses_roles_of_session():
+    """Mapped roles are not stored in the user, so the flush of an async insert must get them from the session."""
+    node.query("DROP TABLE IF EXISTS async_insert_roles")
+    node.query("CREATE TABLE async_insert_roles (id UInt64) ENGINE = MergeTree ORDER BY id")
+    node.query("GRANT INSERT ON async_insert_roles TO ch_admin")
+
+    def async_insert(groups, value):
+        return node.http_request(
+            "",
+            method="POST",
+            params={"async_insert": 1, "wait_for_async_insert": 1},
+            data=f"INSERT INTO async_insert_roles FORMAT JSONEachRow {{\"id\": {value}}}",
+            headers={"Authorization": f"Bearer {make_jwt('frank', groups)}"},
+        )
+
+    try:
+        resp = async_insert([GUID_ADMIN], 1)
+        assert resp.status_code == 200, resp.text
+
+        # Another session of the same user does not get the role.
+        assert "ACCESS_DENIED" in async_insert([GUID_ANALYST], 2).text
+
+        assert node.query("SELECT id FROM async_insert_roles ORDER BY id") == "1\n"
+    finally:
+        node.query("REVOKE INSERT ON async_insert_roles FROM ch_admin")
+        node.query("DROP TABLE async_insert_roles")
