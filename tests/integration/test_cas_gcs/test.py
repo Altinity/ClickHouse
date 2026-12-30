@@ -320,6 +320,30 @@ def _quiesce_merges(node, table):
     raise AssertionError("merges of {} did not drain".format(table))
 
 
+def _wait_until_this_server_leads_gc(node, disk, timeout=300):
+    """Return once this server holds the GC lease of `disk`, with its scheduler still running.
+
+    `gc_id` is random per process, so after a restart `gc/state` can still name the previous process
+    as the leader. A manual `SYSTEM CAS GC RUN` never steals a lease: it takes a free one or renews its
+    own, and declines (`NotLeader`) otherwise, without touching anything else. Only the background loop
+    takes over a dead leader's lease, after two of its ticks a full interval apart. A test that stops
+    the scheduler and then relies on manual rounds must therefore first wait here, or every one of its
+    rounds may decline.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        # Takes the lease at once when it is free or already ours; `NotLeader` is the only status of a
+        # round that did not take it.
+        status = node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")[0]["status"]
+        if status != "NotLeader":
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                "this server did not take the GC lease of {} within {} s".format(disk, timeout)
+            )
+        time.sleep(5)
+
+
 def _next_seq():
     """The `seq` the fake's next captured request will carry, so a later slice can start here."""
     return len(_control("/_control/requests"))
@@ -1316,6 +1340,9 @@ def test_a_write_whose_response_carries_no_generation_is_settled_by_an_exact_rea
         "CREATE TABLE {} (id UInt64, data String) ENGINE = MergeTree ORDER BY id "
         "SETTINGS storage_policy = '{}'".format(table, disk)
     )
+    # An earlier test restarts the server. On a slow build the process before that restart has held the
+    # lease, and the manual rounds below would all decline with `NotLeader` (see the helper).
+    _wait_until_this_server_leads_gc(node, disk)
     node.query("SYSTEM CAS GC STOP '{}'".format(disk))
     try:
         _quiesce_merges(node, table)
@@ -1329,8 +1356,11 @@ def test_a_write_whose_response_carries_no_generation_is_settled_by_an_exact_rea
             assert _set_omit_generation(True)["omit_generation"] is True
             # The round that folds the drop condemns; a round before it may only fold.
             confirmed = 0
+            round_statuses = []
             for _ in range(10):
-                confirmed += int(node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")[0]["blobs_scheduled_for_deletion"])
+                report = node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")[0]
+                round_statuses.append(report["status"])
+                confirmed += int(report["blobs_scheduled_for_deletion"])
                 if confirmed > 0:
                     break
         finally:
@@ -1362,7 +1392,7 @@ def test_a_write_whose_response_carries_no_generation_is_settled_by_an_exact_rea
     ]
     assert unattributed, (
         "no intent create answered without a generation, so nothing round-owned was unattributed: "
-        "the round condemned nothing"
+        "the round condemned nothing (round statuses: {})".format(round_statuses)
     )
 
     # The settled creates were confirmed: the round committed their rows as pending.
