@@ -23,6 +23,10 @@ public:
 
     std::string getJWT() override;
 
+    /// The command may be slow or interactive, and the expiry of an opaque token is not known,
+    /// so the token is reused until a new connection needs another one.
+    [[nodiscard]] bool renewsTokenBeforeQuery() const override { return false; }
+
 private:
     std::string command;
     int timeout_seconds;

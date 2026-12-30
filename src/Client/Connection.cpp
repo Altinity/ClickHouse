@@ -1093,11 +1093,28 @@ void Connection::reconnectIfNeeded(const ConnectionTimeouts & timeouts)
 
 void Connection::reconnectIfNeededImpl(const ConnectionTimeouts & timeouts, bool reconnect_allowed)
 {
+#if USE_JWT_CPP && USE_SSL
+    if (jwt_provider && !jwt.empty() && jwt_provider->renewsTokenBeforeQuery())
+    {
+        if (JWTProvider::getJwtExpiry(jwt) < (Poco::Timestamp() + Poco::Timespan(30, 0)))
+        {
+            String new_jwt = jwt_provider->getJWT();
+            if (!new_jwt.empty())
+            {
+                jwt = new_jwt;
+                // We have a new token, so we need to reconnect.
+                // The current connection is still using the old token.
+                disconnect();
+            }
+        }
+    }
+#endif
+
     if (connected)
         return;
 
     /// The caller checked the query against the session of the connection that is gone now (it was
-    /// closed), and a new connection is another session,
+    /// closed, or the renewed token above closed it), and a new connection is another session,
     /// possibly on another server. It stays closed, for the owner to connect again and to see it.
     if (!reconnect_allowed)
         throw Exception(
