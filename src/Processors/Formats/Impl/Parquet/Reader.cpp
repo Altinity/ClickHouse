@@ -685,6 +685,59 @@ void Reader::getHyperrectangleForRowGroup(size_t row_group_idx, Hyperrectangle &
     }
 }
 
+bool Reader::keyConditionRulesOutRowGroup(size_t row_group_idx, Hyperrectangle & hyperrectangle) const
+{
+    const KeyCondition & key_condition = *format_filter_info->key_condition;
+    std::optional<Hyperrectangle> non_null_hyperrectangle;
+    for (const PrimitiveColumnInfo & column_info : primitive_columns)
+    {
+        const auto & level = column_info.levels.back();
+        /// A NULL inside an array is not a NULL value of the column.
+        if (!column_info.used_by_key_condition || column_info.is_spatial_bbox_column || !column_info.output_nullable
+            || !column_info.decoder.allow_stats || level.def == 0 || level.rep > 0)
+            continue;
+
+        const auto & column_meta = getColumnChunk(row_group_idx, column_info.column_idx).meta_data;
+        if (!column_meta.__isset.statistics)
+            continue;
+        const auto & statistics = column_meta.statistics;
+        /// Without NULLs, `hyperrectangle` already has the non-null bounds.
+        if (statistics.__isset.null_count && statistics.null_count == 0)
+            continue;
+        if (key_condition.mayBeTrueOnNull(column_info.idx_in_output_block))
+        {
+            /// NULL itself can satisfy the filter (`assumeNotNull`, `nullIn`), so bounds cannot reject the row group.
+            hyperrectangle[column_info.idx_in_output_block] = Range::createWholeUniverse();
+            if (non_null_hyperrectangle)
+                (*non_null_hyperrectangle)[column_info.idx_in_output_block] = Range::createWholeUniverse();
+            continue;
+        }
+
+        if (statistics.__isset.null_count && statistics.null_count == column_meta.num_values
+            && column_meta.num_values == file_metadata().row_groups.at(row_group_idx).num_rows)
+            return true;
+
+        const bool has_min = statistics.__isset.min_value;
+        const bool has_max = statistics.__isset.max_value;
+        const auto & converter = column_info.decoder.fixed_size_converter;
+        if ((!has_min || !has_max) && converter && converter->statsNeedBothBounds())
+            continue;
+
+        if (!non_null_hyperrectangle)
+            non_null_hyperrectangle = hyperrectangle;
+        Range & range = (*non_null_hyperrectangle)[column_info.idx_in_output_block];
+        range = Range::createWholeUniverse();
+        setRangeFromStatistics(
+            range, column_info, *extended_sample_block_data_types.at(column_info.idx_in_output_block),
+            has_min ? &statistics.min_value : nullptr,
+            has_max ? &statistics.max_value : nullptr,
+            /*always_null=*/ false, /*can_be_null=*/ false);
+    }
+
+    return !key_condition.checkInHyperrectangle(
+        non_null_hyperrectangle ? *non_null_hyperrectangle : hyperrectangle, extended_sample_block_data_types).can_be_true;
+}
+
 static std::optional<Range> decodeExactStatisticsRange(
     const Reader::PrimitiveColumnInfo & column_info, const std::string & min_value, const std::string & max_value,
     const IDataType & output_block_type)
@@ -1578,12 +1631,10 @@ void Reader::prefilterAndInitRowGroups(const RowGroupSelection & row_group_selec
         if (is_read_by_other_reader)
             continue;
 
-        if (options.format.parquet.filter_push_down && format_filter_info->key_condition)
-        {
-            if (!format_filter_info->key_condition->checkInHyperrectangle(
-                    hyperrectangle, extended_sample_block_data_types).can_be_true)
-                continue;
-        }
+        /// After recording the ranges above, because this changes them depending on the filter.
+        if (options.format.parquet.filter_push_down && format_filter_info->key_condition
+            && keyConditionRulesOutRowGroup(row_group_idx, hyperrectangle))
+            continue;
 
         if (join_runtime_filter_key_condition
             && !join_runtime_filter_key_condition->checkInHyperrectangle(hyperrectangle, extended_sample_block_data_types).can_be_true)
@@ -3293,10 +3344,12 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
             bool always_null = !column_index.null_pages.empty() && column_index.null_pages[page_idx];
             bool can_be_null = !column_index.__isset.null_counts || column_index.null_counts[page_idx] != 0;
 
+            /// Nullability is checked against each extracted condition below. A nullable
+            /// ClickHouse output can therefore keep the finite range from the column index.
             setRangeFromStatistics(
                 range, column_info, output_block_type,
                 &column_index.min_values[page_idx], &column_index.max_values[page_idx],
-                always_null, can_be_null);
+                always_null, can_be_null && !column_info.output_nullable);
 
             /// All conjunctive predicates on this column (e.g. two `pointInPolygon` calls sharing
             /// the same bbox column) must agree the page can match; any one of them ruling it out
@@ -3317,6 +3370,9 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                     if (c.spatial_key_condition_idx != SIZE_MAX
                         && (can_be_null || always_null
                             || !spatialBboxStatsHaveNoNulls(row_group.row_group_idx, c.spatial_key_condition_idx)))
+                        return true;
+                    if (column_info.output_nullable && can_be_null
+                        && c.condition->mayBeTrueOnNull(column_info.idx_in_output_block))
                         return true;
                     return c.condition->checkInHyperrectangle(hyperrectangle, extended_sample_block_data_types).can_be_true;
                 });
