@@ -310,6 +310,8 @@ protected:
     bool supports_prewhere = false;
     bool supports_tuple_elements = false;
     bool is_table_function = false;
+    /// The `ORDER BY` of the table definition. The engine itself ignores it, it is only used to validate exports into the table.
+    const ASTPtr order_by;
 
     NamesAndTypesList hive_partition_columns_to_read_from_file_path;
     NamesAndTypesList file_columns;
