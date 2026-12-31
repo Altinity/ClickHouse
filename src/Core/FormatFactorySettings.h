@@ -273,6 +273,9 @@ When reading GeoParquet files, skip whole row groups and, together with `input_f
 Minor tweak to how pages are read from parquet file when no page filtering is used.
 )", 0, \
         {"25.8", true, true, "New setting (no effect when input_format_parquet_use_native_reader_v3 is disabled)"}) \
+    DECLARE(Double, input_format_parquet_prefetch_bandwidth_hide_seconds, 0, R"(
+Read back-pressure for the Parquet v3 reader. When greater than zero, stop reading the column data of upcoming row groups ahead of decoding once the buffered compressed column data (queued or downloaded reads that have not been released after decoding yet) reaches this many seconds' worth of the measured read throughput (i.e. once the storage link is kept busy). Row groups scheduled for decoding are always read. Until the throughput is known (after 1 MiB has been read and 50 ms have passed), no more row groups are read ahead once 2 MiB of compressed data is buffered (a read is always allowed when nothing is buffered, whatever its size). Prevents buffering compressed data far beyond what bandwidth can consume. Only affects files that are read ahead, i.e. in object storage or at a URL, not local files. 0 disables the back-pressure (read-ahead is then bounded only by `max_download_threads` and its memory budget). Must be non-negative.
+)", 0) \
     DECLARE(Bool, input_format_parquet_verify_checksums, true, R"(
 Verify page checksums when reading parquet files.
 )", 0, \

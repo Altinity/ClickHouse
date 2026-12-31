@@ -6,6 +6,8 @@
 #include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
+#include <atomic>
+#include <chrono>
 #include <optional>
 #include <span>
 
@@ -112,6 +114,26 @@ public:
 
     /// Whether [offset, offset + size) of the file is in a local cache (see SeekableReadBuffer::isRangeCachedLocally).
     bool isRangeCachedLocally(size_t offset, size_t size) const;
+
+    /// The throughput is reported as unknown until this many bytes were read by completed tasks and this
+    /// much time passed since init.
+    static constexpr size_t throughput_estimate_min_bytes = 1ul << 20;
+    static constexpr double throughput_estimate_min_seconds = 0.05;
+    /// While the throughput is still unknown, ReadManager::readAheadColumnData starts no more reads once
+    /// this many compressed bytes of column data are buffered. Read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds) can't tell how much is too much before the
+    /// first estimate, but the read-ahead depth and the memory limit alone could let a burst of large row
+    /// groups (up to the stage's memory budget) go out at once. This is a threshold checked before starting
+    /// a read, not a hard cap: a read is always allowed when nothing is buffered, whatever its size, and
+    /// the last one may overshoot. Must be larger than throughput_estimate_min_bytes, so that the reads it
+    /// allows can produce the first estimate.
+    static constexpr size_t bootstrap_prefetch_bytes = 2 * throughput_estimate_min_bytes;
+    static_assert(bootstrap_prefetch_bytes > throughput_estimate_min_bytes);
+
+    /// Average completed-read throughput (bytes/sec) since init, or 0 if not enough has been read to
+    /// estimate (see throughput_estimate_min_bytes). Used for read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds).
+    double averageThroughputBytesPerSec() const;
 
 private:
     friend class PrefetchHandle;
@@ -236,6 +258,10 @@ private:
     size_t cache_min_bytes_for_seek{};
     size_t cache_min_bytes_for_page_read{};
     size_t bytes_per_read_task{};
+
+    /// Total bytes read by completed tasks, and when reading started, for throughput estimation.
+    std::atomic<size_t> total_bytes_read{0};
+    std::chrono::steady_clock::time_point read_start_time{};
 
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 

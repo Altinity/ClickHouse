@@ -22,6 +22,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int INCORRECT_DATA;
     extern const int LOGICAL_ERROR;
     extern const int QUERY_WAS_CANCELLED;
@@ -37,6 +38,7 @@ namespace ProfileEvents
     extern const Event ParquetColumnDataReadAheadRowGroups;
     extern const Event ParquetBloomFilterPrunedRowGroups;
     extern const Event ParquetDictionaryFilterPrunedRowGroups;
+    extern const Event ParquetPrefetchBackPressureStalls;
 }
 
 namespace DB::Parquet
@@ -134,6 +136,11 @@ void ReadManager::init(
             });
     column_data_read_ahead_row_groups.resize(num_row_groups);
     column_data_read_ahead_run_slots.assign(num_row_groups, 0);
+
+    const double bandwidth_hide_seconds = reader.options.format.parquet.prefetch_bandwidth_hide_seconds;
+    if (!(bandwidth_hide_seconds >= 0))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "input_format_parquet_prefetch_bandwidth_hide_seconds must be non-negative, got {}", bandwidth_hide_seconds);
 
     /// Distribute memory budget among stages.
     /// The distribution is static to make sure no stage gets starved if others eat all the memory.
@@ -792,6 +799,9 @@ void ReadManager::flushMemoryUsageDiff(MemoryUsageDiff && diff)
 {
     chassert(!diff.finalized);
     diff.finalized = true;
+    /// Before the loop: it may schedule tasks and read ahead.
+    if (diff.column_data_prefetched != 0)
+        column_data_prefetched_bytes.fetch_add(diff.column_data_prefetched, std::memory_order_relaxed);
     for (size_t i = 0; i < diff.by_stage.size(); ++i)
     {
         ssize_t d = diff.by_stage[i];
@@ -912,6 +922,8 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
             stages[i].memory_usage.fetch_add(diff.by_stage[i], std::memory_order_relaxed);
         }
     }
+    if (diff.column_data_prefetched != 0)
+        column_data_prefetched_bytes.fetch_add(diff.column_data_prefetched, std::memory_order_relaxed);
 
     if (!tasks.empty())
     {
@@ -976,6 +988,17 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
         readAheadColumnData();
 }
 
+std::optional<double> ReadManager::columnDataReadAheadBytesLimit() const
+{
+    const double hide_seconds = reader.options.format.parquet.prefetch_bandwidth_hide_seconds;
+    if (!(hide_seconds > 0))
+        return std::nullopt;
+    /// Until the first reads complete the throughput is unknown and a fixed limit applies. The estimate never
+    /// becomes unknown again once it is known.
+    double throughput = reader.prefetcher.averageThroughputBytesPerSec();
+    return throughput > 0 ? throughput * hide_seconds : static_cast<double>(Prefetcher::bootstrap_prefetch_bytes);
+}
+
 void ReadManager::readAheadColumnData()
 {
     size_t depth = parser_shared_resources->getIOThreadsPerReader();
@@ -1005,6 +1028,18 @@ void ReadManager::readAheadColumnData()
         return stage.batches_in_progress.load(std::memory_order_relaxed) + read_ahead_slots >= depth;
     };
 
+    /// Read back-pressure: once the buffered compressed data covers prefetch_bandwidth_hide_seconds of the measured read
+    /// throughput, the storage link is kept busy, and reading further ahead would only take memory. Holding back read-ahead
+    /// cannot deadlock the reader: scheduleTasksIfNeeded starts the reads of the row groups it admits for decoding regardless.
+    const auto prefetched_bytes_limit = columnDataReadAheadBytesLimit();
+    auto held_by_back_pressure = [&]
+    {
+        if (!prefetched_bytes_limit)
+            return false;
+        size_t prefetched_bytes = column_data_prefetched_bytes.load(std::memory_order_relaxed) + size_t(diff.column_data_prefetched);
+        return prefetched_bytes > 0 && static_cast<double>(prefetched_bytes) >= *prefetched_bytes_limit;
+    };
+
     const size_t small_row_group_bytes = reader.options.min_bytes_for_seek / 16;
 
     /// Consecutive row groups below small_row_group_bytes with adjacent requests are started by one call, up to bytes_per_read_task.
@@ -1025,6 +1060,11 @@ void ReadManager::readAheadColumnData()
             return false;
         if (only_small_reads && !reader.prefetcher.readsSeparately(run_prefetches))
             return false;
+        if (held_by_back_pressure())
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
+            return false;
+        }
 
         size_t limit = budget - memory_usage;
         if (only_small_reads)
@@ -1135,6 +1175,8 @@ void ReadManager::readAheadColumnData()
         if (diff.by_stage[i] != 0)
             stages[i].memory_usage.fetch_add(diff.by_stage[i], std::memory_order_relaxed);
     }
+    if (diff.column_data_prefetched != 0)
+        column_data_prefetched_bytes.fetch_add(diff.column_data_prefetched, std::memory_order_relaxed);
 }
 
 void ReadManager::addColumnDataPrefetches(const Task & task, VectorWithMemoryTracking<PrefetchHandle *> & out)
