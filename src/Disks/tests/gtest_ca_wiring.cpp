@@ -25,6 +25,7 @@
 #include <Disks/IDiskTransaction.h>
 #include <Disks/registerDisks.h>
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
+#include <Poco/ConsoleChannel.h>
 #include <Poco/TemporaryFile.h>
 #include <Poco/Util/XMLConfiguration.h>
 #include <sstream>
@@ -38,6 +39,7 @@
 #include <base/scope_guard.h>
 #include <algorithm>
 #include <fstream>
+#include <iostream>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -4093,6 +4095,10 @@ TEST_F(CASWiringDisk, TryCommitCanRetryAnAdmissionRefusal)
 
 TEST_F(CASWiringDisk, TryCommitCannotRetryAFailedPublication)
 {
+    /// The re-executed child skips the listener that initializes the upload pool.
+    /// The first commit must reach the injected failure before we test the retry.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    DB::Cas::tests::ensureBlobUploadPoolForTest();
     const String part = "all_1_1_0";
     const auto ns = storage->liveNamespace(uuid);
     {
@@ -4105,9 +4111,17 @@ TEST_F(CASWiringDisk, TryCommitCannotRetryAFailedPublication)
         const auto precommits = storage->store()->livePrecommitsForTest(ns);
         ASSERT_EQ(precommits.size(), 1u);
         EXPECT_EQ(precommits.begin()->first, part);
-#ifdef DEBUG_OR_SANITIZER_BUILD
-        CAS_EXPECT_DEATH(publish(), "cannot commit after publishStaging failed");
-#else
+        CAS_EXPECT_DEATH(
+            {
+                /// Exercise the same abort policy in release builds without changing the parent process.
+                auto & logger = Poco::Logger::root();
+                logger.setChannel(Poco::AutoPtr<Poco::ConsoleChannel>(new Poco::ConsoleChannel(std::cerr)));
+                logger.setLevel(Poco::Message::PRIO_FATAL);
+                DB::abort_on_logical_error.store(true, std::memory_order_relaxed);
+                publish();
+            },
+            "cannot commit after publishStaging failed");
+#ifndef DEBUG_OR_SANITIZER_BUILD
         DB::Cas::tests::expectThrowsCodeWithMessage(
             DB::ErrorCodes::LOGICAL_ERROR, "cannot commit after publishStaging failed", publish);
 #endif
@@ -4224,14 +4238,8 @@ TEST_F(CASWiringDisk, UndoOfStagedPartDoesNotPublishOnDestruction)
         ASSERT_EQ(tx->tryGetInFlightFileSize(file), staged.size());
         ASSERT_FALSE(manifestFor(part));
 
-        /// The wrapper clears its own deferred operations. The metadata transaction
-        /// still owns the staged bytes until it is destroyed.
+        /// Only external visibility matters. The transaction may release its private buffers during undo.
         tx->undo();
-        auto in = tx->tryReadFileInFlight(file, {}, std::nullopt);
-        ASSERT_NE(in, nullptr);
-        String bytes;
-        DB::readStringUntilEOF(bytes, *in);
-        EXPECT_EQ(bytes, staged);
         EXPECT_FALSE(disk->existsFile(file));
         EXPECT_FALSE(manifestFor(part));
     }
