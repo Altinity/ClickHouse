@@ -3323,8 +3323,9 @@ void checkForUnsupportedColumns(
 
     /// Re-check inferred column types only for a fresh definition of a persisted table: the pre-construction
     /// check does not see inferred columns, and replays, temporary tables and views/dictionaries are not
-    /// subject to this check on load.
-    if (isFreshDefinition(mode) && !is_temporary && !storage.isView() && !storage.isDictionary())
+    /// subject to this check on load. Data lakes are skipped because their schema may legitimately
+    /// contain `Nullable(Nothing)` (the Iceberg v3 `unknown` type).
+    if (isFreshDefinition(mode) && !is_temporary && !storage.isView() && !storage.isDictionary() && !storage.isDataLake())
         checkAllTypesAreAllowedInTable(metadata_snapshot->getColumns().getAll());
 
     if (!isReplayedTableDefinition(mode, create, context) && hasColumnsWithDynamicStructure(metadata_snapshot->getColumns())

@@ -5,9 +5,12 @@
 #if USE_AVRO
 
 #include <Common/Exception.h>
+#include <DataTypes/DataTypeNothing.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <IO/CompressionMethod.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/FileNamesGenerator.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Parser.h>
@@ -333,6 +336,48 @@ TEST(IcebergMetadataGenerator, MetadataLogTablePropertyKeepsAtLeastOneEntry)
     ASSERT_EQ(files.size(), 2u);
     EXPECT_EQ(files[0], "old4");
     EXPECT_NE(files[1].find("v1"), String::npos);
+}
+
+TEST(IcebergMetadataGenerator, GetIcebergTypeNothingProducesUnknown)
+{
+    Int32 iter = 0;
+    auto [iceberg_type, required] = Iceberg::getIcebergType(make_intrusive<DataTypeNothing>(), iter);
+    ASSERT_TRUE(iceberg_type.isString());
+    EXPECT_EQ(iceberg_type.extract<String>(), "unknown");
+    EXPECT_FALSE(required);
+}
+
+
+TEST(IcebergMetadataGenerator, GetIcebergTypeNullableNothingProducesUnknown)
+{
+    Int32 iter = 0;
+    auto [iceberg_type, required] = Iceberg::getIcebergType(makeNullable(make_intrusive<DataTypeNothing>()), iter);
+    ASSERT_TRUE(iceberg_type.isString());
+    EXPECT_EQ(iceberg_type.extract<String>(), "unknown");
+    EXPECT_FALSE(required);
+}
+
+
+TEST(IcebergMetadataGenerator, AddColumnUnknownTypeRecordsUnknownInSchema)
+{
+    auto metadata = Poco::JSON::Parser().parse(R"json({
+        "format-version": 3,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [
+            {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "type": "int", "required": true}
+            ]}
+        ]
+    })json").extract<Poco::JSON::Object::Ptr>();
+
+    MetadataGenerator(metadata, std::nullopt).generateAddColumnMetadata("placeholder", makeNullable(make_intrusive<DataTypeNothing>()));
+
+    const auto schemas = metadata->getArray(Iceberg::f_schemas);
+    const auto fields = schemas->getObject(static_cast<unsigned>(schemas->size() - 1))->getArray(Iceberg::f_fields);
+    const auto new_field = fields->getObject(static_cast<unsigned>(fields->size() - 1));
+    EXPECT_EQ(new_field->getValue<String>(Iceberg::f_name), "placeholder");
+    EXPECT_EQ(new_field->getValue<String>(Iceberg::f_type), "unknown");
 }
 
 #endif

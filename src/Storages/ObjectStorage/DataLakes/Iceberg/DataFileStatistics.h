@@ -44,6 +44,10 @@ public:
     void setSplitOffsets(VectorWithMemoryTracking<UInt64> split_offsets_) { split_offsets = std::move(split_offsets_); }
     void merge(const DataFileStatistics & other);
 
+    /// Marks schema positions whose column is not stored in the data file (e.g. a column of only the
+    /// Iceberg `unknown` type): the getters omit them, so no statistics describe a column that was not written.
+    void excludeColumns(std::vector<bool> excluded_);
+
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> getColumnSizes() const;
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> getNullCounts() const;
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> getNanCounts() const;
@@ -54,9 +58,11 @@ public:
     [[nodiscard]] const VectorWithMemoryTracking<UInt64> & getSplitOffsets() const { return split_offsets; }
 private:
     static Range uniteRanges(const Range & left, const Range & right);
+    bool isExcluded(size_t i) const { return i < excluded.size() && excluded[i]; }
 
     std::vector<Int64> field_ids;
     std::unordered_set<Int64> required_field_ids;
+    std::vector<bool> excluded;
     std::vector<Int64> column_sizes;
     std::vector<Int64> null_counts;
     std::vector<Int64> nan_counts;

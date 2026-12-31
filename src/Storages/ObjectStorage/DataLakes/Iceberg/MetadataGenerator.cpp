@@ -548,6 +548,7 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
 {
     if (!type->isNullable() && !Iceberg::isIcebergVariantType(type))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow to add non-nullable columns");
+    Iceberg::checkUnknownTypeAllowed(column_name, type, metadata_object->getValue<Int64>(Iceberg::f_format_version));
     auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
 
     Poco::JSON::Object::Ptr current_schema;
@@ -594,6 +595,7 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
 
 void MetadataGenerator::generateModifyColumnMetadata(const String & column_name, DataTypePtr type)
 {
+    Iceberg::checkUnknownTypeAllowed(column_name, type, metadata_object->getValue<Int64>(Iceberg::f_format_version));
     auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
 
     Poco::JSON::Object::Ptr current_schema;
