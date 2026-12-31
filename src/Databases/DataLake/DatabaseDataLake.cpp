@@ -1598,6 +1598,10 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
 
     const auto configuration = getConfiguration(storage_type, storage_settings, catalog->getTableFormat(table_metadata));
 
+    if (const auto table_specific_properties = table_metadata.getDataLakeSpecificProperties();
+        table_specific_properties && !table_specific_properties->iceberg_metadata_file_location.empty())
+        configuration->catalog_iceberg_table_uuid = table_specific_properties->iceberg_table_uuid;
+
 #if USE_AWS_S3 && USE_GOOGLE_CLOUD
     /// The native GCS configuration is only selected for a `disk` (see `getConfiguration`). It takes the
     /// endpoint and the credentials from the disk, so its only argument is the table path relative to the disk.

@@ -184,7 +184,7 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
     {
         auto manifest_file = persistent_table_components.metadata_cache->getOrSetManifestFile(
-            IcebergMetadataFilesCache::getKey(persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
+            IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
         return manifest_file;
     }
     return create_fn();
@@ -434,7 +434,7 @@ ManifestFileCacheKeys getManifestList(
     ManifestFileCacheKeys manifest_file_cache_keys;
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
         manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(
-            IcebergMetadataFilesCache::getKey(persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
+            IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
     else
         manifest_file_cache_keys = create_fn();
     return manifest_file_cache_keys;
@@ -532,7 +532,7 @@ void ManifestFilesPrefetcher::fill()
         std::optional<ManifestFileCacheableInfo> cached;
         if (use_metadata_cache)
             cached = persistent_table_components.metadata_cache->tryGetManifestFile(
-                IcebergMetadataFilesCache::getKey(*persistent_table_components.table_uuid, manifest.manifest_file_path.serialize()));
+                IcebergMetadataFilesCache::getKey(*object_storage, *persistent_table_components.table_uuid, manifest.manifest_file_path.serialize()));
 
         const size_t known_bytes = manifest.manifest_file_byte_size;
         const size_t bytes = cached ? 0 : (known_bytes != 0 ? known_bytes : max_manifest_bytes_in_flight);
