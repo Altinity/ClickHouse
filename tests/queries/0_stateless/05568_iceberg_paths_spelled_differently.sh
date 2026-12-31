@@ -65,14 +65,15 @@ for s in m['snapshots']:
 "
 local_query "SELECT x FROM icebergLocal('b/warehouse/db/t') ORDER BY x"
 
-# Another storage is read where the path names it, so the read fails on the missing bucket.
+# Another storage is read where the path names it, so the read fails on the missing bucket. No retries: S3 may be
+# unreachable, or reject the connection for good when the clock is shifted (the `clock offset` CI job).
 echo "a path in another storage"
 edit_metadata d "
 m['location'] = 'file:///src/warehouse/db/t'
 for s in m['snapshots']:
     s['manifest-list'] = 's3://bucket/x/' + s['manifest-list'].rsplit('/', 1)[1]
 "
-local_query "SELECT x FROM icebergLocal('d/warehouse/db/t')" 2>&1 | grep -qE '^Code: [0-9]+' && echo "error"
+local_query "SELECT x FROM icebergLocal('d/warehouse/db/t') SETTINGS s3_retry_attempts = 0" 2>&1 | grep -qE '^Code: [0-9]+' && echo "error"
 
 # $1: table directory. Prints whether the manifest bounds of `file_path` of the only position delete file are equal,
 # then rewrites the file so that it names data files as `hdfs://namenode:8020/...`.
