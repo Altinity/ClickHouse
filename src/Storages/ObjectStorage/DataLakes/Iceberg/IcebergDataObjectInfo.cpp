@@ -1,3 +1,4 @@
+#include <Core/AntalyaProtocol.h>
 #include <Core/ProtocolDefines.h>
 #include "config.h"
 
@@ -208,22 +209,23 @@ std::pair<ObjectStoragePtr, String> IcebergDataObjectInfo::resolveDeleteFileStor
 
 #endif
 
-void IcebergObjectSerializableInfo::serializeForClusterFunctionProtocol(WriteBuffer & out, size_t protocol_version) const
+void IcebergObjectSerializableInfo::serializeForClusterFunctionProtocol(
+    WriteBuffer & out, size_t protocol_version, UInt64 antalya_protocol_version) const
 {
     checkVersion(protocol_version);
 
     /// Older workers open a delete path as a key in the base storage without resolving it.
     auto delete_path_for_protocol = [&](const String & path) -> String
     {
-        if (protocol_version >= DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
+        if (antalya_protocol_version >= DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
             return path;
         auto it = delete_file_keys_in_base_storage.find(path);
         if (it == delete_file_keys_in_base_storage.end())
             throw Exception(
                 ErrorCodes::LOGICAL_ERROR,
-                "Iceberg delete file '{}' has no resolved key for cluster processing protocol version {}",
+                "Iceberg delete file '{}' has no resolved key for Antalya protocol version {}",
                 path,
-                protocol_version);
+                antalya_protocol_version);
         return it->second;
     };
 
@@ -337,7 +339,8 @@ void IcebergObjectSerializableInfo::serializeForClusterFunctionProtocol(WriteBuf
     }
 }
 
-void IcebergObjectSerializableInfo::deserializeForClusterFunctionProtocol(ReadBuffer & in, size_t protocol_version)
+void IcebergObjectSerializableInfo::deserializeForClusterFunctionProtocol(
+    ReadBuffer & in, size_t protocol_version, UInt64 antalya_protocol_version)
 {
     checkVersion(protocol_version);
     {
@@ -469,7 +472,7 @@ void IcebergObjectSerializableInfo::deserializeForClusterFunctionProtocol(ReadBu
     }
 
     /// Older initiators send delete files as keys in the base storage.
-    if (protocol_version < DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
+    if (antalya_protocol_version < DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
     {
         delete_file_keys_in_base_storage.clear();
         for (const auto & pos_delete_obj : position_deletes_objects)

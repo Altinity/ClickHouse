@@ -2,6 +2,7 @@
 #include <Interpreters/SetSerialization.h>
 #include <Interpreters/Context.h>
 #include <AggregateFunctions/AggregateFunctionGroupBitmapData.h>
+#include <Core/AntalyaProtocol.h>
 #include <Core/Settings.h>
 #include <Core/ProtocolDefines.h>
 #include <DataTypes/DataTypesBinaryEncoding.h>
@@ -99,21 +100,21 @@ ObjectInfoPtr ClusterFunctionReadTaskResponse::getObjectInfo() const
     return object;
 }
 
-void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker_protocol_version) const
+void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker_protocol_version, UInt64 antalya_protocol_version) const
 {
     auto protocol_version
         = std::min(static_cast<UInt64>(worker_protocol_version), static_cast<UInt64>(DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION));
 
-    /// Older protocols carry only the key, which the worker would open in the table's base storage.
+    /// Older Antalya versions carry only the key, which the worker would open in the table's base storage.
     if (iceberg_info && iceberg_info->requires_external_storage
-        && protocol_version < DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
+        && antalya_protocol_version < DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH)
         throw Exception(
             ErrorCodes::PROTOCOL_VERSION_MISMATCH,
             "Iceberg data file '{}' is outside of the table location, "
-            "worker needs to have protocol version >= {}, but has {}",
+            "worker needs to have Antalya protocol version >= {}, but has {}",
             iceberg_info->data_object_file_path_key,
-            DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH,
-            protocol_version);
+            DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH,
+            antalya_protocol_version);
 
     writeVarUInt(protocol_version, out);
     writeStringBinary(path, out);
@@ -155,7 +156,7 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
         if (iceberg_info.has_value())
         {
             writeVarUInt(1, out);
-            iceberg_info->serializeForClusterFunctionProtocol(out, protocol_version);
+            iceberg_info->serializeForClusterFunctionProtocol(out, protocol_version, antalya_protocol_version);
         }
         else
         {
@@ -215,7 +216,7 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
     }
 }
 
-void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, const ContextPtr & context)
+void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, const ContextPtr & context, UInt64 antalya_protocol_version)
 {
     size_t protocol_version = 0;
     readVarUInt(protocol_version, in);
@@ -264,7 +265,7 @@ void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, const Context
         if (has_iceberg_metadata)
         {
             iceberg_info = Iceberg::IcebergObjectSerializableInfo{};
-            iceberg_info->deserializeForClusterFunctionProtocol(in, protocol_version);
+            iceberg_info->deserializeForClusterFunctionProtocol(in, protocol_version, antalya_protocol_version);
         }
     }
     if (protocol_version >= DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_READ_SOURCE_INDEX)

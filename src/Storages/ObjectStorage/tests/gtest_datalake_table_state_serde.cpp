@@ -6,8 +6,10 @@
 #include <Storages/ObjectStorage/DataLakes/DataLakeTableStateSnapshot.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergDataObjectInfo.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergTableStateSnapshot.h>
+#include <Core/AntalyaProtocol.h>
 #include <Core/ProtocolDefines.h>
 #include <Interpreters/ClusterFunctionReadTask.h>
+#include <Interpreters/Context.h>
 
 namespace DB::ErrorCodes
 {
@@ -99,11 +101,11 @@ TEST(DatalakeStateSerde, IcebergObjectSerializableInfoRoundTrip)
     String str;
     {
         WriteBufferFromString write_buffer{str};
-        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION);
+        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION);
     }
     ReadBufferFromMemory read_buffer(str.data(), str.size());
     Iceberg::IcebergObjectSerializableInfo deserialized;
-    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION);
+    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION);
 
     ASSERT_TRUE(read_buffer.eof());
     ASSERT_EQ(deserialized.data_object_file_path_key, info.data_object_file_path_key);
@@ -139,13 +141,13 @@ TEST(DatalakeStateSerde, IcebergObjectSerializableInfoWithoutFileStats)
     String str;
     {
         WriteBufferFromString write_buffer{str};
-        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_EXCLUDED_ROWS);
+        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_EXCLUDED_ROWS, DBMS_ANTALYA_PROTOCOL_VERSION);
     }
 
     /// Deserialize at protocol version 5 — the new fields should be absent
     ReadBufferFromMemory read_buffer(str.data(), str.size());
     Iceberg::IcebergObjectSerializableInfo deserialized;
-    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_EXCLUDED_ROWS);
+    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_EXCLUDED_ROWS, DBMS_ANTALYA_PROTOCOL_VERSION);
 
     ASSERT_TRUE(read_buffer.eof());
     ASSERT_EQ(deserialized.data_object_file_path_key, info.data_object_file_path_key);
@@ -169,11 +171,11 @@ TEST(DatalakeStateSerde, IcebergObjectSerializableInfoNulloptFileStats)
     String str;
     {
         WriteBufferFromString write_buffer{str};
-        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION);
+        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION);
     }
     ReadBufferFromMemory read_buffer(str.data(), str.size());
     Iceberg::IcebergObjectSerializableInfo deserialized;
-    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION);
+    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION);
 
     ASSERT_TRUE(read_buffer.eof());
     ASSERT_FALSE(deserialized.record_count.has_value());
@@ -188,55 +190,84 @@ TEST(DatalakeStateSerde, ClusterFunctionReadTaskResponseExternalPathRejectedBefo
     response.iceberg_info = makeObjectInfo();
     response.iceberg_info->requires_external_storage = true;
 
-    for (size_t protocol_version : {
-             DBMS_CLUSTER_INITIAL_PROCESSING_PROTOCOL_VERSION,
-             DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_DATA_LAKE_METADATA,
-             DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS})
+    for (UInt64 antalya_version : {0, 1})
     {
-        String str;
-        WriteBufferFromString write_buffer{str};
-        try
+        for (size_t protocol_version : {
+                 DBMS_CLUSTER_INITIAL_PROCESSING_PROTOCOL_VERSION,
+                 DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_DATA_LAKE_METADATA,
+                 DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION})
         {
-            response.serialize(write_buffer, protocol_version);
-            FAIL() << "External storage accepted by protocol version " << protocol_version;
-        }
-        catch (const DB::Exception & e)
-        {
-            ASSERT_EQ(e.code(), ErrorCodes::PROTOCOL_VERSION_MISMATCH);
+            String str;
+            WriteBufferFromString write_buffer{str};
+            try
+            {
+                response.serialize(write_buffer, protocol_version, antalya_version);
+                FAIL() << "External storage accepted by Antalya version " << antalya_version << ", protocol version " << protocol_version;
+            }
+            catch (const DB::Exception & e)
+            {
+                ASSERT_EQ(e.code(), ErrorCodes::PROTOCOL_VERSION_MISMATCH);
+            }
         }
     }
+
+    String str;
+    WriteBufferFromString write_buffer{str};
+    ASSERT_NO_THROW(response.serialize(
+        write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH));
 }
 
 
-TEST(DatalakeStateSerde, IcebergObjectSerializableInfoDeleteFileKeysSentBeforeAbsolutePathProtocol)
+TEST(DatalakeStateSerde, ClusterFunctionReadTaskResponseDeleteFilePathsByAntalyaVersion)
 {
-    auto info = makeObjectInfo();
-    info.position_deletes_objects = {{"/table/deletes/pos1.parquet", "PARQUET", "s3://bucket/path/to/file.parquet", 0}};
-    info.deletion_vector = Iceberg::DeletionVectorObject{"s3://bucket/deletes/dv.puffin", 123, 456};
-    info.delete_file_keys_in_base_storage = {
-        {"/table/deletes/pos1.parquet", "table/deletes/pos1.parquet"},
-        {"s3://bucket/deletes/dv.puffin", "deletes/dv.puffin"}};
+    const String pos_path = "/table/deletes/pos1.parquet";
+    const String dv_path = "s3://bucket/deletes/dv.puffin";
+    /// As in a table copied to another prefix: the key is not the path without its scheme and bucket.
+    const String eq_path = "s3://old-bucket/prefix/table/deletes/eq1.parquet";
 
-    String str;
+    ClusterFunctionReadTaskResponse response;
+    response.path = "path/to/file.parquet";
+    response.iceberg_info = makeObjectInfo();
+    response.iceberg_info->position_deletes_objects = {{pos_path, "PARQUET", "s3://bucket/path/to/file.parquet", 0}};
+    response.iceberg_info->deletion_vector = Iceberg::DeletionVectorObject{dv_path, 123, 456};
+    response.iceberg_info->equality_deletes_objects = {{eq_path, "PARQUET", std::vector<Int32>{1}, 1}};
+    response.iceberg_info->delete_file_keys_in_base_storage = {
+        {pos_path, "table/deletes/pos1.parquet"},
+        {dv_path, "deletes/dv.puffin"},
+        {eq_path, "table/deletes/eq1.parquet"}};
+    const auto & sent_keys = response.iceberg_info->delete_file_keys_in_base_storage;
+
+    for (UInt64 antalya_version : {0, 1, 2})
     {
-        WriteBufferFromString write_buffer{str};
-        info.serializeForClusterFunctionProtocol(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS);
-    }
-    ReadBufferFromMemory read_buffer(str.data(), str.size());
-    Iceberg::IcebergObjectSerializableInfo deserialized;
-    deserialized.deserializeForClusterFunctionProtocol(read_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS);
+        SCOPED_TRACE(antalya_version);
+        String str;
+        {
+            WriteBufferFromString write_buffer{str};
+            response.serialize(write_buffer, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, antalya_version);
+        }
+        ReadBufferFromMemory read_buffer(str.data(), str.size());
+        ClusterFunctionReadTaskResponse deserialized;
+        deserialized.deserialize(read_buffer, Context::getGlobalContextInstance(), antalya_version);
 
-    ASSERT_TRUE(read_buffer.eof());
-    ASSERT_EQ(deserialized.position_deletes_objects.size(), 1);
-    ASSERT_EQ(deserialized.position_deletes_objects[0].file_path, "table/deletes/pos1.parquet");
-    /// The worker matches the reference against the raw data file path, so it must stay unchanged.
-    ASSERT_EQ(deserialized.position_deletes_objects[0].reference_data_file_path, deserialized.data_object_file_path_key.serialize());
-    ASSERT_TRUE(deserialized.deletion_vector.has_value());
-    ASSERT_EQ(deserialized.deletion_vector->file_path, "deletes/dv.puffin");
-    /// A newer worker must open the received keys in the base storage instead of resolving them as metadata paths.
-    ASSERT_EQ(deserialized.delete_file_keys_in_base_storage.size(), 2);
-    ASSERT_EQ(deserialized.delete_file_keys_in_base_storage.at("table/deletes/pos1.parquet"), "table/deletes/pos1.parquet");
-    ASSERT_EQ(deserialized.delete_file_keys_in_base_storage.at("deletes/dv.puffin"), "deletes/dv.puffin");
+        ASSERT_TRUE(read_buffer.eof());
+        ASSERT_TRUE(deserialized.iceberg_info.has_value());
+        const auto & info = *deserialized.iceberg_info;
+        ASSERT_EQ(info.position_deletes_objects.size(), 1);
+        ASSERT_TRUE(info.deletion_vector.has_value());
+        ASSERT_EQ(info.equality_deletes_objects.size(), 1);
+        /// The worker matches the reference against the raw data file path, so it must stay unchanged.
+        ASSERT_EQ(info.position_deletes_objects[0].reference_data_file_path, info.data_object_file_path_key.serialize());
+
+        const bool absolute = antalya_version >= DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH;
+        EXPECT_EQ(info.position_deletes_objects[0].file_path, absolute ? pos_path : sent_keys.at(pos_path));
+        EXPECT_EQ(info.deletion_vector->file_path, absolute ? dv_path : sent_keys.at(dv_path));
+        EXPECT_EQ(info.equality_deletes_objects[0].file_path, absolute ? eq_path : sent_keys.at(eq_path));
+
+        /// The worker must open received keys in the base storage as they are, but resolve received metadata paths.
+        ASSERT_EQ(info.delete_file_keys_in_base_storage.size(), absolute ? 0uz : 3uz);
+        for (const auto & [path, key] : info.delete_file_keys_in_base_storage)
+            EXPECT_EQ(path, key);
+    }
 }
 
 

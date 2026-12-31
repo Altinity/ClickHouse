@@ -2676,7 +2676,7 @@ ClusterFunctionReadTaskResponsePtr TCPHandler::receiveClusterFunctionReadTaskRes
         case Protocol::Client::ReadTaskResponse:
         {
             auto task = std::make_shared<ClusterFunctionReadTaskResponse>();
-            task->deserialize(*in, state.query_context);
+            task->deserialize(*in, state.query_context, client_antalya_protocol_version);
             state.at_packet_boundary = true;
             return task;
         }

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <Core/AntalyaProtocol.h>
 #include <Core/ProtocolDefines.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/WriteBufferFromString.h>
@@ -614,12 +615,12 @@ TEST(ClusterFunctionReadTaskResponse, PreservesReadSourceIndex)
 
     String serialized;
     WriteBufferFromString out(serialized);
-    response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION);
+    response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION);
     out.finalize();
 
     ReadBufferFromString in(serialized);
     ClusterFunctionReadTaskResponse deserialized;
-    deserialized.deserialize(in, Context::getGlobalContextInstance());
+    deserialized.deserialize(in, Context::getGlobalContextInstance(), DBMS_ANTALYA_PROTOCOL_VERSION);
 
     auto object_info = deserialized.getObjectInfo();
     ASSERT_TRUE(object_info->relative_path_with_metadata.read_source_index.has_value());
@@ -635,12 +636,12 @@ TEST(ClusterFunctionReadTaskResponse, ArchiveEntryIndexNeedsProtocolVersion)
     {
         String serialized;
         WriteBufferFromString out(serialized);
-        response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION);
+        response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION);
         out.finalize();
 
         ReadBufferFromString in(serialized);
         ClusterFunctionReadTaskResponse deserialized;
-        deserialized.deserialize(in, Context::getGlobalContextInstance());
+        deserialized.deserialize(in, Context::getGlobalContextInstance(), DBMS_ANTALYA_PROTOCOL_VERSION);
 
         auto object_info = deserialized.getObjectInfo();
         ASSERT_EQ(object_info->archive_entry_index, std::optional<size_t>(7));
@@ -652,7 +653,7 @@ TEST(ClusterFunctionReadTaskResponse, ArchiveEntryIndexNeedsProtocolVersion)
         std::optional<int> error_code;
         try
         {
-            response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS);
+            response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS, DBMS_ANTALYA_PROTOCOL_VERSION);
         }
         catch (const Exception & e)
         {
@@ -666,12 +667,12 @@ TEST(ClusterFunctionReadTaskResponse, ArchiveEntryIndexNeedsProtocolVersion)
     {
         String serialized;
         WriteBufferFromString out(serialized);
-        response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS);
+        response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_DELETION_VECTORS, DBMS_ANTALYA_PROTOCOL_VERSION);
         out.finalize();
 
         ReadBufferFromString in(serialized);
         ClusterFunctionReadTaskResponse deserialized;
-        deserialized.deserialize(in, Context::getGlobalContextInstance());
+        deserialized.deserialize(in, Context::getGlobalContextInstance(), DBMS_ANTALYA_PROTOCOL_VERSION);
         ASSERT_EQ(deserialized.getObjectInfo()->getPath(), "archive.zip::a");
         ASSERT_FALSE(deserialized.getObjectInfo()->archive_entry_index.has_value());
     }

@@ -43,13 +43,14 @@ struct IcebergObjectSerializableInfo
     bool requires_external_storage = false;
 
     /// Delete file paths mapped to their keys in the base storage. Not serialized: before
-    /// `DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH`, these keys are exchanged instead of the paths.
+    /// `DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_ABSOLUTE_PATH`, these keys are exchanged instead of the paths.
     std::unordered_map<String, String> delete_file_keys_in_base_storage{};
 
     [[nodiscard]] bool hasPositionDeletes() const { return deletion_vector.has_value() || !position_deletes_objects.empty(); }
 
-    void serializeForClusterFunctionProtocol(WriteBuffer & out, size_t protocol_version) const;
-    void deserializeForClusterFunctionProtocol(ReadBuffer & in, size_t protocol_version);
+    /// `antalya_protocol_version` is the version negotiated with the peer, see `AntalyaProtocol.h`.
+    void serializeForClusterFunctionProtocol(WriteBuffer & out, size_t protocol_version, UInt64 antalya_protocol_version) const;
+    void deserializeForClusterFunctionProtocol(ReadBuffer & in, size_t protocol_version, UInt64 antalya_protocol_version);
 
 private:
     void checkVersion(size_t protocol_version) const;
