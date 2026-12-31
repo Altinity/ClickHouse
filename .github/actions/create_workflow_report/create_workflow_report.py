@@ -927,11 +927,11 @@ def _s3_get_json(key: str):
 def _workflow_config_s3_key(pr_number: int, commit_sha: str, ref_name: str) -> str:
     if pr_number == 0:
         return (
-            f"REFs/{ref_name}/{commit_sha}/"
+            f"REFs/{ref_name}/{commit_sha}/masterci/"
             "config_workflow/workflow_config_masterci.json"
         )
     return (
-        f"PRs/{pr_number}/{commit_sha}/config_workflow/workflow_config_pr.json"
+        f"PRs/{pr_number}/{commit_sha}/pr/config_workflow/workflow_config_pr.json"
     )
 
 
@@ -1161,6 +1161,7 @@ def fetch_workflow_result_json(
 
     key = (
         f"{ref_param.replace('=', 's/')}/{commit_sha}/"
+        f"{workflow_name.lower()}/"
         f"result_{workflow_name.lower()}.json"
     )
     try:
