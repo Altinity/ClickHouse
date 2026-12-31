@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from typing import List
 
@@ -6,7 +7,11 @@ from praktika.runtime import RunConfig
 from praktika.utils import Shell
 
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
-from ci.jobs.scripts.clickhouse_version import CHVersion
+from ci.jobs.scripts.clickhouse_version import (
+    CHVersion,
+    next_release_tweak,
+    release_tags,
+)
 
 # How many first-parent commits before `HEAD` each run checks for a missing
 # `version_history` row (see `_missing_commits`). Batched pushes skip at most a
@@ -98,12 +103,55 @@ def _backfill_skipped_commits(info: Info, cidb: CIDBCluster) -> None:
         print(f"Skipping version-history backfill: {ex}")
 
 
+def _track_from_branch(branch):
+    """Track and pre-release flavour from a release-branch name, or None.
+
+    PRs use the base branch; pushes use the branch. Prefixes `fips-`,
+    `antalya-`, and `stable-` select the track, in that order. Anything else
+    keeps the file values."""
+    if not branch:
+        return None
+    if branch.startswith("fips-"):
+        return 3, "altinityfipstest"
+    if branch.startswith("antalya-"):
+        return 2, "antalyatest"
+    if branch.startswith("stable-"):
+        return 1, "altinitytest"
+    return None
+
+
+def _build_version(info):
+    """The build version recorded for this run.
+
+    Flavoured builds take flavour and tweak from the tag on a tag push, or
+    from the branch and existing release tags when the branch names a track.
+    Otherwise the committed file values are used."""
+    version = CHVersion.get_current_version(no_strict=True)
+    if not version.flavour:
+        return version
+    # NOTE (strtgbb): tag pushes take tweak and flavour from the tag.
+    # --check-tag validates the counter. Other runs use the branch.
+    if os.getenv("GITHUB_REF_TYPE") == "tag":
+        *_, tweak, flavour = os.getenv("GITHUB_REF_NAME", "").split(".")
+        version.flavour = flavour
+        return version.with_tweak(int(tweak)).with_description(flavour)
+    branch = info.base_branch if info.pr_number != 0 else info.git_branch
+    derived = _track_from_branch(branch)
+    if not derived:
+        return version
+    track, flavour = derived
+    tags = release_tags(version)
+    tweak = next_release_tweak(tags, version, track, info.sha)
+    version.flavour = flavour
+    return version.with_tweak(tweak).with_description(flavour)
+
+
 def _add_build_to_version_history():
     info = Info()
     Shell.check(
         f"git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow --prune --no-recurse-submodules --filter=tree:0 origin {info.git_branch} ||:"
     )
-    version = CHVersion.get_current_version(no_strict=True)
+    version = _build_version(info)
 
     # NOTE (strtgbb): Altinity CI has no version_history table
     # cidb = CIDBCluster()
