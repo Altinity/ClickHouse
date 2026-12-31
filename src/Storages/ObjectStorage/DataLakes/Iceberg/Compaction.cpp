@@ -11,6 +11,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Formats/FormatFactory.h>
 #include <Databases/DataLake/Common.h>
+#include <Databases/DataLake/ICatalog.h>
 #include <Formats/FormatParserSharedResources.h>
 #include <IO/CompressionMethod.h>
 #include <Interpreters/FileCache/FileSegment.h>
@@ -742,9 +743,21 @@ static bool writeConsolidatedManifestFile(
     const bool write_statistics = shouldWriteIcebergTableStatisticsNdv(context, catalog);
     std::optional<String> statistics_file_path;
 
+    /// Whether the new snapshot may be visible to readers: through the metadata file and version hint
+    /// in storage, or through the catalog pointer. From then on the new manifests and manifest list may be
+    /// referenced by the current snapshot, so they must never be deleted: an orphaned file is harmless,
+    /// a deleted live one makes the table unreadable.
+    bool published = false;
+
     /// Cleanup for both commit conflict and exceptions; paths are tracked before writeObject so partially-created objects are removed (removeObjectIfExists tolerates missing objects).
     auto cleanup = [&]()
     {
+        if (published)
+        {
+            LOG_INFO(log, "Not removing the new manifest files: the new snapshot may already be visible");
+            return;
+        }
+
         for (const auto & mp : rewritten.paths)
         {
             try
@@ -824,17 +837,26 @@ static bool writeConsolidatedManifestFile(
                 return false;
             }
 
+            /// From here on the new snapshot may be live: through the metadata file and version hint in storage,
+            /// or through a catalog request that may have landed even if it is reported as failed.
+            published = true;
+
             /// Advance the catalog pointer to the new metadata so catalog-based readers see the compacted snapshot.
+            /// `updateMetadata` applies the update only if the catalog still points at the base.
             if (catalog)
             {
                 auto catalog_filename = path_resolver.resolveForCatalog(generated_metadata_info.path);
                 const auto & [namespace_name, table_name] = DataLake::parseTableName(table_id.getTableName());
                 if (!catalog->updateMetadata(namespace_name, table_name, catalog_filename, base_catalog_metadata_location, new_snapshot.snapshot, metadata_object))
                 {
-                    LOG_INFO(log, "Metadata commit conflict detected via catalog, cleaning up temporary files");
-                    if (!catalog_writes_metadata_file)
-                        removeRejectedMetadataFile(path_resolver, generated_metadata_info, object_storage);
-                    cleanup();
+                    /// A catalog reports both a lost race and a request whose outcome is unknown (a timeout or
+                    /// a 5xx response) as a rejection, so the snapshot may still be live: the files stay.
+                    /// The retry reads the current metadata from the catalog: if this commit landed, there is
+                    /// nothing left to compact, otherwise it compacts again on top of the current snapshot.
+                    LOG_WARNING(
+                        log,
+                        "Catalog did not accept manifest compaction snapshot {}; files written by this attempt were left in place",
+                        new_snapshot.snapshot->getValue<Int64>(Iceberg::f_metadata_snapshot_id));
                     return false;
                 }
             }

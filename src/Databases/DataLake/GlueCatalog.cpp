@@ -76,6 +76,7 @@ namespace DB::FailPoints
 {
     extern const char check_database_datalake_negative[];
     extern const char glue_catalog_pause_before_update_table[];
+    extern const char iceberg_glue_update_table_fail[];
 }
 
 namespace DB::Setting
@@ -953,6 +954,9 @@ bool GlueCatalog::commitTableUpdate(
         request.SetVersionId(existing.GetVersionId());
         bool request_retried = false;
         request.SetRequestRetryHandler([&request_retried](const Aws::AmazonWebServiceRequest &) { request_retried = true; });
+
+        /// Simulates Glue rejecting the update with `CONCURRENT_MODIFICATION` or `VERSION_MISMATCH`, without applying it.
+        fiu_do_on(DB::FailPoints::iceberg_glue_update_table_fail, { return false; });
 
         auto response = glue_client->UpdateTable(request);
         if (response.IsSuccess())
