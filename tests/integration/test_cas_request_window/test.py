@@ -1707,6 +1707,66 @@ ONE_PART_PER_SECOND = {"max_block_size": 1, "max_insert_block_size": 1, "min_ins
 ROLLED_BACK_CSN = 2**64 - 1
 
 
+@pytest.mark.parametrize("lost_reply", ["keeper", "ref_log"])
+def test_explicit_commit_recovers_creation_csn(node_stop, lost_reply):
+    """Losing the Keeper decision and losing the CAS metadata acknowledgement are different failures."""
+    node = node_stop
+    name = f"explicit_commit_{lost_reply}"
+    life = _create_with_life(node, name)
+    namespace = _namespace_of(_stats()["trace"], life)
+    session = {"session_id": name}
+    node.http_query(None, data="BEGIN TRANSACTION", params=session)
+    node.http_query(None, data=f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (1, 'first')", params=session)
+    version = f"SELECT name, creation_csn FROM system.parts WHERE database = 'default' AND table = '{name}' AND active"
+    part, unknown = node.query(version).strip().split("\t")
+    assert unknown == "0"
+    rows = f"SELECT id, payload FROM {name}"
+    # Ordinary reads can see an active part before COMMIT. Read through a separate transaction snapshot.
+    snapshot = {"implicit_transaction": 1}
+    assert not node.query(rows, settings=snapshot)
+
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    if lost_reply == "keeper":
+        # The CSN znode already exists. Ask the client to report the uncertainty instead of waiting for recovery.
+        seen = len(_stats()["trace"])
+        fault = "transaction_force_unknown_state_after_commit"
+        node.query(f"SYSTEM ENABLE FAILPOINT {fault}")
+        try:
+            error = node.http_query_and_get_error(
+                None, data="COMMIT", params={**session, "wait_changes_become_visible_after_commit_mode": "async"})
+            assert "UNKNOWN_STATUS_OF_TRANSACTION" in error and "forced unknown state after commit" in error, error
+        finally:
+            node.query(f"SYSTEM DISABLE FAILPOINT {fault}")
+    else:
+        # Forward the scratch and merged precommits, then lose the reply to the repoint. Check its contents below.
+        _arm(reset=True, modes=["drop_after_forward"], methods=["PUT"], path_substring=path,
+             trace_path_substring=STOP_PREFIX, remaining_faults=1, rules=[_rule("PUT", path, "forward", count=2)])
+        seen = 0
+        node.http_query(None, data="COMMIT", params=session)
+
+    _wait_until(lambda: node.query(rows, settings=snapshot) == "1\tfirst\n", timeout=60)
+    committed = _wait_until(lambda: node.query(version + " AND creation_csn != 0").strip(), timeout=60,
+                            describe=lambda: node.query(version))
+    stored_part, csn = committed.split("\t")
+    assert stored_part == part and 32 < int(csn) < ROLLED_BACK_CSN  # Above Tx::MaxReservedCSN.
+    stats = _stats()
+    trace = stats["trace"][seen:]
+    if lost_reply == "keeper":
+        record, = [r for ref, _, r in _committed_installs(node, trace, life) if ref == part]
+    else:
+        record, = stats["drop_after_forward"]
+        assert record["method"] == "PUT" and record["upstream_status"] == 200, record
+    ops = _log_ops(node, record)
+    assert any(op.get("old_kind") == "committed" and op["old_ref"] == part for op in ops), ops
+    install, = [op for op in ops if op.get("new_kind") == "committed" and op["new_ref"] == part]
+    identity = (namespace, install["new_epoch"], install["new_build"], install["new_ord"])
+    assert f"creation_csn: {csn}" in _written_manifests(node, trace)[identity]
+    # After SIGKILL this node has to reclaim the mount leases of both CAS disks.
+    node.restart_clickhouse(stop_start_wait_sec=180, kill=True)
+    assert node.query(version) == f"{part}\t{csn}\n"
+    assert node.query(rows, settings=snapshot) == "1\tfirst\n"
+
+
 def _rolled_back_installs(node, trace, life, part):
     """The landed ref-log records of `life` in `trace` that commit `part` to a manifest, also written in `trace`,
     whose `txn_version.txt` carries the rolled-back creation CSN."""
