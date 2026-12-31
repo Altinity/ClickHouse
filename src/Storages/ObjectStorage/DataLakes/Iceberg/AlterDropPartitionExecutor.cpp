@@ -39,6 +39,7 @@
 #include <base/scope_guard.h>
 
 #include <Poco/JSON/Array.h>
+#include <Poco/String.h>
 
 #include <fmt/ranges.h>
 
@@ -60,6 +61,7 @@ extern const int NOT_IMPLEMENTED;
 extern const int ICEBERG_SPECIFICATION_VIOLATION;
 extern const int CONCURRENT_ACCESS_NOT_SUPPORTED;
 extern const int ICEBERG_COMMIT_STATE_UNKNOWN;
+extern const int METADATA_MISMATCH;
 }
 
 namespace Setting
@@ -67,6 +69,7 @@ namespace Setting
 extern const SettingsInt64 iceberg_snapshot_id;
 extern const SettingsInt64 iceberg_timestamp_ms;
 extern const SettingsNonZeroUInt64 iceberg_metadata_previous_versions_max;
+extern const SettingsBool iceberg_delete_data_on_drop;
 }
 
 namespace DataLakeStorageSetting
@@ -89,6 +92,58 @@ static constexpr auto MAX_TRANSACTION_RETRIES = 100;
 
 namespace
 {
+
+/// Find the partition spec object with the given spec-id inside a metadata JSON document.
+/// Throws METADATA_MISMATCH if the spec is not found (indicates metadata/spec-id mismatch).
+Poco::JSON::Object::Ptr lookupPartitionSpec(const Poco::JSON::Object::Ptr & meta, Int64 spec_id)
+{
+    auto specs = meta->getArray(f_partition_specs);
+    for (size_t i = 0; i < specs->size(); ++i)
+    {
+        auto spec = specs->getObject(static_cast<UInt32>(i));
+        if (spec->getValue<Int64>(f_spec_id) == spec_id)
+            return spec;
+    }
+    throw Exception(ErrorCodes::METADATA_MISMATCH,
+        "Partition spec with id {} not found in table metadata", spec_id);
+}
+
+/// One term per partition field in spec order
+PartitionSpecSignature getPartitionSpecSignature(const Poco::JSON::Array::Ptr & spec_fields)
+{
+    PartitionSpecSignature signature;
+    signature.reserve(spec_fields->size());
+    for (UInt32 i = 0; i < spec_fields->size(); ++i)
+    {
+        auto spec_field = spec_fields->getObject(i);
+        signature.emplace_back(
+            spec_field->getValue<Int32>(f_source_id),
+            Poco::toLower(spec_field->getValue<String>(f_partition_transform)));
+    }
+    return signature;
+}
+
+constexpr size_t PARTITION_FIELD_NOT_IN_SPEC = std::numeric_limits<size_t>::max();
+
+/// Position of every target spec field inside a file's own partition tuple
+std::vector<size_t> mapTargetFieldsToSpecPositions(
+    const PartitionSpecification & entry_spec, const PartitionSpecSignature & signature)
+{
+    std::vector<size_t> positions(signature.size(), PARTITION_FIELD_NOT_IN_SPEC);
+    for (size_t i = 0; i < signature.size(); ++i)
+    {
+        for (size_t j = 0; j < entry_spec.size(); ++j)
+        {
+            if (entry_spec[j].source_id == signature[i].column_id
+                && Poco::toLower(entry_spec[j].transform_name) == signature[i].transform)
+            {
+                positions[i] = j;
+                break;
+            }
+        }
+    }
+    return positions;
+}
 
 bool partitionEquals(const Row & lhs, const Row & rhs)
 {
@@ -269,6 +324,7 @@ AlterDropPartitionExecutor::AlterDropPartitionExecutor(
     , log(std::move(log_))
     , catalog(std::move(catalog_))
     , storage_id(std::move(storage_id_))
+    , purge(context->getSettingsRef()[Setting::iceberg_delete_data_on_drop])
 {
 }
 
@@ -334,21 +390,7 @@ std::optional<AlterDropPartitionExecutor::SnapshotState> AlterDropPartitionExecu
     state.schema_id = static_cast<Int32>(state.snapshot->schema_id_on_snapshot_commit);
     state.partition_spec_id = metadata_object->getValue<Int64>(f_default_spec_id);
 
-    /// TODO: support different specs
-    if (specs->size() > 1)
-        throw Exception(
-            ErrorCodes::NOT_IMPLEMENTED,
-            "DROP PARTITION is not supported on Iceberg tables with evolved partition specs "
-            "({} specs in metadata)",
-            specs->size());
-
-    auto partition_spec = specs->getObject(0);
-    if (!partition_spec || partition_spec->getValue<Int64>(f_spec_id) != state.partition_spec_id)
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "Default partition spec {} not found in metadata {}",
-            state.partition_spec_id,
-            state.table_state.metadata_file_path);
+    auto partition_spec = lookupPartitionSpec(metadata_object, state.partition_spec_id);
 
     if (!partition_spec->has(f_fields))
         throw Exception(
@@ -371,6 +413,8 @@ std::optional<AlterDropPartitionExecutor::SnapshotState> AlterDropPartitionExecu
     if (state.partition_columns.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "DROP PARTITION is not supported on unpartitioned Iceberg tables");
 
+    state.spec_signature = getPartitionSpecSignature(partition_fields);
+
     auto schemas = metadata_object->getArray(f_schemas);
     if (!schemas || schemas->size() == 0)
         throw Exception(
@@ -379,11 +423,13 @@ std::optional<AlterDropPartitionExecutor::SnapshotState> AlterDropPartitionExecu
             f_schemas,
             state.table_state.metadata_file_path);
 
+    const auto current_schema_id = IcebergMetadata::parseTableSchema(metadata_object, *components.schema_processor);
+
     Poco::JSON::Object::Ptr current_schema;
     for (size_t i = 0; schemas && i < schemas->size(); ++i)
     {
         auto schema = schemas->getObject(static_cast<UInt32>(i));
-        if (!schema || schema->getValue<Int32>(f_schema_id) != state.schema_id)
+        if (!schema || schema->getValue<Int32>(f_schema_id) != current_schema_id)
             continue;
 
         current_schema = schema;
@@ -394,7 +440,7 @@ std::optional<AlterDropPartitionExecutor::SnapshotState> AlterDropPartitionExecu
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS,
             "Iceberg schema '{}' not found in metadata {} or empty",
-            state.schema_id,
+            current_schema_id,
             state.table_state.metadata_file_path);
 
     std::tie(state.partition_types, state.truncate_widths)
@@ -406,17 +452,73 @@ std::optional<AlterDropPartitionExecutor::SnapshotState> AlterDropPartitionExecu
     return state;
 }
 
+const std::vector<size_t> & AlterDropPartitionExecutor::getTargetFieldPositions(
+    const ProcessedManifestFileEntry & entry, const SnapshotState & state, SpecFieldPositions & spec_field_positions) const
+{
+    const auto & entry_spec = entry.common_partition_specification;
+    if (!entry_spec)
+        throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
+            "File {} has no partition specification", entry.parsed_entry->file_path_key.serialize());
+
+    const auto & partition_key_value = entry.normalized_partition_key_value;
+    if (partition_key_value.size() != entry_spec->size())
+        throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
+            "File {} has {} partition values, but its partition spec has {} fields",
+            entry.parsed_entry->file_path_key.serialize(), partition_key_value.size(), entry_spec->size());
+
+    auto [it, inserted] = spec_field_positions.try_emplace(entry_spec.get());
+    if (inserted)
+        it->second = mapTargetFieldsToSpecPositions(*entry_spec, state.spec_signature);
+
+    return it->second;
+}
+
+Row AlterDropPartitionExecutor::getTargetPartitionKey(
+    const ProcessedManifestFileEntry & entry,
+    const SnapshotState & state,
+    const Row & target_partition,
+    SpecFieldPositions & spec_field_positions,
+    bool & constrains_every_target_field) const
+{
+    const auto & positions = getTargetFieldPositions(entry, state, spec_field_positions);
+    const auto & partition_key_value = entry.normalized_partition_key_value;
+
+    Row key(state.spec_signature.size());
+    for (size_t i = 0; i < key.size(); ++i)
+    {
+        if (positions[i] == PARTITION_FIELD_NOT_IN_SPEC)
+        {
+            constrains_every_target_field = false;
+            key[i] = target_partition[i];
+        }
+        else
+            key[i] = partition_key_value[positions[i]];
+    }
+    return key;
+}
+
 AlterDropPartitionExecutor::TargetFilePaths
 AlterDropPartitionExecutor::discoverTargetFilePaths(const SnapshotState & state, const Row & target_partition) const
 {
     /// A 32-bit `truncate` key names the partition of its `long` key only where a file records it.
     const Row canonical_target = canonicalPartitionKey(target_partition, state.truncate_widths);
     bool target_recorded = partitionEquals(canonical_target, target_partition);
-    bool has_equality_deletes = false;
+    SpecFieldPositions spec_field_positions;
     auto matches = [&](const ProcessedManifestFileEntryPtr & entry)
     {
-        target_recorded = target_recorded || partitionEquals(entry->normalized_partition_key_value, target_partition);
-        return partitionEquals(canonicalPartitionKey(entry->normalized_partition_key_value, state.truncate_widths), canonical_target);
+        bool constrains_every_target_field = true;
+        const Row key = getTargetPartitionKey(*entry, state, target_partition, spec_field_positions, constrains_every_target_field);
+        target_recorded = target_recorded || partitionEquals(key, target_partition);
+        if (!partitionEquals(canonicalPartitionKey(key, state.truncate_widths), canonical_target))
+            return false;
+
+        if (!constrains_every_target_field)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "DROP PARTITION is not supported for Iceberg table {}: file {} was written under a partition spec "
+                "that does not contain every field of the current spec ({}), so it spans more than the dropped partition",
+                components.table_path, entry->parsed_entry->file_path_key.serialize(), state.partition_spec_id);
+
+        return true;
     };
 
     TargetFilePaths targets;
@@ -441,20 +543,11 @@ AlterDropPartitionExecutor::discoverTargetFilePaths(const SnapshotState & state,
 
         collect(handle.getFilesWithoutDeleted(FileContentType::DATA));
         collect(handle.getFilesWithoutDeleted(FileContentType::POSITION_DELETE));
-
-        for (const auto & entry : handle.getFilesWithoutDeleted(FileContentType::EQUALITY_DELETE))
-        {
-            if (!entry->parsed_entry)
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Manifest file entry is not parsed");
-
-            has_equality_deletes = matches(entry) || has_equality_deletes;
-        }
+        collect(handle.getFilesWithoutDeleted(FileContentType::EQUALITY_DELETE));
     }
 
     if (!target_recorded)
         return {};
-    if (has_equality_deletes)
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "DROP PARTITION is not supported when the selected partition has equality deletes");
     return targets;
 }
 
@@ -470,12 +563,19 @@ AlterDropPartitionExecutor::buildDropPlan(const SnapshotState & state, const Tar
     UInt64 removed_files_size = 0;
     UInt64 removed_position_deletes = 0;
     UInt64 removed_position_delete_files = 0;
+    UInt64 removed_equality_deletes = 0;
+    UInt64 removed_equality_delete_files = 0;
 
     /// Paranoia. Partition's key values are converted from iceberg's manifest to clickhouse's representation
     /// We're trying to protect ourselves against ambiguous conversions which might lead to several partitions matches a single clickhouse's defintion
     Row partition_key_value_for_assert;
-    auto assert_on_ambigious_partition_key = [&](const Row & partition_key_value)
+    SpecFieldPositions spec_field_positions;
+    auto assert_on_ambigious_partition_key = [&](const ProcessedManifestFileEntry & entry)
     {
+        bool constrains_every_target_field = true;
+        const Row partition_key_value = canonicalPartitionKey(
+            getTargetPartitionKey(entry, state, target_partition, spec_field_positions, constrains_every_target_field),
+            state.truncate_widths);
         if (!partitionEquals(partition_key_value, target_partition))
             throw Exception(
                 ErrorCodes::LOGICAL_ERROR,
@@ -510,10 +610,12 @@ AlterDropPartitionExecutor::buildDropPlan(const SnapshotState & state, const Tar
                 continue;
             }
 
-            assert_on_ambigious_partition_key(canonicalPartitionKey(entry->normalized_partition_key_value, state.truncate_widths));
+            assert_on_ambigious_partition_key(*entry);
 
             ++entries_to_remove;
             unprocessed_target_file_paths.erase(storage_path);
+            if (purge)
+                result.files_to_be_purged.push_back(parsed_entry.file_path_key);
             switch (parsed_entry.content_type)
             {
                 case FileContentType::DATA:
@@ -527,8 +629,10 @@ AlterDropPartitionExecutor::buildDropPlan(const SnapshotState & state, const Tar
                     removed_files_size += parsed_entry.file_size_in_bytes;
                     break;
                 case FileContentType::EQUALITY_DELETE:
-                    throw Exception(
-                        ErrorCodes::BAD_ARGUMENTS, "DROP PARTITION encountered an equality-delete entry, which is not supported");
+                    ++removed_equality_delete_files;
+                    removed_equality_deletes += parsed_entry.record_count;
+                    removed_files_size += parsed_entry.file_size_in_bytes;
+                    break;
             }
         }
     };
@@ -543,16 +647,10 @@ AlterDropPartitionExecutor::buildDropPlan(const SnapshotState & state, const Tar
 
         process_entries(handle.getFilesWithoutDeleted(FileContentType::DATA), entries_to_keep, entries_to_remove);
         process_entries(handle.getFilesWithoutDeleted(FileContentType::POSITION_DELETE), entries_to_keep, entries_to_remove);
+        process_entries(handle.getFilesWithoutDeleted(FileContentType::EQUALITY_DELETE), entries_to_keep, entries_to_remove);
 
         if (entries_to_remove == 0)
             continue;
-
-        /// Removing a manifest with equality deletes would silently resurrect rows.
-        if (!handle.getFilesWithoutDeleted(FileContentType::EQUALITY_DELETE).empty())
-            throw Exception(
-                ErrorCodes::NOT_IMPLEMENTED,
-                "DROP PARTITION is not supported on Iceberg tables where an affected manifest '{}' contains equality deletes",
-                manifest_key.manifest_file_path);
 
         TargetManifest target_manifest{.manifest_key = manifest_key};
         if (entries_to_keep == 0)
@@ -580,6 +678,8 @@ AlterDropPartitionExecutor::buildDropPlan(const SnapshotState & state, const Tar
         .removed_files_size = removed_files_size,
         .removed_position_delete_files = removed_position_delete_files,
         .removed_position_deletes = removed_position_deletes,
+        .removed_equality_delete_files = removed_equality_delete_files,
+        .removed_equality_deletes = removed_equality_deletes,
         .num_partitions = 1};
     return result;
 }
@@ -820,7 +920,51 @@ bool AlterDropPartitionExecutor::tryCommit(SnapshotState & state, const DropPlan
         plan.snapshot_summary_update.removed_records,
         plan.snapshot_summary_update.removed_position_delete_files);
 
+    if (purge)
+        purgeDroppedFiles(plan, metadata_info, filename_generator);
+
     return true;
+}
+
+void AlterDropPartitionExecutor::purgeDroppedFiles(
+    const DropPlan & plan, const GeneratedMetadataFileWithInfo & metadata_info, FileNamesGenerator & filename_generator)
+{
+    /// Without a catalog, readers that follow `version-hint.text` must already see the new snapshot.
+    if (!catalog
+        && !tryWriteVersionHintFile(
+            components.path_resolver,
+            metadata_info,
+            filename_generator.generateVersionHint(),
+            object_storage,
+            context,
+            /* create */ false,
+            /* assert_version_exactly */ true))
+    {
+        LOG_WARNING(log, "Skipping the purge after DROP PARTITION: version-hint.text does not name {}, so readers "
+            "that follow it still reference the dropped files", components.path_resolver.resolve(metadata_info.path));
+        return;
+    }
+
+    StoredObjects batch;
+    for (const auto & file_to_purge : plan.files_to_be_purged)
+        batch.emplace_back(components.path_resolver.resolve(file_to_purge));
+
+    try
+    {
+        object_storage->removeObjectsIfExist(batch);
+    }
+    catch (...)
+    {
+        Strings surviving_paths;
+        surviving_paths.reserve(batch.size());
+        for (const auto & object : batch)
+            surviving_paths.push_back(object.remote_path);
+
+        tryLogCurrentException(log, fmt::format(
+            "Failed to purge data files after DROP PARTITION, these files may still exist and "
+            "are not retried by re-running the query: {}",
+            fmt::join(surviving_paths, ", ")));
+    }
 }
 
 void AlterDropPartitionExecutor::run()

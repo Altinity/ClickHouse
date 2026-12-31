@@ -6,6 +6,7 @@
 #if USE_AVRO
 
 #include <Core/Field.h>
+#include <Databases/DataLake/ICatalog.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Interpreters/Context_fwd.h>
 #include <Interpreters/StorageID.h>
@@ -23,6 +24,7 @@
 #include <Poco/JSON/Object.h>
 
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -39,6 +41,14 @@ class IcebergMetadata;
 
 namespace Iceberg
 {
+
+struct PartitionTerm
+{
+    Int32 column_id;
+    String transform;
+};
+
+using PartitionSpecSignature = std::vector<PartitionTerm>;
 
 class AlterDropPartitionExecutor
 {
@@ -71,7 +81,10 @@ private:
         std::vector<String> partition_columns;
         DataTypes partition_types;
         std::vector<UInt64> truncate_widths;
+        PartitionSpecSignature spec_signature;
     };
+
+    using SpecFieldPositions = std::unordered_map<const PartitionSpecification *, std::vector<size_t>>;
 
     struct TargetManifest
     {
@@ -92,11 +105,24 @@ private:
         /// Storage paths of the files to remove. Partially matched manifests are rewritten without them.
         std::unordered_set<String> target_file_paths;
         Iceberg::SnapshotSummaryUpdateDelete snapshot_summary_update;
+        std::vector<Iceberg::IcebergPathFromMetadata> files_to_be_purged;
     };
 
     using TargetFilePaths = std::unordered_set<String>;
 
     std::optional<SnapshotState> fetchSnapshotState();
+
+    const std::vector<size_t> & getTargetFieldPositions(
+        const ProcessedManifestFileEntry & entry, const SnapshotState & state, SpecFieldPositions & spec_field_positions) const;
+
+    /// The partition key of the entry in the order of the fields of the current spec. A field that the spec of the
+    /// entry does not contain takes the value of `target_partition` and clears `constrains_every_target_field`.
+    Row getTargetPartitionKey(
+        const ProcessedManifestFileEntry & entry,
+        const SnapshotState & state,
+        const Row & target_partition,
+        SpecFieldPositions & spec_field_positions,
+        bool & constrains_every_target_field) const;
 
     [[nodiscard]] TargetFilePaths discoverTargetFilePaths(const SnapshotState & state, const Row & target_partition) const;
     [[nodiscard]] DropPlan buildDropPlan(const SnapshotState & state, const TargetFilePaths & targets, const Row & target_partition) const;
@@ -119,6 +145,8 @@ private:
 
     void cleanupNotCommited(std::vector<std::string> files);
 
+    void purgeDroppedFiles(const DropPlan & plan, const GeneratedMetadataFileWithInfo & metadata_info, FileNamesGenerator & filename_generator);
+
     const PartitionCommand & command;
     const IcebergMetadata & metadata;
     ContextPtr context;
@@ -129,6 +157,7 @@ private:
     LoggerPtr log;
     std::shared_ptr<DataLake::ICatalog> catalog;
     StorageID storage_id;
+    bool purge = false;
 };
 
 }
