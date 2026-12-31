@@ -105,7 +105,7 @@ err_code() {
 
 # CREATE DATABASE builds the catalog eagerly, signing `GET /v1/config?warehouse=wh` with no payload.
 ${CLICKHOUSE_CLIENT} --query "
-    SET allow_database_iceberg = 1;
+    SET allow_experimental_database_s3_tables = 1;
     CREATE DATABASE ${DB} ENGINE = DataLakeCatalog('http://127.0.0.1:${PORT}/v1')
     SETTINGS catalog_type = 's3tables', region = 'us-east-1', warehouse = 'wh',
         aws_access_key_id = 'key_${CLICKHOUSE_DATABASE}', aws_secret_access_key = 'sec_${CLICKHOUSE_DATABASE}';

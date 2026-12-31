@@ -140,8 +140,8 @@ for request in json.load(sys.stdin)['$1']:
 CATALOG="ENGINE = DataLakeCatalog('http://127.0.0.1:${PORT}/v1')
     SETTINGS catalog_type = 's3tables', region = 'us-east-1', warehouse = 'wh',
              aws_access_key_id = 'catalog_key', aws_secret_access_key = 'catalog_secret'"
-${CLICKHOUSE_CLIENT} --allow_database_iceberg=1 --query "CREATE DATABASE ${DB} ${CATALOG}, storage_endpoint = 'http://127.0.0.1:${PORT}'"
-${CLICKHOUSE_CLIENT} --allow_database_iceberg=1 --query "CREATE DATABASE ${DB}_aws ${CATALOG}"
+${CLICKHOUSE_CLIENT} --allow_experimental_database_s3_tables=1 --query "CREATE DATABASE ${DB} ${CATALOG}, storage_endpoint = 'http://127.0.0.1:${PORT}'"
+${CLICKHOUSE_CLIENT} --allow_experimental_database_s3_tables=1 --query "CREATE DATABASE ${DB}_aws ${CATALOG}"
 
 echo "-- listed tables"
 ${CLICKHOUSE_CLIENT} --query "SHOW TABLES FROM ${DB}" | sort
