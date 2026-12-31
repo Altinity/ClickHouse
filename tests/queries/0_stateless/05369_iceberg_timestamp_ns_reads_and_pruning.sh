@@ -2,7 +2,8 @@
 # Nanosecond timestamps (Iceberg v3 `timestamp_ns` / `timestamptz_ns`) in tables written by Java Iceberg
 # (`data_iceberg/timestamp_ns`, see `generate.py` there): values keep every nanosecond, and partition
 # pruning, min/max pruning and Parquet filter pushdown never change a result. Also covers ClickHouse
-# INSERTs into such tables and the documented mapping of `DateTime64(P)` to microsecond `timestamp`.
+# INSERTs into such tables and the documented mapping of `DateTime64(P)`: scale 9 to `timestamp_ns`
+# (format version 3 only), scale 6 or less to microsecond `timestamp`.
 #
 # Tags: no-fasttest, long
 # - no-fasttest: requires `IcebergLocal` (USE_AVRO build option)
@@ -88,21 +89,26 @@ echo "ClickHouse INSERT into nanosecond tables"
 for table in unpartitioned bucket identity; do
     cp -R "${DIR}/${table}" "${DIR}/insert_${table}"
     $CH --query "CREATE TABLE ${table} ENGINE = IcebergLocal('${DIR}/insert_${table}/')"
-    $CH --query "INSERT INTO ${table} (id, ts, tstz) VALUES (11, '2025-01-01 00:00:00.123456789', '2025-01-01 00:00:00.123456789')" 2>&1 \
-        | grep -o -m1 'Unsupported type for iceberg DateTime64(9)'
+    $CH --query "INSERT INTO ${table} (id, ts, tstz) VALUES (11, '2025-01-01 00:00:00.123456789', '2025-01-01 00:00:00.123456789')"
     for settings in "" "SETTINGS ${NO_PRUNING}"; do
         $CH --query "SELECT '${table}', groupArray(id), max(ts) FROM ${table} WHERE ts > '2024-06-01' AND ts < '2262-01-01' ${settings}"
     done
     $CH --query "DROP TABLE ${table}"
 done
 
-# The declared precision is replaced: the table itself becomes DateTime64(6), digits below a microsecond are
-# dropped on INSERT, and bounds are written in microseconds.
-echo "DateTime64 columns created by ClickHouse are stored as microsecond timestamp"
-for precision in 9 3; do
+echo "DateTime64(9) requires format version 3"
+$CH --query "CREATE TABLE t_9_v2 (id Int32, ts DateTime64(9)) ENGINE = IcebergLocal('${DIR}/t_9_v2/') SETTINGS iceberg_format_version = 2" 2>&1 \
+    | grep -o -m1 'Iceberg type DateTime64(9) requires format version 3 or higher, got version 2'
+
+# DateTime64(9) is stored as `timestamp_ns` and keeps every nanosecond. A smaller precision is replaced: the
+# table itself becomes DateTime64(6), digits below a microsecond are dropped on INSERT, and bounds are written
+# in microseconds.
+echo "DateTime64 columns created by ClickHouse are stored as timestamp_ns or microsecond timestamp"
+for precision_and_version in "9 3" "3 2"; do
+    read -r precision version <<< "${precision_and_version}"
     TABLE="t_${precision}"
     $CH --query "
-        CREATE TABLE ${TABLE} (id Int32, ts DateTime64(${precision})) ENGINE = IcebergLocal('${DIR}/${TABLE}/');
+        CREATE TABLE ${TABLE} (id Int32, ts DateTime64(${precision})) ENGINE = IcebergLocal('${DIR}/${TABLE}/') SETTINGS iceberg_format_version = ${version};
         INSERT INTO ${TABLE} VALUES (1, '2024-01-01 00:00:00.123456789');
         INSERT INTO ${TABLE} VALUES (2, '2024-06-01 00:00:00.987654321');"
     $CH --query "SELECT toTypeName(ts) FROM ${TABLE} LIMIT 1"

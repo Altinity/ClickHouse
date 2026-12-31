@@ -31,14 +31,15 @@ unpartitioned	[11]	2025-01-01 00:00:00.123456789
 unpartitioned	[11]	2025-01-01 00:00:00.123456789
 bucket	[11]	2025-01-01 00:00:00.123456789
 bucket	[11]	2025-01-01 00:00:00.123456789
-Unsupported type for iceberg DateTime64(9)
-identity	[]	\N
-identity	[]	\N
-DateTime64 columns created by ClickHouse are stored as microsecond timestamp
-DateTime64(6)
-DateTime64(6)
-[1]	2024-01-01 00:00:00.123456	2024-01-01 00:00:00.123456
-[1]	2024-01-01 00:00:00.123456	2024-01-01 00:00:00.123456
+identity	[11]	2025-01-01 00:00:00.123456789
+identity	[11]	2025-01-01 00:00:00.123456789
+DateTime64(9) requires format version 3
+Iceberg type DateTime64(9) requires format version 3 or higher, got version 2
+DateTime64 columns created by ClickHouse are stored as timestamp_ns or microsecond timestamp
+DateTime64(9)
+DateTime64(9)
+[1]	2024-01-01 00:00:00.123456789	2024-01-01 00:00:00.123456789
+[1]	2024-01-01 00:00:00.123456789	2024-01-01 00:00:00.123456789
 DateTime64(6)
 DateTime64(6)
 [1]	2024-01-01 00:00:00.123456	2024-01-01 00:00:00.123456

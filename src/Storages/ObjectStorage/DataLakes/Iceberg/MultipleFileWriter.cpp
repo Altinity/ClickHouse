@@ -115,6 +115,7 @@ void MultipleFileWriter::startNewFile()
     FormatSettings file_format_settings = format_settings ? *format_settings : getFormatSettings(context);
     file_format_settings.parquet.row_group_bytes = std::min(file_format_settings.parquet.row_group_bytes, max_data_file_num_bytes);
     Iceberg::useUTCForORCTimestamps(file_format_settings);
+    file_format_settings.parquet.output_timestamp_adjusted_to_utc_from_timezone = true;
 
     /// The ORC String/FixedString logical-type handling lives in ORCBlockOutputFormat, keyed on
     /// the column mapper, so it covers the compaction/mutation rewrite paths too.

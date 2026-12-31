@@ -34,6 +34,7 @@ struct WriteOptions
     /// Write decimals as INT32, INT64 or FIXED_LEN_BYTE_ARRAY of the minimum width for the precision,
     /// as the Iceberg spec requires, instead of FIXED_LEN_BYTE_ARRAY of the column's width.
     bool output_decimal_minimal_physical_type = false;
+    bool output_timestamp_adjusted_to_utc_from_timezone = false;
     VariantSettings variant_settings;
 
     /// Note: the meaning of some compression methods here is different from

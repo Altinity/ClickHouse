@@ -102,6 +102,9 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeTimestamptzNs)
 {
     auto type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns");
     EXPECT_EQ(type->getName(), "DateTime64(9, 'UTC')");
+
+    type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns", /*allow_geo_parser=*/ true, "Europe/Berlin");
+    EXPECT_EQ(type->getName(), "DateTime64(9, 'Europe/Berlin')");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeString)

@@ -403,6 +403,10 @@ static UpdatedDataFiles writeUpdatedDataFiles(
     bool write_statistics,
     bool preserve_row_lineage)
 {
+    auto iceberg_format_settings = format_settings;
+    if (!iceberg_format_settings)
+        iceberg_format_settings = getFormatSettings(context);
+    iceberg_format_settings->parquet.output_timestamp_adjusted_to_utc_from_timezone = true;
     DataFileWriteResultByPartitionKey update_data_result;
     DataFileStatisticsByPartitionKey update_data_statistics;
     PartitionWriteBuffers update_data_write_buffers;
@@ -476,7 +480,7 @@ static UpdatedDataFiles writeUpdatedDataFiles(
                 ColumnMapperPtr data_column_mapper = createColumnMapper(data_schema);
                 FormatFilterInfoPtr data_format_filter_info = std::make_shared<FormatFilterInfo>(nullptr, context, data_column_mapper, nullptr, nullptr);
                 auto data_output_format = FormatFactory::instance().getOutputFormat(
-                    write_format, *data_write_buffer, partition_block, context, format_settings, data_format_filter_info);
+                    write_format, *data_write_buffer, partition_block, context, iceberg_format_settings, data_format_filter_info);
 
                 update_data_write_buffers[partition_key] = std::move(data_write_buffer);
                 it = update_data_writers.emplace(partition_key, std::move(data_output_format)).first;
