@@ -19,10 +19,6 @@ COPY --from=altinityinfra/cctools:c0aae9395f33405b6e2b \
   /etc/ssl/
 
 RUN apt-get update \
-    && apt-get install software-properties-common --yes --no-install-recommends --verbose-versions
-
-RUN add-apt-repository ppa:ubuntu-toolchain-r/test --yes \
-    && apt-get update \
     && apt-get remove --yes clang-tools-${LLVM_VERSION} || true \
     && apt-get install --yes \
         clang-tools-${LLVM_VERSION} \
