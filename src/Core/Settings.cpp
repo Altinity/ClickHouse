@@ -10782,6 +10782,10 @@ Allow database engine `DataLakeCatalog` with `catalog_type = 'iceberg'`
         {"26.12", false, true, "DataLakeCatalog with Iceberg catalogs is now GA. This also applies to the alias `allow_experimental_database_iceberg`."}, \
         {"25.8", false, false, "Added an alias for setting `allow_experimental_database_iceberg`"}, \
         {"24.12", false, false, "New setting. At the time the setting was named `allow_experimental_database_iceberg`, which is now an alias of it."}) \
+    DECLARE(Bool, allow_experimental_iceberg_read_optimization, true, R"(
+Allow answering queries from Iceberg metadata (for example aggregates over identity partition columns) instead of reading data files.
+)", 0, \
+        {"26.12", true, true, "New setting."}) \
     DECLARE(Bool, enable_table_namespaces, false, R"(
 Allow namespace-aware resolution of dotted table identifiers.
 

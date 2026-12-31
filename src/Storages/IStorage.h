@@ -26,6 +26,10 @@
 #include <optional>
 #include <Processors/IProcessor_fwd.h>
 #include <Poco/Timespan.h>
+#include <list>
+#include <utility>
+#include <vector>
+
 
 
 namespace DB
@@ -81,6 +85,14 @@ using ConditionSelectivityEstimatorPtr = std::shared_ptr<ConditionSelectivityEst
 struct RangesInDataParts;
 
 class ActionsDAG;
+
+/// One live data file whose identity-partition values and `record_count` are known exactly.
+/// A null Field is SQL NULL. A column that is absent is not an identity partition of this file.
+struct IdentityPartitionFile
+{
+    std::vector<std::pair<String, Field>> identity_values;
+    UInt64 record_count = 0;
+};
 
 /** Storage. Describes the table. Responsible for
   * - storage of the table data;
@@ -929,6 +941,14 @@ public:
     /// Same as above but also take partition predicate into account.
     /// Passed context pointer must not be `nullptr`.
     virtual std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG &, ContextPtr) const { return {}; }
+
+    /// Live data files with identity partition values and `record_count`.
+    /// `storage_metadata` is the snapshot pinned at analysis. The files must come from that
+    /// state, not from a newer commit. `required_columns` are the schema column names that must
+    /// be present as identity partition columns (used to reject early before walking manifests).
+    /// nullopt means the storage cannot answer exactly, so the caller must scan.
+    virtual std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
+        const StorageMetadataPtr & /*storage_metadata*/, const Names & /*required_columns*/, ContextPtr) const { return {}; }
 
     /// Aggregated `(num_rows, num_defaults)` for `column_name` across all visible parts,
     /// taken from per-part `SerializationInfo`. Returns nullopt when the storage cannot

@@ -1,4 +1,8 @@
 #include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
+#include "config.h"
+#if USE_AVRO
+#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
+#endif
 
 #include <Common/Exception.h>
 #include <Common/StringUtils.h>
@@ -462,6 +466,32 @@ std::optional<UInt64> StorageObjectStorageCluster::totalBytes(ContextPtr query_c
         object_storage,
         query_context);
     return configuration->totalBytes(query_context);
+}
+
+std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorageCluster::getIdentityPartitionFiles(
+    const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
+{
+    /// The initiator reads the snapshot once. Shards are not asked.
+    /// `storage_metadata` is the cluster snapshot pinned at analysis.
+#if USE_AVRO
+    if (!configuration->isIcebergConfiguration())
+        return std::nullopt;
+
+    if (!storage_metadata || !storage_metadata->datalake_table_state.has_value())
+        return std::nullopt;
+
+    configuration->lazyInitializeIfNeeded(object_storage, query_context);
+
+    auto iceberg = std::dynamic_pointer_cast<IcebergMetadata>(configuration->getExternalMetadata());
+    if (!iceberg)
+        return std::nullopt;
+    return iceberg->getDataFileIdentityPartitions(storage_metadata, required_columns, query_context);
+#else
+    (void)storage_metadata;
+    (void)required_columns;
+    (void)query_context;
+    return std::nullopt;
+#endif
 }
 
 bool StorageObjectStorageCluster::canSendToNodes(

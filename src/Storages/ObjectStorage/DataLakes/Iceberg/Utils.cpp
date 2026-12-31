@@ -3058,7 +3058,9 @@ DB::Row normalizePartitionKeyValue(
 }
 
 PartitionColumnValues getIdentityPartitionColumnValues(
-    const ProcessedManifestFileEntry & manifest_file_entry, const IcebergSchemaProcessor & schema_processor)
+    const ProcessedManifestFileEntry & manifest_file_entry,
+    const IcebergSchemaProcessor & schema_processor,
+    std::optional<Int32> target_schema_id)
 {
     const auto & partition_key_value = manifest_file_entry.normalized_partition_key_value;
     if (partition_key_value.empty())
@@ -3073,14 +3075,55 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (partition_field.tuple_index < 0 || static_cast<size_t>(partition_field.tuple_index) >= partition_key_value.size())
             continue;
 
+        const Int32 source_id = partition_field.source_id;
         const auto name_and_type
-            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, partition_field.source_id);
+            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, source_id);
         if (!name_and_type.has_value())
             continue;
 
-        Field value = convertFieldToTypeOrThrow(
-            normalizePartitionValue(partition_key_value[partition_field.tuple_index], name_and_type->type), *name_and_type->type);
-        result.emplace_back(name_and_type->name, std::move(value));
+        std::optional<NameAndTypePair> target_name_and_type;
+        if (target_schema_id.has_value())
+        {
+            target_name_and_type = schema_processor.tryGetFieldCharacteristics(*target_schema_id, source_id);
+            if (!target_name_and_type.has_value())
+                continue;
+        }
+
+        const Field raw_value = normalizePartitionValue(partition_key_value[partition_field.tuple_index], name_and_type->type);
+        auto convert_or_skip = [&](const Field & src, const IDataType & dst_type, Field & out) -> bool
+        {
+            if (target_schema_id.has_value())
+            {
+                if (src.isNull())
+                {
+                    out = Field();
+                    return true;
+                }
+                out = convertFieldToType(src, dst_type);
+                return !out.isNull();
+            }
+            out = convertFieldToTypeOrThrow(src, dst_type);
+            return true;
+        };
+
+        Field value;
+        if (!convert_or_skip(raw_value, *name_and_type->type, value))
+            continue;
+        if (target_name_and_type.has_value())
+        {
+            if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
+            {
+                Field target_value;
+                if (!convert_or_skip(value, *target_name_and_type->type, target_value))
+                    continue;
+                value = std::move(target_value);
+            }
+            result.emplace_back(target_name_and_type->name, std::move(value));
+        }
+        else
+        {
+            result.emplace_back(name_and_type->name, std::move(value));
+        }
     }
 
     return result;

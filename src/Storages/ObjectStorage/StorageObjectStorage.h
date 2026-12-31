@@ -217,6 +217,8 @@ public:
     std::optional<UInt64> totalBytes(ContextPtr query_context) const override;
     std::optional<MinMaxCountStatistics>
     getMinMaxCountStatistics(const MinMaxCountColumns & columns, const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const override;
+    std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
+        const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const override;
 
     bool optimize(
         const ASTPtr & /*query*/,
