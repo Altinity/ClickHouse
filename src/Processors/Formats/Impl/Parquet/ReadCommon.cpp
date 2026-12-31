@@ -6,14 +6,16 @@
 namespace DB::Parquet
 {
 
-SharedResourcesExt::Limits SharedResourcesExt::getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction)
+SharedResourcesExt::Limits SharedResourcesExt::getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction)
 {
     const SharedResourcesExt & ext = *static_cast<const SharedResourcesExt *>(parser_shared_resources.opaque.get());
-    fraction = getMemoryFractionPerReader(parser_shared_resources, fraction);
+    /// Split each budget across the files read in parallel.
+    memory_fraction = getMemoryFractionPerReader(parser_shared_resources, memory_fraction);
+    thread_fraction = getMemoryFractionPerReader(parser_shared_resources, thread_fraction);
     return Limits {
-        .memory_low_watermark = size_t(ext.total_memory_low_watermark * fraction),
-        .memory_high_watermark = size_t(ext.total_memory_high_watermark * fraction),
-        .parsing_threads = size_t(std::max(std::lround(parser_shared_resources.parsing_runner.getMaxThreads() * fraction + .5), 1l))};
+        .memory_low_watermark = size_t(ext.total_memory_low_watermark * memory_fraction),
+        .memory_high_watermark = size_t(ext.total_memory_high_watermark * memory_fraction),
+        .parsing_threads = size_t(std::max(std::lround(parser_shared_resources.parsing_runner.getMaxThreads() * thread_fraction + .5), 1l))};
 }
 
 double SharedResourcesExt::getMemoryFractionPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction)

@@ -13,6 +13,9 @@
 90000	4049955000
 200000	19999900000
 200000	19999900000
+306142	11342342253686	1177646
+BAD_ARGUMENTS
+BAD_ARGUMENTS
 1
 1
 a_s3_4	1
@@ -30,6 +33,7 @@ l_s3_1_stream_adjacent	0
 m_s3_2_streams_1	0
 n_s3_1_stream_large_reads	0
 o_s3_1_stream_small_reads	1
+p_s3_no_read_ahead_memory	0
 1	1	1
 1	0	0
 1	1	0
