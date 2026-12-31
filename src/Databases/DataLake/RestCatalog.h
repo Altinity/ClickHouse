@@ -145,6 +145,9 @@ protected:
     /// TTL for caching vended credentials per table (0 means no caching).
     std::atomic<std::chrono::seconds> vended_credentials_cache_ttl{std::chrono::seconds::zero()};
 
+    /// Do not reuse a cached token that expires sooner than this: a query needs it for the whole read.
+    static constexpr std::chrono::seconds credentials_expiry_safety_window{60};
+
     /// Sweep trigger threshold, not capacity!
     static constexpr size_t credentials_cache_cleanup_threshold = 1000;
     mutable std::mutex credentials_cache_mutex;
