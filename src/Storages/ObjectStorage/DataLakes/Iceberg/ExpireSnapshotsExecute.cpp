@@ -860,6 +860,7 @@ ExpireSnapshotsResult expireSnapshots(
         }
         else
         {
+            addPreviousFileToMetadataLog(metadata, persistent_table_components.path_resolver.reverseResolve(metadata_path));
             updateMetadataForExpiration(metadata, expired_ref_names, partition.retained_snapshots, partition.expired_snapshot_ids);
 
             auto metadata_info = filename_generator.generateMetadataPathWithInfo();

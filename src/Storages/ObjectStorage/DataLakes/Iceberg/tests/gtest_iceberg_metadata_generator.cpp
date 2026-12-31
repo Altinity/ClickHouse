@@ -30,6 +30,7 @@ Poco::JSON::Object::Ptr makeMinimalV2Metadata()
     metadata->set(Iceberg::f_format_version, 2);
     metadata->set(Iceberg::f_current_schema_id, 0);
     metadata->set(Iceberg::f_last_sequence_number, 0);
+    metadata->set(Iceberg::f_last_updated_ms, 0);
     metadata->set(Iceberg::f_current_snapshot_id, -1);
 
     metadata->set(Iceberg::f_refs, Poco::JSON::Object::Ptr(new Poco::JSON::Object));
@@ -317,9 +318,10 @@ TEST(IcebergMetadataGenerator, MetadataLogTablePropertyTakesPrecedence)
     metadata->set(Iceberg::f_properties, properties);
     appendSnapshot(metadata, /*parent_snapshot_id=*/ -1, /*metadata_previous_versions_max=*/ std::nullopt);
     auto files = metadataLogFiles(metadata);
-    ASSERT_EQ(files.size(), 3u);
-    EXPECT_EQ(files[0], "old3");
-    EXPECT_EQ(files[1], "old4");
+    /// The property counts the previous metadata files, and a snapshot commit logs only those.
+    ASSERT_EQ(files.size(), 2u);
+    EXPECT_EQ(files[0], "old4");
+    EXPECT_NE(files[1].find("v1"), String::npos);
 }
 
 TEST(IcebergMetadataGenerator, MetadataLogTablePropertyKeepsAtLeastOneEntry)
@@ -330,9 +332,8 @@ TEST(IcebergMetadataGenerator, MetadataLogTablePropertyKeepsAtLeastOneEntry)
     metadata->set(Iceberg::f_properties, properties);
     appendSnapshot(metadata, /*parent_snapshot_id=*/ -1, /*metadata_previous_versions_max=*/ 100);
     auto files = metadataLogFiles(metadata);
-    ASSERT_EQ(files.size(), 2u);
-    EXPECT_EQ(files[0], "old4");
-    EXPECT_NE(files[1].find("v1"), String::npos);
+    ASSERT_EQ(files.size(), 1u);
+    EXPECT_NE(files[0].find("v1"), String::npos);
 }
 
 #endif

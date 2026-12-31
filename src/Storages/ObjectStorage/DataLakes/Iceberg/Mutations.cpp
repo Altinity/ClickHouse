@@ -1044,7 +1044,8 @@ static bool writeMetadataFiles(
     std::optional<ChunkPartitioner> & chunk_partitioner,
     SharedHeader data_sample_block,
     const DeletionVectors * deletion_vectors,
-    const PersistentTableComponents & persistent_table_components)
+    const PersistentTableComponents & persistent_table_components,
+    const Iceberg::IcebergPathFromMetadata & previous_metadata_file_path)
 {
     auto delete_sample_block = std::make_shared<const Block>(getPositionDeleteFileSampleBlock());
 
@@ -1107,7 +1108,7 @@ static bool writeMetadataFiles(
 
     auto result = MetadataGenerator(metadata, context->getSettingsRef()[Setting::iceberg_metadata_previous_versions_max]).generateNextMetadata(
         filename_generator,
-        metadata_info.path,
+        previous_metadata_file_path,
         parent_snapshot,
         /* added_files */ data_files_count,
         /* added_records */ data_rows,
@@ -1469,6 +1470,7 @@ void mutate(
         filename_generator.setCompressionMethod(compression_method);
 
         auto metadata = deepCopy(getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, compression_method, persistent_table_components.table_uuid));
+        auto previous_metadata_path = persistent_table_components.path_resolver.reverseResolve(metadata_path);
 
         const auto format_version = metadata->getValue<Int32>(f_format_version);
         if (format_version < 2)
@@ -1592,7 +1594,8 @@ void mutate(
                     chunk_partitioner,
                     addRowLineageColumns(sample_block),
                     &deletion_vectors,
-                    persistent_table_components))
+                    persistent_table_components,
+                    previous_metadata_path))
                 continue;
             break;
         }
@@ -1649,7 +1652,8 @@ void mutate(
                 chunk_partitioner,
                 sample_block,
                 /* deletion_vectors */ nullptr,
-                persistent_table_components))
+                persistent_table_components,
+                previous_metadata_path))
             continue;
         break;
     }
@@ -1814,6 +1818,7 @@ void alter(
         const Int64 commit_timestamp = std::max<Int64>(
             metadata->getValue<Int64>(Iceberg::f_last_updated_ms),
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        addPreviousFileToMetadataLog(metadata, persistent_table_components.path_resolver.reverseResolve(metadata_path));
         metadata->set(Iceberg::f_last_updated_ms, commit_timestamp);
         appendToMetadataLog(
             metadata,

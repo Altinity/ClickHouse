@@ -3,7 +3,7 @@
 # - no-fasttest: `DataLakeCatalog` requires the USE_AVRO and USE_PARQUET build options.
 
 # The old Unity implementation (`use_unity_catalog_v2 = 0`) holds only Delta tables. `CREATE TABLE` with an
-# Iceberg engine fails with `NOT_IMPLEMENTED` before the first metadata file is written.
+# Iceberg engine fails with `BAD_ARGUMENTS` before the first metadata file is written.
 
 # The failing queries are logged by the server, keep it off the client's stderr.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -72,12 +72,12 @@ ${CLICKHOUSE_CLIENT} --query "
 echo "with location"
 ${CLICKHOUSE_CLIENT} --query "
     CREATE TABLE ${DB}.\`ns.t\` (id Int32) ENGINE = IcebergLocal('${CLICKHOUSE_USER_FILES_UNIQUE}/t/')
-" 2>&1 | grep -o -m1 'NOT_IMPLEMENTED'
+" 2>&1 | grep -o -m1 'BAD_ARGUMENTS'
 echo "exists: $(${CLICKHOUSE_CLIENT} --query "EXISTS TABLE ${DB}.\`ns.t\`")"
 echo "files: $(ls -A "${CLICKHOUSE_USER_FILES_UNIQUE}" 2>/dev/null | wc -l)"
 
 echo "without location"
 ${CLICKHOUSE_CLIENT} --query "
     CREATE TABLE ${DB}.\`ns.t\` (id Int32) ENGINE = IcebergLocal
-" 2>&1 | grep -o -m1 'NOT_IMPLEMENTED'
+" 2>&1 | grep -o -m1 'BAD_ARGUMENTS'
 echo "exists: $(${CLICKHOUSE_CLIENT} --query "EXISTS TABLE ${DB}.\`ns.t\`")"

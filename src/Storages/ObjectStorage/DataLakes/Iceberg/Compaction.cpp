@@ -984,7 +984,7 @@ static bool writeMetadataFiles(
 
         auto new_snapshot = metadata_generator.generateNextMetadata(
             plan.generator,
-            generated_metadata_info.path,
+            Iceberg::IcebergPathFromMetadata{},
             history_record.parent_id,
             live.data_files - parent.data_files,
             live.records - parent.records,
@@ -1320,6 +1320,8 @@ void compactIcebergManifests(
                      min_count_to_compact);
             return;
         }
+
+        addPreviousFileToMetadataLog(metadata_object, persistent_table_components.path_resolver.reverseResolve(metadata_file_path));
 
         if (writeConsolidatedManifestFile(
                 metadata_version,
