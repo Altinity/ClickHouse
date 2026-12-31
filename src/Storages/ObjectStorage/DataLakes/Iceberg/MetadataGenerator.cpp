@@ -230,6 +230,11 @@ Int64 MetadataGenerator::generateSnapshotId()
     return static_cast<Int64>(dis(gen));
 }
 
+void MetadataGenerator::appendMetadataLog(const Iceberg::IcebergPathFromMetadata & previous_metadata_file_path, Int64 timestamp_ms)
+{
+    appendToMetadataLog(metadata_object, previous_metadata_file_path.serialize(), timestamp_ms, metadata_previous_versions_max);
+}
+
 MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
     FileNamesGenerator & generator,
     const Iceberg::IcebergPathFromMetadata & metadata_file_path,
