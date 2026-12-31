@@ -37,10 +37,12 @@ struct ClusterFunctionReadTaskResponse
     [[nodiscard]] bool isEmpty() const { return path.empty(); }
 
     /// Serialize according to the protocol version.
-    void serialize(WriteBuffer & out, size_t worker_protocol_version) const;
+    /// `antalya_protocol_version` is the version negotiated with the worker in the `Hello`, see `AntalyaProtocol.h`.
+    void serialize(WriteBuffer & out, size_t worker_protocol_version, UInt64 antalya_protocol_version) const;
     /// Deserialize. Protocol version will be received from `in`
     /// and the result will be deserialized accordingly.
-    void deserialize(ReadBuffer & in, const ContextPtr & context);
+    /// `antalya_protocol_version` is not in the payload: it is the version negotiated with the initiator in the `Hello`.
+    void deserialize(ReadBuffer & in, const ContextPtr & context, UInt64 antalya_protocol_version);
 };
 
 using ClusterFunctionReadTaskResponsePtr = std::shared_ptr<ClusterFunctionReadTaskResponse>;

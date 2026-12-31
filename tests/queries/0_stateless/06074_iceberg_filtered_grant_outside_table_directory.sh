@@ -258,7 +258,8 @@ m = json.load(open(src))
 m['location'] = m['location'].replace('$USER_DIR/secret', '$USER_DIR/mine/escape')
 json.dump(m, open('$USER_DIR/mine/escape/metadata/v1.metadata.json', 'w'))"
 as_user -q "SELECT s FROM icebergLocal('$USER_DIR/mine/escape/')"
-run -q "SELECT s FROM icebergLocal('$USER_DIR/mine/escape/')"
+# A local file outside the table directory is not dispatched to other replicas, so the table is read without parallel replicas.
+run --enable_parallel_replicas 0 -q "SELECT s FROM icebergLocal('$USER_DIR/mine/escape/')"
 echo '-- local, the path of the table without the trailing slash'
 # `%41` is a part of the local path, not an escape.
 $CLICKHOUSE_CLIENT --allow_insert_into_iceberg 1 -q "
@@ -275,7 +276,7 @@ $CLICKHOUSE_CLIENT --allow_insert_into_iceberg 1 -q "
 run --user "${user}_rel" -q "SELECT s FROM icebergLocal('$DIR/mine/rel/')"
 run --user "${user}_rel" -q "SELECT s FROM icebergLocal('$DIR/mine/escape/')"
 
-echo '-- a table created from the function does not check the grant for its files'
+echo '-- a table created from the function checks the grant for the files outside its directory'
 $CLICKHOUSE_CLIENT -q "GRANT CREATE TABLE ON ${CLICKHOUSE_DATABASE}.*, TABLE ENGINE ON IcebergS3, SELECT ON ${CLICKHOUSE_DATABASE}.* TO $user"
 as_user -q "CREATE TABLE ${CLICKHOUSE_DATABASE}.t_def_copy AS $(f def)"
 as_user -q "CREATE TABLE ${CLICKHOUSE_DATABASE}.t_escape_copy AS $(f escape); SELECT 'created'"
@@ -285,5 +286,5 @@ for s in m['snapshots']:
 run -q "SELECT s FROM ${CLICKHOUSE_DATABASE}.t_def_copy"
 
 $CLICKHOUSE_CLIENT -q "DROP USER $user, ${user}_w, ${user}_s, ${user}_top, ${user}_r, ${user}_vh, ${user}_hint, ${user}_slash, ${user}_pct, ${user}_wh, ${user}_rel"
-$CLICKHOUSE_CLIENT -q "DROP TABLE t_secret, t_own, t_wpath, t_def, t_vip, t_whint, t_empty, t_local, t_local_own, t_local_def, t_local_rel, t_def_copy, t_escape_copy"
+$CLICKHOUSE_CLIENT -q "DROP TABLE t_secret, t_own, t_wpath, t_def, t_vip, t_whint, t_empty, t_local, t_local_own, t_local_def, t_local_rel, t_def_copy"
 rm -rf "$USER_DIR"
