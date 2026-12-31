@@ -1,6 +1,6 @@
 #include "config.h"
 
-#if USE_AVRO && USE_SSL && USE_PARQUET
+#if USE_AVRO
 
 #include <gtest/gtest.h>
 
