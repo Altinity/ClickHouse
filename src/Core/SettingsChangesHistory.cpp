@@ -40,7 +40,7 @@ void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesM
 {
     // clang-format off
     /// 26.8.57.20001.altinityantalya
-    // addSettingChangesHistory(history, "input_format_parquet_use_constant_column_optimization", {{"26.8.57.20001.altinityantalya", false, true, "New setting: when a Parquet column chunk provably holds a single value in every row (per its statistics), materialize that value directly instead of reading and decoding the column's data pages."}});
+    addSettingChangesHistory(history, "input_format_parquet_use_constant_column_optimization", {{"26.8.57.20001.altinityantalya", false, true, "New setting: when a Parquet column chunk provably holds a single value in every row (per its statistics), materialize that value directly instead of reading and decoding the column's data pages."}});
 
     /// 26.8.54.20001.altinityantalya
     // addSettingChangesHistory(history, "input_format_parquet_bloom_filter_coalesce_max_bytes", {{"26.8.54.20001.altinityantalya", 0, 64 * 1024 * 1024, "Read contiguous Parquet bloom filters, or a small file that has many of them, in one request."}});

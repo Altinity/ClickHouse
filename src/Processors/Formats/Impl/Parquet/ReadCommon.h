@@ -224,6 +224,8 @@ public:
 
     explicit operator bool() const { return alloc_stage != ReadStage::Deallocated; }
 
+    size_t charged() const { return val; }
+
     void reset(MemoryUsageDiff * diff)
     {
         if (val)

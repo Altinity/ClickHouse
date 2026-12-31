@@ -357,6 +357,15 @@ struct Reader
         /// The `OffsetIndex` stage builds the page locations from the page headers, see `locatePagesFromHeaders`.
         bool locate_pages_from_headers = false;
 
+        /// This column chunk provably holds a single repeated value in every row (see
+        /// detectConstantColumn). When set, we skip prefetching and decoding the data pages and
+        /// materialize `constant_value` directly instead.
+        bool is_constant = false;
+        Field constant_value;
+        bool is_all_null = false;
+        /// Whether ParquetConstantColumnChunks was already incremented for this chunk.
+        bool constant_event_reported = false;
+
         /// Prefetches.
         PrefetchHandle bloom_filter_header_prefetch;
         PrefetchHandle bloom_filter_data_prefetch;
@@ -422,6 +431,10 @@ struct Reader
     {
         /// Primitive column.
         MutableColumnPtr column;
+
+        bool is_constant = false;
+        Field constant_value;
+        bool is_all_null = false;
 
         MutableColumnPtr null_map;
 
@@ -855,7 +868,13 @@ struct Reader
     /// capped far below overflow.
     size_t memoryEstimateLimit() const;
 
-    void decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup);
+    void decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff);
+
+    /// If the column chunk provably holds one repeated value in every row (min_value == max_value
+    /// with no nulls, or all-null with null_count == num_values), sets column.is_constant and
+    /// column.constant_value.
+    void detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group) const;
+    bool constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const;
 
     /// Returns mutable column because some of the recursive calls require it,
     /// e.g. ColumnArray::create does assumeMutable() on the nested columns.

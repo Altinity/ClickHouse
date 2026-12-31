@@ -367,6 +367,7 @@ struct FormatSettings : FormatSettingsEnums
         bool use_offset_index = true;
         /// Copied from the `apply_string_filters_during_scan` query setting.
         bool apply_string_filters = false;
+        bool use_constant_column_optimization = true;
 
         bool enable_json_parsing = true;
         bool preserve_order = false;

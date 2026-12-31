@@ -273,6 +273,9 @@ When reading GeoParquet files, skip whole row groups and, together with `input_f
 Minor tweak to how pages are read from parquet file when no page filtering is used.
 )", 0, \
         {"25.8", true, true, "New setting (no effect when input_format_parquet_use_native_reader_v3 is disabled)"}) \
+    DECLARE(Bool, input_format_parquet_use_constant_column_optimization, true, R"(
+When a Parquet column chunk provably holds a single value in every row (according to its statistics), materialize that value directly instead of reading and decoding the column's data pages. Not applied when `input_format_parquet_verify_checksums` is enabled, because the data pages of such chunks are not read and their checksums would not be verified.
+)", 0) \
     DECLARE(Bool, input_format_parquet_verify_checksums, true, R"(
 Verify page checksums when reading parquet files.
 )", 0, \
