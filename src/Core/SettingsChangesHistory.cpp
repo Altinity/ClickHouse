@@ -43,7 +43,7 @@ void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesM
     // addSettingChangesHistory(history, "input_format_parquet_use_constant_column_optimization", {{"26.8.57.20001.altinityantalya", false, true, "New setting: when a Parquet column chunk provably holds a single value in every row (per its statistics), materialize that value directly instead of reading and decoding the column's data pages."}});
 
     /// 26.8.54.20001.altinityantalya
-    // addSettingChangesHistory(history, "input_format_parquet_bloom_filter_coalesce_max_bytes", {{"26.8.54.20001.altinityantalya", 0, 64 * 1024 * 1024, "Read contiguous Parquet bloom filters, or a small file that has many of them, in one request."}});
+    addSettingChangesHistory(history, "input_format_parquet_bloom_filter_coalesce_max_bytes", {{"26.8.54.20001.altinityantalya", 0, 64 * 1024 * 1024, "Read contiguous Parquet bloom filters, or a small file that has many of them, in one request."}});
     // addSettingChangesHistory(history, "input_format_parquet_prefetch_bandwidth_hide_seconds", {{"26.8.54.20001.altinityantalya", 0., 0., "New setting: read back-pressure for the Parquet v3 reader; stop prefetching compressed data pages ahead of decoding once in-flight compressed bytes exceed this many seconds of measured throughput. 0 (default) disables it."}});
 
     /// 26.8.39.20001.altinityantalya
