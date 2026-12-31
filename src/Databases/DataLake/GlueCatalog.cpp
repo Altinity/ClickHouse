@@ -1016,7 +1016,9 @@ bool GlueCatalog::updateSchema(
     const String & new_metadata_path,
     const String & base_catalog_metadata_location,
     Poco::JSON::Object::Ptr new_schema,
-    Int32 /*previous_schema_id*/) const
+    Int32 /*previous_schema_id*/,
+    Int32 /*new_last_column_id*/,
+    Poco::JSON::Object::Ptr /*metadata*/) const
 {
     return commitTableUpdate(namespace_name, table_name, new_metadata_path, base_catalog_metadata_location, new_schema, nullptr);
 }

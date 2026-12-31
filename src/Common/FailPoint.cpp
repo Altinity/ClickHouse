@@ -356,6 +356,8 @@ namespace DB
     PAUSEABLE_ONCE(hudi_pause_before_iterate) \
     PAUSEABLE_ONCE(hudi_pause_in_listing_data_files) \
     PAUSEABLE_ONCE(hudi_pause_after_listing_timeline) \
+    ONCE(iceberg_alter_catalog_update_schema_fail) \
+    ONCE(iceberg_alter_catalog_commit_reported_as_failed) \
     REGULAR(storage_cluster_read_sleep) \
     REGULAR(s3_slow_response) \
     REGULAR(local_object_storage_slow_response) \

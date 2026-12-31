@@ -326,7 +326,9 @@ public:
         const String & new_metadata_path,
         const String & base_catalog_metadata_location,
         Poco::JSON::Object::Ptr new_schema,
-        Int32 previous_schema_id) const;
+        Int32 previous_schema_id,
+        Int32 new_last_column_id,
+        Poco::JSON::Object::Ptr metadata = nullptr) const;
 
     /// Commit the removal of the snapshots `snapshot_ids` and the snapshot references `ref_names` to a
     /// transactional catalog, which writes the new metadata itself. The files of the removed snapshots are
