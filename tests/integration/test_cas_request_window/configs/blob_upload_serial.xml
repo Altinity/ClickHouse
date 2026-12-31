@@ -1,4 +1,6 @@
 <clickhouse>
     <!-- One upload thread publishes a part's blobs one after another, so a held blob decides which blobs follow it. -->
     <cas_blob_upload_pool_size>1</cas_blob_upload_pool_size>
+    <!-- Hold a precommit after the first part was promoted and before the last RESTORE task starts. -->
+    <restore_threads>1</restore_threads>
 </clickhouse>

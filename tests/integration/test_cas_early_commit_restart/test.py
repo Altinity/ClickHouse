@@ -1,3 +1,4 @@
+import json
 import shlex
 import threading
 import time
@@ -161,3 +162,91 @@ def test_storage_commit_does_not_hold_parts_lock(start_cluster):
         t.join()
     assert node.query("SELECT count() FROM t_lock").strip() == "1010"
     node.query("DROP TABLE t_lock SYNC")
+
+
+def test_crash_after_merge_commit_before_rename(start_cluster):
+    node = cluster.instances["node1"]
+    name = "merge_before_rename"
+    optimize = f"OPTIMIZE TABLE {name} FINAL SETTINGS optimize_throw_if_noop = 1"
+    pause = "part_storage_pause_after_commit_transaction"
+    node.query(
+        f"CREATE TABLE {name} (id UInt64) ENGINE = MergeTree ORDER BY id "
+        "SETTINGS storage_policy = 'cas_shared', merge_selector_algorithm = 'Manual', "
+        "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
+        "temporary_directories_lifetime = 1, merge_tree_clear_old_temporary_directories_interval_seconds = 1"
+    )
+    try:
+        table = f"database = 'default' AND table = '{name}'"
+        uuid = node.query(f"SELECT uuid FROM system.tables WHERE database = 'default' AND name = '{name}'").strip()
+        events = f"FROM system.cas_log WHERE disk_name = '{DISK}' AND position(namespace, '{uuid}') > 0"
+        rows = f"SELECT id, _part FROM {name} ORDER BY id"
+        parts = f"SELECT name FROM system.parts WHERE {table} AND active ORDER BY name"
+        for values in ("(1), (2)", "(3), (4)"):
+            node.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES {values}")
+        sources = node.query(parts).splitlines()
+        assert len(sources) == 2
+        original = node.query(rows)
+        a, b = sources
+        assert original == f"1\t{a}\n2\t{a}\n3\t{b}\n4\t{b}\n"
+
+        node.query(f"SYSTEM ENABLE FAILPOINT {pause}")
+        stopped = False
+        request = None
+        try:
+            request = node.get_query_request(optimize, timeout=180)
+            node.query(f"SYSTEM WAIT FAILPOINT {pause} PAUSE", timeout=120)
+            # The pause is global. Match the running merge and its temporary
+            # publication before killing the server, while both inputs still serve reads.
+            merge = json.loads(
+                node.query(
+                    f"SELECT source_part_names, result_part_name FROM system.merges WHERE {table} FORMAT JSONEachRow",
+                    timeout=30,
+                )
+            )
+            assert sorted(merge["source_part_names"]) == sources
+            target = merge["result_part_name"]
+            temp = f"tmp_merge_{target}"
+            node.query("SYSTEM FLUSH LOGS cas_log", timeout=30)
+            published = node.query(
+                f"SELECT manifest_id {events} AND event_type = 'RefPublish' AND ref_name = '{temp}'", timeout=30
+            ).splitlines()
+            assert len(published) == 1 and published[0]
+            assert node.query(
+                f"SELECT count() {events} AND event_type = 'RefMove' AND ref_name = '{target}'", timeout=30
+            ) == "0\n"
+            assert node.query(rows, timeout=30) == original
+            assert request.process.poll() is None
+            stopped = node.stop_clickhouse(kill=True)
+            assert stopped
+        finally:
+            if stopped:
+                try:
+                    request.get_error()
+                finally:
+                    node.start_clickhouse(start_wait_sec=180)
+            else:
+                node.query(f"SYSTEM DISABLE FAILPOINT {pause}")
+                if request is not None:
+                    request.get_answer_and_error()
+
+        assert node.query(parts).splitlines() == sources
+        assert node.query(rows) == original
+        # Wait for cleanup before retrying: a retry may reclaim the same
+        # deterministic directory and mask a leaked temporary publication.
+        _wait(
+            lambda: node.query(
+                f"SYSTEM FLUSH LOGS cas_log; SELECT manifest_id {events} "
+                f"AND event_type = 'RefDrop' AND ref_name = '{temp}'"
+            ).splitlines() == published,
+            desc=f"cleanup of {temp} ({published})",
+        )
+        node.query(optimize)
+        assert node.query(parts).splitlines() == [target]
+        assert node.query(rows) == "".join(f"{i}\t{target}\n" for i in range(1, 5))
+        moved = node.query(
+            f"SYSTEM FLUSH LOGS cas_log; SELECT manifest_id {events} "
+            f"AND event_type = 'RefMove' AND old_ref_name = '{temp}' AND ref_name = '{target}'"
+        ).splitlines()
+        assert len(moved) == 1 and moved[0] and moved != published
+    finally:
+        node.query(f"DROP TABLE {name} SYNC")

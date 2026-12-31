@@ -16,7 +16,7 @@ The upload tests stop a part body that `max_remote_write_network_bandwidth` pace
 staging) and `disk_cas_stop_s3` (S3 staging). `node_guard` (configs/guard.xml) paces every body by a server-wide
 limit, pins its mount lease and waits 30 s for connections at shutdown; only the upload guard tests run there.
 
-The GC test runs on `node_gc` (configs/storage_conf_gc.xml): the same timing and a one-hour GC interval.
+The GC tests run on `node_gc` (configs/storage_conf_gc.xml): the same timing and a one-hour GC interval.
 A manual round never takes the GC lease from another process, and a restart leaves the lease with the
 previous one, so this server is never restarted.
 
@@ -30,6 +30,7 @@ all listed variants (`matrix`). Both sets were run locally.
 import datetime
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -284,14 +285,14 @@ def _rule(method, path_substring, action, count=1, body_substring=None):
             "body_substring": body_substring}
 
 
-def _arm_rules(rules):
+def _arm_rules(rules, prefix=STOP_PREFIX):
     control_call(cluster.proxy_url, "/config",
-             {"rules": rules, "trace": True, "trace_path_substring": STOP_PREFIX, "trace_bodies": True})
+             {"rules": rules, "trace": True, "trace_path_substring": prefix, "trace_bodies": True})
 
 
-def _create_sql(name):
+def _create_sql(name, policy=STOP_POLICY):
     return "CREATE TABLE {} (id UInt64, payload String) ENGINE = MergeTree ORDER BY id " \
-           "SETTINGS storage_policy = '{}'".format(name, STOP_POLICY)
+           "SETTINGS storage_policy = '{}'".format(name, policy)
 
 
 def _stop_and_release(node, query_id, path_substring, respond="forward", kill=True):
@@ -315,8 +316,9 @@ def _stop_and_release(node, query_id, path_substring, respond="forward", kill=Tr
     return released[0]["t_release_mono_ms"]
 
 
-def _catalog_puts(trace):
-    return [r for r in trace if r["method"] == "PUT" and r["path"].startswith(STOP_CATALOG)]
+def _catalog_puts(trace, prefix=STOP_PREFIX):
+    catalog = prefix + "cas/ref_catalog"
+    return [r for r in trace if r["method"] == "PUT" and r["path"].partition("?")[0] == catalog]
 
 
 def _remaining_counts():
@@ -337,17 +339,18 @@ def _catalog_entries(record):
     return [e for e in entries if e.get("kind") == "entry"]
 
 
-def _namespace_of(trace, life):
-    namespaces = {e["ns"] for r in _catalog_puts(trace) for e in _catalog_entries(r) if e["life"] == life}
+def _namespace_of(trace, life, prefix=STOP_PREFIX):
+    namespaces = {e["ns"] for r in _catalog_puts(trace, prefix) for e in _catalog_entries(r) if e["life"] == life}
     assert len(namespaces) == 1, (life, namespaces)
     return namespaces.pop()
 
 
-def _life_of(trace, uuid):
+def _life_of(trace, uuid, prefix=STOP_PREFIX):
     """The namespace life that the catalog writes in `trace` give the table with `uuid`. A temporary table's
     namespace carries the UUID URL-encoded."""
     forms = (uuid, uuid.replace("-", "%2D"))
-    lives = {e["life"] for r in _catalog_puts(trace) for e in _catalog_entries(r) if any(f in e["ns"] for f in forms)}
+    lives = {e["life"] for r in _catalog_puts(trace, prefix) for e in _catalog_entries(r)
+             if any(f in e["ns"] for f in forms)}
     assert len(lives) == 1, (uuid, lives)
     return lives.pop()
 
@@ -788,6 +791,884 @@ def _committed_installs(node, trace, life):
             if op.get("new_kind") == "committed"]
 
 
+def _prepare_merge(node_stop, name, *, fast_cleanup=False):
+    # Keep startup from running another merge or deleting its inputs before we inspect them.
+    _arm_rules([])
+    sql = (_create_sql(name) + ", merge_selector_algorithm = 'Manual', old_parts_lifetime = 3600, "
+           "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0")
+    if fast_cleanup:
+        sql += (", temporary_directories_lifetime = 1, merge_tree_clear_old_temporary_directories_interval_seconds = 1, "
+                "cleanup_delay_period = 1, max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    node_stop.query(sql)
+    life = _life_of(_stats()["trace"], _table_uuid(node_stop, name))
+    for values in ("(1, 'a'), (2, 'b')", "(3, 'c'), (4, 'd')"):
+        node_stop.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES {values}")
+    sources = _active_parts(node_stop, name).splitlines()
+    assert len(sources) == 2
+    _assert_merge_rows(node_stop, name, sources)
+    target = node_stop.query(
+        f"SELECT concat('all_', toString(min(min_block_number)), '_', toString(max(max_block_number)), '_1') "
+        f"FROM system.parts WHERE database = 'default' AND table = '{name}' AND active"
+    ).strip()
+    return life, sources, target
+
+
+def _assert_merge_rows(node_stop, name, parts):
+    assert _active_parts(node_stop, name).splitlines() == parts
+    assert node_stop.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\ta\n2\tb\n3\tc\n4\td\n"
+
+
+def _arm_merge_reply_loss(life, *, allow_recovery):
+    # Forward precommit and promote. Lose the reply to the next ref-log PUT.
+    # For a crash, also hide the outcome from every retry and settling read.
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    _arm(reset=True, modes=["drop_after_forward"], methods=["PUT"] if allow_recovery else ["PUT", "GET", "HEAD"],
+         path_substring=path, trace_path_substring=path, remaining_faults=1 if allow_recovery else None,
+         rules=[_rule("PUT", path, "forward", count=2)])
+
+
+def _owner_transition(node, record):
+    op, = [op for op in _log_ops(node, record) if op["op"] == "owner_transition"]
+    return op
+
+
+def _remaining_bindings(node, records, allowed_refs):
+    """Replay newly created bindings. A removal must consume the exact version installed earlier."""
+    live = set()
+    fields = ("kind", "ref", "epoch", "build", "ord")
+    for record in records:
+        for op in _log_ops(node, record):
+            if op["op"] != "owner_transition":
+                continue
+            if "old_ref" in op:
+                live.remove(tuple(op["old_" + k] for k in fields))
+            if "new_ref" in op:
+                ref = op["new_ref"]
+                assert ref in allowed_refs, op
+                binding = tuple(op["new_" + k] for k in fields)
+                assert binding not in live, op
+                live.add(binding)
+    return live
+
+
+def _check_merge_publication(node, records):
+    precommit, promote = (_owner_transition(node, record) for record in records)
+    assert "old_kind" not in precommit and precommit["new_kind"] == promote["old_kind"] == "precommit"
+    assert promote["new_kind"] == "committed" and promote["new_ref"].startswith("tmp_merge_")
+    for field in ("ref", "epoch", "build", "ord"):
+        assert precommit["new_" + field] == promote["old_" + field] == promote["new_" + field]
+    return promote
+
+
+def _check_lost_merge_transition(node, life, stats):
+    # Verify the records in RustFS directly. Counting requests alone cannot
+    # distinguish a move from a compensating drop, or catch a misplaced fault.
+    landed = _landed_log_records(stats["trace"], life)
+    assert len(landed) == 2, _brief(stats["trace"])
+    promote = _check_merge_publication(node, landed)
+    lost = [r for r in stats["drop_after_forward"] if r["method"] == "PUT" and r["upstream_status"] == 200]
+    assert len(lost) == 1, stats["drop_after_forward"]
+    op = _owner_transition(node, lost[0])
+    for field in ("kind", "ref", "epoch", "build", "ord"):
+        assert promote["new_" + field] == op["old_" + field]
+    return promote["new_ref"], op
+
+
+def test_crash_after_merge_move_without_reply(node, node_stop):
+    name = "merge_move_lost_reply"
+    life, sources, target = _prepare_merge(node_stop, name)
+    optimize = f"OPTIMIZE TABLE {name} FINAL SETTINGS optimize_throw_if_noop = 1"
+    _arm_merge_reply_loss(life, allow_recovery=False)
+    request = node_stop.get_query_request(optimize, timeout=120)
+    stopped = False
+    try:
+        _wait_until(lambda: any(r["method"] == "PUT" and r["upstream_status"] == 200
+                                for r in _stats()["drop_after_forward"]), timeout=60)
+        assert request.process.poll() is None
+        stopped = node_stop.stop_clickhouse(kill=True)
+        assert stopped
+        stats = _stats()
+    finally:
+        control_call(cluster.proxy_url, "/config", {"reset": True})
+        if stopped:
+            try:
+                request.get_error()
+            finally:
+                node_stop.start_clickhouse(start_wait_sec=180)
+        else:
+            request.get_answer_and_error()
+
+    temp, move = _check_lost_merge_transition(node, life, stats)
+    assert temp == f"tmp_merge_{target}"
+    assert move["new_kind"] == "committed" and move["new_ref"] == target
+    for field in ("epoch", "build", "ord"):
+        assert move["old_" + field] == move["new_" + field]
+    unacknowledged = [r for r in stats["trace"] if r["rule"] != "forward"]
+    assert unacknowledged and all(r["fault"] == "drop_after_forward" for r in unacknowledged), _brief(stats["trace"])
+    _assert_merge_rows(node_stop, name, [target])
+    # Startup schedules loading of outdated parts in the background.
+    _wait_until(lambda: part_names(node_stop, name) == sorted(sources + [target]), timeout=60,
+                describe=lambda: part_names(node_stop, name))
+    assert _broken_on_start(node_stop, name) == "0"
+
+    # A subsequent merge must consume the recovered result exactly once.
+    node_stop.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (5, 'e')")
+    node_stop.query(optimize)
+    assert len(_active_parts(node_stop, name).splitlines()) == 1
+    assert node_stop.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\ta\n2\tb\n3\tc\n4\td\n5\te\n"
+
+
+@pytest.mark.parametrize("next_writer", ["insert", "optimize"])
+@pytest.mark.parametrize("transition", ["promote", "move"])
+def test_next_writer_replays_unapplied_merge_transition(node_stop, transition, next_writer):
+    """RustFS never sees the failed PUTs. ClickHouse has already sent them and must resolve that exact attempt."""
+    name = f"merge_unapplied_{transition}_{next_writer}"
+    life, sources, target = _prepare_merge(node_stop, name, fast_cleanup=next_writer == "optimize")
+    # Keep cleanup from resolving the failed append before the immediate retry.
+    node_stop.query(f"SYSTEM STOP CLEANUP {name}")
+    temporary = f"tmp_merge_{target}"
+    optimize = f"OPTIMIZE TABLE {name} FINAL SETTINGS optimize_throw_if_noop = 1"
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    forwarded = 1 if transition == "promote" else 2
+    wedged = _events(node_stop, "CASRefAppendWedged")
+    unwedged = _events(node_stop, "CASRefAppendUnwedged")
+    _arm(reset=True, modes=["503"], methods=["PUT"], path_substring=path, trace_path_substring=path,
+         trace_bodies=True, rules=[_rule("PUT", path, "forward", count=forwarded)])
+    error = node_stop.query_and_get_error(optimize, timeout=120)
+    assert "outcome is unknown" in error and "gave up after a request was sent" in error, error
+    assert _events(node_stop, "CASRefAppendWedged") == wedged + 1
+    _assert_merge_rows(node_stop, name, sources)
+
+    trace = _stats()["trace"]
+    landed = _landed_log_records(trace, life)
+    assert len(landed) == forwarded, _brief(trace)
+    rejected = [r for r in trace if r["method"] == "PUT" and r["rule"] != "forward"]
+    assert rejected and all(r["fault"] == "503" and r["status"] == 503 for r in rejected), _brief(trace)
+    key = rejected[0]["path"]
+    assert any(r["method"] == "GET" and r["path"] == key and r["status"] == 404 for r in trace), _brief(trace)
+
+    # Retry the exact merge before any other write can clear the way, or let an independent INSERT resolve it.
+    control_call(cluster.proxy_url, "/config", {"rate": 0})
+    if next_writer == "insert":
+        node_stop.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (5, 'e')", timeout=120)
+    else:
+        request = node_stop.get_query_request(optimize, timeout=120)
+        _, retry_error = request.get_answer_and_error()
+        if request.process.returncode:
+            _assert_merge_rows(node_stop, name, sources)
+            if transition == "promote":
+                # Replay published the old temporary manifest under the same deterministic merge name.
+                conflict = f"promote: ref '{temporary}' already names a different committed manifest"
+                assert "Code: 210." in retry_error and conflict in retry_error, retry_error
+                assert _events(node_stop, "CASRefAppendUnwedged") == unwedged + 1
+
+                def cleaned():
+                    records = _landed_log_records(_stats()["trace"], life)
+                    return not _remaining_bindings(node_stop, records, {temporary})
+            else:
+                # Merge selection refused the range before any CAS write. Wait through Deleting as well.
+                blocked = "outdated part in a gap between two active parts"
+                assert "Code: 388." in retry_error and blocked in retry_error, retry_error
+                assert _events(node_stop, "CASRefAppendUnwedged") == unwedged
+                state = (f"SELECT _state FROM system.parts WHERE database = 'default' AND table = '{name}' "
+                         f"AND name = '{target}'")
+                assert node_stop.query(state) == "Outdated\n"
+
+                def cleaned():
+                    return not node_stop.query(state)
+
+            node_stop.query(f"SYSTEM START CLEANUP {name}")
+            _wait_until(cleaned, timeout=60, describe=lambda: _brief(_stats()["trace"]))
+            _assert_merge_rows(node_stop, name, sources)
+            node_stop.query(optimize, timeout=120)
+
+    assert _events(node_stop, "CASRefAppendUnwedged") == unwedged + 1
+    recovery = _landed_log_records(_stats()["trace"][len(trace):], life)
+    assert recovery, _brief(_stats()["trace"])
+    replay = recovery[0]
+    assert replay["path"] == key and replay["body"] and all(
+        r["path"] == key and r["body"] == replay["body"] for r in rejected
+    ), _brief(trace + recovery)
+    promote = _check_merge_publication(node_stop, (landed + [replay])[:2])
+    assert promote["new_ref"] == temporary, promote
+    if transition == "move":
+        move = _owner_transition(node_stop, replay)
+        assert move["old_ref"] == temporary and move["new_ref"] == target
+        assert move["old_kind"] == move["new_kind"] == "committed"
+        for field in ("epoch", "build", "ord"):
+            assert move["old_" + field] == move["new_" + field] == promote["new_" + field]
+
+    if next_writer == "optimize":
+        _assert_merge_rows(node_stop, name, [target])
+        live = _remaining_bindings(node_stop, landed + recovery, {temporary, target})
+        assert [(kind, ref) for kind, ref, *_ in live] == [("committed", target)], live
+        return
+
+    # Replaying a ref-log transaction does not commit the failed MergeTree transaction in memory.
+    active = set(part_names(node_stop, name, active_only=True))
+    inserted, = active - set(sources)
+    assert active == set(sources) | {inserted} and inserted != target
+    rows = f"SELECT id, payload FROM {name} ORDER BY id"
+    expected = "1\ta\n2\tb\n3\tc\n4\td\n5\te\n"
+    assert node_stop.query(rows) == expected
+    node_stop.restart_clickhouse()
+    expected_parts = {target, inserted} if transition == "move" else active
+    assert set(part_names(node_stop, name, active_only=True)) == expected_parts
+    assert node_stop.query(rows) == expected
+    assert _broken_on_start(node_stop, name) == "0"
+
+    # By the end of recovery, only a replayed temporary publication should have been removed.
+    # A replayed move already consumed that name.
+    later = _landed_log_records(_stats()["trace"][len(trace):], life)[1:]
+    changes = [op for record in later for op in _log_ops(node_stop, record)
+               if op.get("old_ref") in (temporary, target) or op.get("new_ref") in (temporary, target)]
+    if transition == "promote":
+        drop, = changes
+        assert drop["old_ref"] == temporary and drop["old_kind"] == "committed" and "new_ref" not in drop, drop
+        for field in ("epoch", "build", "ord"):
+            assert drop["old_" + field] == promote["new_" + field]
+    else:
+        assert not changes, changes
+    node_stop.query(optimize, timeout=120)
+    assert len(part_names(node_stop, name, active_only=True)) == 1
+    assert node_stop.query(rows) == expected
+
+
+@pytest.mark.parametrize("allow_recovery", [True, False], ids=["settled", "unresolved"])
+def test_merge_rollback_recovers_a_lost_drop_reply(node_stop, allow_recovery):
+    """A lost reply to the rollback of a published merge must not hide the original error or lose its inputs."""
+    name = "merge_rollback_lost_reply"
+    life, sources, target = _prepare_merge(node_stop, name)
+    optimize = f"OPTIMIZE TABLE {name} FINAL SETTINGS optimize_throw_if_noop = 1"
+    failed_drops = "CASRefRollbackBestEffortDropFailed"
+    before = _events(node_stop, failed_drops)
+    wedged = _events(node_stop, "CASRefAppendWedged")
+    _arm_merge_reply_loss(life, allow_recovery=allow_recovery)
+    node_stop.query("SYSTEM ENABLE FAILPOINT cas_fail_after_part_promote")
+    try:
+        error = node_stop.query_and_get_error(optimize, timeout=120)
+    finally:
+        node_stop.query("SYSTEM DISABLE FAILPOINT cas_fail_after_part_promote")
+
+    assert re.search(r"Code: 710\b", error) and "FAULT_INJECTED" in error, error
+    stats = _stats()
+    temporary, op = _check_lost_merge_transition(node_stop, life, stats)
+    assert temporary == f"tmp_merge_{target}", op
+    assert not any(key.startswith("new_") for key in op), op
+    manifest = "{old_epoch}:{old_build}:{old_ord}".format(**op)
+    assert f"cas_fail_after_part_promote manifest={manifest} for " in error and f"/{temporary}" in error, error
+
+    lost, = [r for r in stats["drop_after_forward"] if r["method"] == "PUT" and r["upstream_status"] == 200]
+    attempts = [r for r in stats["trace"] if r["path"] == lost["path"]]
+    assert attempts[0]["method"] == "PUT" and attempts[0]["fault"] == "drop_after_forward", _brief(attempts)
+    reads = [r for r in attempts[1:] if r["method"] == "GET"]
+    if allow_recovery:
+        assert len(stats["drop_after_forward"]) == 1
+        assert any(r["status"] in (200, 206) for r in reads), _brief(attempts)
+        assert _events(node_stop, failed_drops) == before
+        assert _events(node_stop, "CASRefAppendWedged") == wedged
+    else:
+        # Hide even a successful settling read until the rollback gives up. Its error must only be logged and counted.
+        assert reads and all(r["fault"] == "drop_after_forward" for r in attempts), _brief(attempts)
+        assert any(r["path"] == lost["path"] and r["method"] == "GET" and r["upstream_status"] in (200, 206)
+                   for r in stats["drop_after_forward"]), stats["drop_after_forward"]
+        assert _events(node_stop, failed_drops) == before + 1
+        assert _events(node_stop, "CASRefAppendWedged") == wedged + 1
+    _assert_merge_rows(node_stop, name, sources)
+
+    control_call(cluster.proxy_url, "/config", {"reset": True})
+    _arm_rules([])
+    node_stop.restart_clickhouse()
+    _assert_merge_rows(node_stop, name, sources)
+    # A second drop on startup would mask a failure to replay the original compensation.
+    recovery = _landed_log_records(_stats()["trace"], life)
+    assert not [change for r in recovery for change in _log_ops(node_stop, r)
+                if change.get("old_ref") in (temporary, target) or change.get("new_ref") in (temporary, target)]
+    node_stop.query(optimize, timeout=120)
+    _assert_merge_rows(node_stop, name, [target])
+    retry = _committed_installs(node_stop, _stats()["trace"], life)
+    assert [ref for ref, _, _ in retry] == [temporary, target], retry
+    assert retry[0][1] == retry[1][1] != (op["old_epoch"], op["old_build"], op["old_ord"])
+
+
+@pytest.mark.parametrize("operation", ["detach_part", "detach_partition", "drop_partition", "truncate"])
+def test_failed_empty_part_publication_preserves_sources(node_stop, operation):
+    """Stop before promoting a cover. The detached copies and earlier temporary
+    covers are durable, but the original rows must still be visible exactly once."""
+    node = node_stop
+    name = "cover_" + operation
+    _arm_rules([])
+    node.query(
+        f"CREATE TABLE {name} (id UInt64, payload String) ENGINE = MergeTree PARTITION BY intDiv(id, 10) "
+        f"ORDER BY id SETTINGS storage_policy = '{STOP_POLICY}', merge_selector_algorithm = 'Manual', "
+        "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, remove_empty_parts = 0"
+    )
+    life = _life_of(_stats()["trace"], _table_uuid(node, name))
+    for i in (11, 12, 21):
+        node.query(f"INSERT INTO {name} VALUES ({i}, 'row{i}')", settings={"async_insert": 0})
+    table = f"database = 'default' AND table = '{name}'"
+    active = (f"SELECT name, min_block_number, max_block_number, rows FROM system.parts "
+              f"WHERE {table} AND active ORDER BY name")
+    detached = f"SELECT name FROM system.detached_parts WHERE {table} ORDER BY name"
+    rows = f"SELECT id, payload FROM {name} ORDER BY id"
+    sources = node.query(active).splitlines()
+    original = "11\trow11\n12\trow12\n21\trow21\n"
+    assert node.query(rows) == original
+    first, second, neighbor = node.query(f"SELECT _part FROM {name} ORDER BY id").splitlines()
+    assert [line.split("\t")[0] for line in sources] == [first, second, neighbor]
+    targets = [first] if operation == "detach_part" else [first, second]
+    if operation == "truncate":
+        targets.append(neighbor)
+    clones = targets if operation.startswith("detach") else []
+    sql = {
+        "detach_part": f"ALTER TABLE {name} DETACH PART '{first}'",
+        "detach_partition": f"ALTER TABLE {name} DETACH PARTITION 1",
+        "drop_partition": f"ALTER TABLE {name} DROP PARTITION 1",
+        "truncate": f"TRUNCATE TABLE {name}",
+    }[operation]
+    covers = {part: part.removesuffix("_0") + "_1" for part in targets}
+    # Each clone and each empty part first precommits, then promotes. Hold the
+    # clone's promote for the concurrent ATTACH, or the second cover's precommit.
+    single = operation == "detach_part"
+    forwarded = 1 if single else 2 * (len(clones) + 1)
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    seen = len(_stats()["trace"])
+    _arm_rules([_rule("PUT", path, "forward", count=forwarded), _rule("PUT", path, "hold")])
+    fault = "cas_fail_before_part_promote"
+    request = node.get_query_request(sql, timeout=120)
+    try:
+        parked, = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+        if single:
+            # The temporary directory holder makes ATTACH skip the clone until DETACH releases it.
+            node.http_query(f"ALTER TABLE {name} ATTACH PART '{first}'", method="POST", timeout=5)
+            assert node.http_query(rows, timeout=5) == original
+        node.http_query(f"SYSTEM ENABLE FAILPOINT {fault}", method="POST", timeout=5)
+        assert control_call(cluster.proxy_url, "/parked")["parked"] == [parked]
+        control_call(cluster.proxy_url, "/release", {"id": parked["id"], "respond": "forward"})
+        error = request.get_error()
+        trace = _stats()["trace"][seen:]
+    finally:
+        control_call(cluster.proxy_url, "/config", {"reset": True})
+        node.query(f"SYSTEM DISABLE FAILPOINT {fault}")
+        if request.process.poll() is None:
+            request.get_answer_and_error()
+
+    failed = f"tmp_empty_{covers[first if single else second]}"
+    assert "FAULT_INJECTED" in error and fault in error and f"/{failed}" in error, error
+    held, = [r for r in _landed_log_records(trace, life) if r["rule"] == "hold"]
+    op = _owner_transition(node, held)
+    if single:
+        assert op["new_kind"] == "committed" and op["new_ref"] == f"detached/{first}", op
+    else:
+        assert op["new_kind"] == "precommit" and op["new_ref"] == failed, op
+    installed = [ref for ref, _, _ in _committed_installs(node, trace, life)]
+    assert installed == [f"detached/{part}" for part in clones] + ([] if single else [f"tmp_empty_{covers[first]}"])
+
+    def check_sources():
+        assert node.query(active).splitlines() == sources
+        assert node.query(detached).splitlines() == clones
+        assert node.query(rows) == original
+
+    check_sources()
+    records = _landed_log_records(trace, life)
+    allowed = {*installed, failed}
+    live = _remaining_bindings(node, records, allowed)
+    assert all(kind == "committed" and ref != failed for kind, ref, *_ in live), live
+
+    _arm_rules([])
+    start = len(_stats()["trace"])
+    node.restart_clickhouse()
+    check_sources()
+    # A successful retry must not be what eventually removes the temporary covers.
+    records += _landed_log_records(_stats()["trace"][start:], life)
+    live = _remaining_bindings(node, records, allowed)
+    assert sorted((kind, ref) for kind, ref, *_ in live) == [("committed", f"detached/{part}") for part in clones], live
+
+    # For DETACH the copies survived. Cover the originals without cloning them a second time.
+    node.query(sql.replace("DETACH", "DROP"))
+    expected = []
+    for line in sources:
+        part, low, high, _ = line.split("\t")
+        expected.append(f"{covers[part]}\t{low}\t{high}\t0" if part in covers else line)
+
+    def check_covers():
+        assert node.query(active).splitlines() == expected
+        assert node.query(detached).splitlines() == clones
+        assert node.query(rows) == "".join(line for part, line in zip((first, second, neighbor), original.splitlines(True))
+                                          if part not in covers)
+
+    check_covers()
+    node.restart_clickhouse()
+    check_covers()
+    if clones:
+        node.query(sql.replace("DETACH", "ATTACH"))
+        assert node.query(detached) == ""
+        assert node.query(rows) == original
+
+
+@pytest.mark.parametrize("failure", ["retry", "rollback", "outage"])
+def test_drop_detached_partition_retries_only_the_failed_removal(node_stop, failure):
+    """A transient failure permits an internal retry. A longer one can require rollback.
+    Even if rollback also fails, a later DROP must finish removing the detached parts."""
+    node = node_stop
+    name = "drop_detached_retry"
+    _arm_rules([])
+    node.query(f"CREATE TABLE {name} (id UInt64, payload String) ENGINE = MergeTree "
+               "PARTITION BY intDiv(id, 10) ORDER BY id "
+               f"SETTINGS storage_policy = '{STOP_POLICY}', merge_selector_algorithm = 'Manual', "
+               "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
+               "old_parts_lifetime = 0, remove_empty_parts = 1, cleanup_delay_period = 1, "
+               "max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    for i in (1, 2, 3, 10):
+        node.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES ({i}, 'shared')")
+    *sources, neighbor = node.query(f"SELECT _part FROM {name} ORDER BY id").splitlines()
+    assert len(set(sources)) == 3
+    node.query(f"ALTER TABLE {name} DETACH PARTITION 0")
+    where = f"database = 'default' AND table = '{name}'"
+    archived = f"SELECT name FROM system.detached_parts WHERE {where} ORDER BY name"
+    assert node.query(archived).splitlines() == sorted(sources)
+    _wait_until(lambda: node.query(f"SELECT name, _state FROM system.parts WHERE {where}") == f"{neighbor}\tActive\n",
+                timeout=60)
+
+    setup = _stats()["trace"]
+    life = _life_of(setup, _table_uuid(node, name))
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    # Let the three renames and one drop land. Reject the next PUT at the proxy
+    # and identify the operation independently from the stored retry below.
+    drop = f"ALTER TABLE {name} DROP DETACHED PARTITION 0 SETTINGS allow_drop_detached = 1"
+    forwarded = _rule("PUT", path, "forward", count=4)
+    if failure == "outage":
+        # While the pending append cannot be resolved, even a compensating rename can fail before its own PUT.
+        _arm(reset=True, modes=["503"], methods=["PUT"], path_substring=path,
+             trace_path_substring=path, trace_bodies=True, rules=[forwarded])
+        try:
+            error = node.query_and_get_error(drop, timeout=120)
+            # Exclude any recovery writes that may start as soon as the outage ends.
+            trace = _stats()["trace"]
+        finally:
+            control_call(cluster.proxy_url, "/config", {"rate": 0})
+        assert "outcome is unknown" in error, error
+    elif failure == "rollback":
+        # The window in storage_conf_stop.xml is 19 s. A retry needs two
+        # 9 s envelopes. Hold only this PUT past the 1 s slack so the
+        # original call fails. Let the next writer settle that append during rollback.
+        wedged = _events(node, "CASRefAppendWedged")
+        _arm_rules([forwarded, _rule("PUT", path, "hold")])
+        request = node.get_query_request(drop, timeout=120)
+        try:
+            held, = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+            _wait_until(lambda: now_mono_ms(cluster.proxy_url) - held["t_mono_ms"] > 1500, timeout=5)
+        finally:
+            for pending in control_call(cluster.proxy_url, "/parked")["parked"]:
+                control_call(cluster.proxy_url, "/release", {"id": pending["id"], "respond": "503"})
+            error = request.get_error()
+        assert "outcome is unknown" in error, error
+        assert _events(node, "CASRefAppendWedged") == wedged + 1
+    else:
+        _arm_rules([forwarded, _rule("PUT", path, "503")])
+        node.query(drop, timeout=90)
+
+    if failure != "outage":
+        trace = _stats()["trace"][len(setup):]
+    puts = [r for r in trace if r["method"] == "PUT" and path[1] in r["path"]]
+    records = _landed_log_records(puts, life)
+    assert len(records) >= 4 and puts[:4] == records[:4], _brief(puts)
+    moved = set()
+    for record in records[:3]:
+        op = _owner_transition(node, record)
+        assert op["old_ref"] in {f"detached/{part}" for part in sources}
+        assert op["new_ref"] == op["old_ref"].replace("detached/", "detached/deleting_")
+        moved.add(op["new_ref"])
+    first = _cleanup_drop(node, records[3])
+    assert len(moved) == 3 and first in moved
+    if failure == "outage":
+        assert len(records) == 4 and len(puts) > 4 and all(r["status"] == 503 for r in puts[4:]), _brief(puts)
+        # Recovery may finish before or during restart. Only the state after the retry is required.
+        before = node.query(archived).splitlines()
+        node.restart_clickhouse()
+        after = node.query(archived).splitlines()
+        node.query(drop)
+        retried = node.query(archived).splitlines()
+        assert node.query(f"SELECT _part, id, payload FROM {name}") == f"{neighbor}\t10\tshared\n"
+        assert not retried, (moved - {first}, before, after, retried)
+        return
+
+    assert len(records) == 6 and puts[-2:] == records[-2:], _brief(puts)
+    rejected = puts[4:-2]
+    retried = records[4]
+    assert rejected and retried["body"], _brief(puts)
+    assert all(r["status"] == 503 and r["path"] == retried["path"] and r["body"] == retried["body"]
+               for r in rejected), _brief(puts)
+    removed = [first, _cleanup_drop(node, retried)]
+    assert len(set(removed)) == 2 and set(removed) <= moved
+    last, = moved - set(removed)
+    if failure == "rollback":
+        undo = _owner_transition(node, records[5])
+        assert undo["old_ref"] == last
+        assert undo["new_ref"] == last.replace("detached/deleting_", "detached/")
+        expected = [undo["new_ref"].removeprefix("detached/")]
+    else:
+        assert _cleanup_drop(node, records[5]) == last
+        expected = []
+    assert node.query(archived).splitlines() == expected
+    node.restart_clickhouse()
+    assert node.query(archived).splitlines() == expected
+    node.query(drop)
+    assert node.query(archived) == ""
+    assert node.query(f"SELECT _part, id, payload FROM {name}") == f"{neighbor}\t10\tshared\n"
+
+
+def test_cancel_restore_after_first_part_publish(node_stop):
+    """Cancel after the first temporary part was published, before the last task starts."""
+    node = node_stop
+    source, target = "partial_restore_source", "partial_restore_target"
+    node.query(
+        f"CREATE TABLE {source} (id UInt32, payload String) ENGINE = MergeTree PARTITION BY id "
+        f"ORDER BY id SETTINGS storage_policy = '{STOP_POLICY}'"
+    )
+    node.query(f"INSERT INTO {source} SETTINGS async_insert = 0 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    sources = part_names(node, source, active_only=True)
+    assert len(sources) == 3
+    backup = f"S3('{STORE_URL}/test/backups/{_table_uuid(node, source)}', 'clickhouse', 'clickhouse')"
+    node.query(f"BACKUP TABLE {source} TO {backup}")
+    _arm_rules([])
+    node.query(f"CREATE TABLE {target} AS {source}")
+    query_id = _table_uuid(node, target)
+    life = _life_of(_stats()["trace"], query_id)
+    log_path = f"cas/ns/stream/{life}/_log/"
+    restore = f"RESTORE TABLE {source} AS {target} FROM {backup}"
+
+    # With one RESTORE worker the first two records add and promote the first
+    # part. Hold the next precommit, which can still belong to the first
+    # part if RESTORE updates its metadata before starting the next task.
+    path = [STOP_PREFIX, log_path]
+    _arm_rules([_rule("PUT", path, "forward", count=2), _rule("PUT", path, "hold")])
+    start = len(_stats()["trace"])
+    request = node.get_query_request(f"{restore} SETTINGS id = '{query_id}'", query_id=query_id, timeout=120)
+    try:
+        _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+        parked = _stats()["trace"][start:]
+        puts = [r for r in parked if r["method"] == "PUT" and log_path in r["path"]]
+        assert [(r["rule"], r["status"]) for r in puts] == [
+            ("forward", 200), ("forward", 200), ("hold", None)
+        ], _brief(puts)
+        _stop_and_release(node, query_id, log_path)
+    finally:
+        for pending in control_call(cluster.proxy_url, "/parked")["parked"]:
+            control_call(cluster.proxy_url, "/release", {"id": pending["id"]})
+        error = request.get_error()
+
+    assert "QUERY_WAS_CANCELLED" in error, error
+    assert node.query(f"SELECT status FROM system.backups WHERE id = '{query_id}'") == "RESTORE_CANCELLED\n"
+    # Decode the successful PUTs from the pre-kill snapshot directly from
+    # RustFS. The parked request cannot have contributed to this snapshot.
+    (first, identity, _), = _committed_installs(node, parked, life)
+    assert any(first.startswith(f"tmp_restore_{part}-") for part in sources), first
+    cancelled_trace = _stats()["trace"][start:]
+    records = _landed_log_records(cancelled_trace, life)
+    assert records[2]["path"] == puts[2]["path"] and records[2]["rule"] == "hold", _brief(records)
+    second = _owner_transition(node, records[2])
+    assert second["new_kind"] == "precommit" and "old_kind" not in second, second
+    assert any(second["new_ref"].startswith(f"tmp_restore_{part}-") for part in sources), second
+
+    # TemporaryFileOnDisk can itself see QUERY_WAS_CANCELLED while probing
+    # the directory. The held precommit can still replace the first
+    # manifest when writing invalidated_system_columns.txt. Only that
+    # temporary name may remain, with no outstanding precommit.
+    cancelled_installs = _committed_installs(node, cancelled_trace, life)
+    assert all(ref == first for ref, _, _ in cancelled_installs), cancelled_installs
+    versions = [mid for _, mid, _ in cancelled_installs]
+    assert versions[0] == identity and len(versions) <= 2, versions
+    prior = {first, second["new_ref"]}
+    live = _remaining_bindings(node, records, prior)
+    assert live <= {("committed", first, *versions[-1])}, live
+    assert part_names(node, target) == []
+    assert node.query(f"SELECT count() FROM {target}") == "0\n"
+
+    retry = len(_stats()["trace"])
+    node.query(restore)
+    restored = part_names(node, target, active_only=True)
+    assert len(restored) == 3
+    retry_trace = _stats()["trace"][retry:]
+    installs = _committed_installs(node, retry_trace, life)
+    temporary = {ref: mid for ref, mid, _ in installs if ref.startswith("tmp_restore_")}
+    final = [(ref, mid) for ref, mid, _ in installs if not ref.startswith("tmp_restore_")]
+    assert len(temporary) == 3 and sorted(ref for ref, _ in final) == restored, installs
+    assert sorted(temporary.values()) == sorted(mid for _, mid in final)
+    assert set(versions).isdisjoint(temporary.values()) and prior.isdisjoint(temporary)
+    allowed = prior | set(temporary) | set(restored)
+    committed = {("committed", ref, *mid) for ref, mid in final}
+    after_retry = _remaining_bindings(node, records + _landed_log_records(retry_trace, life), allowed)
+    assert committed <= after_retry <= committed | live, after_retry
+
+    def check_result():
+        assert part_names(node, target, active_only=True) == restored
+        assert node.query(f"SELECT id, payload FROM {target} ORDER BY id") == "1\ta\n2\tb\n3\tc\n"
+        assert node.query(f"CHECK TABLE {target} SETTINGS check_query_single_value_result = 1") == "1\n"
+
+    check_result()
+    # A restart must clean up even the earlier attempt's distinct UUID.
+    node.restart_clickhouse()
+    check_result()
+    recovered = _landed_log_records(_stats()["trace"][start:], life)
+    assert _remaining_bindings(node, recovered, allowed) == committed
+
+
+def test_cold_attach_after_manifest_loss(node_stop):
+    """Reject a partial ATTACH until the missing or mismatched manifest is repaired."""
+    node = node_stop
+    name = "cold_manifest_loss"
+    _arm_rules([])
+    node.query(
+        f"CREATE TABLE {name} (id UInt32, payload String) ENGINE = MergeTree PARTITION BY id "
+        f"ORDER BY id SETTINGS storage_policy = '{STOP_POLICY}', max_suspicious_broken_parts = 0"
+    )
+    uuid = _table_uuid(node, name)
+    assert uuid
+    node.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (1, 'a'), (2, 'b')")
+    parts = part_names(node, name, active_only=True)
+    assert len(parts) == 2
+
+    trace = _stats()["trace"]
+    life = _life_of(trace, uuid)
+    namespace = _namespace_of(trace, life)
+    keys = {}
+    for record in trace:
+        if record["method"] != "PUT" or record["status"] != 200 or "/cas/manifests/" not in record["path"]:
+            continue
+        header = json.loads(_stored_lines(node, record["path"])[1])
+        if header["namespace"] == namespace:
+            path = urllib.parse.unquote(urllib.parse.urlsplit(record["path"]).path)
+            assert path.startswith(STOP_PREFIX + "cas/manifests/") and uuid in path
+            keys[(header["epoch"], header["build"], header["ord"])] = path.removeprefix("/test/")
+    committed = {ref: mid for ref, mid, _ in _committed_installs(node, trace, life) if ref in parts}
+    first, second = (committed[part] for part in parts)
+    key, other_key = keys[first], keys[second]
+    assert key != other_key
+    manifest = ":".join(map(str, first))
+
+    client, bucket = cluster.rustfs_client, cluster.rustfs_bucket
+
+    def read_bytes(object_key):
+        response = client.get_object(bucket, object_key)
+        try:
+            return response.read()
+        finally:
+            response.close()
+            response.release_conn()
+
+    def write_bytes(data):
+        client.put_object(bucket, key, io.BytesIO(data), len(data))
+
+    def assert_refused(reason, detail):
+        error = node.query_and_get_error(f"ATTACH TABLE {name}", timeout=90)
+        # Loading a broken part can report the failing probe itself or the table-wide limit.
+        assert detail in error or "TOO_MANY_UNEXPECTED_DATA_PARTS" in error, error
+        assert node.query(f"EXISTS TABLE {name}") == "0\n"
+        node.query("SYSTEM FLUSH LOGS cas_log")
+        assert int(node.query(
+            "SELECT count() FROM system.cas_log WHERE disk_name = 'disk_cas_stop' "
+            f"AND position(namespace, '{uuid}') > 0 AND manifest_id = '{manifest}' "
+            f"AND event_type = 'ManifestRead' AND status = 'Failed' AND reason = '{reason}'"
+        )) > 0
+
+    original, other = read_bytes(key), read_bytes(other_key)
+    node.query(f"DETACH TABLE {name} PERMANENTLY")
+    node.restart_clickhouse()  # Evict the decoded manifests and part directory views.
+    start = len(_stats()["trace"])
+    # Simulate external loss in the disposable RustFS fixture only. Replacing
+    # a manifest in place is not a normal CAS operation. GC is off on this disk.
+    try:
+        client.remove_object(bucket, key)
+        assert_refused("ObjectAbsent", "INV-NO-DANGLE")
+        write_bytes(other)
+        assert_refused("ManifestIdMismatch", "refMatchesBody")
+    finally:
+        write_bytes(original)
+
+    node.query(f"ATTACH TABLE {name}")
+    assert part_names(node, name, active_only=True) == parts
+    assert node.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\ta\n2\tb\n"
+    assert _broken_on_start(node, name) == "0"
+    assert node.query(f"CHECK TABLE {name} SETTINGS check_query_single_value_result = 1") == "1\n"
+    # A new writer epoch can seal the previous one. Recovery must leave
+    # the part bindings unchanged, even while a manifest cannot be read.
+    records = _landed_log_records(_stats()["trace"][start:], life)
+    assert not [op for record in records for op in _log_ops(node, record) if op["op"] == "owner_transition"]
+
+
+def _cleanup_payloads(node, trace, life, parts, prefix=STOP_PREFIX):
+    """Identify the blob backing payload.bin for each requested committed ref."""
+    namespace = _namespace_of(trace, life, prefix)
+    manifests = _written_manifests(node, trace)
+    payloads = {}
+    for ref, identity, _ in _committed_installs(node, trace, life):
+        if ref in parts:
+            lines = manifests[(namespace,) + identity]
+            entry, = (json.loads(line) for line in lines if line.startswith('{"path":"payload.bin",'))
+            assert entry["place"] == "blob", entry
+            payloads[ref] = (entry["algo"], entry["digest"])
+    return payloads
+
+
+def _cleanup_drop(node, record):
+    op, = _log_ops(node, record)
+    assert op["op"] == "owner_transition" and op["old_kind"] == "committed" and "new_ref" not in op, op
+    return op["old_ref"]
+
+
+def _gc_round(node):
+    row = json.loads(node.http_query(f"SYSTEM CAS GC RUN {GC_DISK}",
+                                     params={"default_format": "JSONEachRow"}, method="POST"))
+    assert row["status"] in ("Ok", "TooFewChanges"), row
+    return row
+
+
+@pytest.mark.parametrize("recovery", ["restart", "gc"])
+def test_partial_source_cleanup_preserves_shared_blob(node_stop, node_gc, recovery):
+    """Cleanup of the second source fails after the first source is gone. Both sources and the
+    active part share a column blob. Retrying the removal must leave the merged rows readable."""
+    if recovery == "gc":
+        node, policy, prefix = node_gc, "cas_gc", f"/test/{GC_POOL}/"
+    else:
+        node, policy, prefix = node_stop, STOP_POLICY, STOP_PREFIX
+    name = "partial_cleanup"
+    _arm_rules([], prefix)
+    # One part per iteration keeps the two drops in separate ref-log records.
+    node.query(_create_sql(name, policy) + ", merge_selector_algorithm = 'Manual', "
+               "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
+               "old_parts_lifetime = 0, simultaneous_parts_removal_limit = 1, cleanup_delay_period = 1, "
+               "max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    node.query(f"SYSTEM STOP CLEANUP {name}")
+    for _ in range(2):
+        node.query(f"INSERT INTO {name} VALUES (1, 'one'), (2, 'two')",
+                   settings={"async_insert": 0, "insert_deduplicate": 0})
+    sources = set(part_names(node, name, active_only=True))
+    assert len(sources) == 2, sources
+    node.query(f"OPTIMIZE TABLE {name} FINAL DEDUPLICATE SETTINGS optimize_throw_if_noop = 1")
+    result, = part_names(node, name, active_only=True)
+    assert result not in sources
+    states = f"SELECT name, _state FROM system.parts WHERE database = 'default' AND table = '{name}'"
+    assert set(node.query(states).splitlines()) == {f"{s}\tOutdated" for s in sources} | {f"{result}\tActive"}
+    trace = _stats()["trace"]
+    life = _life_of(trace, _table_uuid(node, name), prefix)
+    payloads = _cleanup_payloads(node, trace, life, sources | {result}, prefix)
+    assert set(payloads) == sources | {result} and len(set(payloads.values())) == 1, payloads
+
+    def check_result():
+        assert part_names(node, name, active_only=True) == [result]
+        assert node.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\tone\n2\ttwo\n"
+
+    check_result()
+    if recovery == "gc":
+        # Account for all three owners before either source disappears.
+        _wait_until(lambda: _gc_round(node)["status"] == "Ok", timeout=60)
+        algo, digest = payloads[result]
+        key = f"{prefix}blobs/{algo}/{digest[:2]}/{digest}"
+        status, original = store_request("GET", key)
+        assert status == 200 and original, (key, status)
+
+    path = [prefix, f"cas/ns/stream/{life}/_log/"]
+    seen = len(_stats()["trace"])
+    _arm_rules([_rule("PUT", path, "forward"), _rule("PUT", path, "hold"), _rule("PUT", path, "503", count=1000)], prefix)
+    node.query(f"SYSTEM START CLEANUP {name}")
+    parked, = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
+    # Stop the next cleanup iteration while the current one can still exhaust its retry window.
+    try:
+        node.query(f"SYSTEM STOP CLEANUP {name}", timeout=STOP_ATTEMPT_TIMEOUT_S - 1)
+    finally:
+        control_call(cluster.proxy_url, "/release", {"id": parked["id"], "respond": "503"})
+    remaining, = _wait_until(lambda: node.query(
+        f"SELECT name FROM system.parts WHERE database = 'default' AND table = '{name}' "
+        "AND _state = 'Outdated' AND removal_state LIKE '%rolled back%'").split(), timeout=60)
+    trace = _stats()["trace"][seen:]
+    first, = _landed_log_records(trace, life)
+    removed = _cleanup_drop(node, first)
+    assert removed != remaining and {removed, remaining} == sources
+    assert set(part_names(node, name)) == {result, remaining}
+    rejected = [r for r in trace if r["path"] == parked["path"] and r["method"] == "PUT"]
+    assert rejected and all(r["status"] == 503 for r in rejected), _brief(trace)
+    check_result()
+
+    _arm_rules([], prefix)
+    node.query(f"SYSTEM START CLEANUP {name}")
+    # Request _state explicitly: the default system.parts view can hide a source still in Deleting.
+    _wait_until(lambda: node.query(states) == f"{result}\tActive\n", timeout=60)
+    _, second = _landed_log_records(_stats()["trace"][seen:], life)
+    assert second["path"] == parked["path"] and _cleanup_drop(node, second) == remaining
+    assert second["body"] and all(r["body"] == second["body"] for r in rejected)
+    check_result()
+    if recovery == "gc":
+        # A deferred round measures no backlog. Wait for a fold and for the obsolete manifests to disappear.
+        def drained():
+            row = _gc_round(node)
+            if row["status"] != "Ok" or int(row["blobs_pending_delete"]):
+                return False
+            summary = fsck(node, GC_DISK)
+            assert summary["status"] == "Ok" and missing_objects(summary) == 0, summary
+            return summary["manifests_unreferenced"] == "0" and summary["intents_listed"] == "0"
+
+        _wait_until(drained, timeout=120, describe=lambda: fsck(node, GC_DISK))
+        assert store_request("GET", key) == (200, original)
+    else:
+        node.restart_clickhouse()
+    check_result()
+    assert node.query(states) == f"{result}\tActive\n"
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["active", "detached"])
+def test_drop_one_part_by_name_preserves_neighbor(node_stop, detached):
+    node = node_stop
+    name = "drop_one_by_name"
+    _arm_rules([])
+    node.query(_create_sql(name) + ", merge_selector_algorithm = 'Manual', "
+               "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
+               "old_parts_lifetime = 0, remove_empty_parts = 1, cleanup_delay_period = 1, "
+               "max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    for i in (1, 2):
+        node.query(f"INSERT INTO {name} VALUES ({i}, 'shared')", settings={"async_insert": 0})
+    victim, neighbor = node.query(f"SELECT _part FROM {name} ORDER BY id").splitlines()
+    assert victim != neighbor
+    table = f"database = 'default' AND table = '{name}'"
+    archives = f"SELECT name FROM system.detached_parts WHERE {table} ORDER BY name"
+    states = f"SELECT name, _state FROM system.parts WHERE {table}"
+    rows = f"SELECT id, payload FROM {name} ORDER BY id"
+    if detached:
+        for part in (victim, neighbor):
+            node.query(f"ALTER TABLE {name} DETACH PART '{part}'")
+        assert node.query(archives).splitlines() == sorted([victim, neighbor])
+
+    # Compare the manifests that own the files at the time of DROP, including
+    # the detached copies. Different IDs distinguish the rows sharing payload.bin.
+    trace = _stats()["trace"]
+    life = _life_of(trace, _table_uuid(node, name))
+    refs = {f"detached/{part}" if detached else part for part in (victim, neighbor)}
+    payloads = _cleanup_payloads(node, trace, life, refs)
+    assert set(payloads) == refs and len(set(payloads.values())) == 1, payloads
+    if detached:
+        node.query(f"ALTER TABLE {name} DROP DETACHED PART '{victim}' SETTINGS allow_drop_detached = 1")
+    else:
+        node.query(f"ALTER TABLE {name} DROP PART '{victim}'")
+
+    # DROP and DETACH can create empty covering parts. Wait for the originals
+    # and their covers to disappear so neither can mask a stale ref on restart.
+    expected = "" if detached else f"{neighbor}\tActive\n"
+    _wait_until(lambda: node.query(states) == expected, timeout=60, describe=lambda: node.query(states))
+
+    def check_neighbor():
+        assert node.query(states) == expected
+        assert node.query(archives).splitlines() == ([neighbor] if detached else [])
+        assert node.query(rows) == ("" if detached else "2\tshared\n")
+
+    check_neighbor()
+    node.restart_clickhouse()
+    check_neighbor()
+    if detached:
+        node.query(f"ALTER TABLE {name} ATTACH PART '{neighbor}'")
+        assert node.query(archives) == ""
+        assert node.query(rows) == "2\tshared\n"
+
+
 def _lives_with_a_committed_part(node, seen):
     """The namespace lives for which the proxy trace after `seen` has both a part manifest and the ref-log record
     that commits it."""
@@ -824,6 +1705,66 @@ ONE_PART_PER_SECOND = {"max_block_size": 1, "max_insert_block_size": 1, "min_ins
 
 
 ROLLED_BACK_CSN = 2**64 - 1
+
+
+@pytest.mark.parametrize("lost_reply", ["keeper", "ref_log"])
+def test_explicit_commit_recovers_creation_csn(node_stop, lost_reply):
+    """Losing the Keeper decision and losing the CAS metadata acknowledgement are different failures."""
+    node = node_stop
+    name = f"explicit_commit_{lost_reply}"
+    life = _create_with_life(node, name)
+    namespace = _namespace_of(_stats()["trace"], life)
+    session = {"session_id": name}
+    node.http_query(None, data="BEGIN TRANSACTION", params=session)
+    node.http_query(None, data=f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (1, 'first')", params=session)
+    version = f"SELECT name, creation_csn FROM system.parts WHERE database = 'default' AND table = '{name}' AND active"
+    part, unknown = node.query(version).strip().split("\t")
+    assert unknown == "0"
+    rows = f"SELECT id, payload FROM {name}"
+    # Ordinary reads can see an active part before COMMIT. Read through a separate transaction snapshot.
+    snapshot = {"implicit_transaction": 1}
+    assert not node.query(rows, settings=snapshot)
+
+    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
+    if lost_reply == "keeper":
+        # The CSN znode already exists. Ask the client to report the uncertainty instead of waiting for recovery.
+        seen = len(_stats()["trace"])
+        fault = "transaction_force_unknown_state_after_commit"
+        node.query(f"SYSTEM ENABLE FAILPOINT {fault}")
+        try:
+            error = node.http_query_and_get_error(
+                None, data="COMMIT", params={**session, "wait_changes_become_visible_after_commit_mode": "async"})
+            assert "UNKNOWN_STATUS_OF_TRANSACTION" in error and "forced unknown state after commit" in error, error
+        finally:
+            node.query(f"SYSTEM DISABLE FAILPOINT {fault}")
+    else:
+        # Forward the scratch and merged precommits, then lose the reply to the repoint. Check its contents below.
+        _arm(reset=True, modes=["drop_after_forward"], methods=["PUT"], path_substring=path,
+             trace_path_substring=STOP_PREFIX, remaining_faults=1, rules=[_rule("PUT", path, "forward", count=2)])
+        seen = 0
+        node.http_query(None, data="COMMIT", params=session)
+
+    _wait_until(lambda: node.query(rows, settings=snapshot) == "1\tfirst\n", timeout=60)
+    committed = _wait_until(lambda: node.query(version + " AND creation_csn != 0").strip(), timeout=60,
+                            describe=lambda: node.query(version))
+    stored_part, csn = committed.split("\t")
+    assert stored_part == part and 32 < int(csn) < ROLLED_BACK_CSN  # Above Tx::MaxReservedCSN.
+    stats = _stats()
+    trace = stats["trace"][seen:]
+    if lost_reply == "keeper":
+        record, = [r for ref, _, r in _committed_installs(node, trace, life) if ref == part]
+    else:
+        record, = stats["drop_after_forward"]
+        assert record["method"] == "PUT" and record["upstream_status"] == 200, record
+    ops = _log_ops(node, record)
+    assert any(op.get("old_kind") == "committed" and op["old_ref"] == part for op in ops), ops
+    install, = [op for op in ops if op.get("new_kind") == "committed" and op["new_ref"] == part]
+    identity = (namespace, install["new_epoch"], install["new_build"], install["new_ord"])
+    assert f"creation_csn: {csn}" in _written_manifests(node, trace)[identity]
+    # After SIGKILL this node has to reclaim the mount leases of both CAS disks.
+    node.restart_clickhouse(stop_start_wait_sec=180, kill=True)
+    assert node.query(version) == f"{part}\t{csn}\n"
+    assert node.query(rows, settings=snapshot) == "1\tfirst\n"
 
 
 def _rolled_back_installs(node, trace, life, part):
@@ -986,9 +1927,7 @@ def test_manual_gc_kill_preserves_owner_code(node_gc):
     node_gc.query("CREATE TABLE gc_kill (id UInt64) ENGINE = MergeTree ORDER BY id SETTINGS storage_policy = 'cas_gc'")
     node_gc.query("INSERT INTO gc_kill VALUES (1)")
     # The first round adopts a generation; only then does a round's drain read the catalog.
-    first = json.loads(node_gc.http_query("SYSTEM CAS GC RUN {}".format(GC_DISK),
-                                          params={"default_format": "JSONEachRow"}, method="POST"))
-    assert first["status"] in ("Ok", "TooFewChanges"), first
+    _gc_round(node_gc)
     catalog = GC_POOL + "/cas/ref_catalog"
     control_call(cluster.proxy_url, "/config",
              {"rules": [_rule("GET", catalog, "hold")], "trace": True, "trace_path_substring": GC_POOL})
