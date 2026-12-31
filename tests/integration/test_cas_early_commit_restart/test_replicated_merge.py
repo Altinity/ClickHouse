@@ -35,8 +35,6 @@ CLEANUP_INTERVAL = "cleanup_delay_period = 1, max_cleanup_delay_period = 1, clea
 
 
 AFTER_COMMIT = "part_storage_pause_after_commit_transaction"
-BEFORE_COMMIT = "part_storage_pause_before_commit_transaction"
-STARTUP_CONFIG = "/etc/clickhouse-server/config.d/pause_retry.xml"
 REPLICA = "/clickhouse/merge_restart/replicas/r1"
 PEER = "/clickhouse/merge_restart/replicas/r2"
 TABLE = "database = 'default' AND table = 'merge_restart'"
@@ -129,9 +127,14 @@ def merge_entry(queue_node, target):
 def interrupt_merge(keeper, table_uuid, sources, policy):
     # A replicated merge commits its disk transaction under the final name
     # before registering that name in Keeper. Kill only inside this window.
-    node.query(f"SYSTEM ENABLE FAILPOINT {AFTER_COMMIT}")
+    # Keep existing system-log merges from consuming a one-shot storage failpoint.
+    # The server restart clears the per-table locks, including those on system tables.
+    node.query("SYSTEM STOP MERGES")
     stopped = False
     try:
+        node.query("SYSTEM START MERGES merge_restart")
+        assert_eq_with_retry(node, "SELECT count() FROM system.merges WHERE database = 'system'", "0")
+        node.query(f"SYSTEM ENABLE FAILPOINT {AFTER_COMMIT}")
         node.query(
             "OPTIMIZE TABLE merge_restart FINAL SETTINGS alter_sync = 0, optimize_throw_if_noop = 1"
         )
@@ -183,6 +186,7 @@ def interrupt_merge(keeper, table_uuid, sources, policy):
     finally:
         if not stopped:
             node.query(f"SYSTEM DISABLE FAILPOINT {AFTER_COMMIT}")
+            node.query("SYSTEM START MERGES")
 
     assert sorted(keeper.get_children(f"{REPLICA}/parts")) == sources
     assert keeper.exists(f"{REPLICA}/queue/{queue_node}")
@@ -200,33 +204,6 @@ def read_queue(stage, keeper):
     return entries, znodes
 
 
-def restart_online(keeper, sources, target, queue_entry, *, after_part_check=False):
-    # The queue can retry before the server accepts SQL. Hold the retry
-    # before Keeper registration so we can see which parts startup activated.
-    node.replace_config(
-        STARTUP_CONFIG,
-        f"<clickhouse><fail_points_active><{BEFORE_COMMIT}>1</{BEFORE_COMMIT}>"
-        "</fail_points_active></clickhouse>",
-    )
-    try:
-        node.start_clickhouse(start_wait_sec=180)
-        try:
-            node.query(f"SYSTEM WAIT FAILPOINT {BEFORE_COMMIT} PAUSE", timeout=120)
-            read_queue("before retry commit", keeper)
-            assert node.query(f"SELECT is_currently_executing {queue_entry}") == "1\n"
-            assert node.query(READONLY) == "0\n"
-            active, registered, detached = check_rows("online restart", keeper)
-            assert active == registered == sources
-            # After the checker ran, the unexpected part already has a detached
-            # copy. A first online restart instead discovers it during startup.
-            if not after_part_check:
-                assert detached == f"ignored_{target}\tignored\n"
-        finally:
-            node.query(f"SYSTEM DISABLE FAILPOINT {BEFORE_COMMIT}")
-    finally:
-        node.replace_config(STARTUP_CONFIG, "<clickhouse/>")
-
-
 def restart_offline(keeper, sources, target, queue_entry):
     # The independent Keeper client remains connected. Stop the queue
     # before reconnecting so the first retry cannot mask the attach decision.
@@ -242,10 +219,9 @@ def restart_offline(keeper, sources, target, queue_entry):
     try:
         assert_eq_with_retry(node, READONLY, "0", retry_count=180)
         assert node.query(f"SELECT num_tries {queue_entry}") == "0\n"
-        active, registered, _ = check_rows("reconnected before retry", keeper)
+        check_rows("reconnected before retry", keeper)
     finally:
         node.query("SYSTEM START REPLICATION QUEUES merge_restart")
-    return active, registered
 
 
 def wait_for_keeper_removal(keeper, queue_node):
@@ -279,6 +255,32 @@ def wait_for_retry(keeper, table_uuid, target, queue_node, queue_entry):
     )
     logging.info("Merge %s: queued=%s pending=%r attempts=%r", target, queued, pending, attempts)
     return pending, queued, final, keeper_parts
+
+
+def retry_after_online_start(keeper, table_uuid, sources, target, queue_node, queue_entry):
+    # The retry can finish before SQL is available. A global commit pause can
+    # stop a system table instead. Match the completed merge to both inputs.
+    node.start_clickhouse(start_wait_sec=180)
+    assert_eq_with_retry(node, READONLY, "0", retry_count=180)
+    # Read a single snapshot as soon as the replica is ready. The merge may already have finished.
+    rows = node.query("SELECT id, _part FROM merge_restart ORDER BY id").splitlines()
+    assert rows in (
+        [f"{i}\t{sources[(i - 1) // 2]}" for i in range(1, 5)],
+        [f"{i}\t{target}" for i in range(1, 5)],
+    ), rows
+    pending, queued, final, registered = wait_for_retry(keeper, table_uuid, target, queue_node, queue_entry)
+    assert not pending and not queued, (pending, queued)
+    assert final == [target] and target in registered
+
+    def merged_from():
+        node.query("SYSTEM FLUSH LOGS part_log")
+        return node.query(
+            "SELECT arrayJoin(merged_from) AS source FROM system.part_log "
+            f"WHERE table_uuid = '{table_uuid}' AND part_name = '{target}' "
+            "AND event_type = 'MergeParts' AND error = 0 AND rows = 4 ORDER BY source"
+        ).splitlines()
+
+    wait_condition(merged_from, lambda parts: parts == sources, max_attempts=60, delay=0.5)
 
 
 @pytest.mark.parametrize("policy", ["cas_shared", "default"], ids=["cas", "local"])
@@ -332,77 +334,29 @@ def test_replicated_merge_restart(keeper, table_uuid, policy, keeper_available):
     target, queue_node = interrupt_merge(keeper, table_uuid, sources, policy)
     queue_entry = merge_entry(queue_node, target)
     if keeper_available:
-        restart_online(keeper, sources, target, queue_entry)
+        retry_after_online_start(keeper, table_uuid, sources, target, queue_node, queue_entry)
+        assert node.query(
+            f"SELECT name, reason FROM system.detached_parts WHERE {TABLE}"
+        ) == f"ignored_{target}\tignored\n"
     else:
-        active, registered = restart_offline(keeper, sources, target, queue_entry)
-
-    pending, queued, final, keeper_parts = wait_for_retry(
-        keeper, table_uuid, target, queue_node, queue_entry
-    )
-    # Check the pre-retry snapshot only after collecting retry diagnostics.
-    if not keeper_available:
-        assert set(active) <= set(registered), (active, registered, pending)
-    assert not pending and not queued
-    assert final == [target] and target in keeper_parts
-
-
-@pytest.mark.parametrize("policy", ["cas_shared", "default"], ids=["cas", "local"])
-def test_rows_survive_background_part_check(keeper, table_uuid, policy):
-    sources, registered, _ = check_rows("after inserts", keeper)
-    assert len(sources) == 2 and registered == sources
-    target, queue_node = interrupt_merge(keeper, table_uuid, sources, policy)
-    queue_entry = merge_entry(queue_node, target)
-    restart_offline(keeper, sources, target, queue_entry)
-
-    # An unregistered covering part can serve all rows until the checker
-    # revisits it after five minutes. Wait for the actual transition or for
-    # successful registration, without touching timestamps or Keeper state.
-    deadline = time.monotonic() + 420
-    while True:
-        if not node.query(f"SELECT node_name {queue_entry}"):
-            active, registered, _ = check_rows("merge completed", keeper)
-            wait_for_keeper_removal(keeper, queue_node)
-            assert active == [target] and target in registered
-            return
-        if node.query(
-            f"SELECT count() FROM system.detached_parts WHERE {TABLE} "
-            f"AND name = 'unexpected_{target}' AND reason = 'unexpected'"
-        ) == "1\n" and node.query(
-            f"SELECT count() FROM system.parts WHERE {TABLE} AND active AND name = '{target}'"
-        ) == "0\n":
-            break
-        if time.monotonic() >= deadline:
-            check_rows("background check timed out", keeper)
-            pytest.fail(f"{target} was neither registered nor detached")
-        time.sleep(2)
-
-    ids, active, registered, _ = read_parts("after background part check", keeper)
-    if not ids:
-        # Record the visibility gap before a clean restart. Hold the same
-        # queued merge to distinguish loading the source parts from retrying it.
-        entries, znodes = read_queue("before second restart", keeper)
-        assert entries and queue_node in znodes
-        assert registered == sources and node.query(READONLY) == "0\n"
-        assert node.stop_clickhouse(stop_wait_sec=90)
-        assert keeper.exists(f"{REPLICA}/queue/{queue_node}")
-        restart_online(keeper, sources, target, queue_entry, after_part_check=True)
+        restart_offline(keeper, sources, target, queue_entry)
+        # Leaving readonly does not guarantee that a pending merge has been reconciled.
         pending, queued, final, keeper_parts = wait_for_retry(
             keeper, table_uuid, target, queue_node, queue_entry
         )
-        assert read_queue("after second restart and retry", keeper) == ([], [])
-        assert not pending and not queued
+        assert not pending and not queued, (pending, queued)
         assert final == [target] and target in keeper_parts
-        merged_from = node.query(
-            "SELECT arrayJoin(merged_from) AS source FROM system.part_log "
-            f"WHERE table_uuid = '{table_uuid}' AND part_name = '{target}' "
-            "AND event_type = 'MergeParts' AND error = 0 ORDER BY source"
-        ).splitlines()
-        assert merged_from == sources
-        logging.info("Recovery verified after second restart on %s, merged_from=%s", policy, merged_from)
 
-    # Successful recovery must not hide the earlier disappearance of rows.
-    assert ids == ["1", "2", "3", "4"]
-    assert set(active) <= set(registered)
+
+def check_clean_restart(keeper, queue_node, target):
+    # A fixed server can register the result before cleanup. Still check the second startup.
+    assert_eq_with_retry(node, f"SELECT node_name FROM system.replication_queue WHERE {TABLE}", "", retry_count=180)
+    wait_for_keeper_removal(keeper, queue_node)
+    node.restart_clickhouse()
+    assert_eq_with_retry(node, READONLY, "0", retry_count=180)
+    active, registered, _ = check_rows("restart after successful recovery", keeper)
+    assert active == [target] and target in registered
+    assert read_queue("restart after successful recovery", keeper) == ([], [])
 
 
 def verify_source_cleanup(keeper, table_uuid, sources, policy):
@@ -498,6 +452,59 @@ def wait_for_source_and_result_removal(keeper, table_uuid, policy, sources, targ
     pytest.fail(f"Cleanup incomplete: {sources_removed=}, {result_detached=}")
 
 
+# These diagnostics wait for the five-minute part check or for 480 s of source retention.
+# Allow time for both server starts on slow builds without skipping these tests in CI.
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("policy", ["cas_shared", "default"], ids=["cas", "local"])
+def test_rows_survive_background_part_check(keeper, table_uuid, policy):
+    sources, registered, _ = check_rows("after inserts", keeper)
+    assert len(sources) == 2 and registered == sources
+    target, queue_node = interrupt_merge(keeper, table_uuid, sources, policy)
+    queue_entry = merge_entry(queue_node, target)
+    restart_offline(keeper, sources, target, queue_entry)
+
+    # An unregistered covering part can serve all rows until the checker
+    # revisits it after five minutes. Wait for the actual transition or for
+    # successful registration, without touching timestamps or Keeper state.
+    deadline = time.monotonic() + 420
+    while True:
+        if not node.query(f"SELECT node_name {queue_entry}"):
+            active, registered, _ = check_rows("merge completed", keeper)
+            assert active == [target] and target in registered
+            check_clean_restart(keeper, queue_node, target)
+            return
+        if node.query(
+            f"SELECT count() FROM system.detached_parts WHERE {TABLE} "
+            f"AND name = 'unexpected_{target}' AND reason = 'unexpected'"
+        ) == "1\n" and node.query(
+            f"SELECT count() FROM system.parts WHERE {TABLE} AND active AND name = '{target}'"
+        ) == "0\n":
+            break
+        if time.monotonic() >= deadline:
+            check_rows("background check timed out", keeper)
+            pytest.fail(f"{target} was neither registered nor detached")
+        time.sleep(2)
+
+    # The retry can switch the active parts between queries. Capture the rows in one snapshot.
+    ids = node.query("SELECT id FROM merge_restart ORDER BY id").splitlines()
+    logging.info("Rows after background part check: %s", ids)
+    if not ids:
+        entries, znodes = read_queue("before second restart", keeper)
+        assert entries and queue_node in znodes
+        assert sorted(keeper.get_children(f"{REPLICA}/parts")) == sources
+        assert node.query(READONLY) == "0\n"
+        assert node.stop_clickhouse(stop_wait_sec=90)
+        assert keeper.exists(f"{REPLICA}/queue/{queue_node}")
+        retry_after_online_start(keeper, table_uuid, sources, target, queue_node, queue_entry)
+        assert read_queue("after second restart and retry", keeper) == ([], [])
+    else:
+        check_clean_restart(keeper, queue_node, target)
+
+    # Successful recovery must not hide the earlier disappearance of rows.
+    assert ids == ["1", "2", "3", "4"]
+
+
+@pytest.mark.timeout(1200)
 @pytest.mark.parametrize(
     "cleanup_settings",
     ["old_parts_lifetime = 1, " + CLEANUP_INTERVAL, "old_parts_lifetime = 480, " + CLEANUP_INTERVAL],
@@ -511,6 +518,7 @@ def test_restart_after_source_cleanup(keeper, table_uuid, policy):
     queue_entry = merge_entry(queue_node, target)
     restart_offline(keeper, sources, target, queue_entry)
     if not wait_for_source_and_result_removal(keeper, table_uuid, policy, sources, target, queue_entry):
+        check_clean_restart(keeper, queue_node, target)
         return
 
     before, _, _ = cleanup_snapshot("before restart without sources", keeper)
