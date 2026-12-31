@@ -1329,6 +1329,12 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
         case TypeIndex::DateTime:
         case TypeIndex::DateTime64:
             return {"timestamp", true};
+        case TypeIndex::Time:
+            return {"time", true};
+        case TypeIndex::Time64:
+            if (getDecimalScale(*type) <= 6)
+                return {"time", true};
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
         case TypeIndex::String:
             return {"string", true};
         case TypeIndex::UUID:
@@ -1438,6 +1444,8 @@ bool canGetAvroType(const DataTypePtr & type)
             return true;
         case TypeIndex::DateTime64:
             return getDecimalScale(*type) == 6;
+        case TypeIndex::Time64:
+            return getDecimalScale(*type) <= 6;
         case TypeIndex::Nullable:
             return canGetAvroType(assert_cast<const DataTypeNullable &>(*type).getNestedType());
         default:
@@ -1496,13 +1504,21 @@ Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id)
         case TypeIndex::Int32:
         case TypeIndex::Date:
         case TypeIndex::Date32:
-        case TypeIndex::Time:
             return "int";
         case TypeIndex::UInt32:
         case TypeIndex::UInt64:
         case TypeIndex::Int64:
         case TypeIndex::DateTime:
+        case TypeIndex::Time:
             return "long";
+        case TypeIndex::Time64:
+        {
+            auto scale = getDecimalScale(*type);
+            if (scale <= 6)
+                return "long";
+            else
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+        }
         case TypeIndex::DateTime64:
         {
             if (getDecimalScale(*type) != 6)
@@ -1554,6 +1570,27 @@ Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id)
         default:
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
     }
+}
+
+Poco::Dynamic::Var getAvroLogicalType(DataTypePtr type)
+{
+    if (type->isNullable())
+    {
+        auto type_nullable = boost::static_pointer_cast<const DataTypeNullable>(type);
+        return getAvroLogicalType(type_nullable->getNestedType());
+    }
+
+    const WhichDataType which(type);
+    if (which.isTime())
+        return "time-micros";
+    if (which.isTime64())
+    {
+        auto scale = getDecimalScale(*type);
+        if (scale <= 6)
+            return "time-micros";
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported time precision for avro {}({})", type->getName(), scale);
+    }
+    return Poco::Dynamic::Var();
 }
 
 static Poco::JSON::Object::Ptr getPartitionField(
@@ -2988,6 +3025,11 @@ Field normalizePartitionValue(const Field & value, const DataTypePtr & type)
 
     /// ClickHouse used to write a timestamp partition value as a simple long in Avro.
     if (value.getType() == Field::Types::Int64 && WhichDataType(value_type).isDateTime64())
+        return DecimalField<Decimal64>(value.safeGet<Int64>(), getDecimalScale(*value_type));
+
+    /// A manifest may declare a `time` partition value as a plain `long` without the `time-micros` logical type.
+    /// The column is `Time64(6)`, whose ticks are the same microseconds.
+    if (value.getType() == Field::Types::Int64 && WhichDataType(value_type).isTime64())
         return DecimalField<Decimal64>(value.safeGet<Int64>(), getDecimalScale(*value_type));
 
     /// ClickHouse used to write a `boolean` partition value as an Avro `int`.

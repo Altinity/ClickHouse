@@ -36,6 +36,7 @@
 #include <DataTypes/DataTypeNothing.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypeTime64.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/DataTypesDecimal.h>
@@ -610,7 +611,8 @@ Field parseIcebergDefaultValue(
             auto micros = parseIcebergTime(text);
             if (!micros)
                 throwInvalidDefault(value, iceberg_type, field_name);
-            return Field(*micros);
+            /// `getSimpleType` maps `time` to `Time64(6)`, whose ticks are microseconds.
+            return DecimalField<Time64>(Time64(*micros), assert_cast<const DataTypeTime64 &>(*nested_type).getScale());
         }
         if (type_name == f_timestamp || type_name == f_timestamptz || type_name == f_timestamp_ns || type_name == f_timestamptz_ns)
         {
@@ -1604,7 +1606,7 @@ DataTypePtr IcebergSchemaProcessor::getSimpleType(const String & type_name_arg, 
     if (type_name == f_date)
         return make_intrusive<DataTypeDate32>();
     if (type_name == f_time)
-        return make_intrusive<DataTypeInt64>();
+        return make_intrusive<DataTypeTime64>(6);
     if (type_name == f_timestamp)
         return make_intrusive<DataTypeDateTime64>(6);
     if (type_name == f_timestamptz)

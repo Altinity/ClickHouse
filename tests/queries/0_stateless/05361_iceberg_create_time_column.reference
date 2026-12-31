@@ -1,0 +1,14 @@
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(7)
+Unsupported type for iceberg Time64(9)
+id	Int64
+tm	Time64(6)
+tm3	Nullable(Time64(6))
+arr	Array(Time64(6))
+added	Nullable(Time64(6))
+1	12:00:00.000000	12:10:00.123000	['01:02:03.000000']	23:59:59.000000
+2	13:00:00.000000	\N	[]	\N
+2
+1
+2
+1

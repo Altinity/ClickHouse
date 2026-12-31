@@ -16,7 +16,9 @@
 #include <Core/Field.h>
 #include <Core/Types.h>
 #include <DataTypes/DataTypeDateTime64.h>
+#include <DataTypes/DataTypeTime64.h>
 #include <base/Decimal.h>
+#include <base/arithmeticOverflow.h>
 #include <base/types.h>
 
 namespace DB
@@ -158,6 +160,38 @@ public:
                 result_data[i] = hashLong(value_int);
             }
         }
+        else if (which.isTime())
+        {
+            /// Iceberg hashes `time` as the microseconds since midnight. `Time` is `Int32` seconds, so this cannot overflow.
+            for (size_t i = 0; i < input_rows_count; ++i)
+                result_data[i] = hashLong(column->getInt(i) * 1'000'000);
+        }
+        else if (which.isTime64())
+        {
+            const UInt32 scale = getDecimalScale(*type);
+            if (scale > 6)
+                throw Exception(
+                    ErrorCodes::BAD_ARGUMENTS,
+                    "Unsupported scale {} for Time64 in function icebergHash: Iceberg `time` has microsecond precision",
+                    scale);
+
+            const IColumn * wrapper_column = column.get();
+            size_t idx_mask = ~size_t(0);
+            if (const ColumnConst * const_column = checkAndGetColumn<ColumnConst>(column.get()))
+            {
+                wrapper_column = &const_column->getDataColumn();
+                idx_mask = 0;
+            }
+            const auto & source_col = checkAndGetColumn<ColumnTime64>(*wrapper_column);
+            const Int64 multiplier = DataTypeTime64::getScaleMultiplier(6 - scale).value;
+            for (size_t i = 0; i < input_rows_count; ++i)
+            {
+                Int64 microseconds = 0;
+                if (common::mulOverflow(source_col.getElement(i & idx_mask).value, multiplier, microseconds))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Time64 value is out of range for function icebergHash");
+                result_data[i] = hashLong(microseconds);
+            }
+        }
         else if (which.isDecimal())
         {
             const IColumn * wrapper_column = arguments[0].column.get();
@@ -274,7 +308,7 @@ REGISTER_FUNCTION(IcebergHash)
     FunctionDocumentation::Syntax syntax = "icebergHash(value)";
     FunctionDocumentation::Arguments arguments =
     {
-        {"value", "Source value to take the hash of", {"Integer", "Bool", "Decimal", "Float*", "String", "FixedString", "UUID", "Date", "Time", "DateTime"}}
+        {"value", "Source value to take the hash of", {"Integer", "Bool", "Decimal", "Float*", "String", "FixedString", "UUID", "Date", "Time", "Time64", "DateTime"}}
     };
     FunctionDocumentation::ReturnedValue returned_value = {"Returns a 32-bit Murmur3 hash, x86 variant, seeded with 0", {"Int32"}};
     FunctionDocumentation::Examples examples = {{"Example", "SELECT icebergHash(1.0 :: Float32)", "-142385009"}};
@@ -373,7 +407,7 @@ REGISTER_FUNCTION(IcebergBucket)
     FunctionDocumentation::Arguments arguments =
     {
         {"N", "The number of buckets, modulo.", {"const (U)Int*"}},
-        {"value", "The source value to transform.", {"(U)Int*", "Bool", "Decimal", "Float*", "String", "FixedString", "UUID", "Date", "Time", "DateTime"}}
+        {"value", "The source value to transform.", {"(U)Int*", "Bool", "Decimal", "Float*", "String", "FixedString", "UUID", "Date", "Time", "Time64", "DateTime"}}
     };
     FunctionDocumentation::ReturnedValue returned_value = {"Returns a 32-bit hash of the source value.", {"Int32"}};
     FunctionDocumentation::Examples examples = {{"Example", "SELECT icebergBucket(5, 1.0 :: Float32)", "4"}};
