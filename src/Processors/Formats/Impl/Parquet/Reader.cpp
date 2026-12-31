@@ -100,6 +100,7 @@ namespace ProfileEvents
     extern const Event ParquetTopKRowGroupsBoundedByDictionary;
     extern const Event ParquetMetadataCacheOffsetIndexHits;
     extern const Event ParquetMetadataCacheColumnIndexHits;
+    extern const Event ParquetFooterSecondRead;
 }
 
 namespace DB::Parquet
@@ -389,7 +390,7 @@ void Reader::init(const ReadOptions & options_, const Block & sample_block_, For
 
 const parq::FileMetaData Reader::empty_file_metadata{};
 
-std::shared_ptr<const FileFooter> Reader::readFileFooter(Prefetcher & prefetcher, size_t footer_read_size)
+std::shared_ptr<const FileFooter> Reader::readFileFooter(Prefetcher & prefetcher, size_t footer_read_size, size_t footer_size_hint, bool retain_tail)
 {
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::ParquetFooterReadMicroseconds);
 
@@ -403,17 +404,22 @@ std::shared_ptr<const FileFooter> Reader::readFileFooter(Prefetcher & prefetcher
         throw Exception(ErrorCodes::INCORRECT_DATA, "Parquet file too short: {} bytes", file_size);
 
     /// A second read of a local file or a locally cached tail is cheap; elsewhere one adaptive-size read usually covers the footer.
+    /// If the caller knows better how large the footer is (e.g. from Iceberg manifest statistics), it can only
+    /// widen the default tail, so that a wide file or a file with many row groups does not need a second read.
     if (footer_read_size == 0)
     {
         const size_t adaptive_read_size = std::min(file_size, std::clamp<size_t>(file_size / 100, 128ul << 10, 2ul << 20));
         const bool second_read_is_cheap = prefetcher.isLocalFile()
             || prefetcher.isRangeCachedLocally(file_size - adaptive_read_size, adaptive_read_size);
         footer_read_size = second_read_is_cheap ? 64ul << 10 : adaptive_read_size;
+        footer_read_size = std::max(footer_read_size, footer_size_hint);
     }
     /// The read must cover at least the 8-byte trailer (metadata size + magic) so the offsets below
     /// don't underflow; an explicit `footer_read_size` smaller than that is bumped up to 8.
     size_t initial_read_size = std::min(file_size, std::max<size_t>(footer_read_size, 8));
-    PODArray<char> buf(initial_read_size);
+    /// Padded because the part of it that precedes the footer can be retained by `prefetcher` and served as the data
+    /// of ranges, and the readers rely on the padding of the data.
+    PaddedPODArray<char> buf(initial_read_size);
     prefetcher.readSync(buf.data(), initial_read_size, file_size - initial_read_size);
 
     if (memcmp(buf.data() + initial_read_size - 4, "PAR1", 4) != 0)
@@ -426,8 +432,10 @@ std::shared_ptr<const FileFooter> Reader::readFileFooter(Prefetcher & prefetcher
 
     size_t metadata_size = size_t(metadata_size_i32);
     auto footer = std::make_shared<FileFooter>();
+    size_t buf_offset = 0;
     if (metadata_size + 8 > initial_read_size)
     {
+        ProfileEvents::increment(ProfileEvents::ParquetFooterSecondRead);
         size_t remaining_bytes_to_read = metadata_size + 8 - initial_read_size;
         footer->serialized.resize(metadata_size);
         memcpy(footer->serialized.data() + remaining_bytes_to_read, buf.data(), initial_read_size - 8);
@@ -435,13 +443,31 @@ std::shared_ptr<const FileFooter> Reader::readFileFooter(Prefetcher & prefetcher
     }
     else
     {
-        footer->serialized.assign(buf.data() + initial_read_size - 8 - metadata_size, metadata_size);
+        buf_offset = initial_read_size - 8 - metadata_size;
+        footer->serialized.assign(buf.data() + buf_offset, metadata_size);
     }
 
     deserializeFileMetaDataWithoutColumnChunks(
         footer->metadata, footer->serialized.data(), footer->serialized.size(), footer->column_chunk_offsets);
     checkSchemaElementEnums(footer->metadata);
     checkSchemaTree(footer->metadata);
+
+    /// If the footer fit into the tail we read (`buf_offset` is 0 otherwise), the tail also holds what precedes the
+    /// footer: the Column Index and Offset Index. Retain the last part of that, so the ranges registered for those
+    /// indexes are served from memory rather than read again. Only the bytes closest to the footer are kept, at most
+    /// `max_retained_tail_size`: the retained chunk lives as long as the reader, and an explicit
+    /// `input_format_parquet_footer_read_size` can make the tail arbitrarily large. Nothing to retain if the footer
+    /// begins at the start of the tail. Only a caller that goes on to register ranges in `prefetcher` has a use for it.
+    if (retain_tail && buf_offset > 0)
+    {
+        size_t retained_length = std::min(buf_offset, Prefetcher::max_retained_tail_size);
+        size_t retained_offset = buf_offset - retained_length;
+        /// The footer is already parsed, and the bytes [retained_offset, buf_offset) lie before it, so this does not
+        /// overwrite anything that is still needed. The buffer is moved to the prefetcher, which drops the rest of it.
+        memmove(buf.data(), buf.data() + retained_offset, retained_length);
+        prefetcher.retainTail(std::move(buf), retained_length, file_size - initial_read_size + retained_offset);
+    }
+
     return footer;
 }
 

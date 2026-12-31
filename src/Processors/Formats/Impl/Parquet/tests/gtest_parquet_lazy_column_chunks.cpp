@@ -665,7 +665,7 @@ TEST(ParquetLazyColumnChunks, ReaderParsesOnlyItsColumns)
         ReadBufferFromMemory in(file.data(), file.size());
         Prefetcher prefetcher;
         prefetcher.init(&in, ReadOptions{}, /*parser_shared_resources_=*/ nullptr);
-        auto file_footer = Reader::readFileFooter(prefetcher, footer_read_size);
+        auto file_footer = Reader::readFileFooter(prefetcher, footer_read_size, /*footer_size_hint=*/ 0, /*retain_tail=*/ false);
         EXPECT_EQ(file_footer->serialized, footer);
 
         Reader reader;
