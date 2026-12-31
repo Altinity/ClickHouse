@@ -39,6 +39,7 @@
 #include <Processors/QueryPlan/QueryPlanVisitor.h>
 #include <Processors/QueryPlan/ReadFromLocalReplica.h>
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
+#include <Processors/QueryPlan/ReadFromObjectStorageStep.h>
 #include <Processors/QueryPlan/ReadFromParallelReplicas.h>
 #include <Processors/QueryPlan/ReadFromRemote.h>
 #include <Processors/QueryPlan/SortingStep.h>
@@ -204,6 +205,21 @@ static bool subtreeHasNonClonableSets(const QueryPlan::Node * node)
     return false;
 }
 
+/// `ReadFromObjectStorageStep` is serializable for `make_distributed_plan`, whose workers are trusted. A fragment
+/// with it cannot be shipped with plan-based parallel replicas: the replica receives the fragment in the client
+/// `QueryPlan` packet, deserializes it as untrusted (see `TCPHandler::receiveQueryPlan`), and rejects the step.
+static bool subtreeHasObjectStorageRead(const QueryPlan::Node * node)
+{
+    if (!node)
+        return false;
+    if (typeid_cast<const ReadFromObjectStorageStep *>(node->step.get()))
+        return true;
+    for (const auto * child : node->children)
+        if (subtreeHasObjectStorageRead(child))
+            return true;
+    return false;
+}
+
 /// A fragment is cloned and then serialized, so every step in it must be serializable. Checking that
 /// generically (instead of enumerating step types) keeps new non-serializable steps out automatically:
 /// a prepared-lookup join (JoinStepLogicalLookup) and correlated-subquery decorrelation (which buffers a
@@ -214,6 +230,12 @@ static bool subtreeIsShippable(const QueryPlan::Node * node)
     /// `QueryPlan::cloneSubtree` rejects a `DelayedCreatingSetsStep` holding single-use set sources.
     if (subtreeHasNonClonableSets(node))
         return false;
+
+    if (subtreeHasObjectStorageRead(node))
+    {
+        LOG_DEBUG(getLogger("ApplyParallelReplicas"), "Keeping the plan fragment local: it reads from object storage");
+        return false;
+    }
 
     const auto ignore_split_marker
         = [](const IQueryPlanStep & step) { return typeid_cast<const ParallelReplicasSplitStep *>(&step) != nullptr; };
