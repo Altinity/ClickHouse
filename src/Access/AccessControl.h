@@ -52,6 +52,7 @@ class SettingsProfileElements;
 class ClientInfo;
 class ExternalAuthenticators;
 class OneTimePasswordUsageTracker;
+struct ConnectionTimeouts;
 struct Settings;
 
 
@@ -94,6 +95,8 @@ public:
 
     /// Adds LDAPAccessStorage which allows querying remote LDAP server for user info.
     void addLDAPStorage(const String & storage_name_, const Poco::Util::AbstractConfiguration & config_, const String & prefix_);
+
+    void addTokenStorage(const String & storage_name_, const Poco::Util::AbstractConfiguration & config_, const String & prefix_);
 
     void addReplicatedStorage(const String & storage_name,
                               const String & zookeeper_path,
@@ -146,7 +149,7 @@ public:
     /// Returns the storage `restoreFromBackup` restores access entities into.
     StoragePtr getStorageForRestore();
 
-    void setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config);
+    void setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config, const ConnectionTimeouts & token_http_timeouts);
 
     /// Sets the default profile's name.
     /// The default profile's settings are always applied before any other profile's.
@@ -330,6 +333,10 @@ public:
     bool getAllowPrivatePreviewTierSettings() const;
     bool getAllowBetaTierSettings() const;
 
+    /// Controls whether token-based auth is enabled.
+    void setTokenAuthEnabled(bool enable);
+    bool isTokenAuthEnabled() const;
+
 private:
     class ContextAccessCache;
     class CustomSettingsPrefixes;
@@ -401,6 +408,7 @@ private:
     std::atomic_bool enable_read_write_grants = false;
     std::atomic_bool allow_impersonate_user = false;
     std::atomic_bool readonly_restricts_set_role = false;
+    std::atomic_bool enable_token_auth = true;
 };
 
 }

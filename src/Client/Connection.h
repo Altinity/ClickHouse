@@ -303,6 +303,7 @@ private:
     UInt64 worker_cluster_function_protocol_version = 0;
     /// A server below `DBMS_MIN_REVISION_WITH_QUERY_PLAN_SERIALIZATION` sends nothing, so its maximum version is 0.
     QueryPlanSerializationCapabilities server_query_plan_serialization_capabilities = QueryPlanSerializationCapabilities::legacyPeer(0);
+    UInt64 server_antalya_protocol_version = 0;
     String server_timezone;
     String server_display_name;
     SettingsChanges settings_from_server;

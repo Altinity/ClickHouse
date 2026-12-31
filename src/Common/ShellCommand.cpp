@@ -120,7 +120,7 @@ namespace
     /// What the child writes to the parent if it cannot run the program.
     struct ChildFailure
     {
-        int fd; /// The descriptor that `dup2` could not set up, or -1 if `execv` failed.
+        int fd; /// The descriptor that `dup2` could not set up, -1 if `execv` failed, or -2 if `setpgid` failed.
         int error;
     };
 
@@ -410,6 +410,9 @@ std::unique_ptr<ShellCommand> ShellCommand::executeImpl(
         sigprocmask(0, nullptr, &mask); // NOLINT(concurrency-mt-unsafe)
         sigprocmask(SIG_UNBLOCK, &mask, nullptr); // NOLINT(concurrency-mt-unsafe)
 
+        if (config.new_process_group && setpgid(0, 0) != 0)
+            reportChildFailure(pipe_child_failure.fds_rw[1], -2);
+
         execv(filename, argv);
         /// If the process is running, then `execv` does not return here.
 
@@ -436,6 +439,8 @@ std::unique_ptr<ShellCommand> ShellCommand::executeImpl(
         while (-1 == waitpid(pid, &status, 0) && errno == EINTR) {}
         res->pid = -1;
 
+        if (failure.fd == -2)
+            ErrnoException::throwWithErrno(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, failure.error, "Cannot setpgid in child process");
         if (failure.fd == -1)
             ErrnoException::throwWithErrno(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS, failure.error, "Cannot execute {}", filename);
         ErrnoException::throwWithErrno(

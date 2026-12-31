@@ -572,6 +572,21 @@ bool JWTProviderOptions::empty() const
         && device_authorization_endpoint.empty() && token_endpoint.empty() && client_auth_method.empty();
 }
 
+bool JWTProvider::isJWT(const std::string & token)
+{
+    if (token.empty())
+        return false;
+    try
+    {
+        jwt::decode(token);
+        return true;
+    }
+    catch (const std::exception &)
+    {
+        return false;
+    }
+}
+
 std::unique_ptr<JWTProvider> createJwtProvider(
     JWTProviderOptions options,
     const std::string & host,

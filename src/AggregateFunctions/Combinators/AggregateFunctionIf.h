@@ -72,6 +72,11 @@ public:
         return nested_func->getNormalizedStateType();
     }
 
+    bool stateIsIndependentOfNullability() const override
+    {
+        return nested_func->stateIsIndependentOfNullability();
+    }
+
     bool isVersioned() const override
     {
         return nested_func->isVersioned();

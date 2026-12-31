@@ -18,6 +18,7 @@
 #include <Access/RowPolicyCache.h>
 #include <Access/SettingsConstraints.h>
 #include <Access/SettingsProfilesCache.h>
+#include <Access/TokenAccessStorage.h>
 #include <Access/User.h>
 #include <Access/UsersConfigAccessStorage.h>
 #include <Access/resolveEffectiveSettings.h>
@@ -62,6 +63,7 @@ namespace ErrorCodes
     extern const int CANNOT_COMPILE_REGEXP;
     extern const int BAD_ARGUMENTS;
     extern const int ACCESS_ENTITY_ALREADY_EXISTS;
+    extern const int INVALID_CONFIG_PARAMETER;
 }
 
 namespace FailPoints
@@ -362,6 +364,8 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
     setDefaultPasswordTypeFromConfig(config_.getString("default_password_type", "sha256_password"));
     setPasswordComplexityRulesFromConfig(config_);
 
+    setTokenAuthEnabled(config_.getBool("enable_token_auth", true));
+
     setBcryptWorkfactor(config_.getInt("bcrypt_workfactor", 12));
 
     /// Optional improvements in access control system.
@@ -524,6 +528,12 @@ void AccessControl::addLDAPStorage(const String & storage_name_, const Poco::Uti
     LOG_DEBUG(getLogger(), "Added {} access storage '{}', LDAP server name: {}", String(new_storage->getStorageType()), new_storage->getStorageName(), new_storage->getLDAPServerName());
 }
 
+void AccessControl::addTokenStorage(const String & storage_name_, const Poco::Util::AbstractConfiguration & config_, const String & prefix_)
+{
+    auto new_storage = std::make_shared<TokenAccessStorage>(storage_name_, *this, config_, prefix_);
+    addStorage(new_storage);
+    LOG_DEBUG(getLogger(), "Added {} access storage '{}'", String(new_storage->getStorageType()), new_storage->getStorageName());
+}
 
 void AccessControl::addStoragesFromUserDirectoriesConfig(
     const Poco::Util::AbstractConfiguration & config,
@@ -535,6 +545,8 @@ void AccessControl::addStoragesFromUserDirectoriesConfig(
 {
     Strings keys_in_user_directories;
     config.keys(key, keys_in_user_directories);
+
+    bool has_token_storage = false;
 
     for (const String & key_in_user_directories : keys_in_user_directories)
     {
@@ -549,6 +561,8 @@ void AccessControl::addStoragesFromUserDirectoriesConfig(
             type = DiskAccessStorage::STORAGE_TYPE;
         else if (type == "ldap")
             type = LDAPAccessStorage::STORAGE_TYPE;
+        else if (type == "token")
+            type = TokenAccessStorage::STORAGE_TYPE;
 
         String name = config.getString(prefix + ".name", type);
 
@@ -581,6 +595,20 @@ void AccessControl::addStoragesFromUserDirectoriesConfig(
             String zookeeper_path = config.getString(prefix + ".zookeeper_path");
             bool allow_backup = config.getBool(prefix + ".allow_backup", true);
             addReplicatedStorage(name, zookeeper_path, get_zookeeper_function, allow_backup);
+        }
+        else if (type == TokenAccessStorage::STORAGE_TYPE)
+        {
+            if (!isTokenAuthEnabled())
+            {
+                LOG_INFO(getLogger(), "Token authentication is disabled, skipping token user directory '{}'", name);
+                continue;
+            }
+
+            if (has_token_storage)
+                throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, "Only one `token` section can be defined.");
+
+            addTokenStorage(name, config, prefix);
+            has_token_storage = true;
         }
         else
             throw Exception(ErrorCodes::UNKNOWN_ELEMENT_IN_CONFIG, "Unknown storage type '{}' at {} in config", type, prefix);
@@ -1060,9 +1088,15 @@ void AccessControl::restoreFromBackup(RestorerFromBackup & restorer, const Strin
         });
 }
 
-void AccessControl::setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config)
+void AccessControl::setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config, const ConnectionTimeouts & token_http_timeouts)
 {
-    external_authenticators->setConfiguration(config, getLogger());
+    /// Re-read `enable_token_auth` on every config reload. `setupFromMainConfig`
+    /// runs only once at startup, so without this re-sync flipping the flag in
+    /// the config and triggering a reload would silently leave the previous
+    /// value in place -- operators who toggle token auth off in response to an
+    /// IdP outage or a credential leak would see no effect until restart.
+    setTokenAuthEnabled(config.getBool("enable_token_auth", true));
+    external_authenticators->setConfiguration(config, getLogger(), token_http_timeouts, isTokenAuthEnabled());
 }
 
 
@@ -1365,5 +1399,15 @@ bool AccessControl::getAllowPrivatePreviewTierSettings() const
 bool AccessControl::getAllowBetaTierSettings() const
 {
     return allow_beta_tier_settings;
+}
+
+void AccessControl::setTokenAuthEnabled(bool enable)
+{
+    enable_token_auth = enable;
+}
+
+bool AccessControl::isTokenAuthEnabled() const
+{
+    return enable_token_auth;
 }
 }

@@ -37,7 +37,9 @@
 #include <Common/OpenSSLHelpers.h>
 #include <Common/formatReadable.h>
 #include <Common/randomSeed.h>
+#include <Core/AntalyaProtocol.h>
 #include <Core/Block.h>
+#include <Core/Protocol.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/QueryProcessingStage.h>
 #include <Interpreters/ClientInfo.h>
@@ -99,6 +101,9 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int TOO_LARGE_ARRAY_SIZE;
+#if USE_JWT_CPP && USE_SSL
+    extern const int AUTHENTICATION_FAILED;
+#endif
 }
 
 Connection::~Connection()
@@ -328,6 +333,24 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             && message.contains(current_resolved_address->toString());
     };
 
+#if USE_JWT_CPP && USE_SSL
+    /// Skip fetch when current JWT is still usable; opaque tokens and JWTs without
+    /// a usable `exp` claim are refreshed reactively on rejection below.
+    if (jwt_provider && jwt.empty())
+    {
+        jwt = jwt_provider->getJWT();
+    }
+    else if (jwt_provider && JWTProvider::isJWT(jwt))
+    {
+        const Poco::Timestamp expiry = JWTProvider::getJwtExpiry(jwt);
+        const Poco::Timestamp refresh_threshold = Poco::Timestamp() + Poco::Timespan(30, 0);
+        if (expiry > Poco::Timestamp(0) && expiry < refresh_threshold)
+            jwt = jwt_provider->getJWT();
+    }
+
+    bool jwt_retried_on_rejection = false;
+#endif
+
     ProfileEvents::increment(ProfileEvents::DistributedConnectionConnectCount);
 
     /// Remove the possibly stale entries from the DNS cache. The local `bind_host` too: a client
@@ -340,6 +363,9 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             DNSResolver::instance().removeHostFromCache(bind_host);
     };
 
+#if USE_JWT_CPP && USE_SSL
+retry_handshake_with_fresh_jwt:
+#endif
     try
     {
         LOG_TRACE(log_wrapper.get(), "Connecting. Database: {}. User: {}{}{}. Bind_Host: {}",
@@ -450,8 +476,11 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
         if (proto_recv_chunked == "chunked")
             in->enableChunked();
 
-        LOG_TRACE(log_wrapper.get(), "Connected to {} server version {}.{}.{}.",
-            server_name, server_version_major, server_version_minor, server_version_patch);
+        LOG_TRACE(log_wrapper.get(), "Connected to {} server version {}.{}.{}{}.",
+            server_name, server_version_major, server_version_minor, server_version_patch,
+            (server_antalya_protocol_version > 0
+                ? ", Antalya protocol: " + std::to_string(server_antalya_protocol_version)
+                : ""));
 
         /// Now that the handshake is complete, use the regular timeouts
         socket->setReceiveTimeout(timeouts.receive_timeout);
@@ -468,6 +497,23 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             e.addMessage("({})", getDescription(/*with_extra*/ true));
         throw;
     }
+#if USE_JWT_CPP && USE_SSL
+    catch (DB::Exception & e)
+    {
+        disconnect();
+
+        if (e.code() == ErrorCodes::AUTHENTICATION_FAILED && jwt_provider && !jwt_retried_on_rejection)
+        {
+            LOG_DEBUG(log_wrapper.get(),
+                "Server rejected JWT during handshake, fetching a fresh token and retrying once");
+            jwt_retried_on_rejection = true;
+            jwt = jwt_provider->getJWT();
+            goto retry_handshake_with_fresh_jwt;
+        }
+
+        throw;
+    }
+#endif
     catch (Poco::Net::NetException & e)
     {
         disconnect();
@@ -574,7 +620,7 @@ void Connection::sendHello()
                         "Parameters 'default_database', 'user' and 'password' must not contain ASCII control characters");
 
     writeVarUInt(Protocol::Client::Hello, *out);
-    writeStringBinary(std::string(VERSION_NAME) + " " + client_name, *out);
+    writeStringBinary(AntalyaProtocol::appendMarker(std::string(VERSION_NAME) + " " + client_name), *out);
     writeVarUInt(VERSION_MAJOR, *out);
     writeVarUInt(VERSION_MINOR, *out);
     // NOTE For backward compatibility of the protocol, client cannot send its version_patch.
@@ -705,6 +751,7 @@ void Connection::receiveHello()
     {
         readStringBinary(server_name, *in, DBMS_MAX_HELLO_STRING_SIZE);
         sanitizeUntrustedServerString(server_name);
+        server_antalya_protocol_version = AntalyaProtocol::parseMarker(server_name);
         readVarUInt(server_version_major, *in);
         readVarUInt(server_version_minor, *in);
         readVarUInt(server_revision, *in);
@@ -1053,7 +1100,7 @@ void Connection::reconnectIfNeeded(const ConnectionTimeouts & timeouts)
 void Connection::reconnectIfNeededImpl(const ConnectionTimeouts & timeouts, bool reconnect_allowed)
 {
 #if USE_JWT_CPP && USE_SSL
-    if (jwt_provider && !jwt.empty())
+    if (jwt_provider && !jwt.empty() && jwt_provider->renewsTokenBeforeQuery())
     {
         if (JWTProvider::getJwtExpiry(jwt) < (Poco::Timestamp() + Poco::Timespan(30, 0)))
         {

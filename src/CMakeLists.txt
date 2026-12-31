@@ -796,10 +796,6 @@ target_link_libraries(
         clickhouse_common_io
 )
 
-if (TARGET ch_contrib::jwt-cpp)
-    target_link_libraries(clickhouse_common_io PUBLIC ch_contrib::jwt-cpp)
-endif()
-
 if (TARGET ch::mysqlxx)
     target_link_libraries(dbms PUBLIC ch::mysqlxx)
 endif()
@@ -1161,7 +1157,3 @@ if (ENABLE_TESTS)
         dbms
     )
 endif ()
-
-if (TARGET ch_contrib::jwt-cpp)
-    add_object_library(clickhouse_client_jwt Client/jwt)
-endif()

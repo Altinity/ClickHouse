@@ -12,6 +12,7 @@
 #include <Compression/CompressedWriteBuffer.h>
 #include <Compression/CompressionFactory.h>
 #include <Compression/chooseNetworkCompressionCodec.h>
+#include <Core/AntalyaProtocol.h>
 #include <Core/Block.h>
 #include <Core/NativeProtocolHandshake.h>
 #include <Core/ProtocolDefines.h>
@@ -48,6 +49,7 @@
 #include <base/scope_guard.h>
 #include <Poco/Net/SocketAddress.h>
 #include <Poco/Util/LayeredConfiguration.h>
+#include <Access/ExternalAuthenticators.h>
 #include <Common/CurrentMemoryTracker.h>
 #include <Common/OpenTelemetryTraceContext.h>
 #include <Common/CurrentMetrics.h>
@@ -2324,6 +2326,7 @@ void TCPHandler::receiveHello()
 
     NativeProtocolHandshake::readClientHello(
         *in, client_name, client_version_major, client_version_minor, client_tcp_protocol_version, default_database, user, password);
+    client_antalya_protocol_version = AntalyaProtocol::parseMarker(client_name);
 
     /// An empty user name means the default session user: the `default_session_user`
     /// server setting, possibly overridden for this listener in the `protocols` section.
@@ -2424,6 +2427,10 @@ void TCPHandler::receiveHello()
     if (is_ssh_based_auth)
         user.erase(0, std::string_view(EncodedUserInfo::SSH_KEY_AUTHENTICAION_MARKER).size());
 
+    is_jwt_based_auth = user.starts_with(EncodedUserInfo::JWT_AUTHENTICAION_MARKER);
+    if (is_jwt_based_auth)
+        user.erase(0, std::string_view(EncodedUserInfo::JWT_AUTHENTICAION_MARKER).size());
+
     session = makeSession();
     const auto & client_info = session->getClientInfo();
 
@@ -2502,6 +2509,28 @@ void TCPHandler::receiveHello()
     }
 #endif
 
+    if (is_jwt_based_auth)
+    {
+        const auto & access_control = server.context()->getAccessControl();
+        if (!access_control.isTokenAuthEnabled())
+            throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Token authentication is disabled");
+
+        auto credentials = TokenCredentials(password);
+
+        const auto & external_authenticators = access_control.getExternalAuthenticators();
+
+        /// Pre-user-lookup token validation. Pass `prime_cache_on_success=false`
+        /// so this unconstrained call (no processor pin, no JWT claims) does not
+        /// populate the token cache; the per-user authentication path is the only
+        /// site allowed to populate it, after applying the user's pinned processor
+        /// and per-user claims. See `ExternalAuthenticators::checkTokenCredentials`.
+        if (!external_authenticators.checkTokenCredentials(credentials, /*processor_name=*/"", /*jwt_claims=*/"", /*prime_cache_on_success=*/false))
+            throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Token is invalid");
+
+        session->authenticate(credentials, getClientAddress(client_info), socket().peerAddress());
+        return;
+    }
+
     session->authenticate(user, password, getClientAddress(client_info), socket().peerAddress());
 }
 
@@ -2526,7 +2555,7 @@ void TCPHandler::receiveAddendum()
 void TCPHandler::sendHello()
 {
     writeVarUInt(Protocol::Server::Hello, *out);
-    writeStringBinary(VERSION_NAME, *out);
+    writeStringBinary(AntalyaProtocol::appendMarker(VERSION_NAME), *out);
     writeVarUInt(VERSION_MAJOR, *out);
     writeVarUInt(VERSION_MINOR, *out);
     writeVarUInt(DBMS_TCP_PROTOCOL_VERSION, *out);
