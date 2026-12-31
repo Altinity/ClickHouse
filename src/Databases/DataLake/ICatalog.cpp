@@ -532,6 +532,16 @@ void ICatalog::createTableAtDefaultLocation(const String & /*namespace_name*/, c
     throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "createTableAtDefaultLocation is not implemented");
 }
 
+void ICatalog::createView(
+    const String & /*namespace_name*/,
+    const String & /*view_name*/,
+    Poco::JSON::Object::Ptr /*schema*/,
+    const String & /*sql*/,
+    const String & /*comment*/) const
+{
+    throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "createView is not implemented");
+}
+
 void ICatalog::createNamespaceIfNotExists(const String & /*namespace_name*/) const
 {
     throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "createNamespaceIfNotExists is not implemented");

@@ -3437,6 +3437,19 @@ bool InterpreterCreateQuery::doCreateTable(ASTCreateQuery & create,
             return false;
         if (create.replace_view)
         {
+            /// The drop below would delete a table of the external catalog, which other engines use too, so replace only a view.
+            /// A table that cannot be loaded is not known to be a view.
+            if (database->isDatalakeCatalog())
+            {
+                const auto existing = database->tryGetTable(create.getTable(), getContext());
+                if (!existing || !existing->isView())
+                    throw Exception(
+                        ErrorCodes::TABLE_ALREADY_EXISTS,
+                        "Cannot replace {}.{} with a view: it is a table of the data lake catalog, not a view",
+                        backQuoteIfNeed(create.getDatabase()),
+                        backQuoteIfNeed(create.getTable()));
+            }
+
             /// when executing CREATE OR REPLACE VIEW, drop current existing view
             auto drop_ast = make_intrusive<ASTDropQuery>();
             drop_ast->setDatabase(create.getDatabase());
