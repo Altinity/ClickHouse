@@ -1,0 +1,1679 @@
+{
+ "uid": "cas-sql-incident",
+ "title": "CAS incident and requests (SQL)",
+ "description": "Object-store requests, errors, lease and fence events, and filters to find one part, table, blob or query.",
+ "tags": [
+  "cas",
+  "sql"
+ ],
+ "schemaVersion": 39,
+ "version": 1,
+ "editable": true,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "browser",
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
+ },
+ "links": [
+  {
+   "asDropdown": false,
+   "icon": "external link",
+   "includeVars": true,
+   "keepTime": true,
+   "tags": [
+    "cas",
+    "sql"
+   ],
+   "targetBlank": false,
+   "title": "CAS dashboards",
+   "type": "dashboards"
+  }
+ ],
+ "templating": {
+  "list": [
+   {
+    "name": "ds",
+    "label": "ClickHouse",
+    "type": "datasource",
+    "query": "vertamedia-clickhouse-datasource",
+    "refresh": 1,
+    "current": {},
+    "hide": 0,
+    "includeAll": false,
+    "multi": false,
+    "options": []
+   },
+   {
+    "name": "cluster",
+    "label": "Cluster",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT DISTINCT cluster FROM system.clusters ORDER BY cluster",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": false,
+    "multi": false,
+    "current": {},
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "disk",
+    "label": "CAS disk",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT DISTINCT disk_name FROM clusterAllReplicas('$cluster', system.cas_disks) ORDER BY disk_name",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "host",
+    "label": "Server",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT DISTINCT FQDN() FROM clusterAllReplicas('$cluster', system.one) ORDER BY 1",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "ns",
+    "label": "Namespace / table UUID contains",
+    "type": "textbox",
+    "query": "",
+    "current": {
+     "text": "",
+     "value": ""
+    },
+    "options": [],
+    "hide": 0
+   },
+   {
+    "name": "part",
+    "label": "Part name (ref_name or old_ref_name)",
+    "type": "textbox",
+    "query": "",
+    "current": {
+     "text": "",
+     "value": ""
+    },
+    "options": [],
+    "hide": 0
+   },
+   {
+    "name": "blob",
+    "label": "Blob hash contains",
+    "type": "textbox",
+    "query": "",
+    "current": {
+     "text": "",
+     "value": ""
+    },
+    "options": [],
+    "hide": 0
+   },
+   {
+    "name": "qid",
+    "label": "query_id",
+    "type": "textbox",
+    "query": "",
+    "current": {
+     "text": "",
+     "value": ""
+    },
+    "options": [],
+    "hide": 0
+   },
+   {
+    "name": "etype",
+    "label": "cas_log event_type",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT DISTINCT event_type FROM clusterAllReplicas('$cluster', system.cas_log) ORDER BY 1",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   },
+   {
+    "name": "cstatus",
+    "label": "cas_log status",
+    "type": "query",
+    "datasource": {
+     "type": "vertamedia-clickhouse-datasource",
+     "uid": "${ds}"
+    },
+    "query": "SELECT arrayJoin(['Ok','Skipped','Conflict','Deferred','Failed'])",
+    "refresh": 2,
+    "sort": 1,
+    "includeAll": true,
+    "multi": true,
+    "current": {
+     "selected": true,
+     "text": [
+      "All"
+     ],
+     "value": [
+      "$__all"
+     ]
+    },
+    "options": [],
+    "regex": "",
+    "hide": 0
+   }
+  ]
+ },
+ "panels": [
+  {
+   "type": "row",
+   "title": "Object-store requests",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "id": 1
+  },
+  {
+   "type": "table",
+   "title": "CAS requests with errors or conflicts since start",
+   "description": "Cumulative counts of backend primitive calls that ended in error or conflict. Counts calls, not HTTP requests; retries inside the client are not seen. No history table exists for dimensional metrics: for rates use the Prometheus set. Empty when no request failed since the server started.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT hostName() AS server, labels['object'] AS object, labels['request'] AS request, labels['outcome'] AS outcome, value\nFROM clusterAllReplicas('$cluster', system.dimensional_metrics)\nWHERE metric = 'cas_requests_total' AND outcome IN ('error', 'conflict') AND value > 0\nORDER BY value DESC\nLIMIT 100",
+     "rawQuery": "SELECT hostName() AS server, labels['object'] AS object, labels['request'] AS request, labels['outcome'] AS outcome, value\nFROM clusterAllReplicas('$cluster', system.dimensional_metrics)\nWHERE metric = 'cas_requests_total' AND outcome IN ('error', 'conflict') AND value > 0\nORDER BY value DESC\nLIMIT 100",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 2,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 1
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "S3 requests per second, by kind",
+   "description": "Object-store requests of this server, by kind: GET, HEAD, PUT, LIST, DELETE. Server-wide, not only CAS.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, sum(ProfileEvent_S3GetObject) / $interval AS get, sum(ProfileEvent_S3HeadObject) / $interval AS head,\n       sum(ProfileEvent_S3PutObject) / $interval AS put, sum(ProfileEvent_S3ListObjects) / $interval AS list, sum(ProfileEvent_S3DeleteObjects) / $interval AS delete\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host) GROUP BY t ORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, sum(ProfileEvent_S3GetObject) / $interval AS get, sum(ProfileEvent_S3HeadObject) / $interval AS head,\n       sum(ProfileEvent_S3PutObject) / $interval AS put, sum(ProfileEvent_S3ListObjects) / $interval AS list, sum(ProfileEvent_S3DeleteObjects) / $interval AS delete\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host) GROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 1
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 3
+  },
+  {
+   "type": "timeseries",
+   "title": "Mean S3 latency per kind (ms)",
+   "description": "Means, not percentiles; includes non-CAS S3 use of the server.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadMicroseconds) / nullIf(sum(ProfileEvent_S3ReadRequestsCount), 0) / 1e3 AS get_head_ms,\n       sum(ProfileEvent_S3WriteMicroseconds) / nullIf(sum(ProfileEvent_S3WriteRequestsCount), 0) / 1e3 AS write_ms,\n       sum(ProfileEvent_S3ListObjectsMicroseconds) / nullIf(sum(ProfileEvent_S3ListObjects), 0) / 1e3 AS list_ms,\n       sum(ProfileEvent_S3HeadObjectMicroseconds) / nullIf(sum(ProfileEvent_S3HeadObject), 0) / 1e3 AS head_ms\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadMicroseconds) / nullIf(sum(ProfileEvent_S3ReadRequestsCount), 0) / 1e3 AS get_head_ms,\n       sum(ProfileEvent_S3WriteMicroseconds) / nullIf(sum(ProfileEvent_S3WriteRequestsCount), 0) / 1e3 AS write_ms,\n       sum(ProfileEvent_S3ListObjectsMicroseconds) / nullIf(sum(ProfileEvent_S3ListObjects), 0) / 1e3 AS list_ms,\n       sum(ProfileEvent_S3HeadObjectMicroseconds) / nullIf(sum(ProfileEvent_S3HeadObject), 0) / 1e3 AS head_ms\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 4,
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 9
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Throttling, errors and CAS retries per second",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 that a CAS request expects for an absent key; other S3 code counts a 404 as an error. CASRequestRefused covers 403-class denials.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled_429_503,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / $interval AS s3_errors,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS cas_request_gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS cas_request_refused,\n       sum(ProfileEvent_CASRetryLater) / $interval AS cas_retry_later,\n       sum(ProfileEvent_CASRequestReissue) / $interval AS cas_request_reissue\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled_429_503,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / $interval AS s3_errors,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS cas_request_gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS cas_request_refused,\n       sum(ProfileEvent_CASRetryLater) / $interval AS cas_retry_later,\n       sum(ProfileEvent_CASRequestReissue) / $interval AS cas_request_reissue\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 5,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 9
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Object-store requests by component",
+   "description": "Where object-store requests come from. GC rows come from GC phase profile events; the other rows come from part operations (new part, merge, mutation, fetch). Read path and lease calls are not split out.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['S3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['S3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
+     "rawQuery": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['S3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['S3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 17
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 6
+  },
+  {
+   "type": "row",
+   "title": "Errors and failures",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 25
+   },
+   "id": 7
+  },
+  {
+   "type": "table",
+   "title": "Failed or conflicting CAS operations, grouped",
+   "description": "Reasons are the stable vocabulary of cas_log (see the reasons table in the system table doc). ManifestMissing / ReleasedManifestMissing / HeldManifestMissing are missing-object findings. Empty when healthy. Conflicts of conditional writes are normal protocol answers when rare.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_type, status, reason, error_code, count() AS n, uniqExact(hostname) AS servers, max(event_time) AS last_seen,\n       argMax(substring(error, 1, 200), event_time_microseconds) AS last_error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND status IN ('Failed', 'Conflict')\nGROUP BY event_type, status, reason, error_code\nORDER BY n DESC\nLIMIT 100",
+     "rawQuery": "SELECT event_type, status, reason, error_code, count() AS n, uniqExact(hostname) AS servers, max(event_time) AS last_seen,\n       argMax(substring(error, 1, 200), event_time_microseconds) AS last_error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND status IN ('Failed', 'Conflict')\nGROUP BY event_type, status, reason, error_code\nORDER BY n DESC\nLIMIT 100",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "status"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Failed": {
+            "color": "red",
+            "index": 0
+           },
+           "Conflict": {
+            "color": "orange",
+            "index": 1
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 8,
+   "gridPos": {
+    "h": 7,
+    "w": 24,
+    "x": 0,
+    "y": 26
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Server error counters for CAS and storage (since start)",
+   "description": "Cumulative since start. Many of these are expected protocol answers (conditional-write conflicts, absent keys); judge by rate and by cas_log reason, not by presence. CAS-specific codes: CAS_WRITE_UNATTRIBUTED, CAS_DELETE_MARKER, CAS_OWNERSHIP_CONFLICT.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT hostName() AS server, name, code, value, last_error_time, substring(last_error_message, 1, 300) AS last_error_message\nFROM clusterAllReplicas('$cluster', system.errors)\nWHERE value > 0 AND (name LIKE 'CAS%' OR name IN ('NETWORK_ERROR', 'S3_ERROR', 'CORRUPTED_DATA', 'ABORTED', 'TIMEOUT_EXCEEDED', 'INVALID_STATE', 'ACCESS_DENIED'))\nORDER BY last_error_time DESC\nLIMIT 100",
+     "rawQuery": "SELECT hostName() AS server, name, code, value, last_error_time, substring(last_error_message, 1, 300) AS last_error_message\nFROM clusterAllReplicas('$cluster', system.errors)\nWHERE value > 0 AND (name LIKE 'CAS%' OR name IN ('NETWORK_ERROR', 'S3_ERROR', 'CORRUPTED_DATA', 'ABORTED', 'TIMEOUT_EXCEEDED', 'INVALID_STATE', 'ACCESS_DENIED'))\nORDER BY last_error_time DESC\nLIMIT 100",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 9,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 33
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Failed queries that name a CAS error",
+   "description": "Heuristic text match on the exception: a missing blob or manifest has no dedicated code. Pair with the failures table (ManifestMissing reasons) and the fsck metrics. Empty when no query failed with a CAS error.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_time, hostName() AS server, user, exception_code, substring(exception, 1, 300) AS exception, query_id, substring(query, 1, 120) AS query\nFROM clusterAllReplicas('$cluster', system.query_log)\nWHERE $timeFilter AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')\n  AND (exception_code IN (1037, 1038, 1039) OR positionCaseInsensitive(exception, 'CAS ') > 0 OR positionCaseInsensitive(exception, 'content-addressed') > 0)\nORDER BY event_time DESC\nLIMIT 100",
+     "rawQuery": "SELECT event_time, hostName() AS server, user, exception_code, substring(exception, 1, 300) AS exception, query_id, substring(query, 1, 120) AS query\nFROM clusterAllReplicas('$cluster', system.query_log)\nWHERE $timeFilter AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')\n  AND (exception_code IN (1037, 1038, 1039) OR positionCaseInsensitive(exception, 'CAS ') > 0 OR positionCaseInsensitive(exception, 'content-addressed') > 0)\nORDER BY event_time DESC\nLIMIT 100",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 10,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 33
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Access denied and credential errors",
+   "description": "cas_log rows whose error text mentions 403, AccessDenied, Forbidden, ExpiredToken or InvalidAccessKeyId. Any row means the pool prefix is not accessible or credentials failed. Empty when healthy: no such row in the range.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_time, hostname, event_type, object_key, reason, substring(error, 1, 300) AS error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND match(error, '(?i)403|AccessDenied|Forbidden|ExpiredToken|InvalidAccessKeyId|SignatureDoesNotMatch')\nORDER BY event_time DESC LIMIT 100",
+     "rawQuery": "SELECT event_time, hostname, event_type, object_key, reason, substring(error, 1, 300) AS error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND match(error, '(?i)403|AccessDenied|Forbidden|ExpiredToken|InvalidAccessKeyId|SignatureDoesNotMatch')\nORDER BY event_time DESC LIMIT 100",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 0,
+    "y": 41
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 11
+  },
+  {
+   "type": "table",
+   "title": "Manifest read failures and missing-manifest holds",
+   "description": "`cas_log` rows that report a missing or invalid manifest, with the part and object, and folds held because a manifest is missing (`HeldManifestMissing`; those can clear by themselves). Any row on a live part is serious. Blob body failures are `BlobHeaderValidate` rows, not shown here. Empty when healthy: no such row in the range.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_time, hostname, event_type, status, reason, namespace, ref_name, manifest_id, blob_hash, object_key, query_id\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND ((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))\nORDER BY event_time DESC LIMIT 100",
+     "rawQuery": "SELECT event_time, hostname, event_type, status, reason, namespace, ref_name, manifest_id, blob_hash, object_key, query_id\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND ((event_type = 'ManifestRead' AND status = 'Failed' AND reason IN ('ObjectAbsent', 'ManifestIdMismatch', 'ManifestNamespaceMismatch', 'ManifestInvalid')) OR (event_type = 'NamespaceFoldHold' AND ((status = 'Failed' AND reason IN ('ManifestMissing', 'ReleasedManifestMissing')) OR (status = 'Deferred' AND reason = 'HeldManifestMissing'))))\nORDER BY event_time DESC LIMIT 100",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 12,
+    "y": 41
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 12
+  },
+  {
+   "type": "timeseries",
+   "title": "CAS safety and retry counters per second",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASRetryLater) / $interval AS retry_later,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS refused,\n       sum(ProfileEvent_CASRequestConnectFailureHint) / $interval AS connect_failure_hint,\n       sum(ProfileEvent_CASRefAppendWedged) / $interval AS ref_append_wedged,\n       sum(ProfileEvent_CASRefNeedsRecovery) / $interval AS ref_needs_recovery,\n       sum(ProfileEvent_CASRefRecoveryRetries) / $interval AS ref_recovery_retries,\n       sum(ProfileEvent_CASRefCheckpointNotAdvanced) / $interval AS checkpoint_not_advanced,\n       sum(ProfileEvent_CASBlobPublishDigestMismatch) / $interval AS digest_mismatch,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASRetryLater) / $interval AS retry_later,\n       sum(ProfileEvent_CASRequestGaveUp) / $interval AS gave_up,\n       sum(ProfileEvent_CASRequestRefused) / $interval AS refused,\n       sum(ProfileEvent_CASRequestConnectFailureHint) / $interval AS connect_failure_hint,\n       sum(ProfileEvent_CASRefAppendWedged) / $interval AS ref_append_wedged,\n       sum(ProfileEvent_CASRefNeedsRecovery) / $interval AS ref_needs_recovery,\n       sum(ProfileEvent_CASRefRecoveryRetries) / $interval AS ref_recovery_retries,\n       sum(ProfileEvent_CASRefCheckpointNotAdvanced) / $interval AS checkpoint_not_advanced,\n       sum(ProfileEvent_CASBlobPublishDigestMismatch) / $interval AS digest_mismatch,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) / $interval AS s3_throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 13,
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 47
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Lease, fencing and mounts",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 55
+   },
+   "id": 14
+  },
+  {
+   "type": "table",
+   "title": "Mount events: fences, claims, renewals, remounts",
+   "description": "Who fenced whom, and what the server did next. MountLeaseRenew rows exist only for renewals that needed a retry or ended without the lease. Lease renewals appear here with their duration. A `MountFence` row with reason `HolderObservedDead` means another server saw the holder dead and fenced it.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_time_microseconds AS time, hostname, event_type, status, reason, server_root_id, writer_epoch, old_writer_epoch,\n       remount_number, lease_renewal_number, attempts, duration_microseconds / 1e3 AS duration_ms, substring(error, 1, 300) AS error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_type IN ('MountFence', 'MountClaim', 'MountLeaseRenew', 'MountRemount', 'MountRelease', 'ForeignInterferenceDetect', 'NamespaceRemove')\nORDER BY event_time_microseconds DESC\nLIMIT 300",
+     "rawQuery": "SELECT event_time_microseconds AS time, hostname, event_type, status, reason, server_root_id, writer_epoch, old_writer_epoch,\n       remount_number, lease_renewal_number, attempts, duration_microseconds / 1e3 AS duration_ms, substring(error, 1, 300) AS error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host)\n  AND event_type IN ('MountFence', 'MountClaim', 'MountLeaseRenew', 'MountRemount', 'MountRelease', 'ForeignInterferenceDetect', 'NamespaceRemove')\nORDER BY event_time_microseconds DESC\nLIMIT 300",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "status"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Failed": {
+            "color": "red",
+            "index": 0
+           },
+           "Conflict": {
+            "color": "orange",
+            "index": 1
+           },
+           "Deferred": {
+            "color": "yellow",
+            "index": 2
+           },
+           "Ok": {
+            "color": "green",
+            "index": 3
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 15,
+   "gridPos": {
+    "h": 8,
+    "w": 16,
+    "x": 0,
+    "y": 56
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Remounts and fences per server and hour",
+   "description": "Flapping shows as several remounts per hour on one server. Claims count mount starts, which is also how long each server has been mounted. Empty when healthy: no remount or fence in the range.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT hostname, toStartOfHour(event_time) AS hour, countIf(event_type = 'MountRemount') AS remounts, countIf(event_type = 'MountRemount' AND status = 'Failed') AS remounts_failed,\n       countIf(event_type = 'MountFence') AS fences, countIf(event_type = 'MountClaim' AND status = 'Ok' AND reason NOT IN ('SlotOwnedBySelf', 'MemberRejoined', 'OwnerRetired')) AS claims\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY hostname, hour\nHAVING remounts + fences + claims > 0\nORDER BY hour DESC, hostname\nLIMIT 200",
+     "rawQuery": "SELECT hostname, toStartOfHour(event_time) AS hour, countIf(event_type = 'MountRemount') AS remounts, countIf(event_type = 'MountRemount' AND status = 'Failed') AS remounts_failed,\n       countIf(event_type = 'MountFence') AS fences, countIf(event_type = 'MountClaim' AND status = 'Ok' AND reason NOT IN ('SlotOwnedBySelf', 'MemberRejoined', 'OwnerRetired')) AS claims\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY hostname, hour\nHAVING remounts + fences + claims > 0\nORDER BY hour DESC, hostname\nLIMIT 200",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 16,
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 56
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "Find one part, table, blob or query (use the filters at the top)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 64
+   },
+   "id": 17
+  },
+  {
+   "type": "timeseries",
+   "title": "CAS events by type (filters apply)",
+   "description": "",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "$columns(event_type, count() AS n)\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type IN ($etype) AND status IN ($cstatus)\n  AND ('$ns' = '' OR positionCaseInsensitive(namespace, '$ns') > 0)\n  AND ('$part' = '' OR ref_name = '$part' OR old_ref_name = '$part')\n  AND ('$blob' = '' OR positionCaseInsensitive(blob_hash, '$blob') > 0)\n  AND ('$qid' = '' OR query_id = '$qid')",
+     "rawQuery": "$columns(event_type, count() AS n)\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type IN ($etype) AND status IN ($cstatus)\n  AND ('$ns' = '' OR positionCaseInsensitive(namespace, '$ns') > 0)\n  AND ('$part' = '' OR ref_name = '$part' OR old_ref_name = '$part')\n  AND ('$blob' = '' OR positionCaseInsensitive(blob_hash, '$blob') > 0)\n  AND ('$qid' = '' OR query_id = '$qid')",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 15,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 18,
+   "gridPos": {
+    "h": 7,
+    "w": 24,
+    "x": 0,
+    "y": 65
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "CAS log rows (filters apply)",
+   "description": "Part or blob history: set part, namespace or blob. A part's earlier name is matched through old_ref_name. query_id joins with system.query_log.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_time_microseconds AS time, hostname, event_type, status, reason, error_code, ref_name, old_ref_name,\n       namespace, manifest_id, blob_hash, payload_bytes, stored_bytes, duration_microseconds / 1e3 AS duration_ms, attempts,\n       gc_round_number, query_id, substring(error, 1, 300) AS error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type IN ($etype) AND status IN ($cstatus)\n  AND ('$ns' = '' OR positionCaseInsensitive(namespace, '$ns') > 0)\n  AND ('$part' = '' OR ref_name = '$part' OR old_ref_name = '$part')\n  AND ('$blob' = '' OR positionCaseInsensitive(blob_hash, '$blob') > 0)\n  AND ('$qid' = '' OR query_id = '$qid')\nORDER BY event_time_microseconds DESC\nLIMIT 500",
+     "rawQuery": "SELECT event_time_microseconds AS time, hostname, event_type, status, reason, error_code, ref_name, old_ref_name,\n       namespace, manifest_id, blob_hash, payload_bytes, stored_bytes, duration_microseconds / 1e3 AS duration_ms, attempts,\n       gc_round_number, query_id, substring(error, 1, 300) AS error\nFROM clusterAllReplicas('$cluster', system.cas_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type IN ($etype) AND status IN ($cstatus)\n  AND ('$ns' = '' OR positionCaseInsensitive(namespace, '$ns') > 0)\n  AND ('$part' = '' OR ref_name = '$part' OR old_ref_name = '$part')\n  AND ('$blob' = '' OR positionCaseInsensitive(blob_hash, '$blob') > 0)\n  AND ('$qid' = '' OR query_id = '$qid')\nORDER BY event_time_microseconds DESC\nLIMIT 500",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "status"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Failed": {
+            "color": "red",
+            "index": 0
+           },
+           "Conflict": {
+            "color": "orange",
+            "index": 1
+           },
+           "Deferred": {
+            "color": "yellow",
+            "index": 2
+           },
+           "Skipped": {
+            "color": "text",
+            "index": 3
+           },
+           "Ok": {
+            "color": "green",
+            "index": 4
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 19,
+   "gridPos": {
+    "h": 10,
+    "w": 24,
+    "x": 0,
+    "y": 72
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "GC rounds in the range",
+   "description": "GC rounds in the range; rounds that ended with `NotLeader` are hidden. Manual rounds carry their trigger and `query_id`.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT event_time, hostname, disk_name, gc_round_number, trigger, query_id, status, error_code, substring(error, 1, 200) AS error,\n       duration_microseconds / 1e6 AS duration_s, blobs_newly_condemned, blobs_deleted, blobs_spared, blob_delete_failures,\n       mounts_fenced, anomalies, is_deletion_suppressed, namespaces_held, blobs_pending_delete, gc_generation\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'RoundFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND status != 'NotLeader'\nORDER BY event_time DESC\nLIMIT 200",
+     "rawQuery": "SELECT event_time, hostname, disk_name, gc_round_number, trigger, query_id, status, error_code, substring(error, 1, 200) AS error,\n       duration_microseconds / 1e6 AS duration_s, blobs_newly_condemned, blobs_deleted, blobs_spared, blob_delete_failures,\n       mounts_fenced, anomalies, is_deletion_suppressed, namespaces_held, blobs_pending_delete, gc_generation\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'RoundFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND status != 'NotLeader'\nORDER BY event_time DESC\nLIMIT 200",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "status"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Failed": {
+            "color": "red",
+            "index": 0
+           },
+           "Cancelled": {
+            "color": "orange",
+            "index": 1
+           },
+           "Ok": {
+            "color": "green",
+            "index": 2
+           },
+           "TooFewChanges": {
+            "color": "green",
+            "index": 3
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 20,
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 82
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Logs behind these dashboards: how far back they go",
+   "description": "Oldest row in each log table on the datasource's server only. These dashboards cannot answer about anything older.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostName() AS server, 'cas_log' AS log, min(event_time) AS oldest FROM system.cas_log GROUP BY server\n  UNION ALL SELECT hostName(), 'cas_gc_log', min(event_time) FROM system.cas_gc_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'metric_log', min(event_time) FROM system.metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'asynchronous_metric_log', min(event_time) FROM system.asynchronous_metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'part_log', min(event_time) FROM system.part_log GROUP BY 1\n) ORDER BY server, log",
+     "rawQuery": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostName() AS server, 'cas_log' AS log, min(event_time) AS oldest FROM system.cas_log GROUP BY server\n  UNION ALL SELECT hostName(), 'cas_gc_log', min(event_time) FROM system.cas_gc_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'metric_log', min(event_time) FROM system.metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'asynchronous_metric_log', min(event_time) FROM system.asynchronous_metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'part_log', min(event_time) FROM system.part_log GROUP BY 1\n) ORDER BY server, log",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 24,
+    "x": 0,
+    "y": 90
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 21
+  },
+  {
+   "type": "timeseries",
+   "title": "Failed or throttled share of S3 requests, read and write (5 min)",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    },
+    {
+     "refId": "B",
+     "query": "SELECT t, groupArray((concat('write ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((concat('write ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 0.05
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "thresholdsStyle": {
+       "mode": "line"
+      },
+      "axisSoftMax": 0.1
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 22,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 17
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+# Mounts a ClickHouse binary from the host into the stock image. run.sh adds this file when CASALERT_BIN is set.
+services:
+  keeper1:
+    volumes: ["${CASALERT_BIN}:/usr/bin/clickhouse:ro"]
+  ch1:
+    volumes: ["${CASALERT_BIN}:/usr/bin/clickhouse:ro"]
+  ch2:
+    volumes: ["${CASALERT_BIN}:/usr/bin/clickhouse:ro"]
+  ch3:
+    volumes: ["${CASALERT_BIN}:/usr/bin/clickhouse:ro"]

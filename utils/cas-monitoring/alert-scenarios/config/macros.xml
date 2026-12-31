@@ -1,0 +1,6 @@
+<clickhouse>
+    <macros>
+        <replica from_env="CAS_NODE_ID"/>
+        <shard>1</shard>
+    </macros>
+</clickhouse>
