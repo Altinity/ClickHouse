@@ -789,11 +789,15 @@ def _committed_installs(node, trace, life):
             if op.get("new_kind") == "committed"]
 
 
-def _prepare_merge(node_stop, name):
+def _prepare_merge(node_stop, name, *, fast_cleanup=False):
     # Keep startup from running another merge or deleting its inputs before we inspect them.
     _arm_rules([])
-    node_stop.query(_create_sql(name) + ", merge_selector_algorithm = 'Manual', old_parts_lifetime = 3600, "
-                    "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0")
+    sql = (_create_sql(name) + ", merge_selector_algorithm = 'Manual', old_parts_lifetime = 3600, "
+           "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0")
+    if fast_cleanup:
+        sql += (", temporary_directories_lifetime = 1, merge_tree_clear_old_temporary_directories_interval_seconds = 1, "
+                "cleanup_delay_period = 1, max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    node_stop.query(sql)
     life = _life_of(_stats()["trace"], _table_uuid(node_stop, name))
     for values in ("(1, 'a'), (2, 'b')", "(3, 'c'), (4, 'd')"):
         node_stop.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES {values}")
@@ -912,12 +916,13 @@ def test_crash_after_merge_move_without_reply(node, node_stop):
     assert node_stop.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\ta\n2\tb\n3\tc\n4\td\n5\te\n"
 
 
+@pytest.mark.parametrize("next_writer", ["insert", "optimize"])
 @pytest.mark.parametrize("transition", ["promote", "move"])
-def test_next_writer_replays_unapplied_merge_transition(node_stop, transition):
+def test_next_writer_replays_unapplied_merge_transition(node_stop, transition, next_writer):
     """RustFS never sees the failed PUTs. ClickHouse has already sent them and must resolve that exact attempt."""
-    name = f"merge_unapplied_{transition}"
-    life, sources, target = _prepare_merge(node_stop, name)
-    # A rolled-back part is immediately eligible for cleanup. Only the INSERT should resolve the failed append.
+    name = f"merge_unapplied_{transition}_{next_writer}"
+    life, sources, target = _prepare_merge(node_stop, name, fast_cleanup=next_writer == "optimize")
+    # Keep cleanup from resolving the failed append before the immediate retry.
     node_stop.query(f"SYSTEM STOP CLEANUP {name}")
     temporary = f"tmp_merge_{target}"
     optimize = f"OPTIMIZE TABLE {name} FINAL SETTINGS optimize_throw_if_noop = 1"
@@ -940,9 +945,41 @@ def test_next_writer_replays_unapplied_merge_transition(node_stop, transition):
     key = rejected[0]["path"]
     assert any(r["method"] == "GET" and r["path"] == key and r["status"] == 404 for r in trace), _brief(trace)
 
-    # No process restart yet. The first successful append must replay the failed transaction before the new INSERT.
+    # Retry the exact merge before any other write can clear the way, or let an independent INSERT resolve it.
     control_call(cluster.proxy_url, "/config", {"rate": 0})
-    node_stop.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (5, 'e')", timeout=120)
+    if next_writer == "insert":
+        node_stop.query(f"INSERT INTO {name} SETTINGS async_insert = 0 VALUES (5, 'e')", timeout=120)
+    else:
+        request = node_stop.get_query_request(optimize, timeout=120)
+        _, retry_error = request.get_answer_and_error()
+        if request.process.returncode:
+            _assert_merge_rows(node_stop, name, sources)
+            if transition == "promote":
+                # Replay published the old temporary manifest under the same deterministic merge name.
+                conflict = f"promote: ref '{temporary}' already names a different committed manifest"
+                assert "Code: 210." in retry_error and conflict in retry_error, retry_error
+                assert _events(node_stop, "CASRefAppendUnwedged") == unwedged + 1
+
+                def cleaned():
+                    records = _landed_log_records(_stats()["trace"], life)
+                    return not _remaining_bindings(node_stop, records, {temporary})
+            else:
+                # Merge selection refused the range before any CAS write. Wait through Deleting as well.
+                blocked = "outdated part in a gap between two active parts"
+                assert "Code: 388." in retry_error and blocked in retry_error, retry_error
+                assert _events(node_stop, "CASRefAppendUnwedged") == unwedged
+                state = (f"SELECT _state FROM system.parts WHERE database = 'default' AND table = '{name}' "
+                         f"AND name = '{target}'")
+                assert node_stop.query(state) == "Outdated\n"
+
+                def cleaned():
+                    return not node_stop.query(state)
+
+            node_stop.query(f"SYSTEM START CLEANUP {name}")
+            _wait_until(cleaned, timeout=60, describe=lambda: _brief(_stats()["trace"]))
+            _assert_merge_rows(node_stop, name, sources)
+            node_stop.query(optimize, timeout=120)
+
     assert _events(node_stop, "CASRefAppendUnwedged") == unwedged + 1
     recovery = _landed_log_records(_stats()["trace"][len(trace):], life)
     assert recovery, _brief(_stats()["trace"])
@@ -958,6 +995,12 @@ def test_next_writer_replays_unapplied_merge_transition(node_stop, transition):
         assert move["old_kind"] == move["new_kind"] == "committed"
         for field in ("epoch", "build", "ord"):
             assert move["old_" + field] == move["new_" + field] == promote["new_" + field]
+
+    if next_writer == "optimize":
+        _assert_merge_rows(node_stop, name, [target])
+        live = _remaining_bindings(node_stop, landed + recovery, {temporary, target})
+        assert [(kind, ref) for kind, ref, *_ in live] == [("committed", target)], live
+        return
 
     # Replaying a ref-log transaction does not commit the failed MergeTree transaction in memory.
     active = set(part_names(node_stop, name, active_only=True))
