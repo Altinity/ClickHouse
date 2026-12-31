@@ -16,7 +16,7 @@ The upload tests stop a part body that `max_remote_write_network_bandwidth` pace
 staging) and `disk_cas_stop_s3` (S3 staging). `node_guard` (configs/guard.xml) paces every body by a server-wide
 limit, pins its mount lease and waits 30 s for connections at shutdown; only the upload guard tests run there.
 
-The GC test runs on `node_gc` (configs/storage_conf_gc.xml): the same timing and a one-hour GC interval.
+The GC tests run on `node_gc` (configs/storage_conf_gc.xml): the same timing and a one-hour GC interval.
 A manual round never takes the GC lease from another process, and a restart leaves the lease with the
 previous one, so this server is never restarted.
 
@@ -285,14 +285,14 @@ def _rule(method, path_substring, action, count=1, body_substring=None):
             "body_substring": body_substring}
 
 
-def _arm_rules(rules):
+def _arm_rules(rules, prefix=STOP_PREFIX):
     control_call(cluster.proxy_url, "/config",
-             {"rules": rules, "trace": True, "trace_path_substring": STOP_PREFIX, "trace_bodies": True})
+             {"rules": rules, "trace": True, "trace_path_substring": prefix, "trace_bodies": True})
 
 
-def _create_sql(name):
+def _create_sql(name, policy=STOP_POLICY):
     return "CREATE TABLE {} (id UInt64, payload String) ENGINE = MergeTree ORDER BY id " \
-           "SETTINGS storage_policy = '{}'".format(name, STOP_POLICY)
+           "SETTINGS storage_policy = '{}'".format(name, policy)
 
 
 def _stop_and_release(node, query_id, path_substring, respond="forward", kill=True):
@@ -316,8 +316,9 @@ def _stop_and_release(node, query_id, path_substring, respond="forward", kill=Tr
     return released[0]["t_release_mono_ms"]
 
 
-def _catalog_puts(trace):
-    return [r for r in trace if r["method"] == "PUT" and r["path"].startswith(STOP_CATALOG)]
+def _catalog_puts(trace, prefix=STOP_PREFIX):
+    catalog = prefix + "cas/ref_catalog"
+    return [r for r in trace if r["method"] == "PUT" and r["path"].partition("?")[0] == catalog]
 
 
 def _remaining_counts():
@@ -338,17 +339,18 @@ def _catalog_entries(record):
     return [e for e in entries if e.get("kind") == "entry"]
 
 
-def _namespace_of(trace, life):
-    namespaces = {e["ns"] for r in _catalog_puts(trace) for e in _catalog_entries(r) if e["life"] == life}
+def _namespace_of(trace, life, prefix=STOP_PREFIX):
+    namespaces = {e["ns"] for r in _catalog_puts(trace, prefix) for e in _catalog_entries(r) if e["life"] == life}
     assert len(namespaces) == 1, (life, namespaces)
     return namespaces.pop()
 
 
-def _life_of(trace, uuid):
+def _life_of(trace, uuid, prefix=STOP_PREFIX):
     """The namespace life that the catalog writes in `trace` give the table with `uuid`. A temporary table's
     namespace carries the UUID URL-encoded."""
     forms = (uuid, uuid.replace("-", "%2D"))
-    lives = {e["life"] for r in _catalog_puts(trace) for e in _catalog_entries(r) if any(f in e["ns"] for f in forms)}
+    lives = {e["life"] for r in _catalog_puts(trace, prefix) for e in _catalog_entries(r)
+             if any(f in e["ns"] for f in forms)}
     assert len(lives) == 1, (uuid, lives)
     return lives.pop()
 
@@ -1495,9 +1497,9 @@ def test_cold_attach_after_manifest_loss(node_stop):
     assert not [op for record in records for op in _log_ops(node, record) if op["op"] == "owner_transition"]
 
 
-def _cleanup_payloads(node, trace, life, parts):
+def _cleanup_payloads(node, trace, life, parts, prefix=STOP_PREFIX):
     """Identify the blob backing payload.bin for each requested committed ref."""
-    namespace = _namespace_of(trace, life)
+    namespace = _namespace_of(trace, life, prefix)
     manifests = _written_manifests(node, trace)
     payloads = {}
     for ref, identity, _ in _committed_installs(node, trace, life):
@@ -1515,14 +1517,25 @@ def _cleanup_drop(node, record):
     return op["old_ref"]
 
 
-def test_partial_source_cleanup_preserves_shared_blob(node_stop):
+def _gc_round(node):
+    row = json.loads(node.http_query(f"SYSTEM CAS GC RUN {GC_DISK}",
+                                     params={"default_format": "JSONEachRow"}, method="POST"))
+    assert row["status"] in ("Ok", "TooFewChanges"), row
+    return row
+
+
+@pytest.mark.parametrize("recovery", ["restart", "gc"])
+def test_partial_source_cleanup_preserves_shared_blob(node_stop, node_gc, recovery):
     """Cleanup of the second source fails after the first source is gone. Both sources and the
     active part share a column blob. Retrying the removal must leave the merged rows readable."""
-    node = node_stop
+    if recovery == "gc":
+        node, policy, prefix = node_gc, "cas_gc", f"/test/{GC_POOL}/"
+    else:
+        node, policy, prefix = node_stop, STOP_POLICY, STOP_PREFIX
     name = "partial_cleanup"
-    _arm_rules([])
+    _arm_rules([], prefix)
     # One part per iteration keeps the two drops in separate ref-log records.
-    node.query(_create_sql(name) + ", merge_selector_algorithm = 'Manual', "
+    node.query(_create_sql(name, policy) + ", merge_selector_algorithm = 'Manual', "
                "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0, "
                "old_parts_lifetime = 0, simultaneous_parts_removal_limit = 1, cleanup_delay_period = 1, "
                "max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
@@ -1538,8 +1551,8 @@ def test_partial_source_cleanup_preserves_shared_blob(node_stop):
     states = f"SELECT name, _state FROM system.parts WHERE database = 'default' AND table = '{name}'"
     assert set(node.query(states).splitlines()) == {f"{s}\tOutdated" for s in sources} | {f"{result}\tActive"}
     trace = _stats()["trace"]
-    life = _life_of(trace, _table_uuid(node, name))
-    payloads = _cleanup_payloads(node, trace, life, sources | {result})
+    life = _life_of(trace, _table_uuid(node, name), prefix)
+    payloads = _cleanup_payloads(node, trace, life, sources | {result}, prefix)
     assert set(payloads) == sources | {result} and len(set(payloads.values())) == 1, payloads
 
     def check_result():
@@ -1547,9 +1560,17 @@ def test_partial_source_cleanup_preserves_shared_blob(node_stop):
         assert node.query(f"SELECT id, payload FROM {name} ORDER BY id") == "1\tone\n2\ttwo\n"
 
     check_result()
-    path = [STOP_PREFIX, f"cas/ns/stream/{life}/_log/"]
-    seen = len(trace)
-    _arm_rules([_rule("PUT", path, "forward"), _rule("PUT", path, "hold"), _rule("PUT", path, "503", count=1000)])
+    if recovery == "gc":
+        # Account for all three owners before either source disappears.
+        _wait_until(lambda: _gc_round(node)["status"] == "Ok", timeout=60)
+        algo, digest = payloads[result]
+        key = f"{prefix}blobs/{algo}/{digest[:2]}/{digest}"
+        status, original = store_request("GET", key)
+        assert status == 200 and original, (key, status)
+
+    path = [prefix, f"cas/ns/stream/{life}/_log/"]
+    seen = len(_stats()["trace"])
+    _arm_rules([_rule("PUT", path, "forward"), _rule("PUT", path, "hold"), _rule("PUT", path, "503", count=1000)], prefix)
     node.query(f"SYSTEM START CLEANUP {name}")
     parked, = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
     # Stop the next cleanup iteration while the current one can still exhaust its retry window.
@@ -1569,7 +1590,7 @@ def test_partial_source_cleanup_preserves_shared_blob(node_stop):
     assert rejected and all(r["status"] == 503 for r in rejected), _brief(trace)
     check_result()
 
-    _arm_rules([])
+    _arm_rules([], prefix)
     node.query(f"SYSTEM START CLEANUP {name}")
     # Request _state explicitly: the default system.parts view can hide a source still in Deleting.
     _wait_until(lambda: node.query(states) == f"{result}\tActive\n", timeout=60)
@@ -1577,7 +1598,20 @@ def test_partial_source_cleanup_preserves_shared_blob(node_stop):
     assert second["path"] == parked["path"] and _cleanup_drop(node, second) == remaining
     assert second["body"] and all(r["body"] == second["body"] for r in rejected)
     check_result()
-    node.restart_clickhouse()
+    if recovery == "gc":
+        # A deferred round measures no backlog. Wait for a fold and for the obsolete manifests to disappear.
+        def drained():
+            row = _gc_round(node)
+            if row["status"] != "Ok" or int(row["blobs_pending_delete"]):
+                return False
+            summary = fsck(node, GC_DISK)
+            assert summary["status"] == "Ok" and missing_objects(summary) == 0, summary
+            return summary["manifests_unreferenced"] == "0" and summary["intents_listed"] == "0"
+
+        _wait_until(drained, timeout=120, describe=lambda: fsck(node, GC_DISK))
+        assert store_request("GET", key) == (200, original)
+    else:
+        node.restart_clickhouse()
     check_result()
     assert node.query(states) == f"{result}\tActive\n"
 
@@ -1833,9 +1867,7 @@ def test_manual_gc_kill_preserves_owner_code(node_gc):
     node_gc.query("CREATE TABLE gc_kill (id UInt64) ENGINE = MergeTree ORDER BY id SETTINGS storage_policy = 'cas_gc'")
     node_gc.query("INSERT INTO gc_kill VALUES (1)")
     # The first round adopts a generation; only then does a round's drain read the catalog.
-    first = json.loads(node_gc.http_query("SYSTEM CAS GC RUN {}".format(GC_DISK),
-                                          params={"default_format": "JSONEachRow"}, method="POST"))
-    assert first["status"] in ("Ok", "TooFewChanges"), first
+    _gc_round(node_gc)
     catalog = GC_POOL + "/cas/ref_catalog"
     control_call(cluster.proxy_url, "/config",
              {"rules": [_rule("GET", catalog, "hold")], "trace": True, "trace_path_substring": GC_POOL})
