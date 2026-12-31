@@ -1384,6 +1384,10 @@ std::shared_ptr<IObjectIterator> StorageObjectStorageSource::createFileIterator(
     }
     else if (configuration->supportsFileIterator())
     {
+        if (configuration->isDataLakeConfiguration()
+            && (!storage_metadata || !storage_metadata->datalake_table_state.has_value()))
+            configuration->lazyInitializeIfNeeded(object_storage, local_context);
+
         storage_metadata = ensureDataLakeTableState(*configuration, std::move(storage_metadata), local_context);
 
         auto iter = configuration->iterate(
