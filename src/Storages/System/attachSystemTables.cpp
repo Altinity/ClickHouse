@@ -61,6 +61,7 @@
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
+#include <Storages/System/StorageSystemHybridWatermarks.h>
 #include <Storages/System/StorageSystemServerSettings.h>
 #include <Storages/System/StorageSystemSettings.h>
 #include <Storages/System/StorageSystemSettingsChanges.h>
@@ -3224,6 +3225,10 @@ query_duration_ms: 154
 
 2 rows in set. Elapsed: 0.025 sec.
 ```
+)DOCS_MD");
+    attach<StorageSystemHybridWatermarks>(context, system_database, "hybrid_watermarks", R"DOCS_MD(
+.description
+Current effective watermark values for Hybrid-engine tables. One row per declared hybridParam() name, or one diagnostic row with last_exception on read failure.
 )DOCS_MD");
     attach<StorageSystemDistributionQueue>(context, system_database, "distribution_queue", R"DOCS_MD(
 .description
